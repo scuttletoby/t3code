@@ -56,6 +56,9 @@ const pageWorldFunction = (): Rolldown.Plugin => ({
   },
 });
 
+import { addReleaseRepository } from "../../scripts/lib/release-repository.ts";
+addReleaseRepository(publicConfigDefine); // Fork: scripts/lib/release-repository.ts
+
 export default defineConfig({
   run: {
     tasks: {
