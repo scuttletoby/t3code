@@ -227,11 +227,13 @@ it("removes host actions after revocation while keeping file preview and copying
   using _setup = setup();
   await using screen = await renderMarkdown("[Readme](docs/readme.md)");
   await screen.openContextMenu();
-  expect(offeredActions()).toEqual(["open", "reveal", "download", "copy-relative", "copy-full"]);
+  const fileActions = ["open-in-panel", "open-full-size"]; // Fork: the files viewer entries (#17)
+  const copies = ["download", "copy-relative", "copy-full"];
+  expect(offeredActions()).toEqual([...fileActions, "open", "reveal", ...copies]);
   await setAllowed(false);
   state.choose.mockResolvedValue("download");
   await screen.openContextMenu();
-  expect(offeredActions()).toEqual(["download", "copy-relative", "copy-full"]);
+  expect(offeredActions()).toEqual([...fileActions, ...copies]);
   expect(state.download).toHaveBeenCalledWith("/work", expect.any(Promise));
   await expect(state.download.mock.lastCall![1]).resolves.toBe("/work/docs/readme.md");
   state.choose.mockResolvedValue("copy-full");
