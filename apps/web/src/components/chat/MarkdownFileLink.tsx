@@ -30,6 +30,8 @@ import {
   shouldUseMarkdownFileBrowserPrimaryAction,
 } from "./MarkdownFileLink.logic";
 import { reportMarkdownActionFailure } from "./markdownActionFailure";
+import { useForkMarkdownFileLongPress } from "./forkMarkdownFileLinkActions"; // Fork
+import { forkMarkdownFileMenu } from "./forkMarkdownFileLinkMenu"; // Fork
 import { WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
 import { focusedClipboard } from "../../threadPopoutStore";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -53,6 +55,7 @@ interface MarkdownFileLinkProps {
   onOpenInPanel: (panelPath: string, line: number | undefined) => void;
   /** Opens the file in the thread's diff, or null when no turn changed it. */
   resolveOpenInDiff?: (() => (() => void) | null) | undefined;
+  onOpenFullSize?: (() => void) | undefined;
   resolveDragPath: () => Promise<string>;
   resolveCopyPaths: () => Promise<ReturnType<typeof markdownFileCopyPaths>>;
   openInEditorMenuLabel: string;
@@ -84,6 +87,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   onOpen,
   onOpenInPanel,
   resolveOpenInDiff,
+  onOpenFullSize,
   openInEditorMenuLabel,
   onOpenInBrowser,
   onOpenMedia,
@@ -267,7 +271,12 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     try {
       const copyItems = markdownFileCopyMenuItems({ targetPath, workspaceRelativePath }, m);
       const openInDiff = resolveOpenInDiff?.() ?? null;
-      const clicked = await api.contextMenu.show(
+      // Fork: the fork's entries join upstream's below (forkMarkdownFileLinkMenu.ts).
+      const forkMenu = forkMarkdownFileMenu(api.contextMenu, {
+        hasLine: line !== undefined,
+        canOpenInPanel: threadRef !== undefined && Boolean(panelPath),
+      });
+      const clicked = await forkMenu.show(
         [
           ...(onOpenMedia ? ([{ id: "preview-media", label: gt`Preview media` }] as const) : []),
           ...(openInDiff ? ([{ id: "open-in-diff", label: gt`Open diff` }] as const) : []),
@@ -287,6 +296,12 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
         source,
       );
 
+      // Fork: the fork's entries.
+      if (clicked === "open-in-panel" && panelPath) return onOpenInPanel(panelPath, line);
+      if (clicked === "open-full-size") return onOpenFullSize?.();
+      if (clicked === "copy-path-only") {
+        return handleCopy(() => resolveCopyPaths().then((paths) => paths.pathOnly), "Full path");
+      }
       if (clicked === "preview-media") {
         onOpenMedia?.();
         return;
@@ -328,9 +343,12 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     }
   };
 
+  const longPress = useForkMarkdownFileLongPress(showFileContextMenu); // Fork
+
   const handleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
     event.preventDefault();
     event.stopPropagation();
+    if (longPress.opensNoMenu(event)) return; // Fork
     const position =
       event.clientX === 0 && event.clientY === 0
         ? (() => {
@@ -359,6 +377,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   const handlePrimaryClick = (event: ReactMouseEvent<HTMLElement>) => {
     event.preventDefault();
     event.stopPropagation();
+    if (longPress.consumeClick(event)) return; // Fork
     if (onOpen && shouldOpenMarkdownFileLinkInEditor(event)) {
       handleOpenInEditor();
       return;
@@ -390,6 +409,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       render={<a href={href} />}
       className={MARKDOWN_FILE_LINK_CLASS_NAME}
       data-markdown-copy={copyMarkdown}
+      {...longPress.handlers}
       data-spoken-file={spoken ? "" : undefined}
       onClick={handlePrimaryClick}
       onAuxClick={preventMiddleClick}
@@ -417,6 +437,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       className={cn(MARKDOWN_FILE_LINK_CLASS_NAME, "select-text")}
       data-markdown-copy={copyMarkdown}
       data-spoken-file={spoken ? "" : undefined}
+      {...longPress.handlers}
       onClick={handleContextMenu}
       onContextMenu={handleContextMenu}
       onKeyDown={openContextMenuFromKeyboard}
@@ -483,6 +504,8 @@ function areMarkdownFileLinkPropsEqual(
     previous.onOpen === next.onOpen &&
     previous.onOpenInPanel === next.onOpenInPanel &&
     previous.resolveOpenInDiff === next.resolveOpenInDiff &&
+    previous.onOpenFullSize === next.onOpenFullSize &&
+    previous.onDownload === next.onDownload &&
     previous.openInEditorMenuLabel === next.openInEditorMenuLabel &&
     previous.onOpenInBrowser === next.onOpenInBrowser &&
     previous.onOpenMedia === next.onOpenMedia &&
