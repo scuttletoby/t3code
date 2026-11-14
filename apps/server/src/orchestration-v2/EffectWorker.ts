@@ -33,6 +33,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
@@ -1099,11 +1100,12 @@ const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 // while the execution keeps its running row (which blocks its own thread) and settles it later.
 const EFFECT_WORKER_SLOT_WAIT = Duration.seconds(30);
 
-export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
+const runRegisteredDaemon = (options: OrchestrationEffectDaemonOptions) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
       const scope = yield* Effect.scope;
+      const admission = yield* WorkAdmission;
       const requestedConcurrency = options.concurrency ?? DEFAULT_EFFECT_WORKER_CONCURRENCY;
       const concurrency = Number.isFinite(requestedConcurrency)
         ? Math.max(1, Math.floor(requestedConcurrency))
@@ -1119,12 +1121,16 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       // Notifications wake promptly; availableAt persists retry timing, and liveness polling recovers missed wakeups.
       const runWorker = Effect.gen(function* () {
         while (true) {
+          // The slot wait starts once the gate admits the claim: a held gate keeps one waiting
+          // claim per slot, not one more per wait.
+          const admitted = yield* Deferred.make<void>();
           const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
           yield* worker
             .runOnce(
               claimLimits && { ...claimLimits, onTitleClaimed: Deferred.succeed(slot, "worked") },
             )
             .pipe(
+              (run) => admission.admit(Effect.andThen(Deferred.succeed(admitted, undefined), run)),
               Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
               Effect.catchCause((cause) =>
                 Effect.logWarning("Orchestration effect worker failed", cause).pipe(
@@ -1134,6 +1140,10 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
               Deferred.into(slot),
               Effect.forkIn(scope),
             );
+          yield* Effect.raceFirst(
+            Deferred.await(admitted),
+            Deferred.await(slot).pipe(Effect.asVoid),
+          );
           const outcome = yield* Deferred.await(slot).pipe(
             Effect.timeoutOption(EFFECT_WORKER_SLOT_WAIT),
             Effect.map(Option.getOrElse(() => "worked" as const)),
@@ -1183,4 +1193,20 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
     }),
   );
 
+/** Registers the outbox with the gate in context and returns the daemon, which admits every claim
+ * through that same gate. Startup registers before activation, so a held boot can check every
+ * consumer before any parked work runs. */
+const prepareDaemonWithOptions = Effect.fn("EffectWorker.prepareDaemon")(function* (
+  options: OrchestrationEffectDaemonOptions = {},
+) {
+  const admission = yield* WorkAdmission;
+  // Held effects stay pending, unclaimed: startup recovery decides what they become.
+  yield* admission.register("outbox");
+  return runRegisteredDaemon(options).pipe(Effect.provideService(WorkAdmission, admission));
+});
+
+export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
+  Effect.flatten(prepareDaemonWithOptions(options));
+
 export const runDaemon = runDaemonWithOptions();
+export const prepareDaemon = prepareDaemonWithOptions();
