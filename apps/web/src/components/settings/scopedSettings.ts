@@ -20,8 +20,9 @@ import {
 } from "@t3tools/client-runtime/settings-save-queue";
 import { isSettingsConfigPending } from "@t3tools/client-runtime/state/shared-settings";
 import { environmentWorktreeCleanupPatch } from "@t3tools/client-runtime/worktree-cleanup-settings";
+// Fork: a reset sends the clear value for a kept fork key, which the server keeps when left out.
+import { clearProjectSettingsOverridesWithForkKeys } from "@t3tools/shared/forkSettingsPatch";
 import {
-  clearProjectSettingsOverrides,
   resolveProjectSettings,
   type ProjectSettingSource,
 } from "@t3tools/shared/projectSettings";
@@ -390,7 +391,7 @@ function clearProjectOverrideField(
 ): ProjectSettingsOverrides | null {
   const current = settings.projectSettingsOverrides[projectId];
   if (field === undefined || current === undefined) {
-    return clearProjectSettingsOverrides(settings, projectId, keys);
+    return clearProjectSettingsOverridesWithForkKeys(settings, projectId, keys);
   }
   const names = typeof field === "string" ? [field] : field;
   const next: Record<string, unknown> = { ...current };
