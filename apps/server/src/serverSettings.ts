@@ -9,6 +9,7 @@ import {
   type ProviderInstanceMutation,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
+  isRemovedBuiltInProviderInstance,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
@@ -55,13 +56,22 @@ import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
+import { renameRetiredAutoUpdateKeys } from "./cloud/autoUpdateSettings.ts";
 import {
-  applyServerSettingsPatch,
+  decodeSettingsValueSilently,
+  logSettingsFileRead,
+  prepareSettingsFile,
+} from "./fork/settingsFileRead.ts"; // Fork: load
+import * as ForkPolicy from "./fork/modelPolicyFile.ts"; // Fork: model policy
+import {
   setProjectMcpServer,
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+// Fork: upstream's patch keeping a project's MCP profile a client left out, and the save check.
+import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPatch } from "./fork/serverSettingsPatch.ts";
+import * as ForkSettingsWrite from "./fork/serverSettingsWriteCheck.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -457,6 +467,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const merged = deepMerge(DEFAULT_SERVER_SETTINGS, overridesForMerge);
   const initialSettings = yield* normalizeServerSettings({
     ...merged,
+    ...ForkSettingsWrite.wholeDurations(overrides), // Fork: a Duration override stays whole
     ...(automaticGitFetchInterval !== undefined
       ? { automaticGitFetchInterval: automaticGitFetchInterval as Duration.Duration }
       : {}),
@@ -478,6 +489,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         const current = yield* Ref.get(currentSettingsRef);
         if (guard && !guard(current)) return resolveTextGenerationProvider(current);
         return yield* update(current).pipe(
+          Effect.tap((next) => ForkSettingsWrite.check(current, next, "test settings")), // Fork
           Effect.flatMap(normalizeServerSettings),
           Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
           Effect.map(resolveTextGenerationProvider),
@@ -562,6 +574,7 @@ const PersistedServerSettings = Schema.Struct({
 // Parse first and decode second, so a managed policy can fill its defaults in between.
 const decodeSettingsFileJsonExit = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
 const decodePersistedServerSettingsExit = Schema.decodeUnknownExit(PersistedServerSettings);
+export const decodePersistedSettings = Schema.decodeUnknownEffect(PersistedServerSettings);
 const decodeProviderInstanceIdExit = Schema.decodeUnknownExit(ProviderInstanceId);
 
 /**
@@ -850,6 +863,7 @@ const unreadableSettings = (
 ): ServerSettings => ({
   ...managed.defaults,
   continueThreadsAfterServerUpdate: false,
+  automaticUpdates: false, // Fork: never update on a guess.
   usageHistoryRetentionDays: "unlimited",
   deleteOldToolCalls: false,
   requireConnectDeviceApproval: true,
@@ -876,9 +890,11 @@ function decodeSettingsFile(
     : Exit.succeed(skipInvalidProviderInstances(parsed.value));
   const decoded = Exit.isFailure(sanitized)
     ? sanitized
-    : decodePersistedServerSettingsExit(
-        managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(sanitized.value.file))),
-      );
+    : decodeSettingsValueSilently(
+        sanitized.value.file,
+        (v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),
+        decodePersistedSettings,
+      ); // Fork: read
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)
     ? decoded.cause
@@ -886,7 +902,12 @@ function decodeSettingsFile(
       ? legacy.cause
       : undefined;
   const settings: ServerSettings =
-    Exit.isSuccess(decoded) && failure === undefined ? decoded.value : unreadableSettings(managed);
+    Exit.isSuccess(decoded) && failure === undefined
+      ? decoded.value
+      : {
+          ...unreadableSettings(managed),
+          modelPolicy: ForkPolicy.afterLoadFailure(decoded, raw, managed.defaults), // Fork: model policy
+        };
   return {
     settings,
     legacy: Exit.isSuccess(legacy) ? legacy.value : undefined,
@@ -897,6 +918,28 @@ function decodeSettingsFile(
         : EMPTY_SKIPPED_PROVIDER_INSTANCES,
   };
 }
+
+/**
+ * Fork: the load's decode of a settings file's text: parse, rename retired keys, fill policy
+ * defaults, decode. Synchronous; upstream's decodeSettingsFile reads as this does, silently, and
+ * the load logs what it drops through fork/settingsFileRead.ts's Effect form.
+ */
+export function decodeSettingsFileText(
+  raw: string,
+  withDefaults: (persisted: unknown) => unknown = (persisted) => persisted,
+) {
+  const parsed = decodeSettingsFileJsonExit(raw);
+  return Exit.isFailure(parsed)
+    ? parsed
+    : decodePersistedServerSettingsExit(withDefaults(prepareSettingsFile(parsed.value)));
+}
+
+/** The load's lenient parse of a settings file's text (comments, trailing commas), before decoding. */
+export const parseSettingsFileText = (raw: string) => decodeSettingsFileJsonExit(raw);
+
+/** True when the load would also refuse the file's legacy provider or source control keys. */
+export const settingsFileLegacyKeysUnreadable = (raw: string): boolean =>
+  Exit.isFailure(decodeLegacyProviderSettingsJsonExit(raw));
 
 const LEGACY_BITBUCKET_SECRET_NAMES: Readonly<Record<string, string>> = {
   accessToken: "bitbucket-access-token",
@@ -1041,6 +1084,7 @@ function fallbackTextGenerationProvider(
     (instanceId, driver) =>
       // A default instance id can be configured with another driver.
       isDriverAllowed(settings.providerInstances[instanceId]?.driver ?? driver) &&
+      !isRemovedBuiltInProviderInstance(settings, instanceId) && // Fork
       resolveProviderInstanceEnabled(
         settings.providerInstances[instanceId] ?? { driver, config: {} },
       ),
@@ -1228,11 +1272,12 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  // The file before this write, parsed; only read when policy defaults need it.
+  // The file before this write, parsed; only read when policy defaults need it. Fork: renamed as on
+  // load, so a choice saved under an old name is kept like one under the new name.
   const readStoredSettings = Effect.gen(function* () {
     if (!(yield* readConfigExists)) return undefined;
     const parsed = decodeSettingsFileJsonExit(yield* readRawConfig);
-    return Exit.isSuccess(parsed) ? parsed.value : undefined;
+    return Exit.isSuccess(parsed) ? renameRetiredAutoUpdateKeys(parsed.value) : undefined;
   });
 
   const writeSettingsAtomically = Effect.fnUntraced(
@@ -1241,6 +1286,7 @@ const make = Effect.gen(function* () {
       skippedProviderInstances: SkippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES,
     ) {
       const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
+      yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);
       const sparseSettings =
         managed.keepStored === undefined
           ? stripped
@@ -1330,6 +1376,12 @@ const make = Effect.gen(function* () {
     let skippedProviderInstances = EMPTY_SKIPPED_PROVIDER_INSTANCES;
 
     if (yield* readConfigExists) {
+      // Fork: what the read renames or drops is logged through the server's logger.
+      yield* logSettingsFileRead(
+        yield* readRawConfig,
+        (v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),
+        decodePersistedSettings,
+      );
       const file = decodeSettingsFile(yield* readRawConfig, managed);
       if (file.legacy !== undefined) {
         legacyProviders = file.legacy.providers;
@@ -1339,6 +1391,7 @@ const make = Effect.gen(function* () {
       skippedProviderInstances = file.skippedProviderInstances;
       if (file.failure !== undefined) {
         parseFailure = Option.some(Cause.squash(file.failure));
+        yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy
         yield* Effect.logWarning("failed to parse settings.json, using defaults", {
           path: settingsPath,
           issues: Cause.pretty(file.failure),
@@ -1792,6 +1845,7 @@ const make = Effect.gen(function* () {
             withEchoedSecretReferences(current, yield* update(current)),
           ),
         );
+        yield* ForkSettingsWrite.check(current, updated, settingsPath); // Fork: save check
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
         if (vetted._tag === "Locked") {
