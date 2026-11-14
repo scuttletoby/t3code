@@ -206,6 +206,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as DelegateChecks from "../fork/delegateChecks.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -897,6 +898,7 @@ function isTerminalTaskStatus(
 
 function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
   return (
+    DelegateChecks.promptEndsWait(result) || // Fork: a secret request ends a wait
     result.hasPendingQuestion ||
     result.pendingApproval !== null ||
     isTerminalTaskStatus(result.status)
@@ -2479,6 +2481,9 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // Fork: the fork's delegation checks (pacing, slots, a child's own options) at their seats.
+  const delegateChecks = yield* DelegateChecks.make({ resolveTarget, scanWorkspace });
+
   const requestKey = (clientRequestId: string | undefined): Effect.Effect<string> =>
     clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId);
 
@@ -2785,6 +2790,7 @@ const make = Effect.gen(function* () {
       yield* acknowledgeTask(scope, taskId, source);
     }
     if (resultRunIds.length > 0) observe?.("taskResultLookup", resultRecords.turnItems);
+    if (waitTimedOut) return yield* delegateChecks.steerNote(scope, taskId, response); // Fork: a wait a steer ended says so
     return response;
   });
 
@@ -2909,6 +2915,7 @@ const make = Effect.gen(function* () {
       // Its questions and approvals are answered in the environment it runs in.
       hasPendingQuestion: false,
       pendingApproval: null,
+      ...(yield* delegateChecks.remotePrompts(task, status)), // Fork: reported here (fork/remoteTaskPrompts.ts)
       waitTimedOut,
     } satisfies OrchestratorMcpDelegateTaskResult;
   });
@@ -2965,6 +2972,7 @@ const make = Effect.gen(function* () {
     },
     (effect, _scope, _taskId, timeoutMs) =>
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
+    (effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait
   );
 
   const refExists = (cwd: string, revision: string) =>
@@ -3715,7 +3723,8 @@ const make = Effect.gen(function* () {
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
           ...(title === undefined ? {} : { title }),
-          target: { ...input.target, environmentId },
+          ...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child
+          target: yield* delegateChecks.remoteTarget({ ...input.target, environmentId }), // Fork: its own options
         });
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
@@ -3770,6 +3779,16 @@ const make = Effect.gen(function* () {
         parent.thread.interactionMode,
         input.interactionMode,
       );
+      // Fork: seat 1 of the fork's delegation checks (fork/delegateChecks.ts), before the workspace.
+      const { target: pacedTarget, note: usagePacingNote } = yield* delegateChecks.beforeWorkspace({
+        isRetry: isRetryOfAcceptedDelegation,
+        parent,
+        requested: { ...input.target, role: input.role },
+        runtimeMode: input.runtimeMode,
+        isolation: input.isolation, // Fork: placement advises only a worktree child
+        cwd: yield* parentWorkspaceCwd(parent),
+        target,
+      });
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
       const childRepositories = Effect.fn("OrchestratorMcpService.childRepositories")(function* () {
         const repositories = yield* threadLaunch
@@ -3853,6 +3872,13 @@ const make = Effect.gen(function* () {
         };
       }
       const parentNodeId = parentRun.rootNodeId;
+      // Fork: seat 2 of the checks, last before the dispatch (its hold: fork/delegateChecks.ts).
+      const forkHold = yield* delegateChecks.afterWorkspace({
+        isRetry: isRetryOfAcceptedDelegation,
+        callerThreadId: scope.thread.threadId,
+        target: pacedTarget,
+        request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded
+      });
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -3871,7 +3897,7 @@ const make = Effect.gen(function* () {
               parentNodeId,
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
-              modelSelection: target.modelSelection,
+              modelSelection: pacedTarget.modelSelection,
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
@@ -3903,6 +3929,7 @@ const make = Effect.gen(function* () {
           }
           const taskId = taskEvent.event.payload.id;
           const childThreadId = taskEvent.event.payload.childThreadId;
+          if (childThreadId !== null) yield* forkHold.started(childThreadId);
           const childRunEvent = result.storedEvents.find(
             (stored) =>
               stored.event.type === "run.created" && stored.event.threadId === childThreadId,
@@ -3918,12 +3945,15 @@ const make = Effect.gen(function* () {
               runId: childRunEvent.event.payload.id,
             });
           }
-          return yield* input.mode === "wait"
+          // Fork: the dispatch is done; a named child keeps counting until its run shows.
+          yield* forkHold.release;
+          const task = yield* input.mode === "wait"
             ? awaitTask(scope, taskId, key, input.timeoutMs, restore)
             : restore(readTask(scope, taskId, "delegate_task"));
+          return usagePacingNote === undefined ? task : { ...task, usagePacingNote };
         }),
       );
-    }),
+    }, Effect.scoped), // Fork: closes the hold of a call that stops half-way (fork/delegateChecks.ts)
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       return yield* readTask(scope, taskId, "task_status");
@@ -4201,7 +4231,7 @@ const make = Effect.gen(function* () {
               });
               const isRetryOfAcceptedCreation =
                 yield* threadManagement.hasAcceptedReceipt(commandId);
-              const target = isRetryOfAcceptedCreation
+              const resolvedTarget = isRetryOfAcceptedCreation
                 ? undefined
                 : yield* resolveTargetRechecking({
                     parent,
@@ -4209,6 +4239,13 @@ const make = Effect.gen(function* () {
                     providers,
                     cwd,
                   });
+              const { target } = yield* delegateChecks.beforeCreateThread({
+                isRetry: isRetryOfAcceptedCreation,
+                child: { threadId, index, batch: input.threads },
+                parent,
+                requested: request.target,
+                target: resolvedTarget,
+              });
               const runtimeMode = yield* resolveRuntimeMode(
                 parent.thread.runtimeMode,
                 request.runtimeMode,
