@@ -1,6 +1,8 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as WaitWorker from "../waits/WaitWorker.ts";
+import * as PlaytestLayer from "../playtest/PlaytestLayer.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -74,6 +76,7 @@ import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 
 export const layerEventInfrastructure = Layer.mergeAll(
   OrchestrationEventStore.layer,
@@ -325,6 +328,7 @@ const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
+  Layer.provide(SlotGate.layer),
   Layer.provide(
     Layer.mergeAll(
       layerThreadLaunchProvided,
@@ -345,6 +349,7 @@ const layerThreadWorkspaceServiceProvided = ThreadWorkspaceService.layer.pipe(
   ),
 );
 const layerProviderContinuationWorkerProvided = ProviderContinuationService.layer.pipe(
+  Layer.provide(WaitWorker.continuationSlot), // Fork: an idle thread's wake waits for an agent slot
   Layer.provide(Layer.merge(layerThreadManagementProvided, IdAllocator.layer)),
 );
 const layerThreadTitleRegenerationProvided = ThreadTitleRegenerationService.layer.pipe(
@@ -453,7 +458,30 @@ export const layerProduction = Layer.mergeAll(
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(WaitWorker.limitResumeSlot), // Fork: a resume waits for an agent slot
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+  ),
+  // Fork (waits): off by default; the sweep reads and writes nothing until it is switched on.
+  WaitWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerThreadManagementProvided,
+        layerOrchestratorProvided,
+        layerCommandReceiptStoreProvided,
+      ),
+    ),
+  ),
+  // Fork (playtest): reads its file at the first call or sweep (empty unless a session was started).
+  // Its end notices are thread items written through the event sink (they start no agent turn).
+  PlaytestLayer.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerThreadManagementProvided,
+        layerOrchestratorProvided,
+        layerEventSink,
+        IdAllocator.layer,
+      ),
+    ),
   ),
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
