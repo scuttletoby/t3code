@@ -36,6 +36,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
@@ -1143,12 +1144,13 @@ const DEFAULT_EFFECT_LANE_OPTIONS: Record<EffectOutbox.EffectLane, Orchestration
   };
 const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 
-export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
+const runRegisteredDaemon = (options: OrchestrationEffectDaemonOptions) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
       const launches = Option.getOrUndefined(yield* Effect.serviceOption(DelegateLaunches));
       const scope = yield* Effect.scope;
+      const admission = yield* WorkAdmission;
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
       const livenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
@@ -1178,6 +1180,9 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                 yield* restore(hardSemaphore.take(1));
                 const free = config.hardCap - inFlight;
                 inFlight++;
+                // The slot wait starts once the gate admits the claim: a held gate keeps one waiting
+                // claim per slot, not one more per wait.
+                const admitted = yield* Deferred.make<void>();
                 const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
                 yield* restore(
                   worker
@@ -1196,6 +1201,8 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                           : undefined,
                     })
                     .pipe(
+                      (run) =>
+                        admission.admit(Effect.andThen(Deferred.succeed(admitted, undefined), run)),
                       Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
                       Effect.catchCause((cause) =>
                         Effect.logWarning("Orchestration effect worker failed", cause).pipe(
@@ -1215,6 +1222,12 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                       );
                   }),
                   Effect.forkIn(scope),
+                );
+                yield* restore(
+                  Effect.raceFirst(
+                    Deferred.await(admitted),
+                    Deferred.await(slot).pipe(Effect.asVoid),
+                  ),
                 );
                 // After this wait the slot claims other work while the execution keeps its running
                 // row (which blocks its own thread) and settles it later.
@@ -1281,4 +1294,20 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
     }),
   );
 
+/** Registers the outbox with the gate in context and returns the daemon, which admits every claim
+ * through that same gate. Startup registers before activation, so a held boot can check every
+ * consumer before any parked work runs. */
+const prepareDaemonWithOptions = Effect.fn("EffectWorker.prepareDaemon")(function* (
+  options: OrchestrationEffectDaemonOptions = {},
+) {
+  const admission = yield* WorkAdmission;
+  // Held effects stay pending, unclaimed: startup recovery decides what they become.
+  yield* admission.register("outbox");
+  return runRegisteredDaemon(options).pipe(Effect.provideService(WorkAdmission, admission));
+});
+
+export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
+  Effect.flatten(prepareDaemonWithOptions(options));
+
 export const runDaemon = runDaemonWithOptions();
+export const prepareDaemon = prepareDaemonWithOptions();
