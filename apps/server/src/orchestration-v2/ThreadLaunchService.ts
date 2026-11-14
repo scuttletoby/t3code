@@ -78,6 +78,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -357,6 +358,7 @@ const make = Effect.gen(function* () {
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const admission = yield* WorkAdmission;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
@@ -1564,7 +1566,11 @@ const make = Effect.gen(function* () {
         );
       yield* Effect.raceFirst(prepare, interruption);
     });
+    // A preparation still waiting at a held gate when the server stops is not a failure: the
+    // run stays preparing and startup recovery starts it again (WorkAdmission).
+    const admitted = yield* Ref.make(false);
     yield* preparation.pipe(
+      (prepare) => admission.admit(Effect.andThen(Ref.set(admitted, true), prepare)),
       Effect.onError((cause) =>
         Effect.andThen(
           // No run carries this failure, so the next message must not start in the checkout.
@@ -1576,6 +1582,10 @@ const make = Effect.gen(function* () {
             threadId,
             runId,
             Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+          ),
+        ).pipe(
+          Effect.when(
+            Effect.map(Ref.get(admitted), (ran) => ran || !Cause.hasInterruptsOnly(cause)),
           ),
         ),
       ),
@@ -2105,6 +2115,8 @@ const make = Effect.gen(function* () {
         : undefined;
     });
 
+  yield* admission.register("thread-launch");
+  yield* admission.setPreparationResumer(prepareRun);
   return ThreadLaunchService.of({
     launch,
     checkWorktreeBase,
