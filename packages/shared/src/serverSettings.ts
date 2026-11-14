@@ -35,6 +35,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
+import { applyForkSettingsPatch, splitForkSettingsPatch } from "./forkSettingsPatch.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection, readCustomModelEntries } from "./model.ts";
 import {
@@ -434,6 +435,7 @@ export function applyServerSettingsPatch(
   rawPatch: ServerSettingsPatch,
 ): ServerSettings {
   const patch = translateLegacyProjectOverridePatch(current, rawPatch);
+  const [forkPatch, upstreamPatch] = splitForkSettingsPatch(patch); // Fork: forkSettingsPatch.ts
   const selectionPatch = patch.textGenerationModelSelection;
   const {
     migrateModelPreferences,
@@ -443,8 +445,6 @@ export function applyServerSettingsPatch(
     providerModelPreferences,
     automaticGitFetchInterval,
     providerHealthRefreshInterval,
-    // Fork: a Duration is replaced whole; deepMerge would turn it into a plain object.
-    headlessUsageRefreshInterval,
     backgroundActivityProfile,
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
@@ -468,7 +468,7 @@ export function applyServerSettingsPatch(
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
     ...patchForMerge
-  } = patch;
+  } = upstreamPatch;
   let codexMcpToolApprovals = current.codexMcpToolApprovals;
   if (rememberCodexMcpToolApproval !== undefined) {
     const key = codexMcpToolApprovalKey(rememberCodexMcpToolApproval);
@@ -751,7 +751,7 @@ export function applyServerSettingsPatch(
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(providerHealthRefreshInterval !== undefined ? { providerHealthRefreshInterval } : {}),
-    ...(headlessUsageRefreshInterval !== undefined ? { headlessUsageRefreshInterval } : {}),
+    ...applyForkSettingsPatch(current, forkPatch),
   };
   const normalizedBackgroundActivity = normalizeBackgroundActivitySettings(
     nextWithReplacementsBase.backgroundActivity,
