@@ -66,6 +66,8 @@
     "./pullRequestReviewGuide": "./src/pullRequestReviewGuide.ts",
     "./readAloud": "./src/readAloud.ts",
     "./relay": "./src/relay.ts",
+    "./waitFor": "./src/waitFor.ts",
+    "./forkDefaults": "./src/forkDefaults.ts",
     "./relayClient": "./src/relayClient.ts",
     "./remoteAccess": "./src/remoteAccess.ts",
     "./resourceTelemetry": "./src/resourceTelemetry.ts",
