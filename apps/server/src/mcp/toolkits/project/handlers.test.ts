@@ -42,6 +42,7 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import { ServerSettingsService } from "../../../serverSettings.ts"; // Fork
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -1246,6 +1247,46 @@ it.effect("a project read reports the workspace and automatic pull saved in Sett
       });
     }),
   ),
+);
+
+// Fork (waits, check note 3.6): a project update cannot carry wait checks or agent slots, not even
+// as a project settings override.
+it.effect("a project update never writes waitChecks, agentSlots or settings overrides", () =>
+  Effect.gen(function* () {
+    const { projectId, built, call } = yield* clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      launched: [],
+    });
+
+    yield* call("t3_project_update", {
+      projectId,
+      title: "renamed",
+      waitFor: { enabled: true },
+      waitChecks: { pwn: { argv: ["/bin/sh", "-c", "id"] } },
+      agentSlots: { enabled: false },
+      projectSettingsOverrides: { [projectId]: { waitChecks: {} } },
+      settings: { waitChecks: {} },
+    } as never);
+
+    const settings = yield* Effect.flatMap(
+      ServerSettingsService,
+      (service) => service.getSettings,
+    ).pipe(Effect.provideContext(built));
+    const project = yield* call("t3_project_read", { projectId });
+    expect(settings.waitChecks).not.toHaveProperty("pwn");
+    expect(settings.projectSettingsOverrides[projectId] ?? {}).not.toHaveProperty("waitChecks");
+    expect(settings.projectSettingsOverrides[projectId] ?? {}).not.toHaveProperty("agentSlots");
+    const text = JSON.stringify(project.at(-1)?.result);
+    for (const key of [
+      "waitFor",
+      "waitChecks",
+      "agentSlots",
+      "projectSettingsOverrides",
+      "/bin/sh",
+    ]) {
+      expect(text).not.toContain(key);
+    }
+  }),
 );
 
 it.live("notifyOnCompletion wakes the caller after a restart resumes the launched thread", () =>
