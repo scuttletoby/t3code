@@ -36,6 +36,7 @@ import {
   type ScopedSettingsTarget,
   type SettingField,
 } from "./scopedSettings";
+import { scopedSaveFailureArgs, type OnScopedSaveFailed } from "./fork/scopedSaveFailure";
 import { targetsLackingModel } from "./useScopedModelAvailability";
 
 const readSettings = (environmentId: EnvironmentId) =>
@@ -65,7 +66,8 @@ function useRunScopedPlan() {
   return (
     environments: Parameters<typeof writeScopedSettings>[0],
     planner: Parameters<typeof writeScopedSettings>[1],
-    onFailed?: () => void,
+    onFailed?: OnScopedSaveFailed,
+    onSaved?: () => void,
   ) => {
     const plan = planner(environments);
     if (plan.unavailableReason) {
@@ -123,8 +125,11 @@ function useRunScopedPlan() {
       },
       persistClientSettingsPatch,
     ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount }) => {
-      if (failedEnvironments.length === 0) return;
-      onFailed?.();
+      if (failedEnvironments.length === 0) {
+        onSaved?.();
+        return;
+      }
+      onFailed?.(...scopedSaveFailureArgs(failedEnvironments, savedEnvironments));
       toastManager.add({
         type: "error",
         title:
@@ -153,12 +158,17 @@ export function useUpdateScopedSettings() {
   const { scope, environments, deviceOnly, targets, target } = useSettingsScope();
   const run = useRunScopedPlan();
   /**
-   * `onFailed` runs when any target rejects or drops the patch, so a draft can fall back. `source`
+   * `onFailed` runs when any target rejects or drops the patch, so a draft can fall back (with
+   * where it failed and saved, unless nothing was sent); `onSaved` runs once every target has saved it, so a form can close only then. `source`
    * is the target the values come from, when that is not the one shown.
    */
   return (
     patch: ScopedSettingsPatch,
-    options?: { readonly onFailed?: () => void; readonly source?: ScopedSettingsTarget },
+    options?: {
+      readonly onFailed?: OnScopedSaveFailed;
+      readonly onSaved?: () => void;
+      readonly source?: ScopedSettingsTarget;
+    },
   ) => {
     const source = options?.source ?? target;
     const lacking = source && targets.length > 1 ? targetsLackingModel(targets, source, patch) : [];
@@ -185,6 +195,7 @@ export function useUpdateScopedSettings() {
       environments,
       (current) => planScopedSettingsPatch(receivingScope, current, patch, { deviceOnly }, m),
       options?.onFailed,
+      options?.onSaved,
     );
   };
 }
