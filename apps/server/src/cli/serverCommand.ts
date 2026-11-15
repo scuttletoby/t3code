@@ -7,6 +7,7 @@ import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as CliError from "effect/cli/CliError";
 
@@ -16,6 +17,7 @@ import { stopOnLauncherLoss } from "../launcherWatch.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runServer } from "../serverStartup.ts";
 import * as AutomaticPort from "./automaticPort.ts";
+import * as ForkHoldWork from "./forkHoldWork.ts";
 import {
   type CliServerFlags,
   normalizeServerCwdArgument,
@@ -44,10 +46,12 @@ const runServerCommand = Effect.fnUntraced(
       readonly startupPresentation?: ServerConfig.StartupPresentation;
       readonly forceAutoBootstrapProjectFromCwd?: boolean;
       readonly rejectRunningServer?: boolean;
+      readonly holdWork?: boolean;
     },
   ) {
     // First: a supervisor can also stop the server while it is still starting.
     yield* markServerRunning;
+    if (options?.holdWork === true) yield* ForkHoldWork.refuseHoldWork(flags.baseDir);
     const platform = yield* HostProcess.Platform;
     // Before config resolution, which claims a port and creates directories. serverStartup.ts loads
     // the application later, while the login shell runs. Windows has no login shell to wait for, and
@@ -113,20 +117,32 @@ export const startCommand = Command.make("start", { ...sharedServerCommandFlags 
   Command.withHandler((flags) => runServerCommand(flags, { rejectRunningServer: true })),
 );
 
+// Fork (go-live kit): a server that starts no agent work, to try a build on a copy of a T3 home.
+const holdWorkFlag = Flag.Boolean("hold-work").pipe(
+  Flag.withDescription(
+    "Start no agent work, for trying a build on a copy of a T3 home: no turn, launch, scheduled task, wait, usage-limit resume, project pull, linked-environment follow-up, startup analytics ping or T3 Connect tunnel (a copy's stored link is kept, unused). Startup recovery and provider status checks (which start the provider CLIs, no turn) still run. Needs --base-dir; refused on the default home and for the background service.",
+  ),
+  Flag.withDefault(false),
+);
+
 // Serve never bootstraps a project, so it does not offer the flag that asks for one.
 const { autoBootstrapProjectFromCwd: _, ...serveCommandFlags } = sharedServerCommandFlags;
 
-export const serveCommand = Command.make("serve", serveCommandFlags).pipe(
+export const serveCommand = Command.make("serve", {
+  ...serveCommandFlags,
+  holdWork: holdWorkFlag,
+}).pipe(
   Command.withShortDescription("Run T3 Code in this terminal, with no browser."),
   Command.withDescription(
     "Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`.",
   ),
-  Command.withHandler((flags) =>
+  Command.withHandler(({ holdWork, ...flags }) =>
     runServerCommand(
       { ...flags, autoBootstrapProjectFromCwd: Option.none() },
       {
         startupPresentation: "headless",
         forceAutoBootstrapProjectFromCwd: false,
+        ...(holdWork ? { holdWork: true } : {}),
       },
     ),
   ),
