@@ -28,8 +28,10 @@ import type { policyCommand } from "./cli/policy.ts";
 import type { projectCommand } from "./cli/project.ts";
 import type { serveCommand, startCommand } from "./cli/serverCommand.ts";
 import { sharedServerCommandFlags } from "./cli/serverFlags.ts";
+import { forkReportSubcommand } from "./fork/forkCliSubcommands.ts";
 import type { serviceCommand } from "./cli/service.ts";
 import type { servicePreflightCommand } from "./cli/servicePreflight.ts";
+import type { forkReportCommand } from "./cli/forkReport.ts";
 import type { speechWorkerCommand } from "./cli/speechWorker.ts";
 import type { sshHelperCommand } from "./cli/sshHelper.ts";
 import type { themeCommand } from "./cli/theme.ts";
@@ -137,6 +139,7 @@ type LoadedCliSubcommand =
   | typeof speechWorkerCommand
   | typeof sshHelperCommand
   | typeof servicePreflightCommand
+  | typeof forkReportCommand
   | typeof themeCommand
   | typeof traceCommand
   | typeof doctorCommand
@@ -292,6 +295,7 @@ function makeSubcommandEntries(
       unlisted: true,
       load: () => import("./cli/servicePreflight.ts").then((m) => m.servicePreflightCommand),
     },
+    forkReportSubcommand,
     {
       name: "theme",
       description: "Inspect and set environment-wide theme defaults.",
