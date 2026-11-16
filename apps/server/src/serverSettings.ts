@@ -56,12 +56,20 @@ import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import { renameRetiredAutoUpdateKeys } from "./cloud/autoUpdateSettings.ts";
 import {
-  applyServerSettingsPatch,
+  decodeSettingsFileSilently,
+  logSettingsFileRead,
+  prepareSettingsFile,
+} from "./fork/settingsFileRead.ts"; // Fork: load
+import * as ForkPolicy from "./fork/modelPolicyFile.ts"; // Fork: model policy
+import {
   setProjectMcpServer,
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+// Fork: upstream's patch keeping a project's MCP profile a client left out, and the save check.
+import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPatch } from "./fork/serverSettingsPatch.ts";
+import * as ForkSettingsWrite from "./fork/serverSettingsWriteCheck.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -408,7 +416,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
-        Effect.flatMap(update),
+        Effect.flatMap(ForkSettingsWrite.withCheck(update, "test settings")), // Fork: save check
         Effect.flatMap(normalizeServerSettings),
         Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
         Effect.map(resolveTextGenerationProvider),
@@ -487,6 +495,7 @@ const PersistedServerSettings = Schema.Struct({
 // Parse first and decode second, so a managed policy can fill its defaults in between.
 const decodeSettingsFileJsonExit = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
 const decodePersistedServerSettingsExit = Schema.decodeUnknownExit(PersistedServerSettings);
+export const decodePersistedSettings = Schema.decodeUnknownEffect(PersistedServerSettings);
 
 /**
  * The settings on disk with the managed policy laid over them, read without the service: no
@@ -630,11 +639,11 @@ function decodeSettingsFile(
   const parsed = decodeSettingsFileJsonExit(raw);
   const decoded = Exit.isFailure(parsed)
     ? parsed
-    : decodePersistedServerSettingsExit(
-        managed.withDefaults(
-          renameRetiredAutoUpdateKeys(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
-        ),
-      );
+    : decodeSettingsFileSilently(
+        raw,
+        (v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),
+        decodePersistedSettings,
+      ); // Fork: read
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)
     ? decoded.cause
@@ -657,13 +666,15 @@ function decodeSettingsFile(
           sidebarAutoSettleAfterDays: null,
           sidebarAutoSettleOnMerge: false,
           promptSuggestionsEnabled: false,
+          modelPolicy: ForkPolicy.afterLoadFailure(decoded, raw, managed.defaults), // Fork: model policy
         };
   return { settings, legacy: Exit.isSuccess(legacy) ? legacy.value : undefined, failure };
 }
 
 /**
  * Fork: the load's decode of a settings file's text: parse, rename retired keys, fill policy
- * defaults, decode. Pure, so the fork's read-only report (`__fork-report`) decodes as a load does.
+ * defaults, decode. Synchronous; upstream's decodeSettingsFile reads as this does, silently, and
+ * the load logs what it drops through fork/settingsFileRead.ts's Effect form.
  */
 export function decodeSettingsFileText(
   raw: string,
@@ -672,7 +683,7 @@ export function decodeSettingsFileText(
   const parsed = decodeSettingsFileJsonExit(raw);
   return Exit.isFailure(parsed)
     ? parsed
-    : decodePersistedServerSettingsExit(withDefaults(renameRetiredAutoUpdateKeys(parsed.value)));
+    : decodePersistedServerSettingsExit(withDefaults(prepareSettingsFile(parsed.value)));
 }
 
 /** The load's lenient parse of a settings file's text (comments, trailing commas), before decoding. */
@@ -1023,6 +1034,7 @@ const make = Effect.gen(function* () {
   const writeSettingsAtomically = Effect.fnUntraced(
     function* (settings: ServerSettings) {
       const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
+      yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);
       const sparseSettingsJson = yield* encodeServerSettingsJson(
         managed.keepStored === undefined
           ? stripped
@@ -1103,6 +1115,12 @@ const make = Effect.gen(function* () {
     let parseFailure = Option.none<unknown>();
 
     if (yield* readConfigExists) {
+      // Fork: what the read renames or drops is logged through the server's logger.
+      yield* logSettingsFileRead(
+        yield* readRawConfig,
+        (v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),
+        decodePersistedSettings,
+      );
       const file = decodeSettingsFile(yield* readRawConfig, managed);
       if (file.legacy !== undefined) {
         legacyProviders = file.legacy.providers;
@@ -1111,6 +1129,7 @@ const make = Effect.gen(function* () {
       settings = file.settings;
       if (file.failure !== undefined) {
         parseFailure = Option.some(Cause.squash(file.failure));
+        yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy
         yield* Effect.logWarning("failed to parse settings.json, using defaults", {
           path: settingsPath,
           issues: Cause.pretty(file.failure),
@@ -1550,6 +1569,7 @@ const make = Effect.gen(function* () {
             withEchoedSecretReferences(current, yield* update(current)),
           ),
         );
+        yield* ForkSettingsWrite.check(current, updated, settingsPath); // Fork: save check
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
         if (vetted._tag === "Locked") {
