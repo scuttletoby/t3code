@@ -39,6 +39,7 @@ import * as CliState from "../cloud/CliState.ts";
 import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
+import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import { formatReachabilityFailure, PUBLICATION_WAIT } from "../cloud/ConnectReachability.ts";
 import { filterRelayResponse } from "../cloud/relayResponse.ts";
 import {
@@ -497,6 +498,10 @@ export const disconnectCloud = Effect.fn("cloud.cli.disconnect")(function* (opti
   readonly baseDir: Option.Option<string>;
   readonly clearAuthorization: boolean;
 }) {
+  // Fork: a held copy shares the live server's environment id; refuse before the relay delete.
+  yield* HoldWorkConnect.refuseCliUnlinkWhileHeld(
+    (yield* ServerConfig.ServerConfig).serverRuntimeStatePath,
+  );
   yield* CliState.setCliDesiredCloudLink(false);
   // Drop any open host request first, under its lock, so the server cannot
   // activate it after the live unlink below.
