@@ -217,6 +217,7 @@ import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as HostEnrollment from "./cloud/HostEnrollment.ts";
+import * as HoldWorkConnect from "./cloud/holdWorkConnect.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
 import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
@@ -763,7 +764,8 @@ const layerServerRestart = Layer.effect(
 );
 
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
-  AgentAwarenessRelay.layer,
+  // Fork: a held server (`serve --hold-work`) publishes no agent activity.
+  HoldWorkConnect.agentActivityLayer(AgentAwarenessRelay.layer),
   ProviderHostPathWatcher.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver)),
   HeldHooksWaker.layer,
   layerThreadSettlementWorker,
@@ -1407,7 +1409,10 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
+      // Fork: a held server (`serve --hold-work`) starts, registers and releases no tunnel.
+      Layer.provide(
+        HoldWorkConnect.layer(CloudLink.layer).pipe(Layer.provideMerge(ConnectReachability.layer)),
+      ),
       Layer.provideMerge(layerRuntimeServices),
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
