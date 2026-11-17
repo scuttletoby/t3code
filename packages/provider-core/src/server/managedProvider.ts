@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 import * as Tracer from "effect/Tracer";
 
+import { makeProbeRecovery } from "./forkProbeRecovery.ts";
 import * as ProviderHost from "./ProviderHost.ts";
 import {
   applyUsageLimitsUpdate,
@@ -155,6 +156,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     checked: false,
     published: true,
   });
+  const recovery = yield* makeProbeRecovery(snapshotStateRef);
   const settingsRef = yield* Ref.make(initialSettings);
   const recheckPendingRef = yield* Ref.make(false);
   const refreshIntervalChanges = yield* Queue.sliding<void>(1);
@@ -327,6 +329,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     // A probe without usage must not erase a report published while its I/O was in flight.
     const usageBeforeProbe = (yield* Ref.get(snapshotStateRef)).snapshot.usageLimits;
     const probedSnapshot = yield* input.checkProvider.pipe(
+      Effect.flatMap(recovery.record),
       Effect.provideService(DeferringFailedCheck, options?.deferFailure === true),
     );
     // One failed periodic check over a ready provider is often transient; recheck before showing it.
@@ -656,17 +659,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* usageRefreshSemaphore.withPermits(1)(applyUsageLimitsProbe(usageRead));
   });
 
+  // A disabled instance has nothing to probe; a periodic check would only
+  // republish a snapshot that differs in checkedAt.
+  const checksOnInterval = recovery.checks(intervalUsageRead, needsProviderRefresh);
+
   const shouldRefreshOnInterval = Effect.gen(function* () {
-    const state = yield* Ref.get(snapshotStateRef);
-    // A disabled instance has nothing to probe; a periodic check would only
-    // republish a snapshot that differs in checkedAt.
-    if (
-      !state.snapshot.enabled ||
-      (!intervalUsageRead(state.snapshot) && !needsProviderRefresh(state.snapshot))
-    ) {
-      return false;
-    }
-    const instanceId = state.snapshot.instanceId;
+    if (!(yield* checksOnInterval)) return false;
+    const instanceId = (yield* Ref.get(snapshotStateRef)).snapshot.instanceId;
     const [genericDemand, instanceDemand] = yield* Effect.all([
       host.shouldRunBackgroundWork({ type: "provider-status" }),
       host.shouldRunBackgroundWork({ type: "provider-status", instanceId }),
@@ -766,6 +765,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     resolveMaintenance: input.resolveMaintenance,
     getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
     isAwaitingFirstCheck: Ref.get(snapshotStateRef).pipe(Effect.map((state) => !state.checked)),
+    checksOnInterval,
+    retryTimedOutCheck: recovery.retry(refreshSemaphore, refreshOnInterval(false)),
     refresh: Ref.get(snapshotStateRef).pipe(
       // Resolving can contact the vendor or spawn its CLI, which a disabled instance must not do.
       Effect.flatMap(({ snapshot }) =>
