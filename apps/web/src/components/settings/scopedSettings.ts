@@ -17,8 +17,9 @@ import {
 } from "@t3tools/contracts";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+// Fork: a reset sends the clear value for a kept fork key, which the server keeps when left out.
+import { clearProjectSettingsOverridesWithForkKeys } from "@t3tools/shared/forkSettingsPatch";
 import {
-  clearProjectSettingsOverrides,
   resolveProjectSettings,
   resolveWorktreeCleanup,
   type ProjectSettingSource,
@@ -376,8 +377,8 @@ export function planScopedSettingsPatch(
                   delete next[key];
                   continue;
                 }
-                // Fork: a project's check map replaces the environment's whole, so a removed check stays removed.
-                if (key === "waitChecks") {
+                // Fork: these project values replace the environment's whole (forkSettings.ts).
+                if (["waitChecks", "reviewRules", "handoff", "playtest"].includes(key)) {
                   next[key] = value;
                   continue;
                 }
@@ -479,7 +480,7 @@ function clearProjectOverrideField(
 ): ProjectSettingsOverrides | null {
   const current = settings.projectSettingsOverrides[projectId];
   if (field === undefined || current === undefined) {
-    return clearProjectSettingsOverrides(settings, projectId, keys);
+    return clearProjectSettingsOverridesWithForkKeys(settings, projectId, keys);
   }
   const names = typeof field === "string" ? [field] : field;
   const next: Record<string, unknown> = { ...current };
