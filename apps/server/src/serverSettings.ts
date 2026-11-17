@@ -55,6 +55,7 @@ import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import { renameRetiredAutoUpdateKeys } from "./cloud/autoUpdateSettings.ts";
+import { prepareSettingsFile } from "./fork/settingsFileRead.ts"; // Fork: renames, bad intervals
 import {
   decodeSettingsFileSilently,
   logSettingsFileRead,
