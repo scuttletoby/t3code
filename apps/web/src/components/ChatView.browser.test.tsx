@@ -183,6 +183,8 @@ it.each(["image only", "text with an image"] as const)(
         new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
       );
     await expect.element(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+    // Fork: the tile shows while the image still compresses, and that Enter sends nothing.
+    await expect.element(page.getByRole("button", { name: "Preview shot.png" })).toBeEnabled();
     if (kind === "text with an image") await insertText("Describe this");
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
