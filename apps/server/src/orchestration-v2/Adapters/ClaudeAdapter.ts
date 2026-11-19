@@ -255,6 +255,8 @@ import { NativeTelemetryClient } from "../../resourceTelemetry/NativeTelemetryCl
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as ClaudeMcpProfile from "../../fork/claudeMcpProfile.ts";
+import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -322,6 +324,10 @@ import {
   makeSubagentConversationArtifacts,
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
+import * as BackgroundWait from "../../fork/backgroundWait.ts"; // Fork: background wait (F7)
+import * as Downgrade from "../../fork/claudeModelDowngrade.ts"; // Fork: no model downgrade
+import * as Overload from "../../fork/claudeOverloadRetry.ts"; // Fork: continue after a 529
+import * as DelegatedCacheTtl from "../../fork/delegatedCacheTtl.ts"; // Fork: remote delegates' cache TTL
 
 import {
   CLAUDE_DEFAULT_INSTANCE_ID,
@@ -2069,6 +2075,7 @@ export const makeClaudeQueryRunner = (
               }
             : {}),
           [PortScanner.AGENT_THREAD_ENV]: input.threadId,
+          ...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads
           [LISTENER_OWNER_ENV]: listenerOwner(input.providerSessionId),
           CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1",
           // Claude keys task lists by session, so /clear would start an empty one.
@@ -3136,6 +3143,7 @@ export function makeClaudeQueryOptions(input: {
   readonly agentFeedback?: AgentFeedbackMode;
   /** The thread's T3 MCP session holds the `preview` capability. */
   readonly browserToolsAvailable?: boolean;
+  readonly mcpProfileOptions?: ClaudeMcpProfile.ClaudeMcpProfilePlan["options"];
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly homeWidgetsAvailable?: boolean;
@@ -3302,6 +3310,7 @@ export function makeClaudeQueryOptions(input: {
       ? { pathToClaudeCodeExecutable: input.settings.binaryPath }
       : {}),
     ...(environment === undefined ? {} : { env: environment }),
+    ...input.mcpProfileOptions,
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
     systemPrompt: {
       type: "preset" as const,
@@ -3330,6 +3339,7 @@ export function makeClaudeQueryOptions(input: {
     ...(deviceInstructions || browserInstructions || input.onStop !== undefined
       ? {
           hooks: {
+            ...input.mcpProfileOptions?.hooks,
             ...(deviceInstructions || browserInstructions
               ? {
                   SubagentStart: [
@@ -3357,6 +3367,7 @@ export function makeClaudeQueryOptions(input: {
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
+  Downgrade.turnFallbackOff(options); // Fork: no model downgrade
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
     ...(input.workspace?.extraRoots ?? []),
@@ -4822,6 +4833,7 @@ export function claudeEffectiveQueryPolicyKey(
     mcpServers: mcpOverrides.mcpServers,
     // Skill switches load at process start, so a change reopens the query.
     sdkSettings: mcpOverrides.sdkSettings,
+    mcpProfile: ClaudeMcpProfile.planKeyFor(mcpOverrides),
   });
 }
 
@@ -7319,6 +7331,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   // `onElicitation` shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const mcpProfiles = yield* ClaudeMcpProfile.makeClaudeMcpProfiles;
+  const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
@@ -8882,6 +8896,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           yield* endSubagentCallsOfClosedQuery(liveQuery.nativeThreadId, "interrupted");
           yield* Deferred.succeed(liveQuery.closed, undefined);
         });
+        const downgrades = yield* Downgrade.make(() => modelCatalog, failStalledTurn, activeTurn); // Fork: no model downgrade
 
         const rememberProviderThread =
           /* Provider events include streaming deltas; avoid a span for each update. */
@@ -12453,6 +12468,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           };
           readonly promptDropped?: boolean;
         }) {
+          requested = downgrades.settle(requested); // Fork: no model downgrade
           // A turn stopped by the retry budget settles as failed with the retry's error.
           const retryBudgetFailure = requested.context.retryBudgetFailure;
           const input =
@@ -13756,6 +13772,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             });
             rosterChanged = true;
           } else if (message.type === "system" && message.subtype === "task_notification") {
+            yield* BackgroundWait.remember(input.nativeThreadId, message); // Fork: background wait (F7)
             yield* endClaudeMonitorTasks((taskId) => taskId === message.task_id);
             yield* Ref.update(toolUseIdsByTaskId, (current) => {
               if (!current.has(message.task_id)) return current;
@@ -14684,6 +14701,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
           }
 
+          yield* downgrades.observe(context, liveQuery, message, input.replayed); // Fork: no model downgrade
           if (message.type === "result") {
             context.resumableEntryUuid = null;
           } else if (
@@ -14937,11 +14955,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             (message.subtype === "model_refusal_fallback" ||
               (message.subtype === "informational" && message.level !== "info"))
           ) {
+            // prettier-ignore
             const switched =
               input.replayed === true
                 ? undefined
                 : message.subtype === "model_refusal_fallback"
                   ? message.scope === "local"
+                    || !Downgrade.followsRefusalFallback // Fork: no model downgrade
                     ? undefined
                     : { from: message.original_model, to: message.fallback_model }
                   : Option.match(decodeClaudeModelRestriction(message), {
@@ -14958,6 +14978,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const to = slug(switched.to);
               const selection = context.input.modelSelection;
               if (from && to && from !== to && from === slug(liveQuery.selection.apiModelId)) {
+                if (yield* downgrades.refuses(context, liveQuery, from, to, serverSettings)) return; // Fork: no model downgrade
                 // The CLI switched but kept its effort and settings: the next turn applies the thread's.
                 liveQuery.selection = {
                   ...compileClaudeModelSelection(
@@ -16083,10 +16104,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
         });
 
+        const overloadTurns = { activeTurn, queryContext, interruptedTurns, random }; // Fork: continue after a 529
+        const overloadSegments = { absorbHeldResult, cutOffStreamedText, resultLedgerUsage }; // Fork: continue after a 529
+        const overloads = yield* Overload.make(overloadTurns, overloadSegments, sdkMessageLock); // Fork: continue after a 529
         const routeSdkMessage = Effect.fnUntraced(function* (input: {
           readonly query: ClaudeAgentSdkQuerySession;
           readonly message: SDKMessage;
         }) {
+          input = { ...input, message: yield* overloads.hold(input) }; // Fork: continue after a 529
           if (input.message.type !== "system" || input.message.subtype !== "task_started") {
             for (const message of yield* takeReleasableSubagentFrames(input.message)) {
               yield* handleSdkMessageFrame({ query: input.query, message, replayed: true });
@@ -16476,6 +16501,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
 
           if (toolName === "AskUserQuestion") {
+            const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions
+            if (kept !== null) return kept; // Fork: role-thread questions
             const questions = claudeUserInputQuestions(nativeToolInput);
             const artifacts = yield* buildApprovalRequestArtifacts({
               context,
@@ -17202,6 +17229,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const environmentKey = ProviderAdapter.runtimePolicyEnvironmentKey(
             turnInput.runtimePolicy,
           );
+          // Fork: a profile that cannot apply refuses here, before the live process is replaced.
+          const mcpProfile = yield* mcpProfiles(turnInput.appThread, mcpOverrides);
+          const checkMcpProfile = ClaudeMcpProfile.checkClaudeSession(mcpProfile, mcpOverrides);
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             { ...mcpOverrides, environmentKey },
@@ -17522,6 +17552,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,
             ),
+            mcpProfileOptions: mcpProfile.options,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
@@ -17537,6 +17568,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
           });
+          yield* DelegatedCacheTtl.follow(queryOptions, turnInput, resolveSubagentPromptCacheTtl); // Fork: remote delegates' cache TTL
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
               environment: adapterOptions.environment,
@@ -17588,6 +17620,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ? openQueryRuntime
               : adapterOptions.installationGate.execute(adapterOptions.instanceId, openQueryRuntime)
           ).pipe(
+            Effect.tap(({ querySession }) => checkMcpProfile(querySession)),
             Effect.onError(() =>
               closedExistingNativeThreadId === nativeThreadId
                 ? Effect.gen(function* () {
