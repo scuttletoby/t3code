@@ -49,6 +49,7 @@ import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as RemoteReplyRead from "../fork/remoteReplyRead.ts"; // Fork: replies across versions
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -650,6 +651,8 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.asVoid);
 
+  const replyForwarding = RemoteReplyRead.replyReads(forwarding); // Fork: lastReply reads with it
+
   /**
    * Stops the task there. A follow-up whose run there is still queued shares the thread with
    * other runs, so only that run is cancelled, as is one too old to be listed that is not the
@@ -705,6 +708,7 @@ const make = Effect.gen(function* () {
     failed = false,
     probeSuccess = true,
   ) {
+    const forwarding = replyForwarding; // Fork: a reply there on another version is still read.
     let reply: OrchestratorMcpThreadTimelineItem | undefined;
     let error: OrchestratorMcpThreadTimelineItem | undefined;
     // Linked peers read newest first without a cursor, so this scan runs forward. It starts
