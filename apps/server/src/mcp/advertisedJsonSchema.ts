@@ -1,6 +1,7 @@
 import * as Predicate from "effect/Predicate";
 import * as SchemaAST from "effect/SchemaAST";
 import { Tool } from "effect/ai";
+import { withoutMachineOnlyFields } from "../fork/advertisedMachineFields.ts"; // Fork: MCP profile carry
 
 declare module "effect/Schema" {
   namespace Annotations {
@@ -124,6 +125,7 @@ const compact = (
           )
         : compact(value, false);
   }
+  result = withoutMachineOnlyFields(result); // Fork: a field only a linked machine sets
   if (Array.isArray(result.anyOf)) {
     const branches = result.anyOf
       .flatMap((branch) => (isBareAnyOf(branch) ? branch.anyOf : [branch]))
