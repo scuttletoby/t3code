@@ -130,6 +130,7 @@ import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS } from "@t3tools/shared/turnFoldReplies";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
+import * as ForkHandoffShell from "../fork/handoff/handoffShell.ts"; // Fork: quiet handoff runs
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
   JAVASCRIPT_TRIM_WHITESPACE,
@@ -2437,6 +2438,7 @@ export function threadShellFromProjection(
           item.type === "run_interrupt_request" &&
           item.status !== "cancelled",
       ),
+    ...ForkHandoffShell.quietHandoffShellMark(projection, latestRun), // Fork: reads as stopped
     latestRunBackgroundWake:
       latestRun != null && isBackgroundWakeRunForShell(latestRun, projection),
     latestRunQuiet: latestRun != null && isQuietRunForShell(latestRun, projection),
@@ -11817,6 +11819,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               presented.requested_at AS latest_run_requested_at,
               json_extract(presented.payload_json, '$.startedAt') AS latest_run_started_at,
               presented.completed_at AS latest_run_completed_at,
+              ${ForkHandoffShell.quietHandoffRunOrSql(sql, "presented")}
               EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_turn_items stop_request
                   INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
