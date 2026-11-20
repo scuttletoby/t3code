@@ -564,7 +564,6 @@ export interface ThreadManagementServiceShape {
       | "projectId"
       | "unsettledOnly"
       | "activityCandidatesOnly"
-      | "activeRunOnly"
       | "worktreePath"
       | "threadIds"
       | "groupId"
