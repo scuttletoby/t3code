@@ -874,6 +874,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ),
 ).pipe(
+  Layer.provide(ForkLayers.handoffThreadsSkipIdleCompaction), // Fork: one owner (fork/handoff)
   Layer.provideMerge(layerOrchestrationApplication),
   // One hub, which the feeders above and the workflow store inside the runtime publish to.
   Layer.provideMerge(MilestoneHub.layer),
