@@ -696,11 +696,6 @@ export interface ShellSnapshotOptions {
   /** Includes queued and silent runs. Check activityRunStatus on the resulting shells. */
   readonly activityCandidatesOnly?: boolean;
   /**
-   * Fork: only threads with an active run, settled or not (settling does not stop a run). The
-   * agent slot gate counts these.
-   */
-  readonly activeRunOnly?: boolean;
-  /**
    * Only the threads sharing this thread's `lineage.rootThreadId`: the root, its forks, and their
    * subagent trees. The thread may be deleted: forks keep a deleted source's root.
    */
@@ -11800,7 +11795,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         projectId,
         unsettledOnly = false,
         activityCandidatesOnly = false,
-        activeRunOnly = false,
         familyOf,
         worktreePath,
         threadIds,
@@ -12002,7 +11996,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               unsettledOnly
                 ? sql` AND ${indexedField("$.settledAt")} IS NULL AND ${indexedField("$.settledOverride")} IS NOT 'settled'`
                 : sql``
-            }${activeRunOnly ? sql` AND active.run_id IS NOT NULL` : sql``}${
+            }${
               familyOf === undefined
                 ? sql``
                 : sql` AND CASE WHEN json_valid(t.payload_json)
