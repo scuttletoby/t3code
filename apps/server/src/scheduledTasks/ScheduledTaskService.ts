@@ -56,6 +56,8 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { makeScheduledRunSlots } from "../fork/agentSlotRoutes.ts"; // Fork: agent slots
+import * as ModelPolicyBackstop from "../fork/modelPolicyBackstop.ts"; // Fork: model policy backstop
 import {
   OrchestratorDispatchError,
   OrchestratorThreadMovedError,
@@ -409,6 +411,8 @@ function errorMessage(error: unknown): string {
 
 function dispatchErrorMessage(cause: Cause.Cause<unknown>): string {
   const failure = Cause.squash(cause);
+  const refused = ModelPolicyBackstop.refusalText(failure); // Fork: a policy refusal keeps its text
+  if (refused !== undefined) return refused; // Fork: a policy refusal keeps its text
   // Direct orchestration refusals are user-facing; nested defects can contain private data.
   if (isOrchestratorDispatchError(failure) && typeof failure.cause === "string") {
     return userFacingDispatchErrorMessage(failure.cause) ?? errorMessage(failure);
@@ -531,6 +535,7 @@ export const layer = Layer.effect(
     const mac = yield* Mac.Mac;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const runSlots = yield* makeScheduledRunSlots(WebhookDeliverySkipped); // Fork: agent slots
     const serviceScope = yield* Effect.scope;
     const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
     const secretRequests = yield* SecretRequests.SecretRequests;
@@ -1288,6 +1293,8 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        const agentSlot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots
+        if (agentSlot.skipped !== null) return agentSlot.skipped; // Fork: a skipped run is recorded
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1398,6 +1405,7 @@ export const layer = Layer.effect(
         const lastRunError = runSucceeded ? null : dispatchErrorMessage(result.cause);
         const threadId = runSucceeded ? result.value : null;
         const moved = result._tag === "Failure" && threadMovedAway(result.cause);
+        yield* agentSlot.end(threadId); // Fork: the slot names the run's thread
         // One transaction, so an edit cannot land between reading the schedule and
         // writing the next run computed from it. The origin is read first: it reads
         // files, and the transaction holds SQLite's writer lock.
@@ -1474,6 +1482,7 @@ export const layer = Layer.effect(
         Effect.onError((cause) =>
           releaseStuckRun(task, startedAtIso, errorMessage(cause), webhook?.deliveryId),
         ),
+        Effect.ensuring(runSlots.ended(task.id)), // Fork: a failed run frees its slot
       );
 
       // Reserve and release as one bracket so an interrupt cannot leave the task marked busy.
@@ -1928,6 +1937,7 @@ export const layer = Layer.effect(
         runCount: existingTask?.runCount ?? 0,
         ...(gateScript == null ? {} : { gateScript }),
       };
+      yield* runSlots.saving(task, existingTask); // Fork: the saving thread's MCP profile
       yield* saveTask(
         task,
         input.requireExisting === true,
@@ -2858,6 +2868,7 @@ export const layer = Layer.effect(
           yield* observe("accepted");
           const permit = yield* webhookPermit(task.id);
           yield* runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
+            runSlots.directDelivery(deliveryId, request, pendingWebhooks.invalidate), // Fork: a waiting direct delivery is stored
             permit.withPermits(1),
             Effect.ensuring(release),
             // A relay-delivered webhook is traced to the relay; the run it starts is local work
@@ -2950,6 +2961,7 @@ export const layer = Layer.effect(
                   "The pending webhook payload could not be prepared.",
                 );
                 yield* releaseFailedDelivery(entry.delivery_id);
+                yield* runSlots.leaveStored(entry.delivery_id); // Fork: a delivery removed before its run leaves its place in line
                 yield* remove;
                 continue;
               }
@@ -2957,11 +2969,13 @@ export const layer = Layer.effect(
               if (rendered.prompt.trim().length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
                 yield* markDeliveryFailed(entry.delivery_id, PROMPT_TOO_LONG);
                 yield* releaseFailedDelivery(entry.delivery_id);
+                yield* runSlots.leaveStored(entry.delivery_id); // Fork: a delivery removed before its run leaves its place in line
               } else {
                 if (taskJson !== null)
                   yield* sql`UPDATE scheduled_task_webhook_pending SET task_json = ${taskJson} WHERE delivery_id = ${entry.delivery_id}`;
                 yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(rendered.prompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)} WHERE delivery_id = ${entry.delivery_id}`;
                 if (!(yield* runWebhookDelivery(task, entry.delivery_id, rendered.prompt))) return;
+                if (yield* runSlots.keepStored(taskId, entry.delivery_id)) continue; // Fork: a delivery saved while it waited runs again on the task as saved
               }
               yield* remove;
             }
