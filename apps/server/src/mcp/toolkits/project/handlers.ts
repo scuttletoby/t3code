@@ -45,6 +45,10 @@ import {
   resolveProjectSettings,
 } from "@t3tools/shared/projectSettings";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
+import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
+import * as ModelPolicyCheck from "../../../fork/modelPolicyCheck.ts"; // Fork: model policy
+import { launchGate } from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots, linked pacing
+import * as PlacedWorktree from "../../../fork/placedWorktree.ts"; // Fork: placement P7
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import {
   providerOptionDescriptors,
@@ -401,6 +405,7 @@ const launchesThread = McpToolAccess.startsThreads(
               ),
             )).projectId
           : yield* resolveProjectId(context, input.projectId);
+      yield* LaunchMcpProfile.checkLaunchMcpProfile(caller, { threadId, projectId }); // Fork: MCP profile launch
       // A retry of an accepted launch replays it: it keeps the model it started
       // with and skips the checks only a new launch needs, which the project
       // may no longer pass, such as a base branch deleted since.
@@ -578,6 +583,7 @@ const launchesThread = McpToolAccess.startsThreads(
               startFromOrigin: projectSettings.newWorktreesStartFromOrigin,
             }
           : requestedStrategy;
+      yield* PlacedWorktree.fetchPinnedBase({ projectId, strategy, input, replaying }); // Fork: placement P7
       // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
       if (!replaying && strategy?.type === "worktree")
         yield* ThreadLaunch.ThreadLaunchService.pipe(
@@ -634,6 +640,8 @@ const launchesThread = McpToolAccess.startsThreads(
           )?.supportedRuntimeModes,
         });
       }
+      yield* ModelPolicyCheck.checkLaunch(caller, modelSelection, input, replaying); // Fork: model policy
+      const forkLaunch = { projectId, runtimeMode: startedRuntimeMode, attachments }; // Fork: account order
       const result = yield* ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -643,6 +651,7 @@ const launchesThread = McpToolAccess.startsThreads(
         ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
         ...(input.generateTitle === true ? {} : { titleRenamed: true }),
         modelSelection,
+        ...(yield* launchGate(caller, threadId, modelSelection, replaying, input, forkLaunch)), // Fork: agent slots, linked pacing, account order
         runtimeMode: startedRuntimeMode,
         interactionMode,
         // A worker gets its caller's tools as they are now; later changes stay with the caller.
