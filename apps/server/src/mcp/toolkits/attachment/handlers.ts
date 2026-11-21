@@ -6,6 +6,7 @@ import * as Hex from "effect/encoding/Hex";
 import type { Tool } from "effect/ai";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
 import * as PendingUploadOwners from "../../../assets/PendingUploadOwners.ts";
+import * as AgentSlotRoutes from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
@@ -140,6 +141,7 @@ export const layer = McpToolAccess.toLayer(
               projection.thread.id,
               input,
             );
+            yield* AgentSlotRoutes.checkSendSlot(caller?.id, projection.thread.id); // Fork: agent slots
             const result = yield* sendToThread({
               retryable: input.clientRequestId !== undefined,
               projectId: projection.thread.projectId,
