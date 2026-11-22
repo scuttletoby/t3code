@@ -75,6 +75,7 @@ const admitLink = Effect.gen(function* () {
         schedule: Schedule.spaced(ACCESS_RECHECK_INTERVAL),
         until: (current) => current._tag === "None",
       }),
+      Effect.catchDefect(() => Effect.void), // Fork: a store failure ends the stream cleanly
     ),
   };
 });
