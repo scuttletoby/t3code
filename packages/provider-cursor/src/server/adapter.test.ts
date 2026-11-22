@@ -1416,6 +1416,10 @@ describe("CursorAdapter", () => {
           tasks: ["7", "8"],
           sessionScoped: false,
         });
+        // Fork: later shell updates re-send this snapshot, so it must not say busy.
+        const settled = harness.eventsOf("provider_thread.updated").at(-1);
+        assert.ok(settled);
+        assert.equal(settled.providerThread.status, "idle");
         assert.isTrue(yield* harness.session.hasPendingBackgroundWork!);
 
         const providerThread = thread.currentProviderThread();
