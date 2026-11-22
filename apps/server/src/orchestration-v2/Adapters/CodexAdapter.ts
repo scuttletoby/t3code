@@ -141,6 +141,7 @@ import {
   resolveAttachmentPath,
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
+import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
@@ -2344,6 +2345,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     watchCommandStops: portDiscovery.watchAgentCommandStops,
     ...hooks,
     ...(viewedIdlePolicy ? { viewedIdlePolicy } : {}),
+    ...(yield* CodexMcpProfile.profiledClientFactory(clientFactory)), // Fork: MCP profiles
   });
 }, Effect.provide(CodexSampleUsage.layer));
 
