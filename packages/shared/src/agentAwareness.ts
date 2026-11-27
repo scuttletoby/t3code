@@ -115,6 +115,7 @@ export function projectThreadAwarenessV2(
     return null;
   }
   if (phase === "completed" && thread.latestRunStopRequested === true) return null;
+  if (phase === "failed" && thread.latestRunStopRequested === true) return null; // Fork: a quiet handoff write turn (fork/handoff)
   // Like a local subagent's, a linked environment's task outcome reaches the user through its parent.
   if (thread.delegatedFrom != null && (phase === "completed" || phase === "failed")) {
     return null;
