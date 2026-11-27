@@ -448,6 +448,7 @@ export function startThreadNotifications(
         sideChat ? { ...thread, pendingGuestMessageCount: 0 } : thread,
       );
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
+      if (status === "failed" && rawThread.latestRunStopRequested === true) status = "ready"; // Fork: a quiet handoff write turn (fork/handoff)
       // A side chat's requests notify through its parent.
       const needsAttention =
         status === "failed" ||
