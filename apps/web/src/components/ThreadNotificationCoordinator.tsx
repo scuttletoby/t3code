@@ -415,6 +415,7 @@ export function startThreadNotifications(
       const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
       let status = resolveThreadListStatus(thread);
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
+      if (status === "failed" && rawThread.latestRunStopRequested === true) status = "ready"; // Fork: a quiet handoff write turn (fork/handoff)
       // A side chat's requests notify through its parent.
       const needsAttention =
         status === "failed" ||
