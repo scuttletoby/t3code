@@ -99,6 +99,29 @@ export function noEffortWarning(input: {
 }
 
 /**
+ * The selections the next turn sends, built as the send builds them (`multipleModelSelections` in
+ * ChatComposer's send context): only a draft thread sends its fan-out, and the fan-out's entry for
+ * the composer's instance and model is the composer's selection now, not the one stored when the
+ * fan-out was made. Anywhere else the turn sends the composer's selection alone.
+ */
+export function nextTurnSelections(input: {
+  /** The composer's selection now (instance, model and the options it dispatches). */
+  readonly selection: ModelSelection;
+  /** The route's stored fan-out, or `null` when there is none. */
+  readonly fanout: ReadonlyArray<ModelSelection> | null;
+  /** Whether the thread is a draft, the only place the send reads the fan-out. */
+  readonly draft: boolean;
+}): ReadonlyArray<ModelSelection> {
+  const { selection, fanout } = input;
+  if (!input.draft || fanout === null) return [selection];
+  return fanout.map((entry) =>
+    entry.instanceId === selection.instanceId && entry.model === selection.model
+      ? selection
+      : entry,
+  );
+}
+
+/**
  * What a new draft thread sends while the user picked nothing for it: the project's default
  * model, or the fallback model while the default's usage limit is reached. The same functions,
  * composed as ChatView composes them for the draft (`draftModelResolution`,
