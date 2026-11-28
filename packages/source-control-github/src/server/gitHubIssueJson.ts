@@ -46,6 +46,8 @@ function toActor(raw: Actor | null | undefined): IssueActor | null {
         login,
         name: trimmed(raw != null && "name" in raw ? raw.name : null),
         avatarUrl: trimmed(raw?.avatarUrl),
+        // Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).
+        ...(raw != null && "__typename" in raw && raw.__typename === "Bot" ? { isBot: true } : {}),
       };
 }
 
