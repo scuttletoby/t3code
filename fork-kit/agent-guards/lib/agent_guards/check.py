@@ -151,7 +151,9 @@ def speed_cases(tmp, sid, bash):
         out.append(('poll-loop-guard', 'PreToolUse', 'a sleep loop on CI', bash(loop), 'refused', None))
     out.append(('poll-loop-guard', 'PreToolUse', 'the same in the background',
                 dict(bash(loop), tool_input={'command': loop, 'run_in_background': True}), 'passed', None))
-    own = f'/tmp/claude-{os.getuid()}/agent-guards-check/{sid}/tasks/job.output'   # its background job's output
+    tasks = os.path.join(tmp, f'claude-{os.getuid()}', 'agent-guards-check', sid, 'tasks')
+    os.makedirs(tasks)      # the guard wants the folder there now; run() names tmp as its CLAUDE_CODE_TMPDIR
+    own = os.path.join(tasks, 'job.output')   # its background job's output
     out.append(('poll-loop-guard', 'PreToolUse', 'a wait on its own background job',
                 bash(f'until [ -s {own} ]; do sleep {poll["maxSleepSeconds"] + 1}; done'), 'passed', None))
     kill = 'pkill -f agent-guards-self-check'
@@ -244,6 +246,8 @@ def run(settings, source, say=print):
                     say(f'MISSING {hook} ({event}{", " + tool if tool else ""}): not wired in {source}')
                 continue
             env = dict(os.environ, HOME=home) if hook not in READ_ONLY else dict(os.environ)
+            if hook == 'poll-loop-guard':   # its own-job case waits on a task file under tmp (speed_cases)
+                env['CLAUDE_CODE_TMPDIR'] = tmp
             if how:
                 env.update(AG_EVENT=json.dumps(ev), AG_HOOK=cmd)
                 r = _run(cmd, ev, tmp, env=env, argv=[fake, '-c', scripts[how]])
