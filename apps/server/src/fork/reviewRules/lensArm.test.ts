@@ -260,6 +260,15 @@ describe("lens_arm arms only a head the gate passes", () => {
     }
   });
 
+  it("gateRounds reads the head lower-case, as the gate does (review r1)", () => {
+    const review = { ...basic, override_authors: ["owner"] };
+    const posts = [
+      post("code", A, "state: fine\nblocker: none\nmajor: x"),
+      personOverride(A, "owner"),
+    ];
+    assert.deepStrictEqual(gateRounds(review, posts, A.toUpperCase()).problems, []);
+  });
+
   it("from round 3 the approach lens is required: an override cannot stand in for it", () => {
     const posts = [post("code", C), post("code r2", B), quick(A, "yes")];
     refusedWith(

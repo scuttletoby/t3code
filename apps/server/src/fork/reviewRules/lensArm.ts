@@ -150,6 +150,7 @@ export function gateRounds(
   changeOf?: (sha: string) => string,
   overridePrefix?: string,
 ): Rounds {
+  const headSha = head.toLowerCase();
   let newest: PostAt | null = null;
   let person: PostAt | null = null;
   for (const [i, post] of posts.entries()) {
@@ -159,7 +160,7 @@ export function gateRounds(
     if (newest === null || !olderThan(at, newest)) newest = at;
     if (
       isPersonsOverride(review, post) &&
-      (sha === head || sameChange(sha)) &&
+      (sha === headSha || sameChange(sha)) &&
       (person === null || !olderThan(at, person))
     ) {
       person = at;
