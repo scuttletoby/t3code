@@ -32,7 +32,7 @@ export interface DelegateMcpProfileInput {
 }
 
 /** What a claim holds until the dispatch ends: `started` once the child is made. */
-export interface StarterPickHold {
+interface StarterPickHold {
   readonly started: Effect.Effect<void>;
   /** Safe to run more than once; the call's scope runs it on every exit. */
   readonly release: Effect.Effect<void>;

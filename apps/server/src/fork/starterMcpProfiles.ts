@@ -84,7 +84,7 @@ const encodeStarterPicks = (picks: ReadonlyMap<string, StarterPickRecord>): stri
  * A call that is starting a child: its pick (`""` for none), how many calls with the same command
  * id share it, whether it wrote the record, and whether the child was made.
  */
-export interface StarterPickClaim {
+interface StarterPickClaim {
   readonly pick: string;
   count: number;
   readonly wrote: boolean;
