@@ -177,6 +177,7 @@ function keysOk(
   keys: ReadonlyArray<string>,
   where: string,
   problems: string[],
+  optional: ReadonlyArray<string> = [],
 ): obj is Record<string, unknown> {
   if (!isRecord(obj)) {
     problems.push(`${where} is ${show(obj)}: must be an object`);
@@ -186,7 +187,9 @@ function keysOk(
     if (!keys.includes(k))
       problems.push(`${where}: unknown key ${JSON.stringify(k)} (known: ${keys.join(", ")})`);
   }
-  for (const k of keys) if (!has(obj, k)) problems.push(`${where}: ${k} is missing`);
+  for (const k of keys) {
+    if (!has(obj, k) && !optional.includes(k)) problems.push(`${where}: ${k} is missing`);
+  }
   return true;
 }
 
@@ -341,17 +344,23 @@ function rulesOf(
   return rules;
 }
 
+/** review_config._rounds: approach_at a round 1-20, or null for no approach lens (approach_lens then optional). */
 function roundsOk(raw: unknown, declared: ReadonlySet<string>, problems: string[]): void {
-  if (!keysOk(raw, ROUND_KEYS, "rounds", problems)) return;
+  const never = isRecord(raw) && has(raw, "approach_at") && raw.approach_at === null;
+  if (!keysOk(raw, ROUND_KEYS, "rounds", problems, never ? ["approach_lens"] : [])) return;
   let ok = true;
   for (const k of ["approach_at", "max"]) {
-    if (has(raw, k) && !isInt(raw[k], 1, MAX_ROUNDS)) {
-      problems.push(`rounds.${k} is ${show(raw[k])}: must be a whole number 1-${MAX_ROUNDS}`);
+    if (has(raw, k) && !(k === "approach_at" && never) && !isInt(raw[k], 1, MAX_ROUNDS)) {
+      problems.push(
+        `rounds.${k} is ${show(raw[k])}: must be a whole number 1-${MAX_ROUNDS}` +
+          (k === "approach_at" ? ", or null for no approach lens" : ""),
+      );
       ok = false;
     }
   }
   if (
     ok &&
+    !never &&
     has(raw, "approach_at") &&
     has(raw, "max") &&
     (raw.max as number) < (raw.approach_at as number)

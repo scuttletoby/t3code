@@ -7,7 +7,12 @@
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 
-import { type EffectiveReviewRules, type ReviewRunner, reviewLensRunner } from "@t3tools/contracts";
+import {
+  type EffectiveReviewRules,
+  type ReviewRunner,
+  reviewLensRunner,
+  reviewWeightRunner,
+} from "@t3tools/contracts";
 
 import {
   NO_HEADER,
@@ -364,6 +369,8 @@ type PullNeed =
   | { readonly refused: string }
   | {
       readonly read: LensStartRead;
+      /** The change's weight (the plan's): its lenses' runner when `weightRunners` names it. */
+      readonly weight: ReviewPlan["weight"];
       readonly need: ReadonlyArray<KnownLens & { readonly key: string }>;
       readonly done: ReadonlyArray<string>;
       /** Each lens key's earlier reads, oldest first, each sha once. */
@@ -444,7 +451,8 @@ function readPull(
   );
   const rounds = startRounds(block, history, head, pull.changeOf);
   // The lenses this base can start, by key: the config's, then the input's names (built-in prompt).
-  const approachKey = lensKey(block.rounds.approach_lens);
+  const approachLens = block.rounds.approach_lens;
+  const approachKey = approachLens === undefined ? null : lensKey(approachLens);
   const known = new Map<string, KnownLens>();
   for (const [name, { prompt }] of Object.entries(block.lenses)) {
     const key = lensKey(name);
@@ -505,7 +513,16 @@ function readPull(
           : ""),
     };
   }
-  if (rounds.approach) add(block.rounds.approach_lens);
+  if (rounds.approach) {
+    if (approachLens === undefined) {
+      return {
+        refused:
+          `the \`review\` block at ${pull.base} has rounds.approach_at ${block.rounds.approach_at}, but it ` +
+          "names no approach lens (rounds.approach_lens): no lens is started rather than too few",
+      };
+    }
+    add(approachLens);
+  }
   const sameChange = pull.sameChange ?? (() => false);
   // In enforce, with findings judged, the gate fails these until that lens posts again.
   const again =
@@ -519,6 +536,7 @@ function readPull(
     if (!enforce && gateReadsPass(reads, named.keys(), head, sameChange)) {
       return {
         read: { number: pull.number, head, round: rounds.round },
+        weight: plan.weight,
         need: [],
         done: [...named.values()],
         earlier: new Map(),
@@ -616,6 +634,7 @@ function readPull(
   }
   return {
     read: { number: pull.number, head, round: rounds.round },
+    weight: plan.weight,
     need,
     done,
     earlier,
@@ -671,10 +690,21 @@ export function lensRequestId(
   return id.length <= REQUEST_ID_MAX ? id : `lens/${digest(id, 64)}`;
 }
 
-/** Who runs a lens: its own runner by key; else the approach lens's role runner for the config's approach lens. */
-function lensRunner(rules: OnRules, key: string, approach: boolean): ReviewRunner {
+/**
+ * Who runs a lens: its own runner by key; else the approach lens's role runner for the config's approach lens; else
+ * its change's weight's runner (a critical change's lenses never fall back to `runner`); else `runner`.
+ */
+function lensRunner(
+  rules: OnRules,
+  key: string,
+  approach: boolean,
+  weight: ReviewPlan["weight"],
+): ReviewRunner {
   if (Object.hasOwn(rules.lensRunners, key)) return reviewLensRunner(rules, key);
-  return approach ? reviewLensRunner(rules, APPROACH_RUNNER) : rules.runner;
+  if (approach && Object.hasOwn(rules.lensRunners, APPROACH_RUNNER)) {
+    return reviewLensRunner(rules, APPROACH_RUNNER);
+  }
+  return reviewWeightRunner(rules, weight);
 }
 
 /** The prompt the server gives one lens child; the agent never builds it. */
@@ -837,7 +867,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
         continue;
       }
       const text = prompts(lens)[lens.prompt]!;
-      const runner = lensRunner(rules, lens.key, lens.approach);
+      const runner = lensRunner(rules, lens.key, lens.approach, got.weight);
       const id = JSON.stringify([lens.key, lens.name, text, runner]);
       const group = groups.get(id) ?? { key: lens.key, lens, text, runner, reads: [] };
       group.reads.push({

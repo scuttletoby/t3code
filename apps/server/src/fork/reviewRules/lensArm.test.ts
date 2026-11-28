@@ -307,6 +307,23 @@ describe("lens_arm arms only a head the gate passes", () => {
     refusedWith(plan, "unread", /read different commits.*code reads a{12}.*other reads b{12}/u);
   });
 
+  it("under the fork's 2-round cap with no approach lens: round 2 arms, a third round is over the cap", () => {
+    const review: ReviewBlock = { ...basic, rounds: { approach_at: null, max: 2 } };
+    const two = arm({ posts: [post("code", B), post("code r2", A)], base: { review } });
+    assert.strictEqual(two.kind, "arm", JSON.stringify(two));
+    const three = [post("code", C), post("code r2", B), quick(A, "yes")];
+    refusedWith(
+      arm({ posts: three, why: three[2]!.where, base: { review } }),
+      "findings",
+      /past the cap of 2/u,
+    );
+    refusedWith(
+      arm({ posts: [post("code", C), post("code r2", B), post("code r3", A)], base: { review } }),
+      "findings",
+      /past the cap of 2/u,
+    );
+  });
+
   it("a round past the cap is refused", () => {
     const posts = [post("code", C), post("code r2", B), post("code r5", A)];
     refusedWith(arm({ posts }), "findings", /past the cap of 4/u);

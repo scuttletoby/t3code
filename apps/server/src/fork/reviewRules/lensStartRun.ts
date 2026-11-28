@@ -17,6 +17,7 @@ import {
   type LensStartPost,
 } from "./lensStart.ts";
 import type { ReviewBlock } from "./plan.ts";
+import { reviewBlockProblems } from "./reviewConfig.ts";
 
 /** One comment, review or inline review comment as GitHub gave it, in the gate's list order. */
 export interface RawPost {
@@ -153,8 +154,9 @@ const isStrings = (value: unknown): value is ReadonlyArray<string> =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
 /**
- * The keys lens_start uses, read leniently (the gate's own parser is strict and refuses what this lets through, so a
- * bad config fails at the gate, never passes): a missing or wrong key is a refusal text.
+ * The keys lens_start uses: a missing or wrong key is a refusal text. The `review` block is read by the gate's own
+ * parser, ported once (reviewConfig.ts, held to the shared review_configs and round_configs vectors), so T3 takes a
+ * block exactly when the gate does.
  */
 export function parseQueueConfig(text: string): QueueConfig | string {
   let raw: unknown;
@@ -182,20 +184,15 @@ export function parseQueueConfig(text: string): QueueConfig | string {
   }
   const review = raw.review;
   if (review !== undefined) {
-    const rounds = isRecord(review) ? review.rounds : undefined;
-    if (
-      !isRecord(review) ||
-      !Array.isArray(review.rules) ||
-      !isRecord(review.lenses) ||
-      !isRecord(rounds) ||
-      typeof rounds.approach_at !== "number" ||
-      typeof rounds.max !== "number" ||
-      typeof rounds.approach_lens !== "string" ||
-      Object.values(review.lenses).some(
-        (lens) => !isRecord(lens) || typeof lens.prompt !== "string",
-      )
-    ) {
-      return "its `review` block is not one the gate reads";
+    // The gate's own parser, ported once (reviewConfig.ts): a block it refuses fails every head there.
+    let problems: string[];
+    try {
+      problems = reviewBlockProblems(review);
+    } catch {
+      problems = ["it holds a code point this runtime and the gate's Python read differently"];
+    }
+    if (problems.length > 0) {
+      return `its \`review\` block is not one the gate reads: ${problems.join("; ")}`;
     }
   }
   return {

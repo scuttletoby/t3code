@@ -40,6 +40,7 @@ import {
   REPORT,
   UNREAD,
   judgeRounds,
+  requiredLenses,
   type EntryHow,
   type Rounds,
 } from "./rounds.ts";
@@ -322,11 +323,11 @@ function judge(
 } {
   const sameChange = pull.sameChange ?? (() => false);
   const rounds = gateRounds(block, posts, head, sameChange, pull.changeOf, overridePrefix);
-  const required = new Map<string, string>();
-  const add = (name: string) => required.has(lensKey(name)) || required.set(lensKey(name), name);
-  plan.lenses.forEach(add);
-  named.forEach(add);
-  if (rounds.approach) add(block.rounds.approach_lens);
+  // The plan's lenses and the approach lens when the rounds require one (none under approach_at null), then the input's.
+  const required = requiredLenses(block, plan, rounds);
+  for (const name of named.values()) {
+    if (!required.has(lensKey(name))) required.set(lensKey(name), name);
+  }
   const reads = gateReads(posts, overridePrefix);
   const passes = gateReadsPass(reads, required.keys(), head, sameChange);
   // The gate needs every lens comment, required or not, to name this head.
@@ -644,6 +645,7 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
     }
     return refuse("findings", `even after the override: ${left.join("; ")}`);
   } catch (error) {
+    if (isPlanError(error)) return refuse("config", `no plan: ${error.reason}`);
     if (!isPyTextError(error)) throw error;
     return refuse(
       "posts",

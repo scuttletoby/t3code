@@ -22,6 +22,14 @@ describe("T3 refuses exactly the review blocks the gate's parser refuses", () =>
     }
   });
 
+  it("every round_configs vector: a review.rounds value is taken exactly when review_config._rounds takes it", () => {
+    assert.isAtLeast(V.round_configs.length, 39);
+    for (const v of V.round_configs) {
+      const problems = reviewBlockProblems({ ...V.configs.basic, rounds: v.rounds });
+      assert.strictEqual(problems.length === 0, v.reads, `${v.name}: ${problems.join("; ")}`);
+    }
+  });
+
   it("every valid `configs` block parses here too", () => {
     for (const [name, block] of Object.entries(V.configs)) {
       assert.deepStrictEqual(reviewBlockProblems(block), [], name);
