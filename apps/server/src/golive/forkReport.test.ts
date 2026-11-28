@@ -113,6 +113,11 @@ const tempDir = () => {
   return dir;
 };
 const dbPathOf = (home: string) => NodePath.join(home, "userdata", "statev2.sqlite");
+/**
+ * The -shm path the report's WAL checks name: beside the database's real path, which differs where
+ * the temp dir is a link (macOS: /var is /private/var).
+ */
+const checkedShmOf = (home: string) => `${NodeFS.realpathSync(dbPathOf(home))}-shm`;
 const settingsPathOf = (home: string) => NodePath.join(home, "userdata", "settings.json");
 
 const SETTINGS = {
@@ -344,7 +349,7 @@ describe("__fork-report writes nothing", () => {
     server.exec("INSERT INTO orchestration_v2_projection_threads VALUES ('t4', NULL, NULL)");
     expect(NodeFS.statSync(`${dbPathOf(home)}-wal`).size).toBeGreaterThan(0);
     // The last connection's close checkpoints the WAL into the file and deletes -wal and -shm.
-    afterCheck.path = `${dbPathOf(home)}-shm`;
+    afterCheck.path = checkedShmOf(home);
     afterCheck.run = () => server.close();
 
     const report = readForkReport(home);
@@ -414,7 +419,7 @@ describe("__fork-report writes nothing", () => {
     const runtimePath = NodePath.join(home, "userdata", "server-runtime.json");
     NodeFS.writeFileSync(runtimePath, JSON.stringify({ version: 1, pid: process.pid, port: 1 }));
     // The server stops between the WAL checks and the open: it deletes its -wal and -shm.
-    afterCheck.path = `${dbPathOf(home)}-shm`;
+    afterCheck.path = checkedShmOf(home);
     afterCheck.run = () => {
       NodeFS.rmSync(`${dbPathOf(home)}-wal`);
       NodeFS.rmSync(`${dbPathOf(home)}-shm`);
@@ -423,6 +428,7 @@ describe("__fork-report writes nothing", () => {
 
     const report = readForkReport(home);
 
+    expect(afterCheck.path).toBe("");
     expect(report.problems).toEqual([
       {
         code: "database-unreadable",
@@ -432,11 +438,12 @@ describe("__fork-report writes nothing", () => {
     // A record whose process has exited is no server: the message stays as it was.
     NodeFS.writeFileSync(runtimePath, JSON.stringify({ version: 1, pid: 2 ** 31 - 1, port: 1 }));
     leaveCrashedWal(home);
-    afterCheck.path = `${dbPathOf(home)}-shm`;
+    afterCheck.path = checkedShmOf(home);
     openFails.remaining = 2;
     expect(readForkReport(home).problems[0]!.message).toBe(
       "Could not open the database: unable to open database file",
     );
+    expect(afterCheck.path).toBe("");
   });
 
   // A server running steadily keeps the same -wal and -shm open: a read that fails beside it fails
