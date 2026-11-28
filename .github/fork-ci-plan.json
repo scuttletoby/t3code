@@ -61,7 +61,7 @@
       "step": "Check that app code reads no fork-owned path",
       "args": ["--run", ".github/scripts/fork-owned-reads.test.py"],
       "lane": false,
-      "why": "needs the app's dependencies"
+      "why": "a --run call (the lane runs file-list calls only); it needs node, git and the whole tree"
     }
   ]
 }

@@ -6,7 +6,10 @@ The plan file is what the own CI lane (fork-kit/ci-lane, issue #1157 phase 2) ru
 step it is in, and its shards. One plan, two runners: a call added, changed, moved or resharded in the workflow
 without the plan (or the other way round) fails here, so the lane can never run a different set of tests than
 Actions and still be compared with it. The lane reads the plan at the commit it tests, through the kit's own
-reader, which must accept this file too. Run: python3 <this>.
+reader, which must accept this file too. Nothing else may change what a call runs either: a call step has only a
+name, its env (the records folder, and the shard where the job is sharded) and the call; the job and the workflow
+set no env, defaults, container or services; words before the call (VAR=value) are only for a part the lane leaves
+to Actions. Run: python3 <this>.
 """
 import copy, json, os, re, shlex, sys, unittest
 
@@ -20,7 +23,11 @@ sys.path.insert(0, os.path.join(ROOT, 'fork-kit', 'ci-lane', 'lib'))
 from cilane import plan as kit_plan  # noqa: E402
 
 CALL = 'node .github/scripts/fork-ci-tests.cjs'
+SCRIPT = 'fork-ci-tests.cjs'
 SHARD_ENV = '${{ matrix.shard }}/${{ strategy.job-total }}'
+RECORDS_ENV = '${{ runner.temp }}/fork-test-records'
+STEP_KEYS = {'name', 'env', 'run'}
+CALLER_KEYS = ('env', 'defaults', 'container', 'services')     # what would change every call of a job or workflow
 
 
 def read(path):
@@ -29,26 +36,43 @@ def read(path):
 
 
 def workflow_calls(text):
-    """Every fork-ci-tests.cjs call of the workflow: (job, check, step, args, shards). A call this reading cannot
-    take apart (two in one step, one not at the start of its line but after VAR=value words) is an error, never
-    skipped: a call the test does not see would be a call the plan can miss."""
-    jobs = yaml.safe_load(text)['jobs']
+    """Every fork-ci-tests.cjs call of the workflow: (job, check, step, args, shards, words before it). A call this
+    reading cannot take apart (two in one step, any other spelling of the call, one after words that are not
+    VAR=value, a step or env key that is not the call's own) is an error, never skipped: a call the test does not see
+    would be a call the plan can miss."""
+    data = yaml.safe_load(text)
+    for key in ('env', 'defaults'):
+        if key in data:
+            raise ValueError(f'the workflow sets {key}: it would change every call')
     calls = []
-    for key, job in jobs.items():
+    for key, job in data['jobs'].items():
         name = job.get('name', key)
         matrix = ((job.get('strategy') or {}).get('matrix') or {})
         shards = matrix.get('shard')
         for step in job.get('steps') or []:
             run = step.get('run')
-            if not isinstance(run, str) or CALL not in run:
+            if not isinstance(run, str) or SCRIPT not in run:
                 continue
-            if run.count(CALL) != 1 or '\n' in run.strip():
-                raise ValueError(f'{key}: step {step.get("name")!r}: a fork-ci-tests.cjs call this test cannot read')
+            where = f'{key}: step {step.get("name")!r}'
+            if run.count(SCRIPT) != 1 or run.count(CALL) != 1 or '\n' in run.strip():
+                raise ValueError(f'{where}: a fork-ci-tests.cjs call this test cannot read')
             before, after = run.strip().split(CALL)
             if not re.fullmatch(r'(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|[^\s"]*) +)*', before):
-                raise ValueError(f'{key}: step {step.get("name")!r}: words before the call that are not VAR=value')
+                raise ValueError(f'{where}: words before the call that are not VAR=value')
+            if not after.startswith(' ') and after:
+                raise ValueError(f'{where}: a fork-ci-tests.cjs call this test cannot read')
+            if set(step) - STEP_KEYS:
+                raise ValueError(f'{where}: {sorted(set(step) - STEP_KEYS)} on a call step')
+            for caller in CALLER_KEYS:
+                if caller in job:
+                    raise ValueError(f'{key}: the job sets {caller}: it would change its calls')
+            env = step.get('env') or {}
+            if not isinstance(env, dict) or set(env) - {'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD'}:
+                raise ValueError(f'{where}: env other than the records folder and the shard')
+            if env.get('FORK_CI_TEST_RECORDS') != RECORDS_ENV:
+                raise ValueError(f'{where}: FORK_CI_TEST_RECORDS is not {RECORDS_ENV}')
             args = shlex.split(after)
-            sharded = (step.get('env') or {}).get('FORK_CI_TEST_SHARD')
+            sharded = env.get('FORK_CI_TEST_SHARD')
             if sharded is not None and sharded != SHARD_ENV:
                 raise ValueError(f'{key}: FORK_CI_TEST_SHARD is not {SHARD_ENV}')
             if sharded is not None and not isinstance(shards, list):
@@ -57,7 +81,7 @@ def workflow_calls(text):
             if sharded is not None and shards != list(range(1, count + 1)):
                 raise ValueError(f'{key}: the shard matrix is not 1..N')
             check = name.replace('${{ matrix.shard }}', '{shard}') if sharded is not None else name
-            calls.append((key, check, step.get('name'), tuple(args), count))
+            calls.append((key, check, step.get('name'), tuple(args), count, before.strip()))
     return calls
 
 
@@ -66,9 +90,13 @@ def plan_calls(plan):
 
 
 def differences(plan, text):
-    """What one side has and the other has not, as two sorted lists (empty, empty: the same)."""
-    ours, theirs = plan_calls(plan), workflow_calls(text)
-    return sorted(set(ours) - set(theirs)), sorted(set(theirs) - set(ours))
+    """What one side has and the other has not, as two sorted lists (empty, empty: the same). A call with words
+    before it (VAR=value) is the same as its plan part only when the lane leaves that part to Actions: the lane runs
+    the call without them."""
+    lane = {c for c, p in zip(plan_calls(plan), plan['parts']) if p.get('lane')}
+    ours, calls = set(plan_calls(plan)), workflow_calls(text)
+    theirs = {c[:5] for c in calls if not (c[5] and c[:5] in lane)}
+    return sorted(ours - theirs), sorted(theirs - ours)
 
 
 class Same(unittest.TestCase):
@@ -108,7 +136,8 @@ class RedCheck(unittest.TestCase):
     def test_a_new_call_in_the_workflow(self):
         at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
         self.assertEqual(self.text.count(at), 1)
-        extra = at + "      - name: More\n        run: node .github/scripts/fork-ci-tests.cjs --run x.test.py\n"
+        extra = at + ("      - name: More\n        env:\n          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n"
+                      "        run: node .github/scripts/fork-ci-tests.cjs --run x.test.py\n")
         self.assertDiffers(self.plan, self.text.replace(at, extra))
 
     def test_changed_args_in_the_workflow(self):
@@ -139,6 +168,47 @@ class RedCheck(unittest.TestCase):
                     '        run: |\n          true\n          node .github/scripts/fork-ci-tests.cjs fork-kit/\n'):
             with self.subTest(run=run), self.assertRaises(ValueError):
                 workflow_calls(self.text.replace(at, run))
+
+    def test_another_spelling_of_the_call_is_an_error(self):
+        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        for run in ('node ./.github/scripts/fork-ci-tests.cjs fork-kit/', 'node  .github/scripts/fork-ci-tests.cjs fork-kit/',
+                    'node --no-warnings .github/scripts/fork-ci-tests.cjs fork-kit/',
+                    'node .github/scripts/fork-ci-tests.cjsx fork-kit/'):
+            with self.subTest(run=run), self.assertRaises(ValueError):
+                workflow_calls(self.text.replace(at, f'        run: {run}\n'))
+
+    def test_a_setting_that_changes_the_call_is_an_error(self):
+        at = "      - name: Fork kit tests\n        env:\n"
+        self.assertEqual(self.text.count(at), 1)
+        for extra in ("        working-directory: fork-kit\n", "        if: false\n", "        shell: sh\n"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                workflow_calls(self.text.replace(at, "      - name: Fork kit tests\n" + extra + "        env:\n"))
+        with self.assertRaises(ValueError):
+            workflow_calls(self.text.replace(at, at + "          NODE_OPTIONS: --inspect\n"))
+        rec = "          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        self.assertEqual(self.text.count(rec), 1)
+        with self.assertRaises(ValueError):
+            workflow_calls(self.text.replace(rec, rec.replace('fork-test-records', 'elsewhere')))
+
+    def test_env_or_defaults_of_the_job_or_the_workflow_is_an_error(self):
+        at = "    name: Fork kit tests ${{ matrix.shard }}\n"
+        self.assertEqual(self.text.count(at), 1)
+        for extra in ("    env:\n      CI: x\n", "    defaults:\n      run:\n        shell: sh\n",
+                      "    container: node:24\n", "    services:\n      db:\n        image: x\n"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                workflow_calls(self.text.replace(at, at + extra))
+        for extra in ("env:\n  CI: x\n", "defaults:\n  run:\n    shell: sh\n"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                workflow_calls(self.text.replace("\njobs:\n", f"\n{extra}jobs:\n", 1))
+
+    def test_words_before_a_lane_call(self):
+        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        self.assertDiffers(self.plan, self.text.replace(at, at.replace('run: node', 'run: CI=1 node')))
+        heavy = 'XDG_RUNTIME_DIR="/run/user/$(id -u)" node .github/scripts/fork-ci-tests.cjs --run fork-kit/heavy'
+        self.assertEqual(self.text.count(heavy), 1)       # a part left to Actions may have them
+        plan = copy.deepcopy(self.plan)
+        next(p for p in plan['parts'] if p['name'] == 'heavy')['lane'] = True
+        self.assertDiffers(plan, self.text)
 
 
 if __name__ == '__main__':

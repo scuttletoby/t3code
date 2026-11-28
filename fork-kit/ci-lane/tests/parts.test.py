@@ -26,11 +26,22 @@ class Plan(unittest.TestCase):
         self.assertEqual([j.key for j in p.jobs], ['kit:1', 'kit:2', 'w:1'])
         self.assertEqual([j.actions_check for j in p.jobs], ['Kit 1', 'Kit 2', 'W'])
         self.assertEqual(p.left, [('r', 'root')])
+        self.assertEqual([j.args for j in p.jobs], [('fork-kit/',)] * 3)
+        self.assertEqual(p.checks, {'Kit 1', 'Kit 2', 'W', 'R'})     # the Actions checks, those left too
+
+    def test_a_run_call_may_stay_on_actions(self):
+        p = plans.parse(plan_text(PART, {**PART, 'name': 'r', 'check': 'R', 'shards': 1, 'args': ['--run', 'x'],
+                                         'lane': False, 'why': 'a --run call'}))
+        self.assertEqual(p.left, [('r', 'a --run call')])
 
     def test_refused(self):
         bad = {
             'not JSON': '{',
             'version 2': plan_text(PART).replace('"version": 1', '"version": 2'),
+            'version true': plan_text(PART).replace('"version": 1', '"version": true'),
+            'a --run call on the lane': plan_text({**PART, 'args': ['--run', 'x.test.py'], 'shards': 1,
+                                                   'check': 'Kit'}),
+            'an option on the lane': plan_text({**PART, 'args': ['-x', 'fork-kit/']}),
             'an unknown top key': plan_text(PART, extra=1),
             'no parts': plan_text(),
             'an unknown part key': plan_text({**PART, 'env': 'x'}),
@@ -93,17 +104,35 @@ class Client(unittest.TestCase):
         gh = GhAs('/g', '/h', 'o/r', run=Recorder(out=json.dumps({'check_runs': runs})))
         self.assertEqual([r['id'] for r in gh.our_checks(sha, 'n', 5)], [1])
 
+    def test_one_check_run_only_when_it_is_our_apps(self):
+        ok = GhAs('/g', '/h', 'o/r', run=Recorder(out='{"id": 7, "app": {"id": 5}, "status": "completed"}'))
+        self.assertEqual(ok.check(7, 5)['status'], 'completed')
+        for out in ('{"id": 7, "app": {"id": 6}}', '{"id": 8, "app": {"id": 5}}', '[]'):
+            with self.subTest(out=out), self.assertRaises(ApiError):
+                GhAs('/g', '/h', 'o/r', run=Recorder(out=out)).check(7, 5)
+
+    def test_a_ref_is_there_or_not(self):
+        run = Recorder(out='{"ref": "refs/tags/fork-follow/synced/abc"}')
+        self.assertTrue(GhAs('/g', '/h', 'o/r', run=run).ref_exists('tags/fork-follow/synced/abc'))
+        self.assertEqual(run.calls[0][0][-1], 'repos/o/r/git/ref/tags/fork-follow/synced/abc')
+        self.assertFalse(GhAs('/g', '/h', 'o/r', run=Recorder(1, err='Not Found (HTTP 404)')).ref_exists('tags/x'))
+        for run in (Recorder(1, err='(HTTP 500)'), Recorder(out='{"ref": "refs/tags/xy"}')):
+            with self.subTest(), self.assertRaises(ApiError):
+                GhAs('/g', '/h', 'o/r', run=run).ref_exists('tags/x')
+
     def test_graphql_errors_raise(self):
         with self.assertRaises(ApiError):
             GhAs('/g', '/h', 'o/r', run=Recorder(out='{"errors": [{"message": "x"}]}')).graphql('q', {})
 
 
 class Launcher(unittest.TestCase):
-    JOB = plans.Job('kit', 2, 3, 'Kit {shard}', 'K')
+    JOB = plans.Job('kit', 2, 3, 'Kit {shard}', 'K', ['fork-kit/'])
 
     def test_start_sends_the_head_part_shard_and_attempt_on_stdin(self):
         run = Recorder()
         lane.Launcher(['/usr/bin/sudo', '-n', '/l'], run=run).start('lane-x-kit-2-1', 'a' * 40, self.JOB, 1)
+        lane.Launcher(['/l'], run=run).start('lane-x-kit-2-6', 'a' * 40, self.JOB, 6)
+        self.assertIn('FORK_LANE_ATTEMPT=6\n', run.calls[1][1]['input'])     # the run: check 3, attempt 2
         args, kw = run.calls[0]
         self.assertEqual(args, ['/usr/bin/sudo', '-n', '/l', 'lane-start', 'lane-x-kit-2-1'])
         self.assertEqual(kw['input'], f'FORK_LANE_SHA={"a" * 40}\nFORK_LANE_PART=kit\nFORK_LANE_SHARD=2/3\n'
@@ -111,8 +140,12 @@ class Launcher(unittest.TestCase):
 
     def test_the_unit_name_fits_the_launchers_rule(self):
         import re
-        name = lane.unit_name('a' * 40, plans.Job('a' * 24, 10, 10, 'x {shard}', 's'), 2)
+        name = lane.unit_name('a' * 40, plans.Job('a' * 24, 10, 10, 'x {shard}', 's', ['x/']),
+                              lane.run_number(lane.GENERATIONS, 2))
         self.assertRegex(name, re.compile(r'^[a-z0-9][a-z0-9-]{0,62}-[0-9]{1,20}$'))
+        self.assertTrue(name.endswith('-10-6'))
+        runs = [lane.run_number(g, a) for g in range(1, lane.GENERATIONS + 1) for a in (1, 2)]
+        self.assertEqual(runs, list(range(1, 7)))         # no two runs of a commit share a name
 
     def test_result_answers(self):
         ok = lane.Launcher(['/l'], run=Recorder(out='{"state": "done", "exit": 0, "records": {}}'))
