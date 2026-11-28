@@ -1,5 +1,5 @@
-- Change: fork-ci action **owner-questions**: lists a repository's open owner questions (T3's rule, shared cases) and in `label` mode keeps the label on exactly the waiting ones.
+- Change: fork-ci action **owner-questions**: lists a repository's open owner questions (T3's rule, shared cases) and in `label` mode keeps the label on exactly the waiting ones; a person's label after the last decision asks again, and with a personal access token the token's own label writes do not.
 - Why: Waiting on you finds a title-asked question by its label, past the 200-issue cut.
 - Setting: none
 - Default: when a project adds it
-- PR: [#887](https://github.com/scuttletoby/t3code/issues/887)
+- PR: [#887](https://github.com/scuttletoby/t3code/issues/887), [#1121](https://github.com/scuttletoby/t3code/pull/1121)
