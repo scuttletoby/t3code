@@ -29,6 +29,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- accountDigest stays synchronous: callers compare digests inline.
 import * as NodeCrypto from "node:crypto";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";

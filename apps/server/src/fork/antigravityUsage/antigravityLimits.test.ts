@@ -53,6 +53,8 @@ const provider: ServerProvider = {
 const reading = parseUsageReport(usageReport());
 // The fake CLI is a shell script.
 const IS_WINDOWS = HostProcess.Platform.defaultValue() === "win32";
+// The fake CLI is a shell script: its spawn keeps the host PATH. Read once, outside Effect code.
+const HOST_PATH = process.env.PATH;
 const failed = (message: string, stop?: boolean): UsageOutcome =>
   stop ? { _tag: "failed", message, stop } : { _tag: "failed", message };
 const TEN_MINUTES = 10 * 60_000;
@@ -568,7 +570,7 @@ describe("Antigravity /usage run", () => {
             cwd,
             env: {
               ...baseEnv,
-              PATH: process.env.PATH,
+              PATH: HOST_PATH,
               GEMINI_HOME: profile,
               ...temp,
               ARGS: argsFile,
