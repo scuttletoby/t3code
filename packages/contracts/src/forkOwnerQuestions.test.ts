@@ -59,7 +59,7 @@ describe("isOwnerDecision", () => {
   it.each([
     ["Owner decision: yes.", true],
     ["Owner decision (in chat, 2026-11-22): a version of C.", true],
-    // #1121 follow-up: the dated form #80 and #900 use.
+    // The dated form, as real decisions write it.
     ["Owner decision 2026-11-14: **yes**. Go.", true],
     ["Owner decision 2026-11-27 (in chat, #1073): keep both.", true],
     ["Owner decision 2026-11-14 needed first", false],
@@ -118,7 +118,7 @@ describe("ownerQuestionStatus", () => {
     expect(ownerQuestionStatus(question, owner, DEFAULT_OWNER_QUESTION_RULE)).toBe("answered");
   });
 
-  it("is waiting again when a person labelled it after the decision (#1121 follow-up)", () => {
+  it("is waiting again when a person labelled it after the decision", () => {
     const labelled = issue("Bug", ["status:needs-owner-decision"]);
     const at = (createdAt: string, byBot = false) => ({
       label: "status:needs-owner-decision",
@@ -218,7 +218,7 @@ describe("the cases shared with the owner-questions action", () => {
     }
   });
 
-  // #1121 follow-up: the re-ask rule, so the "Waiting on you" page and the action agree on it.
+  // The re-ask rule, so the "Waiting on you" page and the action agree on it.
   it("answers a question as it is asked now, in the shared answer cases", () => {
     expect(cases.answers.length).toBeGreaterThan(0);
     for (const entry of cases.answers) {

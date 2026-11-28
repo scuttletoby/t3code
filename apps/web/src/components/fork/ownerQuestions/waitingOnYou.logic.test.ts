@@ -326,7 +326,7 @@ describe("waitingOnYou", () => {
     expect(view.checking).toBe(1);
   });
 
-  // #1121 follow-up: the page and the action agree on a re-asked question and on who may decide.
+  // The page and the action agree on a re-asked question and on who may decide.
   const label = { name: "status:needs-owner-decision", color: null };
   const labelled = ownerQuestionCandidates(
     [[laptop, answer([entry("7", "Deploy plan", { labels: [label] })])]],
