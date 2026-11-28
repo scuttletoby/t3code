@@ -563,11 +563,14 @@ the same Unicode: the gate's Python names its Unicode version (`PY_UNICODE`,
 the one the shared vectors record) and, on a Python with another Unicode, a
 rule refuses (`UnicodeDrift`) text with a code point that Unicode assigns
 otherwise, as T3 does on its newer Unicode, rather than read it another way.
-The head check then fails and says why. A post whose author does not count is
-only logged, never refused: it neither reads nor blocks on any Python. The
-queue passes over a PR whose review it cannot read and tells that PR once per
-head; a PR a stopped run left OFF is left OFF with a comment, and the queue
-goes on.
+The head check then fails and says why. A reason that quotes a comment
+(`starts with '…'`, a finding line) escapes it as the gate's Unicode does
+(`py_repr`), never as the runner's own `repr`: a symbol only a newer Unicode
+assigns is shown escaped on every Python, as T3 shows it. A post whose author
+does not count is only logged, never refused: it neither reads nor blocks on
+any Python. The queue passes over a PR whose review it cannot read and tells
+that PR once per head; a PR a stopped run left OFF is left OFF with a comment,
+and the queue goes on.
 
 Only comments, reviews and inline review comments (see below) that GitHub
 records as written by one of `lens_author_associations` count: anyone can
