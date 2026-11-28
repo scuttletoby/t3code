@@ -35,6 +35,21 @@ export const ReviewRunner = Schema.Struct({
 });
 export type ReviewRunner = typeof ReviewRunner.Type;
 
+/** A change's weight, as the repo's config gives its path rules (the heaviest rule a change hits). */
+export const ReviewWeight = Schema.Literals(["critical", "normal", "light"]);
+export type ReviewWeight = typeof ReviewWeight.Type;
+
+/**
+ * A runner per weight, for every lens of a change of that weight. An unknown weight (a typo, a tier
+ * from a newer build) is refused, never read as "no entry" and so the lower `runner`.
+ */
+export const ReviewWeightRunners = Schema.Struct({
+  critical: Schema.optionalKey(ReviewRunner),
+  normal: Schema.optionalKey(ReviewRunner),
+  light: Schema.optionalKey(ReviewRunner),
+});
+export type ReviewWeightRunners = typeof ReviewWeightRunners.Type;
+
 /** Small findings: fixed in the pull request or dropped, filed as issues, or free. */
 export const ReviewMinors = Schema.Literals(["same-round", "issue", "free"]);
 export type ReviewMinors = typeof ReviewMinors.Type;
@@ -49,8 +64,10 @@ const isRepoRelativePath = (path: string): boolean =>
 const ReviewRulesFields = {
   preset: ReviewRulesPreset,
   runner: Schema.optionalKey(ReviewRunner),
-  /** A lens without an entry uses `runner`. */
+  /** A lens without an entry uses its change's weight's runner, else `runner`. */
   lensRunners: Schema.optionalKey(Schema.Record(ReviewLensName, ReviewRunner)),
+  /** A weight without an entry uses `runner` (the review kit's `weight_runners`). */
+  weightRunners: Schema.optionalKey(ReviewWeightRunners),
   stateQuestion: Schema.optionalKey(
     TrimmedString.check(Schema.isMinLength(20), Schema.isMaxLength(600)),
   ),
@@ -93,6 +110,7 @@ export const DEFAULT_REVIEW_RULES: ReviewRules = { preset: "off" };
 export interface ReviewRulesValues {
   readonly runner: ReviewRunner;
   readonly lensRunners: Readonly<Record<ReviewLensName, ReviewRunner>>;
+  readonly weightRunners: ReviewWeightRunners;
   readonly stateQuestion: string;
   readonly minors: ReviewMinors;
   readonly configPath: string;
@@ -109,6 +127,8 @@ export const REVIEW_RULES_RECOMMENDED: ReviewRulesValues = {
   runner: { driver: CLAUDE, model: "claude-opus-5-5", effort: "high" },
   // The "stuck in circles" audit, which only runs from round 3.
   lensRunners: { approach: { driver: CLAUDE, model: "claude-fable-5-2", effort: "high" } },
+  // None: every lens runs on `runner` (high), whatever its change's weight.
+  weightRunners: {},
   stateQuestion:
     "What happens when this runs again, stops half-way, or meets existing, old or empty state?",
   // Small findings are fixed in the same pull request or dropped (the review kit's default).
@@ -125,7 +145,7 @@ export type EffectiveReviewRules =
 /**
  * The rules for one project. A project override replaces the server's value whole (none: the
  * server's). Off, absent or unreadable is off; otherwise the preset's values with each field the
- * value writes out winning (`lensRunners` per lens).
+ * value writes out winning (`lensRunners` per lens, `weightRunners` per weight).
  */
 export function effectiveReviewRules(
   serverValue: ReviewRules | undefined,
@@ -142,10 +162,12 @@ export function effectiveReviewRules(
     preset.lensRunners,
     value.lensRunners,
   );
+  const weightRunners: ReviewWeightRunners = { ...preset.weightRunners, ...value.weightRunners };
   return {
     preset: "recommended",
     runner: value.runner ?? preset.runner,
     lensRunners,
+    weightRunners,
     stateQuestion: value.stateQuestion ?? preset.stateQuestion,
     minors: value.minors ?? preset.minors,
     configPath: value.configPath ?? preset.configPath,
@@ -153,13 +175,30 @@ export function effectiveReviewRules(
   };
 }
 
-/** Who runs `lens`: its own entry in `lensRunners`, else `runner`. Never a prototype's key. */
+/**
+ * Who runs `lens` on a change of `weight`: its own entry in `lensRunners`, else the weight's in
+ * `weightRunners`, else `runner` (the review kit's order). Never a prototype's key.
+ */
 export function reviewLensRunner(
   rules: Extract<EffectiveReviewRules, { readonly preset: "recommended" }>,
   lens: string,
+  weight?: ReviewWeight,
 ): ReviewRunner {
   return (
-    (Object.hasOwn(rules.lensRunners, lens) ? rules.lensRunners[lens] : undefined) ?? rules.runner
+    (Object.hasOwn(rules.lensRunners, lens) ? rules.lensRunners[lens] : undefined) ??
+    reviewWeightRunner(rules, weight)
+  );
+}
+
+/** Who runs a lens with no own entry on a change of `weight`: the weight's runner, else `runner`. */
+export function reviewWeightRunner(
+  rules: Extract<EffectiveReviewRules, { readonly preset: "recommended" }>,
+  weight?: ReviewWeight,
+): ReviewRunner {
+  return (
+    (weight !== undefined && Object.hasOwn(rules.weightRunners, weight)
+      ? rules.weightRunners[weight]
+      : undefined) ?? rules.runner
   );
 }
 
