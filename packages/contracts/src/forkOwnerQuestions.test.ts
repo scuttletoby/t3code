@@ -126,7 +126,11 @@ describe("ownerQuestionStatus", () => {
       createdAt,
     });
     const owner = [
-      { body: "Owner decision: no.", authorAssociation: "OWNER", createdAt: "2026-11-20T00:00:00Z" },
+      {
+        body: "Owner decision: no.",
+        authorAssociation: "OWNER",
+        createdAt: "2026-11-20T00:00:00Z",
+      },
     ];
     const rule = DEFAULT_OWNER_QUESTION_RULE;
     const status = (events: ReadonlyArray<OwnerQuestionLabelEvent>) =>
