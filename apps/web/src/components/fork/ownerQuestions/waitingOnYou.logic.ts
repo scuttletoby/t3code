@@ -8,9 +8,12 @@ import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
+  type IssueEvent,
   type IssueListInput,
   type IssueListResult,
   isOwnerQuestion,
+  type OwnerDecisionComment,
+  type OwnerQuestionLabelEvent,
   type OwnerQuestionRule,
   ownerQuestionStatus,
   ownerQuestionTitleForms,
@@ -124,16 +127,44 @@ export function readInFull(gaps: ListingGaps): boolean {
   return gaps.unread.length === 0 && !gaps.failed && gaps.cut.length === 0;
 }
 
+/** What the rule reads of one question's detail: its comments and the times a label went on. */
+export interface OwnerQuestionRead {
+  readonly comments: ReadonlyArray<OwnerDecisionComment>;
+  readonly labelEvents: ReadonlyArray<OwnerQuestionLabelEvent>;
+}
+
+/** The `labeled` events of a detail, as the rule reads them; a deleted actor counts as a person. */
+export function labelEventsOf(
+  events: ReadonlyArray<Pick<IssueEvent, "kind" | "detail" | "actor" | "createdAt">>,
+): ReadonlyArray<OwnerQuestionLabelEvent> {
+  return events.flatMap((event) =>
+    event.kind === "labeled"
+      ? [{ label: event.detail, byBot: event.actor?.isBot === true, createdAt: event.createdAt }]
+      : [],
+  );
+}
+
 /**
- * The comments of one question from its detail read. `null` while the first read runs. A read that
- * failed counts as no answer (`[]`), so the question shows rather than hiding behind the error.
+ * What the rule reads of one question from its detail read. `null` while the first read runs. A
+ * read that failed counts as no answer (no comments), so the question shows rather than hiding
+ * behind the error.
  */
-export function commentsOfDetail<C>(
-  result: AsyncResult.AsyncResult<{ readonly comments: ReadonlyArray<C> }, unknown>,
-): ReadonlyArray<C> | null {
-  const comments = selectEnvironmentQueryData(result)?.comments;
-  if (comments !== undefined) return comments;
-  return AsyncResult.isFailure(result) && !result.waiting ? [] : null;
+export function readOfDetail(
+  result: AsyncResult.AsyncResult<
+    {
+      readonly comments: ReadonlyArray<OwnerDecisionComment>;
+      readonly events: Parameters<typeof labelEventsOf>[0];
+    },
+    unknown
+  >,
+): OwnerQuestionRead | null {
+  const detail = selectEnvironmentQueryData(result);
+  if (detail != null) {
+    return { comments: detail.comments, labelEvents: labelEventsOf(detail.events) };
+  }
+  return AsyncResult.isFailure(result) && !result.waiting
+    ? { comments: [], labelEvents: [] }
+    : null;
 }
 
 /** The page's help text: which issues ask the owner, worded from the rule itself. */
@@ -171,20 +202,20 @@ export function ownerQuestionCandidates(
 }
 
 /**
- * The questions still waiting: a comment answering one (`Owner decision ...`) takes it off.
- * `checking` counts the ones whose comments are not read yet; they are not shown until read.
+ * The questions still waiting, by the action's rule (rule-cases.json): a decision from someone who
+ * may decide takes one off unless a person put the label back after it; a read with no
+ * `authorAssociation` is judged by the words alone. `checking` counts the ones not read yet.
  */
 export function waitingOnYou(
   candidates: ReadonlyArray<EnvironmentIssueEntry>,
-  commentsOf: (
-    candidate: EnvironmentIssueEntry,
-  ) => ReadonlyArray<{ readonly body: string }> | undefined,
+  readOf: (candidate: EnvironmentIssueEntry) => OwnerQuestionRead | undefined,
   rule: OwnerQuestionRule,
 ): { readonly waiting: ReadonlyArray<EnvironmentIssueEntry>; readonly checking: number } {
   const waiting: EnvironmentIssueEntry[] = [];
   let checking = 0;
   for (const candidate of candidates) {
-    const status = ownerQuestionStatus(candidate, commentsOf(candidate), rule);
+    const read = readOf(candidate);
+    const status = ownerQuestionStatus(candidate, read?.comments, rule, read?.labelEvents);
     if (status === "waiting") waiting.push(candidate);
     if (status === "unknown") checking += 1;
   }
