@@ -529,15 +529,11 @@
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
       "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
-          "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
-          "<ForkHandoffDivider.Label row={row} />"
-        ]
-      }
+      "added": [
+        "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
+        "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
+        "<ForkHandoffDivider.Label row={row} />"
+      ]
     },
     "apps/web/src/components/chat/RightPanelSurfaceContent.tsx": {
       "why": "A chat file link naming another environment (/t3-environment/<id>/<path>, #1046) opens in the files viewer: a file surface with such a path renders the fork's panel (components/chat/forkEnvironmentFilePanel.tsx), which reads the file through that environment's own connection and file-read scope, instead of upstream's FilePreviewPanel, which reads through the thread's environment. One import and one line before upstream's file branch, so no upstream line changes (owner decision #1072).",
