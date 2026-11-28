@@ -53,6 +53,7 @@ import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+import * as BackgroundWait from "../../../fork/backgroundWait.ts"; // Fork: background wait (F7)
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -170,6 +171,7 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
   .annotate(Tool.Destructive, false)
   // Claude Code defers MCP tools behind ToolSearch; agents that call this without loading guess `taskId`.
   .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
+  .setSuccess(BackgroundWait.Success) // Fork: background wait (F7)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutBackgroundWait);
 
 const ScheduleTaskTool = Tool.make("schedule_task", {
