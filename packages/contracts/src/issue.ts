@@ -139,6 +139,7 @@ export const IssueComment = Schema.Struct({
   url: Schema.NullOr(Schema.String),
   /** Absent from a tracker with no reactions, which differs from none on this comment. */
   reactions: Schema.optional(Schema.Array(IssueReaction)),
+  authorAssociation: Schema.optional(Schema.NullOr(Schema.String)), // Fork: owner questions
 });
 export type IssueComment = typeof IssueComment.Type;
 
