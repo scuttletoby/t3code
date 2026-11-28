@@ -2,7 +2,8 @@
 that serves issues and comments and records every write.
 Run: python3 fork-ci/actions/owner-questions/owner_questions.test.py
 """
-import json, os, subprocess, sys, tempfile, unittest
+import datetime, json, os, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True   # the tests import owner_questions.py: leave no __pycache__ in the action folder
 
@@ -24,21 +25,33 @@ def comment(body, association='OWNER', at=DECIDED_AT):
 
 
 def issue(number, title, labels=(), comments=(), pull=False, labelled_at=()):
-    """A plain string comment is the owner's; `labelled_at` holds the rule label's events as (time, by a bot)."""
+    """A plain string comment is the owner's; `labelled_at` holds the rule label's events as (time, by a bot) or
+    (time, by a bot, the actor's login)."""
     return {'number': number, 'title': title, 'labels': list(labels), 'pull': pull,
             'comments': [c if isinstance(c, dict) else comment(c) for c in comments],
-            'events': [{'label': LABEL, 'bot': bot, 'createdAt': at} for at, bot in labelled_at]}
+            'events': [{'label': LABEL, 'bot': e[1], 'login': e[2] if len(e) > 2 else ('bot' if e[1] else 'someone'),
+                        'createdAt': e[0]} for e in labelled_at]}
 
 
 class FakeGh:
-    """Serves `gh api --paginate <path> --jq ...` reads from `repos` ({repo: [issue]}) and records writes."""
+    """Serves `gh api --paginate <path> --jq ...` reads from `repos` ({repo: [issue]}) and records writes. `user` is the
+    token's login (`gh api user`); None is a token with no user (GITHUB_TOKEN: a 403)."""
 
-    def __init__(self, repos, fail=None):
-        self.repos, self.fail, self.writes = repos, fail, []
+    def __init__(self, repos, fail=None, user=None):
+        self.repos, self.fail, self.user, self.writes, self.user_reads = repos, fail, user, [], 0
 
     def __call__(self, *args, input=None):
         args = list(args)
         done = lambda out='', code=0, err='': subprocess.CompletedProcess(args, code, out, err)   # noqa: E731
+        if args[:2] == ['api', 'user']:
+            self.user_reads += 1
+            if self.fail == 'user':
+                return done(code=1, err='gh: Bad credentials (HTTP 401)')
+            if self.fail == 'user rate limit':
+                return done(code=1, err='gh: API rate limit exceeded for user ID 1. (HTTP 403)')
+            if self.user is None:
+                return done(code=1, err='gh: Resource not accessible by integration (HTTP 403)')
+            return done(self.user + '\n')
         if '-X' in args:
             method, path = args[args.index('-X') + 1], args[args.index('-X') + 2]
             self.writes.append((method, path, json.loads(input) if input else None))
@@ -59,8 +72,8 @@ class FakeGh:
         return done(''.join(json.dumps(row) + '\n' for row in found[parts[5]]))   # comments or events
 
 
-def run(repos, mode='list', config=None, fail=None):
-    gh, lines = FakeGh(repos, fail), []
+def run(repos, mode='list', config=None, fail=None, user=None, gh=None):
+    gh, lines = gh or FakeGh(repos, fail, user), []
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'issues.json')
         if config is not None:
@@ -100,6 +113,14 @@ class SharedRuleCases(unittest.TestCase):
             given = {k: case[k] for k in ('body', 'authorAssociation') if k in case}
             with self.subTest(given):
                 self.assertIs(oq.is_owner_decision_comment(given, RULES[case['rule']]), case['expect'])
+
+    def test_answer_cases(self):
+        """#1121 follow-up: the re-ask rule is in the shared cases, so T3's page and this action agree on it."""
+        self.assertTrue(CASES['answers'])
+        for case in CASES['answers']:
+            with self.subTest(case['//']):
+                self.assertIs(oq.is_answered(case['labelled'], case['comments'], case['labelEvents'],
+                                             RULES[case['rule']]), case['expect'])
 
 
 class Config(unittest.TestCase):
@@ -252,6 +273,96 @@ class WhoDecides(unittest.TestCase):
         self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/1/labels/status%3Aneeds-owner-decision', None)])
 
 
+class DatedDecisions(unittest.TestCase):
+    """#1121 follow-up: this repository's #80 and #900 answer in the dated form; label mode must not keep them waiting."""
+
+    def test_a_dated_decision_answers_a_labelled_question(self):
+        repos = {'acme/web': [
+            issue(80, 'Owner question: may agents merge?', labels=[LABEL],
+                  comments=['Owner decision 2026-11-14: **yes**. Go.'], labelled_at=[('2026-11-10T00:00:00Z', False)]),
+            issue(900, 'Issues page Q2: one list?', comments=['Owner decision 2026-11-27 (in chat, #1073): keep both.']),
+        ]}
+        code, writes, outputs, _, _ = run(repos, mode='label')
+        self.assertEqual(code, 0)
+        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/80/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(outputs['count'], '0')
+
+
+class TokenOwnLabels(unittest.TestCase):
+    """#1121 follow-up: run with a personal access token, the action's own label events come from a User. Do they still
+    not count as a person asking again?"""
+
+    def decided_then_labelled_by(self, login):
+        # a run read the title question while it waited, the owner decided, then that run's POST landed
+        return {'acme/web': [issue(1, 'Owner question: x', labels=[LABEL], comments=['Owner decision: no'],
+                                   labelled_at=[('2026-11-20T10:00:05Z', False, login)])]}
+
+    def test_the_tokens_own_label_does_not_ask_again(self):
+        gh = FakeGh(self.decided_then_labelled_by('Deploy-Bot'), user='deploy-bot')
+        code, writes, outputs, _, _ = run(None, mode='label', gh=gh)
+        self.assertEqual(code, 0)
+        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/1/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual((outputs['count'], gh.user_reads), ('0', 1))
+
+    def test_another_persons_label_still_asks_again(self):
+        _, writes, outputs, _, _ = run(self.decided_then_labelled_by('someone'), mode='label', user='deploy-bot')
+        self.assertEqual((writes, outputs['count']), ([], '1'))
+
+    def test_a_token_with_no_user_reads_label_events_as_before(self):
+        # GITHUB_TOKEN: `gh api user` is a 403; its own labels are a Bot's, a person's still asks again
+        _, writes, outputs, _, _ = run(self.decided_then_labelled_by('someone'), mode='label', user=None)
+        self.assertEqual((writes, outputs['count']), ([], '1'))
+
+    def test_the_user_is_read_once_and_only_when_a_persons_label_event_needs_it(self):
+        gh = FakeGh(REPO, user='deploy-bot')
+        run(None, mode='label', gh=gh)
+        self.assertEqual(gh.user_reads, 0)   # REPO's labelled answered question has no label events
+        repos = {'acme/web': [self.decided_then_labelled_by('a')['acme/web'][0],
+                              {**self.decided_then_labelled_by('b')['acme/web'][0], 'number': 2}]}
+        gh = FakeGh(repos, user='deploy-bot')
+        run(None, mode='label', gh=gh)
+        self.assertEqual(gh.user_reads, 1)
+
+    def test_a_failed_user_read_fails_the_step(self):
+        code, writes, outputs, _, lines = run(self.decided_then_labelled_by('x'), mode='label', fail='user')
+        self.assertEqual((code, writes, outputs), (1, [], {}))
+        self.assertIn('gh api user failed', lines[0])
+
+    def test_a_rate_limited_user_read_fails_the_step_rather_than_reading_as_no_user(self):
+        # also a 403, but the token may well be a person's: guessing "no user" could keep a question waiting
+        code, writes, outputs, _, lines = run(self.decided_then_labelled_by('x'), mode='label',
+                                              fail='user rate limit')
+        self.assertEqual((code, writes, outputs), (1, [], {}))
+        self.assertIn('rate limit', lines[0])
+
+
+class GitHubTimes(unittest.TestCase):
+    """GitHub writes times as `2026-11-20T10:00:00Z`. Python before 3.11 cannot read the `Z` with fromisoformat: is a
+    hand-labelled question still answered by a newer decision there, rather than waiting for ever?"""
+
+    class Py310(datetime.datetime):
+        @classmethod
+        def fromisoformat(cls, text):
+            if text.endswith('Z'):
+                raise ValueError(f'Invalid isoformat string: {text!r}')
+            return super().fromisoformat(text)
+
+    def test_a_z_time_reads_as_utc(self):
+        with mock.patch.object(oq.datetime, 'datetime', self.Py310):
+            self.assertEqual(oq._time('2026-11-20T10:00:00Z', None), 1795168800.0)
+        self.assertEqual(oq._time('2026-11-20T10:00:00', None), 1795168800.0)   # no zone: UTC, as GitHub's
+        self.assertIsNone(oq._time('20 November', None))
+
+    def test_a_decision_after_a_persons_label_answers_where_z_is_unreadable(self):
+        repos = {'acme/web': [issue(7, 'Deploy plan', labels=[LABEL], comments=['Owner decision: use A'],
+                                    labelled_at=[('2026-11-01T00:00:00Z', False)])]}
+        with mock.patch.object(oq.datetime, 'datetime', self.Py310):
+            code, writes, outputs, _, _ = run(repos, mode='label')
+        self.assertEqual(code, 0)
+        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/7/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(outputs['count'], '0')
+
+
 class Failures(unittest.TestCase):
     """Does a failed read, write or config stop the step red, with no outputs claiming a count?"""
 
@@ -293,13 +404,15 @@ class Failures(unittest.TestCase):
 
 class Readme(unittest.TestCase):
     def test_the_example_workflow_runs_on_the_default_branch_only(self):
-        """Fix round 1 of #1121: a workflow_dispatch on a branch read that branch's config (any label)."""
+        """Fix round 1 of #1121: a workflow_dispatch on a branch read that branch's config (any label). #1121 follow-up:
+        a schedule's payload may have no repository, which must not skip every scheduled run (as fork-secret-sweep.yml
+        lets a schedule through: it runs on the default branch)."""
         with open(os.path.join(HERE, 'README.md'), encoding='utf-8') as f:
             text = f.read()
         example = text.split('```yaml\n', 1)[1].split('```', 1)[0]
         self.assertIn('workflow_dispatch', example)
-        self.assertIn("    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)\n",
-                      example.split('  label:\n', 1)[1])
+        self.assertIn("    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}',"
+                      " github.event.repository.default_branch)\n", example.split('  label:\n', 1)[1])
 
 
 if __name__ == '__main__':
