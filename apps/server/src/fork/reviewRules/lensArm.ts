@@ -205,7 +205,7 @@ export function nitOnlyValues(body: string): string[] {
 }
 
 /** A lens name that reads as a quick check (`quick-check`, `quick check`, `quickcheck`, `Quick_Check r2`). */
-export const isQuickCheckName = (name: string): boolean =>
+const isQuickCheckName = (name: string): boolean =>
   lensKey(name).replace(/[\s_-]+/gu, "") === QUICK_CHECK;
 
 /** A `lens:` line anywhere in a body, read folded: its name is the text before the first field. */
@@ -227,7 +227,7 @@ export interface QuickCheckHold {
  * line above the header, a fence, a quote, no lens marker, edited, hidden, a short sha): every line, folded. A comment
  * that names no sha at all is taken as one of this head; one that names only other commits is not.
  */
-export function quickCheckHolds(
+function quickCheckHolds(
   posts: ReadonlyArray<LensStartPost>,
   head: string,
   sameChange: (read: string) => boolean = () => false,
