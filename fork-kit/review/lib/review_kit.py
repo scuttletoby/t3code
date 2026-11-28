@@ -43,7 +43,8 @@ DEFAULTS = {
     'version': SETTINGS_VERSION,
     'queue_config': '.github/pr-queue.json',
     # The 2026-11-28 eval (eval/README.md): Opus 5.5 medium found every confirmed bug high found on normal code, at
-    # about two thirds of the cost; on critical code it missed two that high found, so critical lenses keep high.
+    # about two thirds of the cost; on critical code it is not shown to be at parity (one extra miss each for two
+    # bugs), so critical lenses keep high. A file's `weight_runners` merges per weight over this one.
     'runner': {'model': 'claude-opus-5-5', 'effort': 'medium'},
     'weight_runners': {'critical': {'model': 'claude-opus-5-5', 'effort': 'high'}},
     'lens_runners': {},
@@ -138,6 +139,8 @@ def load_settings(root, path=None, base=None):
     if not isinstance(s['weight_runners'], dict):
         problems.append('weight_runners must be an object {"<weight>": {"model", "effort"}}')
     else:
+        # Per weight over the default, so a file that names only `light` keeps critical on high.
+        s['weight_runners'] = {**DEFAULTS['weight_runners'], **s['weight_runners']}
         problems += [f'weight_runners has {k!r}, which is no weight ({", ".join(review_config.WEIGHTS)})'
                      for k in s['weight_runners'] if k not in review_config.WEIGHTS]
         problems += [_runner_problem(v, f'weight_runners.{k}', forbidden) for k, v in s['weight_runners'].items()]
