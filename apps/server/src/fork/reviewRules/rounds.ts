@@ -139,7 +139,7 @@ export function judgeRounds(
  * The approach lens of a round that requires it. A block whose approach_at is a number but that names no lens (one
  * the type does not allow, from an older reader or a cast) throws ReviewPlanError: never read as no approach lens.
  */
-export function approachLensOf(review: ReviewBlock): string {
+function approachLensOf(review: ReviewBlock): string {
   const { approach_at: at, approach_lens: name } = review.rounds;
   if (typeof name !== "string") {
     throw new ReviewPlanError({
