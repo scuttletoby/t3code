@@ -8,6 +8,8 @@ first checks that the hook file is there, so a missing hook fails the way its ki
                          empty Python file would answer nothing, which lets the call run). It answers itself within 5 s of
                          its start; should Claude Code still cut it off at its timeout, the entry's
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
+  leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
+                         back (an edit keeps its history).
   capacity-pipe-guard,   fail OPEN: exit 1, which Claude Code shows as a hook error and then runs the call. These
   memory-index-guard,    guard mistakes, not attacks; refusing every call because a helper is gone would stop all
   bg-guard, agent-slots, work on the machine.
@@ -26,8 +28,11 @@ file (`agent-guards hooks`). Monitor runs shell text like Bash, so every hook th
 Monitor too, except poll-loop-guard: an until-condition in a Monitor is the right way to wait for a file, so it
 is wired for Bash only. Claude Code still runs the Bash entries for a Monitor call, with tool_name "Bash", so
 poll-loop-guard tells a Monitor apart by its tool_use_id in the transcript and lets its local waits through.
+leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER).
 """
 import json
+
+from agent_guards.leak import POST_TOOLS_MATCHER
 
 BIN = '/usr/local/bin'
 DROP_IN_NAME = 'agent-guards.json'
@@ -35,10 +40,11 @@ MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settin
 DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
-         'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge')
-CLOSED = {'actions-disable-guard'}               # a missing or failed hook refuses
+         'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
+         'leak-guard')
+CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
-FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard')   # run on every Bash call
+FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard')   # run on every Bash call
 WHAT_IS_LOST = {
     'actions-disable-guard': 'every Bash and Monitor command is refused until it is back',
     'capacity-pipe-guard': 'hook skipped, commands are NOT checked',
@@ -49,6 +55,7 @@ WHAT_IS_LOST = {
     'poll-loop-guard': 'hook skipped, wait loops and self-kills are NOT checked',
     'read-size-guard': 'hook skipped, Read sizes are NOT checked',
     'batch-nudge': 'hook skipped, no batching hint',
+    'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
@@ -57,6 +64,8 @@ ENTRIES = (
     ('PreToolUse', 'Bash|Monitor', [('capacity-pipe-guard', 10)]),
     ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
     ('PreToolUse', 'Read', [('read-size-guard', 5)]),
+    ('PreToolUse', 'Bash|Monitor', [('leak-guard', 10)]),
+    ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),
