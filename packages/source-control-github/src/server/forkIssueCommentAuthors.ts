@@ -1,19 +1,7 @@
 /**
- * Fork: who wrote an issue's decision comments. Upstream's issue read asks GitHub for no comment
- * `authorAssociation`, so the owner-questions page (rule:
- * packages/contracts/src/forkOwnerQuestions.ts) could judge a decision by its words alone, and
- * anyone may comment on a public repository. `getIssue` hands its comments here (a seam in
- * GitHubIssueTracker.ts): each comment the rule reads as a decision gets GitHub's association from
- * the REST comment list (`author_association`), which needs no generated GraphQL type, so the
- * shared generated schema file stays upstream's. Only an issue with a decision asks it, from the
- * first decision on (`since`), so one request reads it as a rule. Every other comment, and every
- * other issue, is as upstream reads it.
- *
- * A failed read gives each decision `authorAssociation: null`, which decides nothing: the page
- * shows the question as waiting rather than take a stranger's word; so does a decision past the
- * last page read. Older comment pages (`getComments`) carry no association; the page reads only
- * the issue's detail. Decisions are read by the default rule, as the page reads them: a page that
- * reads a project's own rule must ask here with it.
+ * Fork: GitHub's author association for an issue's decision comments (owner questions' author
+ * check), from the REST comment list: asking GraphQL would add an enum to upstream's generated
+ * schema. Only an issue with a decision reads it; a failed read gives its decisions null.
  */
 import {
   DEFAULT_OWNER_QUESTION_RULE,
@@ -21,7 +9,9 @@ import {
   type IssueComment,
 } from "@t3tools/contracts";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -57,9 +47,10 @@ export type ForkCommentAuthors = (
 
 /** One second before the earliest decision (`since` is "updated after"), or none if unreadable. */
 function sinceOf(decisions: ReadonlyArray<IssueComment>): string | undefined {
-  const times = decisions.map((comment) => Date.parse(comment.createdAt));
-  if (times.some((time) => Number.isNaN(time))) return undefined;
-  return new Date(Math.min(...times) - 1000).toISOString();
+  const times = decisions.map((comment) => DateTime.make(comment.createdAt));
+  if (!times.every(Option.isSome)) return undefined;
+  const earliest = Math.min(...times.map((time) => DateTime.toEpochMillis(time.value)));
+  return DateTime.formatIso(DateTime.makeUnsafe(earliest - 1000));
 }
 
 /** A comment's association as read, by its node id or else its URL. */
@@ -87,9 +78,8 @@ export const make = Effect.gen(function* () {
         path: `repos/${target.scope}/issues/${target.key}/comments?${query}`,
       });
       const decoded = response.truncated ? undefined : decodePage(response.body);
-      if (decoded === undefined || Result.isFailure(decoded)) {
-        return yield* Effect.fail("GitHub returned an unreadable comment page.");
-      }
+      // An unreadable page reads nobody: every decision gets null, as for a failed read.
+      if (decoded === undefined || Result.isFailure(decoded)) return new Map<string, string>();
       for (const comment of decoded.success) {
         found.set(comment.node_id, comment.author_association);
         found.set(comment.html_url, comment.author_association);
@@ -99,6 +89,8 @@ export const make = Effect.gen(function* () {
     return found;
   });
 
+  // Decisions as the default rule reads them, as the page does; a page that reads a project's own
+  // rule must ask here with it. Older comment pages (`getComments`) carry no association.
   const withAuthors: ForkCommentAuthors = (target, comments) => {
     const decisions = comments.filter((comment) =>
       isOwnerDecision(comment.body, DEFAULT_OWNER_QUESTION_RULE),

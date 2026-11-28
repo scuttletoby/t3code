@@ -20,7 +20,7 @@ import * as GitHubQuota from "./GitHubQuota.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 
 const PAGE = { hasNextPage: false, endCursor: null };
-const OWNER = { __typename: "User", login: "toby", avatarUrl: "https://avatars/toby" };
+const OWNER = { __typename: "User", login: "octo-owner", avatarUrl: "https://avatars/octo-owner" };
 const BOT = { __typename: "Bot", login: "github-actions", avatarUrl: "https://avatars/actions" };
 
 const comment = (id: string, body: string, createdAt: string) => ({
@@ -40,7 +40,7 @@ function detailAnswer(
 ) {
   return {
     data: {
-      viewer: { login: "toby" },
+      viewer: { login: "octo-owner" },
       repository: {
         viewerPermission: "ADMIN",
         planningStatuses: null,
@@ -345,8 +345,9 @@ describe("GitHub issue read for owner questions (fork)", () => {
         asked,
       );
       const issue = yield* api.getIssue(TARGET);
-      expect(restReads(asked).map((path) => new URLSearchParams(path?.split("?")[1]).get("page")))
-        .toEqual(["1", "2"]);
+      expect(
+        restReads(asked).map((path) => new URLSearchParams(path?.split("?")[1]).get("page")),
+      ).toEqual(["1", "2"]);
       expect(issue.comments.every((entry) => entry.authorAssociation === "OWNER")).toBe(true);
     }),
   );

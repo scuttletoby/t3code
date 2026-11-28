@@ -237,6 +237,10 @@ describe("the cases shared with the owner-questions action", () => {
   });
 });
 
+const decodeComment = Schema.decodeUnknownSync(IssueComment);
+const encodeComment = Schema.encodeSync(IssueComment);
+const decodeEncodedComment = Schema.decodeSync(IssueComment);
+
 // The page reads a comment through upstream's issue schema; a field it does not name is dropped.
 describe("IssueComment's author association", () => {
   const base = {
@@ -247,9 +251,7 @@ describe("IssueComment's author association", () => {
     url: null,
   };
   const roundTrip = (comment: unknown) =>
-    Schema.decodeUnknownSync(IssueComment)(
-      Schema.encodeSync(IssueComment)(Schema.decodeUnknownSync(IssueComment)(comment)),
-    );
+    decodeEncodedComment(encodeComment(decodeComment(comment)));
 
   it("keeps who wrote the comment, and the null of an unread one", () => {
     expect(roundTrip({ ...base, authorAssociation: "NONE" }).authorAssociation).toBe("NONE");
