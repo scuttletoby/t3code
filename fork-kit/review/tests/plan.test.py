@@ -113,8 +113,8 @@ class Plan(Project):
 
     def test_runners_by_weight_and_by_lens(self):
         """A lens's own runner wins over its weight's, and the weight's over `runner`; a weight not listed takes
-        `runner`. Settings replace the default `weight_runners` whole, so a project that lists only `normal` has no
-        critical entry left."""
+        `runner`. Settings merge `weight_runners` per weight over the default, so a project that lists only `normal`
+        or `light` keeps critical on high; only a `critical` entry changes it."""
         self.config()
         self.put('.github/review-kit.json', {'version': 1, 'runner': {'model': 'm-0', 'effort': 'medium'},
                                              'weight_runners': {'critical': {'model': 'm-c', 'effort': 'xhigh'}},
@@ -128,9 +128,29 @@ class Plan(Project):
         self.put('.github/review-kit.json', {'version': 1,
                                              'weight_runners': {'normal': {'model': 'm-n', 'effort': 'high'}}})
         out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
-        self.assertIn('  data-1: prompt .github/lenses/data.md; runner claude-opus-5-5 medium\n', out)
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner claude-opus-5-5 high\n', out)
         out = self.plan(changes(('M', 'src/app.ts')))[1]
         self.assertIn('  code: prompt .github/lenses/code.md; runner m-n high\n', out)
+
+    def test_a_file_that_names_only_light_keeps_critical_lenses_on_high(self):
+        """A file's `weight_runners` without `critical` never drops a critical change's lenses to `runner`
+        (medium): the default's critical entry stays unless the file names critical itself."""
+        self.config()
+        self.put('.github/review-kit.json', {'version': 1,
+                                             'weight_runners': {'light': {'model': 'claude-opus-5-5',
+                                                                          'effort': 'medium'}}})
+        out = self.plan(changes(('M', 'src/storage/wallet.ts'), ('M', 'src/app.ts')))[1]
+        for lens in ('data-1', 'data-2'):
+            self.assertIn(f'  {lens}: prompt .github/lenses/data.md; runner claude-opus-5-5 high\n', out)
+        self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 high\n', out)
+        out = self.plan(changes(('M', 'src/app.ts')))[1]
+        self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 medium\n', out)
+        # Lowering critical is an explicit entry.
+        self.put('.github/review-kit.json', {'version': 1,
+                                             'weight_runners': {'critical': {'model': 'claude-opus-5-5',
+                                                                             'effort': 'medium'}}})
+        out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner claude-opus-5-5 medium\n', out)
 
     def test_a_light_path_needs_none(self):
         self.config()
@@ -487,6 +507,9 @@ MUTATIONS = {
     'per-weight runners': ("r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or "
                            "settings['runner']", "r = settings['lens_runners'].get(name) or settings['runner']",
                            (Plan, 'test_a_critical_path_needs_two_independent_lenses')),
+    'weight_runners merge per weight': ("        s['weight_runners'] = {**DEFAULTS['weight_runners'], **s['weight_runners']}\n",
+                                        '',
+                                        (Plan, 'test_a_file_that_names_only_light_keeps_critical_lenses_on_high')),
     'weight_runners are checked': ("problems += [_runner_problem(v, f'weight_runners.{k}', forbidden)",
                                    "problems += [None and _runner_problem(v, f'weight_runners.{k}', forbidden)",
                                    (States, 'test_wrong_settings_values_are_all_named')),
