@@ -16,6 +16,7 @@ rounds, what happens to minors, the state question) and requiring the `state:` l
 No state: every run reads the files again, so the same input gives the same output. A missing, empty, old or broken
 file gives a plain message and exit 2, never a traceback.
 """
+import fnmatch
 import glob
 import json
 import os
@@ -31,6 +32,7 @@ sys.path.insert(0, GATE)
 sys.path.insert(0, os.path.join(os.path.dirname(GATE), 'head-check'))
 import config as gate_config  # noqa: E402
 import head_check  # noqa: E402
+import review_config  # noqa: E402
 import lens  # noqa: E402
 import review_judge  # noqa: E402
 
@@ -40,7 +42,11 @@ STATE_QUESTION = 'What happens when this runs again, stops half-way, or meets ex
 DEFAULTS = {
     'version': SETTINGS_VERSION,
     'queue_config': '.github/pr-queue.json',
-    'runner': {'model': 'claude-opus-5-5', 'effort': 'high'},
+    # The 2026-11-28 eval (eval/README.md): Opus 5.5 medium found every confirmed bug high found on normal code, at
+    # about two thirds of the cost; on critical code it is not shown to be at parity (one extra miss each for two
+    # bugs), so critical lenses keep high. A file's `weight_runners` merges per weight over this one.
+    'runner': {'model': 'claude-opus-5-5', 'effort': 'medium'},
+    'weight_runners': {'critical': {'model': 'claude-opus-5-5', 'effort': 'high'}},
     'lens_runners': {},
     'audit_runner': {'model': 'claude-fable-5-2', 'effort': 'high'},
     'forbidden_efforts': ['low', 'max'],
@@ -87,13 +93,20 @@ def _runner_problem(v, where, forbidden):
     return None
 
 
-def load_settings(root, path=None):
-    """(settings, note). The project's kit settings over DEFAULTS; no file: DEFAULTS, and the note says so. Problem for an
-    empty file, a file that is not a JSON object, a newer or unknown version, an unknown key or a wrong value (every
-    problem named at once)."""
+def load_settings(root, path=None, base=None):
+    """(settings, note). The project's kit settings over DEFAULTS; no file: DEFAULTS, and the note says so. Read from
+    the commit `base` (a full sha) with git when given, as load_queue_config reads the queue config, else from the file.
+    Problem for an empty file, a file that is not a JSON object or not UTF-8, a newer or unknown version, an unknown key
+    or a wrong value (every problem named at once)."""
     rel = path or SETTINGS
-    full = os.path.join(root, rel)
-    text = read_text(full, 'the kit settings')
+    if base:
+        data = base_file(root, base, rel)
+        try:
+            text = None if data is None else data.decode('utf-8')
+        except UnicodeDecodeError:
+            raise Problem(f'the kit settings {rel} at {base[:12]} are not UTF-8 text') from None
+    else:
+        text = read_text(os.path.join(root, rel), 'the kit settings')
     if text is None:
         if path:
             raise Problem(f'the kit settings {rel} do not exist (given with --settings)')
@@ -123,6 +136,14 @@ def load_settings(root, path=None):
         problems.append('lens_runners must be an object {"<lens name>": {"model", "effort"}}')
     else:
         problems += [_runner_problem(v, f'lens_runners.{k}', forbidden) for k, v in s['lens_runners'].items()]
+    if not isinstance(s['weight_runners'], dict):
+        problems.append('weight_runners must be an object {"<weight>": {"model", "effort"}}')
+    else:
+        # Per weight over the default, so a file that names only `light` keeps critical on high.
+        s['weight_runners'] = {**DEFAULTS['weight_runners'], **s['weight_runners']}
+        problems += [f'weight_runners has {k!r}, which is no weight ({", ".join(review_config.WEIGHTS)})'
+                     for k in s['weight_runners'] if k not in review_config.WEIGHTS]
+        problems += [_runner_problem(v, f'weight_runners.{k}', forbidden) for k, v in s['weight_runners'].items()]
     if not isinstance(s['queue_config'], str) or not s['queue_config']:
         problems.append('queue_config must be the repo-relative path of the queue config')
     if not (isinstance(s['lens_rounds'], int) and not isinstance(s['lens_rounds'], bool) and 1 <= s['lens_rounds'] <= 20):
@@ -168,9 +189,17 @@ def base_file(root, base, rel):
     return r.stdout
 
 
-def other_settings(root):
+def other_settings(root, base=None):
     """Files in `.github` named like kit settings under another name (the fork's `fork-review-kit.json`): the plan
-    names them when it found no settings and no queue config, as the likely missing --settings."""
+    names them when it found no settings and no queue config, as the likely missing --settings. With `base` (a full
+    sha), the files of that commit's `.github`, read with git."""
+    if base:
+        r = subprocess.run(['git', '-C', root, 'ls-tree', '-z', '--name-only', '--full-tree', base, '--', '.github/'],
+                           capture_output=True)
+        if r.returncode != 0:
+            raise Problem(f'git cannot read the tree of {base[:12]} in {root}: {_git_said(r)}')
+        names = [os.fsdecode(n) for n in r.stdout.split(b'\0') if n]
+        return sorted(n for n in names if fnmatch.fnmatchcase(n, '.github/*review-kit*.json') and n != SETTINGS)
     found = glob.glob(os.path.join(glob.escape(os.path.join(root, '.github')), '*review-kit*.json'))
     return sorted(os.path.relpath(f, root) for f in found if os.path.relpath(f, root) != SETTINGS)
 
@@ -242,8 +271,9 @@ def changes_from(root, base=None, changes=None):
         raise Problem(str(e)) from None
 
 
-def runner_text(settings, name):
-    r = settings['lens_runners'].get(name) or settings['runner']
+def runner_text(settings, name, weight):
+    """A lens's runner: its own (`lens_runners`), else its change's weight's (`weight_runners`), else `runner`."""
+    r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or settings['runner']
     return f'{r["model"]} {r["effort"]}'
 
 
@@ -275,19 +305,21 @@ def plan(root, settings, cfg, note, changes):
         out.append(f'lenses: {", ".join(lenses)} ({how})')
         for n in lenses:
             prompt = prompts.get(n, 'the kit\'s built-in lens text (SKILL.md, "Lens prompt")')
-            out.append(f'  {n}: prompt {prompt}; runner {runner_text(settings, n)}')
+            out.append(f'  {n}: prompt {prompt}; runner {runner_text(settings, n, weight)}')
     out.append(f'why: {why}')
     out.append(f'state question (word for word in every lens prompt, answered on a `state:` line): '
                f'{settings["state_question"].strip()}')
     rounds = f'lens rounds: at most {settings["lens_rounds"]}; after that the orchestrator checks each fix diff itself'
     if review is not None:
-        rounds += (f'; the gate caps rounds at {review.rounds.max} and asks for the lens '
-                   f'{review.rounds.approach_lens!r} from round {review.rounds.approach_at}')
+        rounds += f'; the gate caps rounds at {review.rounds.max} and asks for ' + (
+            'no approach lens' if review.rounds.approach_at is None else
+            f'the lens {review.rounds.approach_lens!r} from round {review.rounds.approach_at}')
         if settings['lens_rounds'] > review.rounds.max:
             out.append(f'note: lens_rounds {settings["lens_rounds"]} is above the gate\'s rounds.max '
                        f'{review.rounds.max}: the gate fails the head first')
     out.append(rounds)
-    out.append(f'stuck after the last lens round: one audit, {runner_text({**settings, "runner": settings["audit_runner"]}, "")}'
+    audit = {**settings, 'runner': settings['audit_runner'], 'lens_runners': {}, 'weight_runners': {}}
+    out.append(f'stuck after the last lens round: one audit, {runner_text(audit, "", "")}'
                f' ("good enough to merge / what next")')
     out.append(f'minors: {MINORS[settings["minors"]]}')
     out.append(f'findings: {"judged by the gate" if review is not None and review.findings else "not judged by the gate"}'
