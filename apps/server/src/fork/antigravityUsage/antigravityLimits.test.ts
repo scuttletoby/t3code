@@ -24,11 +24,13 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import {
+  accountDigest,
   type LimitsPolicy,
   makeAntigravityLimits,
   makeCliRun,
   overlay,
   type RunContext,
+  type RunResult,
   SIGN_IN_FILE,
   STOPPED_MARKER,
 } from "./antigravityLimits.ts";
@@ -66,6 +68,8 @@ const fixture = Effect.fn("AntigravityLimitsTest.fixture")(function* (
     readonly backgroundIntervalMs?: number | null;
   } = {},
 ) {
+  // The account in the instance's sign-in file (a stand-in digest); a run reads it at its start.
+  const account = yield* Ref.make<string | undefined>("account-a");
   const snapshot = yield* Ref.make<ServerProvider>({ ...provider, ...options.snapshot });
   const enabled = yield* Ref.make(options.enabled ?? true);
   const backgroundIntervalMs = yield* Ref.make<number | null>(
@@ -87,14 +91,23 @@ const fixture = Effect.fn("AntigravityLimitsTest.fixture")(function* (
     Effect.gen(function* () {
       const outcome = outcomes[Math.min(contexts.length, outcomes.length - 1)]!;
       contexts.push(context);
+      const digest = yield* Ref.get(account);
       if (options.gate) yield* Deferred.await(options.gate);
-      return outcome === "crash" ? yield* Effect.die("crashed") : outcome;
+      if (outcome === "crash") return yield* Effect.die("crashed");
+      return digest === undefined
+        ? { outcome }
+        : { outcome, account: { signIn: "sign-in-file", digest } };
     });
   const policy: LimitsPolicy = {
     enabled: Ref.get(enabled),
     backgroundIntervalMs: Ref.get(backgroundIntervalMs),
   };
-  const limits = yield* makeAntigravityLimits({ base, run, policy });
+  const limits = yield* makeAntigravityLimits({
+    base,
+    run,
+    accountIn: () => Ref.get(account),
+    policy,
+  });
   return {
     limits,
     runs: () => contexts.length,
@@ -104,6 +117,7 @@ const fixture = Effect.fn("AntigravityLimitsTest.fixture")(function* (
       Ref.update(snapshot, (current) => ({ ...current, ...patch })),
     setEnabled: (next: boolean) => Ref.set(enabled, next),
     setBackgroundIntervalMs: (next: number | null) => Ref.set(backgroundIntervalMs, next),
+    setAccount: (next: string | undefined) => Ref.set(account, next),
   };
 });
 
@@ -309,6 +323,8 @@ describe("Antigravity limits from /usage", () => {
         yield* advance("1 minute");
         expect((yield* on.limits.getSnapshot).usageLimits?.windows).toHaveLength(3);
         yield* on.setEnabled(false);
+        // Hidden on the next read, not a minute later at the tick.
+        expect((yield* on.limits.getSnapshot).usageLimits).toBeUndefined();
         yield* advance("1 minute");
         expect((yield* on.limits.getSnapshot).usageLimits).toBeUndefined();
         yield* advance("20 minutes");
@@ -334,6 +350,55 @@ describe("Antigravity limits from /usage", () => {
       // A longer headless interval spaces the checks out the same way.
       yield* advance("10 minutes");
       expect(runs()).toBe(2);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reads an instance whose sign-in is not checked yet, as after a restart", () =>
+    Effect.gen(function* () {
+      // The probe reports "unknown" until a chat starts; the registry shows the saved account.
+      const { limits, runs } = yield* fixture([reading], {
+        snapshot: { auth: { status: "unknown", type: "oauth-personal" } },
+      });
+      yield* advance("1 minute");
+      expect(runs()).toBe(1);
+      expect((yield* limits.getSnapshot).usageLimits?.windows).toHaveLength(3);
+      yield* advance("10 minutes");
+      expect(runs()).toBe(2);
+      expect((yield* limits.getSnapshot).usageLimits?.windows).toHaveLength(3);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("hides a reading once the instance signs in to another account, and reads it", () =>
+    Effect.gen(function* () {
+      const { limits, runs, setAccount } = yield* fixture([reading, failed(MESSAGES.timedOut)]);
+      yield* advance("1 minute");
+      expect((yield* limits.getSnapshot).usageLimits?.windows).toHaveLength(3);
+      // A sign-in over the old one: no sign-out between, so only the file tells.
+      yield* setAccount("account-b");
+      expect((yield* limits.getSnapshot).usageLimits).toBeUndefined();
+      yield* advance("1 minute");
+      expect(runs()).toBe(2);
+      // The new account's first run failed: its reason, never the old account's windows.
+      expect((yield* limits.getSnapshot).usageLimits).toMatchObject({
+        windows: [],
+        unavailable: { message: MESSAGES.timedOut },
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not show what a run read for an account signed out while it ran", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      const { limits, runs, setAccount } = yield* fixture([reading], { gate });
+      yield* advance("1 minute");
+      expect(runs()).toBe(1);
+      yield* setAccount("account-b");
+      yield* Deferred.succeed(gate, undefined);
+      yield* Effect.yieldNow;
+      expect((yield* limits.getSnapshot).usageLimits).toBeUndefined();
+      yield* advance("1 minute");
+      expect(runs()).toBe(2);
+      expect((yield* limits.getSnapshot).usageLimits?.windows).toHaveLength(3);
     }).pipe(Effect.scoped),
   );
 
@@ -450,21 +515,28 @@ describe("Antigravity limits overlay", () => {
 describe("Antigravity /usage run", () => {
   /**
    * A fake CLI with the driver's spawn shape: ACP flags naming the instance's profile, its
-   * environment (with the server's HOME) and a per-run temp folder. The profile holds a sign-in.
+   * environment (with the server's HOME) and a per-run folder made and removed with the run's
+   * scope, under `runtimeTemp`. On "win32" the run folder is TEMP and an inherited TMPDIR names a
+   * shared folder, as under Git Bash. The profile holds a sign-in.
    */
   const fakeCli = Effect.fn("AntigravityLimitsTest.fakeCli")(function* (
     script: string,
-    options: { readonly version?: string | null; readonly signIn?: boolean } = {},
+    options: {
+      readonly version?: string | null;
+      readonly signIn?: boolean;
+      readonly platform?: "win32";
+    } = {},
   ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped();
-    const runTemp = path.join(directory, "run-temp");
+    const runtimeTemp = path.join(directory, "runtime-temp");
+    const sharedTemp = path.join(directory, "shared-tmp");
     const profile = path.join(directory, "profile");
     const acp = path.join(profile, "antigravity-acp");
     const realHome = path.join(directory, "real-home");
     const globalCli = path.join(realHome, ".gemini", "antigravity-cli");
-    for (const folder of [runTemp, acp, globalCli]) {
+    for (const folder of [runtimeTemp, sharedTemp, acp, globalCli]) {
       yield* fs.makeDirectory(folder, { recursive: true });
     }
     // Stand-ins, never real tokens: the global CLI's sign-in and this instance's.
@@ -479,49 +551,81 @@ describe("Antigravity /usage run", () => {
     yield* fs.writeFileString(command, `#!/bin/sh\n${script}\n`);
     yield* fs.chmod(command, 0o755);
     const prepareSpawn = (cwd: string, baseEnv: NodeJS.ProcessEnv) =>
-      Effect.succeed({
-        executable: { version: options.version === undefined ? "1.5.18" : options.version },
-        spawn: {
-          command,
-          args: ["acp", "--gemini-dir", profile, "--app-data-dir", "antigravity-acp"],
-          cwd,
-          env: {
-            ...baseEnv,
-            PATH: process.env.PATH,
-            GEMINI_HOME: profile,
-            TMPDIR: runTemp,
-            ARGS: argsFile,
-            REPORT: reportFile,
+      Effect.gen(function* () {
+        const runTemp = yield* Effect.acquireRelease(
+          fs.makeTempDirectory({ directory: runtimeTemp, prefix: "run-" }),
+          (folder) => fs.remove(folder, { recursive: true, force: true }).pipe(Effect.orDie),
+        );
+        const temp =
+          options.platform === "win32"
+            ? { TEMP: runTemp, TMP: runTemp, TMPDIR: sharedTemp }
+            : { TMPDIR: runTemp };
+        return {
+          executable: { version: options.version === undefined ? "1.5.18" : options.version },
+          spawn: {
+            command,
+            args: ["acp", "--gemini-dir", profile, "--app-data-dir", "antigravity-acp"],
+            cwd,
+            env: {
+              ...baseEnv,
+              PATH: process.env.PATH,
+              GEMINI_HOME: profile,
+              ...temp,
+              ARGS: argsFile,
+              REPORT: reportFile,
+            },
           },
-        },
+        };
       });
     const calls = fs
       .exists(argsFile)
       .pipe(
         Effect.flatMap((exists) => (exists ? fs.readFileString(argsFile) : Effect.succeed(""))),
       );
+    /** What the runs left behind, in the driver's temp and in the shared one. */
+    const leftovers = Effect.all([fs.readDirectory(runtimeTemp), fs.readDirectory(sharedTemp)]);
     const serverEnvironment = {
       HOME: realHome,
       USERPROFILE: realHome,
       XDG_CONFIG_HOME: path.join(realHome, ".config"),
     };
-    return { prepareSpawn, calls, runTemp, profile, acp, realHome, globalCli, serverEnvironment };
+    return {
+      prepareSpawn,
+      calls,
+      leftovers,
+      runtimeTemp,
+      profile,
+      acp,
+      realHome,
+      globalCli,
+      serverEnvironment,
+    };
   });
   const personal = { authMethod: "oauth-personal" } as const;
+  const business = { authMethod: "oauth-business" } as const;
   const known = { version: undefined };
+  const outcomeOf = <E, R>(run: Effect.Effect<RunResult, E, R>) =>
+    Effect.map(run, (result) => result.outcome);
 
   it.effect.skipIf(IS_WINDOWS)(
     "runs /usage in print mode inside the run's temp folder and reads the report",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const { prepareSpawn, calls, runTemp } = yield* fakeCli(
-          'printf "%s\\n" "$PWD" "$@" > "$ARGS"; cat "$REPORT"',
+        const path = yield* Path.Path;
+        const { prepareSpawn, calls, runtimeTemp } = yield* fakeCli(
+          'printf "%s\\n" "$(pwd -P)" "$@" > "$ARGS"; cat "$REPORT"',
         );
-        const outcome = yield* makeCliRun(prepareSpawn, {}, personal, known);
-        expect(outcome).toEqual(reading);
+        const result = yield* makeCliRun(prepareSpawn, {}, personal, known);
+        expect(result).toEqual({
+          outcome: reading,
+          account: {
+            signIn: expect.stringContaining(SIGN_IN_FILE),
+            digest: accountDigest("instance-account"),
+          },
+        });
         const [cwd, ...args] = (yield* calls).trim().split("\n");
-        expect(yield* fs.realPath(cwd!)).toBe(yield* fs.realPath(runTemp));
+        expect(path.dirname(cwd!)).toBe(yield* fs.realPath(runtimeTemp));
         expect(args).toEqual(["-p", "/usage", "--output-format", "json", "--print-timeout", "25s"]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -535,22 +639,29 @@ describe("Antigravity /usage run", () => {
         // Print mode reads $HOME/.gemini/antigravity-cli and writes there (a refreshed token,
         // its config). The script answers only for this instance's sign-in, as the real CLI
         // would answer for whichever account it finds.
-        const { prepareSpawn, calls, runTemp, acp, realHome, globalCli, serverEnvironment } =
+        const { prepareSpawn, calls, runtimeTemp, acp, realHome, globalCli, serverEnvironment } =
           yield* fakeCli(
             [
-              'printf "%s\\n" "$HOME" "${GEMINI_HOME-unset}" "${XDG_CONFIG_HOME-unset}" > "$ARGS"',
               'token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"',
+              'printf "%s\\n" "$HOME" "${GEMINI_HOME-unset}" "${XDG_CONFIG_HOME-unset}" \\',
+              '  "${SSH_CONNECTION-unset}" "$(ls -l "$token" | cut -c1-10)" > "$ARGS"',
               'if [ "$(cat "$token")" != instance-account ]; then echo "Authentication required" >&2; exit 1; fi',
               'echo refreshed > "$token"; mkdir -p "$HOME/.gemini/config"',
               'cat "$REPORT"',
             ].join("\n"),
           );
-        const outcome = yield* makeCliRun(prepareSpawn, serverEnvironment, personal, known);
+        const outcome = yield* outcomeOf(
+          makeCliRun(prepareSpawn, serverEnvironment, personal, known),
+        );
         expect(outcome).toEqual(reading);
-        const [home, geminiHome, xdgConfig] = (yield* calls).trim().split("\n");
-        expect(path.dirname(home!)).toBe(runTemp);
+        const [home, geminiHome, xdgConfig, ssh, copyMode] = (yield* calls).trim().split("\n");
+        expect(path.dirname(path.dirname(home!))).toBe(runtimeTemp);
         expect(geminiHome).toBe("unset");
         expect(xdgConfig).toBe("unset");
+        // The 1.5 CLI reads the shared OS keyring first unless it believes it runs over SSH.
+        expect(ssh).not.toBe("unset");
+        // The copy is private to the server's user.
+        expect(copyMode).toBe("-rw-------");
         // The instance's own file and the real home are as they were.
         expect(yield* fs.readFileString(path.join(acp, SIGN_IN_FILE))).toBe("instance-account");
         expect(yield* fs.readDirectory(acp)).toEqual([SIGN_IN_FILE]);
@@ -560,9 +671,53 @@ describe("Antigravity /usage run", () => {
           path.join(".gemini", "antigravity-cli"),
           path.join(".gemini", "antigravity-cli", SIGN_IN_FILE),
         ]);
-        // The copy is private to the server's user.
-        const copy = yield* fs.stat(path.join(home!, ".gemini", "antigravity-cli", SIGN_IN_FILE));
-        expect(copy.mode & 0o077).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(IS_WINDOWS)(
+    "uses the run's own TEMP on Windows, never an inherited TMPDIR, and drops case aliases",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { prepareSpawn, calls, leftovers, runtimeTemp, realHome } = yield* fakeCli(
+          [
+            'printf "%s\\n" "$HOME" "${Gemini_Home-unset}" "${Xdg_Config_Home-unset}" \\',
+            '  "${UserProfile-unset}" > "$ARGS"',
+            'cat "$REPORT"',
+          ].join("\n"),
+          { platform: "win32" },
+        );
+        // Windows names are case-insensitive: these aliases would reach the CLI as HOME and co.
+        const serverEnvironment = {
+          UserProfile: realHome,
+          Gemini_Home: realHome,
+          Xdg_Config_Home: realHome,
+        };
+        const outcome = yield* outcomeOf(
+          makeCliRun(prepareSpawn, serverEnvironment, personal, known),
+        ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+        expect(outcome).toEqual(reading);
+        const [home, ...aliases] = (yield* calls).trim().split("\n");
+        expect(path.dirname(path.dirname(home!))).toBe(runtimeTemp);
+        expect(aliases).toEqual(["unset", "unset", "unset"]);
+        expect(yield* leftovers).toEqual([[], []]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(IS_WINDOWS)(
+    "removes the run folder and the sign-in copy after a run and after a timeout",
+    () =>
+      Effect.gen(function* () {
+        const done = yield* fakeCli('cat "$REPORT"');
+        expect(yield* outcomeOf(makeCliRun(done.prepareSpawn, {}, personal, known))).toEqual(
+          reading,
+        );
+        expect(yield* done.leftovers).toEqual([[], []]);
+        const slow = yield* fakeCli("exec sleep 30");
+        expect(
+          yield* outcomeOf(makeCliRun(slow.prepareSpawn, {}, personal, known, "300 millis")),
+        ).toEqual({ _tag: "failed", message: MESSAGES.timedOut });
+        expect(yield* slow.leftovers).toEqual([[], []]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -570,21 +725,27 @@ describe("Antigravity /usage run", () => {
     Effect.gen(function* () {
       const { prepareSpawn, calls } = yield* fakeCli('echo called > "$ARGS"', { signIn: false });
       expect(yield* makeCliRun(prepareSpawn, {}, personal, known)).toEqual({
-        _tag: "failed",
-        message: MESSAGES.noSignIn,
+        outcome: { _tag: "failed", message: MESSAGES.noSignIn },
       });
       expect(yield* calls).toBe("");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect.skipIf(IS_WINDOWS)(
-    "runs a business account without a file, as it may use the keyring",
+    "runs a business account only from its own sign-in file, never the shared keyring",
     () =>
       Effect.gen(function* () {
-        const { prepareSpawn } = yield* fakeCli('cat "$REPORT"', { signIn: false });
-        expect(
-          yield* makeCliRun(prepareSpawn, {}, { authMethod: "oauth-business" }, known),
-        ).toEqual(reading);
+        const withFile = yield* fakeCli('cat "$REPORT"');
+        expect(yield* outcomeOf(makeCliRun(withFile.prepareSpawn, {}, business, known))).toEqual(
+          reading,
+        );
+        // Without its own file the CLI would read the keyring entry other accounts share.
+        const keyring = yield* fakeCli('echo called > "$ARGS"', { signIn: false });
+        expect(yield* outcomeOf(makeCliRun(keyring.prepareSpawn, {}, business, known))).toEqual({
+          _tag: "failed",
+          message: MESSAGES.keyringSignIn,
+        });
+        expect(yield* keyring.calls).toBe("");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -592,7 +753,7 @@ describe("Antigravity /usage run", () => {
     Effect.gen(function* () {
       for (const version of ["1.4.2", null, "unknown"]) {
         const { prepareSpawn, calls } = yield* fakeCli('echo called > "$ARGS"', { version });
-        const outcome = yield* makeCliRun(prepareSpawn, {}, personal, known);
+        const outcome = yield* outcomeOf(makeCliRun(prepareSpawn, {}, personal, known));
         expect(outcome).toEqual({
           _tag: "failed",
           message: version === "1.4.2" ? MESSAGES.tooOld(version) : MESSAGES.noVersion,
@@ -607,14 +768,13 @@ describe("Antigravity /usage run", () => {
     () =>
       Effect.gen(function* () {
         const { prepareSpawn } = yield* fakeCli('cat "$REPORT"', { version: null });
-        expect(yield* makeCliRun(prepareSpawn, {}, personal, { version: "1.5.18" })).toEqual(
-          reading,
-        );
+        expect(
+          yield* outcomeOf(makeCliRun(prepareSpawn, {}, personal, { version: "1.5.18" })),
+        ).toEqual(reading);
         const old = yield* fakeCli('cat "$REPORT"', { version: null });
-        expect(yield* makeCliRun(old.prepareSpawn, {}, personal, { version: "1.5.2" })).toEqual({
-          _tag: "failed",
-          message: MESSAGES.tooOld("1.5.2"),
-        });
+        expect(
+          yield* outcomeOf(makeCliRun(old.prepareSpawn, {}, personal, { version: "1.5.2" })),
+        ).toEqual({ _tag: "failed", message: MESSAGES.tooOld("1.5.2") });
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -629,11 +789,11 @@ describe("Antigravity /usage run", () => {
           `echo called >> "$ARGS"; echo '${spent}'`,
         );
         const stopped = { _tag: "failed", message: MESSAGES.spentTurn, stop: true };
-        expect(yield* makeCliRun(prepareSpawn, {}, personal, known)).toEqual(stopped);
+        expect(yield* outcomeOf(makeCliRun(prepareSpawn, {}, personal, known))).toEqual(stopped);
         const marker = path.join(profile, STOPPED_MARKER);
         expect(JSON.parse(yield* fs.readFileString(marker))).toEqual({ version: "1.5.18" });
         // A new instance (after a restart or a rebuild) does not start this CLI again.
-        expect(yield* makeCliRun(prepareSpawn, {}, personal, known)).toEqual(stopped);
+        expect(yield* outcomeOf(makeCliRun(prepareSpawn, {}, personal, known))).toEqual(stopped);
         expect((yield* calls).trim().split("\n")).toHaveLength(1);
         // A garbled marker is ignored, as is one for another version.
         for (const contents of ["{garbled", JSON.stringify({ version: "1.5.17" })]) {
@@ -644,18 +804,10 @@ describe("Antigravity /usage run", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live.skipIf(IS_WINDOWS)("stops a run that takes too long", () =>
-    Effect.gen(function* () {
-      const { prepareSpawn } = yield* fakeCli("exec sleep 30");
-      const outcome = yield* makeCliRun(prepareSpawn, {}, personal, known, "300 millis");
-      expect(outcome).toEqual({ _tag: "failed", message: MESSAGES.timedOut });
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
   it.effect.skipIf(IS_WINDOWS)("reads a garbled report as a reason", () =>
     Effect.gen(function* () {
       const { prepareSpawn } = yield* fakeCli('echo "{garbled"');
-      expect(yield* makeCliRun(prepareSpawn, {}, personal, known)).toEqual({
+      expect(yield* outcomeOf(makeCliRun(prepareSpawn, {}, personal, known))).toEqual({
         _tag: "failed",
         message: MESSAGES.unreadable,
       });
@@ -666,9 +818,24 @@ describe("Antigravity /usage run", () => {
     Effect.gen(function* () {
       const prepare = () => Effect.die("crashed");
       expect(yield* makeCliRun(prepare, {}, personal, known)).toEqual({
-        _tag: "failed",
-        message: MESSAGES.unreadable,
+        outcome: { _tag: "failed", message: MESSAGES.unreadable },
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it("names an account by its email, so a refreshed access token is the same account", () => {
+    const signIn = (email: string, accessToken: string) =>
+      JSON.stringify({
+        token: { access_token: accessToken, refresh_token: "refresh" },
+        id_token_email: email,
+      });
+    expect(accountDigest(signIn("a@example.invalid", "one"))).toBe(
+      accountDigest(signIn("a@example.invalid", "two")),
+    );
+    expect(accountDigest(signIn("a@example.invalid", "one"))).not.toBe(
+      accountDigest(signIn("b@example.invalid", "one")),
+    );
+    expect(accountDigest("not json")).toBe(accountDigest("not json"));
+    expect(accountDigest("not json")).not.toBe(accountDigest("other"));
+  });
 });

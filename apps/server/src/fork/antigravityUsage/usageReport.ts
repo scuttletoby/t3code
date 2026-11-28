@@ -1,7 +1,7 @@
 /**
  * Fork: reads the Antigravity CLI's own `/usage` report (`antigravity -p /usage --output-format
- * json`). It is the CLI's supported command, so T3 calls no Google API and reads no token (it
- * only copies the instance's sign-in file for the run, see antigravityLimits.ts).
+ * json`). It is the CLI's supported command, so T3 calls no Google API and uses no token itself
+ * (it copies the instance's sign-in file for the run, see antigravityLimits.ts).
  */
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -65,6 +65,8 @@ export const MESSAGES = {
   noVersion:
     "T3 does not know this Antigravity CLI's version yet, so it does not ask it for limits. Start a chat with this instance once.",
   noSignIn: "T3 could not find this instance's Antigravity sign-in. Sign in again to see limits.",
+  keyringSignIn:
+    "This instance's Antigravity sign-in is in the system keyring, which other accounts share, so T3 does not ask it for limits.",
   tooOld: (version: string) =>
     `Antigravity CLI ${version} is older than ${MINIMUM_USAGE_CLI_VERSION}; update it to see limits.`,
 } as const;
