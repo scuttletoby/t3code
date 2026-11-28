@@ -435,7 +435,7 @@ NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails
 @dataclass(frozen=True)
 class Rounds:
     round: int          # review_round of the lens headers
-    approach: bool      # the approach lens is required (round >= rounds.approach_at and no person decided)
+    approach: bool      # the approach lens is required (round >= rounds.approach_at, not null, and no person decided)
     over_cap: bool      # round > rounds.max and no person decided
     findings: tuple     # (lens key, kind, line) of every blocker or major no later round or person cleared
     problems: tuple     # why the head fails, plain text; empty: findings and rounds pass
@@ -473,8 +473,9 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
     problems = []
     if over:
         problems.append(f'review round {n} is past the cap of {cap} rounds (issue #100): no more rounds; a person '
-                        f'decides: close the pull request, or {way}. A person\'s override alone is enough, also for a '
-                        f'required approach lens that never posted')
+                        f'decides: close the pull request, or {way}. A person\'s override alone is enough'
+                        + ('' if review.rounds.approach_at is None else
+                           ', also for a required approach lens that never posted'))
     found = []
     if review.findings:
         for key in sorted(reports):
@@ -499,5 +500,5 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                      f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
                      f'(`major: none`); or {way}')
             problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {line!r}; {again}')
-    approach = n >= review.rounds.approach_at and not decided
+    approach = review.rounds.approach_at is not None and n >= review.rounds.approach_at and not decided
     return Rounds(n, approach, over, tuple(found), tuple(problems))
