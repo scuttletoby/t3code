@@ -220,7 +220,7 @@ const escapeRegExp = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/gu, "
  * counts; a valid override (its author association, never edited, not hidden) is kept with its sha; any other post
  * counts only with a lens author association.
  */
-function lensPosts(raw: ReadonlyArray<RawPost>, config: QueueConfig): LensStartPost[] {
+export function lensPosts(raw: ReadonlyArray<RawPost>, config: QueueConfig): LensStartPost[] {
   const bots = config.botLogins.map((login) => login.toLowerCase());
   const overrideRe = new RegExp(`^${escapeRegExp(config.overridePrefix)} ([0-9a-f]{40}):`, "u");
   const posts: LensStartPost[] = [];
