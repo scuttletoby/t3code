@@ -10,12 +10,13 @@ import { Cause } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  commentsOfDetail,
+  labelEventsOf,
   listingGaps,
   ownerQuestionCandidates,
   ownerQuestionRuleText,
   ownerQuestionTargets,
   readInFull,
+  readOfDetail,
   waitingOnYou,
 } from "./waitingOnYou.logic";
 
@@ -182,26 +183,60 @@ describe("listingGaps", () => {
   });
 });
 
-describe("commentsOfDetail", () => {
-  const detail = { comments: [{ body: "Owner decision: yes." }] };
+describe("readOfDetail", () => {
+  const detail = {
+    comments: [{ body: "Owner decision: yes." }],
+    events: [
+      {
+        kind: "labeled" as const,
+        detail: "status:needs-owner-decision",
+        actor: { login: "github-actions", name: null, avatarUrl: null, isBot: true },
+        createdAt: "2026-11-02T00:00:00Z",
+      },
+      { kind: "closed" as const, detail: null, actor: null, createdAt: "2026-11-03T00:00:00Z" },
+    ],
+  };
 
-  it("gives the comments a read returned", () => {
-    expect(commentsOfDetail(AsyncResult.success(detail))).toEqual(detail.comments);
+  it("gives the comments and label events a read returned", () => {
+    expect(readOfDetail(AsyncResult.success(detail))).toEqual({
+      comments: detail.comments,
+      labelEvents: [
+        { label: "status:needs-owner-decision", byBot: true, createdAt: "2026-11-02T00:00:00Z" },
+      ],
+    });
   });
 
   it("is not known yet while the first read runs", () => {
-    expect(commentsOfDetail(AsyncResult.initial(true))).toBeNull();
-    expect(commentsOfDetail(AsyncResult.failure(Cause.fail("offline"), { waiting: true }))).toBe(
-      null,
-    );
+    expect(readOfDetail(AsyncResult.initial(true))).toBeNull();
+    expect(readOfDetail(AsyncResult.failure(Cause.fail("offline"), { waiting: true }))).toBe(null);
   });
 
   it("counts a read that failed as no answer, so the question shows rather than hides", () => {
-    const comments = commentsOfDetail<{ body: string }>(AsyncResult.failure(Cause.fail("offline")));
-    expect(comments).toEqual([]);
+    const read = readOfDetail(AsyncResult.failure(Cause.fail("offline")));
+    expect(read).toEqual({ comments: [], labelEvents: [] });
     const question = { ...entry("1", "Owner question: still there?"), environmentId: laptop };
-    const view = waitingOnYou([question], () => comments ?? undefined, DEFAULT_OWNER_QUESTION_RULE);
+    const view = waitingOnYou([question], () => read ?? undefined, DEFAULT_OWNER_QUESTION_RULE);
     expect(view.waiting).toEqual([question]);
+  });
+});
+
+describe("labelEventsOf", () => {
+  it("keeps the labeled events; a deleted actor counts as a person, as in the action", () => {
+    expect(
+      labelEventsOf([
+        { kind: "labeled", detail: "x", actor: null, createdAt: "2026-11-01T00:00:00Z" },
+        { kind: "unlabeled", detail: "x", actor: null, createdAt: "2026-11-02T00:00:00Z" },
+        {
+          kind: "labeled",
+          detail: null,
+          actor: { login: "me", name: null, avatarUrl: null },
+          createdAt: "2026-11-03T00:00:00Z",
+        },
+      ]),
+    ).toEqual([
+      { label: "x", byBot: false, createdAt: "2026-11-01T00:00:00Z" },
+      { label: null, byBot: false, createdAt: "2026-11-03T00:00:00Z" },
+    ]);
   });
 });
 
@@ -275,17 +310,78 @@ describe("waitingOnYou", () => {
     DEFAULT_OWNER_QUESTION_RULE,
   );
 
+  const read = (...comments: ReadonlyArray<{ body: string }>) => ({ comments, labelEvents: [] });
+
   it("leaves out answered questions and counts the ones whose comments are still loading", () => {
-    const comments = new Map<string, ReadonlyArray<{ body: string }>>([
-      ["1", [{ body: "Owner decision: yes." }]],
-      ["3", [{ body: "A note from an agent" }]],
+    const reads = new Map([
+      ["1", read({ body: "Owner decision: yes." })],
+      ["3", read({ body: "A note from an agent" })],
     ]);
     const view = waitingOnYou(
       candidates,
-      (candidate) => comments.get(candidate.key),
+      (candidate) => reads.get(candidate.key),
       DEFAULT_OWNER_QUESTION_RULE,
     );
     expect(view.waiting.map((candidate) => candidate.key)).toEqual(["3"]);
     expect(view.checking).toBe(1);
+  });
+
+  // The page and the action agree on a re-asked question and on who may decide.
+  const label = { name: "status:needs-owner-decision", color: null };
+  const labelled = ownerQuestionCandidates(
+    [[laptop, answer([entry("7", "Deploy plan", { labels: [label] })])]],
+    DEFAULT_OWNER_QUESTION_RULE,
+  );
+  const decided = {
+    body: "Owner decision: use A",
+    authorAssociation: "OWNER",
+    createdAt: "2026-11-20T10:00:00Z",
+  };
+  const labelledAt = (createdAt: string, byBot = false) => ({
+    label: label.name,
+    byBot,
+    createdAt,
+  });
+
+  it("shows a question a person labelled again after the old decision", () => {
+    const view = waitingOnYou(
+      labelled,
+      () => ({ comments: [decided], labelEvents: [labelledAt("2026-11-25T00:00:00Z")] }),
+      DEFAULT_OWNER_QUESTION_RULE,
+    );
+    expect(view.waiting.map((candidate) => candidate.key)).toEqual(["7"]);
+  });
+
+  it("hides it once decided after the label, or when only a bot labelled it after", () => {
+    for (const labelEvents of [
+      [labelledAt("2026-11-01T00:00:00Z")],
+      [labelledAt("2026-11-01T00:00:00Z"), labelledAt("2026-11-20T10:00:05Z", true)],
+    ]) {
+      const view = waitingOnYou(
+        labelled,
+        () => ({ comments: [decided], labelEvents }),
+        DEFAULT_OWNER_QUESTION_RULE,
+      );
+      expect(view.waiting).toEqual([]);
+    }
+  });
+
+  it("keeps showing a question only a stranger decided, when the read says who wrote it", () => {
+    const stranger = { ...decided, authorAssociation: "NONE" };
+    const view = waitingOnYou(
+      labelled,
+      () => ({ comments: [stranger], labelEvents: [] }),
+      DEFAULT_OWNER_QUESTION_RULE,
+    );
+    expect(view.waiting.map((candidate) => candidate.key)).toEqual(["7"]);
+  });
+
+  it("reads a dated decision as an answer (#80, #900)", () => {
+    const view = waitingOnYou(
+      labelled,
+      () => read({ body: "Owner decision 2026-11-14: **yes**. Go." }),
+      DEFAULT_OWNER_QUESTION_RULE,
+    );
+    expect(view.waiting).toEqual([]);
   });
 });
