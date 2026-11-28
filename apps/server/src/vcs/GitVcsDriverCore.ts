@@ -6562,6 +6562,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.ignore({ log: "Debug" }),
       Effect.forkIn(serviceScope),
       Effect.tap((fiber) => indexRefreshes.track(worktreePath, fiber)),
+      Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split
     );
   });
 
