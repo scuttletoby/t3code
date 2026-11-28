@@ -79,7 +79,8 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
       "accountOrder account failover fallback next account limit spent out of usage order provider",
     ],
     environmentOnly: true,
-    scope: "environment-defaults",
+    // A project may set its own order.
+    scope: "project-defaults",
   },
   {
     id: "usage-pacing",
