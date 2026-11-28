@@ -32,7 +32,7 @@ the label off within a run and the two agree again). It applies the author check
 comment's association; until then it reads a comment by its words, so a stranger's `Owner decision:` can hide a
 question there that this action keeps labelled.
 
-Known limits, all failing toward "waiting" (the label stays, the question shows):
+Known limits (the first two fail toward "waiting": the label stays, the question shows; the third toward "answered"):
 
 - **An edited comment.** A decision's time is when its comment was written. An older comment edited into a decision
   counts, but not against a person's label put on after it was written: post a new decision instead.

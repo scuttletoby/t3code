@@ -2,7 +2,8 @@
 that serves issues and comments and records every write.
 Run: python3 fork-ci/actions/owner-questions/owner_questions.test.py
 """
-import json, os, subprocess, sys, tempfile, unittest
+import datetime, json, os, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True   # the tests import owner_questions.py: leave no __pycache__ in the action folder
 
@@ -46,6 +47,8 @@ class FakeGh:
             self.user_reads += 1
             if self.fail == 'user':
                 return done(code=1, err='gh: Bad credentials (HTTP 401)')
+            if self.fail == 'user rate limit':
+                return done(code=1, err='gh: API rate limit exceeded for user ID 1. (HTTP 403)')
             if self.user is None:
                 return done(code=1, err='gh: Resource not accessible by integration (HTTP 403)')
             return done(self.user + '\n')
@@ -324,6 +327,40 @@ class TokenOwnLabels(unittest.TestCase):
         code, writes, outputs, _, lines = run(self.decided_then_labelled_by('x'), mode='label', fail='user')
         self.assertEqual((code, writes, outputs), (1, [], {}))
         self.assertIn('gh api user failed', lines[0])
+
+    def test_a_rate_limited_user_read_fails_the_step_rather_than_reading_as_no_user(self):
+        # also a 403, but the token may well be a person's: guessing "no user" could keep a question waiting
+        code, writes, outputs, _, lines = run(self.decided_then_labelled_by('x'), mode='label',
+                                              fail='user rate limit')
+        self.assertEqual((code, writes, outputs), (1, [], {}))
+        self.assertIn('rate limit', lines[0])
+
+
+class GitHubTimes(unittest.TestCase):
+    """GitHub writes times as `2026-11-20T10:00:00Z`. Python before 3.11 cannot read the `Z` with fromisoformat: is a
+    hand-labelled question still answered by a newer decision there, rather than waiting for ever?"""
+
+    class Py310(datetime.datetime):
+        @classmethod
+        def fromisoformat(cls, text):
+            if text.endswith('Z'):
+                raise ValueError(f'Invalid isoformat string: {text!r}')
+            return super().fromisoformat(text)
+
+    def test_a_z_time_reads_as_utc(self):
+        with mock.patch.object(oq.datetime, 'datetime', self.Py310):
+            self.assertEqual(oq._time('2026-11-20T10:00:00Z', None), 1795168800.0)
+        self.assertEqual(oq._time('2026-11-20T10:00:00', None), 1795168800.0)   # no zone: UTC, as GitHub's
+        self.assertIsNone(oq._time('20 November', None))
+
+    def test_a_decision_after_a_persons_label_answers_where_z_is_unreadable(self):
+        repos = {'acme/web': [issue(7, 'Deploy plan', labels=[LABEL], comments=['Owner decision: use A'],
+                                    labelled_at=[('2026-11-01T00:00:00Z', False)])]}
+        with mock.patch.object(oq.datetime, 'datetime', self.Py310):
+            code, writes, outputs, _, _ = run(repos, mode='label')
+        self.assertEqual(code, 0)
+        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/7/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(outputs['count'], '0')
 
 
 class Failures(unittest.TestCase):

@@ -102,6 +102,8 @@
     { "rule": "default", "body": "Owner decision 2026-11-14", "expect": false },
     { "rule": "default", "body": "Owner decision 2026-1-4: yes", "expect": false },
     { "rule": "default", "body": "Owner decision 20261114: yes", "expect": false },
+    { "rule": "default", "body": "Owner decision ٢٠٢٦-١١-١٤: yes", "expect": false },
+    { "rule": "default", "body": "Owner decision ２０２６-１１-１４: yes", "expect": false },
     { "rule": "default", "body": "Owner decision needed 2026-11-14: soon", "expect": false },
     { "rule": "renamed", "body": "Decided 2026-11-14: go.", "expect": true }
   ],

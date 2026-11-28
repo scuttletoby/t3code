@@ -23,9 +23,11 @@ DEFAULT_RULE = {
 TOPIC_QUESTION = re.compile(r'^[^\s:][^:\n]{0,80} Q\d{1,3}:')
 NOT_FOUND = re.compile(r'\(HTTP 404\)')   # how `gh api` ends its message for a 404
 # A token with no user (the workflow's GITHUB_TOKEN, an app's) is refused `GET /user` with a 403.
+# A token with no user (GITHUB_TOKEN, an app's): GET /user is a 403. A rate limit is a 403 too, and fails.
 NO_USER = re.compile(r'\(HTTP 403\)')
+RATE_LIMITED = re.compile(r'rate limit', re.IGNORECASE)
 # The day a decision may carry after its prefix (`Owner decision 2026-11-14: ...`).
-DECISION_DATE = re.compile(r'^ \d{4}-\d{2}-\d{2}')
+DECISION_DATE = re.compile(r'^ [0-9]{4}-[0-9]{2}-[0-9]{2}')   # ASCII digits, as the page's \d
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 MODES = ('list', 'label')
 # Who may decide: GitHub's author_association of the repository's owner, its organisation's members and its
@@ -78,10 +80,12 @@ def is_owner_decision_comment(comment, rule):
 
 
 def _time(text, unknown):
+    # GitHub writes `...Z`, which fromisoformat reads only from Python 3.11 on; a time with no zone is UTC.
     try:
-        return datetime.datetime.fromisoformat(text).timestamp()
+        t = datetime.datetime.fromisoformat(re.sub(r'Z$', '+00:00', text))
     except (TypeError, ValueError):
         return unknown
+    return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
 def is_answered(labelled, comments, label_events, rule):
@@ -155,7 +159,8 @@ class TokenUser:
     def __call__(self):
         if not self.read:
             r = self.gh('api', 'user', '--jq', '.login')
-            if r.returncode and not NO_USER.search(r.stderr or ''):
+            err = r.stderr or ''
+            if r.returncode and (not NO_USER.search(err) or RATE_LIMITED.search(err)):
                 raise RuntimeError(f'gh api user failed: {(r.stderr or "").strip()[:300]}')
             self.read, self.login = True, (r.stdout.strip() or None) if not r.returncode else None
         return self.login
