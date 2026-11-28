@@ -248,7 +248,10 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
 const sharedLayer = (settings: object) =>
   Layer.mergeAll(
     ServerSettingsService.ServerSettingsService.layerTest(settings as never),
-    ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    ProjectionStore.layer.pipe(
+      Layer.provideMerge(SqlitePersistence.layerMemory),
+      Layer.provide(NodeCrypto.layerDigest),
+    ),
   ).pipe(Layer.provideMerge(NodeServices.layer));
 
 interface RpcReply {
