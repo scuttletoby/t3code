@@ -202,11 +202,9 @@ export function ownerQuestionCandidates(
 }
 
 /**
- * The questions still waiting: a decision (`Owner decision ...`) from someone who may decide takes
- * one off, unless a person put the label back after it (asked again), the action's rule exactly
- * (rule-cases.json). Who wrote a comment counts once the issue read says (its
- * `authorAssociation`); a read that does not is judged by the words alone. `checking` counts the
- * ones not read yet; they are not shown until read.
+ * The questions still waiting, by the action's rule (rule-cases.json): a decision from someone who
+ * may decide takes one off unless a person put the label back after it; a read with no
+ * `authorAssociation` is judged by the words alone. `checking` counts the ones not read yet.
  */
 export function waitingOnYou(
   candidates: ReadonlyArray<EnvironmentIssueEntry>,
