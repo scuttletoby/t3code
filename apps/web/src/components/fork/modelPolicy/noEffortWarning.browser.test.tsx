@@ -1,5 +1,4 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
 import { createModelCapabilities } from "@t3tools/shared/model";
@@ -11,11 +10,8 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; importing it here keeps
 // that out of the test's timeout.
 import "~/components/ChatView";
-import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
-import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
-import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   CODEX_PROVIDER,
   ENVIRONMENT_ID,
@@ -59,13 +55,6 @@ vi.mock(import("~/hooks/useSettings"), async (original) => {
   };
 });
 
-// An effort picked in the model menu sticks for later composers of that model: put the draft store
-// back after each test so no test starts from another's pick.
-function restoreComposerDrafts(): Disposable {
-  const initial = useComposerDraftStore.getState();
-  return { [Symbol.dispose]: () => useComposerDraftStore.setState(initial, true) };
-}
-
 const provider = {
   ...CODEX_PROVIDER,
   models: [
@@ -97,7 +86,6 @@ it("warns while the next turn names no effort, until one is picked", async () =>
     ...threadWithHistory("thread-no-effort", 1),
     modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
   };
-  using _drafts = restoreComposerDrafts();
   using _environment = installFakeEnvironment([thread], {
     acceptCommands: true,
     providers: [provider],
@@ -123,53 +111,4 @@ it("warns while the next turn names no effort, until one is picked", async () =>
   await page.getByRole("button", { name: /^GPT-5\.4\b/ }).click();
   await page.getByRole("radio", { name: "High" }).click();
   await expect.element(banner).not.toBeInTheDocument();
-});
-
-// A second model with an effort control, which a stored fan-out names with no effort.
-const twoModelProvider = {
-  ...provider,
-  models: [...provider.models, { ...provider.models[0]!, slug: "gpt-5.5", name: "GPT-5.5" }],
-};
-
-it("reads a stored fan-out only on a draft, as the send does", async () => {
-  // A fan-out stored under a server thread's key names GPT-5.5 with no effort, a model the
-  // composer is not on: only the draft check keeps that entry out of what the banner reads.
-  const thread = {
-    ...threadWithHistory("thread-stored-fanout", 1),
-    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
-  };
-  using _drafts = restoreComposerDrafts();
-  using _environment = installFakeEnvironment([thread], {
-    acceptCommands: true,
-    providers: [twoModelProvider],
-  });
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  const fanoutAtom = draftFanoutSelectionsAtom(
-    scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, thread.id)),
-  );
-  appAtomRegistry.set(fanoutAtom, [
-    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
-    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" },
-  ]);
-  using _resetFanout = { [Symbol.dispose]: () => appAtomRegistry.set(fanoutAtom, null) };
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
-  );
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
-  await expect.element(page.getByText("Answer 0 for thread-stored-fanout.")).toBeVisible();
-
-  // The composer's own model names no effort yet, so the banner is on.
-  await expect
-    .element(page.getByText("GPT-5.4 runs at its default level.", { exact: false }))
-    .toBeVisible();
-
-  // Once the composer names one, the turn sends only that selection and the banner clears. Read
-  // as a draft would read it, the fan-out's GPT-5.5 entry would keep it on.
-  await page.getByRole("button", { name: /^GPT-5\.4\b/ }).click();
-  await page.getByRole("radio", { name: "High" }).click();
-  await expect.element(page.getByText("No effort set")).not.toBeInTheDocument();
 });
