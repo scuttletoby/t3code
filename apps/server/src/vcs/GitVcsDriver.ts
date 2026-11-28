@@ -53,6 +53,7 @@ import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointCaptureIndex from "./checkpointCaptureIndex.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import * as WorktreeIndexRefreshes from "../fork/worktreeIndexRefreshes.ts"; // Fork
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -2406,6 +2407,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     restoreCheckpoint: Effect.fn("GitVcsDriver.checkpoints.restoreCheckpoint")(function* (input) {
       const operation = "GitVcsDriver.checkpoints.restoreCheckpoint";
+      yield* WorktreeIndexRefreshes.stopWithin(input.cwd); // Fork: a refresh swap holds index.lock
 
       let commitOid = yield* resolveCheckpointCommit(input.cwd, input.checkpointRef);
 
