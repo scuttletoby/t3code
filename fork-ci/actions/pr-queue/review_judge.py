@@ -499,6 +499,6 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                      if n >= cap else
                      f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
                      f'(`major: none`); or {way}')
-            problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {line!r}; {again}')
+            problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {lens.py_repr(line)}; {again}')
     approach = review.rounds.approach_at is not None and n >= review.rounds.approach_at and not decided
     return Rounds(n, approach, over, tuple(found), tuple(problems))

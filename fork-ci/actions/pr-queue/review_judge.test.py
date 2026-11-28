@@ -5,7 +5,7 @@ The shared vectors (review.vectors.json: `cases`, `findings`, `scans`, `rounds`)
 rest here: reading git's name-status output, and that a rule set the parser
 would refuse, or a diff line nobody knows, never judges.
 """
-import dataclasses, html, json, os, re, sys, time, types, unittest, unittest.mock
+import bisect, dataclasses, html, json, os, re, sys, time, types, unittest, unittest.mock
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 
@@ -479,32 +479,76 @@ class SharedVectors(unittest.TestCase):
                 self.assertEqual(got, v['expect'])
 
     def test_the_unicode_table_is_this_pythons(self):   # T3 refuses text whose code points its Unicode assigns otherwise
+        """Is py_unicode the table of the Unicode the gate pins (lens.PY_UNICODE), as far as this Python can tell? On a
+        Python of that Unicode, every code point; on a newer one, each code point the table lists is assigned here (a
+        Unicode never unassigns one); on an older one, each code point assigned here is listed. The vectors' expected
+        reads use the table, never this Python's own Unicode, so they hold on any Python."""
         import unicodedata
         u = VECTORS['py_unicode']
-        self.assertEqual(u['version'], unicodedata.unidata_version,
-                         'a new Python reads a new Unicode: regenerate py_unicode and T3\'s pyUnicode.ts together')
-        ranges, start = [], None
-        for cp in range(0x110000):
-            assigned = unicodedata.category(chr(cp)) != 'Cn'
-            if assigned and start is None:
-                start = cp
-            if not assigned and start is not None:
-                ranges.append((start, cp - 1))
-                start = None
-        if start is not None:
-            ranges.append((start, 0x10ffff))
-        self.assertEqual(u['assigned'], ' '.join(f'{a:x}' if a == b else f'{a:x}-{b:x}' for a, b in ranges))
+        self.assertEqual(u['version'], lens.PY_UNICODE,
+                         'the gate pins one Unicode: regenerate py_unicode and T3\'s pyUnicode.ts together')
+        starts, ends = lens.py_assigned()
+
+        def listed(cp):
+            i = bisect.bisect_right(starts, cp) - 1
+            return i >= 0 and cp <= ends[i]
+        here = tuple(int(x) for x in unicodedata.unidata_version.split('.'))
+        pinned = tuple(int(x) for x in lens.PY_UNICODE.split('.'))
+        if here == pinned:
+            ranges, start = [], None
+            for cp in range(0x110000):
+                assigned = unicodedata.category(chr(cp)) != 'Cn'
+                if assigned and start is None:
+                    start = cp
+                if not assigned and start is not None:
+                    ranges.append((start, cp - 1))
+                    start = None
+            if start is not None:
+                ranges.append((start, 0x10ffff))
+            self.assertEqual(u['assigned'], ' '.join(f'{a:x}' if a == b else f'{a:x}-{b:x}' for a, b in ranges))
+        else:
+            wrong = [f'U+{cp:04X}' for cp in range(0x110000)
+                     if (here > pinned and listed(cp) and unicodedata.category(chr(cp)) == 'Cn')
+                     or (here < pinned and not listed(cp) and unicodedata.category(chr(cp)) != 'Cn')]
+            self.assertEqual(wrong[:20], [], f'py_unicode is no Unicode {lens.PY_UNICODE} table, as read on '
+                                             f'Unicode {unicodedata.unidata_version}')
         for v in VECTORS['unicode']:
             with self.subTest(v['name']):
-                said, section = rj.read_findings(v['body'])
-                self.assertEqual(([list(f) for f in said], section), (v['findings'], v['section']))
-                # As written or as its HTML references write it (`&#x1C89;`): the rules read both.
+                # The findings as the pinned Unicode reads them; refused (UnicodeDrift, never another read) where this
+                # Python assigns a code point the vector says a rule reads otherwise.
+                drift = sorted(c for c in v['refused'] if unicodedata.category(chr(int(c[2:], 16))) != 'Cn')
+                if drift:
+                    with self.assertRaises(lens.UnicodeDrift) as e:
+                        rj.read_findings(v['body'])
+                    self.assertEqual(e.exception.code_points, drift)
+                else:
+                    said, section = rj.read_findings(v['body'])
+                    self.assertEqual(([list(f) for f in said], section), (v['findings'], v['section']))
+                # As written or as its HTML references write it (`&#x1C89;`): the rules read both. Unassigned in the
+                # Unicode the gate pins, not in this Python's.
                 self.assertEqual(v['unassigned'],
                                  sorted({f'U+{ord(c):04X}' for c in v['body'] + html.unescape(v['body'])
-                                         if unicodedata.category(c) == 'Cn'}))
+                                         if not listed(ord(c))}))
                 # What T3 refuses on a runtime that assigns them (a letter, number, mark, format or space there): a
                 # subset; the rest (a new symbol) reads alike here and there.
                 self.assertLessEqual(set(v['refused']), set(v['unassigned']))
+
+    def test_a_finding_is_shown_as_the_pinned_unicode_writes_it(self):
+        """Does the gate's reason text stay the same on a Python whose Unicode assigns a symbol the pinned one does
+        not? Python's own repr escapes by the runner's Unicode: on Unicode 16 it wrote U+1FAE9 as itself where the
+        gate (Unicode 15.0) and T3 write `\\U0001fae9`. Here 😀 (Unicode 6.1) stands in, with the table told it
+        is new, so the test asks the same on any Python."""
+        v = next(x for x in VECTORS['rounds'] if x['name'].startswith('a finding line with a symbol new after'))
+        v = json.loads(json.dumps(v).replace('\\ud83e\\udee9', '\\ud83d\\ude00')
+                       .replace('\\\\U0001fae9', '\\\\U0001f600'))
+        self.assertIn('\\U0001f600', v['expect']['text'])
+        starts, ends = lens.py_assigned()
+        cut = bisect.bisect_right(starts, 0x1F600) - 1
+        table = (starts[:cut] + [starts[cut], 0x1F601] + starts[cut + 1:],
+                 ends[:cut] + [0x1F5FF, ends[cut]] + ends[cut + 1:])
+        self.assertEqual((starts[cut] < 0x1F600, ends[cut] > 0x1F600), (True, True))
+        with unittest.mock.patch.multiple(lens, UNIDATA='99.0.0', _ASSIGNED=table):
+            self.assertEqual(replay_round(v), v['expect'])
 
     def test_every_scan(self):   # same comment twice, edited, hidden, old forms, no comment at all
         self.assertGreaterEqual(len(VECTORS['scans']), 31)
