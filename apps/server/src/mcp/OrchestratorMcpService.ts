@@ -3234,6 +3234,7 @@ const make = Effect.gen(function* () {
         isRetry: isRetryOfAcceptedDelegation,
         callerThreadId: scope.thread.threadId,
         target: pacedTarget,
+        request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded
       });
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
