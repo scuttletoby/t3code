@@ -137,6 +137,20 @@ describe("McpProfileSettings", () => {
     await expect.element(screen.getByText(/the `t3 thread` CLI/)).toBeVisible();
   });
 
+  it("says beside read, start and message which whole groups they are parts of", async () => {
+    setup({});
+    await using screen = await render(<McpProfileSettings isProjectScope={false} />);
+    await userEvent.click(screen.getByRole("button", { name: "Add profile" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "All T3 tools" }));
+    await expect
+      .element(screen.getByText("(part of orchestration, threads and projects: reading only)"))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("(part of orchestration: writing to threads)"))
+      .toBeVisible();
+    await expect.element(screen.getByText(/^read, start and message are parts/)).toBeVisible();
+  });
+
   it("shows an entry from a newer build as broken, with no Edit", async () => {
     setup({ mcpProfiles: { newer: { servers: "all", t3Tools: "all", hosts: ["a"] } } });
     await using screen = await render(<McpProfileSettings isProjectScope={false} />);
