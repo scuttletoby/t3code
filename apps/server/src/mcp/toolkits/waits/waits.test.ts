@@ -713,9 +713,10 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "playtest",
               "lens_start",
               "lens_report",
+              "handoff_now",
             ],
           );
-          // task_list, playtest, lens_start and lens_report share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, lens_start, lens_report and handoff_now share the toolkit; their budget is ForkAgentContextBudget's.
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);

@@ -31,6 +31,7 @@ import {
   LensReportToolInput,
   LensReportToolResult,
 } from "../../../fork/reviewRules/lensReportTool.ts";
+import { HandoffNowToolResult } from "./handoffNow.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -172,6 +173,23 @@ const LensReportTool = Tool.make("lens_report", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (handoff, issue 877): the calling thread asks to hand itself off once this turn ends.
+const HandoffNowTool = Tool.make("handoff_now", {
+  description:
+    "Hand this thread off to a fresh session with a written handoff, once this turn ends and the thread is quiet, instead of a compaction. Only where a person turned handoff on.",
+  success: HandoffNowToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Hand off this thread")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // A second call in the same turn asks for the same handoff.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -180,4 +198,5 @@ export const WaitsToolkit = Toolkit.make(
   PlaytestTool,
   LensStartTool,
   LensReportTool,
+  HandoffNowTool,
 );

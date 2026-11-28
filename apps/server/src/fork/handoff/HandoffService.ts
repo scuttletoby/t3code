@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
+import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
@@ -87,6 +88,8 @@ export const HANDOFF_WRITE_TIMEOUT = Duration.millis(HANDOFF_IDLE_LEAD_MS.agent)
 /** After T3 asked it to stop, how long the wait goes on for the write turn to end. */
 export const HANDOFF_WRITE_STOP_WAIT = Duration.minutes(1);
 const WRITE_ENDED = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
+/** A run that ended, for an agent's request: the same ends as a write turn's. */
+const RUN_ENDED: ReadonlySet<string> = WRITE_ENDED;
 /**
  * A write turn that ended this way may have a restart continuation: upstream cancels a run
  * a restart cut short, and continues again a continuation that failed before its prompt.
@@ -161,6 +164,17 @@ export type HandoffAskAnswer =
   | { readonly kind: "skip"; readonly reason: HandoffSkipReason }
   | { readonly kind: "wait"; readonly blockers: ReadonlyArray<HandoffBlocker> };
 
+/**
+ * The answer to an agent's `handoff_now` for its own thread: `queued` hands the thread off once the
+ * calling turn ends and the thread is quiet; `started` (no turn running) once it is quiet; `skip`
+ * and `off` start nothing.
+ */
+export type HandoffRequestAnswer =
+  | { readonly kind: "off" }
+  | { readonly kind: "queued" }
+  | { readonly kind: "started" }
+  | { readonly kind: "skip"; readonly reason: HandoffSkipReason };
+
 /** A thread's handoff for the thread menu and the "handoff waiting on" chip. */
 export interface HandoffThreadState {
   /** The thread's resolved mode is `handoff` and it can run. */
@@ -205,8 +219,11 @@ export const make = Effect.gen(function* () {
     { readonly loop: object; readonly blockers: ReadonlyArray<HandoffBlocker> }
   >();
   const handingOff = new Map<ThreadId, { readonly loop: object; readonly runId: string }>();
-  // The run a person's press is handing off, from the press until its loop ends.
+  // The run a person's press (or an agent's request) is handing off, from the press until its loop ends.
   const pressed = new Map<ThreadId, { readonly loop: object; readonly runId: string }>();
+  // The running turn whose agent asked to hand its thread off (`handoff_now`), until that run ends.
+  // In memory: a restart drops it.
+  const requested = new Map<ThreadId, string>();
   const clearMarks = (threadId: ThreadId, loop: object) => {
     if (waitingOn.get(threadId)?.loop === loop) waitingOn.delete(threadId);
     if (handingOff.get(threadId)?.loop === loop) handingOff.delete(threadId);
@@ -681,10 +698,12 @@ export const make = Effect.gen(function* () {
       threadId: ThreadId,
       sourceRunId: RunId,
       waiting: Waiting,
-      firstTrigger: "turn-end" | "asked",
+      firstTrigger: "turn-end" | "asked" | "requested",
     ) {
       let runId = sourceRunId;
-      let trigger: HandoffTrigger = firstTrigger;
+      // An agent's request decides as a press does, but a busy thread is waited for, not dropped.
+      let trigger: HandoffTrigger = firstTrigger === "requested" ? "asked" : firstTrigger;
+      const waitsWhenBusy = firstTrigger === "requested";
       let slotWaitLogged = false;
       // The `command` source's result for one handoff (its ids and command): a slot wait reuses it.
       let commandRun:
@@ -769,7 +788,7 @@ export const make = Effect.gen(function* () {
           // A person's press is not queued: busy again before it sent, the press ends and the
           // loop goes on as the turn end's it replaced (its wait, then its idle handoff). The
           // person may ask again.
-          if (trigger === "asked") {
+          if (trigger === "asked" && !waitsWhenBusy) {
             trigger = "turn-end";
             if (pressed.get(threadId)?.loop === waiting) pressed.delete(threadId);
             continue;
@@ -923,11 +942,11 @@ export const make = Effect.gen(function* () {
   const handOffWhenDue = (
     threadId: ThreadId,
     sourceRunId: RunId,
-    trigger: "turn-end" | "asked" = "turn-end",
+    trigger: "turn-end" | "asked" | "requested" = "turn-end",
   ) => {
     const waiting: Waiting = { key: undefined };
     const marked = Effect.sync(() => {
-      if (trigger === "asked") pressed.set(threadId, { loop: waiting, runId: sourceRunId });
+      if (trigger !== "turn-end") pressed.set(threadId, { loop: waiting, runId: sourceRunId });
     });
     // `FiberMap.run` puts a fiber in the map only at its first pause. Pause before the first read
     // (which can resume a press's fiber): else that press finds no timer, and this late install
@@ -972,7 +991,9 @@ export const make = Effect.gen(function* () {
             idleTokens: read.settings.idleTokens,
             nowMs: DateTime.toEpochMillis(yield* DateTime.now),
           });
-    return { runId, decision, usedTokens: facts.usedTokens };
+    // The turn running now (an agent's request is made in it); a queued run behind it is not it.
+    const activeRunId = read.records.runs.find(isActiveRun)?.id;
+    return { runId, decision, usedTokens: facts.usedTokens, activeRunId };
   });
 
   const toAnswer = (
@@ -1003,6 +1024,35 @@ export const make = Effect.gen(function* () {
       );
     }
     return answer;
+  });
+
+  /**
+   * An agent's `handoff_now` for its own thread: the press's decision, made for the running turn.
+   * That turn's end then hands off as a press does, once the thread is quiet (it waits, as the size
+   * backstop does). A turn that fails or is interrupted, or a newer run, drops the request. No turn
+   * running (a call outside one): handed off now, once quiet.
+   */
+  const request = Effect.fn("HandoffService.request")(function* (threadId: ThreadId) {
+    const asked = yield* askDecision(threadId);
+    if (asked === null) return { kind: "off" } as const satisfies HandoffRequestAnswer;
+    if (asked.decision.kind === "skip" || asked.runId === undefined) {
+      return {
+        kind: "skip",
+        reason: asked.decision.kind === "skip" ? asked.decision.reason : "no-runs",
+      } as const satisfies HandoffRequestAnswer;
+    }
+    if (asked.activeRunId !== undefined) {
+      requested.set(threadId, asked.activeRunId);
+      return { kind: "queued" } as const satisfies HandoffRequestAnswer;
+    }
+    if (!ownsRun(threadId, asked.runId)) {
+      yield* FiberMap.run(
+        timers,
+        threadId,
+        handOffWhenDue(threadId, asked.runId as RunId, "requested"),
+      );
+    }
+    return { kind: "started" } as const satisfies HandoffRequestAnswer;
   });
 
   /** The thread's handoff for the thread menu and the chip; off for a thread it cannot read. */
@@ -1171,6 +1221,19 @@ export const make = Effect.gen(function* () {
             );
             return;
           }
+          // The end of a turn whose agent asked to hand off: the press's decision, waiting until the
+          // thread is quiet. Failed or interrupted, the request goes with the run.
+          if (requested.get(event.threadId) === run.id && RUN_ENDED.has(run.status)) {
+            requested.delete(event.threadId);
+            if (run.status === "completed") {
+              yield* FiberMap.run(
+                timers,
+                event.threadId,
+                handOffWhenDue(event.threadId, run.id, "requested"),
+              );
+              return;
+            }
+          }
           // A late update of a run a person pressed for would replace the press's loop with a
           // turn end's, which skips a thread under the size backstop; a newer run still replaces
           // it. A turn end's own loop is replaced as before: the new one carries its handoff on.
@@ -1181,7 +1244,7 @@ export const make = Effect.gen(function* () {
       ),
     );
   });
-  return { start, ask, threadState };
+  return { start, ask, request, threadState };
 });
 
 /** The running handoff service: a person's "Hand off now" and a thread's state (fork/handoff/handoffRoutes.ts). */
@@ -1189,6 +1252,7 @@ export class HandoffService extends Context.Service<
   HandoffService,
   {
     readonly ask: Effect.Success<typeof make>["ask"];
+    readonly request: Effect.Success<typeof make>["request"];
     readonly threadState: Effect.Success<typeof make>["threadState"];
   }
 >()("t3/fork/handoff/HandoffService") {}
@@ -1198,7 +1262,7 @@ export const layer = Layer.effect(
   HandoffService,
   make.pipe(
     Effect.tap((service) => service.start()),
-    Effect.map(({ ask, threadState }) => HandoffService.of({ ask, threadState })),
+    Effect.map(({ ask, request, threadState }) => HandoffService.of({ ask, request, threadState })),
   ),
 ).pipe(
   Layer.provide(HandoffCommand.layer),
