@@ -38,7 +38,7 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The file's text, checked strictly: a field this version does not know refuses, never dropped. */
-export function decodeStarterPicks(text: string): StarterPicks {
+function decodeStarterPicks(text: string): StarterPicks {
   let value: unknown;
   try {
     value = JSON.parse(text);
