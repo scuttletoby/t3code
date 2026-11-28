@@ -68,10 +68,12 @@
 .github/scripts/fork-changes-list.test.cjs
 .github/scripts/fork-release-workflow.test.py ok lines
 .github/scripts/fork-release.test.sh ~5s
+.github/scripts/fork-release-downloads.test.py ~8s unittest
 .github/scripts/fork-run-alert.test.sh
 .github/scripts/fork-reusable-permissions.test.py ok lines
 .github/scripts/fork-schema-check.test.cjs ~6s
 .github/scripts/fork-seam-check.test.cjs ~23s
+.github/scripts/fork-server-shards.test.cjs
 .github/scripts/fork-temp-files.test.sh
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
 .github/scripts/fork-test-seconds.test.cjs
@@ -93,6 +95,9 @@ fork-ci/actions/head-check/head_check.test.py ~69s unittest
 fork-ci/actions/head-check/head_gate.test.py unittest
 fork-ci/actions/head-check/review_guide.test.py unittest
 fork-ci/actions/job-changed/job-changed.test.py ~21s unittest
+fork-ci/actions/mutation-report/mutation_report.test.py unittest
+fork-ci/actions/nightly-lock/nightly_lock.test.py ~16s unittest
+fork-ci/actions/owner-questions/owner_questions.test.py unittest
 fork-ci/actions/pinned/pinned.test.py unittest
 fork-ci/actions/pr-queue/lens.test.py unittest
 fork-ci/actions/pr-queue/pr_queue.test.py ~42s unittest
@@ -104,6 +109,7 @@ fork-ci/actions/pr-queue/tested-base/tested_base.test.py unittest
 fork-ci/actions/test-select/test-select.test.py ~29s unittest
 fork-ci/actions/test-select/trace-check.test.py unittest
 fork-ci/actions/weakened-tests/weakened_tests.test.py unittest
+fork-ci/lanes/lanes.test.py unittest
 fork-ci/laws/laws.test.py unittest
 fork-kit/agent-guards/tests/actions-disable.test.py ~45s unittest
 fork-kit/agent-guards/tests/agent-slots.test.py unittest
@@ -114,11 +120,15 @@ fork-kit/agent-guards/tests/config.test.py unittest
 fork-kit/agent-guards/tests/facts.test.py unittest
 fork-kit/agent-guards/tests/fast.test.py ~25s unittest
 fork-kit/agent-guards/tests/install.test.py ~20s unittest
+fork-kit/agent-guards/tests/kitcmds.test.py unittest
+fork-kit/agent-guards/tests/leak-guard.test.py unittest
 fork-kit/agent-guards/tests/lens-packet.test.py unittest
 fork-kit/agent-guards/tests/memory-index.test.py unittest
 fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
+fork-kit/claude-login/tests/claude-login.test.py unittest
+fork-kit/claude-login/tests/install.test.py unittest
 fork-kit/cleaner/tests/compress.test.py ~15s unittest
 fork-kit/cleaner/tests/daily.test.py ~19s unittest
 fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
@@ -130,7 +140,7 @@ fork-kit/cleaner/tests/scratch.test.py unittest
 fork-kit/cleaner/tests/worktrees.test.py ~43s unittest
 fork-kit/common/tests/alert.test.py unittest
 fork-kit/common/tests/free_contract.test.py ~6s unittest
-fork-kit/common/tests/kit_install.test.py ~125s unittest
+fork-kit/common/tests/kit_install.test.py ~130s unittest
 fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
@@ -163,6 +173,8 @@ fork-kit/heavy/tests/queue.test.py ~18s unittest
 fork-kit/heavy/tests/sweep.test.py ~37s unittest
 # A real systemd user manager (the step starts one for the runner user).
 fork-kit/heavy/tests/heavy.test.py run by .github/workflows/fork-tests.yml unittest
+fork-kit/homelab/tests/check.test.py unittest
+fork-kit/homelab/tests/lease.test.py unittest
 fork-kit/model-guard/tests/guard.test.py unittest
 fork-kit/model-guard/tests/install.test.py ~21s unittest
 fork-kit/pc-agents/tests/check.test.py ~32s unittest
@@ -172,9 +184,12 @@ fork-kit/pc-agents/tests/update.test.py ~66s unittest
 fork-kit/placement-facts/tests/scripts.test.py unittest
 fork-kit/review/tests/comments.test.py unittest
 fork-kit/review/tests/eval.test.py unittest
+fork-kit/review/tests/packet.test.py unittest
 fork-kit/review/tests/plan.test.py unittest
 fork-kit/schedule-kick/tests/cron.test.py unittest
+fork-kit/schedule-kick/tests/heads.test.py unittest
 fork-kit/schedule-kick/tests/install.test.py unittest
+fork-kit/schedule-kick/tests/keepon.test.py unittest
 fork-kit/schedule-kick/tests/kick.test.py unittest
 fork-kit/schedule-kick/tests/late.test.py unittest
 fork-kit/slot-filler/tests/filler.test.py unittest

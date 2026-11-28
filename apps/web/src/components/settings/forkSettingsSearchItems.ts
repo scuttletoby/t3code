@@ -72,6 +72,16 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "usage-pacing-account-order",
+    title: "Account order",
+    to: FORK_PAGE,
+    searchTerms: [
+      "accountOrder account failover fallback next account limit spent out of usage order provider",
+    ],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "usage-pacing",
     title: "Share of each plan kept for you",
     to: FORK_PAGE,
@@ -140,6 +150,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "handoff-roles",
+    title: "Threads with a role",
+    to: FORK_PAGE,
+    searchTerms: ["handoff roles assistant orchestrator role thread mode"],
+    environmentOnly: true,
+    scope: "project-defaults",
+  },
+  {
     id: "handoff-threads",
     title: "Choice per thread",
     to: FORK_PAGE,
@@ -180,10 +198,27 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "calm-sidebar",
+    title: "Calm sidebar",
+    to: FORK_PAGE,
+    searchTerms: [
+      "calm sidebar calmSidebarEnabled roles assistant orchestrator fold other threads",
+    ],
+    environmentOnly: true,
+  },
+  {
+    id: "thread-roles",
+    title: "Thread roles",
+    to: FORK_PAGE,
+    searchTerms: ["threadRoles role assistant orchestrator project missing remove"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "playtest",
     title: "Let agents run playtests",
     to: FORK_PAGE,
-    searchTerms: ["playtest test target staging round adapter"],
+    searchTerms: ["playtest test target staging round adapter chip end session"],
     environmentOnly: true,
     scope: "project-defaults",
   },

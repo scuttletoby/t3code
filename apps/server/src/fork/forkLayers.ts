@@ -11,6 +11,7 @@ import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as HeadlessUsageRefresher from "../usage/HeadlessUsageRefresher.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
@@ -23,10 +24,13 @@ import * as FactsCommands from "./factsCommand.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
+import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
+import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
@@ -59,7 +63,9 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
-  SlotGate.layer,
+  // fork.workPanel: the thread side panel's shared GitHub runs read and this machine's capacity,
+  // which reads this one slot gate (fork issue 1136).
+  WorkPanel.layer.pipe(Layer.provideMerge(SlotGate.layer)),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   RunRecorder.layer,
@@ -67,8 +73,6 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   ThreadRoleTargets.layer,
   FactsCommands.layer,
-  // fork.workPanel: the shared GitHub runs read of the thread side panel (fork issue 1136).
-  WorkPanel.layer,
 );
 
 /**
@@ -106,6 +110,12 @@ export const layerRoutes = Layer.mergeAll(
   ActivityProbe.layer,
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
+  // GET /api/fork/playtest/state and POST /api/fork/playtest/end: the thread's playtest chip and
+  // its End button (playtest F5); a signed-in session only.
+  PlaytestRoutes.layer,
+  // GET /api/fork/handoff/state and POST /api/fork/handoff/now: the thread menu's "Hand off now"
+  // and the "handoff waiting on" chip; a signed-in session only.
+  HandoffRoutes.layer,
   // Linked threads a parent here launched but whose task the last stop lost: one reminder each.
   DelegatedOrphanScan.layer,
   // GET /api/fork/task-prompts: a task's open prompts here, for its parent's machine; its token only.
@@ -114,6 +124,10 @@ export const layerRoutes = Layer.mergeAll(
   RemoteTaskPromptWakes.layer,
   // POST/GET /api/fork/delegate: the slot filler starts and counts a thread's children; a session token only.
   FillerDelegate.layer,
+  // A parent here whose task's thread here waits on an approval, secret or pairing card.
+  LocalTaskPromptWakes.layer,
+  // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
+  PromptMirror.layer,
 );
 
 /**

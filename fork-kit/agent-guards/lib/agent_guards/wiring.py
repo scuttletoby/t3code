@@ -8,6 +8,8 @@ first checks that the hook file is there, so a missing hook fails the way its ki
                          empty Python file would answer nothing, which lets the call run). It answers itself within 5 s of
                          its start; should Claude Code still cut it off at its timeout, the entry's
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
+  leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
+                         back (an edit keeps its history).
   capacity-pipe-guard,   fail OPEN: exit 1, which Claude Code shows as a hook error and then runs the call. These
   memory-index-guard,    guard mistakes, not attacks; refusing every call because a helper is gone would stop all
   bg-guard, agent-slots, work on the machine.
@@ -20,12 +22,17 @@ the hook through agent-guards-fast (FAST) when that file is there: it passes wha
 hook file on the same event for everything else, from bytecode the installer wrote (agent_guards.fast). Without it
 the entry runs the hook file as before. Python starts with -S (no site: the hooks use the standard library only).
 
-The same entries go in the managed settings drop-in the installer writes (--settings) or, by hand, in any settings
+The same entries go in the managed settings drop-in the installer writes (--settings, with the machine's
+"harnessEnv" as its "env": config.harness_env) or, by hand, in any settings
 file (`agent-guards hooks`). Monitor runs shell text like Bash, so every hook that reads a command reads it for
 Monitor too, except poll-loop-guard: an until-condition in a Monitor is the right way to wait for a file, so it
-is wired for Bash only.
+is wired for Bash only. Claude Code still runs the Bash entries for a Monitor call, with tool_name "Bash", so
+poll-loop-guard tells a Monitor apart by its tool_use_id in the transcript and lets its local waits through.
+leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER).
 """
 import json
+
+from agent_guards.leak import POST_TOOLS_MATCHER
 
 BIN = '/usr/local/bin'
 DROP_IN_NAME = 'agent-guards.json'
@@ -33,10 +40,11 @@ MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settin
 DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
-         'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge')
-CLOSED = {'actions-disable-guard'}               # a missing or failed hook refuses
+         'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
+         'leak-guard')
+CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
-FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard')   # run on every Bash call
+FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard')   # run on every Bash call
 WHAT_IS_LOST = {
     'actions-disable-guard': 'every Bash and Monitor command is refused until it is back',
     'capacity-pipe-guard': 'hook skipped, commands are NOT checked',
@@ -47,6 +55,7 @@ WHAT_IS_LOST = {
     'poll-loop-guard': 'hook skipped, wait loops and self-kills are NOT checked',
     'read-size-guard': 'hook skipped, Read sizes are NOT checked',
     'batch-nudge': 'hook skipped, no batching hint',
+    'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
@@ -55,6 +64,8 @@ ENTRIES = (
     ('PreToolUse', 'Bash|Monitor', [('capacity-pipe-guard', 10)]),
     ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
     ('PreToolUse', 'Read', [('read-size-guard', 5)]),
+    ('PreToolUse', 'Bash|Monitor', [('leak-guard', 10)]),
+    ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),
@@ -89,8 +100,49 @@ def hooks(bin_dir=BIN, python='/usr/bin/python3'):
     return out
 
 
-def drop_in_text(bin_dir=BIN):
-    return json.dumps({'hooks': hooks(bin_dir)}, indent=2) + '\n'
+def drop_in_text(bin_dir=BIN, env=None):
+    """The drop-in: the hooks, and the "env" (config.harness_env) when it has a variable."""
+    return json.dumps(dict({'hooks': hooks(bin_dir)}, **({'env': dict(env)} if env else {})), indent=2) + '\n'
+
+
+def other_env(drop_in):
+    """[(path, [names])]: the env variables managed-settings.json and the other managed-settings.d/*.json files set
+    (the folders of `drop_in`, a real path). Claude Code merges those with the drop-in key by key, the later file
+    winning, so the kit leaves such a variable to them. A file that cannot be read or parsed is skipped."""
+    import glob, os
+    folder = os.path.dirname(drop_in)
+    out = []
+    for f in [os.path.join(os.path.dirname(folder), 'managed-settings.json')] + \
+            sorted(glob.glob(os.path.join(folder, '*.json'))):
+        if os.path.abspath(f) == os.path.abspath(drop_in):
+            continue
+        try:
+            with open(f, encoding='utf-8') as fh:
+                env = json.load(fh).get('env')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(env, dict) and env:
+            out.append((f, sorted(env)))
+    return out
+
+
+def env_for(env, drop_in):
+    """(the drop-in's env: `env` less what other managed files set, [(path, [names left to it])])."""
+    env, left = dict(env), []
+    for f, names in other_env(drop_in):
+        taken = [n for n in names if n in env]
+        if taken:
+            left.append((f, taken))
+            for n in taken:
+                del env[n]
+    return env, left
+
+
+def env_ok(env):
+    """An "env" this kit may write: an object of variable names to text."""
+    import re
+    return isinstance(env, dict) and all(isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k)
+                                         and isinstance(v, str) for k, v in env.items())
 
 
 def commands_in(settings):
@@ -131,8 +183,10 @@ def find(settings, hook, event, tool=None):
 
 
 def ours(settings):
-    """True for a settings object this kit wrote: only "hooks", and every command one of the kit's hooks."""
-    if not isinstance(settings, dict) or set(settings) != {'hooks'}:
+    """True for a settings object this kit wrote: "hooks", every command one of the kit's hooks, and maybe an "env"
+    of text values (a drop-in of an earlier release has no "env")."""
+    if not isinstance(settings, dict) or 'hooks' not in settings or set(settings) - {'hooks', 'env'} \
+            or ('env' in settings and not env_ok(settings['env'])):
         return False
     import re
     cmds = commands_in(settings)

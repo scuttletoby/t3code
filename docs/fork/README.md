@@ -52,6 +52,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.usagePacing`](#serverusagepacing)                                   | `{}`                                    | yes | [#52](https://github.com/scuttletoby/t3code/issues/52)     |
 | [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
+| [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
@@ -208,6 +209,28 @@ listed is held instead. Empty: no effort is ever lowered.
 Set: **Settings → Fork**, section Plan usage pacing, under Advanced, "Lower effort when ahead of pace" (pairs like `high=medium`; a level no
 model on the server offers is refused), or in `settings.json`: `"usagePacingLowerEffort": { "high": "medium" }`.
 
+### `server.accountOrder`
+
+The accounts a delegated task moves through when its own is at its limit, first to last. When a
+task the agent named no instance for would start on an account that is spent (a window whose usage
+is current is at or over 100 minus its `usagePacing` reserve, as the pacer releases it over the
+window's last 12 hours), it starts on the first account in the order that has room and can run the
+same model, options and runtime mode, and the reply says so in one line. Empty: nothing moves.
+
+- Only accounts of the same provider, never another instance of the same login (it shares the
+  limits), and never one the project turned off.
+- An account whose usage is not current (stale past the refresher's bound, its reset time passed
+  with no reading since, never read) takes no work. An account marked `noLimits` counts as having
+  room, so an API key listed last is a deliberate last stop.
+- With no account in the order able to take it, the task starts as asked, with a note naming each
+  account and why. Holding it is the pacing gate's call (`usagePacingGate`), which runs after the
+  order on wherever the order left the task.
+- An instance the agent named itself is never moved.
+
+Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
+`"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
+work moves to it), a value that is not a list reads as empty; a save with either is refused.
+
 ### `server.waitFor`
 
 Waits: an agent calls `wait_for` to wait for a pull request (checks done or merged), a file (there or
@@ -287,9 +310,9 @@ T3 runs the project's adapter, four kinds of step only the person sets: `claim` 
 `renew` keeps the claim alive, `push` (one or more named steps) sends a round to the target, and
 `release` puts the target back. Each step is a program given by its absolute path with fixed
 arguments, run without a shell; T3 passes the session's facts as environment variables. An agent
-starts, pushes, checks and ends its thread's session with the `playtest` tool (its own tool group, `playtest`); the
-thread controls come in a later pull request. The steps' contract and the tool are in
-[playtest.md](playtest.md).
+starts, pushes, checks and ends its thread's session with the `playtest` tool (its own tool group, `playtest`). While
+a session is on, its thread shows a **Playtest** chip above the composer with an **End** button, so the person can
+end it without asking the agent. The steps' contract, the tool and the chip are in [playtest.md](playtest.md).
 
 In the app: **Settings → Fork**, section Playtest sessions: the switch (it stays off until all four steps are
 set), the steps as JSON under **Edit steps** (checked as a save is), and the limits under Advanced.
@@ -442,7 +465,10 @@ policy too (the link names the agent's thread; a call the owner's client sends t
 so each machine refuses an agent's pick outside its own rows, whatever the sending machine's policy
 says. An agent is
 a caller whose session is bound to a thread; the owner's client has none, and anything that reaches
-the server without such a session counts as a person, so the model guard hook is the backstop.
+the server without such a session counts as a person. Every other thread command an agent's call
+dispatches with a model, and a thread fork (on its source thread's model), is checked by the
+server's backstop (#876 M4; which part checks each route, and the way back:
+[model-policy.md](model-policy.md)).
 Claude's own Agent tool (Task in older Claude Code) is checked too, as each call is made (#128): T3
 gives every Claude session it opens one PreToolUse hook that reads the policy on each call. The call
 must name a model and, for a row with `efforts`, its `effort`. The Agent tool names only aliases
@@ -588,10 +614,13 @@ saves them; they are not the setting's default, so a file without rows keeps mea
 ### `server.placement`
 
 What this machine has, and how it places delegated work on linked machines. This machine's facts
-read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; the placing rows add
-the rest. Fields, each with its default:
+read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `advise` is read too
+(below); `enforce`, which moves the work, comes with a later placement row. Fields, each with its
+default:
 
-- `mode`: `off` (an agent picks a machine as upstream's do), `advise` or `enforce`.
+- `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
+  says where the child would run; nothing is moved) or `enforce` (not built yet: it reads as
+  `advise`, and the reply says so).
 - `labels`: `[]`. What this machine has, as free words (`"gpu"`, `"ci-runner"`, `"owner-logins"`):
   each is one word of at most 64 characters, at most 64 labels. They are stored trimmed and
   lower-cased (`"GPU"` is `"gpu"`), a repeat dropped. There is no Unicode normalisation: `café`
@@ -633,6 +662,21 @@ save of `placement` on this build drops it. Only a person changes it: no agent t
 managed policy can lock it as a whole value (not one field inside it, as for `modelPolicy`).
 "Person-only" means no T3 tool takes it; an agent with a shell can still edit the settings file or
 call the settings RPC, as for `modelPolicy`.
+
+`advise` (placement row P6, `apps/server/src/fork/placementAdvice.ts`): each new `delegate_task`
+(not a retry) reads this machine's facts and, when Linked environments is on here and the call came
+over MCP, each unexpired linked machine's facts, its checkouts of this project's repository and its
+providers, each linked read within 8 seconds (a facts read there may take 6, for its slot gate's
+status read) and all in parallel, beside this machine's own read. The placement rules then pick a
+machine, and the reply's note says which one a worktree child would run on, why, the order, and
+each machine left out with the rule it fails, named by its link's label. A machine whose read ran
+out of time is marked slow or unreachable, not only "did not answer". Only a worktree child is
+placed; the note says that a shared child (no isolation) stays here, since the check is not told
+the task's isolation yet (the row that moves work passes it). The pick is logged too. Nothing is
+moved: the task runs where it would without placement. The advice never fails or holds the task: a slow lookup here (the link
+store, this project's repository key: 2 seconds each) drops only its own part, so the advice still
+comes; a read that fails, or advice that takes longer than 13 seconds in all, gives a note that
+says so instead.
 
 Threat notes for the rows that act on it (P4 and later). `placement` (and `factsCommand` with it)
 is a guard against mistakes, not against an agent that sets out to get around it: an agent with a
@@ -1346,7 +1390,9 @@ Only the person can change it; agents cannot. `mode` is `off` (the default: upst
 settings apply as they are), `handoff` (upstream's idle compaction then skips the thread, so
 only the handoff acts on it), or `compact` (the same as `off`, so one thread can opt out
 of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
-500). `source` says who writes the handoff: `none` (the default: T3's state and the recent
+500). `roles` (not set by default) is the mode of a thread that holds a role in
+[`server.threadRoles`](#serverthreadroles): the assistant, or its own project's orchestrator. It wins
+over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff: `none` (the default: T3's state and the recent
 conversation only), `agent` (the old session, in one turn; `instructions` replaces the built-in
 text) or `command` (a program given as `command`, run without a shell in the project folder; it
 must only read and be safe to run twice; its output is the handoff). Settings saved before `none`
@@ -1362,7 +1408,7 @@ program `env` finds on the `PATH`, and runners such as `make` or `npm` are refus
 against mistakes, not attacks: [handoff.md](handoff.md) lists what it does not catch. A command
 already stored is not checked again. The command gets a short list of the server's environment.
 
-In the app: **Settings → Fork**, section Handoff instead of compaction: the mode, each thread's own mode (added by thread
+In the app: **Settings → Fork**, section Handoff instead of compaction: the mode, the role threads' mode, each thread's own mode (added by thread
 id, shown with its title where this client knows the thread), and under Advanced the sizes, who
 writes the handoff (with its command) and the instructions. `modelSelection` has no row yet; a save
 there keeps it as stored.
@@ -1377,8 +1423,18 @@ Which threads hold a role, for the calm sidebar: the `assistant` thread (or `nul
 `orchestrators` one thread per project (project id to thread id). A role is a pointer in the
 settings, not a tag on the thread, so a project has at most one orchestrator and the roles are a
 setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/138)). The default,
-no roles, changes nothing. This setting alone shows nothing: the calm sidebar
-(`client.calmSidebarEnabled`) reads it.
+no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
+that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
+
+**Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
+project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
+thread does, and Remove role, which clears every pointer to that thread. A pick saves one pointer;
+the menu has no Role for a sub-agent, side chat, delegated task or deleted thread, nor on a
+connection without the right to change settings. A role the thread holds shows checked (and cannot
+be picked again). An archived thread can be given a role from its menu, but the role is paused (no
+role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
+of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
+sub-agent, or in another project), with Remove for each.
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
@@ -1517,7 +1573,22 @@ Turns on the calm sidebar on this device: the threads in `server.threadRoles` go
 other top-level threads fold into one closed group with a count of those waiting for you
 ([#139](https://github.com/scuttletoby/t3code/issues/139)). Off (the default): upstream's sidebar.
 It is a client setting, so each device chooses: calm on a phone, the full list on a desktop. A
-client settings file without it reads as off.
+client settings file without it reads as off. Switch it in **Settings → Fork → Calm sidebar**.
+
+On the web, with it on:
+
+- The role threads come first, under the heading Assistant, then Orchestrator(s), drawn as ordinary
+  rows (their menu, settle and pin work as anywhere). A settled or snoozed role thread stays on top.
+  An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
+- **Other threads (N)** folds every other thread the list would show open (pinned, active,
+  working). Its heading counts them and, when any waits for you (an approval, a question, a
+  sub-agent's request or a guest message), shows "W waiting". A usage-limit stop is not counted: it
+  clears without you. Whether the group is open is kept per device; it starts closed. The open
+  thread is never folded away. Snoozed and settled threads stay in their own sections, which are
+  already folded.
+- No thread holds a role: the list stays as it is, with a hint at the top on how to make one.
+- While a search runs, the calm view steps aside, so the search finds every thread.
+- The project filter applies first: role rows outside it are not shown.
 
 ### `client.ownerQuestionsPage`
 
@@ -1553,8 +1624,23 @@ and then 15 minutes when GitHub does not answer. Counts older than 10 minutes ar
 request the read has no runs for falls back to what the pull request watch saw (failed and passed
 checks, and whether checks are pending), then to its last sync. A part with no answer says unknown
 and why, never 0: also a machine that answered before and then fails, or whose last answer arrived
-more than three minutes ago; the ages count on from when the answer arrived. Only github.com repositories are read. Off (the
-default): upstream's side panel. A client settings file without it reads as off.
+more than three minutes ago; the ages count on from when the answer arrived. Only github.com
+repositories are read.
+
+Above the CI part, the capacity bar: one bar for the fleet's agent sessions in use of those allowed
+(each machine's slot gate, as placement reads it on `t3_environment_read`), split per machine on
+hover or under **Per machine**, and the memory free of the total (the host sampler). Every machine
+the device knows is asked with the same `fork.workPanel` read, without a thread (the thread's CI is
+a separate read, so neither waits on the other). A machine that is not connected, does not answer
+(also after an earlier answer), answers more than three minutes late, or runs a version without the
+capacity read is grey and unknown, with why. Agents above a lowered limit read against the gate's
+own limit. CI runners: busy is the running runs of this thread's repositories (the queue lines),
+and free is always unknown, since GitHub does not report the hosted runners' cap and the fleet
+starts a runner per job (#13). Under it, each provider account (by its label, no e-mail): session
+and weekly room left (the tightest window of each), from the provider status T3 already reads. A
+window it does not report, a window whose reset has passed since it was read, and limits read more
+than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
+file without it reads as off.
 
 ### A setting the fork removed
 
@@ -1681,6 +1767,8 @@ switch.
   summary.
 - [delegate-prepare.md](delegate-prepare.md): set up a checkout (merge, install, baseline tests)
   by script before a delegated agent starts.
+- [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
+  check an agent cannot turn off, and the way back.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.
 - [`fork-ci/README.md`](../../fork-ci/README.md) and [`fork-kit/README.md`](../../fork-kit/README.md):
   CI actions and host kits.
