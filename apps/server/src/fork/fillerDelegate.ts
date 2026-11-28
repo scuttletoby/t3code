@@ -28,12 +28,16 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
 /** One short message to the parent (the filler's idle alarm), sent as the wake is. */
 export const FILLER_NOTIFY_PATH = "/api/fork/delegate/notify";
+/** GET: each linked machine's status as T3 sees it (as t3_environment_links lists it), so the filler skips one
+ * that is offline instead of asking it every pass. */
+export const FILLER_LINKS_PATH = "/api/fork/delegate/links";
 /** The longest notify text; a longer one is cut. */
 export const NOTIFY_TEXT_MAX = 1500;
 
@@ -441,6 +445,26 @@ const handleNotify = Effect.fn("FillerDelegate.handleNotify")(function* (
   });
 });
 
+/** Each link's id, name and status only: never its addresses or access. A failed listing is a 503, so the caller
+ * keeps what it knew instead of reading every machine as offline. */
+const handleLinks = Effect.fn("FillerDelegate.handleLinks")(function* (
+  auth: Auth,
+  links: Pick<PeerLinks.PeerLinks["Service"], "list">,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const denied = yield* admitCaller(auth, request, AuthOrchestrationReadScope);
+  if (denied !== null) return denied;
+  const listed = yield* links.list.pipe(Effect.option);
+  if (Option.isNone(listed)) return HttpServerResponse.text("links unavailable", { status: 503 });
+  return json(200, {
+    links: listed.value.map((link) => ({
+      environmentId: link.environmentId,
+      label: link.label,
+      status: link.status,
+    })),
+  });
+});
+
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 
 const handleList = Effect.fn("FillerDelegate.handleList")(function* (
@@ -601,11 +625,13 @@ export const layerRoutes = Layer.unwrap(
     const threads = yield* ThreadManagement.ThreadManagementService;
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+    const links = yield* PeerLinks.PeerLinks;
     const world = makeWorld(threads, receipts, gate);
     return Layer.mergeAll(
       HttpRouter.add("POST", FILLER_DELEGATE_PATH, handleStart(auth, world)),
       HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
+      HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
     );
   }),
 );

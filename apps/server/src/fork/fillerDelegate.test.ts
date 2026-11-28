@@ -25,6 +25,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
@@ -270,6 +271,8 @@ interface Store {
   tasks?: Map<string, string>;
   /** Command ids whose receipt is "rejected". */
   rejected?: Set<string>;
+  /** The links T3 lists, by status; undefined: the listing fails. */
+  links?: ReadonlyArray<{ environmentId: string; label: string; status: string }> | undefined;
 }
 
 const liveChild = {
@@ -315,6 +318,19 @@ const layerStore = (store: Store) =>
           store.shell = { activeRunId: "run:woken" };
           return {} as never;
         }),
+    }),
+    Layer.mock(PeerLinks.PeerLinks)({
+      list: Effect.suspend(() =>
+        store.links === undefined
+          ? Effect.fail("links down" as never)
+          : Effect.succeed(
+              store.links.map((link) => ({
+                ...link,
+                urls: ["https://secret.invalid"],
+                expiresAt: null,
+              })) as never,
+            ),
+      ),
     }),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId: string) =>
@@ -398,6 +414,10 @@ const serve = (store: Store) =>
               HttpClientRequest.bodyText(typeof body === "string" ? body : JSON.stringify(body)),
             ),
           )
+          .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
+      links: (headers: Record<string, string>) =>
+        client
+          .execute(HttpClientRequest.get(FillerDelegate.FILLER_LINKS_PATH, { headers }))
           .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
       get: (headers: Record<string, string>, query = `?parentThreadId=${parentId}`) =>
         client
@@ -658,6 +678,30 @@ describe("the slot filler routes in the server's router", () => {
         expect((yield* server.get({})).status).toBe(401);
         store.shell = null;
         expect((yield* server.get({ authorization: "Bearer reader" })).status).toBe(404);
+      }),
+    ),
+  );
+
+  it.effect("lists each link's status for a read session, never its addresses", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          links: [
+            { environmentId: "env-rift", label: "rift WSL", status: "unreachable" },
+            { environmentId: "env-mac", label: "Mac", status: "reachable" },
+          ],
+        };
+        const server = yield* serve(store);
+        const listed = yield* server.links({ authorization: "Bearer reader" });
+        expect(listed.status).toBe(200);
+        expect(JSON.parse(listed.text)).toEqual({ links: store.links });
+        expect(listed.text).not.toContain("secret.invalid");
+        expect((yield* server.links({})).status).toBe(401);
+        store.links = undefined;
+        expect((yield* server.links({ authorization: "Bearer reader" })).status).toBe(503);
       }),
     ),
   );
