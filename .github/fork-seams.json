@@ -799,6 +799,17 @@
         "since": "2026-11-28",
         "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
       }
+    },
+    "apps/server/src/provider/AgentContextBudget.test.ts": {
+      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
+          "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
+        ]
+      }
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
