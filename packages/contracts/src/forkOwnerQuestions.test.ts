@@ -129,13 +129,11 @@ describe("ownerQuestionStatus", () => {
       { body: "Owner decision: no.", authorAssociation: "OWNER", createdAt: "2026-11-20T00:00:00Z" },
     ];
     const rule = DEFAULT_OWNER_QUESTION_RULE;
-    expect(ownerQuestionStatus(labelled, owner, rule, [at("2026-11-25T00:00:00Z")])).toBe("waiting");
-    expect(ownerQuestionStatus(labelled, owner, rule, [at("2026-11-25T00:00:00Z", true)])).toBe(
-      "answered",
-    );
-    expect(ownerQuestionStatus(labelled, owner, rule, [at("2026-11-01T00:00:00Z")])).toBe(
-      "answered",
-    );
+    const status = (events: ReadonlyArray<OwnerQuestionLabelEvent>) =>
+      ownerQuestionStatus(labelled, owner, rule, events);
+    expect(status([at("2026-11-25T00:00:00Z")])).toBe("waiting");
+    expect(status([at("2026-11-25T00:00:00Z", true)])).toBe("answered");
+    expect(status([at("2026-11-01T00:00:00Z")])).toBe("answered");
   });
 
   it("is unknown while the comments are not read yet", () => {

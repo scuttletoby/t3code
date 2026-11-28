@@ -159,7 +159,7 @@ export function readOfDetail(
   >,
 ): OwnerQuestionRead | null {
   const detail = selectEnvironmentQueryData(result);
-  if (detail !== undefined) {
+  if (detail != null) {
     return { comments: detail.comments, labelEvents: labelEventsOf(detail.events) };
   }
   return AsyncResult.isFailure(result) && !result.waiting
