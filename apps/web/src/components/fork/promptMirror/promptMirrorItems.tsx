@@ -1,0 +1,80 @@
+/**
+ * Fork (prompt mirror): the prompt mirror's cards as composer banners in the parent thread. Read
+ * only: each prompt is answered in its task's own thread, on the machine that asked. A card shows
+ * the task, the machine, the kind and its label (an approval's kind, a card's label), never a value.
+ */
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import type { MirrorEntry, MirrorKind, MirrorUnknownReason } from "@t3tools/contracts";
+import { CircleHelpIcon, KeyRoundIcon, ShieldQuestionIcon } from "lucide-react";
+
+import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
+
+/** Cards shown one by one; the rest are counted in one more card, so the composer stays in view. */
+export const PROMPT_MIRROR_CARDS_SHOWN = 3;
+
+const KIND_TEXT: Record<MirrorKind, string> = {
+  question: "a question",
+  approval: "an approval",
+  secret: "a secret",
+  pairing: "a pairing code",
+};
+
+const UNKNOWN_TEXT: Record<MirrorUnknownReason, string> = {
+  unlinked: "its machine is no longer linked",
+  unreachable: "its machine cannot be reached now",
+  older: "its machine runs an older build that does not report prompts",
+  refused: "its machine refused the read",
+  unreadable: "its thread could not be read",
+};
+
+const taskName = (entry: MirrorEntry): string =>
+  entry.task === null ? "A delegated task" : `Task “${entry.task}”`;
+
+const machineName = (entry: MirrorEntry): string =>
+  entry.machine === null ? "this machine" : entry.machine.label;
+
+const entryKey = (entry: MirrorEntry): string =>
+  `${entry.taskId}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
+
+function entryItem(entry: MirrorEntry): ComposerBannerStackItem {
+  const id = `fork-prompt-mirror:${entryKey(entry)}`;
+  if (entry.status === "unknown" || entry.kind === null) {
+    return {
+      id,
+      variant: "warning",
+      icon: <CircleHelpIcon />,
+      title: `${taskName(entry)} on ${machineName(entry)}: what it waits on is not known`,
+      description: `Not known because ${UNKNOWN_TEXT[entry.reason ?? "unreadable"]}. It may be waiting on you; look in its thread.`,
+    };
+  }
+  const label = entry.label === null ? "" : `: ${entry.label}`;
+  const secret = entry.kind === "secret" || entry.kind === "pairing";
+  return {
+    id,
+    variant: "warning",
+    icon: secret ? <KeyRoundIcon /> : <ShieldQuestionIcon />,
+    title: `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`,
+    description: secret
+      ? "Only you can answer it, in the task's own thread on that machine. Never paste the value in chat."
+      : "Answer it in the task's own thread on that machine.",
+  };
+}
+
+/** The banners for a parent's cards, oldest first as the server lists them; none for no cards. */
+export function promptMirrorItems(
+  entries: ReadonlyArray<MirrorEntry>,
+): ReadonlyArray<ComposerBannerStackItem> {
+  const shown = entries.slice(0, PROMPT_MIRROR_CARDS_SHOWN).map(entryItem);
+  const more = entries.length - shown.length;
+  if (more <= 0) return shown;
+  return [
+    ...shown,
+    {
+      id: "fork-prompt-mirror:more",
+      variant: "warning",
+      icon: <CircleHelpIcon />,
+      title: `${more} more ${more === 1 ? "prompt waits" : "prompts wait"} in delegated tasks`,
+      description: "Each is answered in its task's own thread.",
+    },
+  ];
+}

@@ -13,6 +13,7 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings
 import { useSearchableSetting } from "../settingsSearch";
 import { AgentSlotsSettings, WaitsSettings } from "../WaitsAndSlotsSettings";
 import { AssistantSettings } from "./AssistantSettings";
+import { CalmSidebarSettings } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
 import { HandoffSettings } from "./HandoffSettings";
 import { McpProfileSettings } from "./McpProfileSettings";
@@ -21,7 +22,8 @@ import { PlaytestSettings } from "./PlaytestSettings";
 import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
 import { ModelPolicySettings } from "./ModelPolicySettings";
-import { UsagePacingSettings } from "./UsagePacingSettings";
+import { AccountOrderSettings, UsagePacingSettings } from "./UsagePacingSettings";
+import { WorkPanelSettings } from "./WorkPanelSettings";
 
 export function ForkSettingsPanel() {
   const { connectedEnvironments, scope } = useSettingsScope();
@@ -46,7 +48,7 @@ export function ForkSettingsPanel() {
         title="Plan usage and machine load"
         description="Keep part of each plan for yourself and stop agents from crowding a machine."
       >
-        {server(<UsagePacingSettings />)}
+        {isProjectScope ? <AccountOrderSettings /> : <UsagePacingSettings />}
         {server(<AgentSlotsSettings />)}
         {server(<StopFinishedChildrenSettings />)}
       </ForkGroup>
@@ -67,6 +69,8 @@ export function ForkSettingsPanel() {
       <HandoffSettings isProjectScope={isProjectScope} />
       <ReviewRulesSettings isProjectScope={isProjectScope} />
       {server(<AssistantSettings />)}
+      {server(<WorkPanelSettings />)}
+      {server(<CalmSidebarSettings />)}
       <PlaytestSettings isProjectScope={isProjectScope} />
       {server(<UpdatesSettings />)}
       {server(<OwnerQuestionsSettings />)}
