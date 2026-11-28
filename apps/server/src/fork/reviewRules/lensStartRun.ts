@@ -239,7 +239,7 @@ function lensPosts(raw: ReadonlyArray<RawPost>, config: QueueConfig): LensStartP
     const sha =
       post.association === config.overrideAssociation &&
       post.edited === false &&
-      post.hidden !== true
+      post.hidden === false
         ? overrideRe.exec(post.body)?.[1]
         : undefined;
     if (sha !== undefined) {

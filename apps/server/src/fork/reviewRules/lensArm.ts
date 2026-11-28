@@ -23,6 +23,7 @@ import {
   gateReads,
   gateReadsPass,
   isPersonsOverride,
+  trustedOverride,
   type LensStartBase,
   type LensStartPost,
   type LensStartPullRequest,
@@ -147,8 +148,8 @@ export function gateRounds(
   let newest: PostAt | null = null;
   let person: PostAt | null = null;
   for (const [i, post] of posts.entries()) {
-    const sha = post.override;
-    if (sha === undefined || !SHA.test(sha)) continue;
+    if (!trustedOverride(post)) continue;
+    const sha = post.override!;
     const at: PostAt = [post.when, i];
     if (newest === null || !olderThan(at, newest)) newest = at;
     if (

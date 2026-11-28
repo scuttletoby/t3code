@@ -245,6 +245,18 @@ export function gateReads(
 
 const isOverride = (post: LensStartPost) => post.override !== undefined;
 
+/**
+ * An override the gate counts (lens.Review.override_sha): a full sha, never edited, not hidden, its flags read. The
+ * caller sets `override` only on such posts; this holds for any other caller too, so an edited or hidden one never
+ * covers a read or clears a finding.
+ */
+export const trustedOverride = (post: LensStartPost): boolean =>
+  post.override !== undefined &&
+  SHA.test(post.override) &&
+  !post.edited &&
+  !post.hidden &&
+  post.unread !== true;
+
 /** The newest override with a full sha (lens_reads: max over [when, index]), and its post; null: none. */
 function newestOverride(
   posts: ReadonlyArray<LensStartPost>,
@@ -252,7 +264,7 @@ function newestOverride(
 ): { at: PostAt; sha: string } | null {
   let newest: { at: PostAt; sha: string } | null = null;
   posts.forEach((post, i) => {
-    if (post.override === undefined || !SHA.test(post.override) || !only(post)) return;
+    if (!trustedOverride(post) || !only(post)) return;
     const at: PostAt = [post.when, i];
     if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override };
   });

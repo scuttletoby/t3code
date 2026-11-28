@@ -221,6 +221,21 @@ describe("lens_arm arms only a head the gate passes", () => {
     );
   });
 
+  it("an edited, hidden or unread override, or one with no full sha, covers no read and clears nothing (review r1)", () => {
+    for (const flags of [
+      { edited: true },
+      { hidden: true },
+      { unread: true },
+      { override: "abc" },
+    ]) {
+      const over: LensStartPost = { ...personOverride(A, "owner"), ...flags };
+      const review = { ...basic, override_authors: ["owner"] };
+      refusedWith(arm({ posts: [post("code", B), over], base: { review } }), "unread", undefined);
+      const major = [post("code", A, "state: fine\nblocker: none\nmajor: x"), over];
+      refusedWith(arm({ posts: major, base: { review } }), "findings", /reported a major/u);
+    }
+  });
+
   it("from round 3 the approach lens is required: an override cannot stand in for it", () => {
     const posts = [post("code", C), post("code r2", B), quick(A, "yes")];
     refusedWith(
