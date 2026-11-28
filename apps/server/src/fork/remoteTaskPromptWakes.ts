@@ -2,7 +2,8 @@
  * Fork: wakes a parent here once per prompt its task's thread on a linked machine waits on, as
  * upstream's DelegatedTaskQuestionReactor does for a local question: a blocking wait is ended (its
  * wake set to `always`, only while its run lasts), else one queued message, cancelled while queued
- * once answered there.
+ * once answered there or its task ends, also when that happened while the server was down
+ * (fork/promptWakeRecord.ts).
  */
 import {
   CommandId,
@@ -27,7 +28,8 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as WorkAdmission from "../workAdmission.ts";
-import { admitSend, leaveLine } from "./agentSlotRoutes.ts";
+import { admitSend } from "./agentSlotRoutes.ts";
+import * as PromptWakeRecord from "./promptWakeRecord.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
 /** Between two reads of every open remote task. */
@@ -90,45 +92,67 @@ export interface WakeOptions {
   readonly interval: Duration.Input;
 }
 
-/** The watcher: `tick` reads every open remote task once; `run` repeats it. Tests drive `tick`. */
-export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* (
+/** The id of a queued wake's message, read back: its machine and the rest of its id. */
+const PROMPT_KINDS = new Set(["question", "approval", "secret"]);
+const scopeOf = (parentThreadId: ThreadId, environmentId: string) =>
+  `${parentThreadId}:${environmentId}`;
+const environmentOf = (rest: string): string | undefined => {
+  // `<machine>:<kind>:<prompt id>`; the machine's id is read up to the first known kind.
+  const parts = rest.split(":");
+  for (let index = 1; index < parts.length - 1; index += 1) {
+    if (PROMPT_KINDS.has(parts[index]!)) return parts.slice(0, index).join(":");
+  }
+  return undefined;
+};
+
+/**
+ * The watcher: `tick` reads every open remote task once; `run` repeats it. Tests drive `tick`.
+ * `queuedWakes` lists the parents' queued wake runs: read at the start (until it is read once)
+ * and once a minute after, so wakes queued before a restart are in the record too.
+ */
+export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
   read: RemoteTaskPrompts.ReadRemotePrompts,
+  queuedWakes: Effect.Effect<ReadonlyArray<PromptWakeRecord.QueuedWake>, E, R>,
   options: WakeOptions = { interval: POLL_INTERVAL },
 ) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
-  /** Per open task (parent:task): its machine, and the prompts a message was sent for. */
-  const handled = new Map<
-    string,
-    { readonly parentThreadId: ThreadId; readonly environmentId: EnvironmentId; keys: Set<string> }
-  >();
+  /** By id (parent:machine:prompt): the wakes that may still be queued, kept until cancelled. */
+  const handled = new Map<string, PromptWakeRecord.Wake>();
+  /** Ticks until the queued runs are read again; 0 reads them on this tick. */
+  let sweepIn = 0;
 
   const placeOf = (id: string) => `remote-task-prompt:${id}`;
 
-  /** Cancels each prompt's wake while it is still queued: nothing is left for it to say. */
-  const cancelQueued = Effect.fn("RemoteTaskPromptWakes.cancelQueued")(function* (
-    parentThreadId: ThreadId,
-    environmentId: EnvironmentId,
-    keys: ReadonlyArray<string>,
-  ) {
-    if (keys.length === 0) return;
-    const ids = keys.map((key) => idOf(parentThreadId, environmentId, key));
-    yield* leaveLine(gate, ids.map(placeOf));
-    const { runs } = yield* threads.getThreadRecords(parentThreadId, ["runs"]);
-    for (const id of ids) {
-      const messageId = MessageId.make(`${WAKE_MESSAGE}${id}`);
-      const queued = runs.find((run) => run.status === "queued" && run.userMessageId === messageId);
-      if (queued === undefined) continue;
-      yield* threads.dispatch({
-        type: "queued-run.cancel",
-        commandId: CommandId.make(`${CANCEL_COMMAND}${id}`),
-        threadId: parentThreadId,
-        runId: queued.id,
-      });
+  /** Wakes queued before this start (or by a send whose answer was lost) join the record. */
+  const sweep = Effect.gen(function* () {
+    if (sweepIn > 0) {
+      sweepIn -= 1;
+      return;
     }
-  });
+    const queued = yield* queuedWakes;
+    for (const run of queued) {
+      const prefix = `${WAKE_MESSAGE}${run.threadId}:`;
+      if (!run.messageId.startsWith(prefix)) continue;
+      const environmentId = environmentOf(run.messageId.slice(prefix.length));
+      if (environmentId === undefined) continue;
+      const id = run.messageId.slice(WAKE_MESSAGE.length);
+      if (!handled.has(id)) {
+        handled.set(id, {
+          parentThreadId: run.threadId,
+          scope: scopeOf(run.threadId, environmentId),
+        });
+      }
+    }
+    sweepIn = PromptWakeRecord.SWEEP_EVERY - 1;
+  }).pipe(
+    // Not read: the record keeps what it has, and the next tick reads again.
+    Effect.catchCause((cause) =>
+      Effect.logWarning("remote task prompts: the queued wakes could not be read", { cause }),
+    ),
+  );
 
   /** The parent's run a blocking wait on this task runs in is still going. */
   const runIsActive = (task: OrchestrationV2Subagent, runs: ReadonlyArray<OrchestrationV2Run>) =>
@@ -208,11 +232,13 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* (
     return "sent" as const;
   });
 
-  /** One open task: wakes its new prompts, cancels the wakes of answered ones. */
+  /** One open task: wakes its new prompts and marks them live, or its machine unknown. */
   const checkTask = Effect.fn("RemoteTaskPromptWakes.checkTask")(function* (
     parentThreadId: ThreadId,
     taskId: NodeId,
-    open: Set<string>,
+    live: Set<string>,
+    /** Parents and machines not known this round: none of their wakes is cancelled on a guess. */
+    unsure: Set<string>,
     /** Machines that did not answer this round: not asked again until the next one. */
     down: Set<EnvironmentId>,
   ) {
@@ -230,64 +256,72 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* (
     ) {
       return;
     }
-    const taskKey = `${parentThreadId}:${taskId}`;
-    open.add(taskKey);
-    if (down.has(task.remoteChild.environmentId)) return;
-    const result = yield* read(task.remoteChild);
-    if (result.type === "unknown" && result.reason === "unreachable") {
-      down.add(task.remoteChild.environmentId);
+    const environmentId = task.remoteChild.environmentId;
+    const scope = scopeOf(parentThreadId, environmentId);
+    if (down.has(environmentId)) {
+      unsure.add(scope);
+      return;
     }
+    const result = yield* read(task.remoteChild);
+    if (result.type === "unknown" && result.reason === "unreachable") down.add(environmentId);
     // Not known: nothing is woken or cleared on a guess.
-    if (result.type === "unknown" || !result.prompts.found) return;
+    if (result.type === "unknown" || !result.prompts.found) {
+      unsure.add(scope);
+      return;
+    }
     const prompts = promptsIn(result.prompts);
-    const now = new Set(prompts.map((prompt) => prompt.key));
-    const entry = handled.get(taskKey) ?? {
-      parentThreadId,
-      environmentId: task.remoteChild.environmentId,
-      keys: new Set<string>(),
-    };
-    handled.set(taskKey, entry);
-    const answered = [...entry.keys].filter((key) => !now.has(key));
-    for (const key of answered) entry.keys.delete(key);
-    yield* cancelQueued(parentThreadId, entry.environmentId, answered);
+    for (const prompt of prompts) live.add(idOf(parentThreadId, environmentId, prompt.key));
     for (const prompt of prompts) {
-      if (entry.keys.has(prompt.key)) continue;
+      const id = idOf(parentThreadId, environmentId, prompt.key);
+      if (handled.has(id)) continue;
       if ((yield* wake(task, parent.thread.modelSelection, parent.runs, prompt)) === "sent") {
-        entry.keys.add(prompt.key);
+        handled.set(id, { parentThreadId, scope });
       }
     }
   });
 
   const tick = Effect.gen(function* () {
-    const open = new Set<string>();
+    yield* sweep;
+    /** Wakes an open task asks for now. */
+    const live = new Set<string>();
+    const unsure = new Set<string>();
     const down = new Set<EnvironmentId>();
     const tasks = yield* projections.getOpenRemoteDelegatedTasks;
     yield* Effect.forEach(
       tasks,
       ({ parentThreadId, taskId }) =>
-        checkTask(parentThreadId, taskId, open, down).pipe(
+        checkTask(parentThreadId, taskId, live, unsure, down).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("a remote task's prompts could not be checked", {
               threadId: parentThreadId,
               taskId,
               cause,
             }).pipe(
-              // Kept: an error says nothing about its prompts.
-              Effect.andThen(Effect.sync(() => open.add(`${parentThreadId}:${taskId}`))),
+              // Kept: an error says nothing about its prompts, nor which machine it is on.
+              Effect.andThen(Effect.sync(() => unsure.add(parentThreadId))),
             ),
           ),
         ),
       { discard: true },
     );
-    // Tasks that ended or went away: their prompts' queued wakes have nothing left to say.
-    for (const [taskKey, entry] of handled) {
-      if (open.has(taskKey)) continue;
-      handled.delete(taskKey);
-      yield* cancelQueued(entry.parentThreadId, entry.environmentId, [...entry.keys]).pipe(
+    // Answered there, or its task ended (also while the server was down): nothing is left for
+    // the wake to say. It leaves the record only once its cancel went through.
+    for (const [parentThreadId, ids] of PromptWakeRecord.staleByParent(handled, live, unsure)) {
+      const done = yield* PromptWakeRecord.cancelQueued(threads, gate, {
+        parentThreadId,
+        ids,
+        messagePrefix: WAKE_MESSAGE,
+        cancelPrefix: CANCEL_COMMAND,
+        placeOf,
+      }).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("cancelling a remote task prompt's wake failed", { cause }),
+          Effect.logWarning("cancelling a remote task prompt's wake failed", {
+            threadId: parentThreadId,
+            cause,
+          }).pipe(Effect.as([] as ReadonlyArray<string>)),
         ),
       );
+      for (const id of done) handled.delete(id);
     }
   }).pipe(
     Effect.catchCause((cause) =>
@@ -314,7 +348,7 @@ export const layer = Layer.effectDiscard(
       yield* PeerLinks.PeerLinks,
       yield* HttpClient.HttpClient,
     );
-    const watcher = yield* make(reader);
+    const watcher = yield* make(reader, PromptWakeRecord.queuedWakeRuns(WAKE_MESSAGE));
     yield* forkParked(watcher.run());
   }),
 ).pipe(

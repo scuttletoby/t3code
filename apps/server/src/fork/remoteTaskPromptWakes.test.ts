@@ -63,6 +63,8 @@ const makeWorld = (
     open: true,
     /** The wait already set the wake itself, after the watcher read the task. */
     waitEndedThere: false,
+    /** The engine refuses a cancel. */
+    cancelFails: false,
     task: {
       id: taskId,
       threadId: parentThreadId,
@@ -94,6 +96,9 @@ const makeWorld = (
     Effect.suspend(() => {
       world.sent.push(command.commandId);
       if (world.receipts.has(command.commandId)) return Effect.succeed({ sequence: 1 } as never);
+      if (command.type === "queued-run.cancel" && world.cancelFails) {
+        return Effect.die("cancel refused");
+      }
       if (command.type === "delegated_task.wake-policy") {
         if (world.waitEndedThere || world.task.completionWake === command.completionWake) {
           return Effect.fail({ _tag: "OrchestratorCommandInvariantError" } as never);
@@ -169,8 +174,17 @@ const makeWorld = (
       world.asks += 1;
       return world.there;
     });
+  /** The parent's queued runs of the watcher's wakes, as the projection lists them. */
+  const queuedWakes = Effect.sync(() =>
+    world.runs.flatMap((run) =>
+      run.status === "queued" &&
+      run.userMessageId?.startsWith("message:remote-task-prompt:") === true
+        ? [{ threadId: parentThreadId, messageId: run.userMessageId }]
+        : [],
+    ),
+  );
   /** A start of the server: a new watcher on the same thread and receipts. */
-  const start = RemoteTaskPromptWakes.make(read).pipe(Effect.provide(layer));
+  const start = RemoteTaskPromptWakes.make(read, queuedWakes).pipe(Effect.provide(layer));
   const of = <T extends Command["type"]>(type: T) =>
     world.accepted.filter(
       (command): command is Extract<Command, { type: T }> => command.type === type,
@@ -487,6 +501,85 @@ describe("a parent whose task on a linked machine waits there", () => {
       yield* watcher.tick;
       assert.deepStrictEqual(of("delegated_task.wake-policy"), []);
       assert.strictEqual(of("message.dispatch").length, 1);
+    }),
+  );
+});
+
+describe("a restart between a remote wake and its prompt's end", () => {
+  /** A wake sent and still queued in the parent; then the server stops. */
+  const woken = () =>
+    Effect.gen(function* () {
+      const made = makeWorld();
+      made.world.there = { type: "known", prompts: asking() };
+      yield* (yield* made.start).tick;
+      assert.strictEqual(made.of("message.dispatch").length, 1);
+      return made;
+    });
+
+  it.effect("answered there while it was down: the queued wake is cancelled", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = yield* woken();
+      world.there = { type: "known", prompts: NOTHING };
+      const watcher = yield* start;
+      yield* watcher.tick;
+      assert.strictEqual(of("queued-run.cancel").length, 1);
+      assert.deepStrictEqual(
+        world.runs.map((run) => run.status),
+        ["completed", "cancelled"],
+      );
+      assert.strictEqual(watcher.handled().size, 0);
+    }),
+  );
+
+  it.effect("its task ended while it was down: the queued wake is cancelled", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = yield* woken();
+      world.open = false;
+      yield* (yield* start).tick;
+      assert.strictEqual(of("queued-run.cancel").length, 1);
+    }),
+  );
+
+  it.effect("its machine does not answer at the start: nothing is cancelled on a guess", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = yield* woken();
+      world.there = { type: "unknown", reason: "unreachable" };
+      const watcher = yield* start;
+      yield* watcher.tick;
+      assert.deepStrictEqual(of("queued-run.cancel"), []);
+      assert.strictEqual(watcher.handled().size, 1);
+      world.there = { type: "known", prompts: NOTHING };
+      yield* watcher.tick;
+      assert.strictEqual(of("queued-run.cancel").length, 1);
+    }),
+  );
+
+  it.effect("still asking at the start: the wake stays queued and is not sent again", () =>
+    Effect.gen(function* () {
+      const { start, of } = yield* woken();
+      const watcher = yield* start;
+      yield* watcher.tick;
+      yield* watcher.tick;
+      assert.deepStrictEqual(of("queued-run.cancel"), []);
+      assert.strictEqual(of("message.dispatch").length, 1);
+    }),
+  );
+
+  it.effect("a cancel that fails stays in the record and is tried again", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld();
+      const watcher = yield* start;
+      world.there = { type: "known", prompts: asking() };
+      yield* watcher.tick;
+      world.there = { type: "known", prompts: NOTHING };
+      world.cancelFails = true;
+      yield* watcher.tick;
+      assert.deepStrictEqual(of("queued-run.cancel"), []);
+      assert.strictEqual(watcher.handled().size, 1);
+      world.cancelFails = false;
+      yield* watcher.tick;
+      assert.strictEqual(of("queued-run.cancel").length, 1);
+      assert.strictEqual(watcher.handled().size, 0);
     }),
   );
 });
