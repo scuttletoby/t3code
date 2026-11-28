@@ -91,6 +91,12 @@ export interface LensStartPost extends LensPost {
    * review_rounds); any other override covers an entry's read but clears nothing. Absent: no person's override.
    */
   readonly author?: string;
+  /**
+   * An override whose author has no lens author association (lens.Review.counts false): the gate reads it only as an
+   * override. Absent: the gate also reads it as a lens post (lens.Review.scan_posts), so an override prefix that
+   * reads as a lens header (`lens: override`) makes it a lens entry too, as there.
+   */
+  readonly overrideOnly?: boolean;
 }
 
 /** One pull request as the caller read it from GitHub, its head first. */
@@ -248,7 +254,20 @@ export function gateReads(
   return reads;
 }
 
-const isOverride = (post: LensStartPost) => post.override !== undefined;
+/** A post the gate does not scan as a lens post: an override by an author with no lens association. */
+export const isOverride = (post: LensStartPost): boolean => post.overrideOnly === true;
+
+/**
+ * An override the gate counts (lens.Review.override_sha): a full sha, never edited, not hidden, its flags read. The
+ * caller sets `override` only on such posts; this holds for any other caller too, so an edited or hidden one never
+ * covers a read or clears a finding.
+ */
+export const trustedOverride = (post: LensStartPost): boolean =>
+  post.override !== undefined &&
+  SHA.test(post.override) &&
+  !post.edited &&
+  !post.hidden &&
+  post.unread !== true;
 
 /** The newest override with a full sha (lens_reads: max over [when, index]), and its post; null: none. */
 function newestOverride(
@@ -257,9 +276,9 @@ function newestOverride(
 ): { at: PostAt; sha: string } | null {
   let newest: { at: PostAt; sha: string } | null = null;
   posts.forEach((post, i) => {
-    if (post.override === undefined || !SHA.test(post.override) || !only(post)) return;
+    if (!trustedOverride(post) || !only(post)) return;
     const at: PostAt = [post.when, i];
-    if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override };
+    if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override! };
   });
   return newest;
 }
@@ -283,6 +302,23 @@ export function gateReadsPass(
   return sha !== null && sha !== undefined && (sha === head || sameChange(sha));
 }
 
+/**
+ * The override is a person's: its author is a login in `review.override_authors` (case-insensitive). An override with
+ * no author, or a blank entry in the list, is never one, so a list holding "" cannot make every override a person's.
+ */
+export function isPersonsOverride(review: ReviewBlock, post: LensStartPost): boolean {
+  return (review.override_authors ?? []).some((login) => sameLogin(post.author, login));
+}
+
+/**
+ * Two GitHub logins are one, as the gate compares them (head_check.review_rounds: lower-case, nothing trimmed). A
+ * missing or blank login is never one, so a blank entry cannot match an override with no author.
+ */
+export function sameLogin(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined || a.trim() === "" || b.trim() === "") return false;
+  return a.toLowerCase() === b.toLowerCase();
+}
+
 /** What the gate says of a lens whose newest entry fails it until that lens posts again. */
 const UNREAD_SAID = "reads nothing (only an override that is no person's covers it)";
 const NO_SECTION_SAID = "has a newest report with no findings section";
@@ -300,13 +336,11 @@ export function postAgainKeys(
   sameChange: (read: string) => boolean = () => false,
   overridePrefix?: string,
 ): Map<string, string> {
-  const people = new Set((review.override_authors ?? []).map((a) => a.toLowerCase()));
   const newest = newestOverride(posts);
   const person = newestOverride(
     posts,
     (post) =>
-      people.has((post.author ?? "").toLowerCase()) &&
-      (post.override === head || sameChange(post.override!)),
+      isPersonsOverride(review, post) && (post.override === head || sameChange(post.override!)),
   );
   const again = new Map<string, string>();
   for (const [key, { at, sha, body }] of lensEntries(posts, overridePrefix, isOverride).entries) {
