@@ -2,12 +2,14 @@
  * Fork: `GET /api/fork/prompt-mirror?threadId=<parent>`, what a parent's open tasks wait on, as
  * read-only cards (machine, kind, label, status). Each prompt keeps its one record where it was
  * asked; this reads it there and keeps nothing. No secret value or pairing code passes through.
+ * The card shape is shared with the web: packages/contracts/src/forkPromptMirror.ts.
  */
 import {
   AuthOrchestrationReadScope,
-  EnvironmentId,
-  NodeId,
+  type MirrorEntry,
   type OrchestrationV2Subagent,
+  PROMPT_MIRROR_PATH,
+  type PromptMirror,
   ThreadId,
 } from "@t3tools/contracts";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
@@ -25,49 +27,12 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
-export const PROMPT_MIRROR_PATH = "/api/fork/prompt-mirror";
-
 /** A linked machine's answer is used again for this long: many open views ask it once. */
 const REMOTE_FRESH = Duration.seconds(5);
 /** Labels are one plain line of at most this many characters. */
 const LABEL_MAX = 80;
 /** At most this many tasks are read at once. */
 const READ_CONCURRENCY = 4;
-
-export const MirrorKind = Schema.Literals(["question", "approval", "secret", "pairing"]);
-/** Why a task's prompts are not known now: a linked machine's reasons, or a thread here unreadable. */
-export const MirrorUnknownReason = Schema.Literals([
-  "unlinked",
-  "unreachable",
-  "older",
-  "refused",
-  "unreadable",
-]);
-
-/** One card: a prompt that is open, or a task whose prompts are not known now. */
-export const MirrorEntry = Schema.Struct({
-  taskId: NodeId,
-  /** The task's title or prompt, short. */
-  task: Schema.NullOr(Schema.String),
-  /** `null`: this machine. */
-  machine: Schema.NullOr(Schema.Struct({ environmentId: EnvironmentId, label: Schema.String })),
-  /** The task's thread, on its machine: where the prompt is answered. */
-  childThreadId: ThreadId,
-  /** The prompt's id on its machine (request or card); `null` when not known. */
-  promptId: Schema.NullOr(Schema.String),
-  kind: Schema.NullOr(MirrorKind),
-  /** A secret's or pairing card's label, an approval's kind; never a value. */
-  label: Schema.NullOr(Schema.String),
-  status: Schema.Literals(["open", "unknown"]),
-  reason: Schema.NullOr(MirrorUnknownReason),
-});
-export type MirrorEntry = typeof MirrorEntry.Type;
-
-export const PromptMirror = Schema.Struct({
-  threadId: ThreadId,
-  entries: Schema.Array(MirrorEntry),
-});
-export type PromptMirror = typeof PromptMirror.Type;
 
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);

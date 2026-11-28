@@ -526,17 +526,12 @@
         "import { useForkHandoffWaitingItems } from \"./fork/handoff/useForkHandoffWaitingItems\"; // Fork (HO5)",
         "const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)",
         "...forkHandoffWaitingItems, // Fork (HO5)",
-        "...forkHandoffWaitingItems, // Fork (HO5)"
-      ],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
-          "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
-          "...forkPromptMirrorItems, // Fork (prompt mirror)",
-          "...forkPromptMirrorItems, // Fork (prompt mirror)"
-        ]
-      }
+        "...forkHandoffWaitingItems, // Fork (HO5)",
+        "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
+        "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
+        "...forkPromptMirrorItems, // Fork (prompt mirror)",
+        "...forkPromptMirrorItems, // Fork (prompt mirror)"
+      ]
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
       "why": "A handoff's first message shows the handoff divider in place of \"New session\" (handoff, HO5): a scope around upstream's fresh-session row tells that row which message it is (fork/handoff/handoffDivider.tsx). JSX children cannot end in a // comment, so a JSX comment line marks the two tags.",
