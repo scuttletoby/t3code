@@ -17,9 +17,11 @@ import { type SlotRuleStatus, WaitToolFailure } from "@t3tools/contracts/waitFor
 import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import type { CapacityFileRead, CapacityHost } from "@t3tools/shared/capacityReadings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -1406,11 +1408,37 @@ describe("SlotGate enforce mode (the default)", () => {
   );
 
   /**
-   * One light child runs with its own scope at `mb` (read by an ask beside it), then ends; the next
-   * light start beside two running agents. Margin 2458 MB; the two owe 768 MB: 574 MB free.
+   * One light child `id` the gate starts runs at `mb` (read by an ask beside it; `null`: a shared
+   * scope, none of its own, so its memory cannot be read; `"never"`: it never shows a run), then
+   * ends. Two agents run beside it throughout.
    */
-  const afterOneRun = (
-    mb: number,
+  const lightRun = (world: World, id: string, mb: number | null | "never") =>
+    Effect.gen(function* () {
+      const gate = yield* SlotGate.SlotGate;
+      const allowed = yield* ask(LIGHT_KIND);
+      assert.strictEqual(allowed.type, "allow");
+      const token = allowed.type === "allow" ? allowed.token : null;
+      yield* gate.started(token, ThreadId.make(id));
+      yield* gate.release(token);
+      if (mb !== "never") {
+        world.threads.push(mb === null ? { id } : { id, unit: `${id}.scope` });
+        if (mb !== null) scopeFiles(world, `${id}.scope`, mb);
+        // An ask while it runs reads its memory (and its start entry ends: it shows a run).
+        const beside = yield* ask(LIGHT_KIND);
+        yield* gate.release(beside.type === "allow" ? beside.token : null);
+      } else {
+        // Its start entry ends only past the dispatch's safety time.
+        yield* TestClock.adjust(Duration.millis(DISPATCH_SAFETY_MS + 1));
+      }
+      world.threads = [...TWO_RUNNING];
+    });
+
+  /**
+   * Light children run one after another, one at each of `runs`; then the next light start beside
+   * two running agents. Margin 2458 MB; the two owe 768 MB: 574 MB free.
+   */
+  const afterRuns = (
+    runs: ReadonlyArray<number | null | "never">,
     peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
   ) =>
     Effect.gen(function* () {
@@ -1420,23 +1448,31 @@ describe("SlotGate enforce mode (the default)", () => {
         world,
         {},
         Effect.gen(function* () {
-          const gate = yield* SlotGate.SlotGate;
           yield* warmUp;
-          const allowed = yield* ask(LIGHT_KIND);
-          assert.strictEqual(allowed.type, "allow");
-          const token = allowed.type === "allow" ? allowed.token : null;
-          yield* gate.started(token, ThreadId.make("l1"));
-          yield* gate.release(token);
-          world.threads.push({ id: "l1", unit: "l1.scope" });
-          scopeFiles(world, "l1.scope", mb);
-          // An ask while l1 runs reads its memory (and its start entry ends: l1 shows a run).
-          const beside = yield* ask(LIGHT_KIND);
-          yield* gate.release(beside.type === "allow" ? beside.token : null);
-          world.threads = [...TWO_RUNNING];
+          for (const [index, mb] of runs.entries()) yield* lightRun(world, `l${index + 1}`, mb);
           return [yield* ask(LIGHT_KIND), yield* status] as const;
         }),
         peaksFile,
       );
+    });
+
+  /** One light child runs at `mb`; then the next light start beside two running agents. */
+  const afterOneRun = (
+    mb: number,
+    peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+  ) => afterRuns([mb], peaksFile);
+
+  /** A peaks file in memory: no runs to load, and each write kept in `saves`, after `writable`. */
+  const memoryPeaksFile = (
+    saves: Array<AgentPeaks>,
+    writable: Deferred.Deferred<void> | null = null,
+  ) =>
+    Layer.succeed(AgentPeaksFile.AgentPeaksFile, {
+      load: () => Effect.succeed({}),
+      save: (peaks) =>
+        (writable === null ? Effect.void : Deferred.await(writable)).pipe(
+          Effect.andThen(Effect.sync(() => void saves.push(peaks))),
+        ),
     });
 
   /** A new gate (a restart) over `peaksFile`: the next light start beside two running agents. */
@@ -1510,6 +1546,146 @@ describe("SlotGate enforce mode (the default)", () => {
       assert.strictEqual(next.type, "allow");
       assert.deepInclude(shown?.last, { rule: "allow", reason: "fits", costMb: 384 });
     }),
+  );
+
+  it.effect("ten light runs that stayed small lower the light cost below its start cost", () =>
+    Effect.gen(function* () {
+      // Nine runs at 200 MB keep the start cost (384 MB); the tenth lowers it to 256 MB (230, up to
+      // 128 MB). On main: 384 MB however many runs.
+      const [nine] = yield* afterRuns(Array(9).fill(200)).pipe(Effect.map(([, shown]) => [shown]));
+      assert.deepInclude(nine?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      const [next, shown] = yield* afterRuns(Array(10).fill(200));
+      assert.strictEqual(next.type, "allow");
+      assert.deepInclude(shown?.last, { rule: "allow", reason: "fits", costMb: 256 });
+    }),
+  );
+
+  it.effect("one big run raises a lowered light cost again at once", () =>
+    Effect.gen(function* () {
+      const [next, shown] = yield* afterRuns([...Array(10).fill(200), 1000]);
+      assert.strictEqual(next.type, "refuse");
+      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", costMb: 1152 });
+    }),
+  );
+
+  it.effect("children with no memory of their own to read, or no run shown, teach nothing", () =>
+    Effect.gen(function* () {
+      // A shared scope (no `ownScope`: its demand is unread) or a child that never shows a run
+      // records no peak: ten of them keep the start cost and write nothing. A guard: as on main.
+      const saves: Array<AgentPeaks> = [];
+      const [next, shown] = yield* afterRuns(
+        [...Array(5).fill(null), ...Array(5).fill("never")],
+        memoryPeaksFile(saves),
+      );
+      assert.strictEqual(next.type, "allow");
+      assert.deepInclude(shown?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      assert.deepStrictEqual(saves, []);
+    }),
+  );
+
+  it.effect("a run's end is learned at the next 30 s reading, with no decision in between", () =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      const saves: Array<AgentPeaks> = [];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          yield* lightRun(world, "l1", 1000);
+          assert.deepStrictEqual(saves, []);
+          // No ask: the timer's reading sees l1 gone (on main only the next decision did).
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+          assert.deepStrictEqual(saves, [{ [LIGHT_KIND]: [1000] }]);
+        }),
+        memoryPeaksFile(saves),
+      );
+    }),
+  );
+
+  it.effect("a save that hangs never blocks an admission; the stop still writes the newest", () =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      const saves: Array<AgentPeaks> = [];
+      const writable = yield* Deferred.make<void>();
+      const answers = yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          yield* lightRun(world, "l1", 1000);
+          // This ask ends l1's run, and its save hangs (on main: under the gate's lock, so the
+          // ask, and every later one, waits for the disk).
+          const asks = yield* Effect.forkChild(
+            Effect.all([ask(LIGHT_KIND), ask(LIGHT_KIND), status]),
+          );
+          for (let turn = 0; turn < 200 && asks.pollUnsafe() === undefined; turn += 1) {
+            yield* settle;
+          }
+          const answered = asks.pollUnsafe() !== undefined;
+          yield* Deferred.succeed(writable, undefined);
+          assert.isTrue(answered, "an ask waited for the hung save");
+          return yield* Fiber.join(asks);
+        }),
+        memoryPeaksFile(saves, writable),
+      );
+      // The learned cost applied at once, and the newest peaks reached the disk by the stop.
+      assert.deepStrictEqual(
+        answers.slice(0, 2).map((answer) => (answer as { type: string }).type),
+        ["refuse", "refuse"],
+      );
+      assert.deepInclude(answers[2]?.last, { reason: "budget", costMb: 1152 });
+      assert.deepStrictEqual(saves.at(-1), { [LIGHT_KIND]: [1000] });
+    }),
+  );
+
+  it.effect(
+    "ten small runs kept on disk lower the cost after a restart, never under the floor",
+    () =>
+      Effect.gen(function* () {
+        const baseDir = yield* stateBase;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = path.join(baseDir, "userdata");
+        const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        // Twenty 1 MB runs (a tiny or hostile file) learn 128 MB: the floor, 50 % of 384, wins.
+        yield* fs.writeFileString(
+          file,
+          JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(1) } }),
+        );
+        const [, floor] = yield* afterRestart(peaksFileIn(baseDir));
+        assert.deepInclude(floor?.last, { rule: "allow", reason: "fits", costMb: 192 });
+        // Runs that are no readings (zero, negative) are no runs: the start cost.
+        yield* fs.writeFileString(
+          file,
+          `{ "version": 1, "peaks": { "${LIGHT_KIND}": [${Array(20).fill(0).join(", ")}, -1, 1e400] } }`,
+        );
+        const [, bad] = yield* afterRestart(peaksFileIn(baseDir));
+        assert.deepInclude(bad?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a newer server's peaks file is left as it is: start costs, never written over", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const newer = JSON.stringify({ version: 2, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
+      yield* fs.writeFileString(file, newer);
+      // This server still learns in memory (1152 MB after a 1000 MB run)...
+      const [next, shown] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      assert.strictEqual(next.type, "refuse");
+      assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
+      // ...and leaves the newer file alone (on main: written over as version 1).
+      assert.strictEqual(yield* fs.readFileString(file), newer);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
