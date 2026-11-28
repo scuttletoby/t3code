@@ -1,5 +1,5 @@
-- Change: Agent slots: `delegate_task` is refused above a number of running agents per machine or account, or below a memory floor.
+- Change: Agent slots: `delegate_task` is refused above a number of running agents per machine or account, or below a memory floor; each agent kind's memory cost is learned from its last 20 runs (never below the rule's start cost).
 - Why: Too many agents at once can overload a small machine.
 - Setting: `server.agentSlots`
 - Default: on: capacity rule decides
-- PR: [#84](https://github.com/scuttletoby/t3code/pull/84), [#89](https://github.com/scuttletoby/t3code/pull/89)
+- PR: [#84](https://github.com/scuttletoby/t3code/pull/84), [#89](https://github.com/scuttletoby/t3code/pull/89), [#1206](https://github.com/scuttletoby/t3code/pull/1206)

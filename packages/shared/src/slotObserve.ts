@@ -293,13 +293,52 @@ export function fallbackStep(
   };
 }
 
+/** Finished runs a kind's learned cost looks back on (heavy keeps as many in its `peaks.json`). */
+export const AGENT_PEAK_RUNS = 20;
+/** A learned cost is the highest peak plus this much (heavy's x 1.15)... */
+const PEAK_HEADROOM_PERCENT = 115;
+/** ...rounded up to this many MB. */
+const PEAK_ROUND_MB = 128;
+
 /**
- * The agent costs after `raises` raises: the rule file's start cost of each kind, raised 25 % per
- * raise (the rule clamps them at its `learnedBounds`). No cost lives in code.
+ * The highest memory demand (anon + shmem + swap, MB) of each kind's last runs, newest last, at most
+ * `AGENT_PEAK_RUNS` each. Memory only: a restart learns again from the rule's start costs.
  */
-export function enforceCosts(rule: CapacityRule, raises: number): CapacityLearned {
+export type AgentPeaks = Readonly<Record<string, ReadonlyArray<number>>>;
+
+/** `peaks` with one more finished run of `kind`; a peak that is not a whole reading changes nothing. */
+export function recordAgentPeak(peaks: AgentPeaks, kind: string, peakMb: number): AgentPeaks {
+  if (!Number.isFinite(peakMb) || peakMb < 0) return peaks;
+  return { ...peaks, [kind]: [...(peaks[kind] ?? []), Math.ceil(peakMb)].slice(-AGENT_PEAK_RUNS) };
+}
+
+/**
+ * A kind's cost before raises: the highest peak of its last runs x 1.15, rounded up to 128 MB, never
+ * below the rule's start cost (learning only raises a cost; the rule clamps it at
+ * `learnedBounds.maxPercent`). No run yet: the start cost.
+ */
+export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: string): number {
+  const startMb = rule.kinds[kind]!.startMb;
+  const runs = peaks[kind] ?? [];
+  if (runs.length === 0) return startMb;
+  const highest = Math.max(...runs);
+  const learned =
+    Math.ceil((highest * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB;
+  return Math.max(startMb, learned);
+}
+
+/**
+ * The agent costs after `raises` raises: each kind's cost learned from its last runs (`peaks`; none:
+ * the rule file's start cost), raised 25 % per raise (the rule clamps them at its `learnedBounds`).
+ * No cost lives in code.
+ */
+export function enforceCosts(
+  rule: CapacityRule,
+  raises: number,
+  peaks: AgentPeaks = {},
+): CapacityLearned {
   const factor = (RAISE_PERCENT / 100) ** Math.min(Math.max(0, raises), maxRaises(rule));
-  const raised = (kind: string) => ({ mb: Math.ceil(rule.kinds[kind]!.startMb * factor) });
+  const raised = (kind: string) => ({ mb: Math.ceil(learnedAgentMb(rule, peaks, kind) * factor) });
   return { [LIGHT_KIND]: raised(LIGHT_KIND), [WRITER_KIND]: raised(WRITER_KIND) };
 }
 
@@ -532,6 +571,8 @@ export interface EnforceInput {
   /** `enforceStep`'s `strictBefore` (absent: `settledBefore`). */
   readonly strictBefore?: boolean;
   readonly nowMs: number;
+  /** The peaks of finished runs the costs are learned from (absent: the rule's start costs). */
+  readonly peaks?: AgentPeaks;
 }
 
 /**
@@ -540,7 +581,7 @@ export interface EnforceInput {
  * after `UNREADABLE_FIXED_MS` the fixed ceiling counts alone (an admit with reason `unreadable`).
  */
 export function enforceDecision(rule: CapacityRule, input: EnforceInput): CapacityDecision {
-  const learned = enforceCosts(rule, input.state.fallback.raises);
+  const learned = enforceCosts(rule, input.state.fallback.raises, input.peaks);
   const inUseMb = rule.kinds[LIGHT_KIND]!.startMb;
   const pieces: Array<CapacityPiece> = [
     ...input.running.map((piece) => ({
