@@ -1688,7 +1688,10 @@ describe("profiledClientFactory (settings and thread store)", () => {
       Effect.provide(
         Layer.mergeAll(
           ServerSettingsService.ServerSettingsService.layerTest(settings as never),
-          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
         ).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     );
@@ -1816,7 +1819,10 @@ describe("CodexAdapterV2 with MCP profiles (the seam lines)", () => {
             mcpProfiles: { "alpha-only": { servers: ["alpha"], t3Tools: "all" } },
             mcpThreadProfiles: { "adapter-thread": "alpha-only" },
           } as never),
-          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
         ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
       ),
     ),

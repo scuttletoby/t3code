@@ -4,6 +4,7 @@
  * provider's own subagent, an empty table, a send whose message row is missing but whose
  * receipt was kept (or the other way round), and old or broken message rows (issue 741).
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -17,9 +18,10 @@ import { firstFormatReminder, reminderMessageEvent } from "./delegatedResults.te
 import * as DelegatedResultsStore from "./DelegatedResultsStore.ts";
 
 // Upstream's projection writes the message rows, as on a server.
-const layer = Layer.mergeAll(DelegatedResultsStore.layer, ProjectionStore.layer).pipe(
-  Layer.provideMerge(SqlitePersistence.layerMemory),
-);
+const layer = Layer.mergeAll(
+  DelegatedResultsStore.layer,
+  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
 
 const SINCE = "2026-11-19T12:00:00.000Z";
 const RECENT = "2026-11-20T11:59:00.000Z";
