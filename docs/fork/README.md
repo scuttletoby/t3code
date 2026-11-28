@@ -632,7 +632,8 @@ saves them; they are not the setting's default, so a file without rows keeps mea
 
 ### `server.placement`
 
-What this machine has, and how it places delegated work on linked machines. This machine's facts
+What this machine has, and how it places delegated work on linked machines. Settings: the Fork page, "Where delegated work runs"; a guide to setting it up:
+[placement.md](placement.md). This machine's facts
 read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `advise` is read too
 (below); `enforce`, which moves the work, comes with a later placement row. Fields, each with its
 default:
@@ -1950,6 +1951,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [placement.md](placement.md): placement, how rules pick the machine delegated work runs on (set
+  up a machine, its facts command, a project's needs, the rules, what is built).
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.
 - [`fork-ci/README.md`](../../fork-ci/README.md) and [`fork-kit/README.md`](../../fork-kit/README.md):
   CI actions and host kits.
