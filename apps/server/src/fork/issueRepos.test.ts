@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - makes real workspace folders, as the server reads them.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -55,6 +56,16 @@ const fileWarnings = <A, E, R>(effect: (count: () => number) => Effect.Effect<A,
     ).length;
   return effect(count).pipe(Effect.provide(serverLogger));
 };
+
+/** A workspace root whose `.t3code/issues.json` is what `make` puts at that path. */
+const inPlaceOfFile = (make: (file: string) => Promise<void>) =>
+  Effect.promise(async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "fork-issue-repos-"));
+    roots.push(root);
+    await NodeFSP.mkdir(NodePath.join(root, ".t3code"));
+    await make(NodePath.join(root, ".t3code", "issues.json"));
+    return root;
+  });
 
 /** A workspace root holding `.t3code/issues.json` with `text`, or no file when `text` is null. */
 const workspace = (text: string | null) =>
@@ -172,6 +183,52 @@ describe("readIssuesConfig", () => {
         NodeFSP.mkdir(NodePath.join(root, ".t3code", "issues.json"), { recursive: true }),
       );
       expect((yield* readIssuesConfig(root)).kind).toBe("unreadable");
+    }),
+  );
+
+  // The file comes with any clone, and git keeps symbolic links: what a clone may put in the
+  // file's place must neither crash the server (a link to /dev/zero reads until memory runs out)
+  // nor hold one of the shared file threads (a FIFO's open waits for a writer).
+  it.effect("reads a symbolic link to /dev/zero as unreadable, without reading it", () =>
+    Effect.gen(function* () {
+      const root = yield* inPlaceOfFile((file) => NodeFSP.symlink("/dev/zero", file));
+      expect(yield* readIssuesConfig(root)).toMatchObject({ kind: "unreadable" });
+    }),
+  );
+
+  it.effect("reads a FIFO as unreadable, without waiting for a writer", () =>
+    Effect.gen(function* () {
+      const root = yield* inPlaceOfFile(async (file) => {
+        NodeChildProcess.execFileSync("mkfifo", [file]);
+      });
+      expect(yield* readIssuesConfig(root)).toMatchObject({ kind: "unreadable" });
+    }),
+  );
+
+  it.effect("reads a file over 64 KiB as unreadable, and one of exactly 64 KiB", () =>
+    Effect.gen(function* () {
+      const text = '{ "repositories": ["me/web"] }';
+      const atLimit = text + " ".repeat(64 * 1024 - text.length);
+      expect(yield* readIssuesConfig(yield* workspace(atLimit))).toMatchObject({
+        kind: "named",
+        repositories: ["me/web"],
+      });
+      expect(yield* readIssuesConfig(yield* workspace(`${atLimit} `))).toMatchObject({
+        kind: "unreadable",
+      });
+    }),
+  );
+
+  // A link to a regular file in the repository is refused too: a link may point anywhere, and
+  // the file needs none.
+  it.effect("reads a symbolic link to a regular file as unreadable", () =>
+    Effect.gen(function* () {
+      const root = yield* inPlaceOfFile(async (file) => {
+        const target = NodePath.join(NodePath.dirname(file), "real.json");
+        await NodeFSP.writeFile(target, '{ "repositories": ["me/web"] }');
+        await NodeFSP.symlink("real.json", file);
+      });
+      expect(yield* readIssuesConfig(root)).toMatchObject({ kind: "unreadable" });
     }),
   );
 });
@@ -344,6 +401,20 @@ describe("IssueService with .t3code/issues.json", () => {
         yield* issues.list({ state: "open" });
         yield* issues.list({ state: "open" });
         expect(warnings()).toBe(3);
+      }),
+    ),
+  );
+
+  it.effect("fails closed on a symbolic link to /dev/zero, warning once", () =>
+    fileWarnings((warnings) =>
+      Effect.gen(function* () {
+        const root = yield* inPlaceOfFile((file) => NodeFSP.symlink("/dev/zero", file));
+        const issues = yield* service([forkProject(root)], []);
+        for (let i = 0; i < 3; i++) {
+          const listed = yield* issues.list({ state: "open" });
+          expect(listed.entries).toEqual([]);
+        }
+        expect(warnings()).toBe(1);
       }),
     ),
   );

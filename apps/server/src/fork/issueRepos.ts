@@ -6,6 +6,7 @@
  * the file keeps upstream's guess, upstream included, whatever projects sit next to it.
  */
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -40,37 +41,94 @@ export type IssuesConfigRead =
 const contentVersion = (raw: string) =>
   NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
 
+/** The largest file read: the schema allows 50 names, which fit many times over. */
+export const MAX_ISSUES_CONFIG_BYTES = 64 * 1024;
+
+/** What is in the file's place, when it is not a small regular file to read. */
+class NotReadable {
+  constructor(
+    readonly detail: string,
+    readonly version: string,
+  ) {}
+}
+
+// The file comes with any clone, so its place may hold anything git keeps. A symbolic link is
+// refused (it may point anywhere, a device or a FIFO among them); the open never blocks, and
+// only a regular file of at most MAX_ISSUES_CONFIG_BYTES is read, never more than that.
+const OPEN_FLAGS =
+  NodeFS.constants.O_RDONLY |
+  (NodeFS.constants.O_NONBLOCK ?? 0) |
+  (NodeFS.constants.O_NOFOLLOW ?? 0);
+
+const readSmallRegularFile = async (file: string): Promise<string | NotReadable> => {
+  const handle = await NodeFSP.open(file, OPEN_FLAGS);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return new NotReadable("It is not a regular file.", "not a regular file");
+    if (stat.size > MAX_ISSUES_CONFIG_BYTES) return tooLarge(stat);
+    const buffer = Buffer.alloc(MAX_ISSUES_CONFIG_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_ISSUES_CONFIG_BYTES) return tooLarge(stat);
+    return buffer.toString("utf8", 0, length);
+  } finally {
+    await handle.close();
+  }
+};
+
+const tooLarge = (stat: NodeFS.Stats) =>
+  new NotReadable(
+    `It is larger than ${MAX_ISSUES_CONFIG_BYTES} bytes.`,
+    `too large ${stat.size} ${stat.mtimeMs}`,
+  );
+
 export const readIssuesConfig = (workspaceRoot: string): Effect.Effect<IssuesConfigRead> => {
   const file = NodePath.join(workspaceRoot, ...FORK_ISSUES_CONFIG_PATH);
   return Effect.tryPromise({
-    try: () => NodeFSP.readFile(file, "utf8"),
+    try: () => readSmallRegularFile(file),
     catch: (cause) => String((cause as { readonly code?: unknown } | undefined)?.code ?? cause),
   }).pipe(
     Effect.flatMap((raw) =>
-      decodeConfig(raw).pipe(
-        Effect.map((config): IssuesConfigRead => ({
-          kind: "named",
-          repositories: config.repositories,
-          version: contentVersion(raw),
-        })),
-        Effect.catch((error) =>
-          Effect.succeed<IssuesConfigRead>({
+      raw instanceof NotReadable
+        ? Effect.succeed<IssuesConfigRead>({
             kind: "unreadable",
-            detail: String(error),
-            version: contentVersion(raw),
-          }),
-        ),
-      ),
+            detail: raw.detail,
+            version: raw.version,
+          })
+        : decodeConfig(raw).pipe(
+            Effect.map((config): IssuesConfigRead => ({
+              kind: "named",
+              repositories: config.repositories,
+              version: contentVersion(raw),
+            })),
+            Effect.catch((error) =>
+              Effect.succeed<IssuesConfigRead>({
+                kind: "unreadable",
+                detail: String(error),
+                version: contentVersion(raw),
+              }),
+            ),
+          ),
     ),
     Effect.catch((code) =>
       Effect.succeed<IssuesConfigRead>(
         code === "ENOENT" || code === "ENOTDIR"
           ? { kind: "absent" }
-          : {
-              kind: "unreadable",
-              detail: `The file could not be read (${code}).`,
-              version: `error ${code}`,
-            },
+          : code === "ELOOP"
+            ? {
+                kind: "unreadable",
+                detail: "It is a symbolic link, which is never followed.",
+                version: "symbolic link",
+              }
+            : {
+                kind: "unreadable",
+                detail: `The file could not be read (${code}).`,
+                version: `error ${code}`,
+              },
       ),
     ),
   );

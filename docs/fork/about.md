@@ -86,7 +86,8 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
   The file only narrows: a name no git remote of the project names is ignored, so a file that came
   with a clone can never add a repository to write to (an issue link there still opens read-only).
   Without the file, T3 guesses as upstream does. A file that cannot be read lists no git-host
-  repository, never the guess. The server log says what is wrong, once per version of the file.
+  repository, never the guess; only a regular file of at most 64 KiB is read, so a symbolic link,
+  a FIFO, a device or a larger file counts as one that cannot be read. The server log says what is wrong, once per version of the file.
   The rule is per project: another project on the same repository without the file (a clone, an
   older branch) still lists and writes upstream, from that project only, so commit the file on the
   branch every checkout uses.
