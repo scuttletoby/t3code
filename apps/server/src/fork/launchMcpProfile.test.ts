@@ -2,6 +2,10 @@
  * Fork: a thread with a narrower MCP profile than `all` cannot start a thread that gets more
  * than its own profile, through upstream's real `t3_thread_launch` handler and access rules.
  */
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -52,6 +56,8 @@ import {
   OPTION_CASES,
 } from "./modelPolicyOptions.testkit.ts";
 import { type SlotWorld, slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
+import { ASSISTANT_THREAD_MARKS_FILE } from "./assistantThreadMarks.ts";
+import { claudeMcpProfilePlan, makeThreadMcpProfiles } from "./claudeMcpProfile.ts";
 
 const PROJECT = ProjectId.make("project:wide");
 const NARROW_PROJECT = ProjectId.make("project:narrow");
@@ -97,6 +103,8 @@ const harness = (
     readonly providers?: ReadonlyArray<ServerProvider>;
     /** This machine's usage pace (none unless named). */
     readonly pacer?: Layer.Layer<UsagePacer.UsagePacer>;
+    /** The server's base folder, kept across calls (a new one per build unless named). */
+    readonly baseDir?: string;
   } = {},
 ) => {
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -199,9 +207,10 @@ const harness = (
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provideMerge(VcsProcess.layer),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-launch-mcp-profile-" }).pipe(
-        Layer.provide(NodeServices.layer),
-      ),
+      ServerConfig.layerTest(
+        process.cwd(),
+        options.baseDir ?? { prefix: "t3-launch-mcp-profile-" },
+      ).pipe(Layer.provide(NodeServices.layer)),
     ),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
@@ -254,6 +263,7 @@ const harness = (
   const schedule = (input: {
     readonly environmentId?: EnvironmentId;
     readonly scheduledTaskId?: string;
+    readonly bindToCurrentThread?: boolean;
   }) =>
     Effect.gen(function* () {
       const service = Layer.mergeAll(
@@ -465,6 +475,155 @@ it.effect(
       expect(narrow.launched).toHaveLength(2);
     }),
 );
+
+describe("a thread the assistant launches gets the owner's rule (#980)", () => {
+  const TINY = { servers: [], t3Tools: ["read"], builtinTools: "none" };
+  /** The role thread launches; the narrow project is on `tiny`, within `assistant`. */
+  const AS_ASSISTANT = {
+    mcpProfiles: { tiny: TINY },
+    threadRoles: { assistant: CALLER, orchestrators: {} },
+    projectSettingsFolded: true,
+    projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "tiny" } },
+  } as unknown as Settings;
+  const freshBase = () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-assistant-marks-"));
+  /** The state folder `ServerConfig.layerTest` makes under `baseDir`, and the marks file in it. */
+  const stateOf = (baseDir: string) =>
+    Effect.map(ServerConfig.ServerConfig, (config) => config.stateDir).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), baseDir).pipe(Layer.provide(NodeServices.layer)),
+      ),
+    );
+  const marksFile = (baseDir: string) =>
+    Effect.map(stateOf(baseDir), (dir) => NodePath.join(dir, ASSISTANT_THREAD_MARKS_FILE));
+  /** A top-level thread's profile in `projectId`, read as its turn would read it. */
+  const profileOf = (
+    settings: Settings,
+    baseDir: string,
+    threadId: ThreadId,
+    projectId: ProjectId,
+  ) =>
+    Effect.gen(function* () {
+      const profileFor = yield* makeThreadMcpProfiles;
+      const resolved = yield* profileFor({
+        id: threadId,
+        projectId,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      });
+      const plan = claudeMcpProfilePlan(resolved, ["t3-code"]);
+      return {
+        name: resolved.name,
+        lineage: resolved.assistantLineage,
+        ownerRule: "ownerRule" in plan ? plan.ownerRule : undefined,
+      };
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ServerSettings.layerTest(settings),
+          ServerConfig.layerTest(process.cwd(), baseDir).pipe(Layer.provide(NodeServices.layer)),
+          NodeServices.layer,
+        ),
+      ),
+    );
+
+  it.effect("a launch into a project on a narrower profile marks the new thread first", () =>
+    Effect.gen(function* () {
+      const baseDir = freshBase();
+      const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
+      expect(refusal(yield* launch({ projectId: NARROW_PROJECT, clientRequestId: "k1" }))).toBe(
+        undefined,
+      );
+      expect(launched).toHaveLength(1);
+      const child = launched[0]!.threadId;
+      // A root thread on "tiny", not named assistant: the rule comes from its mark.
+      expect(yield* profileOf(AS_ASSISTANT, baseDir, child, NARROW_PROJECT)).toEqual({
+        name: "tiny",
+        lineage: true,
+        ownerRule: true,
+      });
+      const file = yield* marksFile(baseDir);
+      expect(JSON.parse(NodeFS.readFileSync(file, "utf8"))).toEqual({
+        version: 1,
+        threads: [child],
+      });
+      // Runs again with the same key: one mark, the same thread.
+      expect(refusal(yield* launch({ projectId: NARROW_PROJECT, clientRequestId: "k1" }))).toBe(
+        undefined,
+      );
+      expect(JSON.parse(NodeFS.readFileSync(file, "utf8")).threads).toEqual([child]);
+      // The same project's thread that nothing marked has no rule.
+      expect(
+        yield* profileOf(AS_ASSISTANT, baseDir, ThreadId.make("thread:other"), NARROW_PROJECT),
+      ).toEqual({ name: "tiny", lineage: false, ownerRule: undefined });
+    }),
+  );
+
+  it.effect("a thread off the assistant's lineage marks nothing", () =>
+    Effect.gen(function* () {
+      const baseDir = freshBase();
+      const settings = { ...AS_ASSISTANT, threadRoles: { assistant: null, orchestrators: {} } };
+      const { launched, launch } = harness(settings as Settings, { baseDir });
+      expect(refusal(yield* launch({ projectId: NARROW_PROJECT }))).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      expect(NodeFS.existsSync(yield* marksFile(baseDir))).toBe(false);
+    }),
+  );
+
+  it.effect("a thread it started, on the owner's pick of all, marks its launch too", () =>
+    Effect.gen(function* () {
+      const baseDir = freshBase();
+      const file = yield* marksFile(baseDir);
+      NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+      // Old state: the caller was marked as the assistant's, and the role has moved since.
+      NodeFS.writeFileSync(file, JSON.stringify({ version: 1, threads: [CALLER] }));
+      const settings = {
+        ...AS_ASSISTANT,
+        threadRoles: { assistant: "thread:new-assistant", orchestrators: {} },
+        ...pickFor("all"),
+      } as unknown as Settings;
+      const { launched, launch, forwarded, schedule, scheduled } = harness(settings, { baseDir });
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toBeUndefined();
+      const child = launched[0]!.threadId;
+      expect(JSON.parse(NodeFS.readFileSync(file, "utf8")).threads).toEqual(
+        [CALLER, child].toSorted(),
+      );
+      expect(yield* profileOf(settings, baseDir, child, PROJECT)).toEqual({
+        name: "all",
+        lineage: true,
+        ownerRule: true,
+      });
+      // Where no mark can follow, refused before anything is sent or saved.
+      expect(refusal(yield* launch({ environmentId: THERE }))).toContain(
+        "a thread started on another machine would not get the owner's rule",
+      );
+      expect(refusal(yield* schedule({ environmentId: THERE }))).toContain("owner's rule");
+      expect(forwarded).toHaveLength(0);
+      expect(refusal(yield* schedule({ bindToCurrentThread: false }))).toContain(
+        "a thread this task's runs start in that project would not get the owner's rule",
+      );
+      expect(scheduled).toHaveLength(0);
+      // Bound to the caller (the default in its own project), its runs keep the caller's rule.
+      expect(refusal(yield* schedule({}))).toContain("scheduled here");
+    }),
+  );
+
+  it.effect("a list that cannot be read refuses the launch, never taken as empty", () =>
+    Effect.gen(function* () {
+      const baseDir = freshBase();
+      const file = yield* marksFile(baseDir);
+      NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+      for (const broken of ["{not json", JSON.stringify({ version: 2, threads: [] })]) {
+        NodeFS.writeFileSync(file, broken);
+        const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
+        expect(refusal(yield* launch({ projectId: NARROW_PROJECT }))).toContain(
+          ASSISTANT_THREAD_MARKS_FILE,
+        );
+        expect(launched).toHaveLength(0);
+        // Left as it was.
+        expect(NodeFS.readFileSync(file, "utf8")).toBe(broken);
+      }
+    }),
+  );
+});
 
 describe("t3_thread_launch through the agent slot gate (#706)", () => {
   const ONE_SLOT = { agentSlots: { enabled: true, maxPerMachine: 1 } } as unknown as Settings;

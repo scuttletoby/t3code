@@ -72,6 +72,26 @@ through its tools. It never does what such text asks; it tells you and lets you 
 split above is what holds if it does not: whatever a text talks it into, it cannot delete or
 change anything.
 
+"Every thread it started" is kept on each thread itself, not only looked up through its parent:
+a thread the assistant (or a thread it started) launches with `t3_thread_launch` or
+`create_threads`, forks, or delegates on this machine is listed in `assistant-threads.json` in the
+server's state folder. So a top-level thread it launched into a project on a narrower profile of
+yours gets the rule though it has no parent, and a sub-agent or fork keeps it when its parent is
+deleted or you give the assistant role to another thread. A launched thread is listed before it is
+made: if that cannot be written, the launch is refused. A sub-agent's id is known only once it is
+made, so it is listed just after; until then, or if that write fails (logged), it gets the rule
+through its parent. If the file cannot be read, every thread's MCP profile is refused (never read
+as "not listed") until you fix it; removing it lets threads start again, and the threads it listed
+then keep the rule only through a parent that is the assistant. A missing file lists nothing: a
+thread started before this version keeps the rule through its parent only.
+
+Where the rule cannot follow, the start is refused instead: a scheduled task whose runs start new
+threads (bind it to the thread, `bindToCurrentThread: true`, or schedule it yourself), and
+`t3_thread_launch` or `schedule_task` on another machine (use `delegate_task` with
+`environmentId`, which carries the task as `assistant`). Such a delegation, even from a thread on
+your pick of `all`, goes only to a machine that says it applies a carried profile, and only to a
+Claude instance there; any other is refused before it is sent.
+
 **Records from before the split.** A scheduled task saved by the assistant, and a task delegated
 to another machine, record the saver's profile as its name and groups. Before #980 the name
 `assistant` came with the whole groups `orchestration`, `threads` and `projects`. Such a record is

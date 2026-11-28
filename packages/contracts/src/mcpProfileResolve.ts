@@ -44,6 +44,11 @@ export interface McpProfileThread {
   };
   /** True for a delegated child thread (a `delegate_task` sub-agent or a task from a linked environment). */
   readonly delegated: boolean;
+  /**
+   * True for a thread recorded as started by the assistant (or by a thread it started), on the
+   * thread itself: a top-level thread it launched, or a child whose parent is gone.
+   */
+  readonly assistantMarked?: boolean | undefined;
 }
 
 /**
@@ -512,8 +517,9 @@ function resolveAt(
 }
 
 /**
- * True when `lineage` (a thread, then its parents) has the `threadRoles.assistant` thread, or its
- * top came from another machine's assistant (carried as `assistant`).
+ * True when `lineage` (a thread, then its parents) has the `threadRoles.assistant` thread or a
+ * thread marked as started by it, or its top came from another machine's assistant (carried as
+ * `assistant`).
  */
 function inAssistantLineage(
   settings: McpProfileSettings,
@@ -523,7 +529,11 @@ function inAssistantLineage(
   const roles: unknown = settings.threadRoles;
   const assistant = isRecord(roles) ? roles.assistant : undefined;
   return (
-    (typeof assistant === "string" && lineage.some((thread) => thread.threadId === assistant)) ||
+    lineage.some(
+      (thread) =>
+        thread.assistantMarked === true ||
+        (typeof assistant === "string" && thread.threadId === assistant),
+    ) ||
     (isRecord(carried) && carried.name === MCP_PROFILE_ASSISTANT)
   );
 }

@@ -46,6 +46,10 @@ import {
 } from "./mcpProfile.ts";
 import { makeClaudeAgentModelPolicyHook } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
+import {
+  assistantThreadMarksUnreadable,
+  makeAssistantThreadMarks,
+} from "./assistantThreadMarks.ts";
 import { decodeSettingsFileSilently } from "./settingsFileRead.ts";
 import {
   MAX_T3_TOOL_SETS,
@@ -356,14 +360,21 @@ export function claudeMcpServersOutsidePlan(
     .map((server) => server.name);
 }
 
-const profileThread = (settings: ServerSettings, thread: LineageThread): McpProfileThread => {
+const profileThread = (
+  settings: ServerSettings,
+  thread: LineageThread,
+  marked: ReadonlySet<string>,
+): McpProfileThread => {
   const project = settings.projectSettingsOverrides[thread.projectId];
   return {
     threadId: thread.id,
     delegated: isDelegatedAppThread(thread),
     project: { mcpProfile: project?.mcpProfile, mcpSubagentProfile: project?.mcpSubagentProfile },
+    ...(marked.has(thread.id) ? { assistantMarked: true } : {}),
   };
 };
+
+const NO_MARKS: ReadonlySet<string> = new Set();
 
 /** Reads a parent thread; `null` when the store has no such row or cannot read or decode it. */
 export type FindThread = (threadId: ThreadId) => Effect.Effect<LineageThread | null>;
@@ -386,6 +397,8 @@ const mcpProfileForThread = Effect.fn("ClaudeMcpProfile.profileForThread")(funct
   settings: ServerSettings,
   thread: LineageThread,
   findThread: FindThread | undefined,
+  /** The threads marked as started by the assistant (`assistantThreadMarks.ts`). */
+  marked: ReadonlySet<string> = NO_MARKS,
 ) {
   const lineage: Array<LineageThread> = [withLineage(thread)];
   let parentMissing = false;
@@ -414,7 +427,7 @@ const mcpProfileForThread = Effect.fn("ClaudeMcpProfile.profileForThread")(funct
   }
   const resolved = resolveMcpProfile(
     settings,
-    lineage.map((entry) => profileThread(settings, entry)),
+    lineage.map((entry) => profileThread(settings, entry, marked)),
     carried,
   );
   if (resolved._tag === "CannotApply") {
@@ -436,8 +449,9 @@ export const claudeMcpProfileForThread = Effect.fn("ClaudeMcpProfile.forThread")
   thread: LineageThread,
   t3ServerNames: ReadonlyArray<string>,
   findThread: FindThread,
+  marked: ReadonlySet<string> = NO_MARKS,
 ) {
-  const resolved = yield* mcpProfileForThread(settings, thread, findThread);
+  const resolved = yield* mcpProfileForThread(settings, thread, findThread, marked);
   const plan = claudeMcpProfilePlan(resolved, t3ServerNames);
   return isRefusal(plan) ? yield* plan : plan;
 });
@@ -705,9 +719,22 @@ const makeLineageReads = Effect.gen(function* () {
       ? undefined
       : () => Effect.succeed(null);
   const readSettings = yield* makeMcpProfileSettings;
+  const marks = yield* makeAssistantThreadMarks;
+  // A list that cannot be read may hold this thread: refused, never read as "not marked".
+  const readMarks = marks.read.pipe(
+    Effect.flatMap((read) =>
+      read.ok
+        ? Effect.succeed(read.threads)
+        : Effect.fail(
+            new ClaudeMcpProfileError({ reason: assistantThreadMarksUnreadable(read.issue) }),
+          ),
+    ),
+  );
   const reads = Effect.map(
-    readSettings,
-    (settings) => (thread: LineageThread) => mcpProfileForThread(settings, thread, findThread),
+    Effect.zip(readSettings, readMarks),
+    ([settings, marked]) =>
+      (thread: LineageThread) =>
+        mcpProfileForThread(settings, thread, findThread, marked),
   );
   return { reads, findThread };
 });

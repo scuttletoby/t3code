@@ -107,8 +107,9 @@ describe("the assistant's owner rule (#980)", () => {
     file: Record<string, unknown>,
     self: LineageThread,
     threads: Array<LineageThread>,
+    marked: ReadonlySet<string> = new Set(),
   ) =>
-    claudeMcpProfileForThread(fromFile(file), self, T3, store(threads)).pipe(
+    claudeMcpProfileForThread(fromFile(file), self, T3, store(threads), marked).pipe(
       Effect.map((plan) => ({
         name: plan.name,
         rules: promptHooks(plan).length,
@@ -153,6 +154,33 @@ describe("the assistant's owner rule (#980)", () => {
       const stranger = yield* ruleOf(file, thread("c2", "t2"), [thread("t2")]);
       assert.deepStrictEqual([stranger.name, stranger.rules], ["tiny", 0]);
     }),
+  );
+
+  it.effect(
+    "gives it by the thread's own mark: a launched root, a child whose parent is gone",
+    () =>
+      Effect.gen(function* () {
+        const file = {
+          mcpProfiles: { tiny: TINY },
+          threadRoles: { assistant: "a1", orchestrators: {} },
+          mcpThreadProfiles: { r1: "tiny", c1: "tiny" },
+        };
+        const marked = new Set(["r1", "c1"]);
+        // A top-level thread the assistant launched: no parent, not named assistant.
+        const root = yield* ruleOf(file, thread("r1"), [], marked);
+        assert.deepStrictEqual([root.name, root.rules], ["tiny", 1]);
+        assert.include(String(root.key), "\u0003assistant");
+        // Its child, through the root's mark.
+        const grandchild = yield* ruleOf(file, thread("g1", "r1"), [thread("r1")], marked);
+        assert.strictEqual(grandchild.rules, 1);
+        // A sub-agent on the owner's pick whose parent is deleted, and the role moved on.
+        const moved = { ...file, threadRoles: { assistant: "a2", orchestrators: {} } };
+        const orphan = yield* ruleOf(moved, thread("c1", "a1"), [], marked);
+        assert.deepStrictEqual([orphan.name, orphan.rules], ["tiny", 1]);
+        // Unmarked, the same threads have none.
+        assert.strictEqual((yield* ruleOf(file, thread("r1"), [])).rules, 0);
+        assert.strictEqual((yield* ruleOf(moved, thread("c1", "a1"), [])).rules, 0);
+      }),
   );
 });
 
