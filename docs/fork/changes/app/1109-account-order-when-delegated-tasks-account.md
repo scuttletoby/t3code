@@ -1,5 +1,5 @@
-- Change: Account order: when a delegated task's account is spent, the pacing gate moves it to the next account in the person's order that has room.
+- Change: Account order: when a delegated task's account is spent, it moves to the next account in the person's order (or the project's own) that has room.
 - Why: Delegated work leaves a spent account without the agent picking one.
-- Setting: `server.accountOrder`
+- Setting: `server.accountOrder`, `projectOverride.accountOrder`
 - Default: off (empty order)
-- PR: [#1109](https://github.com/scuttletoby/t3code/pull/1109)
+- PR: [#1109](https://github.com/scuttletoby/t3code/pull/1109), [#1231](https://github.com/scuttletoby/t3code/pull/1231)

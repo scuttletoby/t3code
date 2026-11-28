@@ -483,14 +483,18 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The account order (`accountOrder`, empty by default): a task with no named instance, on a spent
    * account, moves to the first account in the order with room that can run it. Unknown usage takes
-   * no work; with no room anywhere the task stays (holding is the pacing gate's call).
+   * no work; with no room anywhere the task stays (holding is the pacing gate's call). The parent's
+   * project may have its own order, which replaces the server's (an empty one moves nothing).
    */
   const orderTarget = Effect.fn("DelegateChecks.orderTarget")(function* (
     input: BeforeWorkspaceInput,
     settings: ServerSettingsValue,
   ) {
     const unchanged: BeforeWorkspaceResult = { target: input.target };
-    if (settings.accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
+    const accountOrder =
+      settings.projectSettingsOverrides[input.parent.thread.projectId]?.accountOrder ??
+      settings.accountOrder;
+    if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
       return unchanged;
     }
     const paceOf = (id: ServerProvider["instanceId"]) =>
@@ -506,7 +510,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     const fromState = AccountOrder.accountStateOf(yield* paceOf(from));
     if (fromState.kind !== "spent") return unchanged;
     const ids = AccountOrder.orderCandidateIds({
-      order: settings.accountOrder,
+      order: accountOrder,
       current,
       providers,
     });
