@@ -105,7 +105,7 @@ export interface WakeOptions {
 /**
  * The watcher: `tick` reads every open local task once; `run` repeats it. Tests drive `tick`.
  * `queuedWakes` lists the parents' queued wake runs: read at the start (until it is read once)
- * and once a minute after, so wakes queued before a restart are in the record too.
+ * and once a minute after, so wakes queued before a restart are in the book too.
  */
 export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, R2>(
   openTasks: Effect.Effect<ReadonlyArray<LocalTaskPrompts.OpenLocalTask>, E, R>,
@@ -115,33 +115,16 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
   const threads = yield* ThreadManagement.ThreadManagementService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
-  /** By id (parent:prompt): the wakes that may still be queued, kept until cancelled. */
-  const handled = new Map<string, PromptWakeRecord.Wake>();
-  /** Ticks until the queued runs are read again; 0 reads them on this tick. */
-  let sweepIn = 0;
-
   const placeOf = (id: string) => `local-task-prompt:${id}`;
-
-  /** Wakes queued before this start (or by a send whose answer was lost) join the record. */
-  const sweep = Effect.gen(function* () {
-    if (sweepIn > 0) {
-      sweepIn -= 1;
-      return;
-    }
-    const queued = yield* queuedWakes;
-    for (const run of queued) {
-      const prefix = `${WAKE_MESSAGE}${run.threadId}:`;
-      if (!run.messageId.startsWith(prefix) || run.messageId.length === prefix.length) continue;
-      const id = run.messageId.slice(WAKE_MESSAGE.length);
-      if (!handled.has(id)) handled.set(id, { parentThreadId: run.threadId, scope: run.threadId });
-    }
-    sweepIn = PromptWakeRecord.SWEEP_EVERY - 1;
-  }).pipe(
-    // Not read: the record keeps what it has, and the next tick reads again.
-    Effect.catchCause((cause) =>
-      Effect.logWarning("local task prompts: the queued wakes could not be read", { cause }),
-    ),
-  );
+  const book = PromptWakeRecord.makeBook({
+    name: "local task prompts",
+    threads,
+    gate,
+    queuedWakes,
+    messagePrefix: WAKE_MESSAGE,
+    cancelPrefix: CANCEL_COMMAND,
+    placeOf,
+  });
 
   /** A blocking wait on this task is live: it reports an approval itself. */
   const waitIsLive = (task: OrchestrationV2Subagent, runs: ReadonlyArray<OrchestrationV2Run>) =>
@@ -190,10 +173,13 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
     return "sent" as const;
   });
 
-  /** One open task: wakes its new prompts and marks them live. */
+  /**
+   * One open task: cancels the wakes of its answered prompts, then wakes its new ones. Only a failed
+   * read (parent, child) makes it unsure; a failed send is logged and tried again next tick.
+   */
   const checkTask = Effect.fn("LocalTaskPromptWakes.checkTask")(function* (
     open: LocalTaskPrompts.OpenLocalTask,
-    live: Set<string>,
+    round: PromptWakeRecord.Round,
   ) {
     const parent = yield* threads.getThreadRecords(open.parentThreadId, ["subagents", "runs"]);
     if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
@@ -215,34 +201,41 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
       child.thread.archivedAt !== null || child.thread.deletedAt !== null
         ? []
         : promptsIn(LocalTaskPrompts.localPromptsOf(task, child));
-    for (const prompt of prompts) live.add(idOf(open.parentThreadId, prompt.key));
+    const taskKey = PromptWakeRecord.taskKeyOf(open.parentThreadId, open.taskId);
+    round.seen.add(taskKey);
+    const now = new Set(prompts.map((prompt) => idOf(open.parentThreadId, prompt.key)));
+    for (const id of now) round.live.add(id);
+    yield* book.answered(open.parentThreadId, taskKey, now);
     for (const prompt of prompts) {
       const id = idOf(open.parentThreadId, prompt.key);
-      if (handled.has(id)) continue;
+      if (book.has(id)) continue;
       const outcome = yield* wake(
         task,
         open.childThreadId,
         parent.thread.modelSelection,
         parent.runs,
         prompt,
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("a local task prompt's wake could not be sent", {
+            threadId: open.parentThreadId,
+            taskId: open.taskId,
+            cause,
+          }).pipe(Effect.as("retry" as const)),
+        ),
       );
-      if (outcome === "sent") {
-        handled.set(id, { parentThreadId: open.parentThreadId, scope: open.parentThreadId });
-      }
+      if (outcome === "sent") book.add(id, open.parentThreadId, taskKey);
     }
   });
 
   const tick = Effect.gen(function* () {
-    yield* sweep;
-    /** Wakes an open task asks for now. */
-    const live = new Set<string>();
-    /** Parents with a task that could not be read: none of their wakes is cancelled on a guess. */
-    const unsure = new Set<string>();
+    yield* book.sweep;
+    const round = PromptWakeRecord.newRound();
     const tasks = yield* openTasks;
     yield* Effect.forEach(
       tasks,
       (open) =>
-        checkTask(open, live).pipe(
+        checkTask(open, round).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("a local task's prompts could not be checked", {
               threadId: open.parentThreadId,
@@ -250,31 +243,19 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
               cause,
             }).pipe(
               // Kept: an error says nothing about its prompts.
-              Effect.andThen(Effect.sync(() => unsure.add(open.parentThreadId))),
+              Effect.andThen(
+                Effect.sync(() => {
+                  round.unsure.add(PromptWakeRecord.taskKeyOf(open.parentThreadId, open.taskId));
+                  round.unsureParents.add(open.parentThreadId);
+                }),
+              ),
             ),
           ),
         ),
       { discard: true },
     );
-    // Answered, or its task, run or thread ended (also while the server was down): nothing is
-    // left for the wake to say. It leaves the record only once its cancel went through.
-    for (const [parentThreadId, ids] of PromptWakeRecord.staleByParent(handled, live, unsure)) {
-      const done = yield* PromptWakeRecord.cancelQueued(threads, gate, {
-        parentThreadId,
-        ids,
-        messagePrefix: WAKE_MESSAGE,
-        cancelPrefix: CANCEL_COMMAND,
-        placeOf,
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("cancelling a local task prompt's wake failed", {
-            threadId: parentThreadId,
-            cause,
-          }).pipe(Effect.as([] as ReadonlyArray<string>)),
-        ),
-      );
-      for (const id of done) handled.delete(id);
-    }
+    // Its task, run or thread ended (also while the server was down): nothing is left to say.
+    yield* book.finish(round);
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("local task prompts: the open tasks could not be read", { cause }),
@@ -286,7 +267,7 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
       disableYield: false,
     } as never);
 
-  return { tick, run, handled: () => handled };
+  return { tick, run, handled: book.wakes };
 });
 
 /** In the routes beside the linked tasks' watcher (fork/forkLayers.ts). A held server does not watch. */

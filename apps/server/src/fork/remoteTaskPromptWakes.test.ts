@@ -65,6 +65,8 @@ const makeWorld = (
     waitEndedThere: false,
     /** The engine refuses a cancel. */
     cancelFails: false,
+    /** A send of a wake whose message id has this in it fails (as a rejected send does, for good). */
+    sendFailsFor: null as string | null,
     task: {
       id: taskId,
       threadId: parentThreadId,
@@ -98,6 +100,13 @@ const makeWorld = (
       if (world.receipts.has(command.commandId)) return Effect.succeed({ sequence: 1 } as never);
       if (command.type === "queued-run.cancel" && world.cancelFails) {
         return Effect.die("cancel refused");
+      }
+      if (
+        command.type === "message.dispatch" &&
+        world.sendFailsFor !== null &&
+        command.messageId.includes(world.sendFailsFor)
+      ) {
+        return Effect.die("send refused");
       }
       if (command.type === "delegated_task.wake-policy") {
         if (world.waitEndedThere || world.task.completionWake === command.completionWake) {
@@ -179,7 +188,7 @@ const makeWorld = (
     world.runs.flatMap((run) =>
       run.status === "queued" &&
       run.userMessageId?.startsWith("message:remote-task-prompt:") === true
-        ? [{ threadId: parentThreadId, messageId: run.userMessageId }]
+        ? [{ threadId: parentThreadId, runId: run.id, messageId: run.userMessageId, taskId }]
         : [],
     ),
   );
@@ -580,6 +589,38 @@ describe("a restart between a remote wake and its prompt's end", () => {
       yield* watcher.tick;
       assert.strictEqual(of("queued-run.cancel").length, 1);
       assert.strictEqual(watcher.handled().size, 0);
+    }),
+  );
+});
+
+describe("one remote prompt's send fails: the parent's other wakes are still cancelled", () => {
+  it.effect("a failing send of another prompt does not keep an answered wake", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld();
+      const watcher = yield* start;
+      world.there = { type: "known", prompts: asking() };
+      yield* watcher.tick;
+      assert.strictEqual(of("message.dispatch").length, 1);
+      world.sendFailsFor = "request:two";
+      world.there = { type: "known", prompts: asking(RuntimeRequestId.make("request:two")) };
+      yield* watcher.tick;
+      yield* watcher.tick;
+      assert.strictEqual(of("queued-run.cancel").length, 1);
+    }),
+  );
+
+  it.effect("answered before the new send: the cancel goes first", () =>
+    Effect.gen(function* () {
+      const { world, start } = makeWorld();
+      const watcher = yield* start;
+      world.there = { type: "known", prompts: asking() };
+      yield* watcher.tick;
+      world.there = { type: "known", prompts: asking(RuntimeRequestId.make("request:two")) };
+      yield* watcher.tick;
+      assert.deepStrictEqual(
+        world.accepted.map((command) => command.type),
+        ["message.dispatch", "queued-run.cancel", "message.dispatch"],
+      );
     }),
   );
 });
