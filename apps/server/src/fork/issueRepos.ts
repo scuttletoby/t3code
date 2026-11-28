@@ -46,10 +46,12 @@ export const MAX_ISSUES_CONFIG_BYTES = 64 * 1024;
 
 /** What is in the file's place, when it is not a small regular file to read. */
 class NotReadable {
-  constructor(
-    readonly detail: string,
-    readonly version: string,
-  ) {}
+  readonly detail: string;
+  readonly version: string;
+  constructor(detail: string, version: string) {
+    this.detail = detail;
+    this.version = version;
+  }
 }
 
 // The file comes with any clone, so its place may hold anything git keeps. A symbolic link is
