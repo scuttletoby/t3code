@@ -108,6 +108,29 @@ class Plan(Project):
         code, out, _ = self.plan(changes(('M', 'src/app.ts')))
         self.assertIn('weight: normal\n', out)
         self.assertIn('lenses: code (one read-only agent)\n', out)
+        # the 2026-11-28 eval (eval/README.md): medium found every confirmed bug high found on normal code
+        self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 medium\n', out)
+
+    def test_runners_by_weight_and_by_lens(self):
+        """A lens's own runner wins over its weight's, and the weight's over `runner`; a weight not listed takes
+        `runner`. Settings replace the default `weight_runners` whole, so a project that lists only `normal` has no
+        critical entry left."""
+        self.config()
+        self.put('.github/review-kit.json', {'version': 1, 'runner': {'model': 'm-0', 'effort': 'medium'},
+                                             'weight_runners': {'critical': {'model': 'm-c', 'effort': 'xhigh'}},
+                                             'lens_runners': {'data-2': {'model': 'm-2', 'effort': 'high'}}})
+        out = self.plan(changes(('M', 'src/storage/wallet.ts'), ('M', 'src/app.ts')))[1]
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner m-c xhigh\n', out)
+        self.assertIn('  data-2: prompt .github/lenses/data.md; runner m-2 high\n', out)
+        self.assertIn('  code: prompt .github/lenses/code.md; runner m-c xhigh\n', out)
+        out = self.plan(changes(('M', 'src/app.ts')))[1]
+        self.assertIn('  code: prompt .github/lenses/code.md; runner m-0 medium\n', out)
+        self.put('.github/review-kit.json', {'version': 1,
+                                             'weight_runners': {'normal': {'model': 'm-n', 'effort': 'high'}}})
+        out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner claude-opus-5-5 medium\n', out)
+        out = self.plan(changes(('M', 'src/app.ts')))[1]
+        self.assertIn('  code: prompt .github/lenses/code.md; runner m-n high\n', out)
 
     def test_a_light_path_needs_none(self):
         self.config()
@@ -362,7 +385,14 @@ class States(Project):
         self.config()
         out = self.plan(changes(('M', 'src/app.ts')))[1]
         self.assertIn('no .github/review-kit.json: the kit defaults apply', out)
-        self.assertIn('runner claude-opus-5-5 high', out)
+        self.assertIn('runner claude-opus-5-5 medium', out)
+        self.assertNotIn('runner claude-opus-5-5 high', out)
+
+    def test_no_review_block_runs_its_one_lens_as_normal_code(self):
+        self.config(review=None)
+        out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
+        self.assertIn('weight: normal\n', out)
+        self.assertIn('runner claude-opus-5-5 medium\n', out)
 
     def test_an_empty_settings_file(self):
         self.put('.github/review-kit.json', '')
@@ -387,13 +417,20 @@ class States(Project):
             self.put('.github/review-kit.json', {'version': 1, 'runner': {'model': 'm', 'effort': 'max'},
                                                  'audit_runner': 'fable', 'lens_rounds': 0, 'minors': minors,
                                                  'state_question': ' ', 'queue_config': '',
-                                                 'lens_runners': {'x': {'model': 'm', 'effort': 'low'}}})
+                                                 'lens_runners': {'x': {'model': 'm', 'effort': 'low'}},
+                                                 'weight_runners': {'critical': {'model': 'm', 'effort': 'low'},
+                                                                    'heavy': {'model': 'm', 'effort': 'high'}}})
             err = self.plain(self.plan(changes(('M', 'a'))))
             for part in ("runner has effort 'max'", 'audit_runner must be', 'lens_rounds must be',
                          'minors must be one of', 'state_question must be', 'queue_config must be',
-                         "lens_runners.x has effort 'low'"):
+                         "lens_runners.x has effort 'low'", "weight_runners.critical has effort 'low'",
+                         "weight_runners has 'heavy', which is no weight (critical, normal, light)"):
                 with self.subTest(minors=minors, part=part):
                     self.assertIn(part, err)
+
+    def test_weight_runners_that_are_no_object(self):
+        self.put('.github/review-kit.json', {'version': 1, 'weight_runners': ['critical']})
+        self.assertIn('weight_runners must be an object', self.plain(self.plan(changes(('M', 'a')))))
 
     def test_settings_that_are_no_object_or_no_json(self):
         for text in ('[1]', '{', 'true'):
@@ -444,8 +481,15 @@ MUTATIONS = {
     'the gate\'s refusal is a plain message': ('    except gate_config.ConfigError as e:\n        raise Problem(',
                                                '    except KeyError as e:\n        raise Problem(',
                                                (States, 'test_a_broken_queue_config')),
-    'per-lens runners': ("r = settings['lens_runners'].get(name) or settings['runner']", "r = settings['runner']",
+    'per-lens runners': ("r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or "
+                         "settings['runner']", "r = settings['weight_runners'].get(weight) or settings['runner']",
                          (Plan, 'test_settings_change_runners_rounds_and_minors')),
+    'per-weight runners': ("r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or "
+                           "settings['runner']", "r = settings['lens_runners'].get(name) or settings['runner']",
+                           (Plan, 'test_a_critical_path_needs_two_independent_lenses')),
+    'weight_runners are checked': ("problems += [_runner_problem(v, f'weight_runners.{k}', forbidden)",
+                                   "problems += [None and _runner_problem(v, f'weight_runners.{k}', forbidden)",
+                                   (States, 'test_wrong_settings_values_are_all_named')),
     'the state question is in the plan': ("out.append(f'state question (word for word", "(f'state question (word for word",
                                           (Plan, 'test_the_state_question_is_in_every_plan')),
     'two lenses are independent': ("if len(lenses) > 1 else 'one read-only agent')", "if False else 'one read-only agent')",
