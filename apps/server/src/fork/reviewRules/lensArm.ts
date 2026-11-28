@@ -215,7 +215,7 @@ const LENS_LINE_RE = /^lens\s*:\s*(.*?)(?:\s+[·|]\s+|\s+(?:reviewer|read\s+at)\
 const HEX_RE = /(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])/gu;
 
 /** One comment that holds the head: where it is, and what its `nit-only:` line says (null: it has none). */
-export interface QuickCheckHold {
+interface QuickCheckHold {
   readonly index: number;
   readonly at: PostAt;
   readonly where: string;
