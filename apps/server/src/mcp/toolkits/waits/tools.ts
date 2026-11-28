@@ -31,6 +31,7 @@ import {
   LensReportToolInput,
   LensReportToolResult,
 } from "../../../fork/reviewRules/lensReportTool.ts";
+import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -172,6 +173,26 @@ const LensReportTool = Tool.make("lens_report", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (review rules T5, issue 888): arm a PR head only if the gate would pass it; T3 posts its override once and
+// pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
+const LensArmTool = Tool.make("lens_arm", {
+  description:
+    "Turn on auto-merge for a PR, pinned to its head, only if the review gate would pass it. `why`: T3 first posts an override for a nit-only fix no lens read.",
+  parameters: LensArmToolInput,
+  success: LensArmToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Arm a reviewed PR")
+  .annotate(Tool.Readonly, false)
+  // It can merge a pull request.
+  .annotate(Tool.Destructive, true)
+  // A repeat finds T3's override, posts none again, and arms the same head.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -180,4 +201,5 @@ export const WaitsToolkit = Toolkit.make(
   PlaytestTool,
   LensStartTool,
   LensReportTool,
+  LensArmTool,
 );

@@ -2,7 +2,7 @@
  * Fork: lens_start's reads on a server (lensStartServer.ts), over a fake `gh`/`git` runner: files at the base ref and
  * a 404, GraphQL pages (missing, capped, pending reviews and comments), GitHub's compare (its cap, a missing or
  * nameless file list), whether a stored child still runs, the after-CI start waiting for its thread's run, and
- * lens_report's post (once, also for a repeat, two at once or a post whose answer was lost).
+ * lens_report's post (once, also for a repeat, two at once or a post whose answer was lost), and lens_arm's gh calls.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -506,6 +506,139 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         assert.strictEqual(other.type, "refused");
         assert.include(other.type === "refused" ? other.reason : "", "no lens child");
         assert.strictEqual(gh.posts.length, 0);
+      }),
+    );
+  });
+  describe("lens_arm arms a reviewed head (review rules T5 part 2)", () => {
+    const POSTER = "agent-login";
+    const OLD = "b".repeat(40);
+    const CONFIG = JSON.stringify({
+      required_checks: ["test", "head_check"],
+      head_check: "head_check",
+      bot_logins: [],
+      lens_author_associations: ["OWNER"],
+      override: { prefix: "override for head", author_association: "OWNER" },
+      merge_method: "squash",
+      review: {
+        version: 1,
+        mode: "enforce",
+        rules: [
+          {
+            name: "data",
+            weight: "critical",
+            paths: ["src/storage/**"],
+            lenses: ["data-1", "data-2"],
+          },
+          { name: "code", weight: "normal", paths: ["**"], lenses: ["code"] },
+        ],
+        lenses: {
+          "data-1": { prompt: ".github/lenses/data.md" },
+          "data-2": { prompt: ".github/lenses/data.md" },
+          code: { prompt: ".github/lenses/code.md" },
+          approach: { prompt: ".github/lenses/approach.md" },
+        },
+        min_lenses: { critical: 2, normal: 1, light: 0 },
+        rounds: { approach_at: 3, max: 4, approach_lens: "approach" },
+        findings: true,
+        state_line: true,
+      },
+    });
+    /** GitHub with a code lens read of `read`, the comments T3 posted, and what each gh call asked. */
+    const github = (read: string) => {
+      const comments: Array<string> = [];
+      const posts: Array<ReadonlyArray<string>> = [];
+      const merges: Array<ReadonlyArray<string>> = [];
+      const script: Script = (_, args, stdin) => {
+        if (args[0] === "api" && args[1] === "user") return { stdout: `${POSTER}\n` };
+        if (args[0] === "pr" && args[1] === "merge") {
+          merges.push(args);
+          return {};
+        }
+        if (args.includes("POST")) {
+          posts.push(args);
+          comments.push((JSON.parse(stdin ?? "{}") as { body: string }).body);
+          return { stdout: JSON.stringify({ html_url: "https://example.test/pull/7#c9" }) };
+        }
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (path.includes("/contents/")) return { stdout: CONFIG };
+        if (path.includes("/compare/")) {
+          return {
+            stdout: JSON.stringify({ files: [{ filename: "src/x.ts", status: "modified" }] }),
+          };
+        }
+        if (connectionOf(args) === "reviews") return { stdout: page("reviews", []) };
+        const answer = JSON.parse(
+          page("comments", [
+            node(
+              `lens: code · reviewer: x · read at: ${read}\nstate: fine\nblocker: none\nmajor: none`,
+              {
+                createdAt: "2026-11-22T12:00:00Z",
+              },
+            ),
+            ...comments.map((body) =>
+              node(body, {
+                createdAt: "2026-11-22T12:05:00Z",
+                author: { login: POSTER, __typename: "User" },
+              }),
+            ),
+          ]),
+        );
+        answer.data.repository.pullRequest.isDraft = false;
+        return { stdout: JSON.stringify(answer) };
+      };
+      return { comments, posts, merges, script };
+    };
+    const MERGE = ["pr", "merge", "7", "--repo", "owner/repo", "--auto", "--squash"];
+
+    it.effect("a head the lens read: auto-merge pinned to it with gh, nothing posted", () =>
+      Effect.gen(function* () {
+        const gh = github(HEAD);
+        const built = yield* make(gh.script).server;
+        const result = yield* built.arm({ threadId: THREAD, projectId: PROJECT, pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(gh.merges, [[...MERGE, "--match-head-commit", HEAD]]);
+        assert.deepStrictEqual(gh.posts, []);
+      }),
+    );
+
+    it.effect("with a why: the override posted once as an issue comment, then armed", () =>
+      Effect.gen(function* () {
+        const gh = github(OLD);
+        const built = yield* make(gh.script).server;
+        const call = { threadId: THREAD, projectId: PROJECT, pr: 7, why: "typo fix" };
+        const [first, second] = yield* Effect.all([built.arm(call), built.arm(call)], {
+          concurrency: "unbounded",
+        });
+        assert.strictEqual(first.state, "armed", first.next);
+        assert.strictEqual(second.state, "armed", second.next);
+        assert.deepStrictEqual(gh.comments, [`override for head ${HEAD}: typo fix`]);
+        assert.deepStrictEqual(gh.posts, [
+          ["api", "--method", "POST", "repos/owner/repo/issues/7/comments", "--input", "-"],
+        ]);
+        assert.deepStrictEqual(gh.merges[0], [...MERGE, "--match-head-commit", HEAD]);
+      }),
+    );
+
+    it.effect("a lens child's thread arms nothing", () =>
+      Effect.gen(function* () {
+        const gh = github(HEAD);
+        const built = yield* make(gh.script).server;
+        yield* (yield* worldOf(built)).children.add({
+          requestId: "lens/owner/repo#7/aaaaaaa/code",
+          key: "code",
+          prs: [{ number: 7, head: HEAD }],
+          taskId: "task-1",
+          childThreadId: CHILD_THREAD,
+          parentThreadId: THREAD,
+          startedAt: "2026-11-22T11:59:30Z",
+        });
+        const result = yield* built.arm({
+          threadId: ThreadId.make(CHILD_THREAD),
+          projectId: PROJECT,
+          pr: 7,
+        });
+        assert.strictEqual(result.state, "refused");
+        assert.deepStrictEqual(gh.merges, []);
       }),
     );
   });

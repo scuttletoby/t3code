@@ -30,6 +30,7 @@ import * as ProjectEnrichmentService from "../../project/ProjectEnrichmentServic
 import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
+import { runLensArm, type LensArmRequest, type LensArmWorld } from "./lensArmRun.ts";
 import { planLensReport } from "./lensReport.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -261,7 +262,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           message: `#${number} has more than ${MAX_PAGES * 100} ${key}: not all read`,
         });
       }
-      const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){state headRefOid baseRefName headRefName ${connection.replace("$AFTER", "after:$after")}}}}`;
+      const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){state isDraft headRefOid baseRefName headRefName ${connection.replace("$AFTER", "after:$after")}}}}`;
       const out: ProcessRunner.ProcessRunOutput = yield* gh(cwd, [
         "api",
         "graphql",
@@ -391,6 +392,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         head: String(pr.headRefOid ?? ""),
         base: String(pr.baseRefName ?? ""),
         headBranch: String(pr.headRefName ?? ""),
+        ...(typeof pr.isDraft === "boolean" ? { draft: pr.isDraft } : {}),
         posts: [
           ...comments.nodes.map((node) => postOf(node, node.createdAt)),
           ...reviewPosts,
@@ -682,12 +684,90 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       );
   });
 
+  /** One arm at a time: a repeat sent while the first is posting its override finds it, never posts twice. */
+  const armLock = yield* Semaphore.make(1);
+
+  /**
+   * lens_arm for an orchestrator (lensArmRun.ts): the same reads as lens_start; the override goes up as a new issue
+   * comment, and auto-merge is turned on with gh, pinned to the head the second plan read.
+   */
+  const arm = Effect.fn("LensStartServer.arm")(function* (
+    args: LensArmRequest & { readonly threadId: ThreadId; readonly projectId: ProjectId },
+  ) {
+    const world = yield* worldFor({
+      threadId: args.threadId,
+      projectId: args.projectId,
+      start: noStart,
+    });
+    const repo = world.repo;
+    const armWorld: LensArmWorld = {
+      rules: world.rules,
+      repo,
+      readPull: world.readPull,
+      readFile: world.readFile,
+      readChanges: world.readChanges,
+      callerIsLensChild: world.children.list.pipe(
+        Effect.map((stored) => stored.some((child) => child.childThreadId === args.threadId)),
+      ),
+      poster: Effect.gen(function* () {
+        const out = yield* gh(world.cwd, ["api", "user", "--jq", ".login"]);
+        if (out.code !== 0) {
+          return yield* new LensReadError({
+            message: `gh could not say which login T3 posts as: ${out.stderr.trim().slice(0, 300)}`,
+          });
+        }
+        return out.stdout.trim() || null;
+      }),
+      postComment: Effect.fn("LensStartServer.armPost")(function* (pr: number, body: string) {
+        const posted = yield* ghJson(
+          world.cwd,
+          ["api", "--method", "POST", `repos/${repo}/issues/${pr}/comments`, "--input", "-"],
+          yield* encodeCommentBody({ body }),
+        );
+        return isRecord(posted) && typeof posted.html_url === "string" ? posted.html_url : null;
+      }),
+      autoMerge: Effect.fn("LensStartServer.autoMerge")(function* ({
+        pr,
+        head,
+        method,
+      }: Parameters<LensArmWorld["autoMerge"]>[0]) {
+        // As pr_queue.arm: --match-head-commit, so GitHub refuses a head that moved meanwhile; never
+        // --delete-branch (GitHub would close the pull requests stacked on this one).
+        const out = yield* gh(world.cwd, [
+          "pr",
+          "merge",
+          String(pr),
+          "--repo",
+          repo ?? "",
+          "--auto",
+          `--${method}`,
+          "--match-head-commit",
+          head,
+        ]);
+        return out.code === 0
+          ? ({ type: "on" } as const)
+          : ({
+              type: "refused",
+              reason: out.stderr.trim().slice(0, 300) || `gh exited ${out.code}`,
+            } as const);
+      }),
+    };
+    return yield* armLock.withPermits(1)(
+      runLensArm(armWorld, {
+        pr: args.pr,
+        ...(args.head === undefined ? {} : { head: args.head }),
+        ...(args.why === undefined ? {} : { why: args.why }),
+      }),
+    );
+  });
+
   return {
     worldFor,
     startInRequest,
     startForWait,
     action,
     report,
+    arm,
     waitForCiAction: "lens_start" as const,
   };
 });

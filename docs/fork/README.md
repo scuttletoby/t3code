@@ -440,6 +440,21 @@ finds the earlier comment and posts nothing new, including after a post whose an
 tool then says `failed`: call it again). One report posts at a time, so two calls at once post
 once. Nothing is stored.
 
+**`lens_arm {pr, head?, why?}`** (T3 tool, in the same group, hidden and refused while review rules
+are off) turns on auto-merge for a pull request only if the gate would pass its head. It reads what
+lens_start reads (the pull request, its draft flag, the config at the base, the changed paths) and
+the login gh posts as (`gh api user`), and plans with `lensArm.ts`: every required lens reads the
+head, and no round, finding, approach lens or `nit-only` hold is open. With `why`, for a nit-only
+fix no lens read yet, T3 first posts the override `<override.prefix> <head>: <why>` as an issue
+comment, reads the posts back and plans again; T3's own override covers reads but never clears a
+finding. Only that second plan arms: `gh pr merge <pr> --auto --<merge_method> --match-head-commit
+<head>`, pinned to the head the first plan read, so a push in between arms nothing. A repeat finds
+T3's override and posts none again; an override the gate does not count (T3's login lacks the
+config's `override.author_association`) is refused as `notCounted` and never posted twice. A lens
+child's thread is refused. In shadow mode lens_arm refuses, since T3 does not read the gate caller's
+`required-lenses` input. One call arms at a time. Not yet: waiting for the head's checks, and
+re-running a head check that went red before the override was posted (T5 part 3).
+
 ### Slot filler route (`/api/fork/delegate`)
 
 Lets a program start a delegated task as a given parent thread, so a script (fork-kit/slot-filler)
