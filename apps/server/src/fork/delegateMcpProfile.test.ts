@@ -66,13 +66,13 @@ const harness = Effect.gen(function* () {
     threads.set(id, lineageThread(id, parent));
     return id;
   };
-  const delegate = (commandId: string, mcpProfile: string | undefined, isRetry = false) =>
+  const delegate = (commandId: string, pick: string | undefined, isRetry = false) =>
     seat({
       isRetry,
       callerThreadId: PARENT,
       request: {
         commandId: CommandId.make(commandId),
-        input: mcpProfile === undefined ? {} : { mcpProfile },
+        input: pick === undefined ? {} : { narrowMcpProfile: pick },
       },
     });
   return { settings, threads, seat, profileFor, recordFile, dispatched, delegate };
@@ -104,7 +104,7 @@ const failureOf = (exit: Exit.Exit<unknown, unknown>) => {
   return { code: /"code":"([a-z_]+)"/.exec(text)?.[1], message: text };
 };
 
-describe("delegate_task mcpProfile: a starter gives its sub-agent fewer tools (#875 PR 6)", () => {
+describe("delegate_task narrowMcpProfile: a starter gives its sub-agent fewer tools (#875 PR 6)", () => {
   it.effect(
     "records a narrower pick before the dispatch; the child and its own sub-agents get it",
     () =>

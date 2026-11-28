@@ -1,5 +1,5 @@
 /**
- * Fork: the MCP profile each `delegate_task` child's starter picked (`mcpProfile`), by thread id,
+ * Fork: the MCP profile each `delegate_task` child's starter picked (`narrowMcpProfile`), by thread id,
  * in a JSON file in the state folder (no schema change). Written before the dispatch; read for each
  * delegated child's profile, which the resolver cuts to what it would get without it.
  */

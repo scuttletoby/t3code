@@ -37,8 +37,7 @@ export const ForkDelegateTaskInputFields = {
    * The sub-agent's MCP profile, by name, from the thread that starts it. Only one
    * within what the sub-agent would get without it is taken (apps/server/src/fork/delegateMcpProfile.ts).
    */
-  mcpProfile: Schema.optional(Schema.String).annotate({
-    description:
-      "Optional: an MCP profile name for the sub-agent, to give it fewer tools (never more than it would get). Unknown or wider is rejected.",
+  narrowMcpProfile: Schema.optional(Schema.String).annotate({
+    description: "MCP profile name giving the sub-agent fewer tools. Unknown or wider is rejected.",
   }),
 };

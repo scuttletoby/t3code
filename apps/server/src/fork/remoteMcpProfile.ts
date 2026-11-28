@@ -1,6 +1,6 @@
 /**
  * Fork: a task delegated to a linked machine carries its parent's MCP profile, or the narrower one
- * the call names for it (`mcpProfile`), checked within the parent's. A profile narrower
+ * the call names for it (`narrowMcpProfile`), checked within the parent's. A profile narrower
  * than `all` goes only to a Claude instance on a machine whose fork/forkFeatures.ts route says it
  * applies one; any other is refused here, before anything is sent, never run with more.
  */
@@ -67,8 +67,8 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     },
     /** The provider instance there the launch names: where the task would run. */
     instanceId: ProviderInstanceId,
-    /** The call's input: its `mcpProfile`, a narrower profile for the task. */
-    input: { readonly mcpProfile?: string | undefined },
+    /** The call's input: its `narrowMcpProfile`, a narrower profile for the task. */
+    input: { readonly narrowMcpProfile?: string | undefined },
   ) {
     const { environmentId } = target;
     const unknown = (refusal: { readonly reason: string }) =>
@@ -76,7 +76,7 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
         code: "invalid_request",
         message: `This thread's MCP profile cannot be worked out, so it cannot delegate a task to another machine. ${refusal.reason}`,
       });
-    const pick = input.mcpProfile?.trim() ?? "";
+    const pick = input.narrowMcpProfile?.trim() ?? "";
     let mcpProfile: McpProfileCarried;
     if (pick === "") {
       mcpProfile = carryMcpProfile(yield* profileFor(parent).pipe(Effect.mapError(unknown)));
@@ -90,11 +90,11 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
           picked.problem === "wider"
             ? {
                 code: "capability_denied",
-                message: `This thread's MCP profile is "${checked.base.name}", and mcpProfile "${pick}" keeps ${picked.parts} that one does not, so the task was not sent: a pick may only take tools away. Pick a profile within "${checked.base.name}", or omit mcpProfile.`,
+                message: `This thread's MCP profile is "${checked.base.name}", and narrowMcpProfile "${pick}" keeps ${picked.parts} that one does not, so the task was not sent: a pick may only take tools away. Pick a profile within "${checked.base.name}", or omit narrowMcpProfile.`,
               }
             : {
                 code: "invalid_request",
-                message: `${picked.message} So mcpProfile "${pick}" cannot be given to the task and it was not sent: name a profile from Settings here, or omit mcpProfile.`,
+                message: `${picked.message} So narrowMcpProfile "${pick}" cannot be given to the task and it was not sent: name a profile from Settings here, or omit narrowMcpProfile.`,
               },
         );
       }

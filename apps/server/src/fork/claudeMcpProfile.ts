@@ -758,7 +758,7 @@ export const makeThreadMcpProfilesWith = Effect.fnUntraced(function* (findThread
 });
 
 /**
- * A starter's pick for a sub-agent (`delegate_task` `mcpProfile`), checked from one settings read
+ * A starter's pick for a sub-agent (`delegate_task` `narrowMcpProfile`), checked from one settings read
  * against what `base` gets: `newChild`, the child about to be made here, read without a record of
  * its own (an earlier try's does not count); else the parent of a task for another machine.
  * `findThread` replaces the store (tests); the result's `findThread` is the one the check reads.

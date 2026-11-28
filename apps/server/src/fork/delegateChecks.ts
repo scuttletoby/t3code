@@ -102,7 +102,7 @@ export interface AfterWorkspaceInput {
   readonly target: DelegateTarget;
   /**
    * The call's command id and input: a narrower MCP profile it names for the sub-agent
-   * (`mcpProfile`) is checked and recorded here (`delegateMcpProfile.ts`). Absent: no pick.
+   * (`narrowMcpProfile`) is checked and recorded here (`delegateMcpProfile.ts`). Absent: no pick.
    */
   readonly request?: DelegateMcpProfile.DelegateMcpProfileInput["request"];
 }

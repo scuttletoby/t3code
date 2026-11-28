@@ -1,5 +1,5 @@
 /**
- * Fork: `delegate_task` `mcpProfile`, checked at seat 2 before the dispatch. A pick that names no
+ * Fork: `delegate_task` `narrowMcpProfile`, checked at seat 2 before the dispatch. A pick that names no
  * profile, or keeps more than the sub-agent would get without it, is refused; one that passes is
  * recorded for the child's id. A retry never re-records: a different pick is refused.
  */
@@ -19,7 +19,7 @@ export interface DelegateMcpProfileInput {
   readonly request?:
     | {
         readonly commandId: CommandId;
-        readonly input: { readonly mcpProfile?: string | undefined };
+        readonly input: { readonly narrowMcpProfile?: string | undefined };
       }
     | undefined;
 }
@@ -27,7 +27,7 @@ export interface DelegateMcpProfileInput {
 const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
   new OrchestratorMcpFailure({ code, message });
 
-const OMIT = "or omit mcpProfile (the sub-agent then gets the profile it would get anyway)";
+const OMIT = "or omit narrowMcpProfile (the sub-agent then gets the profile it would get anyway)";
 
 /** The seat-2 check; `findThread` replaces the thread store (tests). */
 export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
@@ -37,7 +37,7 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
   const store = yield* makeStarterPickStore;
   return Effect.fn("DelegateMcpProfile.check")(function* (input: DelegateMcpProfileInput) {
     const request = input.request;
-    const pick = request?.input.mcpProfile?.trim() ?? "";
+    const pick = request?.input.narrowMcpProfile?.trim() ?? "";
     if (request === undefined || pick === "") return;
     const childId = IdAllocator.derive.delegatedTaskThread({ commandId: request.commandId });
     if (input.isRetry) {
@@ -48,16 +48,16 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
       }
       const first = kept?.picks.get(childId)?.profile;
       if (first === pick) return;
-      const was = first === undefined ? "no mcpProfile" : `mcpProfile "${first}"`;
+      const was = first === undefined ? "no narrowMcpProfile" : `narrowMcpProfile "${first}"`;
       return yield* failure(
         "invalid_request",
-        `This call retries a delegate_task already accepted (the same clientRequestId), whose sub-agent started with ${was}, so it cannot be given mcpProfile "${pick}": a running sub-agent's MCP profile does not change. Retry with ${was}, or use a new clientRequestId for a new sub-agent.`,
+        `This call retries a delegate_task already accepted (the same clientRequestId), whose sub-agent started with ${was}, so it cannot be given narrowMcpProfile "${pick}": a running sub-agent's MCP profile does not change. Retry with ${was}, or use a new clientRequestId for a new sub-agent.`,
       );
     }
     if (store === undefined) {
       return yield* failure(
         "invalid_request",
-        `This T3 server has no state folder to record a sub-agent's MCP profile in, so mcpProfile "${pick}" cannot be taken and nothing was started: ${OMIT}.`,
+        `This T3 server has no state folder to record a sub-agent's MCP profile in, so narrowMcpProfile "${pick}" cannot be taken and nothing was started: ${OMIT}.`,
       );
     }
     const parent = findThread === undefined ? null : yield* findThread(input.callerThreadId);
@@ -80,7 +80,7 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
       Effect.mapError((refusal) =>
         failure(
           "invalid_request",
-          `The sub-agent's MCP profile cannot be worked out, so mcpProfile "${pick}" cannot be checked and nothing was started. ${refusal.reason}`,
+          `The sub-agent's MCP profile cannot be worked out, so narrowMcpProfile "${pick}" cannot be checked and nothing was started. ${refusal.reason}`,
         ),
       ),
     );
@@ -89,11 +89,11 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
       return yield* picked.problem === "wider"
         ? failure(
             "capability_denied",
-            `The sub-agent would get MCP profile "${checked.base.name}", and mcpProfile "${pick}" keeps ${picked.parts} that one does not, so nothing was started: a pick may only take tools away. Pick a profile within "${checked.base.name}", ${OMIT}.`,
+            `The sub-agent would get MCP profile "${checked.base.name}", and narrowMcpProfile "${pick}" keeps ${picked.parts} that one does not, so nothing was started: a pick may only take tools away. Pick a profile within "${checked.base.name}", ${OMIT}.`,
           )
         : failure(
             "invalid_request",
-            `${picked.message} So mcpProfile "${pick}" cannot be given to the sub-agent and nothing was started: name a profile from Settings, ${OMIT}.`,
+            `${picked.message} So narrowMcpProfile "${pick}" cannot be given to the sub-agent and nothing was started: name a profile from Settings, ${OMIT}.`,
           );
     }
     const recordedAt = DateTime.formatIso(yield* DateTime.now);

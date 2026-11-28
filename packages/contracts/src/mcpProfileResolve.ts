@@ -44,7 +44,7 @@ export interface McpProfileThread {
   /** True for a delegated child thread (a `delegate_task` sub-agent or a task from a linked environment). */
   readonly delegated: boolean;
   /**
-   * The profile the thread that started it named for it (`delegate_task` `mcpProfile`),
+   * The profile the thread that started it named for it (`delegate_task` `narrowMcpProfile`),
    * as the server recorded it. It only narrows: it is cut to what the thread would get without it.
    */
   readonly starterPick?: string | undefined;
@@ -66,7 +66,7 @@ export interface McpProfileSet {
  */
 export type McpProfileSource =
   | "thread-pick"
-  /** The thread that started it named a profile for it (`delegate_task` `mcpProfile`). */
+  /** The thread that started it named a profile for it (`delegate_task` `narrowMcpProfile`). */
   | "starter-pick"
   | "subagent-rule"
   | "project"
@@ -517,7 +517,7 @@ export type McpStarterPickCheck =
   | { readonly ok: false; readonly problem: "wider"; readonly parts: string };
 
 /**
- * A starter's pick (`delegate_task` `mcpProfile`), checked before the thread exists: it is taken
+ * A starter's pick (`delegate_task` `narrowMcpProfile`), checked before the thread exists: it is taken
  * only when it keeps nothing `within` (what the thread would get without it) does not.
  */
 export function mcpStarterPickWithin(

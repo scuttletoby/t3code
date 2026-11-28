@@ -175,7 +175,7 @@ const makeHarness = (
   /** `null`: the call names no instance there. */
   instance: string | null = "claude",
   driverKind?: string,
-  /** The call's `mcpProfile`: the sub-agent's narrower profile. */
+  /** The call's `narrowMcpProfile`: the sub-agent's narrower profile. */
   pick?: string,
 ) =>
   Effect.gen(function* () {
@@ -304,7 +304,7 @@ const makeHarness = (
       delegate: remote.delegate(scope, {
         ...input,
         target,
-        ...(pick === undefined ? {} : { mcpProfile: pick }),
+        ...(pick === undefined ? {} : { narrowMcpProfile: pick }),
       }),
       launched,
       asks,

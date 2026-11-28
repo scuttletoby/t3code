@@ -1328,9 +1328,9 @@ The profile a delegated child gets when nobody picked one for it. `inherit` (the
 its parent's profile. A child never gets more than its parent, also a task delegated from another
 machine (see `server.mcpProfiles`).
 
-#### A narrower profile picked by the starter (`delegate_task` `mcpProfile`)
+#### A narrower profile picked by the starter (`delegate_task` `narrowMcpProfile`)
 
-A thread that delegates may name a profile for its sub-agent (`mcpProfile` on `delegate_task`,
+A thread that delegates may name a profile for its sub-agent (`narrowMcpProfile` on `delegate_task`,
 [#875](https://github.com/scuttletoby/t3code/issues/875) PR 6, owner decision
 [#102](https://github.com/scuttletoby/t3code/issues/102)) to give it fewer tools, never more. It is
 checked last before the child is made: a name with no profile (or one this version cannot read) is
