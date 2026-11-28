@@ -385,6 +385,7 @@ import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
+import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -2906,6 +2907,7 @@ export default function ChatView(props: ChatViewProps) {
     return item ? [item] : [];
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
+  const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -3012,6 +3014,7 @@ export default function ChatView(props: ChatViewProps) {
         ...freshSessionItems,
         ...heldSendItems,
         ...forkPlaytestItems, // Fork (playtest)
+        ...forkHandoffWaitingItems, // Fork (HO5)
         ...systemComposerBannerItems,
         ...handoffItems,
         ...forkNoEffortItems, // Fork (model policy)
@@ -3027,6 +3030,7 @@ export default function ChatView(props: ChatViewProps) {
       ...freshSessionItems,
       ...heldSendItems,
       ...forkPlaytestItems, // Fork (playtest)
+      ...forkHandoffWaitingItems, // Fork (HO5)
       ...systemComposerBannerItems,
       ...handoffItems,
       ...forkNoEffortItems, // Fork (model policy)
