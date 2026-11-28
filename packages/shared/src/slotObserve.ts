@@ -302,7 +302,8 @@ const PEAK_ROUND_MB = 128;
 
 /**
  * The highest memory demand (anon + shmem + swap, MB) of each kind's last runs, newest last, at most
- * `AGENT_PEAK_RUNS` each. Memory only: a restart learns again from the rule's start costs.
+ * `AGENT_PEAK_RUNS` each. The server keeps them in its state folder (`agent-peaks.json`, written with
+ * `encodeAgentPeaks`), so a restart goes on from the costs learned before it.
  */
 export type AgentPeaks = Readonly<Record<string, ReadonlyArray<number>>>;
 
@@ -312,10 +313,47 @@ export function recordAgentPeak(peaks: AgentPeaks, kind: string, peakMb: number)
   return { ...peaks, [kind]: [...(peaks[kind] ?? []), Math.ceil(peakMb)].slice(-AGENT_PEAK_RUNS) };
 }
 
+/** The version of the agent peaks file; a file with any other version is read as no runs. */
+const AGENT_PEAKS_FILE_VERSION = 1;
+
+/** The text of the agent peaks file for `peaks` (the server writes it after every learned run). */
+export function encodeAgentPeaks(peaks: AgentPeaks): string {
+  return `${JSON.stringify({ version: AGENT_PEAKS_FILE_VERSION, peaks }, null, 2)}\n`;
+}
+
+/**
+ * The peaks an agent peaks file holds, for `rule`'s agent kinds only. Each run goes through
+ * `recordAgentPeak` again, so a peak that is not a whole reading is dropped and at most the last
+ * `AGENT_PEAK_RUNS` are kept. A file that does not parse, or has another version or shape, holds no
+ * runs: the start costs, never lower ones.
+ */
+export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaks {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (typeof value !== "object" || value === null) return {};
+  const file = value as { readonly version?: unknown; readonly peaks?: unknown };
+  if (file.version !== AGENT_PEAKS_FILE_VERSION) return {};
+  if (typeof file.peaks !== "object" || file.peaks === null || Array.isArray(file.peaks)) return {};
+  const stored = file.peaks as Readonly<Record<string, unknown>>;
+  let peaks: AgentPeaks = {};
+  for (const [kind, spec] of Object.entries(rule.kinds)) {
+    const runs = Object.hasOwn(stored, kind) ? stored[kind] : undefined;
+    if (spec.group !== "agent" || !Array.isArray(runs)) continue;
+    for (const run of runs) {
+      if (typeof run === "number") peaks = recordAgentPeak(peaks, kind, run);
+    }
+  }
+  return peaks;
+}
+
 /**
  * A kind's cost before raises: the highest peak of its last runs x 1.15, rounded up to 128 MB, never
- * below the rule's start cost (learning only raises a cost; the rule clamps it at
- * `learnedBounds.maxPercent`). No run yet: the start cost.
+ * below the rule's start cost (learning only raises a cost) and never above
+ * `learnedBounds.maxPercent` of it, as the rule clamps it. No run yet: the start cost.
  */
 export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: string): number {
   const startMb = rule.kinds[kind]!.startMb;
@@ -324,7 +362,8 @@ export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: stri
   const highest = Math.max(...runs);
   const learned =
     Math.ceil((highest * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB;
-  return Math.max(startMb, learned);
+  const maxMb = Math.floor((startMb * rule.learnedBounds.maxPercent) / 100);
+  return Math.min(maxMb, Math.max(startMb, learned));
 }
 
 /**
