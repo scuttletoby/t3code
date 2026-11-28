@@ -190,7 +190,11 @@ const delegate = (input: {
   readonly settings?: Partial<
     Pick<
       ServerSettingsValue,
-      "usagePacingGate" | "usagePacingLowerEffort" | "modelPolicy" | "accountOrder"
+      | "usagePacingGate"
+      | "usagePacingLowerEffort"
+      | "modelPolicy"
+      | "accountOrder"
+      | "projectSettingsOverrides"
     >
   >;
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -1581,6 +1585,54 @@ describe("OrchestratorMcpService account order", () => {
       assert.include(textOf(result), "runs on codex-third");
       assert.include(textOf(result), "codex-second has room, but this project turned it off");
       assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("a project's own order replaces the server's for that project's tasks", () =>
+    Effect.gen(function* () {
+      // The server's order names codex-second; the project's names codex-third only.
+      const { result, dispatched } = yield* delegate({
+        settings: {
+          ...order(SECOND),
+          projectSettingsOverrides: { [projectId]: { accountOrder: [THIRD] } },
+        },
+        providers: [main(100), second(10), third(50)],
+      });
+      assert.strictEqual(
+        textOf(result),
+        "Account order: codex is at its limit (Weekly 100% used), so this task runs on codex-third, the first account in the order with room.",
+      );
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("a project's empty order moves nothing, even when the server has one", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: {
+          ...order(SECOND),
+          projectSettingsOverrides: { [projectId]: { accountOrder: [] } },
+        },
+        providers: [main(100), second(10)],
+      });
+      assert.strictEqual(textOf(result), "");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
+    }),
+  );
+
+  it.effect("another project's order does not apply to this project's tasks", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: {
+          ...order(SECOND),
+          projectSettingsOverrides: {
+            [ProjectId.make("project:other")]: { accountOrder: [THIRD] },
+          },
+        },
+        providers: [main(100), second(10), third(10)],
+      });
+      assert.include(textOf(result), "runs on codex-second");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: SECOND, model: MODEL });
     }),
   );
 
