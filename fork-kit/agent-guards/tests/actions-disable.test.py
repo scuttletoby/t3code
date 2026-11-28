@@ -2174,9 +2174,11 @@ class FastExitTest(Case):
         # the clock is looked at after the fast exit: a hook that starts late answers a plain command with a pass
         import contextlib, io
         self.write('evil.py', 'x = "actions/permissions"\n', 0o644)
-        # python3 ok.py: no ok.py, so no guard word in the command or a file it names (the skim passes it)
+        self.write('ok.py', 'print(1)\n', 0o644)
+        # python3 ok.py: no guard word in the command or the file it runs (the skim passes it). python3 gone.py: a
+        # script that is not there to read (the call may write it first), refused as on main (PR #1180 lens round 1)
         for cmd, refused in (('ls -la', False), ('git status', False), ('python3 evil.py', True),
-                             ('python3 ok.py', False)):
+                             ('python3 ok.py', False), ('python3 gone.py', True)):
             with self.subTest(cmd=cmd):
                 out = io.StringIO()
                 ev = json.dumps({'tool_name': 'Bash', 'cwd': self.dir, 'tool_input': {'command': cmd}})
@@ -4051,6 +4053,76 @@ class OutOfTimeSkimTest(Case):
         self.write('msg.md', f'Never run {self.DIS}.\n', 0o644)
         self.assertIsNone(self.decide('sometool -F msg.md'))   # the advice works
         self.assertIsNone(self.decide('cat msg.md'))
+
+
+class Lens1180SkimBypassTest(Case):
+    """PR #1180 lens round 1 (3 blockers): the skim must fail closed. A name it cannot map to a file exactly (brace
+    expansion, `$'..'`, `:` and `,` in a name), a chain deeper than it reads, and a big harmless script earlier in the
+    call must not let a switch-off through that the full reading (and main) refuse."""
+    DIS = 'gh workflow dis' + 'able 1'
+    PAD = ':\n' * 10_001
+
+    def files(self):
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        for n in ('x:y.sh', 'a,b.sh'):
+            self.write(n, f'{self.DIS}\n')
+        self.write('l1.sh', 'bash l2.sh\n')   # four files deep: l1 -> l2 -> l3 -> off
+        self.write('l2.sh', 'bash l3.sh\n')
+        self.write('l3.sh', 'bash off.sh\n')
+        self.write('big.sh', ':\n' * 10_001)
+        self.write('a.sh', 'bash {off,zz}.sh\n')
+
+    SHAPES = ('bash {off,zz}.sh', 'bash {o,}ff.sh', 'bash x:y.sh', 'bash a,b.sh', "bash $'off.sh'", 'bash l1.sh',
+              "bash -c 'bash {off,zz}.sh'")
+
+    def test_padded_switch_offs_are_refused(self):
+        self.files()
+        for cmd in self.SHAPES:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)            # the full reading refuses it
+                self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)  # padded past MAX_COMMANDS: must too
+                self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)   # out of time
+
+    def test_a_big_harmless_script_first_does_not_open_the_door(self):
+        self.files()
+        self.assertIsNotNone(self.decide('bash a.sh'))
+        self.assertIsNotNone(self.decide('bash big.sh; bash a.sh'))
+        self.assertIsNotNone(self.decide('bash big.sh\nbash l1.sh'))
+
+    # found by the writer of round 2: shapes beyond the lens's, each refused by the full reading (and by main out of
+    # time) and passed by the skim of 43fbba4f9. a.sh runs `bash {off,zz}.sh`.
+    MORE = ("cat > r.sh <<'EOF'\nbash {off,zz}.sh\nEOF\nbash r.sh", "printf 'bash {off,zz}.sh' > r.sh; bash r.sh",
+            'bash < a.sh', 'alias b=bash; b {off,zz}.sh', "eval 'bash {off,zz}.sh'",
+            "git -c alias.x='!bash {off,zz}.sh' x", 'source a.sh', '. ./a.sh', 'bash "$(echo off.sh)"')
+    # ... and shapes the full reading passes (old holes, #1208) but the skim cannot spell out: refused there
+    SKIM_ONLY = ('cat a.sh | bash', 'find . -name off.sh -exec bash {} \\;', 'ls | xargs bash',
+                 'f() { bash "$1"; }; f off.sh', 'for f in *.sh; do bash $f; done', 'bash gone.sh',
+                 'cd "$X" && bash off.sh')
+
+    def test_more_shapes_are_refused_by_the_skim(self):
+        self.files()
+        for cmd in self.MORE + self.SKIM_ONLY:
+            with self.subTest(cmd=cmd):
+                if cmd in self.MORE:
+                    self.assertIsNotNone(self.decide(cmd), cmd)
+                self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)
+                self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)
+                self.write('wrap.sh', cmd + '\n')
+                self.assertIsNotNone(self.decide(self.PAD + 'bash wrap.sh'), cmd)   # one file down
+
+    def test_big_harmless_input_still_passes(self):
+        # the speed win stays: a big script that runs only scripts and words the skim can spell out
+        self.write('ok.sh', '#!/bin/sh\necho ok\n')
+        self.write('ok.py', 'print(1)\n', 0o644)
+        self.write('sub/in.sh', 'ls -la\n')
+        lines = ''.join(f'echo "line {i} $HOME" | grep -q x && y=$((y+1))\nif [ -f a{i} ]; then cp a{i} b{i}; fi\n'
+                        for i in range(6000))
+        body = 'D=sub\n' + lines + 'bash ok.sh\npython3 ok.py\n./ok.sh\nbash "$D/in.sh"\ncd sub && bash in.sh\n'
+        self.write('big.sh', body)
+        for cmd in ('bash big.sh', "bash <<'EOF'\n" + body + 'EOF\n', body, 'bash big.sh; bash ok.sh'):
+            with self.subTest(cmd=cmd[:30]):
+                self.assertIsNone(self.decide(cmd))
+                self.assertIsNone(self.g.decide(cmd, self.dir, self.env, budget=-1))
 
 
 if __name__ == '__main__':
