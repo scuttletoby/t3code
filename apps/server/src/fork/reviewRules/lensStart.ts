@@ -7,7 +7,12 @@
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 
-import { type EffectiveReviewRules, type ReviewRunner, reviewLensRunner } from "@t3tools/contracts";
+import {
+  type EffectiveReviewRules,
+  type ReviewRunner,
+  reviewLensRunner,
+  reviewWeightRunner,
+} from "@t3tools/contracts";
 
 import {
   NO_HEADER,
@@ -330,6 +335,8 @@ type PullNeed =
   | { readonly refused: string }
   | {
       readonly read: LensStartRead;
+      /** The change's weight (the plan's): its lenses' runner when `weightRunners` names it. */
+      readonly weight: ReviewPlan["weight"];
       readonly need: ReadonlyArray<KnownLens & { readonly key: string }>;
       readonly done: ReadonlyArray<string>;
       /** Each lens key's earlier reads, oldest first, each sha once. */
@@ -485,6 +492,7 @@ function readPull(
     if (!enforce && gateReadsPass(reads, named.keys(), head, sameChange)) {
       return {
         read: { number: pull.number, head, round: rounds.round },
+        weight: plan.weight,
         need: [],
         done: [...named.values()],
         earlier: new Map(),
@@ -582,6 +590,7 @@ function readPull(
   }
   return {
     read: { number: pull.number, head, round: rounds.round },
+    weight: plan.weight,
     need,
     done,
     earlier,
@@ -637,10 +646,21 @@ export function lensRequestId(
   return id.length <= REQUEST_ID_MAX ? id : `lens/${digest(id, 64)}`;
 }
 
-/** Who runs a lens: its own runner by key; else the approach lens's role runner for the config's approach lens. */
-function lensRunner(rules: OnRules, key: string, approach: boolean): ReviewRunner {
+/**
+ * Who runs a lens: its own runner by key; else the approach lens's role runner for the config's approach lens; else
+ * its change's weight's runner (a critical change's lenses never fall back to `runner`); else `runner`.
+ */
+function lensRunner(
+  rules: OnRules,
+  key: string,
+  approach: boolean,
+  weight: ReviewPlan["weight"],
+): ReviewRunner {
   if (Object.hasOwn(rules.lensRunners, key)) return reviewLensRunner(rules, key);
-  return approach ? reviewLensRunner(rules, APPROACH_RUNNER) : rules.runner;
+  if (approach && Object.hasOwn(rules.lensRunners, APPROACH_RUNNER)) {
+    return reviewLensRunner(rules, APPROACH_RUNNER);
+  }
+  return reviewWeightRunner(rules, weight);
 }
 
 /** The prompt the server gives one lens child; the agent never builds it. */
@@ -803,7 +823,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
         continue;
       }
       const text = prompts(lens)[lens.prompt]!;
-      const runner = lensRunner(rules, lens.key, lens.approach);
+      const runner = lensRunner(rules, lens.key, lens.approach, got.weight);
       const id = JSON.stringify([lens.key, lens.name, text, runner]);
       const group = groups.get(id) ?? { key: lens.key, lens, text, runner, reads: [] };
       group.reads.push({
