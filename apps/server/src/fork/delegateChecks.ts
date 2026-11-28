@@ -38,6 +38,8 @@ import * as AccountOrder from "../usage/accountOrder.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsagePacingGate from "../usage/UsagePacingGate.ts";
 import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
+import { makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
+import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import * as LaunchMcpProfile from "./launchMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
@@ -309,6 +311,26 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
+  const profileById = yield* makeThreadMcpProfilesById;
+  const assistantMarks = yield* makeAssistantThreadMarks;
+  /**
+   * A sub-agent of the assistant or of a thread it started is marked as the assistant's on itself
+   * (`assistantThreadMarks.ts`), so it keeps the owner's rule when its parent is deleted or the
+   * role moves. Its id is known only once it is made: until the mark is written, and if it cannot
+   * be, the rule reaches it through its parent, so a failure is logged and the task goes on.
+   */
+  const markDelegated = (callerThreadId: ThreadId, childThreadId: ThreadId) =>
+    profileById(callerThreadId).pipe(
+      Effect.flatMap((own) =>
+        own.assistantLineage ? assistantMarks.mark(childThreadId) : Effect.void,
+      ),
+      Effect.catch((error) =>
+        Effect.logWarning(
+          "MCP profiles: a sub-agent of the assistant's could not be recorded as its own; it gets the owner's rule through its parent while that parent is there",
+          { childThreadId, cause: typeof error === "string" ? error : error.reason },
+        ),
+      ),
+    );
   /**
    * The model policy's check of the agent's pick on a resolved target (`modelPolicyCheck.ts`): a
    * call that names no model inherits one, which reads as no model.
@@ -461,14 +483,18 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The account order (`accountOrder`, empty by default): a task with no named instance, on a spent
    * account, moves to the first account in the order with room that can run it. Unknown usage takes
-   * no work; with no room anywhere the task stays (holding is the pacing gate's call).
+   * no work; with no room anywhere the task stays (holding is the pacing gate's call). The parent's
+   * project may have its own order, which replaces the server's (an empty one moves nothing).
    */
   const orderTarget = Effect.fn("DelegateChecks.orderTarget")(function* (
     input: BeforeWorkspaceInput,
     settings: ServerSettingsValue,
   ) {
     const unchanged: BeforeWorkspaceResult = { target: input.target };
-    if (settings.accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
+    const accountOrder =
+      settings.projectSettingsOverrides[input.parent.thread.projectId]?.accountOrder ??
+      settings.accountOrder;
+    if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
       return unchanged;
     }
     const paceOf = (id: ServerProvider["instanceId"]) =>
@@ -484,7 +510,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     const fromState = AccountOrder.accountStateOf(yield* paceOf(from));
     if (fromState.kind !== "spent") return unchanged;
     const ids = AccountOrder.orderCandidateIds({
-      order: settings.accountOrder,
+      order: accountOrder,
       current,
       providers,
     });
@@ -712,9 +738,23 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         ),
       ),
     afterWorkspace: (input) =>
-      input.isRetry || Option.isNone(slotGate)
+      (input.isRetry || Option.isNone(slotGate)
         ? Effect.succeed(NO_HOLD)
-        : acquireSlot(slotGate.value, input),
+        : acquireSlot(slotGate.value, input)
+      ).pipe(
+        // A retry reads nothing: its first try marked the child.
+        Effect.map((hold): DelegateHold =>
+          input.isRetry
+            ? hold
+            : {
+                ...hold,
+                started: (childThreadId) =>
+                  hold
+                    .started(childThreadId)
+                    .pipe(Effect.andThen(markDelegated(input.callerThreadId, childThreadId))),
+              },
+        ),
+      ),
     // Placement (P1) adds its check here. The MCP profile check is first: a refusal starts nothing.
     // The slot is last, on the final target; a retry of an accepted creation starts nothing new.
     beforeCreateThread: (input) => {
@@ -738,6 +778,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
       return input.isRetry
         ? slot(input.target, { hasRun }).pipe(Effect.as({ target: input.target }))
         : launchMcpProfile(input.parent.thread, {
+            threadId: input.child.threadId,
             projectId: input.parent.thread.projectId,
             route: "create_threads",
           }).pipe(
