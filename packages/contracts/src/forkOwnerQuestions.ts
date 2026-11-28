@@ -14,8 +14,9 @@ export interface OwnerQuestionRule {
   /** A title like `<Topic> Q<n>: ...` (`Issues page Q1: ...`) asks the owner too. */
   readonly topicQuestionTitles: boolean;
   /**
-   * A comment starting with this, then `:` or ` (`, answers the question (`Owner decision: ...`,
-   * `Owner decision (in chat): ...`). `Owner decision needed` does not.
+   * A comment starting with this, then an optional ISO date, then `:` or ` (`, answers the question
+   * (`Owner decision: ...`, `Owner decision (in chat): ...`, `Owner decision 2026-11-14: ...`).
+   * `Owner decision needed` does not.
    */
   readonly decisionPrefix: string;
 }
@@ -53,25 +54,109 @@ const startsWithWord = (text: string, prefix: string): boolean => {
   return !/[\p{L}\p{N}]/u.test(text.charAt(prefix.length));
 };
 
+const hasRuleLabel = (issue: OwnerQuestionIssue, rule: OwnerQuestionRule): boolean => {
+  const label = rule.label.toLowerCase();
+  return issue.labels.some((entry) => entry.name.toLowerCase() === label);
+};
+
 /** True when the issue asks the owner something, open or not. */
 export function isOwnerQuestion(issue: OwnerQuestionIssue, rule: OwnerQuestionRule): boolean {
-  const label = rule.label.toLowerCase();
-  if (issue.labels.some((entry) => entry.name.toLowerCase() === label)) return true;
+  if (hasRuleLabel(issue, rule)) return true;
   const title = issue.title.trim();
   if (rule.titlePrefixes.some((prefix) => startsWithWord(title, prefix))) return true;
   return rule.topicQuestionTitles && TOPIC_QUESTION.test(title);
 }
 
+// The day a decision may carry after its prefix (`Owner decision 2026-11-14: ...`).
+const DECISION_DATE = /^ \d{4}-\d{2}-\d{2}/;
+
 /**
- * True when the comment answers an owner question: the prefix, then `:` or ` (`. Markdown bold
- * around the prefix is allowed. A status note (`Owner decision needed ...`) is not an answer.
+ * True when the comment answers an owner question: the prefix, then an optional ISO date, then `:`
+ * or ` (`. Markdown bold around the prefix (and its date) is allowed. A status note (`Owner decision
+ * needed ...`) is not an answer.
  */
 export function isOwnerDecision(body: string, rule: OwnerQuestionRule): boolean {
   const text = body.trimStart().replace(/^\*\*|^__/, "");
   const prefix = rule.decisionPrefix;
   if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return false;
-  const rest = text.slice(prefix.length).replace(/^\*\*|^__/, "");
+  const rest = text
+    .slice(prefix.length)
+    .replace(/^\*\*|^__/, "")
+    .replace(DECISION_DATE, "")
+    .replace(/^\*\*|^__/, "");
   return rest.startsWith(":") || rest.startsWith(" (");
+}
+
+/**
+ * Who may decide: GitHub's `author_association` of the repository's owner, its organisation's
+ * members and its collaborators. Anyone can comment on a public repository; their "Owner decision:"
+ * answers nothing.
+ */
+const OWNER_DECISION_ASSOCIATIONS: ReadonlyArray<string> = ["OWNER", "MEMBER", "COLLABORATOR"];
+
+/** What the rule reads of a comment. */
+export interface OwnerDecisionComment {
+  readonly body: string;
+  /**
+   * GitHub's `author_association`. Absent when the source does not say who wrote the comment (the
+   * issue reads this page uses have none), and then the words alone count; null decides nothing.
+   */
+  readonly authorAssociation?: string | null;
+  /** When it was written (ISO). A decision with no time counts only while nobody asked by label. */
+  readonly createdAt?: string;
+}
+
+/** True when the comment answers an owner question: the decision's words, from someone who may decide. */
+export function isOwnerDecisionComment(
+  comment: OwnerDecisionComment,
+  rule: OwnerQuestionRule,
+): boolean {
+  if (
+    comment.authorAssociation !== undefined &&
+    !OWNER_DECISION_ASSOCIATIONS.includes(comment.authorAssociation ?? "")
+  ) {
+    return false;
+  }
+  return isOwnerDecision(comment.body, rule);
+}
+
+/**
+ * One time the rule's label went on an issue (a tracker's `labeled` event). `byBot`: a bot put it
+ * on (the owner-questions action labelling a question asked by title), which does not ask again.
+ */
+export interface OwnerQuestionLabelEvent {
+  readonly label: string | null;
+  readonly byBot: boolean;
+  readonly createdAt: string;
+}
+
+const timeOf = (text: string | undefined, unknown: number): number => {
+  const time = text === undefined ? Number.NaN : Date.parse(text);
+  return Number.isNaN(time) ? unknown : time;
+};
+
+/**
+ * True when a decision answers the question as it is asked now. A label a person put back after
+ * the last decision asks again, so a re-asked question waits for a newer decision; a label a bot
+ * put on does not. An unlabelled question is answered by any decision. A time that cannot be read
+ * fails toward waiting: a decision's counts as the oldest, an asking's as the newest.
+ */
+export function isOwnerQuestionAnswered(
+  labelled: boolean,
+  comments: ReadonlyArray<OwnerDecisionComment>,
+  labelEvents: ReadonlyArray<OwnerQuestionLabelEvent>,
+  rule: OwnerQuestionRule,
+): boolean {
+  const decided = comments
+    .filter((comment) => isOwnerDecisionComment(comment, rule))
+    .map((comment) => timeOf(comment.createdAt, Number.NEGATIVE_INFINITY));
+  if (decided.length === 0) return false;
+  if (!labelled) return true;
+  const label = rule.label.toLowerCase();
+  const asked = labelEvents
+    .filter((event) => !event.byBot && (event.label ?? "").toLowerCase() === label)
+    .map((event) => timeOf(event.createdAt, Number.POSITIVE_INFINITY));
+  return asked.length === 0 || Math.max(...decided) > Math.max(...asked);
 }
 
 /**
@@ -83,10 +168,13 @@ export type OwnerQuestionStatus = "waiting" | "answered" | "unknown" | "not-wait
 
 export function ownerQuestionStatus(
   issue: OwnerQuestionIssue,
-  comments: ReadonlyArray<{ readonly body: string }> | undefined,
+  comments: ReadonlyArray<OwnerDecisionComment> | undefined,
   rule: OwnerQuestionRule,
+  labelEvents: ReadonlyArray<OwnerQuestionLabelEvent> = [],
 ): OwnerQuestionStatus {
   if (issue.state.category !== "open" || !isOwnerQuestion(issue, rule)) return "not-waiting";
   if (comments === undefined) return "unknown";
-  return comments.some((comment) => isOwnerDecision(comment.body, rule)) ? "answered" : "waiting";
+  return isOwnerQuestionAnswered(hasRuleLabel(issue, rule), comments, labelEvents, rule)
+    ? "answered"
+    : "waiting";
 }

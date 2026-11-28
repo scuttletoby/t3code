@@ -10,6 +10,7 @@ const WHOLE_ONLY = [
   "armedSweep",
   "assistant",
   "handoff",
+  "lanes",
   "mcpCarriedProfiles",
   "mcpProfile",
   "mcpProfiles",

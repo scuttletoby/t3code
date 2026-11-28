@@ -249,6 +249,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "lanes",
+    default: { enabled: false },
+    fields: true,
+    off: true,
+    reason: "No lane can be switched on; the project's orchestrator works alone, as today.",
+    decidedIn: "#1156",
+  },
+  {
+    scope: "server",
     key: "armedSweep",
     default: { mode: "off" },
     fields: true,
@@ -312,6 +321,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "A project without its own needs uses the server's.",
     decidedIn: "#134",
+  },
+  {
+    scope: "projectOverride",
+    key: "accountOrder",
+    default: undefined,
+    off: true,
+    reason: "A project without its own account order uses the server's.",
+    decidedIn: "#881",
   },
   {
     scope: "client",
