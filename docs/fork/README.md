@@ -1337,13 +1337,19 @@ checked last before the child is made: a name with no profile (or one this versi
 refused `invalid_request`, and a profile that keeps anything the sub-agent would not get without it
 (this setting, cut to the parent's) is refused `capability_denied`, naming what it keeps. Nothing
 starts on a refusal. A pick that passes is recorded for the child's thread in
-`starter-mcp-profiles.json` in the server's state folder before the child is made, and every read
-of the child's profile (its turns, its T3 tools, its own sub-agents and its tasks on other machines)
-cuts the pick to what the child would get without it, so a later change in Settings can never make
-it wider. The person's pick for the child (`mcpThreadProfiles`) still wins over it. A retry with the
-same `clientRequestId` keeps the first call's pick and is refused when it names a different one. A
-task sent to another machine carries the pick, checked within the parent's profile, instead of the
-parent's.
+`starter-mcp-profiles.json` in the server's state folder last before the child is made (after the
+agent slot gate, so a `slots_full` refusal writes nothing), and a call that stops before its child
+is made removes it again. Every read of the child's profile (its turns, its T3 tools, its own
+sub-agents and its tasks on other machines) cuts the pick to what the child would get without it,
+so a later change in Settings can never make it wider. The person's pick for the child
+(`mcpThreadProfiles`) still wins over it. Calls with the same `clientRequestId` agree on one pick:
+while one is starting the child, another that names a different pick (or none, against a pick) is
+refused; once the child is made, a retry keeps the first pick, and one that names a different pick
+is refused. A retry that names none drops a pick a stopped server left for a child it never made.
+A task sent to another machine carries the pick, checked within the parent's profile, instead of
+the parent's; a retry of an accepted one that names a different pick (or adds one) is refused
+there too. Two such remote calls at once are not held apart: the task there keeps the profile of
+the launch it got first, never more than the parent's.
 
 A pick whose profile is later deleted or broken refuses the child's turn; it never falls back to the
 wider default. While the file cannot be read, every `delegate_task` child (and its own sub-agents)

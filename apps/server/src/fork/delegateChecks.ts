@@ -312,7 +312,9 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const usagePacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const slotGate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const launchMcpProfile = yield* LaunchMcpProfile.makeLaunchMcpProfileCheck;
-  const delegateMcpProfile = yield* DelegateMcpProfile.makeDelegateMcpProfile();
+  const delegateMcpProfile = yield* DelegateMcpProfile.makeDelegateMcpProfile({
+    hasReceipt: (commandId) => threadManagement.hasReceipt(commandId),
+  });
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
@@ -718,14 +720,20 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
               },
         ),
       ),
-    // The sub-agent's MCP profile pick first (a refusal starts nothing, and holds no slot); the
-    // slot last, on the final target.
+    // The sub-agent's MCP profile pick is checked first (a refusal holds nothing), then the slot on
+    // the final target, then the pick is bound to the child's id, so a slot refusal writes nothing.
     afterWorkspace: (input) =>
-      delegateMcpProfile(input).pipe(
+      delegateMcpProfile.check(input).pipe(
         Effect.andThen(
           input.isRetry || Option.isNone(slotGate)
             ? Effect.succeed(NO_HOLD)
             : acquireSlot(slotGate.value, input),
+        ),
+        Effect.flatMap((slot) =>
+          Effect.map(delegateMcpProfile.claim(input), (pick): DelegateHold => ({
+            started: (childThreadId) => Effect.andThen(pick.started, slot.started(childThreadId)),
+            release: Effect.andThen(pick.release, slot.release),
+          })),
         ),
       ),
     // Placement (P1) adds its check here. The MCP profile check is first: a refusal starts nothing.

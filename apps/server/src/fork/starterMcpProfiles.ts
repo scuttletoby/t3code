@@ -69,7 +69,7 @@ function decodeStarterPicks(text: string): StarterPicks {
     if (typeof entry.parentThreadId !== "string") return bad("it has no parentThreadId");
     if (typeof entry.recordedAt !== "string") return bad("it has no recordedAt");
     picks.set(threadId, {
-      profile: entry.profile,
+      profile: entry.profile.trim(),
       parentThreadId: ThreadId.make(entry.parentThreadId),
       recordedAt: entry.recordedAt,
     });
@@ -80,13 +80,30 @@ function decodeStarterPicks(text: string): StarterPicks {
 const encodeStarterPicks = (picks: ReadonlyMap<string, StarterPickRecord>): string =>
   `${JSON.stringify({ version: VERSION, threads: Object.fromEntries(picks) }, null, 2)}\n`;
 
-/** One writer at a time per file in this server, however many stores were made for it. */
-const locks = new Map<string, Semaphore.Semaphore>();
-const lockFor = (filePath: string): Semaphore.Semaphore => {
-  const found = locks.get(filePath);
+/**
+ * A call that is starting a child: its pick (`""` for none), how many calls with the same command
+ * id share it, whether it wrote the record, and whether the child was made.
+ */
+export interface StarterPickClaim {
+  readonly pick: string;
+  count: number;
+  readonly wrote: boolean;
+  started: boolean;
+}
+
+/**
+ * One lock and one set of claims per file in this server, however many stores were made for it:
+ * a claim and the record it writes change together, under the lock.
+ */
+const shared = new Map<
+  string,
+  { readonly lock: Semaphore.Semaphore; readonly claims: Map<string, StarterPickClaim> }
+>();
+const sharedFor = (filePath: string) => {
+  const found = shared.get(filePath);
   if (found !== undefined) return found;
-  const made = Semaphore.makeUnsafe(1);
-  locks.set(filePath, made);
+  const made = { lock: Semaphore.makeUnsafe(1), claims: new Map<string, StarterPickClaim>() };
+  shared.set(filePath, made);
   return made;
 };
 
@@ -95,8 +112,12 @@ export interface StarterPickStore {
   readonly where: string;
   /** The record; no file reads as no picks. */
   readonly read: Effect.Effect<StarterPicks>;
-  /** Adds or replaces one child's record (read, change and atomic write under one lock). */
-  readonly record: (threadId: ThreadId, entry: StarterPickRecord) => Effect.Effect<void, string>;
+  /** Runs `effect` as the file's one writer; claims change only inside it. */
+  readonly locked: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  /** Calls that are starting a child, by its id (or a remote task's key). */
+  readonly claims: Map<string, StarterPickClaim>;
+  /** Replaces the whole record (an atomic write); call it inside `locked`, on what `read` gave. */
+  readonly write: (picks: ReadonlyMap<string, StarterPickRecord>) => Effect.Effect<void, string>;
 }
 
 /** The refusal of a delegated child's turn while the record cannot be read. */
@@ -118,7 +139,7 @@ export const makeStarterPickStore: Effect.Effect<StarterPickStore | undefined> =
     const fs = fileSystem.value;
     const path = paths.value;
     const filePath = path.join(config.value.stateDir, STARTER_MCP_PROFILES_FILE);
-    const lock = lockFor(filePath);
+    const { lock, claims } = sharedFor(filePath);
     const read: Effect.Effect<StarterPicks> = fs.readFileString(filePath).pipe(
       Effect.map(decodeStarterPicks),
       Effect.catch((error) =>
@@ -129,27 +150,18 @@ export const makeStarterPickStore: Effect.Effect<StarterPickStore | undefined> =
         ),
       ),
     );
-    const record = (threadId: ThreadId, entry: StarterPickRecord) =>
-      lock.withPermits(1)(
-        Effect.gen(function* () {
-          const loaded = yield* read;
-          if (!loaded.ok) return yield* Effect.fail(loaded.issue);
-          const picks = new Map(loaded.picks);
-          picks.set(threadId, entry);
-          yield* writeFileStringAtomically({
-            filePath,
-            contents: encodeStarterPicks(picks),
-          }).pipe(
-            Effect.provideService(FileSystem.FileSystem, fs),
-            Effect.provideService(Path.Path, path),
-            Effect.mapError((error) => `it could not be written (${error.message})`),
-          );
-        }),
+    const write = (picks: ReadonlyMap<string, StarterPickRecord>) =>
+      writeFileStringAtomically({ filePath, contents: encodeStarterPicks(picks) }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError((error) => `it could not be written (${error.message})`),
       );
     return {
       where: `${STARTER_MCP_PROFILES_FILE} in the server's state folder`,
       read,
-      record,
+      locked: (effect) => lock.withPermits(1)(effect),
+      claims,
+      write,
     };
   },
 );

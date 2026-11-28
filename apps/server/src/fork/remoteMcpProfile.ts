@@ -5,6 +5,7 @@
  * applies one; any other is refused here, before anything is sent, never run with more.
  */
 import {
+  CommandId,
   type EnvironmentId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
@@ -12,18 +13,22 @@ import {
   type ProviderDriverKind,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Tool from "effect/ai/Tool";
 import { HttpClient } from "effect/http";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
   type LineageThread,
   makeStarterPickCheck,
   makeThreadMcpProfiles,
 } from "./claudeMcpProfile.ts";
+import { bindStarterPick } from "./delegateMcpProfile.ts";
 import { readForkFeatures } from "./forkFeatures.ts";
 import {
   MCP_PROFILE_REMOTE_DRIVERS,
@@ -31,6 +36,7 @@ import {
   carryMcpProfile,
   isEveryMcpTool,
 } from "./mcpProfile.ts";
+import { makeStarterPickStore } from "./starterMcpProfiles.ts";
 
 /** `orchestrator_capabilities` there, as peer/RemoteDelegation.ts describes it: its providers. */
 const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
@@ -51,6 +57,8 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
 ) {
   const profileFor = yield* makeThreadMcpProfiles;
   const { check: checkPick } = yield* makeStarterPickCheck();
+  const store = yield* makeStarterPickStore;
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const http = yield* HttpClient.HttpClient;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   return Effect.fn("RemoteMcpProfile.carry")(function* (
@@ -68,7 +76,10 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     /** The provider instance there the launch names: where the task would run. */
     instanceId: ProviderInstanceId,
     /** The call's input: its `narrowMcpProfile`, a narrower profile for the task. */
-    input: { readonly narrowMcpProfile?: string | undefined },
+    input: {
+      readonly narrowMcpProfile?: string | undefined;
+      readonly clientRequestId?: string | undefined;
+    },
   ) {
     const { environmentId } = target;
     const unknown = (refusal: { readonly reason: string }) =>
@@ -99,6 +110,23 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
         );
       }
       mcpProfile = { name: picked.name, ...picked.profile };
+    }
+    // A retry with the same clientRequestId replays the task there, which keeps the first call's
+    // pick: one that names a different pick is refused. The task's record here (RemoteDelegation's
+    // command id) says whether the first call was accepted.
+    if (store !== undefined && Option.isSome(threads) && input.clientRequestId !== undefined) {
+      const namespace = encodeURIComponent(scope.requestNamespace);
+      const commandId = CommandId.make(
+        `command:mcp:${namespace}:remote-delegate:${encodeURIComponent(input.clientRequestId)}`,
+      );
+      yield* bindStarterPick(store, {
+        key: `remote-delegate:${namespace}:${encodeURIComponent(input.clientRequestId)}`,
+        pick,
+        accepted: threads.value.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)),
+        entry: { parentThreadId: parent.id, recordedAt: DateTime.formatIso(yield* DateTime.now) },
+        what: "task on another machine",
+        hold: false,
+      });
     }
     // `all` takes nothing away there, so an older machine, which gives the task its own profile
     // for its role as before, widens nothing; it is not asked.
