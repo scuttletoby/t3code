@@ -32,8 +32,11 @@ export const sharedKeyResolver = (readings: Iterable<ForkUsageReading>) => {
   }
   return (reading: ForkUsageReading): string | null => {
     if (!reading.shared) return null;
-    if (reading.base === undefined || reading.base !== reading.key) return reading.key;
-    const known = workspaces.get(reading.base);
+    // An older version sends no `base`; a key that is some login's `base` is that login's
+    // reading without a workspace.
+    const base = reading.base ?? (workspaces.has(reading.key) ? reading.key : undefined);
+    if (base === undefined || base !== reading.key) return reading.key;
+    const known = workspaces.get(base);
     if (known === undefined) return reading.key;
     return known.size === 1 ? [...known][0]! : null;
   };

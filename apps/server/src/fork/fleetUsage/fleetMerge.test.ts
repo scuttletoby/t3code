@@ -100,6 +100,23 @@ describe("mergeFleet", () => {
     ]);
   });
 
+  // A machine on an older version sends no `base`: does its no-workspace reading still join?
+  it("joins an older machine's reading without a workspace by its key", () => {
+    const answer = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("a", { snapshot: snapshot([reading({ key: "login:ws-1", base: "login" })]) }),
+        machine("old", { snapshot: snapshot([reading({ key: "login" })]) }),
+      ],
+    });
+    expect(answer.accounts).toHaveLength(1);
+    expect(answer.accounts[0]?.machines.map((entry) => entry.label)).toEqual([
+      "Machine a",
+      "Machine old",
+    ]);
+  });
+
   it("keeps a reading without a workspace per machine when its login has two workspaces", () => {
     const answer = mergeFleet({
       answeredAt: NOW,
