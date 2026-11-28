@@ -3,6 +3,7 @@
  * The relay stand-in uses upstream's `projectThreadAwarenessV2` over upstream's own awareness read
  * (the shell carries the mark), wired as server.ts wires it, over a store that outlives each "server".
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -66,7 +67,10 @@ const handoffRun = run({
   completedAt: at(MINUTE_MS),
 });
 
-const testDatabase = ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+const testDatabase = ProjectionStore.layer.pipe(
+  Layer.provide(NodeCrypto.layerDigest),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
 
 /** Stores the thread (once), runs and messages as the orchestrator's events do. */
 const seed = (input: {
