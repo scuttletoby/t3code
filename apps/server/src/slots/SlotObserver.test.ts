@@ -19,16 +19,21 @@ import type { CapacityFileRead, CapacityHost } from "@t3tools/shared/capacityRea
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
+import * as ServerConfig from "../config.ts";
 import * as OrchestratorV2 from "../orchestration-v2/Orchestrator.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
+import * as AgentPeaksFile from "./AgentPeaksFile.ts";
 import * as SlotGate from "./SlotGate.ts";
 import {
   makeSlotObserver,
@@ -138,10 +143,13 @@ const layerFor = (
     ServerSettings.ServerSettingsService,
     ServerSettingsError
   > = ServerSettings.layerTest(settings),
+  // The agent peaks file the server's gate has; none: learned costs in memory only.
+  peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
 ) =>
   SlotGate.layerOver.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
+        peaksFile ?? Layer.empty,
         settingsLayer,
         Layer.mock(ActiveRunShells.ActiveRunShells)({
           read: Effect.suspend(() => {
@@ -189,7 +197,19 @@ const run = <A, E>(
   world: World,
   settings: DeepPartial<ServerSettingsValue>,
   body: Effect.Effect<A, E, SlotGate.SlotGate | ServerSettings.ServerSettingsService>,
-) => body.pipe(Effect.provide(layerFor(world, settings)));
+  peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+) =>
+  body.pipe(
+    Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile)),
+  );
+
+/** The server's agent peaks file in `baseDir`'s state folder: two gates over one are a restart. */
+const peaksFileIn = (baseDir: string) =>
+  AgentPeaksFile.layer.pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+    Layer.provide(NodeServices.layer),
+    Layer.orDie,
+  );
 
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
@@ -1389,7 +1409,10 @@ describe("SlotGate enforce mode (the default)", () => {
    * One light child runs with its own scope at `mb` (read by an ask beside it), then ends; the next
    * light start beside two running agents. Margin 2458 MB; the two owe 768 MB: 574 MB free.
    */
-  const afterOneRun = (mb: number) =>
+  const afterOneRun = (
+    mb: number,
+    peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+  ) =>
     Effect.gen(function* () {
       const world = enforceWorld(3_800);
       world.threads = [...TWO_RUNNING];
@@ -1412,8 +1435,65 @@ describe("SlotGate enforce mode (the default)", () => {
           world.threads = [...TWO_RUNNING];
           return [yield* ask(LIGHT_KIND), yield* status] as const;
         }),
+        peaksFile,
       );
     });
+
+  /** A new gate (a restart) over `peaksFile`: the next light start beside two running agents. */
+  const afterRestart = (peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile>) =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      return yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          return [yield* ask(LIGHT_KIND), yield* status] as const;
+        }),
+        peaksFile,
+      );
+    });
+
+  /** A fresh state folder (a real path: macOS temp dirs sit behind a symlink). */
+  const stateBase = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    return yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-agent-peaks-" }));
+  });
+
+  it.effect("the light cost learned from a 1000 MB run still applies after a restart", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* stateBase;
+      const [first] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      assert.strictEqual(first.type, "refuse");
+      // The run's peak is on disk, in the server's state folder.
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const text = yield* fs.readFileString(
+        path.join(baseDir, "userdata", AgentPeaksFile.AGENT_PEAKS_FILE),
+      );
+      assert.deepStrictEqual(JSON.parse(text), { version: 1, peaks: { [LIGHT_KIND]: [1000] } });
+      // A new gate over the same folder still owes 1152 MB (on main: back to 384 MB, allowed).
+      const [next, shown] = yield* afterRestart(peaksFileIn(baseDir));
+      assert.strictEqual(next.type, "refuse");
+      if (next.type === "refuse") assert.include(next.message, "574 MB of memory is free");
+      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", costMb: 1152 });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a peaks file that does not decode leaves the rule's start costs", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFileString(path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE), "{ not json");
+      const [next, shown] = yield* afterRestart(peaksFileIn(baseDir));
+      assert.strictEqual(next.type, "allow");
+      assert.deepInclude(shown?.last, { rule: "allow", reason: "fits", costMb: 384 });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.effect("a light run that used 1000 MB makes the next light start owe 1152 MB", () =>
     Effect.gen(function* () {
