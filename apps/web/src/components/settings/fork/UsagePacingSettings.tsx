@@ -1,8 +1,8 @@
 /**
  * Fork: usage pacing (`usagePacingGate`, `usagePacingLowerEffort`, `usagePacing`) and the account
- * order (`accountOrder`). Server-wide, so
- * a project screen does not show it. Every write is an ordinary settings patch from the person at
- * the screen; agents cannot change it.
+ * order (`accountOrder`). Pacing is server-wide, so a project screen does not show it; the account
+ * order is the one row a project may set for itself ({@link AccountOrderSettings}). Every write is
+ * an ordinary settings patch from the person at the screen; agents cannot change it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import {
@@ -25,7 +25,11 @@ import { useSettingsScope } from "../SettingsScopeContext";
 import { SettingResetButton, SettingsSection } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 import { targetsDiffer } from "../waitsAndSlotsSettings.logic";
-import { useScopedSettings, useUpdateScopedSettings } from "../useScopedSettings";
+import {
+  useScopedSettingSource,
+  useScopedSettings,
+  useUpdateScopedSettings,
+} from "../useScopedSettings";
 import { BoundedNumberField, ForkRow, OptionLines, useSelectedProviders } from "./ForkRow";
 import {
   USAGE_PACING_GATE_OPTIONS,
@@ -53,7 +57,7 @@ export function UsagePacingSettings() {
   return (
     <SettingsSection id="usage-pacing-section" title="Plan usage pacing">
       <GateRow updateSettings={updateSettings} />
-      <AccountOrderRows updateSettings={updateSettings} />
+      <AccountOrderRows updateSettings={updateSettings} isProjectScope={false} />
       <AccountRows updateSettings={updateSettings} />
       <AdvancedSettings targetIds={["usage-pacing-lower-effort"]}>
         <LowerEffortRow updateSettings={updateSettings} />
@@ -119,12 +123,40 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
   );
 }
 
-function AccountOrderRows({ updateSettings }: { readonly updateSettings: UpdateSettings }) {
+/**
+ * A project screen's account order: the project's own order replaces the environment's whole for
+ * the project's delegated tasks (an empty one moves nothing by order; the pacing gate, when on,
+ * can still move a task); the row's reset gives it back.
+ */
+export function AccountOrderSettings() {
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <SettingsSection id="account-order-section" title="Account order">
+      <AccountOrderRows updateSettings={updateSettings} isProjectScope />
+    </SettingsSection>
+  );
+}
+
+function AccountOrderRows({
+  updateSettings,
+  isProjectScope,
+}: {
+  readonly updateSettings: UpdateSettings;
+  readonly isProjectScope: boolean;
+}) {
   const searchableSetting = useSearchableSetting();
   const order = useScopedSettings((settings) => settings.accountOrder);
   const { targets } = useSettingsScope();
+  const source = useScopedSettingSource(["accountOrder"]);
   const providers = useSelectedProviders();
-  const mixed = targetsDiffer(targets, (settings) => settings.accountOrder);
+  const mixed =
+    targetsDiffer(targets, (settings) => settings.accountOrder) ||
+    (isProjectScope && source === "mixed");
+  const scopeNote = !isProjectScope
+    ? ""
+    : source === "project"
+      ? " This project's order replaces the environment's whole: it decides which account a task moves to by order, and an empty one moves nothing by order. Usage pacing, when on, can still move a task to another account with room."
+      : " A change here gives this project its own order, starting from the environment's.";
   const rows = accountOrderRows(providers, order);
   const addable = accountOrderAddable(providers, order);
   const save = (next: ReadonlyArray<ProviderInstanceId>) =>
@@ -141,10 +173,10 @@ function AccountOrderRows({ updateSettings }: { readonly updateSettings: UpdateS
       description={
         mixed
           ? MIXED
-          : `When the account a sub-agent would start on is at its limit (its share kept for you included), the sub-agent starts on the first account below that has room instead. An account whose usage was not read recently takes no work; with no room anywhere the sub-agent starts as asked. Works with pacing off too. ${defaultIs("accountOrder")}`
+          : `When the account a sub-agent would start on is at its limit (its share kept for you included), the sub-agent starts on the first account below that has room instead. An account whose usage was not read recently takes no work; with no room anywhere the sub-agent starts as asked. Works with pacing off too. ${defaultIs("accountOrder")}${scopeNote}`
       }
       resetAction={
-        !mixed && order.length > 0 ? (
+        !isProjectScope && !mixed && order.length > 0 ? (
           <SettingResetButton
             ariaLabel="Reset account order to default"
             onClick={() => save(DEFAULT_SERVER_SETTINGS.accountOrder)}

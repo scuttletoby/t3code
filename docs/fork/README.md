@@ -79,6 +79,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`projectOverride.mcpSubagentProfile`](#projectoverridemcpsubagentprofile)   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`projectOverride.handoff`](#projectoverridehandoff)                         | not set                                 | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
 | [`projectOverride.placementNeeds`](#projectoverrideplacementneeds)           | not set                                 | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`projectOverride.accountOrder`](#projectoverrideaccountorder)               | not set                                 | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
 | [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
 | [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
@@ -227,6 +228,10 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   account and why. Holding it is the pacing gate's call (`usagePacingGate`), which runs after the
   order on wherever the order left the task.
 - An instance the agent named itself is never moved.
+- A project may have its own order, which replaces this one for its tasks
+  ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
+- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
+  account order yet, neither a project's nor the server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -1653,6 +1658,22 @@ is not valid fails closed as the server's does: that project's work goes to no m
 server's needs, never none), and its text is kept. A project save that leaves this key out (an older
 client) keeps the stored value, and one that sends back the kept text unchanged keeps it too (other
 text is refused); only `null` clears it, as for `playtest`.
+
+### `projectOverride.accountOrder`
+
+A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
+server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
+that project's tasks never move by order, even when the server has one. The order only decides
+moves by order: with `usagePacingGate` on, the pacing gate runs after it, reads no order, and can
+still move a task to another account of the same provider that has room. Remote handoffs and
+`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
+not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
+either is refused. A project save that leaves this key out (an older client) keeps the stored
+value; only `null` clears it, as for `playtest`.
+
+Set: the project's screen in **Settings → Fork**, section Account order. Its reset gives the project
+the server's order again.
 
 ### `client.calmSidebarEnabled`
 
