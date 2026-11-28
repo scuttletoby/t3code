@@ -40,6 +40,10 @@ OWN_HANDLING = {
     ("fork-secret-scan.yml", 'if ! err="$(timeout 300 git fetch --quiet --no-tags --filter=blob:none origin "$tip" '
                              '2>&1)"; then'):
         "told apart by git's words already: a tip origin no longer has, else the job fails with a re-run hint",
+    ("fork-checks.yml", 'git fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$DEFAULT_SHA"'):
+        "the schema check's own file (fork-schema-check.cjs CHECK_FILES): only the owner changes it",
+    ("fork-checks.yml", 'git fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin \\ "$DEFAULT_SHA" "$BASE_SHA"'):
+        "the schema check's own file (fork-schema-check.cjs CHECK_FILES): only the owner changes it",
 }
 
 
@@ -99,8 +103,8 @@ class Copies(unittest.TestCase):
                 n += 1
                 with self.subTest(label):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
-        # The shared checkout (13 jobs), fork-checks.yml's own two, the secret scan's step and its script.
-        self.assertEqual(n, 17)
+        # The shared checkout (13 jobs), the secret scan's step and its script.
+        self.assertEqual(n, 15)
 
     def test_every_caller_has_it(self):
         for _, label, text in run_texts():
@@ -315,9 +319,6 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         cls.env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
         tests = yaml.safe_load((WORKFLOWS / "fork-tests.yml").read_text())
         cls.checkout = next(s for s in tests["jobs"]["fork_checks_ran"]["steps"] if s.get("name") == "Checkout")
-        checks = yaml.safe_load((WORKFLOWS / "fork-checks.yml").read_text())
-        cls.checks_step = next(s for s in checks["jobs"]["no_schema_changes"]["steps"]
-                               if str(s.get("name", "")).startswith("Check out the default branch"))
 
     @classmethod
     def tearDownClass(cls):
@@ -379,16 +380,6 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         self.assertEqual(p.returncode, 128, p.stderr)
         self.assertEqual(fetches, 1)
         self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
-
-    def test_fork_checks_checkout_refused_once_then_checks_out(self):
-        env = {"DEFAULT_SHA": self.sha, "BASE_SHA": self.sha, "HEAD_SHA": self.sha}
-        p, fetches, _, dest = self.run_step(self.checks_step["run"], env, 1)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(fetches, 2)
-        self.assertEqual(self.head(dest), self.sha)
-        p, fetches, _, _ = self.run_step(self.checks_step["run"], {**env, "HEAD_SHA": "1" * 40}, 0)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(fetches, 1, p.stderr)
 
 
 if __name__ == "__main__":
