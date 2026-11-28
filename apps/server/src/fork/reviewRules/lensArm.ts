@@ -24,6 +24,7 @@ import {
   gateReadsPass,
   isOverride,
   isPersonsOverride,
+  sameLogin,
   trustedOverride,
   type LensStartBase,
   type LensStartPost,
@@ -411,13 +412,12 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
     );
   }
   // T3's own overrides lose their author: none is a person's (see `poster`).
-  const ours = poster.toLowerCase();
   /** T3's own posts, author dropped. */
   const t3s = new Set<LensStartPost>();
   const pull: LensArmPullRequest = {
     ...read,
     posts: read.posts.map((post) => {
-      if (post.author?.toLowerCase() !== ours) return post;
+      if (!sameLogin(post.author, poster)) return post;
       const { author: _author, ...rest } = post;
       t3s.add(rest);
       return rest;
@@ -622,7 +622,7 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       input.overridePrefix,
     );
     if (after.passes) {
-      const listed = (block.override_authors ?? []).some((login) => login.toLowerCase() === ours);
+      const listed = (block.override_authors ?? []).some((login) => sameLogin(login, poster));
       return arm(
         override,
         after.rounds,

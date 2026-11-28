@@ -302,11 +302,16 @@ export function gateReadsPass(
  * no author, or a blank entry in the list, is never one, so a list holding "" cannot make every override a person's.
  */
 export function isPersonsOverride(review: ReviewBlock, post: LensStartPost): boolean {
-  const author = post.author?.trim().toLowerCase() ?? "";
-  if (author === "") return false;
-  return (review.override_authors ?? []).some(
-    (login) => login.trim() !== "" && login.toLowerCase() === author,
-  );
+  return (review.override_authors ?? []).some((login) => sameLogin(post.author, login));
+}
+
+/**
+ * Two GitHub logins are one, as the gate compares them (head_check.review_rounds: lower-case, nothing trimmed). A
+ * missing or blank login is never one, so a blank entry cannot match an override with no author.
+ */
+export function sameLogin(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined || a.trim() === "" || b.trim() === "") return false;
+  return a.toLowerCase() === b.toLowerCase();
 }
 
 /** What the gate says of a lens whose newest entry fails it until that lens posts again. */

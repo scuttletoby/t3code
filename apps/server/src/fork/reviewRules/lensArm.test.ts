@@ -16,7 +16,13 @@ import {
   type LensArmPullRequest,
 } from "./lensArm.ts";
 import { lensKey } from "./lensComment.ts";
-import { gateReads, gateReadsPass, isPersonsOverride, type LensStartPost } from "./lensStart.ts";
+import {
+  gateReads,
+  gateReadsPass,
+  isPersonsOverride,
+  sameLogin,
+  type LensStartPost,
+} from "./lensStart.ts";
 import type { ReviewBlock } from "./plan.ts";
 import { byCodePoint } from "./pyText.ts";
 import { vectorPosts, type VectorPost } from "./vectors.testkit.ts";
@@ -679,6 +685,19 @@ describe("lens_arm answers the state question", () => {
     });
     assert.strictEqual(plan.kind, "arm");
     if (plan.kind === "arm") assert.match(plan.notes.join(" "), /counts it as a person's/u);
+  });
+
+  it("a padded author is compared as the gate compares logins: neither T3's nor a person's (review r2)", () => {
+    const review = { ...basic, override_authors: ["owner"] };
+    const posts = [
+      post("code", A, "state: fine\nblocker: none\nmajor: x"),
+      overrideNow(A, " owner"),
+    ];
+    refusedWith(arm({ posts, poster: "owner", base: { review } }), "findings", /reported a major/u);
+    assert.isFalse(sameLogin(" owner", "owner"));
+    assert.isTrue(sameLogin("Owner", "owner"));
+    assert.isFalse(sameLogin("", ""));
+    assert.isFalse(sameLogin(undefined, "owner"));
   });
 
   it("a poster that is no GitHub login is refused: T3 cannot tell its own override from a person's", () => {
