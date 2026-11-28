@@ -81,7 +81,7 @@ const TRANSCRIPT_RUNS = 20;
  * (`rearm`). It reads only the active threads touched this long before the start: a prompt cache
  * lasts from its request, and no provider's lasts longer (Claude's longest is one hour).
  */
-export const HANDOFF_REARM_LOOKBACK = Duration.hours(1);
+const HANDOFF_REARM_LOOKBACK = Duration.hours(1);
 
 /** A handoff refused a slot asks again after this (or at the thread's next event). */
 export const HANDOFF_SLOT_RETRY = Duration.seconds(5);
