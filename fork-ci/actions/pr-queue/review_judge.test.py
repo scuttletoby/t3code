@@ -358,7 +358,7 @@ class Rounds(unittest.TestCase):
 # Every section of review.vectors.json, replayed whole: the TypeScript side (apps/server/src/reviewRules) runs the same
 # sections, and each side fails on a section or a vector field it does not run, so neither can skip one quietly.
 SECTIONS = {'about', 'config_path', 'override_prefix', 'globs', 'configs', 'cases', 'findings', 'scans', 'rounds',
-            'reads', 'linear', 'py_unicode', 'unicode', 'written'}
+            'reads', 'linear', 'py_unicode', 'unicode', 'written', 'round_configs'}
 FIELDS = {'written': {'name', 'lens', 'reviewer', 'head', 'body', 'comment', 'refused', 'expect'},
           'linear': {'name', 'fn', 'parts', 'expect', 'ms'},
           'unicode': {'name', 'body', 'findings', 'section', 'unassigned', 'refused'},
@@ -367,7 +367,8 @@ FIELDS = {'written': {'name', 'lens', 'reviewer', 'head', 'body', 'comment', 're
           'findings': {'name', 'group', 'body', 'findings', 'section'},
           'scans': {'name', 'posts', 'history', 'entries', 'not_lens'},
           'rounds': {'name', 'config', 'history', 'reports', 'decided', 'changes', 'override_authors', 'findings',
-                     'expect'}}
+                     'expect'},
+          'round_configs': {'name', 'rounds', 'reads'}}
 SCAN = lens.Review((), VECTORS['override_prefix'], 'OWNER', ('OWNER',), log=lambda *_: None)
 
 
@@ -523,6 +524,21 @@ class SharedVectors(unittest.TestCase):
                 if v['refused'] is None:   # a report T3 posts is one valid read of its lens at the head
                     self.assertEqual((got['reads'], got['again']), ({v['lens']: v['head']}, []))
 
+    def test_every_round_config(self):
+        """Does the gate take exactly the `review.rounds` values T3's reader takes (lensStartRun.test.ts runs these)?"""
+        self.assertGreaterEqual(len(VECTORS['round_configs']), 39)
+        for v in VECTORS['round_configs']:
+            with self.subTest(v['name']):
+                block = {**VECTORS['configs']['basic'], 'rounds': v['rounds']}
+                if v['reads']:
+                    r = rc.parse_review(block).rounds
+                    self.assertEqual(r, rc.Rounds(v['rounds']['approach_at'], v['rounds']['max'],
+                                                  v['rounds'].get('approach_lens')))
+                else:
+                    with self.assertRaises(config.ConfigError) as e:
+                        rc.parse_review(block)
+                    self.assertIn('rounds', str(e.exception))
+
     def test_every_round(self):
         self.assertGreaterEqual(len(VECTORS['rounds']), 28)
         for v in VECTORS['rounds']:
@@ -579,12 +595,14 @@ class ForkConfig(unittest.TestCase):
         return rj.judge(self.review, [('M', (path,))], FORK_CONFIG)
 
     def test_it_parses_in_enforce_with_the_owners_numbers_and_no_person_yet(self):
-        r = self.review   # #82 #99 #100 decided 2026-11-14; no override author while agents post as the owner (#78)
+        r = self.review   # #82 #99 #100 decided 2026-11-14, cap of 2 rounds 2026-11-16; no override author while agents
+        # post as the owner (#78)
         self.assertEqual((r.mode, r.findings, r.rounds.approach_at, r.rounds.max, r.warnings, r.override_authors),
-                         ('enforce', True, 3, 4, (), ()))
+                         ('enforce', True, None, 2, (), ()))   # no approach lens: a PR stuck after round 2 gets an audit
+        # outside the gate
         self.assertEqual(r.order, ())
         self.assertGreaterEqual(r.min_lenses.critical, r.min_lenses.normal + 1)   # #82: one extra review
-        self.assertEqual(r.rounds.approach_lens, 'approach')
+        self.assertEqual(r.rounds.approach_lens, 'approach')   # the audit's lens; the gate never requires it
         for x in r.lenses:
             with self.subTest(x.name):
                 self.assertTrue(os.path.isfile(os.path.join(ROOT, x.prompt)), x.prompt)

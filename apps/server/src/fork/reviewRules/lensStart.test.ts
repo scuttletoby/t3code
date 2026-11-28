@@ -163,7 +163,7 @@ function gatePasses(
       V.override_prefix,
     ).history;
     if (judgeRounds(review, history, {}, false, changeOf).approach)
-      required.add(lensKey(review.rounds.approach_lens));
+      required.add(lensKey(review.rounds.approach_lens!));
     // review_rounds: UNREAD (no full sha, a newer override) or a REPORT with no findings section fails the head.
     const failed = Object.entries(entries).some(([key, { at, sha, body }]) => {
       if (!review.findings || at < person || key.startsWith(NO_HEADER)) return false;
@@ -1709,5 +1709,16 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
     assert.match(long, /^lens\/[0-9a-f]{64}$/u);
     assert.notStrictEqual(lensRequestId(REPO, "\ud800", many), lensRequestId(REPO, "\ud801", many));
     assert.notStrictEqual(lensRequestId(REPO, "\ud800", many), lensRequestId(REPO, "�", many));
+  });
+});
+
+describe("lens_start: a round that requires the approach lens but names none", () => {
+  it("is refused, never read as no approach lens", () => {
+    // The type says a number has its lens; a block from elsewhere (an older reader, a cast) may not.
+    const bad = { ...basic, rounds: { approach_at: 1, max: 4 } } as unknown as ReviewBlock;
+    const plan = planLensStart(input({ review: bad }));
+    assert.deepStrictEqual(lensesOf(plan), []);
+    assert.lengthOf(plan.refused, 1);
+    assert.include(plan.refused[0]!.reason, "names no approach lens");
   });
 });

@@ -4,7 +4,7 @@
  */
 import { lensKey } from "./lensComment.ts";
 import { fold, readFindings, type FindingKind } from "./findings.ts";
-import type { ReviewBlock, ReviewPlan } from "./plan.ts";
+import { ReviewPlanError, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { byCodePoint, digitValue, repr, split, stripChars } from "./pyText.ts";
 
 const ROUND_RE = /^r(\p{Nd}{1,9})$/u;
@@ -46,7 +46,7 @@ function reviewRound(
 
 export interface Rounds {
   readonly round: number;
-  /** The approach lens is required (round >= rounds.approach_at and no person decided). */
+  /** The approach lens is required (round >= rounds.approach_at, not null, and no person decided). */
   readonly approach: boolean;
   /** round > rounds.max and no person decided. */
   readonly overCap: boolean;
@@ -88,7 +88,10 @@ export function judgeRounds(
   if (overCap) {
     problems.push(
       `review round ${n} is past the cap of ${cap} rounds (issue #100): no more rounds; a person decides: close the ` +
-        `pull request, or ${way}. A person's override alone is enough, also for a required approach lens that never posted`,
+        `pull request, or ${way}. A person's override alone is enough` +
+        (review.rounds.approach_at === null
+          ? ""
+          : ", also for a required approach lens that never posted"),
     );
   }
   const found: Array<[string, FindingKind, string]> = [];
@@ -125,18 +128,32 @@ export function judgeRounds(
   }
   return {
     round: n,
-    approach: n >= review.rounds.approach_at && !decided,
+    approach: review.rounds.approach_at !== null && n >= review.rounds.approach_at && !decided,
     overCap,
     findings: found,
     problems,
   };
 }
 
+/**
+ * The approach lens of a round that requires it. A block whose approach_at is a number but that names no lens (one
+ * the type does not allow, from an older reader or a cast) throws ReviewPlanError: never read as no approach lens.
+ */
+function approachLensOf(review: ReviewBlock): string {
+  const { approach_at: at, approach_lens: name } = review.rounds;
+  if (typeof name !== "string") {
+    throw new ReviewPlanError({
+      reason: `rounds.approach_at is ${at}, but the config names no approach lens (rounds.approach_lens)`,
+    });
+  }
+  return name;
+}
+
 /** One line for the check summary. */
 export function roundsText(review: ReviewBlock, rounds: Rounds): string {
   let said = `round ${rounds.round} of ${review.rounds.max}`;
   if (rounds.approach) {
-    said += `, approach lens ${review.rounds.approach_lens} required from round ${review.rounds.approach_at}`;
+    said += `, approach lens ${approachLensOf(review)} required from round ${review.rounds.approach_at}`;
   }
   if (!review.findings) said += "; findings are not judged (findings: false)";
   return (
@@ -154,6 +171,6 @@ export function requiredLenses(
   const required = new Map<string, string>();
   const add = (name: string) => required.has(lensKey(name)) || required.set(lensKey(name), name);
   plan.lenses.forEach(add);
-  if (rounds.approach) add(review.rounds.approach_lens);
+  if (rounds.approach) add(approachLensOf(review));
   return required;
 }

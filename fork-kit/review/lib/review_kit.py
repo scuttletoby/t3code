@@ -311,8 +311,9 @@ def plan(root, settings, cfg, note, changes):
                f'{settings["state_question"].strip()}')
     rounds = f'lens rounds: at most {settings["lens_rounds"]}; after that the orchestrator checks each fix diff itself'
     if review is not None:
-        rounds += (f'; the gate caps rounds at {review.rounds.max} and asks for the lens '
-                   f'{review.rounds.approach_lens!r} from round {review.rounds.approach_at}')
+        rounds += f'; the gate caps rounds at {review.rounds.max} and asks for ' + (
+            'no approach lens' if review.rounds.approach_at is None else
+            f'the lens {review.rounds.approach_lens!r} from round {review.rounds.approach_at}')
         if settings['lens_rounds'] > review.rounds.max:
             out.append(f'note: lens_rounds {settings["lens_rounds"]} is above the gate\'s rounds.max '
                        f'{review.rounds.max}: the gate fails the head first')
