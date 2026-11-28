@@ -4645,6 +4645,40 @@ test("batched reads give each path its own text at each commit, as one-file read
   });
 });
 
+test("a tree record the batch cannot read fails the listing, so its path is read alone, not lost", () => {
+  withReadRepo(({ dir, revs, expected }) => {
+    // A git that prints b.ts's record in \`ls-tree -r\` with a space for its tab.
+    const bin = `${dir}-bin`;
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "git"),
+      `#!${process.execPath}
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const r = spawnSync(${JSON.stringify(realGit)}, args, { stdio: ["inherit", "pipe", "inherit"] });
+let out = r.stdout;
+if (args.includes("ls-tree") && args.includes("-r") && !args.includes("--name-only"))
+  out = Buffer.from(out.toString("latin1").replace(/\\tb\\.ts\\0/g, " b.ts\\0"), "latin1");
+process.stdout.write(out);
+process.exitCode = r.status ?? 1;
+`,
+      { mode: 0o755 },
+    );
+    try {
+      const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+      const got = probeReads(
+        dir,
+        { revs, files: QUERIES, prefetch: { revs, files: QUERIES } },
+        env,
+      );
+      assert.deepEqual(got.texts, expected);
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  });
+});
+
 test("in a partial clone the batch takes only blobs already here; others are fetched when read", () => {
   withReadRepo(({ dir, git, revs, expected }) => {
     git("config", "uploadpack.allowFilter", "true");

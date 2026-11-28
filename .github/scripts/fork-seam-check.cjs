@@ -46,8 +46,11 @@ function treeAt(rev) {
       const out = git(["ls-tree", "-r", "-z", "--full-tree", rev], { stdio: "pipe" });
       tree = new Map();
       for (const record of out.split("\0")) {
+        if (record === "") continue;
         const match = record.match(/^\d+ (\w+) ([0-9a-f]+)\t(.+)$/s);
-        if (match) tree.set(match[3], { type: match[1], id: match[2] });
+        // A record it cannot read would hide a path: the whole listing counts as failed.
+        if (!match) throw new Error(`unreadable ls-tree record in ${rev}`);
+        tree.set(match[3], { type: match[1], id: match[2] });
       }
     } catch {
       tree = null;
@@ -68,6 +71,7 @@ function pathsAt(rev) {
  * In a partial clone (CI fetches blob:none), the blobs known to be here: the index's, which the
  * checkout fetched. Any other blob a batch asked for would be fetched one by one, also the ones no
  * check reads, so those are read alone, only when asked for, as before. Undefined: every blob is here.
+ * A sparse checkout's skip-worktree blobs are in the index but not fetched: speed only; CI is not sparse.
  */
 function localBlobs() {
   if (reads.local === undefined) {
