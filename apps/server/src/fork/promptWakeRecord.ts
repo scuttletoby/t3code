@@ -38,7 +38,7 @@ const CANCEL_TRIES = 5;
 const CANCEL_IDS = 50;
 
 /** Warns once per key until that key is fine again: a read failing every tick says so once. */
-export const makeQuietWarnings = () => {
+const makeQuietWarnings = () => {
   const failing = new Set<string>();
   return {
     warn: (key: string, message: string, fields: Record<string, unknown>) =>
