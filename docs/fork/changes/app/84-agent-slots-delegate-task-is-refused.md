@@ -1,4 +1,4 @@
-- Change: Agent slots: `delegate_task` is refused above a number of running agents per machine or account, or below a memory floor; each agent kind's memory cost is learned from its last 20 runs (never below the rule's start cost).
+- Change: Agent slots: `delegate_task` is refused above a number of running agents per machine or account, or below a memory floor; each agent kind's memory cost is learned from its last 20 runs (below the rule's start cost only after 10 runs, never under half of it).
 - Why: Too many agents at once can overload a small machine.
 - Setting: `server.agentSlots`
 - Default: on: capacity rule decides
