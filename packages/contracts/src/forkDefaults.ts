@@ -313,6 +313,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#134",
   },
   {
+    scope: "projectOverride",
+    key: "accountOrder",
+    default: undefined,
+    off: true,
+    reason: "A project without its own account order uses the server's.",
+    decidedIn: "#881",
+  },
+  {
     scope: "client",
     key: "calmSidebarEnabled",
     default: false,
