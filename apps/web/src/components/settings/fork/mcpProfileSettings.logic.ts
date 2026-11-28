@@ -8,6 +8,7 @@ import {
   MCP_BUILTIN_TOOLS_NONE,
   MCP_BUILT_IN_PROFILES,
   MCP_SUBAGENT_INHERIT,
+  MCP_T3_NARROW_GROUPS,
   MCP_T3_TOOL_GROUPS,
   MCP_T3_UNGROUPED_TOOLS,
   MCP_THREAD_PROFILES_MAX,
@@ -46,6 +47,26 @@ export const MCP_ALWAYS_KEPT_NOTE = `${MCP_T3_UNGROUPED_TOOLS.map((tool) => `\`$
  */
 export const MCP_NOT_A_SANDBOX_NOTE =
   "Profiles are not a sandbox: only requests that come from a thread are filtered. A request with no thread (an OAuth client, the `t3 thread` CLI, a script run from a shell with the owner's access) gets every T3 tool.";
+
+/** What each narrow group's tools do, for its hint. */
+const NARROW_GROUP_DOES: Readonly<Partial<Record<McpT3ToolGroup, string>>> = {
+  read: "reading only",
+  start: "starting threads",
+  message: "writing to threads",
+};
+
+/** The hint beside a narrow group's box: the whole groups it is part of. `null` for a whole group. */
+export function mcpT3GroupHint(group: McpT3ToolGroup): string | null {
+  const wholes = MCP_T3_NARROW_GROUPS[group];
+  if (wholes === undefined) return null;
+  const list =
+    wholes.length === 1 ? wholes[0]! : `${wholes.slice(0, -1).join(", ")} and ${wholes.at(-1)!}`;
+  return `part of ${list}: ${NARROW_GROUP_DOES[group] ?? "some of their tools"}`;
+}
+
+/** Under the T3 tool groups: the narrow groups are parts of whole groups, not more tools. */
+export const MCP_NARROW_GROUPS_NOTE =
+  "read, start and message are parts of the whole groups named beside them, not more tools: a profile with those whole groups keeps them already.";
 
 export const MCP_PICK_APPLIES_NOTE = "A change applies from the next message.";
 
