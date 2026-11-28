@@ -12,6 +12,7 @@ import type {
 } from "@t3tools/contracts/threadPullRequest";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { lazy, Suspense, useState } from "react";
+import { ForkEnvironmentFilePanel, isForkEnvironmentFile } from "./forkEnvironmentFilePanel"; // Fork
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import { ThreadSubagentsPanel } from "./ThreadSubagentsPanel";
@@ -217,6 +218,7 @@ function FilePanel(
   if (shown && workspaceMutationId !== props.workspaceMutationId) {
     setWorkspaceMutationId(props.workspaceMutationId);
   }
+  if (isForkEnvironmentFile(surface)) return <ForkEnvironmentFilePanel surface={surface} />; // Fork
   return (
     <FilePreviewPanel
       environmentId={props.environmentId}
