@@ -1,7 +1,7 @@
 /**
  * Fork (dynamic slots D8): the free/v1 answer reader (fork-kit/common/FREE.md) in TypeScript, for the slot
  * gate's ask of the host kit (`KitFacts.ts`). It judges an answer as `free_contract.judge` does
- * (fork-kit/common/free_contract.py), and passes the same cases (fork-kit/common/free-fixtures.json).
+ * (fork-kit/common/free_contract.py), and passes the same cases (packages/shared/src/capacity/free-fixtures.json).
  */
 
 export const FREE_EXIT = 0;

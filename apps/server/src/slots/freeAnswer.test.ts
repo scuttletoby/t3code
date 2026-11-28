@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - reads the shared fixtures file of the kit.
 /**
  * Fork (dynamic slots D8): does the TypeScript free/v1 reader give every answer the same verdict as the
- * kit's Python reader? Both run fork-kit/common/free-fixtures.json (free_contract.test.py runs the
+ * kit's Python reader? Both run packages/shared/src/capacity/free-fixtures.json (free_contract.test.py runs the
  * Python side), so a case added there is checked here too.
  */
 import * as NodeFS from "node:fs";
@@ -21,7 +21,7 @@ interface FreeCase {
 
 const fixtures = JSON.parse(
   NodeFS.readFileSync(
-    new URL("../../../../fork-kit/common/free-fixtures.json", import.meta.url),
+    new URL("../../../../packages/shared/src/capacity/free-fixtures.json", import.meta.url),
     "utf8",
   ),
 ) as { readonly now: string; readonly cases: ReadonlyArray<FreeCase> };
