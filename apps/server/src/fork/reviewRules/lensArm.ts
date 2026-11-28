@@ -1,7 +1,7 @@
 /**
  * Fork: `lens_arm` as pure logic (review rules T5, part 1): arm a head only if the gate would pass it after T3's own
- * override, which counts as no person's (issue #78). A `why` citing a quick check needs it to read this head, say
- * `nit-only: yes` and report no blocker or major. Not here: the tool, the post, auto-merge, the check wait.
+ * override, which is never a person's. Any report of this head whose `nit-only:` line is not a bare `yes` refuses,
+ * cited or not; a cited quick check must be the newest, of this head, with no blocker or major.
  */
 import type { EffectiveReviewRules } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
