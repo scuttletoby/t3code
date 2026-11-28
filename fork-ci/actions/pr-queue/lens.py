@@ -173,6 +173,28 @@ def unicode_check(text):
         raise UnicodeDrift([f'U+{cp:04X}' for cp in sorted(drift)])
 
 
+def py_repr(text):
+    """repr(text) as the gate's Python (PY_UNICODE) writes it, on any Python, as T3's pyText.repr does. Python's repr
+    escapes what is not printable in the runner's own Unicode, so a symbol only a newer Unicode assigns (U+1FAE9 in
+    Unicode 16) would show as itself there and as `\\U0001fae9` on the gate's Python: the same head would get another
+    reason. A code point PY_UNICODE does not assign is escaped; one only PY_UNICODE assigns is refused (UnicodeDrift),
+    since this Python cannot tell whether the gate's prints it. Code points both assign print alike (none changed
+    printability from Unicode 13 to 16)."""
+    out = repr(text)
+    if UNIDATA == PY_UNICODE or not _PAST_SAFE.search(text):
+        return out
+    unicode_check(text)
+    starts, ends = py_assigned()
+
+    def shown(ch):
+        cp = ord(ch)
+        i = bisect.bisect_right(starts, cp) - 1
+        if cp < 0x370 or (i >= 0 and cp <= ends[i]):
+            return ch
+        return f'\\u{cp:04x}' if cp < 0x10000 else f'\\U{cp:08x}'
+    return ''.join(map(shown, out))
+
+
 def fold_text(text):
     """review_judge.fold, line by line: the text as GitHub renders it, for the lens marker, the look-alike check and the
     queue's own text (settled). A line end an HTML reference writes (`&#10;`, `&#13;`, `&#x2028;`) reads as a space,
@@ -612,7 +634,7 @@ class Review:
         if problem is None and lens_header(body) != lens_header(body, narrow=True):
             first = next((line for line in body.splitlines() if line.strip()), '')
             return (f'its first line reads as a different lens header, or as one and as none, depending on how its HTML '
-                    f'tags and links are read; starts with {first.strip()[:60]!r}')
+                    f'tags and links are read; starts with {py_repr(first.strip()[:60])}')
         return problem
 
     def lookalike_problem(self, body):
@@ -629,7 +651,7 @@ class Review:
                 and not (_marked(folded) and self.looks_problem({'body': folded})):
             return None
         first = next((line for line in body.splitlines() if line.strip()), '')
-        return f'{LOOKALIKE}, starts with {first.strip()[:60]!r}'
+        return f'{LOOKALIKE}, starts with {py_repr(first.strip()[:60])}'
 
     def read_problem(self, body, narrow=False):
         """lens_problem's rules with one way of reading tags and links (clean_inline)."""
@@ -637,7 +659,7 @@ class Review:
             return norm_line(line, narrow)
         lines = body.splitlines()
         first = next((line for line in lines if line.strip()), '')
-        normed, start = [norm(line) for line in lines], f'starts with {first.strip()[:60]!r}'
+        normed, start = [norm(line) for line in lines], f'starts with {py_repr(first.strip()[:60])}'
         at = next((i for i, line in enumerate(lines) if line.strip()), 0)
         # a header line, or (after the first line) a line starting with a lens field in a form FIELD_START_RE reads and
         # a sha in any form (a second lens's loosely written read behind a valid header). Only at the line start:
