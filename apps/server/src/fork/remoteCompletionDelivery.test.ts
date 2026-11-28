@@ -3,6 +3,7 @@
  * real orchestrator and follower on one SQLite database (rebuilt on it for a restart); the machine
  * there is faked at the link. Upstream's follower is the reconcile, its delivery the dedupe.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
@@ -273,7 +274,10 @@ const makeParentServer = (database: Context.Context<SqlClient.SqlClient>, there:
     const layerDatabase = Layer.succeedContext(database);
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+      ProjectionStore.layer.pipe(
+        Layer.provide(layerDatabase),
+        Layer.provide(NodeCrypto.layerDigest),
+      ),
       ProviderReplayHarness.layerWithRegistry(
         { name: "remote-completion-delivery" },
         ProviderAdapterRegistry.layerFromAdapters([adapter]),

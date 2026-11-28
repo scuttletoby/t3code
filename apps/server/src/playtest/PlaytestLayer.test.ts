@@ -2,6 +2,7 @@
  * Fork (playtest): what the worker takes from thread events, and its end notice on the real
  * thread path (orchestrator and event sink over an in-memory database).
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
@@ -96,7 +97,10 @@ const layerThreads = ThreadManagementService.layer.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+      ProjectionStore.layer.pipe(
+        Layer.provide(layerDatabase),
+        Layer.provide(NodeCrypto.layerDigest),
+      ),
       EventStore.layer.pipe(Layer.provide(layerDatabase)),
       EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
       ProviderReplayHarness.layerWithRegistry(

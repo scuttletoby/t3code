@@ -4,6 +4,7 @@
  * every run status, so drift turns a test red; the reader path and the one read transaction run over
  * a file database.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -66,7 +67,7 @@ const layerThreads = Layer.effect(
 
 const layerSql = ActiveRunShells.layer.pipe(
   Layer.provideMerge(layerThreads),
-  Layer.provideMerge(ProjectionStore.layer),
+  Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );
 
@@ -426,7 +427,7 @@ describe("ActiveRunShells.read over a file database", () => {
       const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-active-runs-" });
       const layerFile = ActiveRunShells.layer.pipe(
         Layer.provideMerge(layerThreads),
-        Layer.provideMerge(ProjectionStore.layer),
+        Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
         Layer.provideMerge(SqlitePersistence.layerFromPath(path.join(directory, "state.sqlite"))),
         Layer.provide(NodeServices.layer),
       );
@@ -510,7 +511,7 @@ describe("ActiveRunShells.read over a file database", () => {
       );
       const layerFile = ActiveRunShells.layer.pipe(
         Layer.provideMerge(threadsBetween),
-        Layer.provideMerge(ProjectionStore.layer),
+        Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
         Layer.provideMerge(SqlitePersistence.layerFromPath(file)),
         Layer.provide(NodeServices.layer),
       );
