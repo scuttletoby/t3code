@@ -13,20 +13,48 @@ import {
 import type { IssueTrackerApi } from "@t3tools/source-control-core/server/IssueTracker";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import { afterAll } from "vite-plus/test";
+import { afterAll, beforeEach } from "vite-plus/test";
 
 import * as IssueService from "../issue/IssueService.ts";
 import * as IssueTrackerRegistry from "../issue/IssueTrackerRegistry.ts";
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
-import { applyIssuesConfig, readIssuesConfig } from "./issueRepos.ts";
+import {
+  __testing,
+  applyIssuesConfig,
+  failWhenFileHidHost,
+  readIssuesConfig,
+  unreadableFileFailure,
+} from "./issueRepos.ts";
 
 const roots: string[] = [];
 afterAll(() =>
   Promise.all(roots.map((root) => NodeFSP.rm(root, { recursive: true, force: true }))),
 );
+// What a read remembers (what was logged, which file was unreadable) starts empty in each test,
+// as after a server restart.
+beforeEach(() => __testing.clear());
+
+/** Rewrites the file in a workspace from `workspace`, as a person editing it would. */
+const rewrite = (root: string, text: string) =>
+  Effect.promise(() => NodeFSP.writeFile(NodePath.join(root, ".t3code", "issues.json"), text));
+
+/** The warnings the server's logger receives while `effect` runs, about the file. */
+const fileWarnings = <A, E, R>(effect: (count: () => number) => Effect.Effect<A, E, R>) => {
+  const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+  const serverLogger = Logger.layer(
+    [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+    { mergeWithExisting: false },
+  );
+  const count = () =>
+    logs.filter(
+      (log) => log.level === "Warn" && JSON.stringify(log.message).includes("issues.json"),
+    ).length;
+  return effect(count).pipe(Effect.provide(serverLogger));
+};
 
 /** A workspace root holding `.t3code/issues.json` with `text`, or no file when `text` is null. */
 const workspace = (text: string | null) =>
@@ -48,51 +76,66 @@ const STANDALONE = new Set(["linear"]);
 // Which repositories does a project list for each state of its file?
 describe("applyIssuesConfig", () => {
   const guessed = [LINEAR, UPSTREAM, OWN];
+  const named = (repositories: ReadonlyArray<string> | undefined) =>
+    ({ kind: "named", repositories, version: "v" }) as const;
 
   it("keeps upstream's guess without a file, or a file without repositories", () => {
-    expect(applyIssuesConfig(guessed, STANDALONE, { kind: "absent" })).toEqual(guessed);
-    expect(
-      applyIssuesConfig(guessed, STANDALONE, { kind: "named", repositories: undefined }),
-    ).toEqual(guessed);
+    expect(applyIssuesConfig(guessed, STANDALONE, { kind: "absent" })).toEqual({
+      bindings: guessed,
+      ignored: [],
+    });
+    expect(applyIssuesConfig(guessed, STANDALONE, named(undefined))).toEqual({
+      bindings: guessed,
+      ignored: [],
+    });
   });
 
   it("lists only the named repositories, so a fork's upstream drops out", () => {
-    expect(
-      applyIssuesConfig(guessed, STANDALONE, { kind: "named", repositories: ["Me/Web"] }),
-    ).toEqual([LINEAR, OWN]);
+    expect(applyIssuesConfig(guessed, STANDALONE, named(["Me/Web"]))).toEqual({
+      bindings: [LINEAR, OWN],
+      ignored: [],
+    });
   });
 
-  it("serves a named repository git did not guess on the guessed host", () => {
+  // The file comes with any clone or branch, so a name it adds must never
+  // become a repository T3 writes to. It narrows the guess only.
+  it("ignores a named repository git did not guess, so the file cannot add one", () => {
     expect(
-      applyIssuesConfig(guessed, STANDALONE, {
-        kind: "named",
-        repositories: ["me/web", "me/docs", "me/docs"],
-      }),
-    ).toEqual([LINEAR, OWN, { ...UPSTREAM, scope: "me/docs" }]);
+      applyIssuesConfig(guessed, STANDALONE, named(["me/web", "victim/private", "Victim/Private"])),
+    ).toEqual({ bindings: [LINEAR, OWN], ignored: ["victim/private"] });
   });
 
   it("lists no git-host repository for an empty list, or with nothing guessed to serve it", () => {
-    expect(applyIssuesConfig(guessed, STANDALONE, { kind: "named", repositories: [] })).toEqual([
-      LINEAR,
-    ]);
-    expect(
-      applyIssuesConfig([LINEAR], STANDALONE, { kind: "named", repositories: ["me/web"] }),
-    ).toEqual([LINEAR]);
+    expect(applyIssuesConfig(guessed, STANDALONE, named([]))).toEqual({
+      bindings: [LINEAR],
+      ignored: [],
+    });
+    expect(applyIssuesConfig([LINEAR], STANDALONE, named(["me/web"]))).toEqual({
+      bindings: [LINEAR],
+      ignored: ["me/web"],
+    });
   });
 
   it("fails closed on an unreadable file: no git-host repository, the standalone tracker kept", () => {
-    expect(applyIssuesConfig(guessed, STANDALONE, { kind: "unreadable", detail: "x" })).toEqual([
-      LINEAR,
-    ]);
+    expect(
+      applyIssuesConfig(guessed, STANDALONE, { kind: "unreadable", detail: "x", version: "v" }),
+    ).toEqual({ bindings: [LINEAR], ignored: [] });
   });
 });
 
 // Does the server read the file as a person writes it, and tell a missing file from a broken one?
 describe("readIssuesConfig", () => {
-  it.effect("reads the named repositories", () =>
+  it.effect("reads the named repositories, with a version that follows the content", () =>
     Effect.gen(function* () {
       const root = yield* workspace('{ "repositories": ["me/web"] }');
-      expect(yield* readIssuesConfig(root)).toEqual({ kind: "named", repositories: ["me/web"] });
+      const first = yield* readIssuesConfig(root);
+      expect(first).toMatchObject({ kind: "named", repositories: ["me/web"] });
+      expect(yield* readIssuesConfig(root)).toEqual(first);
+      const other = yield* readIssuesConfig(yield* workspace('{ "repositories": ["me/app"] }'));
+      expect(other).toMatchObject({ kind: "named" });
+      expect((other as { version: string }).version).not.toBe(
+        (first as { version: string }).version,
+      );
     }),
   );
 
@@ -108,7 +151,7 @@ describe("readIssuesConfig", () => {
   it.effect("ignores keys it does not know, so a newer file still reads", () =>
     Effect.gen(function* () {
       const root = yield* workspace('{ "repositories": [], "later": true }');
-      expect(yield* readIssuesConfig(root)).toEqual({ kind: "named", repositories: [] });
+      expect(yield* readIssuesConfig(root)).toMatchObject({ kind: "named", repositories: [] });
     }),
   );
 
@@ -118,6 +161,9 @@ describe("readIssuesConfig", () => {
         "{ nope",
         '{ "repositories": ["me web"] }',
         '{ "repositories": "me/web" }',
+        // A file caught half-written.
+        '{ "repositories": ["me/w',
+        "",
       ]) {
         expect((yield* readIssuesConfig(yield* workspace(text))).kind, text).toBe("unreadable");
       }
@@ -131,13 +177,13 @@ describe("readIssuesConfig", () => {
 });
 
 // Through the seam in IssueService.ts: does a fork checkout that names its own repository stop
-// listing and writing to its upstream, while still reading an upstream link (fork issue 830)?
+// listing and writing to its upstream, while still reading an upstream link ?
 describe("IssueService with .t3code/issues.json", () => {
   const GITHUB = IssueTrackerKind.make("github");
 
-  const forkProject = (workspaceRoot: string): OrchestrationProjectShell => ({
-    id: "fork" as ProjectId,
-    title: "fork",
+  const forkProject = (workspaceRoot: string, id = "fork"): OrchestrationProjectShell => ({
+    id: id as ProjectId,
+    title: id,
     workspaceRoot,
     repositoryIdentity: {
       canonicalKey: "github.com/acme/web",
@@ -225,8 +271,8 @@ describe("IssueService with .t3code/issues.json", () => {
     );
   };
 
-  const comment = (scope: string) => ({
-    projectId: "fork" as ProjectId,
+  const comment = (scope: string, projectId = "fork") => ({
+    projectId: projectId as ProjectId,
     tracker: GITHUB,
     host: "github.com",
     scope,
@@ -258,5 +304,116 @@ describe("IssueService with .t3code/issues.json", () => {
       yield* issues.comment(comment("acme/web"));
       expect(writes).toEqual(["acme/web"]);
     }),
+  );
+
+  // A file naming a repository no git remote names gave the project
+  // write access there. Now the name is ignored: never listed, and a link there opens read-only,
+  // as any repository on the host does.
+  it.effect("neither lists nor writes a repository the file names but git does not", () =>
+    Effect.gen(function* () {
+      const writes: string[] = [];
+      const root = yield* workspace('{ "repositories": ["me/web", "victim/private"] }');
+      const issues = yield* service([forkProject(root)], writes);
+      const listed = yield* issues.list({ state: "open" });
+      expect(listed.scopes?.map((scope) => scope.scope)).toEqual(["me/web"]);
+      expect(listed.entries.map((entry) => entry.scope)).toEqual(["me/web"]);
+      const refused = yield* Effect.flip(issues.comment(comment("victim/private")));
+      expect(refused).toMatchObject({ _tag: "IssueOperationError", reason: "read-only" });
+      expect(writes).toEqual([]);
+    }),
+  );
+
+  // One typo must not fill the server log.
+  it.effect("warns once per version of a broken file, and again when it breaks anew", () =>
+    fileWarnings((warnings) =>
+      Effect.gen(function* () {
+        const root = yield* workspace("{ nope");
+        const issues = yield* service([forkProject(root)], []);
+        for (let i = 0; i < 3; i++) yield* issues.list({ state: "open" });
+        expect(warnings()).toBe(1);
+        // Run again after an edit that is still broken: one more.
+        yield* rewrite(root, '{ "repositories": ["me web"] }');
+        yield* issues.list({ state: "open" });
+        yield* issues.list({ state: "open" });
+        expect(warnings()).toBe(2);
+        // Fixed: quiet. Broken again, as it first was: logged again.
+        yield* rewrite(root, '{ "repositories": ["me/web"] }');
+        yield* issues.list({ state: "open" });
+        expect(warnings()).toBe(2);
+        yield* rewrite(root, "{ nope");
+        yield* issues.list({ state: "open" });
+        yield* issues.list({ state: "open" });
+        expect(warnings()).toBe(3);
+      }),
+    ),
+  );
+
+  it.effect("warns once about a name it ignores, not on every request", () =>
+    fileWarnings((warnings) =>
+      Effect.gen(function* () {
+        const root = yield* workspace('{ "repositories": ["me/web", "victim/private"] }');
+        const issues = yield* service([forkProject(root)], []);
+        for (let i = 0; i < 3; i++) yield* issues.list({ state: "open" });
+        expect(warnings()).toBe(1);
+        yield* rewrite(root, '{ "repositories": ["me/web"] }');
+        yield* issues.list({ state: "open" });
+        expect(warnings()).toBe(1);
+      }),
+    ),
+  );
+
+  // While the file is broken, the reason a link fails is the file, not "no project is on the
+  // host". What the seam lines announced in .github/fork-seams.json will return:
+  it.effect("names the broken file as the reason the project serves none of its git host", () =>
+    Effect.gen(function* () {
+      const root = yield* workspace("{ nope");
+      const project = forkProject(root);
+      const issues = yield* service([project], []);
+      const listed = yield* issues.list({ state: "open" });
+      expect(listed.entries).toEqual([]);
+      const reason = unreadableFileFailure(project.id, "GitHub.com");
+      expect(reason).toMatchObject({ _tag: "IssueOperationError", operation: "issuesConfig" });
+      expect(reason?.detail).toContain('"fork"');
+      expect(reason?.detail).toContain(".t3code/issues.json");
+      expect(unreadableFileFailure(project.id)).not.toBeNull();
+      // Only the git host the file hid, and only for this project.
+      expect(unreadableFileFailure(project.id, "linear.app")).toBeNull();
+      expect(unreadableFileFailure("other" as ProjectId, "github.com")).toBeNull();
+      const there = { listShells: () => Effect.succeed([project]) };
+      const hid = yield* Effect.flip(failWhenFileHidHost("github.com", there));
+      expect(hid.detail).toBe(reason?.detail);
+      // A project deleted since its last read is not named.
+      yield* failWhenFileHidHost("github.com", { listShells: () => Effect.succeed([]) });
+      // Fixed: the reason is gone at the next read.
+      yield* rewrite(root, '{ "repositories": ["me/web"] }');
+      yield* issues.list({ state: "open" });
+      expect(unreadableFileFailure(project.id, "github.com")).toBeNull();
+      yield* failWhenFileHidHost("github.com", there);
+    }),
+  );
+
+  // The rule is per project. A project with the file never lists or
+  // writes upstream; a second project on the same repository without it (a clone, an older
+  // branch) keeps upstream's guess, upstream included, from that project only.
+  it.effect(
+    "decides per project: a project without the file keeps upstream, the other does not",
+    () =>
+      Effect.gen(function* () {
+        const writes: string[] = [];
+        const named = forkProject(yield* workspace('{ "repositories": ["me/web"] }'), "named");
+        const plain = forkProject(yield* workspace(null), "plain");
+        const issues = yield* service([named, plain], writes);
+        const ofNamed = yield* issues.list({ state: "open", projectId: named.id });
+        expect(ofNamed.entries.map((entry) => entry.scope)).toEqual(["me/web"]);
+        const all = yield* issues.list({ state: "open" });
+        expect(
+          all.entries.filter((entry) => entry.scope === "acme/web").map((entry) => entry.projectId),
+        ).toEqual([plain.id]);
+        const refused = yield* Effect.flip(issues.comment(comment("acme/web", named.id)));
+        expect(refused).toMatchObject({ _tag: "IssueOperationError", reason: "read-only" });
+        yield* issues.comment(comment("acme/web", plain.id));
+        yield* issues.comment(comment("me/web", named.id));
+        expect(writes).toEqual(["acme/web", "me/web"]);
+      }),
   );
 });
