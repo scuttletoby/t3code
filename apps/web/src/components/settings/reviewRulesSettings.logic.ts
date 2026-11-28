@@ -7,6 +7,7 @@ import {
   type ReviewMinors,
   type ReviewRules,
   type ReviewRunner,
+  type ReviewWeight,
   effectiveReviewRules,
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
@@ -42,6 +43,7 @@ export function reviewRulesSummary(value: ReviewRules | null | undefined): strin
 const FIELD_LABELS: Readonly<Record<string, string>> = {
   runner: "Lens runner",
   lensRunners: "Lens runners",
+  weightRunners: "Runners by weight",
   stateQuestion: "State question",
   minors: "Small findings",
   configPath: "Repository config",
@@ -65,6 +67,8 @@ const MINORS_LABELS: Readonly<Record<ReviewMinors, string>> = {
   issue: "Filed as one follow-up issue",
   free: "No rule",
 };
+
+const REVIEW_WEIGHTS: ReadonlyArray<ReviewWeight> = ["critical", "normal", "light"];
 
 function formatReviewRunner(runner: ReviewRunner): string {
   return `${runner.driver} · ${runner.model} · ${runner.effort} effort`;
@@ -106,6 +110,19 @@ export function effectiveReviewRulesRows(
       value: formatReviewRunner(effective.lensRunners[name]!),
       fromPreset: !Object.hasOwn(ownLenses, name),
     })),
+    ...REVIEW_WEIGHTS.flatMap((weight) => {
+      const runner = effective.weightRunners[weight];
+      return runner === undefined
+        ? []
+        : [
+            {
+              key: `weightRunners.${weight}`,
+              label: `Runner for every lens of a ${weight} change`,
+              value: formatReviewRunner(runner),
+              fromPreset: !Object.hasOwn(value.weightRunners ?? {}, weight),
+            },
+          ];
+    }),
     {
       key: "stateQuestion",
       label: "State question",
