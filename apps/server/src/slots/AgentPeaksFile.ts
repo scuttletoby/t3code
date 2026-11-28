@@ -30,10 +30,9 @@ export class AgentPeaksFile extends Context.Service<
     /** The peaks kept on disk for `rule`'s agent kinds; none when there is no file to read. */
     readonly load: (rule: CapacityRule) => Effect.Effect<AgentPeaks>;
     /**
-     * Keeps `peaks` on disk (written atomically). The file is read again first: a newer server's
-     * file is left as it is, from then on. Nothing is written after `load` could not read the file
-     * or found a newer one. `false`: the read or write failed (logged, never raised), so the caller
-     * tries again later; `true`: written, or left alone on purpose.
+     * Keeps `peaks` on disk (atomically), never over a file `load` or this read-again could not
+     * read or found newer: that one is left alone from then on (logged once). `false`: the write
+     * failed (logged, never raised), so the caller tries again later; `true`: written or left alone.
      */
     readonly save: (peaks: AgentPeaks) => Effect.Effect<boolean>;
   }
@@ -58,6 +57,19 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  /** The file could not be read: it is left as it is from now on, and learned costs stay in memory. */
+  const unreadable = (cause: unknown, costs = "") =>
+    Effect.sync(() => {
+      leftAlone = true;
+    }).pipe(
+      Effect.andThen(
+        Effect.logWarning(
+          `agent slots: the learned agent costs could not be read; ${costs}the file is left as it is`,
+          { filePath, cause },
+        ),
+      ),
+    );
+
   const load = Effect.fn("AgentPeaksFile.load")(
     function* (rule: CapacityRule) {
       if (!(yield* fs.exists(filePath))) return {};
@@ -67,28 +79,22 @@ const make = Effect.gen(function* () {
     },
     // A file that could not be read (EACCES, EIO) may hold runs this server never saw: not written.
     Effect.catchCause((cause) =>
-      Effect.sync(() => {
-        leftAlone = true;
-      }).pipe(
-        Effect.andThen(
-          Effect.logWarning(
-            "agent slots: the learned agent costs could not be read; start costs, and the file is left as it is",
-            { filePath, cause },
-          ),
-        ),
-        Effect.as<AgentPeaks>({}),
-      ),
+      unreadable(cause, "start costs, and ").pipe(Effect.as<AgentPeaks>({})),
     ),
   );
 
   const save = Effect.fn("AgentPeaksFile.save")(
     function* (peaks: AgentPeaks) {
       if (leftAlone) return true;
-      // A newer server may have written the file since `load`, or since the last write.
-      if (
-        (yield* fs.exists(filePath)) &&
-        isNewerAgentPeaksFile(yield* fs.readFileString(filePath))
-      ) {
+      // A newer server may have written the file since `load`, or since the last write. A file that
+      // can no longer be read (mode changed, EIO) is left as at `load`: memory only, logged once.
+      const newer = yield* fs.exists(filePath).pipe(
+        Effect.flatMap((exists) => (exists ? fs.readFileString(filePath) : Effect.succeed(""))),
+        Effect.map(isNewerAgentPeaksFile),
+        Effect.catchCause((cause) => unreadable(cause).pipe(Effect.as(null))),
+      );
+      if (newer === null) return true;
+      if (newer) {
         yield* newerFound;
         return true;
       }

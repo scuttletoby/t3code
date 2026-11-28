@@ -80,11 +80,6 @@ import { makeSlotObserver } from "./SlotObserver.ts";
 const ENFORCE_SAMPLE_INTERVAL = Duration.seconds(30);
 /** How long a stop waits for the learned agent costs to reach the disk (a hung disk: no longer). */
 const PEAKS_SAVE_ON_STOP_TIMEOUT = Duration.seconds(2);
-/**
- * Readings of a run's memory (decisions and 30 s samples) before it may lower its kind's cost: a
- * run read once may have failed at its start. A real run is read at every 30 s sample.
- */
-const RUN_READS_TO_LOWER = 2;
 
 /**
  * Settings that cannot be read: the gate keeps the fixed limit of agents on this machine (the
@@ -679,10 +674,13 @@ const make = Effect.gen(function* () {
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
   /**
-   * The highest memory demand read of each of those children while it runs (MB, by thread), and in
-   * how many readings its demand was read.
+   * The highest memory demand read of each of those children while it runs (MB, by thread), and
+   * when its demand was first and last read (ms).
    */
-  const runPeaks = new Map<string, { readonly mb: number; readonly reads: number }>();
+  const runPeaks = new Map<
+    string,
+    { readonly mb: number; readonly firstMs: number; readonly lastMs: number }
+  >();
   /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
    * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
@@ -737,9 +735,9 @@ const make = Effect.gen(function* () {
 
   /**
    * A child the gate started is no longer running or starting: its run's peak teaches its kind. A
-   * run read in fewer than `RUN_READS_TO_LOWER` readings (a child that failed soon after its start:
-   * a login timeout, an error exit) may only raise the cost: else it is no run, so failed starts in
-   * a row never count toward lowering it.
+   * run whose readings span less than `ENFORCE_SAMPLE_INTERVAL` (a failed start) may only raise the
+   * cost, so failed starts never lower it. A span, not a count: every ask reads all running
+   * children, so asks a moment apart (a retrying slot filler) read a failed start twice.
    */
   const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
     const run = runPeaks.get(threadId);
@@ -748,7 +746,8 @@ const make = Effect.gen(function* () {
     const peakMb = run.mb;
     const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     const next = recordAgentPeak(agentPeaks, kind, peakMb);
-    if (run.reads < RUN_READS_TO_LOWER && !(learnedAgentMb(CAPACITY_RULE, next, kind) > beforeMb)) {
+    const lasted = run.lastMs - run.firstMs >= Duration.toMillis(ENFORCE_SAMPLE_INTERVAL);
+    if (!lasted && !(learnedAgentMb(CAPACITY_RULE, next, kind) > beforeMb)) {
       return;
     }
     agentPeaks = next;
@@ -797,7 +796,8 @@ const make = Effect.gen(function* () {
         const run = runPeaks.get(threadId);
         runPeaks.set(threadId, {
           mb: Math.max(run?.mb ?? 0, demandMb),
-          reads: (run?.reads ?? 0) + 1,
+          firstMs: run?.firstMs ?? nowMs,
+          lastMs: nowMs,
         });
       }
     }

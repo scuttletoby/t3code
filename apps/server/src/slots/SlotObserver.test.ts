@@ -27,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
@@ -1408,11 +1409,17 @@ describe("SlotGate enforce mode (the default)", () => {
   );
 
   /**
-   * One light child `id` the gate starts runs at `mb` (read by `reads` asks beside it; `null`: a
-   * shared scope, none of its own, so its memory cannot be read; `"never"`: it never shows a run),
-   * then ends. Two agents run beside it throughout.
+   * One light child `id` the gate starts runs at `mb` (`null`: a shared scope, none of its own, so
+   * its memory cannot be read; `"never"`: it never shows a run), then ends. It lasts `lasts`
+   * seconds: read by an ask beside it at its start and again at its end (`null`: read once, a
+   * child that failed at its start). Two agents run beside it throughout.
    */
-  const lightRun = (world: World, id: string, mb: number | null | "never", reads = 2) =>
+  const lightRun = (
+    world: World,
+    id: string,
+    mb: number | null | "never",
+    lasts: number | null = 30,
+  ) =>
     Effect.gen(function* () {
       const gate = yield* SlotGate.SlotGate;
       const allowed = yield* ask(LIGHT_KIND);
@@ -1424,9 +1431,13 @@ describe("SlotGate enforce mode (the default)", () => {
         world.threads.push(mb === null ? { id } : { id, unit: `${id}.scope` });
         if (mb !== null) scopeFiles(world, `${id}.scope`, mb);
         // Each ask while it runs reads its memory (and its start entry ends: it shows a run).
-        for (let read = 0; read < reads; read += 1) {
-          const beside = yield* ask(LIGHT_KIND);
-          yield* gate.release(beside.type === "allow" ? beside.token : null);
+        const askBeside = ask(LIGHT_KIND).pipe(
+          Effect.flatMap((beside) => gate.release(beside.type === "allow" ? beside.token : null)),
+        );
+        yield* askBeside;
+        if (lasts !== null) {
+          yield* TestClock.adjust(Duration.seconds(lasts));
+          yield* askBeside;
         }
       } else {
         // Its start entry ends only past the dispatch's safety time.
@@ -1442,7 +1453,7 @@ describe("SlotGate enforce mode (the default)", () => {
   const afterRuns = (
     runs: ReadonlyArray<number | null | "never">,
     peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
-    reads = 2,
+    lasts: number | null = 30,
   ) =>
     Effect.gen(function* () {
       const world = enforceWorld(3_800);
@@ -1453,7 +1464,7 @@ describe("SlotGate enforce mode (the default)", () => {
         Effect.gen(function* () {
           yield* warmUp;
           for (const [index, mb] of runs.entries()) {
-            yield* lightRun(world, `l${index + 1}`, mb, reads);
+            yield* lightRun(world, `l${index + 1}`, mb, lasts);
           }
           return [yield* ask(LIGHT_KIND), yield* status] as const;
         }),
@@ -1786,14 +1797,86 @@ describe("SlotGate enforce mode (the default)", () => {
       // Ten children that failed soon after starting (one reading each, 200 MB): no runs, the
       // start cost (on main: lowered to 256 MB, toward the 50 % floor).
       const saves: Array<AgentPeaks> = [];
-      const [, short] = yield* afterRuns(Array(10).fill(200), memoryPeaksFile(saves), 1);
+      const [, short] = yield* afterRuns(Array(10).fill(200), memoryPeaksFile(saves), null);
       assert.deepInclude(short?.last, { rule: "allow", reason: "fits", costMb: 384 });
       assert.deepStrictEqual(saves, []);
       // A run read once at 1000 MB raises it at once, as a longer run does. A guard: as on main.
-      const [next, shown] = yield* afterRuns([1000], null, 1);
+      const [next, shown] = yield* afterRuns([1000], null, null);
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
     }),
+  );
+
+  it.effect("runs read twice within one sample interval never lower a cost either", () =>
+    Effect.gen(function* () {
+      // Ten failed starts, each read by two asks a moment apart (a slot filler retrying): no
+      // runs, the start cost (at ecd57978: two readings counted as a real run, 256 MB).
+      const [, quick] = yield* afterRuns(Array(10).fill(200), null, 0);
+      assert.deepInclude(quick?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      const [, almost] = yield* afterRuns(Array(10).fill(200), null, 29);
+      assert.deepInclude(almost?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      // Runs whose readings span the 30 s sample interval lower it (as "ten light runs ...").
+      const [, lasted] = yield* afterRuns(Array(10).fill(200), null, 30);
+      assert.deepInclude(lasted?.last, { rule: "allow", reason: "fits", costMb: 256 });
+    }),
+  );
+
+  it.effect("a peaks file that can no longer be read after load is left alone, logged once", () =>
+    Effect.gen(function* () {
+      if (process.getuid?.() === 0) return;
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: [300] } });
+      yield* fs.writeFileString(file, kept);
+      const warnings: Array<string> = [];
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          // Read at load; then it can no longer be read (mode changed, EIO).
+          yield* fs.chmod(file, 0o000);
+          yield* lightRun(world, "l1", 1000);
+          yield* ask(LIGHT_KIND);
+          yield* settle;
+          for (let sample = 0; sample < 3; sample += 1) {
+            yield* TestClock.adjust(Duration.seconds(30));
+            yield* settle;
+          }
+          // Readable again: memory only still, so nothing is written over.
+          yield* fs.chmod(file, 0o600);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+        }),
+        peaksFileIn(baseDir),
+      ).pipe(
+        Effect.provide(
+          Logger.layer(
+            [
+              Logger.make((entry) => {
+                const message = String(entry.message);
+                if (message.includes("learned agent costs")) warnings.push(message);
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        ),
+      );
+      // At ecd57978: the same warning at every 30 s reading, and the file written over once
+      // readable again.
+      assert.strictEqual(yield* fs.readFileString(file), kept);
+      assert.strictEqual(
+        warnings.filter((message) => message.includes("could not be read")).length,
+        1,
+        warnings.join("\n"),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
