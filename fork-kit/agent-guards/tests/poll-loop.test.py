@@ -5,7 +5,7 @@ machine file (its defaults) and, in Configured, with one. Its settings entry is 
 
   python3 -I -B fork-kit/agent-guards/tests/poll-loop.test.py
 """
-import io, json, os, shutil, subprocess, sys, tempfile, time, unittest, uuid
+import atexit, io, json, os, shutil, subprocess, sys, tempfile, time, unittest, uuid
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +25,12 @@ REFUSED = [
     'gh run watch 99',
     'gh pr checks 12 --watch',
     'gh run watch 99 --exit-status && echo ok',
+    # the repo given before the subcommand (round 2 of PR #1196: not seen as CI)
+    'gh -R o/r pr checks 12 --watch',
+    'gh --repo o/r run watch 99',
+    'gh --repo=o/r pr checks 12 --watch',
+    'gh pr -R o/r checks 12 --watch',
+    'while ! gh -R o/r pr checks 12; do sleep 60; done',
     # endless loops on a file, a process or a status URL
     'until test -f /work/done; do sleep 10; done',
     'while [ ! -e out.txt ]; do sleep 5; done; cat out.txt',
@@ -335,10 +341,13 @@ class Hook(unittest.TestCase):
 
 SID = 'aaaaaaaa-1111-2222-3333-444444444444'      # this session
 OTHER = 'bbbbbbbb-1111-2222-3333-444444444444'    # another one
-TASKS = f'/tmp/claude-{os.getuid()}/-work-p/{SID}/tasks'
+ROOT = tempfile.mkdtemp(prefix='poll_loop_own_')  # stands in for /tmp: the tasks folder must be there
+atexit.register(shutil.rmtree, ROOT, True)
+TASKS = f'{ROOT}/claude-{os.getuid()}/-work-p/{SID}/tasks'
+os.makedirs(TASKS)
 MINE = 4242                                       # a PID in the agent's own process tree (a stand-in test)
 ENDED = 4343                                      # a PID that names no process now (a stand-in test)
-OWN = G.Own(SID, pid=lambda n: n == MINE, gone=lambda n: n == ENDED)
+OWN = G.Own(SID, pid=lambda n: n == MINE, gone=lambda n: n == ENDED, roots=[ROOT])
 # the clash: bg-guard refuses to end the turn while these jobs run, so a wait on them must pass (the first two are
 # the shapes agents were refused on, 11-28)
 OWN_WAITS = [
@@ -363,6 +372,23 @@ OWN_WAITS = [
     # bg-guard's wait after one of the jobs it named has ended (it then names no process at all)
     f'while kill -0 {ENDED} 2>/dev/null || kill -0 {MINE} 2>/dev/null; do sleep 30; done',
     f'while kill -0 {ENDED} 2>/dev/null; do sleep 30; done',
+    # round 2 of the review (PR #1196): each was refused on 11145a95
+    f"timeout 590 bash -c 'while kill -0 {ENDED} 2>/dev/null || kill -0 {MINE} 2>/dev/null; do sleep 30; done'",
+    f'timeout 590 bash -c "while kill -0 {ENDED} || kill -0 {MINE}; do sleep 30; done"',
+    f'until grep -q -e DONE {TASKS}/x.output; do sleep 20; done',
+    f'f={TASKS}/x.output; until grep -qe DONE "$f"; do sleep 20; done',
+    f'until grep -q -e DONE -e FAIL {TASKS}/x.output; do sleep 20; done',
+    f'until grep -q --regexp=DONE {TASKS}/x.output; do sleep 20; done',
+    f'until grep -q --regexp DONE {TASKS}/x.output; do sleep 20; done',              # round 1 of PR #1200
+    'make & p=$!; while [ -d /proc/$p ]; do sleep 10; done',
+    f'f={TASKS}/x.output; ls -l .; until [ -s "$f" ]; do sleep 20; done',              # `.` as a word, no source
+    f'f={TASKS}/x.output; grep -c . /etc/hostname; until [ -s "$f" ]; do sleep 20; done',
+    f'f={TASKS}/x.output; {{ date; }} | tee /dev/null; until [ -s "$f" ]; do sleep 20; done',
+    f'until grep -q -- DONE {TASKS}/x.output; do sleep 20; done',
+    f'until grep -q -- -DONE- {TASKS}/x.output; do sleep 20; done',
+    f'until tail -n 3 -- {TASKS}/x.output | grep -q ok; do sleep 20; done',
+    'make & while [ -d /proc/$! ]; do sleep 10; done',
+    f'until [ -s {TASKS}/./x.output ]; do sleep 20; done',
 ]
 # still refused with the agent's own jobs known: not its own, or CI beside its own
 NOT_OWN = [
@@ -415,6 +441,65 @@ NOT_OWN = [
     f'while ! kill -0 {ENDED}; do sleep 30; done',
     f'while true; do kill -0 {ENDED} || break; sleep 30; done',
     f'while bash -c "kill -0 {ENDED}"; do sleep 30; done',
+    f'timeout 590 bash -c "until kill -0 {ENDED}; do sleep 30; done"',
+    f'timeout 590 bash -c "while ! kill -0 {ENDED}; do sleep 30; done"',
+    f'timeout 590 bash -c "while true; do kill -0 {ENDED} || break; sleep 30; done"',
+    f'while timeout 5 bash -c "kill -0 {ENDED}"; do sleep 30; done',
+    # round 2 of the review (PR #1196): each passed on 11145a95
+    f'f={TASKS}/x.output; source /tmp/setf.sh; until [ -s "$f" ]; do sleep 60; done',   # a file may set it again
+    f'f={TASKS}/x.output; . /tmp/setf.sh; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; until [ -s "$f" ]; do sleep 60; . /tmp/env.sh; done',
+    f'f={TASKS}/x.output; if true; then . /tmp/env.sh; fi; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; command . /tmp/env.sh; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; X=1 . /tmp/env.sh; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; until source /tmp/env.sh; [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; eval "$(cat /tmp/env)"; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output | true; until [ -s "$f" ]; do sleep 60; done',                # set in a subshell
+    f'f={TASKS}/x.output & until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output 2>/dev/null | true; until [ -s "$f" ]; do sleep 60; done',
+    f'export f={TASKS}/x.output | true; until [ -s "$f" ]; do sleep 60; done',
+    f'f="/tmp/x -o -f /tmp/claude-{os.getuid()}/a/{SID}/tasks/x.output"; until [ -s $f ]; do sleep 60; done',
+    f'until [ -s /tmp/claude-{os.getuid()}/a%b/{SID}/tasks/x.output ]; do sleep 60; done',   # odd folder name
+    f'until [ -s "/tmp/claude-{os.getuid()}/a b/{SID}/tasks/x.output" ]; do sleep 60; done',
+    f'until [ -s {TASKS}/*.output ]; do sleep 60; done',                                  # a glob
+    f'until grep -q -e "$P" {TASKS}/x.output; do sleep 20; done',                         # a pattern not known
+    f'until grep -q -e x -f /tmp/p {TASKS}/x.output; do sleep 20; done',
+    f'until grep -q -- DONE {TASKS}/x.output -; do sleep 20; done',                       # stdin after --
+    f'until grep -q -- DONE {TASKS}/x.output /tmp/ci; do sleep 20; done',
+    f'until cat -- - < /tmp/ci; do sleep 20; done',
+    'while [ -d /proc/$! ]; do sleep 10; done',                                           # no & in this command
+    'make & while [ -d /proc/$!/cwd ]; do sleep 10; done',
+    f'make & while kill -0 $!; do gh -R o/r pr checks 5; sleep 30; done',                 # CI beside its own
+    f'while kill -0 {MINE} || gh -R o/r pr checks 5; do sleep 30; done',
+    # round 1 of the review (PR #1200): each passed on 21767438
+    f'until [ -s {TASKS}/../tasks/x.output ]; do sleep 60; done',                         # `..` in the text
+    f'until [ -s {ROOT}/nope/../claude-{os.getuid()}/-work-p/{SID}/tasks/x.output ]; do sleep 60; done',
+    f'until [ -s {ROOT}/claude-{os.getuid()}/q/{SID}/tasks/x.output ]; do sleep 60; done',  # no such folder yet
+    f'until grep -q pass /proc/self/cwd/x.output; do sleep 60; done',                     # read from the shell's
+    f'until grep -q pass /dev/fd/3; do sleep 60; done',
+    f'f={TASKS}/x.output; trap ". /tmp/setf.sh" DEBUG; until [ -s "$f" ]; do sleep 60; done',   # set again
+    f'f={TASKS}/x.output; trap "f=/tmp/ci" DEBUG; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; declare "$n=/tmp/ci"; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; export "$n=/tmp/ci"; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; printf -v "$n" /tmp/ci; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; printf -v"$n" /tmp/ci; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; read -r "$n" < /tmp/ptr; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; mapfile -t "$n" < /tmp/ptr; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; (( $n = 5 )); until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; n=$\'\\x66\'; let "$n=5"; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; time -p . /tmp/setf.sh; until [ -s "$f" ]; do sleep 60; done',
+    f'f={TASKS}/x.output; command -p . /tmp/setf.sh; until [ -s "$f" ]; do sleep 60; done',
+    f'{{ f={TASKS}/x.output; }} | true; until [ -s "$f" ]; do sleep 60; done',          # a subshell
+    f'{{ f={TASKS}/x.output; }} & until [ -s "$f" ]; do sleep 60; done',
+    f'export f={TASKS}/x.output; BASH_ENV=/tmp/setf.sh bash -c \'until [ -s "$f" ]; do sleep 60; done\'',
+    f'export f={TASKS}/x.output; env ENV=/tmp/setf.sh sh -c \'until [ -s "$f" ]; do sleep 60; done\'',
+    # `$!` that this shell never set: `[ -d /proc/ ]` is always true
+    'make &>/dev/null; while [ -d /proc/$! ]; do sleep 10; done',
+    "bash -c 'make &'; while [ -d /proc/$! ]; do sleep 10; done",
+    '(make &); while [ -d /proc/$! ]; do sleep 10; done',
+    'x=$(make &); while [ -d /proc/$! ]; do sleep 10; done',
+    'echo "$(make &)"; while [ -d /proc/$! ]; do sleep 10; done',
+    '(make &); while kill -0 $!; do sleep 10; done',
 ]
 
 
@@ -492,6 +577,60 @@ class OwnJob(unittest.TestCase):
             self.assertIsNotNone(G.verdict(cmd, DEFAULTS, own=own), cmd)
         self.assertIsNone(G.verdict(f'until [ -s {real} ]; do sleep 60; done', DEFAULTS, own=own))
 
+    def test_dots_after_a_symlink_are_resolved_as_the_system_does(self):
+        """`lnk/..` is the folder above where lnk points, not the one lnk is in (round 2 of PR #1196): the text
+        `<root>/lnk/../claude-<uid>/..` names an own file, but the shell reads one in any tree lnk points into."""
+        root = tempfile.mkdtemp(prefix='poll-loop-own-')
+        self.addCleanup(shutil.rmtree, root, True)
+        own = G.Own(SID, pid=lambda n: False, roots=[root])
+        rel = os.path.join(f'claude-{os.getuid()}', 'p', SID, 'tasks', 'b1.output')
+        for base in (root, os.path.join(root, 'fake')):      # the real file and a fake one beside a planted link
+            os.makedirs(os.path.dirname(os.path.join(base, rel)))
+            open(os.path.join(base, rel), 'w').close()
+        os.makedirs(os.path.join(root, 'fake', 'a'))
+        os.symlink(os.path.join(root, 'fake', 'a'), os.path.join(root, 'lnk'))
+        sneaky = os.path.join(root, 'lnk', '..', rel)
+        self.assertTrue(os.path.samefile(sneaky, os.path.join(root, 'fake', rel)))   # what the shell reads
+        self.assertFalse(own.path(sneaky))
+        self.assertIsNotNone(G.verdict(f'until [ -s {sneaky} ]; do sleep 60; done', DEFAULTS, own=own))
+        plain = os.path.join(root, 'fake', 'a', '..', '..', rel)    # `..` with no symlink: refused all the same
+        self.assertFalse(own.path(plain))                         # (round 1 of PR #1200: a later link could move it)
+        self.assertTrue(own.path(os.path.join(root, rel)))
+
+    def test_a_link_this_command_makes_cannot_move_the_wait(self):
+        """Round 1 of PR #1200: realpath keeps a part that is not there yet as text, so `nope/..` cancels out and a
+        link the same command makes first would move the wait. A `..` is refused, and the tasks folder must be there
+        when the hook runs (it is while the job runs); only the file may be missing."""
+        root = tempfile.mkdtemp(prefix='poll-loop-own-')
+        self.addCleanup(shutil.rmtree, root, True)
+        own = G.Own(SID, pid=lambda n: False, roots=[root])
+        uid = f'claude-{os.getuid()}'
+        os.makedirs(os.path.join(root, uid, 'p', SID, 'tasks'))
+        for cmd in (f'mkdir -p {root}/evil/a/x && ln -s {root}/evil/a/x {root}/lnk; '
+                    f'until grep -q passed {root}/lnk/../{uid}/p/{SID}/tasks/b1.output; do sleep 60; done',
+                    f'mkdir -p {root}/{uid}/q/{SID} {root}/ci && ln -s {root}/ci {root}/{uid}/q/{SID}/tasks; '
+                    f'until grep -q passed {root}/{uid}/q/{SID}/tasks/x.output; do sleep 60; done'):
+            with self.subTest(cmd):
+                self.assertIsNotNone(G.verdict(cmd, DEFAULTS, own=own))
+        self.assertTrue(own.path(f'{root}/{uid}/p/{SID}/tasks/not-yet.output'))
+        self.assertTrue(own.path(f'{root}/{uid}/p/{SID}/./tasks/b1.output'))
+        os.makedirs(os.path.join(root, 'elsewhere'))                 # a tasks folder that is a link: not its own
+        os.makedirs(os.path.join(root, uid, 'r', SID))
+        os.symlink(os.path.join(root, 'elsewhere'), os.path.join(root, uid, 'r', SID, 'tasks'))
+        self.assertFalse(own.path(f'{root}/{uid}/r/{SID}/tasks/x.output'))
+        # /proc/self and /dev/fd are the hook's own: the shell reads them from its own folder and its own files
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(root)
+        fd = os.open(os.path.join(root, uid, 'p', SID, 'tasks'), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        for path in (f'/proc/self/cwd/{uid}/p/{SID}/tasks/x.output',
+                     f'/proc/thread-self/cwd/{uid}/p/{SID}/tasks/x.output',
+                     f'/dev/fd/{fd}/x.output', f'/proc/{os.getpid()}/fd/{fd}/x.output'):
+            with self.subTest(path):
+                self.assertFalse(own.path(path))
+                self.assertIsNotNone(G.verdict(f'until grep -q pass {path}; do sleep 60; done', DEFAULTS, own=own))
+
     def test_a_pid_that_names_no_process_is_gone_for_real(self):
         """The hook's own test: a PID above the kernel's highest (2^22) never names a process."""
         free = 2 ** 22 + 1
@@ -501,6 +640,8 @@ class OwnJob(unittest.TestCase):
         self.assertFalse(own.gone(1))
         self.assertIsNone(G.verdict(f'while kill -0 {free} 2>/dev/null || kill -0 {MINE} 2>/dev/null; do sleep 30; '
                                     'done', DEFAULTS, own=own))
+        self.assertIsNone(G.verdict(f"timeout 590 bash -c 'while kill -0 {free} 2>/dev/null || kill -0 {MINE} "
+                                    "2>/dev/null; do sleep 30; done'", DEFAULTS, own=own))   # wrapped (round 2)
         self.assertIsNotNone(G.verdict(f'until kill -0 {free}; do sleep 30; done', DEFAULTS, own=own))
         self.assertIsNotNone(G.verdict(f'while kill -0 {os.getpid()}; do sleep 30; done', DEFAULTS, own=own))
 
