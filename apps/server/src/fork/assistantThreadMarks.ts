@@ -64,46 +64,50 @@ export interface AssistantThreadMarks {
  * The marks of this server's state folder. Without the server's config (a test of a part alone,
  * upstream's adapter tests) there is no file: no thread is marked, and a mark records nothing.
  */
-export const makeAssistantThreadMarks = Effect.gen(function* () {
-  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
-  const paths = yield* Effect.serviceOption(Path.Path);
-  if (Option.isNone(config) || Option.isNone(fileSystem) || Option.isNone(paths)) {
-    return {
-      read: Effect.succeed(NO_MARKS),
-      mark: () => Effect.void,
-    } satisfies AssistantThreadMarks;
-  }
-  const fs = fileSystem.value;
-  const path = paths.value;
-  const filePath = path.join(config.value.stateDir, ASSISTANT_THREAD_MARKS_FILE);
-  const read: Effect.Effect<AssistantThreadMarksRead> = fs.readFileString(filePath).pipe(
-    Effect.map(decodeAssistantThreadMarks),
-    Effect.catch((error) =>
-      error._tag === "PlatformError" && error.reason._tag === "NotFound"
-        ? Effect.succeed(NO_MARKS)
-        : Effect.succeed<AssistantThreadMarksRead>({
-            ok: false,
-            issue: `it cannot be read (${error.message})`,
-          }),
-    ),
-  );
-  const mark = (threadId: string) =>
-    writing.withPermits(1)(
-      Effect.gen(function* () {
-        const loaded = yield* read;
-        if (!loaded.ok) return yield* Effect.fail(assistantThreadMarksUnreadable(loaded.issue));
-        if (loaded.threads.has(threadId)) return;
-        const threads = new Set(loaded.threads);
-        threads.add(threadId);
-        yield* writeFileStringAtomically({ filePath, contents: encode(threads) }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-          Effect.mapError(
-            (error) => `The new thread could not be added to ${WHERE}: ${error.message}.`,
-          ),
-        );
-      }),
+export const makeAssistantThreadMarks: Effect.Effect<AssistantThreadMarks> = Effect.gen(
+  function* () {
+    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const paths = yield* Effect.serviceOption(Path.Path);
+    if (Option.isNone(config) || Option.isNone(fileSystem) || Option.isNone(paths)) {
+      const none: AssistantThreadMarks = {
+        read: Effect.succeed(NO_MARKS),
+        mark: () => Effect.void,
+      };
+      return none;
+    }
+    const fs = fileSystem.value;
+    const path = paths.value;
+    const filePath = path.join(config.value.stateDir, ASSISTANT_THREAD_MARKS_FILE);
+    const read: Effect.Effect<AssistantThreadMarksRead> = fs.readFileString(filePath).pipe(
+      Effect.map(decodeAssistantThreadMarks),
+      Effect.catch((error) =>
+        error._tag === "PlatformError" && error.reason._tag === "NotFound"
+          ? Effect.succeed(NO_MARKS)
+          : Effect.succeed<AssistantThreadMarksRead>({
+              ok: false,
+              issue: `it cannot be read (${error.message})`,
+            }),
+      ),
     );
-  return { read, mark } satisfies AssistantThreadMarks;
-});
+    const mark = (threadId: string) =>
+      writing.withPermits(1)(
+        Effect.gen(function* () {
+          const loaded = yield* read;
+          if (!loaded.ok) return yield* Effect.fail(assistantThreadMarksUnreadable(loaded.issue));
+          if (loaded.threads.has(threadId)) return;
+          const threads = new Set(loaded.threads);
+          threads.add(threadId);
+          yield* writeFileStringAtomically({ filePath, contents: encode(threads) }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+            Effect.mapError(
+              (error) => `The new thread could not be added to ${WHERE}: ${error.message}.`,
+            ),
+          );
+        }),
+      );
+    const marks: AssistantThreadMarks = { read, mark };
+    return marks;
+  },
+);
