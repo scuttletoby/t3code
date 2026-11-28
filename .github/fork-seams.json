@@ -791,6 +791,14 @@
           "yield* indexRefreshes.stop(target);"
         ]
       }
+    },
+    "apps/web/src/components/CommandPaletteContent.tsx": {
+      "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
+      }
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
