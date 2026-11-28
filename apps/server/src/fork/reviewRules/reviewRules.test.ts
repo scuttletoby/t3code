@@ -57,8 +57,19 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   linear: ["name", "fn", "parts", "expect", "ms"],
   py_unicode: null,
   unicode: ["name", "body", "findings", "section", "unassigned", "refused"],
+  // Run by reviewConfig.test.ts: the port of review_config.parse_review's refusals.
+  review_configs: ["name", "review", "refused"],
   // Run by lensStart.test.ts: lens_start's copy of lens_reads, review_rounds and verdict.
-  reads: ["name", "posts", "head", "same", "override_authors", "required", "expect"],
+  reads: [
+    "name",
+    "posts",
+    "head",
+    "same",
+    "override_authors",
+    "required",
+    "expect",
+    "override_prefix",
+  ],
   // Run by lensReport.test.ts: the comment lens_report writes, and what the gate reads of it.
   written: ["name", "lens", "reviewer", "head", "body", "comment", "refused", "expect"],
   // Run by lensStartRun.test.ts: parseQueueConfig takes a `review.rounds` value exactly when review_config does.
