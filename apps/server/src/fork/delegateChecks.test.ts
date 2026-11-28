@@ -104,10 +104,10 @@ describe("fork delegation checks: upstream seat calls", () => {
   });
 
   it("the fork lines in the upstream file stay pinned", () => {
-    // A new fork line here goes through fork/delegateChecks.ts. If one truly must sit in the
-    // upstream file, raise this number and say why in the PR. 8: upstream's endsTaskWait is a
-    // module function, so its seat (a secret ends a wait) is one call there on the existing import.
-    assert.strictEqual(count(source, "// Fork:"), 8);
+    // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
+    // 8: endsTaskWait's seat (a module function) is one call. 9: seat 2's command id and input
+    // (the sub-agent's MCP profile pick: the child's id follows from the command id).
+    assert.strictEqual(count(source, "// Fork:"), 9);
   });
 });
 

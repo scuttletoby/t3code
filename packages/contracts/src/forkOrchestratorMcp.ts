@@ -1,6 +1,6 @@
 /**
- * Fork: the fork's fields on upstream's delegate_task / task_status result, spread into
- * `OrchestratorMcpDelegateTaskResult` (orchestratorMcp.ts) with one line. This file imports no
+ * Fork: the fork's fields on upstream's delegate_task input and on its delegate_task / task_status
+ * result, each spread into upstream's struct (orchestratorMcp.ts) with one line. This file imports no
  * value from orchestratorMcp.ts: that file imports this one, and a circular import would spread
  * `undefined`.
  */
@@ -29,5 +29,16 @@ export const ForkDelegateTaskResultFields = {
   promptsKnown: Schema.optional(Schema.Boolean).annotate({
     description:
       "false: the linked environment could not be asked, so hasPendingQuestion, pendingApproval and pendingSecretRequests say nothing. Read the status again later.",
+  }),
+};
+
+export const ForkDelegateTaskInputFields = {
+  /**
+   * The sub-agent's MCP profile, by name, from the thread that starts it. Only one
+   * within what the sub-agent would get without it is taken (apps/server/src/fork/delegateMcpProfile.ts).
+   */
+  mcpProfile: Schema.optional(Schema.String).annotate({
+    description:
+      "Optional: an MCP profile name for the sub-agent, to give it fewer tools (never more than it would get). Unknown or wider is rejected.",
   }),
 };

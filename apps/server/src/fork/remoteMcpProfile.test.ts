@@ -3,7 +3,7 @@
  * sends a profile narrower than `all` only to a linked machine that says it applies one. Everything
  * around the delegation is faked, the linked machine too: no second machine is needed.
  */
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   NodeId,
@@ -175,6 +175,8 @@ const makeHarness = (
   /** `null`: the call names no instance there. */
   instance: string | null = "claude",
   driverKind?: string,
+  /** The call's `mcpProfile`: the sub-agent's narrower profile. */
+  pick?: string,
 ) =>
   Effect.gen(function* () {
     const launched: Array<Record<string, unknown>> = [];
@@ -299,7 +301,11 @@ const makeHarness = (
       ...(driverKind === undefined ? {} : { driverKind: ProviderDriverKind.make(driverKind) }),
     };
     return {
-      delegate: remote.delegate(scope, { ...input, target }),
+      delegate: remote.delegate(scope, {
+        ...input,
+        target,
+        ...(pick === undefined ? {} : { mcpProfile: pick }),
+      }),
       launched,
       asks,
       capabilityAsks: () => capabilityAsks,
@@ -724,4 +730,70 @@ it("agents are not shown the carried profile; a machine that does not know a fie
     "threadId",
     "title",
   ]);
+});
+
+describe("a sub-agent's narrower profile picked by its starter (#875 PR 6)", () => {
+  const REVIEW = { mcpProfiles: { review: { servers: ["docs"], t3Tools: ["threads"] } } };
+
+  it.effect(
+    "carries the pick, not the parent's all, so the machine there is asked and cuts to it",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(
+            REVIEW,
+            "carries",
+            CLAUDE_THERE,
+            "claude",
+            undefined,
+            "review",
+          );
+          yield* harness.delegate;
+          assert.deepStrictEqual(harness.carried(), [
+            { name: "review", servers: ["docs"], t3Tools: ["threads"] },
+          ]);
+          assert.deepStrictEqual(harness.asks, ASKED);
+        }),
+      ),
+  );
+
+  it.effect("refuses, before any launch, a pick wider than the parent's profile", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          T3_ONLY,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          "all",
+        );
+        const exit = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(exit), "capability_denied");
+        assert.include(JSON.stringify(exit), "MCP servers");
+        assert.deepStrictEqual(harness.launched, []);
+        assert.deepStrictEqual(harness.asks, []);
+      }),
+    ),
+  );
+
+  it.effect("refuses a pick that names no profile, before asking the machine", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          "gone",
+        );
+        const exit = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(exit), "invalid_request");
+        assert.include(JSON.stringify(exit), '\\"gone\\"');
+        assert.deepStrictEqual(harness.launched, []);
+        assert.deepStrictEqual(harness.asks, []);
+      }),
+    ),
+  );
 });

@@ -38,6 +38,7 @@ import * as AccountOrder from "../usage/accountOrder.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsagePacingGate from "../usage/UsagePacingGate.ts";
 import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
+import * as DelegateMcpProfile from "./delegateMcpProfile.ts";
 import * as LaunchMcpProfile from "./launchMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
@@ -99,6 +100,11 @@ export interface AfterWorkspaceInput {
   readonly isRetry: boolean;
   readonly callerThreadId: ThreadId;
   readonly target: DelegateTarget;
+  /**
+   * The call's command id and input: a narrower MCP profile it names for the sub-agent
+   * (`mcpProfile`) is checked and recorded here (`delegateMcpProfile.ts`). Absent: no pick.
+   */
+  readonly request?: DelegateMcpProfile.DelegateMcpProfileInput["request"];
 }
 
 /** What `afterWorkspace` holds for the call (an agent slot), until `release` or the scope ends. */
@@ -306,6 +312,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const usagePacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const slotGate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const launchMcpProfile = yield* LaunchMcpProfile.makeLaunchMcpProfileCheck;
+  const delegateMcpProfile = yield* DelegateMcpProfile.makeDelegateMcpProfile();
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
@@ -711,10 +718,16 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
               },
         ),
       ),
+    // The sub-agent's MCP profile pick first (a refusal starts nothing, and holds no slot); the
+    // slot last, on the final target.
     afterWorkspace: (input) =>
-      input.isRetry || Option.isNone(slotGate)
-        ? Effect.succeed(NO_HOLD)
-        : acquireSlot(slotGate.value, input),
+      delegateMcpProfile(input).pipe(
+        Effect.andThen(
+          input.isRetry || Option.isNone(slotGate)
+            ? Effect.succeed(NO_HOLD)
+            : acquireSlot(slotGate.value, input),
+        ),
+      ),
     // Placement (P1) adds its check here. The MCP profile check is first: a refusal starts nothing.
     // The slot is last, on the final target; a retry of an accepted creation starts nothing new.
     beforeCreateThread: (input) => {

@@ -43,6 +43,11 @@ export interface McpProfileThread {
   };
   /** True for a delegated child thread (a `delegate_task` sub-agent or a task from a linked environment). */
   readonly delegated: boolean;
+  /**
+   * The profile the thread that started it named for it (`delegate_task` `mcpProfile`),
+   * as the server recorded it. It only narrows: it is cut to what the thread would get without it.
+   */
+  readonly starterPick?: string | undefined;
 }
 
 /**
@@ -61,6 +66,8 @@ export interface McpProfileSet {
  */
 export type McpProfileSource =
   | "thread-pick"
+  /** The thread that started it named a profile for it (`delegate_task` `mcpProfile`). */
+  | "starter-pick"
   | "subagent-rule"
   | "project"
   | "environment"
@@ -466,7 +473,77 @@ function resolveAt(
   };
 }
 
+/**
+ * The thread's own profile, then the starter's pick cut to it: the pick may only take tools away
+ * from what the thread would get without it (its role default cut to its parent's). The owner's
+ * pick for the thread wins over it. A pick that names no profile, or one this build cannot read,
+ * refuses the thread, never falls back to the wider default.
+ */
 function resolveOwnAt(
+  settings: McpProfileSettings,
+  lineage: ReadonlyArray<McpProfileThread>,
+  index: number,
+  carried: unknown,
+): McpProfileResolution {
+  const thread = lineage[index]!;
+  const base = resolveDefaultAt(settings, lineage, index, carried);
+  const pick = nonEmpty(thread.starterPick);
+  if (base._tag === "CannotApply" || base.source === "thread-pick" || pick === undefined) {
+    return base;
+  }
+  const found = lookUp(settings, pick);
+  if (!found.ok) return cannotApply(found.problem, thread, pick, found.issue);
+  const profile = cutTo(found.profile, base.profile);
+  return {
+    _tag: "Resolved",
+    name: pick,
+    source: "starter-pick",
+    profile,
+    narrowedByParent: !isWithinMcpProfile(found.profile, base.profile),
+    unknownToolGroups: found.unknown,
+  };
+}
+
+/** What a starter's pick gives, checked against what the thread would get without it. */
+export type McpStarterPickCheck =
+  | { readonly ok: true; readonly name: string; readonly profile: McpProfileSet }
+  | {
+      readonly ok: false;
+      /** `missing` or `broken` as for any pick; `wider`: it keeps `parts` the thread would not get. */
+      readonly problem: "missing" | "broken";
+      /** One plain sentence for the refusal. */
+      readonly message: string;
+    }
+  | { readonly ok: false; readonly problem: "wider"; readonly parts: string };
+
+/**
+ * A starter's pick (`delegate_task` `mcpProfile`), checked before the thread exists: it is taken
+ * only when it keeps nothing `within` (what the thread would get without it) does not.
+ */
+export function mcpStarterPickWithin(
+  settings: McpProfileSettings,
+  pick: string,
+  within: McpProfileSet,
+): McpStarterPickCheck {
+  const name = pick.trim();
+  const found = lookUp(settings, name);
+  if (!found.ok) {
+    return {
+      ok: false,
+      problem: found.problem,
+      message:
+        found.problem === "missing"
+          ? `No MCP profile is named "${name}" here.`
+          : `MCP profile "${name}" cannot be read by this version (${found.issue}).`,
+    };
+  }
+  const parts = mcpProfileWiderParts(found.profile, within);
+  return parts === ""
+    ? { ok: true, name, profile: found.profile }
+    : { ok: false, problem: "wider", parts };
+}
+
+function resolveDefaultAt(
   settings: McpProfileSettings,
   lineage: ReadonlyArray<McpProfileThread>,
   index: number,
@@ -523,8 +600,8 @@ function resolveOwnAt(
 /**
  * The MCP profile of `lineage[0]`; `lineage` goes up through parents (a fork's source counts).
  * The owner's pick is final; else the role default (`mcpSubagentProfile` for a delegated child
- * unless `inherit`, else `mcpProfile`; a project's override wins), cut down to the parent's, and
- * the top thread's to `carried`, the profile another machine sent with it (if any).
+ * unless `inherit`, else `mcpProfile`; a project's override wins) cut to the parent's (the top
+ * thread's to `carried`, what another machine sent with it), then `starterPick` cut to that.
  */
 export function resolveMcpProfile(
   settings: McpProfileSettings,

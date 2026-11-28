@@ -1328,6 +1328,32 @@ The profile a delegated child gets when nobody picked one for it. `inherit` (the
 its parent's profile. A child never gets more than its parent, also a task delegated from another
 machine (see `server.mcpProfiles`).
 
+#### A narrower profile picked by the starter (`delegate_task` `mcpProfile`)
+
+A thread that delegates may name a profile for its sub-agent (`mcpProfile` on `delegate_task`,
+[#875](https://github.com/scuttletoby/t3code/issues/875) PR 6, owner decision
+[#102](https://github.com/scuttletoby/t3code/issues/102)) to give it fewer tools, never more. It is
+checked last before the child is made: a name with no profile (or one this version cannot read) is
+refused `invalid_request`, and a profile that keeps anything the sub-agent would not get without it
+(this setting, cut to the parent's) is refused `capability_denied`, naming what it keeps. Nothing
+starts on a refusal. A pick that passes is recorded for the child's thread in
+`starter-mcp-profiles.json` in the server's state folder before the child is made, and every read
+of the child's profile (its turns, its T3 tools, its own sub-agents and its tasks on other machines)
+cuts the pick to what the child would get without it, so a later change in Settings can never make
+it wider. The person's pick for the child (`mcpThreadProfiles`) still wins over it. A retry with the
+same `clientRequestId` keeps the first call's pick and is refused when it names a different one. A
+task sent to another machine carries the pick, checked within the parent's profile, instead of the
+parent's.
+
+A pick whose profile is later deleted or broken refuses the child's turn; it never falls back to the
+wider default. While the file cannot be read, every `delegate_task` child (and its own sub-agents)
+is refused its turn, and a new pick is refused; deleting the file gives each sub-agent the profile
+it would get without its starter's pick (never more than its parent's). Records stay after their
+thread is gone (a few dozen bytes each). A server downgraded to a version from before this ignores
+the file, so a running child with a pick gets the profile it would get without it, which is still
+never more than its parent's. The thread menu in the app shows a child's profile without the pick
+for now.
+
 ### `server.mcpThreadProfiles`
 
 The person's pick of profile per thread, by thread id. A pick wins over every default. At most 500

@@ -24,6 +24,7 @@ import {
   type ThreadId,
   isDelegatedAppThread,
 } from "@t3tools/contracts";
+import { isDelegatedTaskThread } from "@t3tools/provider-core/server/IdAllocator";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -41,11 +42,17 @@ import {
   type McpProfileResolved,
   type McpProfileSet,
   type McpProfileThread,
+  mcpStarterPickWithin,
   resolveMcpProfile,
 } from "./mcpProfile.ts";
 import { makeClaudeAgentModelPolicyHook } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
 import { decodeSettingsFileSilently } from "./settingsFileRead.ts";
+import {
+  type StarterPicks,
+  makeStarterPickStore,
+  unreadableStarterPicks,
+} from "./starterMcpProfiles.ts";
 import {
   MAX_T3_TOOL_SETS,
   type T3ToolSet,
@@ -315,14 +322,33 @@ export function claudeMcpServersOutsidePlan(
     .map((server) => server.name);
 }
 
-const profileThread = (settings: ServerSettings, thread: LineageThread): McpProfileThread => {
+const profileThread = (
+  settings: ServerSettings,
+  thread: LineageThread,
+  starterPick: string | undefined,
+): McpProfileThread => {
   const project = settings.projectSettingsOverrides[thread.projectId];
   return {
     threadId: thread.id,
     delegated: isDelegatedAppThread(thread),
     project: { mcpProfile: project?.mcpProfile, mcpSubagentProfile: project?.mcpSubagentProfile },
+    ...(starterPick === undefined ? {} : { starterPick }),
   };
 };
+
+/**
+ * The starter's picks for sub-agents, where they are kept; `read` is asked only for a lineage with a
+ * `delegate_task` child in it (its id says so), so an unreadable record refuses only such threads.
+ */
+export interface StarterPickReads {
+  readonly where: string;
+  readonly read: Effect.Effect<StarterPicks>;
+}
+
+/** Options of one profile read: `noPickFor` resolves that thread as if no pick were recorded. */
+interface ProfileReadOptions {
+  readonly noPickFor?: ThreadId | undefined;
+}
 
 /** Reads a parent thread; `null` when the store has no such row or cannot read or decode it. */
 export type FindThread = (threadId: ThreadId) => Effect.Effect<LineageThread | null>;
@@ -345,6 +371,8 @@ const mcpProfileForThread = Effect.fn("ClaudeMcpProfile.profileForThread")(funct
   settings: ServerSettings,
   thread: LineageThread,
   findThread: FindThread | undefined,
+  starterPicks?: StarterPickReads | undefined,
+  options: ProfileReadOptions = {},
 ) {
   const lineage: Array<LineageThread> = [withLineage(thread)];
   let parentMissing = false;
@@ -371,13 +399,37 @@ const mcpProfileForThread = Effect.fn("ClaudeMcpProfile.profileForThread")(funct
       { threadId: thread.id, delegatedFrom: delegatedFrom.environmentId },
     );
   }
+  const picked = lineage.filter(
+    (entry) => isDelegatedTaskThread(entry.id) && entry.id !== options.noPickFor,
+  );
+  const picks: StarterPicks =
+    starterPicks === undefined || picked.length === 0
+      ? { ok: true, picks: new Map() }
+      : yield* starterPicks.read;
   const resolved = resolveMcpProfile(
     settings,
-    lineage.map((entry) => profileThread(settings, entry)),
+    lineage.map((entry) =>
+      profileThread(
+        settings,
+        entry,
+        picks.ok && entry.id !== options.noPickFor ? picks.picks.get(entry.id)?.profile : undefined,
+      ),
+    ),
     carried,
   );
   if (resolved._tag === "CannotApply") {
     return yield* new ClaudeMcpProfileError({ reason: resolved.message });
+  }
+  // A pick that cannot be read may have narrowed a thread of the lineage: refuse, never widen.
+  // Only the owner's pick for the thread itself stands.
+  if (!picks.ok && starterPicks !== undefined && resolved.source !== "thread-pick") {
+    yield* Effect.logWarning("MCP profiles: the starters' picks for sub-agents cannot be read", {
+      threadId: thread.id,
+      issue: picks.issue,
+    });
+    return yield* new ClaudeMcpProfileError({
+      reason: `${unreadableStarterPicks(starterPicks.where, picks.issue)} Until then this thread cannot start, or ${FIX}.`,
+    });
   }
   // A parent the store cannot give may be a task another machine delegated with a narrower
   // profile, so the thread refuses whatever the settings; only the owner's pick for it stands.
@@ -632,8 +684,11 @@ export const makeMcpProfileSettings = Effect.gen(function* () {
 
 type McpOverrides = { readonly mcpServers?: Readonly<Record<string, unknown>> | undefined };
 
-/** {@link makeThreadMcpProfileReads}, and the store's thread reads it uses. */
-const makeLineageReads = Effect.gen(function* () {
+/**
+ * {@link makeThreadMcpProfileReads}, the store's thread reads it uses (or `override`, a test's
+ * store) and the starters' picks.
+ */
+const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread) {
   const settingsService = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   // The adapter built alone (upstream's adapter tests): default settings and no store, so nothing
@@ -653,18 +708,27 @@ const makeLineageReads = Effect.gen(function* () {
       )
     : undefined;
   // A parent that cannot be read refuses the thread, as a missing one does.
-  const findThread: FindThread | undefined = store
-    ? (id) => store.findThread(id).pipe(Effect.orElseSucceed(() => null))
-    : alone
-      ? undefined
-      : () => Effect.succeed(null);
+  const findThread: FindThread | undefined =
+    override ??
+    (store
+      ? (id) => store.findThread(id).pipe(Effect.orElseSucceed(() => null))
+      : alone
+        ? undefined
+        : () => Effect.succeed(null));
   const readSettings = yield* makeMcpProfileSettings;
+  const starterPicks = yield* makeStarterPickStore;
+  const forThread = (
+    settings: ServerSettings,
+    thread: LineageThread,
+    options?: ProfileReadOptions,
+  ) => mcpProfileForThread(settings, thread, findThread, starterPicks, options);
   const reads = Effect.map(
     readSettings,
-    (settings) => (thread: LineageThread) => mcpProfileForThread(settings, thread, findThread),
+    (settings) => (thread: LineageThread) => forThread(settings, thread),
   );
-  return { reads, findThread };
+  return { reads, findThread, readSettings, forThread };
 });
+const makeLineageReads = makeLineageReadsWith();
 
 /**
  * One settings read, or a refusal, then threads' resolved profiles (or refusals) from it: two
@@ -683,6 +747,38 @@ export const makeThreadMcpProfiles = Effect.gen(function* () {
   return Effect.fn("ClaudeMcpProfile.profileFor")(function* (thread: LineageThread) {
     return yield* (yield* reads)(thread);
   });
+});
+
+/** {@link makeThreadMcpProfiles} over `findThread` instead of the store (tests). */
+export const makeThreadMcpProfilesWith = Effect.fnUntraced(function* (findThread: FindThread) {
+  const { reads } = yield* makeLineageReadsWith(findThread);
+  return Effect.fn("ClaudeMcpProfile.profileFor")(function* (thread: LineageThread) {
+    return yield* (yield* reads)(thread);
+  });
+});
+
+/**
+ * A starter's pick for a sub-agent (`delegate_task` `mcpProfile`), checked from one settings read
+ * against what `base` gets: `newChild`, the child about to be made here, read without a record of
+ * its own (an earlier try's does not count); else the parent of a task for another machine.
+ * `findThread` replaces the store (tests); the result's `findThread` is the one the check reads.
+ */
+export const makeStarterPickCheck = Effect.fnUntraced(function* (findThread?: FindThread) {
+  const lineage = yield* makeLineageReadsWith(findThread);
+  const check = Effect.fn("ClaudeMcpProfile.starterPick")(function* (
+    base: LineageThread,
+    pick: string,
+    newChild: boolean,
+  ) {
+    const settings = yield* lineage.readSettings;
+    const resolved = yield* lineage.forThread(
+      settings,
+      base,
+      newChild ? { noPickFor: base.id } : {},
+    );
+    return { base: resolved, pick: mcpStarterPickWithin(settings, pick, resolved.profile) };
+  });
+  return { check, findThread: lineage.findThread };
 });
 
 const NOT_IN_STORE = `T3 cannot read this thread from its store, so its MCP profile cannot be worked out and it cannot start: retry, or ${FIX}.`;
