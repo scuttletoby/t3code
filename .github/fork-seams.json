@@ -53,7 +53,7 @@
       "announced": {
         "since": "2026-11-28",
         "added": [
-          "authorAssociation: Schema.optional(Schema.NullOr(Schema.String)), // Fork: owner questions"
+          "authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions"
         ]
       }
     },
