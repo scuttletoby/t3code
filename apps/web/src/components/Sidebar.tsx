@@ -14,6 +14,8 @@ import {
 } from "./chat/threadContextDrag";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { requestCustomSnooze } from "./customSnoozeDialogStore";
+import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
+import * as ForkMcp from "./fork/mcpProfile/threadMcpProfileMenu"; // Fork (MCP profile)
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
@@ -155,6 +157,10 @@ import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
+import * as ForkRoles from "./fork/calmSidebar/threadRoleMenu"; // Fork (calm sidebar)
+import * as ForkAccountRule from "./fork/accountRule/threadAccountRuleMenu"; // Fork (account order)
+import { useForkCalmSidebar } from "./fork/calmSidebar/useForkCalmSidebar"; // Fork (calm sidebar)
+import * as ForkCalmList from "./fork/calmSidebar/calmSidebarList"; // Fork (calm sidebar)
 import {
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
@@ -555,6 +561,7 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
+  readonly forkTop?: ForkCalmList.Top; // Fork (calm sidebar): role rows, drawn above the list
 }) {
   const {
     projectScopeKey,
@@ -687,6 +694,7 @@ function useSidebarThreads(input: {
           };
         });
   const orderedThreads = [
+    ...ForkCalmList.topThreads(input.forkTop), // Fork (calm sidebar): role rows lead, as drawn
     ...pinnedThreads,
     ...(projectFolders === null
       ? activeThreads
@@ -705,8 +713,10 @@ function useSidebarThreads(input: {
   ] as const) {
     for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
   }
+  ForkCalmList.setTopSections(sectionByThreadKey, input.forkTop); // Fork (calm sidebar)
   return {
     ...partition,
+    ...ForkCalmList.dragKeys(partition, input), // Fork (calm sidebar): role rows drag out
     workingShelfEnabled,
     threads,
     searchableThreads:
@@ -753,6 +763,7 @@ function useSidebarThreads(input: {
     threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
     settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
     snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
+    ...ForkCalmList.parkedKeys(input.forkTop, settledThreads, snoozedThreads), // Fork (calm sidebar)
     sectionByThreadKey,
     pinnedKeys: pinnedThreads.map(threadShellKey),
     activeKeys: activeThreads.map(threadShellKey),
@@ -1491,6 +1502,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  // Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).
+  const forkCalm = useForkCalmSidebar({ listedThreads, scopedProjectKeys, isSearchingThreads });
   const {
     pinnedThreads,
     draggableThreadKeys,
@@ -1537,6 +1550,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     renamingRow:
       renamingThreadKey === null ? null : { key: renamingThreadKey, section: renamingSection },
     threads: listedThreads,
+    ...forkCalm.sidebarInput(routeRowThreadKey), // Fork (calm sidebar)
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
@@ -2123,6 +2137,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // order, so only Pinned sorts in the list.
   const isContextDrag =
     (projectFolders !== null && dragState?.activeSection !== "pinned") ||
+    forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out
     dragState?.contextDrag === true ||
     dragState?.activeSection === "working";
   // Over a folder that takes the thread, the lifted row goes home so it does not cover the folder.
@@ -2145,6 +2160,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     dragSensorRef.current = sensor;
   };
   const cancelThreadDrag = () => {
+    if (forkCalm.dragsOut(dragState?.activeKey)) return; // Fork (calm sidebar): a role row is drawn above the list, never leaves it
     dragSensorRef.current?.cancel();
   };
   // A dragged heading carries the listed threads of its group. The callbacks below read refs
@@ -3475,6 +3491,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         );
         // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
         const wasPoppedOut = isThreadPoppedOut(threadRef);
+        const forkHandoff = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)
+        const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             buildSidebarThreadMenuItems(
@@ -3510,6 +3528,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 ...(threadKey === routeThreadKey
                   ? { shortcutLabel: (command) => shortcutLabelForCommand(keybindings, command) }
                   : {}),
+                forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)
+                forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)
                 supports: {
                   settlement: configLoaded,
                   snooze: configLoaded,
@@ -3518,6 +3538,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 },
                 snoozePresets,
                 confirmsDelete: confirmThreadDelete,
+                forkHandoff, // Fork (HO5)
+                forkMcpProfile, // Fork (MCP profile)
               },
               messages,
             ),
@@ -3532,6 +3554,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !checkThreadOperations([thread], isThreadTriageAction(clicked.value), messages)
         )
           return;
+        if (ForkRoles.runIfThreadRoleMenuAction(threadRef, clicked.value)) return; // Fork (calm sidebar)
+        if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)
+        if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"
@@ -3547,6 +3572,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           return;
         }
         switch (clicked.value) {
+          case ForkHandoffMenu.HAND_OFF_NOW: // Fork (HO5)
+            return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)
           case "new-thread-on-branch":
             if (isMobile) setOpenMobile(false);
             return newThreadOnBranch(thread, handleNewThread, messages);
@@ -4258,6 +4285,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onDraftContextMenu={handleDraftContextMenu}
                         onFileDropDraft={handleFileDrop}
                       />,
+                      ...forkCalm.topRows(renderThreadRow), // Fork (calm sidebar): after the drafts, as jumps go
                     ];
                     for (const item of sidebarListItems) {
                       if (item.kind === "group") {
