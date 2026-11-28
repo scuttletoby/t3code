@@ -3,8 +3,15 @@ import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled"
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
+import * as ForkRoleMenu from "./fork/calmSidebar/threadRoleMenu.logic"; // Fork (calm sidebar)
+import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
+import * as ForkMcpMenu from "./fork/mcpProfile/threadMcpProfile.logic"; // Fork (MCP profile)
+import * as ForkAccountRuleMenu from "./fork/accountRule/threadAccountRuleMenu.logic"; // Fork (account order)
 
 export type ThreadActionMenuId =
+  | ForkRoleMenu.ThreadRoleMenuId // Fork (calm sidebar)
+  | ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)
+  | ForkAccountRuleMenu.AccountRuleMenuId // Fork (account order)
   | "find"
   | "popout"
   | "new-thread-on-branch"
@@ -142,6 +149,10 @@ export interface ThreadActionMenuState {
   readonly canTurnIntoProject?: boolean;
   /** Only for the open thread's menu: elsewhere these shortcuts would act on another thread. */
   readonly shortcutLabel?: (command: KeybindingCommand) => string | null;
+  readonly forkThreadRole?: ForkRoleMenu.ThreadRoleMenuState | undefined; // Fork (calm sidebar)
+  readonly forkHandoff?: ForkHandoffMenu.HandoffMenuState; // Fork (HO5)
+  readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)
+  readonly forkAccountRule?: ForkAccountRuleMenu.AccountRuleMenuState | undefined; // Fork (account order)
 }
 
 /**
@@ -680,6 +691,10 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
+    ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
+    ...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)
+    ...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)
+    ...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)
     {
       id: "copy-thread",
       label: resolve(msg("Copy link")),
