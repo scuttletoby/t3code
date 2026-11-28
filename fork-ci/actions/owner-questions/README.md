@@ -26,9 +26,8 @@ not ask again. The defaults:
 
 This is the rule of T3's own pages and tools (`packages/contracts/src/forkOwnerQuestions.ts`); both copies run the
 cases in [`rule-cases.json`](rule-cases.json) (who may decide, the dated form and the re-ask rule), so they cannot
-drift. T3's "Waiting on you" page applies the re-ask rule from the issue's label events (a bot's label counts as a
-person's until the GitHub issue read marks bots, a line announced in `.github/fork-seams.json`; the action then takes
-the label off within a run and the two agree again). It applies the author check once T3's issue read carries each
+drift. T3's "Waiting on you" page applies the re-ask rule from the issue's label events (T3's GitHub issue read marks a bot's,
+so this action's own label does not ask again there either). It applies the author check once T3's issue read carries each
 comment's association; until then it reads a comment by its words, so a stranger's `Owner decision:` can hide a
 question there that this action keeps labelled.
 
