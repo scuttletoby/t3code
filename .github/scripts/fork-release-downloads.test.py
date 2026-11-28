@@ -5,7 +5,7 @@ curl's plain --retry does not retry for a 403), then the pinned SHA256 checked b
 mismatch fails the step. End to end: each step's own run text, against a local HTTP server that answers with errors
 first (a curl on PATH sends the step's own flags there instead of to github.com). Nothing reaches GitHub.
 Run: python3 <this>. Needs PyYAML."""
-import concurrent.futures, functools, gzip, hashlib, lzma, http.server, io, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile
+import concurrent.futures, fcntl, functools, gzip, hashlib, lzma, http.server, io, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile
 import threading, unittest
 
 import yaml
@@ -84,28 +84,100 @@ class Server:
         self.httpd.server_close()
 
 
+# Every fake curl a test writes (its path, before it is opened), and while WATCH holds a list, what the audit hook saw:
+# ("write", path) for each opening of one to write, ("spawn", fds) for each process this one starts, fds being the
+# writable descriptors it held to a fake curl then. A process forked while one is open for writing (by another thread)
+# keeps that descriptor until it execs, and a fake curl run meanwhile fails: "bad interpreter: Text file busy".
+STUBS, WATCH = set(), None
+
+
+def audit(event, args):
+    if WATCH is None:
+        return
+    if event == "open" and isinstance(args[0], str) and args[0] in STUBS and (args[1] or "r") != "r":
+        WATCH.append(("write", args[0]))
+    elif event == "subprocess.Popen":
+        WATCH.append(("spawn", writable_stub_fds()))
+
+
+def writable_stub_fds():
+    stubs = set()
+    for path in list(STUBS):
+        try:
+            st = os.stat(path)
+            stubs.add((st.st_dev, st.st_ino))
+        except FileNotFoundError:
+            pass
+    held = []
+    for fd in range(3, 1024):
+        try:
+            st, flags = os.fstat(fd), fcntl.fcntl(fd, fcntl.F_GETFL)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) in stubs and flags & os.O_ACCMODE != os.O_RDONLY:
+            held.append(fd)
+    return held
+
+
+sys.addaudithook(audit)
+
+
+def write_stub(path, text):
+    """Writes an executable script and closes it before returning."""
+    STUBS.add(str(path))
+    with open(str(path), "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+
+
+class Step:
+    """A step's run text, ready to run as GitHub's default bash shell does: its server, its temp dir, and the fake curl
+    on PATH (written and closed here, so steps made before any of them runs leave no fake curl open while one starts)."""
+
+    def __init__(self, run, errors, sha=None):
+        xz = ".tar.xz" in run
+        self.run_text, self.server = run, Server(errors)
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-release-downloads."))
+        try:
+            (self.tmp / "bin").mkdir()
+            (self.tmp / "runner").mkdir()
+            # Sends github.com's URLs to the local server, every flag as the step has it.
+            write_stub(self.tmp / "bin/curl", '#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
+                       f'  args+=("${{a/#https:\\/\\/github.com\\//http://127.0.0.1:{self.server.port}/}}")\n'
+                       f'done\nexec {REAL_CURL} "${{args[@]}}"\n')
+        except BaseException:
+            self.server.close()
+            raise
+        self.env = {"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.tmp / "runner"),
+                    "VERSION": VERSION, "SHA256": sha or hashlib.sha256(archive_bytes(xz)).hexdigest(),
+                    "HOME": str(self.tmp)}
+
+    def __call__(self):
+        """Returns (process, server requests, temp dir)."""
+        try:
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.run_text], cwd=self.tmp,
+                               env=self.env, capture_output=True, text=True, timeout=180)
+            return p, self.server.requests, self.tmp
+        finally:
+            self.server.close()
+
+
 def run_step(run, errors, sha=None):
-    """Runs a step's run text as GitHub's default bash shell does. Returns (process, server requests, temp dir)."""
-    xz = ".tar.xz" in run
-    server = Server(errors)
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-release-downloads."))
+    return Step(run, errors, sha)()
+
+
+def run_all(steps, errors):
+    """Every step at once, one thread each: all of them made (each fake curl written and closed) before any starts."""
+    made = []
     try:
-        (tmp / "bin").mkdir()
-        (tmp / "runner").mkdir()
-        wrapper = tmp / "bin/curl"
-        # Sends github.com's URLs to the local server, every flag as the step has it.
-        wrapper.write_text('#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
-                           f'  args+=("${{a/#https:\\/\\/github.com\\//http://127.0.0.1:{server.port}/}}")\n'
-                           f'done\nexec {REAL_CURL} "${{args[@]}}"\n')
-        wrapper.chmod(0o755)
-        env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp / "runner"),
-               "VERSION": VERSION, "SHA256": sha or hashlib.sha256(archive_bytes(xz)).hexdigest(),
-               "HOME": str(tmp)}
-        p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], cwd=tmp, env=env,
-                           capture_output=True, text=True, timeout=180)
-        return p, server.requests, tmp
-    finally:
-        server.close()
+        for _, step in steps:
+            made.append(Step(step["run"], errors))
+    except BaseException:
+        for each in made:
+            each.server.close()
+        raise
+    with concurrent.futures.ThreadPoolExecutor(len(made)) as pool:
+        return list(pool.map(lambda step: step(), made))
 
 
 def tools(tmp):
@@ -139,14 +211,31 @@ class EndToEnd(unittest.TestCase):
         # 403 (what failed #1163's run), then 503: each step still installs its tool. All four at once (each waits
         # curl's backoff, about 3 s).
         steps = download_steps()
-        with concurrent.futures.ThreadPoolExecutor(len(steps)) as pool:
-            results = list(pool.map(lambda s: run_step(s[1]["run"], [403, 503]), steps))
+        results = run_all(steps, [403, 503])
         for (label, _), (p, requests, tmp) in zip(steps, results):
             with self.subTest(label):
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertEqual(requests, 3)
                 self.assertTrue(tools(tmp), "no tool unpacked")
             shutil.rmtree(tmp)
+
+    def test_no_fake_curl_open_for_writing_once_a_process_starts(self):
+        # The question: when the steps run at once, can a process start (fork) while a fake curl is still open for
+        # writing, so that it holds the file open and that curl then fails as "Text file busy" (#1194, #1213)? Every
+        # fake curl must be written before the first process starts, and none held writable at any start.
+        global WATCH
+        steps, WATCH = download_steps(), []
+        try:
+            results = run_all(steps, [])
+        finally:
+            seen, WATCH = WATCH, None
+        for _, _, tmp in results:
+            shutil.rmtree(tmp)
+        writes = [i for i, (kind, _) in enumerate(seen) if kind == "write"]
+        spawns = [i for i, (kind, _) in enumerate(seen) if kind == "spawn"]
+        self.assertEqual((len(writes), len(spawns)), (len(steps), len(steps)), seen)
+        self.assertLess(max(writes), min(spawns), f"a fake curl written after a process started: {seen}")
+        self.assertEqual([fds for kind, fds in seen if kind == "spawn" and fds], [], "a fake curl open at a start")
 
     def test_checksum_mismatch_fails_closed(self):
         for label, step in download_steps():
