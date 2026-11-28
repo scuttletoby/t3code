@@ -295,6 +295,12 @@ export function fallbackStep(
 
 /** Finished runs a kind's learned cost looks back on (heavy keeps as many in its `peaks.json`). */
 export const AGENT_PEAK_RUNS = 20;
+/**
+ * Finished runs of a kind before its learned cost may go below the start cost. After 10 alike runs
+ * the next tops them all at most 1 time in 11 (and the 15 % headroom covers most of those); half of
+ * `AGENT_PEAK_RUNS`, so it lowers before the window is full. `learnedBounds.minPercent` is the floor.
+ */
+export const AGENT_RUNS_TO_LOWER = 10;
 /** A learned cost is the highest peak plus this much (heavy's x 1.15)... */
 const PEAK_HEADROOM_PERCENT = 115;
 /** ...rounded up to this many MB. */
@@ -307,13 +313,17 @@ const PEAK_ROUND_MB = 128;
  */
 export type AgentPeaks = Readonly<Record<string, ReadonlyArray<number>>>;
 
-/** `peaks` with one more finished run of `kind`; a peak that is not a whole reading changes nothing. */
+/**
+ * `peaks` with one more finished run of `kind`. A peak that is not a reading of a run (not finite,
+ * negative or zero: an agent always uses memory) changes nothing and is no run, so it never counts
+ * toward `AGENT_RUNS_TO_LOWER`.
+ */
 export function recordAgentPeak(peaks: AgentPeaks, kind: string, peakMb: number): AgentPeaks {
-  if (!Number.isFinite(peakMb) || peakMb < 0) return peaks;
+  if (!Number.isFinite(peakMb) || peakMb <= 0) return peaks;
   return { ...peaks, [kind]: [...(peaks[kind] ?? []), Math.ceil(peakMb)].slice(-AGENT_PEAK_RUNS) };
 }
 
-/** The version of the agent peaks file; a file with any other version is read as no runs. */
+/** The version of the agent peaks file this server writes and reads. */
 const AGENT_PEAKS_FILE_VERSION = 1;
 
 /** The text of the agent peaks file for `peaks` (the server writes it after every learned run). */
@@ -321,23 +331,38 @@ export function encodeAgentPeaks(peaks: AgentPeaks): string {
   return `${JSON.stringify({ version: AGENT_PEAKS_FILE_VERSION, peaks }, null, 2)}\n`;
 }
 
+/** What an agent peaks file holds; `newer`: a newer server wrote it, so it is left as it is. */
+export interface AgentPeaksRead {
+  readonly peaks: AgentPeaks;
+  readonly newer: boolean;
+}
+
 /**
- * The peaks an agent peaks file holds, for `rule`'s agent kinds only. Each run goes through
- * `recordAgentPeak` again, so a peak that is not a whole reading is dropped and at most the last
- * `AGENT_PEAK_RUNS` are kept. A file that does not parse, or has another version or shape, holds no
- * runs: the start costs, never lower ones.
+ * The peaks a file holds for `rule`'s agent kinds, each run through `recordAgentPeak` again (bad
+ * peaks dropped, the last `AGENT_PEAK_RUNS` kept). Unparsable, another version or shape: no runs. A
+ * higher version (a newer server's, after a downgrade) is no runs too and `newer`: never overwrite.
  */
-export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaks {
+export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaksRead {
+  const none = (newer: boolean): AgentPeaksRead => ({ peaks: {}, newer });
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    return {};
+    return none(false);
   }
-  if (typeof value !== "object" || value === null) return {};
+  if (typeof value !== "object" || value === null) return none(false);
   const file = value as { readonly version?: unknown; readonly peaks?: unknown };
-  if (file.version !== AGENT_PEAKS_FILE_VERSION) return {};
-  if (typeof file.peaks !== "object" || file.peaks === null || Array.isArray(file.peaks)) return {};
+  if (
+    typeof file.version === "number" &&
+    Number.isInteger(file.version) &&
+    file.version > AGENT_PEAKS_FILE_VERSION
+  ) {
+    return none(true);
+  }
+  if (file.version !== AGENT_PEAKS_FILE_VERSION) return none(false);
+  if (typeof file.peaks !== "object" || file.peaks === null || Array.isArray(file.peaks)) {
+    return none(false);
+  }
   const stored = file.peaks as Readonly<Record<string, unknown>>;
   let peaks: AgentPeaks = {};
   for (const [kind, spec] of Object.entries(rule.kinds)) {
@@ -347,13 +372,13 @@ export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaks {
       if (typeof run === "number") peaks = recordAgentPeak(peaks, kind, run);
     }
   }
-  return peaks;
+  return { peaks, newer: false };
 }
 
 /**
- * A kind's cost before raises: the highest peak of its last runs x 1.15, rounded up to 128 MB, never
- * below the rule's start cost (learning only raises a cost) and never above
- * `learnedBounds.maxPercent` of it, as the rule clamps it. No run yet: the start cost.
+ * A kind's cost before raises: its last runs' highest peak x 1.15, up to 128 MB, within the rule's
+ * `learnedBounds` of the start cost. Below `AGENT_RUNS_TO_LOWER` runs the start cost is the floor
+ * (few runs only raise it); then it follows the peaks down too. One big run raises it at once.
  */
 export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: string): number {
   const startMb = rule.kinds[kind]!.startMb;
@@ -362,8 +387,12 @@ export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: stri
   const highest = Math.max(...runs);
   const learned =
     Math.ceil((highest * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB;
-  const maxMb = Math.floor((startMb * rule.learnedBounds.maxPercent) / 100);
-  return Math.min(maxMb, Math.max(startMb, learned));
+  const { minPercent, maxPercent } = rule.learnedBounds;
+  const floorMb =
+    runs.length >= AGENT_RUNS_TO_LOWER ? Math.ceil((startMb * minPercent) / 100) : startMb;
+  const maxMb = Math.floor((startMb * maxPercent) / 100);
+  // `!(learned > floorMb)`: a learned cost that is not a number (NaN) never lowers one.
+  return Math.min(maxMb, !(learned > floorMb) ? floorMb : learned);
 }
 
 /**
