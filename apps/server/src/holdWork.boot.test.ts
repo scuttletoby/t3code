@@ -5,6 +5,7 @@
  * it and marks the home; then normally, which runs the work but still holds Connect on the marked
  * home; then normally with the marker deleted, which releases the tunnel.
  */
+import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
@@ -627,7 +628,10 @@ const seedThreads = (dbPath: string, nowMs: number, activityRoot: string) => {
     }
   }).pipe(
     Effect.provide(
-      Layer.merge(ProjectionStore.layer, ProjectStore.layer).pipe(
+      Layer.merge(
+        ProjectionStore.layer.pipe(Layer.provide(EffectNodeCrypto.layerDigest)),
+        ProjectStore.layer,
+      ).pipe(
         Layer.provideMerge(SqlitePersistence.layerFromPath(dbPath)),
         Layer.provide(NodeServices.layer),
       ),
