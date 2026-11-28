@@ -1112,6 +1112,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   >();
   const statusFetchProcesses = yield* Semaphore.make(4);
+  // A new worktree's background index refresh, by resolved worktree path. It writes beside the
+  // index in the worktree's Git folder, which `git worktree remove` deletes, so a removal stops
+  // it first (see refreshNewWorktreeIndex).
+  const indexRefreshes = new Map<string, { fiber?: Fiber.Fiber<void> }>();
 
   // Git runs these around a push: `pre-push`, and `reference-transaction` as it records the
   // pushed ref. Server-side hooks run in the remote, and automatic maintenance is off here.
@@ -6480,6 +6484,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return patterns.stdout;
   });
 
+  // Stops a worktree's background index refresh and waits for it to end, its Git process and its
+  // lock release included, so nothing writes into the worktree's Git folder while Git deletes it.
+  // Until then `git worktree remove` can fail with "Directory not empty" and keep the worktree
+  // registered. The index is only refreshed for speed, so a removal that then fails loses nothing.
+  const stopIndexRefresh = (worktreePath: string) =>
+    Effect.suspend(() => {
+      const running = indexRefreshes.get(path.resolve(worktreePath))?.fiber;
+      return running === undefined ? Effect.void : Fiber.interrupt(running);
+    });
+
   // A checkout stamps most files in the second it writes the index, and Git re-reads every file
   // stamped in the index's own second or later ("racily clean") on each status, diff and add.
   // T3's own git calls never rewrite a worktree's index, so refresh it once.
@@ -6530,9 +6544,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // take the lock only to swap it in, unless Git holds it or the index changed since the copy.
     const copyPath = `${indexPath}.t3-refresh`;
     const lockPath = `${indexPath}.lock`;
+    const refreshKey = path.resolve(worktreePath);
     const stamp = (info: FileSystem.File.Info) =>
       `${info.size}:${Option.getOrUndefined(info.ino)}:${Option.getOrUndefined(info.mtime)?.getTime()}`;
-    yield* Effect.gen(function* () {
+    // A folder made again at this path replaces the one the older refresh was for.
+    yield* stopIndexRefresh(worktreePath);
+    const entry: { fiber?: Fiber.Fiber<void> } = {};
+    entry.fiber = yield* Effect.gen(function* () {
       yield* Effect.sleep(Duration.millis(delay));
       const copied = stamp(yield* fileSystem.stat(indexPath));
       yield* fileSystem.copyFile(indexPath, copyPath);
@@ -6557,8 +6575,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }).pipe(
       Effect.ensuring(fileSystem.remove(copyPath).pipe(Effect.ignore)),
       Effect.ignore({ log: "Debug" }),
-      Effect.forkIn(serviceScope),
+      Effect.onExit(() =>
+        Effect.sync(() => {
+          if (indexRefreshes.get(refreshKey) === entry) indexRefreshes.delete(refreshKey);
+        }),
+      ),
+      Effect.forkIn(serviceScope, { startImmediately: false }),
     );
+    indexRefreshes.set(refreshKey, entry);
   });
 
   // Git writes the lock reason during registration, before checkout or user hooks can run.
@@ -7400,6 +7424,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // folder than this path. Resolving it once keeps Git, the Windows deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
+    yield* stopIndexRefresh(target);
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
