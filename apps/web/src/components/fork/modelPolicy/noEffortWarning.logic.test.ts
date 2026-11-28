@@ -170,6 +170,18 @@ describe("nextTurnSelections", () => {
     expect(warns(selections)).toEqual({ modelName: "Claude Opus 5.5" });
   });
 
+  it("sends only the fan-out once it no longer holds the composer's own model", () => {
+    // The composer's model was taken out of the fan-out in the picker: its no-effort choice is
+    // not sent, so it shows no banner.
+    const fanout = [
+      { ...opus, options: [{ id: "effort", value: "high" }] },
+      { instanceId: CODEX, model: "gpt-plain" },
+    ];
+    const selections = nextTurnSelections({ selection: bare, fanout, draft: true });
+    expect(selections).toEqual(fanout);
+    expect(warns(selections)).toBeNull();
+  });
+
   it("reads the fan-out only on a draft, as the send does", () => {
     // A thread on the server sends the composer's selection alone, whatever fan-out is stored.
     const selections = nextTurnSelections({ selection: withEffort, fanout: [opus], draft: false });

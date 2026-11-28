@@ -116,8 +116,15 @@ it("warns while the next turn names no effort, until one is picked", async () =>
   await expect.element(banner).not.toBeInTheDocument();
 });
 
+// A second model with an effort control, which a stored fan-out names with no effort.
+const twoModelProvider = {
+  ...provider,
+  models: [...provider.models, { ...provider.models[0]!, slug: "gpt-5.5", name: "GPT-5.5" }],
+};
+
 it("reads a stored fan-out only on a draft, as the send does", async () => {
-  // The thread names an effort; a fan-out stored under its key names none for the same model.
+  // The thread names an effort. A fan-out stored under its key also names GPT-5.5 with no effort:
+  // the composer is not on that model, so only the draft check keeps its entry out of the list.
   const thread = {
     ...threadWithHistory("thread-with-effort", 1),
     modelSelection: {
@@ -128,7 +135,7 @@ it("reads a stored fan-out only on a draft, as the send does", async () => {
   };
   using _environment = installFakeEnvironment([thread], {
     acceptCommands: true,
-    providers: [provider],
+    providers: [twoModelProvider],
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -139,6 +146,7 @@ it("reads a stored fan-out only on a draft, as the send does", async () => {
   );
   appAtomRegistry.set(fanoutAtom, [
     { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" },
   ]);
   using _resetFanout = { [Symbol.dispose]: () => appAtomRegistry.set(fanoutAtom, null) };
   const router = getRouter(
