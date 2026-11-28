@@ -147,9 +147,24 @@ const personOnlyKeysIn = (tool: Tool.Any): ReadonlyArray<string> =>
   propertyNames(
     withoutMachineOnlyFields(Tool.getJsonSchema(tool) as { [key: string]: unknown }),
   ).flatMap((name) => {
-    const key = PERSON_ONLY.get(normalize(name));
+    if (Object.hasOwn(NARROWING_PICKS, `${tool.name}.${name}`)) return [];
+    // A name that only contains a setting's (`narrowMcpProfile`, `mcp_profile_override`) counts too.
+    const normalized = normalize(name);
+    const key =
+      PERSON_ONLY.get(normalized) ??
+      [...PERSON_ONLY].find(([setting]) => normalized.includes(setting))?.[1];
     return key === undefined ? [] : [key];
   });
+
+/**
+ * Tool fields named after a person-only setting that can only take tools away, by tool and field,
+ * each with where that is enforced. The setting's own name, and the field on any other tool, are
+ * still found.
+ */
+const NARROWING_PICKS: Readonly<Record<string, string>> = {
+  "delegate_task.narrowMcpProfile":
+    "the sub-agent's MCP profile: refused unless within what it gets without it, and cut to that on every read (fork/delegateMcpProfile.ts, mcpProfileResolve.ts starterPick)",
+};
 
 /** Keys that give a schema a shape; a node with none of them takes any value. */
 const SHAPED = ["type", "$ref", "anyOf", "oneOf", "allOf", "enum", "const", "properties", "items"];
@@ -327,6 +342,33 @@ describe("person-only fork settings", () => {
       personOnlyKeysIn(tool).map((key) => `${tool.name}: ${key}`),
     );
     expect(found).toEqual([]);
+  });
+
+  it("catches a field named after one even on delegate_task; only a reviewed narrowing pick passes", () => {
+    const fields = (name: string, keys: ReadonlyArray<string>) =>
+      Tool.make(name, {
+        parameters: Schema.Struct(
+          Object.fromEntries(keys.map((key) => [key, Schema.optionalKey(Schema.String)])),
+        ),
+      });
+    // The setting's own name on delegate_task, and a name that only contains it, are still found.
+    expect(personOnlyKeysIn(fields("delegate_task", ["narrowMcpProfile", "mcpProfile"]))).toEqual([
+      "mcpProfile",
+    ]);
+    expect(personOnlyKeysIn(fields("delegate_task", ["mcp_profile_override"]))).toEqual([
+      "mcpProfile",
+    ]);
+    // The reviewed pick on any other tool is found.
+    expect(personOnlyKeysIn(fields("t3_thread_launch", ["narrowMcpProfile"]))).toEqual([
+      "mcpProfile",
+    ]);
+    // Each reviewed pick is a field its tool really has, so no stale entry lets one through.
+    for (const entry of Object.keys(NARROWING_PICKS)) {
+      const [toolName = "", field = ""] = entry.split(".");
+      const tool = tools.get(toolName);
+      expect(tool, entry).toBeDefined();
+      expect(propertyNames(Tool.getJsonSchema(tool!)), entry).toContain(field);
+    }
   });
 
   it("catches a tool whose input names one, in any spelling or depth", () => {
