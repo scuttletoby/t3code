@@ -303,7 +303,8 @@ PREFIX = 'Refused by actions-disable-guard: '
 
 
 def reason(what, hint=''):
-    return f'{PREFIX}{what}. {hint + " " if hint else ""}{RULE}'
+    """The refusal: what was refused and why, what to do instead, then the owner rule."""
+    return f'{PREFIX}{what}. {"What to do instead: " + hint + " " if hint else ""}{RULE}'
 
 
 class Slow(BaseException):
@@ -314,9 +315,10 @@ def out_of_time(*_):
     raise Slow()
 
 
+SLOW_HINT = ('If it does not switch anything off, run it as smaller Bash calls (the part that calls gh or an HTTP '
+             'client on its own); tell the owner if this repeats.')
 SLOW = reason(f'the guard could not finish reading this command and the scripts it runs within {BUDGET:g} s of '
-              'its start, so it refuses (a hook that runs out of time would let the command through unread)',
-              'Run it as smaller commands; tell the owner if this repeats.')
+              'its start, so it refuses (a hook that runs out of time would let the command through unread)', SLOW_HINT)
 
 
 def process_age():
@@ -922,16 +924,35 @@ def quote(tok):
     return "'" + tok.replace("'", "'\\''") + "'"
 
 
+ASSIGN_RE = re.compile(r'^[A-Za-z_]\w*(\[[^\]]*\])?=')
+DUR_RE = re.compile(r'^\d+(\.\d+)?[smhd]?$')
+
+
 def is_assign(tok):
-    return re.match(r'^[A-Za-z_]\w*(\[[^\]]*\])?=', tok) is not None
+    return ASSIGN_RE.match(tok) is not None
 
 
 def is_dur(tok):
-    return re.match(r'^\d+(\.\d+)?[smhd]?$', tok) is not None or tok == '{}'
+    return DUR_RE.match(tok) is not None or tok == '{}'
+
+
+_HEADS = {}   # head() of a word list: one shell text asks it of each command ~20 times (a 400 KB script: 1 M calls)
 
 
 def head(toks):
-    """(index of the command word after assignments and wrappers, which of shell/eval/xargs wrapped it)."""
+    """(index of the command word after assignments and wrappers, which of shell/eval/xargs wrapped it). The words
+    alone decide it, so the answer is kept (a frozenset, so no caller changes a kept answer)."""
+    key = tuple(toks)
+    got = _HEADS.get(key)
+    if got is None:
+        if len(_HEADS) > 20_000:
+            _HEADS.clear()
+        h, via = head_of(key)
+        got = _HEADS[key] = (h, frozenset(via))
+    return got
+
+
+def head_of(toks):
     i, via, prev_flag, script_next = 0, set(), False, False
     while i < len(toks):
         t = toks[i]
@@ -3215,7 +3236,7 @@ def sed_reason(args, ctx, own, fed):
             return unproven(tok, 'where `sed` runs its text as shell commands (the `e` command or the s///e flag)')
         flow['unknown'] = 'sed e'   # its input may come from anywhere
     if writes and tok:   # sed -n 'w run.sh' p.txt: the text gets a name a later word may run
-        flow['free'] = tok
+        flow['free'], flow['free_to'] = tok, 'writes to a file with `sed w`'
     return None
 
 
@@ -3380,8 +3401,32 @@ def data_gate(word, args, ctx, own, fed, loose):
     if tok and ctx.get('proven'):   # the text is a script the same command runs: it was read as shell text
         return None
     if tok and (ctx.get('leak') or moved or (own and word in WRITERS)):
-        flow['free'] = tok
+        flow['free'], flow['free_to'] = tok, flow_to(word, ctx, moved)
     return None
+
+
+def file_hint(word):
+    """What to do instead when text that names a token goes into the words or input of a word the guard does not
+    know: a file argument is data to the guard."""
+    return (f'If `{word}` only handles the text, write the text to a file first (an edit tool, or a Bash call of its '
+            f'own) and give `{word}` that file as an argument, not through a pipe, $(..), its input or its words.')
+
+
+def flow_to(word, ctx, moved):
+    """Where a data word sends text that names a guarded token, for the refusal: `writes it to the file x.md`."""
+    files = [f'`{redact(t)}`' for t in ctx.get('targets', ()) if not hidden(t)][:3]
+    if files:
+        return f'writes to the file{"s" if len(files) > 1 else ""} {", ".join(files)}'
+    if moved:
+        return f'gives a file that holds it another name with `{word}`'
+    if word in WRITERS:
+        return f'writes to a file with `{word}`'
+    cmd = ctx.get('cmd') or {}
+    if cmd.get('sub'):
+        return f'hands on from `{word}` into the words of another command ($(..))'
+    if cmd.get('pipe'):
+        return f'pipes on from `{word}`'
+    return f'passes on from `{word}`'
 
 
 SHELL_EXT = ('.sh', '.bash', '.zsh')
@@ -3547,7 +3592,7 @@ def launcher_gate(toks, h, ctx, own, fed, loose):
     name = redact(os.path.basename(word)) if not hidden(word) else 'a command word from a variable'
     if (own or fed) and not ctx.get('nogate'):
         return unproven(own or fed, f'and runs `{name}`, a command word the guard does not know (a launcher, a '
-                                    'project tool, a renamed program ..)')
+                                    'project tool, a renamed program ..)', file_hint(name))
     i = runner_at(toks, h + 1)
     r = (i is not None and segment_reason(toks[i:], ctx, loose)) or arg_scripts_reason(name, toks[h + 1:], ctx)
     if r:
@@ -3559,8 +3604,12 @@ def launcher_gate(toks, h, ctx, own, fed, loose):
 def flow_reason(flow):
     """The whole command read: token text that went somewhere, next to a word the guard could not read."""
     if flow.get('free') and flow.get('unknown'):
-        return unproven(flow['free'], f'in text that goes on (a pipe, a file, a variable), and that also runs '
-                                      f'`{flow["unknown"]}`, which the guard cannot read')
+        to = flow.get('free_to') or 'passes on (a pipe, a file, a variable)'
+        return unproven(flow['free'], f'in text it {to}, and it also runs `{flow["unknown"]}`, which the guard '
+                                      'cannot read and which could run that text',
+                        file_hint(flow['unknown']) if to.startswith(('pipes', 'hands on')) else
+                        f'If nothing here switches anything off, run them as separate Bash calls: the part that {to} '
+                        f'in one, the part with `{flow["unknown"]}` in another. Each passes on its own.')
     if flow.get('env') and (flow.get('unknown') or flow.get('ran')):
         return unproven(flow['env'], 'in an exported variable, which the programs run after it may take as a '
                                      'command (PAGER, GIT_SSH_COMMAND ..)')
@@ -4047,6 +4096,7 @@ def segment_reason(toks, ctx, loose):
     if toks[h] in ctx.get('funcs', ()) or expansions:
         if own or fed:   # its body is in the text and was read; the words it gets may go anywhere
             flow['free'] = own or fed
+            flow['free_to'] = f'hands to the shell function `{redact(toks[h])}`'
         return None
     files = cmd_files(toks[h], ctx, False)
     if any(is_self(p, ctx) for p, _ in files):
