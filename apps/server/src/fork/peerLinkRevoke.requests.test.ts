@@ -138,7 +138,10 @@ const makeLaptopWith = (
     const layerDatabase = Layer.succeedContext(database);
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+      ProjectionStore.layer.pipe(
+        Layer.provide(layerDatabase),
+        Layer.provide(NodeCrypto.layerDigest),
+      ),
       ProviderReplayHarness.layerWithRegistry(
         { name: "peer-link-requests" },
         ProviderAdapterRegistry.layerFromAdapters([adapter]),
