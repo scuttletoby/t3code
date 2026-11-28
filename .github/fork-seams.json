@@ -773,6 +773,17 @@
         "<ForkWorkPanel {...props} density={density} />"
       ]
     },
+    "apps/server/src/vcs/GitVcsDriver.ts": {
+      "why": "A checkpoint restore (a thread rewind) writes the index while a new worktree's background index refresh may hold index.lock to swap its refreshed copy in, so a rewind right after its task folder was recreated failed with \"Git's index is locked\" (flaky CheckpointRollbackService.taskFolder test \"restores a task folder storage cleanup removed before rewinding it\"). restoreCheckpoint first stops the refresh of the worktree it restores in and waits for it, through fork/worktreeIndexRefreshes.ts (see the GitVcsDriverCore.ts entry). Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream fixes it.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
+          "yield* WorktreeIndexRefreshes.stopWithin(input.cwd); // Fork: a refresh swap holds index.lock"
+        ]
+      }
+    },
     "apps/server/src/vcs/GitVcsDriverCore.ts": {
       "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) writes index.t3-refresh and index.lock in the worktree's Git folder, which `git worktree remove` deletes: a refresh still running made the remove fail (\"failed to delete '.git/worktrees/<id>': Directory not empty\") and keep the worktree, so a cancelled launch kept its task folder (flaky ThreadLaunchService test \"cancels task folder setup with side chat\"). fork/worktreeIndexRefreshes.ts tracks each refresh by worktree path; removeWorktree stops it and waits before Git runs, and a new refresh at the same path stops the older one first. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Upstream has the same race; drop these lines if upstream fixes it.",
       "added": [],
