@@ -106,7 +106,7 @@ the upstream sync tag prefix):
   new check, up to 3 per commit.
 - **Old or empty journal:** a missing, broken or other-version journal is read as empty. Only **open** heads are
   rebuilt from GitHub (as above); the history is not, so the parity report and its phase 3 gate start again from
-  0. A check belongs to one commit, so it cannot meet a newer head.
+  zero. A check belongs to one commit, so it cannot meet a newer head.
 
 ## Parity report
 
@@ -155,12 +155,12 @@ note): the rows the T3 work panel (#1136) shows.
 - `appId` and `auth.ghAs`: the CI App (Checks write; Actions, Contents and Pull requests read; this repository only),
   through the gh-apps kit's `gh-as`, so its key stays root's: this user, the jobs and the agents never read it.
 - `checkName`: not `fork-ci-result` or `head_check` (refused).
+- `launch`: the fleet launcher's argv (with `sudo -n`, as the dispatcher runs it).
 
 **A gh-apps host of its own.** gh-apps lets every user in `agent_users` use every App of the host, and allows one
 App per repository. So the lane runs on a host whose `/etc/gh-apps/config.json` has only the lane's service user in
 `agent_users`, with the CI App as the only App of this repository. Each tick checks that (`ERROR host`, exit 2,
 nothing called otherwise): an agent on that host could post a green check as the CI App.
-- `launch`: the fleet launcher's argv (with `sudo -n`, as the dispatcher runs it).
 
 State: `~/.local/state/ci-lane/` (`$XDG_STATE_HOME`; `--state-dir`): `state.json` (open heads, the last 500 finished
 ones for parity) and `lock`. Exit codes: 0 fine, 1 a pass with errors (each logged), 2 a config problem.
