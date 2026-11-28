@@ -44,10 +44,13 @@ import {
   enforceCosts,
   enforceDecision,
   enforceStep,
+  learnedAgentMb,
+  recordAgentPeak,
   runningKind,
   slotRuleObservation,
   unreadFixed,
   WRITER_KIND,
+  type AgentPeaks,
   type EnforceState,
   type EnforceTier,
 } from "@t3tools/shared/slotObserve";
@@ -665,6 +668,31 @@ const make = Effect.gen(function* () {
   };
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
+  /** The highest memory demand read of each of those children while it runs (MB, by thread). */
+  const runPeaks = new Map<string, number>();
+  /**
+   * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
+   * D5). Memory only: a restart learns again from the rule's start costs, never lower ones.
+   */
+  let agentPeaks: AgentPeaks = {};
+
+  /** A child the gate started is no longer running or starting: its run's peak teaches its kind. */
+  const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
+    const peakMb = runPeaks.get(threadId);
+    runPeaks.delete(threadId);
+    if (peakMb === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
+    const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
+    agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
+    const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
+    if (afterMb !== beforeMb) {
+      yield* Effect.logInfo("agent slots: an agent kind's cost learned from its last runs", {
+        kind,
+        peakMb,
+        beforeMb,
+        afterMb,
+      });
+    }
+  });
 
   /**
    * One reading of the machine, the running agents' memory and the OOM counters (within
@@ -675,7 +703,13 @@ const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     const read = yield* observer.enforceRead(threadIds, Object.keys(ruleState.fallback.agentKills));
-    if (read !== null) tier = read.tier;
+    if (read !== null) {
+      tier = read.tier;
+      for (const [threadId, demandMb] of read.demand) {
+        if (demandMb === null || !kinds.has(threadId)) continue;
+        runPeaks.set(threadId, Math.max(runPeaks.get(threadId) ?? 0, demandMb));
+      }
+    }
     const step = enforceStep(CAPACITY_RULE, ruleState, {
       facts: read?.facts ?? null,
       oomKills: read === null ? "unreadable" : read.oomKills,
@@ -724,12 +758,15 @@ const make = Effect.gen(function* () {
       nowMs,
     );
     const named = new Set((yield* Ref.get(entries)).flatMap((entry) => entry.childThreadId ?? []));
-    for (const threadId of kinds.keys()) {
-      if (!named.has(threadId) && !read.visible.has(threadId)) kinds.delete(threadId);
+    for (const [threadId, kind] of kinds) {
+      if (named.has(threadId) || read.visible.has(threadId)) continue;
+      kinds.delete(threadId);
+      yield* runEnded(threadId, kind);
     }
     const state = ruleState;
+    const peaks = agentPeaks;
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises);
+    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises, peaks);
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
@@ -753,6 +790,7 @@ const make = Effect.gen(function* () {
           settledBefore: step.settledBefore,
           strictBefore: step.strictBefore,
           nowMs,
+          peaks,
         });
         const counted = running.length + starting.length;
         if (record) {
