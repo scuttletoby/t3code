@@ -1439,6 +1439,8 @@ settings, not a tag on the thread, so a project has at most one orchestrator and
 setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/138)). The default,
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
 that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
+The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
+([assistant.md](assistant.md)).
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
