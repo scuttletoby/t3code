@@ -579,9 +579,10 @@ class ForkConfig(unittest.TestCase):
         return rj.judge(self.review, [('M', (path,))], FORK_CONFIG)
 
     def test_it_parses_in_enforce_with_the_owners_numbers_and_no_person_yet(self):
-        r = self.review   # #82 #99 #100 decided 2026-11-14; no override author while agents post as the owner (#78)
+        r = self.review   # #82 #99 #100 decided 2026-11-14, cap of 2 rounds 2026-11-16; no override author while agents
+        # post as the owner (#78)
         self.assertEqual((r.mode, r.findings, r.rounds.approach_at, r.rounds.max, r.warnings, r.override_authors),
-                         ('enforce', True, 3, 4, (), ()))
+                         ('enforce', True, 2, 2, (), ()))
         self.assertEqual(r.order, ())
         self.assertGreaterEqual(r.min_lenses.critical, r.min_lenses.normal + 1)   # #82: one extra review
         self.assertEqual(r.rounds.approach_lens, 'approach')
