@@ -513,7 +513,7 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       const header = lensHeader(post.body);
       const quick =
         (header !== null && isQuickCheckName(header[0])) || nitOnlyValues(post.body).length > 0;
-      if (!quick || post.override !== undefined) continue;
+      if (!quick || trustedOverride(post)) continue;
       const key = header === null ? null : lensKey(header[0]);
       const problem = quickCheckProblem(
         post,

@@ -375,6 +375,12 @@ describe("lens_arm reads a quick check the why cites (owner's rule, #888)", () =
     );
   });
 
+  it("a cited quick check with an override field that is no trusted override is still checked (review r2)", () => {
+    const cited = quick(A, "yes", CLEAN, { override: "abc" });
+    const plan = arm({ posts: [post("code", B), cited, quick(A, "yes")], why: cited.where });
+    refusedWith(plan, "quickCheck", /a newer quick-check comment replaced/u);
+  });
+
   it("a cited comment T3 cannot see among the counted posts is refused: it cannot be checked", () => {
     refusedWith(
       arm({ posts: [post("code", B)], why: `see ${URL_OF(999)}` }),
