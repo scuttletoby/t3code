@@ -1,7 +1,9 @@
-// Fork: a new worktree's background index refresh writes in its Git folder, which `git worktree
-// remove` deletes, and a write meanwhile fails the remove ("Directory not empty"). The driver tracks
-// each refresh here, and a removal stops it and waits for it (Git process and lock included) first.
+// Fork: a new worktree's background index refresh writes in its Git folder and swaps the index in
+// through index.lock. A removal (Git deletes that folder) or a T3 index write (a checkpoint restore)
+// meanwhile fails, so they stop the refresh and wait for it (Git process and lock included) first.
 // The refresh only speeds up later Git calls, so a stopped one loses nothing.
+import * as NodePath from "node:path";
+
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import type * as Path from "effect/Path";
@@ -16,23 +18,32 @@ export interface IndexRefreshes {
   readonly stop: (worktreePath: string) => Effect.Effect<void>;
 }
 
-export const make = (path: Path.Path): IndexRefreshes => {
-  // By resolved worktree path: one refresh per worktree, the newest.
-  const running = new Map<string, Fiber.Fiber<unknown, unknown>>();
-  return {
-    track: (worktreePath, fiber) =>
-      Effect.sync(() => {
-        const key = path.resolve(worktreePath);
-        running.set(key, fiber);
-        // Runs at once for a fiber that already ended.
-        fiber.addObserver(() => {
-          if (running.get(key) === fiber) running.delete(key);
-        });
-      }),
-    stop: (worktreePath) =>
-      Effect.suspend(() => {
-        const fiber = running.get(path.resolve(worktreePath));
-        return fiber === undefined ? Effect.void : Effect.asVoid(Fiber.interrupt(fiber));
-      }),
-  };
-};
+// By resolved worktree path, one refresh per worktree (the newest), shared by every driver in the
+// process: the checkpoint driver is a service of its own, apart from the driver core that refreshes.
+const running = new Map<string, Fiber.Fiber<unknown, unknown>>();
+
+const interrupt = (fiber: Fiber.Fiber<unknown, unknown> | undefined) =>
+  fiber === undefined ? Effect.void : Effect.asVoid(Fiber.interrupt(fiber));
+
+export const make = (path: Path.Path): IndexRefreshes => ({
+  track: (worktreePath, fiber) =>
+    Effect.sync(() => {
+      const key = path.resolve(worktreePath);
+      running.set(key, fiber);
+      // Runs at once for a fiber that already ended.
+      fiber.addObserver(() => {
+        if (running.get(key) === fiber) running.delete(key);
+      });
+    }),
+  stop: (worktreePath) => Effect.suspend(() => interrupt(running.get(path.resolve(worktreePath)))),
+});
+
+/** Stops the refresh of the worktree `cwd` is in, if one runs, and waits for it to end. */
+export const stopWithin = (cwd: string): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const target = NodePath.resolve(cwd);
+    const fibers = [...running].flatMap(([worktreePath, fiber]) =>
+      target === worktreePath || target.startsWith(worktreePath + NodePath.sep) ? [fiber] : [],
+    );
+    return Effect.forEach(fibers, interrupt, { concurrency: "unbounded", discard: true });
+  });
