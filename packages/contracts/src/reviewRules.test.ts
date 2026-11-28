@@ -40,6 +40,15 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
     { ...ON, lensRunners: { approach: { driver: "codex", model: "m" } } },
   ],
   ["a bad lens name", { ...ON, lensRunners: { Approach: RUNNER } }],
+  // A tier the gate has not (a typo, or one from a newer build): never read as "no entry", so medium.
+  ["an unknown weight", { ...ON, weightRunners: { heavy: RUNNER } }],
+  ["a misspelt weight", { ...ON, weightRunners: { Critical: RUNNER } }],
+  [
+    "a weight runner without an effort",
+    { ...ON, weightRunners: { critical: { driver: "codex", model: "m" } } },
+  ],
+  ["a weight runner that is null", { ...ON, weightRunners: { critical: null } }],
+  ["weight runners as a list", { ...ON, weightRunners: [RUNNER] }],
   // A reader that looks a lens up by name would find Object.prototype's own function.
   ["a lens named after an object built-in", { ...ON, lensRunners: { constructor: RUNNER } }],
   ["a short state question", { ...ON, stateQuestion: "  Does it rerun?        " }],
@@ -185,6 +194,37 @@ describe("effectiveReviewRules", () => {
     expect(effectiveReviewRules(read(ON), kept)).toEqual({ preset: "off" });
   });
 
+  it("adds no weight runner when the value names none, so every lens keeps `runner`", () => {
+    // An old file, or one saved by a build before weightRunners: today's runners exactly.
+    const rules = effectiveReviewRules(read(ON));
+    if (rules.preset === "off") throw new Error("expected the rules on");
+    expect(rules.weightRunners).toEqual({});
+    for (const weight of ["critical", "normal", "light"] as const) {
+      expect(reviewLensRunner(rules, "code", weight)).toEqual(REVIEW_RULES_RECOMMENDED.runner);
+    }
+    expect(read({ ...ON, weightRunners: {} })).toEqual({ ...ON, weightRunners: {} });
+  });
+
+  it("gives a lens its own runner, else its change's weight's, else `runner`", () => {
+    const HIGH = { ...RUNNER, effort: "high" };
+    const rules = effectiveReviewRules(
+      read({
+        ...ON,
+        runner: RUNNER,
+        weightRunners: { critical: HIGH },
+        lensRunners: { security: { ...RUNNER, effort: "xhigh" } },
+      }),
+    );
+    if (rules.preset === "off") throw new Error("expected the rules on");
+    expect(reviewLensRunner(rules, "code", "critical")).toEqual(HIGH);
+    expect(reviewLensRunner(rules, "code", "normal")).toEqual(RUNNER);
+    expect(reviewLensRunner(rules, "code")).toEqual(RUNNER);
+    expect(reviewLensRunner(rules, "security", "critical")).toEqual({ ...RUNNER, effort: "xhigh" });
+    // Never through the prototype: a weight is looked up as an own key only.
+    const plain = { ...rules, weightRunners: { ...rules.weightRunners } };
+    expect(reviewLensRunner(plain, "code", "constructor" as "critical")).toEqual(RUNNER);
+  });
+
   it("looks a lens's runner up by its own name only, never through the prototype", () => {
     const rules = effectiveReviewRules(read({ ...ON, lensRunners: { security: RUNNER } }));
     if (rules.preset === "off") throw new Error("expected the rules on");
@@ -210,6 +250,14 @@ describe("reviewRules saves", () => {
 
   it.each(BAD)("refuses %s", (_name, bad) => {
     expect(() => decodePatch({ reviewRules: bad })).toThrow();
+  });
+
+  it("names the unknown weight a save is refused for", () => {
+    expect(() => decodePatch({ reviewRules: { ...ON, weightRunners: { heavy: RUNNER } } })).toThrow(
+      /heavy/u,
+    );
+    const saved = { ...ON, weightRunners: { critical: RUNNER, normal: RUNNER, light: RUNNER } };
+    expect(decodePatch({ reviewRules: saved }).reviewRules).toEqual(saved);
   });
 
   it("refuses a save without a preset, so it never turns the rules off by leaving it out", () => {
