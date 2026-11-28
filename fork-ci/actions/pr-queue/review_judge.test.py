@@ -582,10 +582,11 @@ class ForkConfig(unittest.TestCase):
         r = self.review   # #82 #99 #100 decided 2026-11-14, cap of 2 rounds 2026-11-16; no override author while agents
         # post as the owner (#78)
         self.assertEqual((r.mode, r.findings, r.rounds.approach_at, r.rounds.max, r.warnings, r.override_authors),
-                         ('enforce', True, 2, 2, (), ()))
+                         ('enforce', True, None, 2, (), ()))   # no approach lens: a PR stuck after round 2 gets an audit
+        # outside the gate
         self.assertEqual(r.order, ())
         self.assertGreaterEqual(r.min_lenses.critical, r.min_lenses.normal + 1)   # #82: one extra review
-        self.assertEqual(r.rounds.approach_lens, 'approach')
+        self.assertEqual(r.rounds.approach_lens, 'approach')   # the audit's lens; the gate never requires it
         for x in r.lenses:
             with self.subTest(x.name):
                 self.assertTrue(os.path.isfile(os.path.join(ROOT, x.prompt)), x.prompt)

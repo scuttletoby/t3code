@@ -46,7 +46,7 @@ function reviewRound(
 
 export interface Rounds {
   readonly round: number;
-  /** The approach lens is required (round >= rounds.approach_at and no person decided). */
+  /** The approach lens is required (round >= rounds.approach_at, not null, and no person decided). */
   readonly approach: boolean;
   /** round > rounds.max and no person decided. */
   readonly overCap: boolean;
@@ -125,7 +125,7 @@ export function judgeRounds(
   }
   return {
     round: n,
-    approach: n >= review.rounds.approach_at && !decided,
+    approach: review.rounds.approach_at !== null && n >= review.rounds.approach_at && !decided,
     overCap,
     findings: found,
     problems,
@@ -154,6 +154,7 @@ export function requiredLenses(
   const required = new Map<string, string>();
   const add = (name: string) => required.has(lensKey(name)) || required.set(lensKey(name), name);
   plan.lenses.forEach(add);
-  if (rounds.approach) add(review.rounds.approach_lens);
+  if (rounds.approach && review.rounds.approach_lens !== undefined)
+    add(review.rounds.approach_lens);
   return required;
 }

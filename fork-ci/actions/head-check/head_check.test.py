@@ -1743,18 +1743,15 @@ class ForkConfigRules(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn('has no findings section', out)
 
-    def test_round_two_needs_the_approach_lens_and_round_three_is_past_the_cap(self):   # #100, cap of 2 (2026-11-16)
+    def test_no_round_needs_the_approach_lens_and_round_three_is_past_the_cap(self):   # #100, cap of 2 (2026-11-16)
         base, head = self.pair()
         self.assertEqual(self.check(base, head, [self.said('code', head)])[0], 0)
         two = [self.said('code', OLD[0]), self.said('code r2', head)]
         code, out = self.check(base, head, two)
-        self.assertEqual(code, 1, out)
-        self.assertIn('required lens without a read: approach', out)
-        code, out = self.check(base, head, two + [self.said('approach', head)])
         self.assertEqual(code, 0, out)
-        self.assertIn('round 2 of 2, approach lens approach required from round 2', out)
-        three = [self.said('code', OLD[0]), self.said('code r2', OLD[1]), self.said('code r3', head),
-                 self.said('approach', head)]
+        self.assertIn('round 2 of 2; no blocker or major open', out)
+        self.assertNotIn('approach lens', out)
+        three = [self.said('code', OLD[0]), self.said('code r2', OLD[1]), self.said('code r3', head)]
         code, out = self.check(base, head, three)
         self.assertEqual(code, 1, out)
         self.assertIn('review round 3 is past the cap of 2 rounds (issue #100)', out)

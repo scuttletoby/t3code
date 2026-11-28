@@ -227,6 +227,55 @@
       },
       "findings": false,
       "state_line": false
+    },
+    "no-approach": {
+      "version": 1,
+      "mode": "enforce",
+      "rules": [
+        {
+          "name": "data",
+          "weight": "critical",
+          "paths": ["src/storage/**", "migrations/**"],
+          "lenses": ["data-1", "data-2"]
+        },
+        {
+          "name": "docs",
+          "weight": "light",
+          "paths": ["docs/**", "**/*.md"],
+          "lenses": []
+        },
+        {
+          "name": "code",
+          "weight": "normal",
+          "paths": ["**"],
+          "lenses": ["code"]
+        }
+      ],
+      "lenses": {
+        "data-1": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "data-2": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "code": {
+          "prompt": ".github/lenses/code.md"
+        },
+        "approach": {
+          "prompt": ".github/lenses/approach.md"
+        }
+      },
+      "min_lenses": {
+        "critical": 2,
+        "normal": 1,
+        "light": 0
+      },
+      "rounds": {
+        "approach_at": null,
+        "max": 2
+      },
+      "findings": true,
+      "state_line": true
     }
   },
   "cases": [
@@ -3598,6 +3647,53 @@
           "lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
         ],
         "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+      }
+    },
+    {
+      "name": "with approach_at null no round needs the approach lens: round 2 of 2 passes on its other lenses",
+      "config": "no-approach",
+      "history": [
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["code r2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code r2 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 2,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 2 of 2; no blocker or major open"
+      }
+    },
+    {
+      "name": "with approach_at null round 3 is past the cap of 2 and still names no approach lens",
+      "config": "no-approach",
+      "history": [
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["code r2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        ["code r3", "cccccccccccccccccccccccccccccccccccccccc"]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+        ],
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
       }
     }
   ],

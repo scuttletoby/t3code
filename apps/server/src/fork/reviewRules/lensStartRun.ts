@@ -188,9 +188,10 @@ export function parseQueueConfig(text: string): QueueConfig | string {
       !Array.isArray(review.rules) ||
       !isRecord(review.lenses) ||
       !isRecord(rounds) ||
-      typeof rounds.approach_at !== "number" ||
+      (rounds.approach_at !== null && typeof rounds.approach_at !== "number") ||
       typeof rounds.max !== "number" ||
-      typeof rounds.approach_lens !== "string" ||
+      (typeof rounds.approach_lens !== "string" &&
+        !(rounds.approach_at === null && rounds.approach_lens === undefined)) ||
       Object.values(review.lenses).some(
         (lens) => !isRecord(lens) || typeof lens.prompt !== "string",
       )

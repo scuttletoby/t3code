@@ -163,7 +163,7 @@ function gatePasses(
       V.override_prefix,
     ).history;
     if (judgeRounds(review, history, {}, false, changeOf).approach)
-      required.add(lensKey(review.rounds.approach_lens));
+      required.add(lensKey(review.rounds.approach_lens!));
     // review_rounds: UNREAD (no full sha, a newer override) or a REPORT with no findings section fails the head.
     const failed = Object.entries(entries).some(([key, { at, sha, body }]) => {
       if (!review.findings || at < person || key.startsWith(NO_HEADER)) return false;

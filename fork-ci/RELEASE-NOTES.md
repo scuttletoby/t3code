@@ -13,6 +13,11 @@ nothing.
 
 ## After ci/v14
 
+### review rounds: `approach_at: null` is no approach lens
+
+`review.rounds.approach_at` may be `null`: no round requires the approach lens, and `approach_lens` may then be left
+out. A missing `approach_at` is still refused, and a config with a number reads as before.
+
 ### lanes: a general test-lane pool and claims rule (#890)
 
 New: [`lanes/`](lanes/README.md). `pool.py run` runs one lane's command once its servers are claimed and the pool

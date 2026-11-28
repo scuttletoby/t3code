@@ -21,9 +21,11 @@ export interface ReviewBlock {
   }>;
   readonly lenses: Readonly<Record<string, { readonly prompt: string }>>;
   readonly rounds: {
-    readonly approach_at: number;
+    /** null: no round requires the approach lens (left out is refused, as by the gate). */
+    readonly approach_at: number | null;
     readonly max: number;
-    readonly approach_lens: string;
+    /** May be left out only when approach_at is null. */
+    readonly approach_lens?: string;
   };
   readonly findings: boolean;
   readonly override_authors?: ReadonlyArray<string>;
