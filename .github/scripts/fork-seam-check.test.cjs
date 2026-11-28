@@ -4549,3 +4549,209 @@ test('a line re-indented back with "lost" left as main\'s is refused, naming the
     assert.equal(dropped.status, 0, dropped.stderr);
   });
 });
+
+// The batched reads (one `git ls-tree -r` per commit, one `git cat-file --batch` for many blobs)
+// must give each path its own blob at each commit, as the one-file reads did. Run in a child so
+// its git calls can be counted (the script takes execFileSync when it loads).
+const READS_PROBE = `
+const cp = require("node:child_process");
+const real = cp.execFileSync;
+let calls = 0;
+cp.execFileSync = (...args) => { calls += 1; return real(...args); };
+const { prefetchTexts, textAt, withReads } = require(process.argv[1]);
+const { revs, files, prefetch } = JSON.parse(process.argv[2]);
+const readAll = () => revs.map((rev) => files.map((file) => textAt(rev, file) ?? null));
+const one = readAll();
+const before = calls;
+const batched = withReads(() => {
+  if (prefetch) prefetchTexts(prefetch.revs, prefetch.files);
+  const fetched = calls;
+  const texts = readAll();
+  const again = readAll();
+  return { texts, again, prefetchCalls: fetched - before, readCalls: calls - fetched };
+});
+process.stdout.write(JSON.stringify({ one, ...batched }));
+`;
+const probeReads = (cwd, input, env = process.env) => {
+  const result = spawnSync("node", ["-e", READS_PROBE, SCRIPT, JSON.stringify(input)], {
+    cwd,
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+};
+
+// Paths and texts a batching bug would mix up: contents swapped between commits, a text that
+// looks like a batch header, an empty file, no final newline, bytes that are not UTF-8, odd names.
+const READ_FILES = {
+  "a.ts": ["A one\n", "B one\n"],
+  "b.ts": ["B one\n", "A one\n"],
+  "dir with space/ü 😀.ts": ["ü€😀\n", "ü€😀 two\n"],
+  "line\nbreak.ts": ["newline name\n", "newline name\n"],
+  "empty.ts": ["", "now some\n"],
+  "fake.ts": [`${"0".repeat(40)} blob 5\nhello\n\n`, `${"0".repeat(40)} missing\n`],
+  "no-eol.ts": ["x", "x\ny"],
+  "bin.dat": [Buffer.from([0xff, 0xfe, 0x00, 0x41, 0x0a]), Buffer.from([0x00, 0x0a, 0xc3])],
+  "only-first.ts": ["gone later\n", null],
+  "only-second.ts": [null, "new later\n"],
+};
+const QUERIES = [...Object.keys(READ_FILES), ".repos/lib", "dir with space", "missing.ts"];
+
+function withReadRepo(body) {
+  withRepo(({ dir, git }) => {
+    const revs = [0, 1].map((i) => {
+      for (const [file, texts] of Object.entries(READ_FILES)) {
+        const at = path.join(dir, file);
+        if (texts[i] === null) fs.rmSync(at, { force: true });
+        else {
+          fs.mkdirSync(path.dirname(at), { recursive: true });
+          fs.writeFileSync(at, texts[i]);
+        }
+      }
+      git("add", "-A");
+      git("update-index", "--add", "--cacheinfo", `160000,${String(i + 1).repeat(40)},.repos/lib`);
+      git("commit", "-q", "-m", `commit ${i}`);
+      return git("rev-parse", "HEAD").trim();
+    });
+    const expected = revs.map((_, i) =>
+      QUERIES.map((file) => {
+        if (file === ".repos/lib") return `Subproject commit ${String(i + 1).repeat(40)}\n`;
+        const text = READ_FILES[file]?.[i];
+        return text === undefined || text === null ? null : Buffer.from(text).toString("utf8");
+      }),
+    );
+    body({ dir, git, revs, expected });
+  });
+}
+
+test("batched reads give each path its own text at each commit, as one-file reads do", () => {
+  withReadRepo(({ dir, revs, expected }) => {
+    const shuffled = [...QUERIES].reverse();
+    for (const prefetch of [
+      { revs: [revs[1], revs[0]], files: shuffled },
+      { revs: [revs[0]], files: ["b.ts", "fake.ts", "bin.dat"] }, // the rest read alone
+      undefined,
+    ]) {
+      const got = probeReads(dir, { revs, files: QUERIES, prefetch });
+      assert.deepEqual(got.one, expected);
+      assert.deepEqual(got.texts, expected, JSON.stringify(prefetch));
+      assert.deepEqual(got.again, expected);
+    }
+    // A full batch: one tree listing per commit, one config read, one cat-file; then no git at all.
+    const full = probeReads(dir, { revs, files: QUERIES, prefetch: { revs, files: QUERIES } });
+    assert.equal(full.prefetchCalls, revs.length + 2);
+    assert.equal(full.readCalls, 0);
+  });
+});
+
+test("a tree record the batch cannot read fails the listing, so its path is read alone, not lost", () => {
+  withReadRepo(({ dir, revs, expected }) => {
+    // A git that prints b.ts's record in \`ls-tree -r\` with a space for its tab.
+    const bin = `${dir}-bin`;
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "git"),
+      `#!${process.execPath}
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const r = spawnSync(${JSON.stringify(realGit)}, args, { stdio: ["inherit", "pipe", "inherit"] });
+let out = r.stdout;
+if (args.includes("ls-tree") && args.includes("-r") && !args.includes("--name-only"))
+  out = Buffer.from(out.toString("latin1").replace(/\\tb\\.ts\\0/g, " b.ts\\0"), "latin1");
+process.stdout.write(out);
+process.exitCode = r.status ?? 1;
+`,
+      { mode: 0o755 },
+    );
+    try {
+      const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+      const got = probeReads(
+        dir,
+        { revs, files: QUERIES, prefetch: { revs, files: QUERIES } },
+        env,
+      );
+      assert.deepEqual(got.texts, expected);
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  });
+});
+
+test("in a partial clone the batch takes only blobs already here; others are fetched when read", () => {
+  withReadRepo(({ dir, git, revs, expected }) => {
+    git("config", "uploadpack.allowFilter", "true");
+    const clone = `${dir}-partial`;
+    try {
+      execFileSync("git", [
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        `file://${dir}`,
+        clone,
+      ]);
+      const cloneGit = (...args) =>
+        execFileSync("git", ["-C", clone, ...args], { encoding: "utf8" });
+      const idAt = (rev, file) => cloneGit("rev-parse", `${rev}:${file}`).trim();
+      const here = (id) =>
+        spawnSync("git", ["-C", clone, "cat-file", "-e", id], {
+          env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+        }).status === 0;
+      const firstOnly = idAt(revs[0], "only-first.ts");
+      assert.equal(here(firstOnly), false, "the clone has not fetched it yet");
+      // Prefetching every path at both commits fetches nothing: only the checkout's blobs batch.
+      const lazy = probeReads(clone, {
+        revs: [revs[1]],
+        files: ["a.ts"],
+        prefetch: { revs, files: QUERIES },
+      });
+      assert.deepEqual(lazy.texts, [[expected[1][0]]]);
+      assert.equal(here(firstOnly), false, "a prefetch must not fetch a blob no check reads");
+      // Read, it is fetched and right; every text matches the full repository's.
+      const got = probeReads(clone, { revs, files: QUERIES, prefetch: { revs, files: QUERIES } });
+      assert.deepEqual(got.texts, expected);
+      assert.equal(here(firstOnly), true);
+    } finally {
+      fs.rmSync(clone, { recursive: true, force: true });
+    }
+  });
+});
+
+test("the command line starts a few git processes, not one per file and commit", () => {
+  withRepo(({ dir, commit, run }) => {
+    const many = Object.fromEntries(
+      Array.from({ length: 40 }, (_, i) => [`up/file${i}.ts`, `export const v${i} = ${i};\n`]),
+    );
+    const files = Object.fromEntries(
+      Object.keys(many).map((file) => [file, { why: "test", added: ["// fork"] }]),
+    );
+    commit(many, "upstream");
+    const main = commit(seams({ files }), "main");
+    const edits = Object.fromEntries(
+      Object.entries(many).map(([file, text]) => [file, `${text}// fork\n`]),
+    );
+    const head = commit(edits, "a seam line in every listed file");
+    const counter = path.join(dir, "..", `${path.basename(dir)}-count.cjs`);
+    fs.writeFileSync(
+      counter,
+      `const cp = require("node:child_process"); const real = cp.execFileSync; let n = 0;
+cp.execFileSync = (cmd, ...rest) => { if (cmd === "git") n += 1; return real(cmd, ...rest); };
+process.on("exit", () => process.stderr.write("GIT_CALLS " + n + "\\n"));`,
+    );
+    try {
+      const result = spawnSync("node", ["-r", counter, SCRIPT, "--no-upstream", main, head], {
+        cwd: dir,
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const calls = Number(result.stderr.match(/GIT_CALLS (\d+)/)?.[1]);
+      // Reading each of the 40 files at 3 commits alone took over 200.
+      assert.ok(calls <= 15, `git started ${calls} times`);
+      assert.equal(run(main, head).status, result.status);
+    } finally {
+      fs.rmSync(counter, { force: true });
+    }
+  });
+});
