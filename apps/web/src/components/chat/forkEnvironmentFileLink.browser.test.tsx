@@ -1,6 +1,11 @@
 // Fork: a chat file link naming an environment downloads, previews media and opens in the files
 // viewer through that environment's own connection.
-import { AuthFilesystemReadScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  AuthStandardClientScopes,
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -17,6 +22,7 @@ const state = vi.hoisted(() => ({
   connected: new Set<string>(),
   noFileRead: false,
   savedAtom: null as unknown,
+  sessionAtom: null as unknown,
 }));
 
 vi.mock(import("../../state/use-atom-query-runner"), async (original) => ({
@@ -44,8 +50,18 @@ vi.mock(import("../../state/session"), async (original) => {
     environmentId !== null &&
     granted.has(scope) &&
     !(state.noFileRead && environmentId === "env-there" && scope === AuthFilesystemReadScope);
+  const actual = await original();
+  const { Atom, AsyncResult } = await import("effect/reactivity");
+  // This device's session on the environment, which `setup` reads as answered: a connected
+  // environment whose session is not read yet is still connecting, so its scopes may yet pass.
+  const session = Atom.make(AsyncResult.initial<unknown>()).pipe(Atom.keepAlive);
+  state.sessionAtom = session;
   return {
-    ...(await original()),
+    ...actual,
+    environmentSession: {
+      ...actual.environmentSession,
+      sessionStateAtom: (() => session) as never,
+    },
     useEnvironmentScope: hasScope as never,
     readEnvironmentScope: hasScope as never,
     usePreparedConnection: ((environmentId: string | null) =>
@@ -92,12 +108,22 @@ import { toastManager } from "../ui/toast";
 
 const HERE = EnvironmentId.make("env-here");
 
+const SESSION_READ = AsyncResult.success({
+  authenticated: true,
+  scopes: [...AuthStandardClientScopes],
+});
+
 function setup(
   connected: ReadonlyArray<string>,
   saved: ReadonlyArray<[string, { label: string; phase: string }]> = [],
+  session: AsyncResult.AsyncResult<unknown, unknown> = SESSION_READ,
 ) {
   state.connected = new Set(connected);
   state.noFileRead = false;
+  appAtomRegistry.set(
+    state.sessionAtom as Atom.Writable<AsyncResult.AsyncResult<unknown>>,
+    session,
+  );
   appAtomRegistry.set(
     state.savedAtom as Atom.Writable<Map<string, unknown>>,
     new Map(
@@ -191,6 +217,19 @@ it("asks nothing of an environment this device does not know, and never shows it
 
 it("says to try again while this device reconnects to the environment", async () => {
   setup([], [["env-there", { label: "Build box", phase: "reconnecting" }]]);
+  const { description } = await clickAndReadToast(
+    "[app.log](/t3-environment/env-there/srv/app.log)",
+  );
+  expect(description).toBe("This device is reconnecting to Build box. Try again in a moment.");
+  expect(state.createAssetUrl).not.toHaveBeenCalled();
+});
+
+it("says to try again while the environment is connected but this device's session is not read yet", async () => {
+  setup(
+    ["env-there"],
+    [["env-there", { label: "Build box", phase: "connected" }]],
+    AsyncResult.initial(),
+  );
   const { description } = await clickAndReadToast(
     "[app.log](/t3-environment/env-there/srv/app.log)",
   );
