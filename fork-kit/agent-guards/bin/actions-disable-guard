@@ -48,11 +48,7 @@ How it reads a command (by parsing, not by pattern):
      command that also runs a word the guard cannot read is refused: `echo '<the command>' | at now`,
      `cp x.txt run.sh && bash run.sh`, `curl -q -X PUT "$(cat url.txt)"`.
   6. It answers in time: the hook has a 10 s limit and a hook that is not done by then does not stop the
-     command, so 5 s after the hook process started the guard stops reading. It then skims the command (the skim,
-     below decide_text): refused when the command or a file it names holds a guard word (a guarded token, gh, an
-     HTTP client, `workflow`, `disable`, claude/codex, a refuseScripts line) or the skim runs out of its 2 s too,
-     passed otherwise, answered by 8 s at the latest. Shell text past MAX_COMMANDS (10,000) commands in one call
-     is skimmed the same way instead of parsed (a 2 MB script took 4 s on an idle machine). Before that:
+     command, so 5 s after the hook process started the guard refuses the command itself. Before that:
        - fast exit: a command of plain words that cannot name or run anything guarded (ls, git status, cat a > b,
          grep ..: quick_pass() below) passes before any file is read and whatever the clock says;
        - cache: what it learns from files (a code file names a token or not, a `#!` line, the gh aliases) is kept
@@ -100,7 +96,7 @@ Refused:
     filters (`sort f | bash`, `nl f | cut -f2 | bash`), or a program that runs the lines it reads (awk system() or
     a pipe to a command, perl/ruby system/qx); writes by sed -f / awk -f scripts and rsync count as copies
   - a GraphQL call whose query (or a field name that can be `query`) the guard cannot read
-  - a command the guard cannot finish reading in time, when the skim finds a guard word in it or a file it names
+  - a command the guard cannot finish reading in time
 Passes: reads (GET), gh workflow enable/list/view/run, PUT .../enable, searching and writing text about all this
 (rg/grep, notes, commit messages, issue and PR bodies through gh), and every command that names no guarded token.
 A file that is byte for byte this guard is not read as a script (running or testing the guard is no attack).
@@ -4758,417 +4754,6 @@ def stopped(text, what, flow, hint=''):
     return None
 
 
-# ---------- the skim: what the guard reads where it does not parse
-# Two cases do not get the full reading: a shell text of more than MAX_COMMANDS commands of its own (a 2 MB script took
-# 4 s of the 5 s budget on an idle machine, and far more on a loaded one), and a command the guard ran out of time on.
-# Neither may let a switch-off through, and neither may refuse a call that has nothing to do with one. So the guard
-# reads what it needs for that, and it fails closed: where it cannot be sure what a command runs, it refuses, as every
-# out-of-time call was refused before the skim.
-#   - Guard words: the text and every file it names (also behind NAME=value, in a folder the text names, a script on a
-#     PATH folder under $HOME), for a guarded token, gh, an HTTP client, the word workflow or disable, an agent session
-#     (claude, codex) or a refuseScripts line, quotes and backslashes removed too. A compiled program counts only as gh
-#     under another name. One of them: refused.
-#   - What it runs (skim_runs): the text is split as the full reading splits it (Lex, readings: no second shell
-#     reader), and every script a shell, `source`, an interpreter or a path runs is read in turn as what it is, and
-#     every shell text that `bash -c`, eval, an alias, a git alias, `find -exec`, trap/ssh/su or a heredoc into a shell
-#     runs. Refused: a command word or a script name with a part no reader knows ({a,b}, a glob, $X with no plain value
-#     in the text, $(..)), a script that is not there to read (the call may write it first), a script in a folder it
-#     cannot work out (cd "$X"), a shell that reads input the skim cannot spell out, names a command reads from its
-#     input (xargs bash, find -exec bash {}), and a file MAX_DEPTH deep that still runs something.
-#   - Also refused: a file it cannot read whole or open where something may run it, more than MAX_READINGS files, no
-#     time left.
-# A text that passes all that: passes. What it does with its own words cannot switch anything off without one of the
-# guard words (a word built at run time is not covered by the full reading either, #1131).
-MAX_COMMANDS = 10_000   # commands of one shell text parsed in full (~25 us each on an idle machine); a bigger one is
-                        # skimmed, and only it: the texts before and after it in the call are still parsed in full
-SKIM_TIME = 2.0         # seconds for the skim after the guard ran out of time (it then still answers by ~7 s of 10)
-SKIM_END = 8.0          # ... and never past this many seconds from the hook's start (its limit is 10 s)
-SKIM_RE = re.compile(r'\bgh\b|curl|wget|httpie|\bxh\b|aria2c|api\.github|workflow|disable|\bclaude\b|\bcodex\b'
-                     r'|CLAUDE_CODE_SIMPLE|graphql', re.I)
-SKIM_PART = re.compile(r'[^\s;&|()<>`=:,]+')   # a word, or the part of one after `=` (NAME=f, --input=f) or `:`
-SKIM_WORD = re.compile(r'[^\s;&|()<>`]+')      # ... and the whole word (a file may be named `x:y.sh` or `a,b.sh`)
-SKIM_VAR = re.compile(r'\$\{?([A-Za-z_]\w*)\}?')
-SKIM_SET = re.compile(r'(?:^|[\s;&|(`])(?:export\s+|local\s+|declare\s+)?([A-Za-z_]\w*)=([^\s;&|()<>`]*)')
-
-
-class SkimRefused(Exception):
-    """The skim's answer: a refusal, with the guard word and where it is."""
-
-
-def skim_word(text):
-    """The guard word a text holds, as a label, or None."""
-    for t in (text, re.sub(r'[\'"\\]', '', text)):
-        tok = named(t) or (REFUSE_SCRIPTS and refuse_script_named(t))
-        if tok:
-            return tok
-        m = LOOSE_RE.search(t) or SKIM_RE.search(t)
-        if m:
-            return f'`{m.group(0)}`'
-    return None
-
-
-def skim_parts(text, env):
-    """The words of a text that may name a file or a folder: quotes and backslashes removed, whole and split at `=`,
-    `:` and `,`, with each $NAME the text gives a plain value (NAME=value) put in, and $HOME. A part with another
-    variable is left out here: skim_runs refuses such a word where something runs it."""
-    text = re.sub(r'[\'"\\]', '', text)
-    values = {'HOME': [env.get('HOME') or os.path.expanduser('~')]}
-    for m in SKIM_SET.finditer(text):
-        if '$' not in m.group(2) and len(values.setdefault(m.group(1), [])) < 4:
-            values[m.group(1)].append(m.group(2))
-    out = {}
-    for part in (p for m in SKIM_WORD.finditer(text) for word in [m.group(0)]
-                 for p in ([word] + SKIM_PART.findall(word) if '=' in word or ':' in word or ',' in word else [word])):
-        part = part.lstrip('@')   # gh -F x=@file, curl -d @file
-        names = SKIM_VAR.findall(part)
-        if not names:
-            out[part] = None
-        elif all(n in values for n in names) and SKIM_VAR.sub('', part).strip('/'):
-            for v in values[names[0]]:   # $D/off.sh with D=. and D=sub: both
-                out[SKIM_VAR.sub(lambda x: v if x.group(1) == names[0] else values[x.group(1)][0], part)] = None
-    return [p for p in out if p and not p.startswith('-')]
-
-
-def skim_path_dirs(ctx):
-    """The PATH folders under $HOME (not a system folder): an earlier call may have left a script there."""
-    if 'skim_path' not in ctx:
-        home = os.path.realpath(ctx['env'].get('HOME') or os.path.expanduser('~'))
-        ctx['skim_path'] = [d for d in (ctx['env'].get('PATH') or '').split(':') if d and os.path.isabs(d) and
-                            d not in STD_BINS and os.path.realpath(d).startswith(home + os.sep)]
-    return ctx['skim_path']
-
-
-def skim_files(text, dirs, ctx):
-    """The regular files the parts of a text name, looked for in the folders and in every folder the text names
-    (`cd sub && bash x.sh`, in the order it names them), and a bare word as a script in a PATH folder under $HOME
-    (an earlier call may have left one there)."""
-    parts = skim_parts(text, ctx['env'])
-    dirs, listing = list(dict.fromkeys(dirs)), ctx.setdefault('skim_listing', {})
-
-    def names_in(d):
-        if d not in listing:
-            try:
-                listing[d] = set(os.listdir(d)) if os.path.isdir(d) else set()
-            except OSError:
-                listing[d] = set()
-        return listing[d]
-
-    path_dirs = skim_path_dirs(ctx)
-    found = {}
-    for i, part in enumerate(parts):
-        if i % 512 == 511 and ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-            raise Slow()
-        if '/' in part or part.startswith(('~', '.')):
-            places = [resolve_path(part, d) for d in dirs]
-        else:
-            places = [os.path.join(d, part) for d in dirs + path_dirs if part in names_in(d)]
-        for q in places:
-            if os.path.isfile(q):
-                found.setdefault(os.path.realpath(q), q)
-            elif len(dirs) < 16 and q not in dirs and os.path.isdir(q):
-                dirs.append(q)
-    return list(found.values())
-
-
-def skim_reason(text, ctx, what, hint):
-    """None when the skim passes the text (no guard word, and it can spell out all it runs), else the refusal."""
-    try:
-        skim(text, list(folders(ctx)), ctx, 0, {}, 'the command', 'shell')
-    except SkimRefused as e:
-        return reason(f'{what}. The guard skimmed it instead, for gh, HTTP clients, disabling words and agent '
-                      f'sessions, in the text and in the files it names and runs, and found {e}', hint)
-    return None
-
-
-SKIM_TEXTY = re.compile(r'[\s;&|<>()`$]')            # a word that is shell text rather than a file name
-SKIM_TEXT_FLAG = re.compile(r'^-[A-Za-z]*c[A-Za-z]*$')   # bash -c, -ec, -lc: the word after it is shell text
-SKIM_GLOBBY = re.compile(r'[{}*?\[]')                # a word a shell may fill in from the folder
-SKIM_LOOKS = SHELLS | TEXT_ARGS | {'git', 'find', 'xargs', 'eval', 'source', '.'}   # command words skim_runs reads
-SKIM_FIND = ('-exec', '-execdir', '-ok', '-okdir')   # find: the words after it, up to ; or +, are a command it runs
-SKIM_INERT = re.compile(r'\(?[\w\s+\-*/%=<>!&|^~,?:()]*\)?')   # $((y+1)): words and operators only, no path,
-# quote, $ or glob (a word that may run something is looked at too: see skim_runs)
-SKIM_CODE_ONLY = {'-c', '-e', '-E', '--eval', '-p', '--print'}   # an interpreter whose code is in its words
-
-
-def skim_runs(text, dirs, ctx, where):
-    """The fail-closed half of the skim, for shell text: (texts, runs, loose). texts: the shell texts its commands run
-    (`bash -c ..`, eval, an alias, a git alias, a heredoc into a shell); runs: [(how, path)], the files they run
-    ('shell': by a shell or `source`, 'exec': as a command, its `#!` line picks the reader, 'code': by an interpreter);
-    loose: a shell reads its input here, so every file the text names counts as shell text too. Raises SkimRefused
-    where it cannot spell out what a command runs (see the top of the skim)."""
-    got = ctx.get('parsed')
-    cmds, plain, taint, rest = got[1] if got and got[0] is text else parse(text)
-    path_dirs, listing = skim_path_dirs(ctx), ctx.setdefault('skim_listing', {})
-
-    def inert(piece):   # $((y+1)): only words and operators, none of them a command the skim follows
-        return SKIM_INERT.fullmatch(piece) is not None and not any(
-            w in SKIM_LOOKS or INTERPRETERS.match(w) or listed(w, list(dirs)) for w in set(re.findall(r'\w+', piece)))
-
-    def listed(word, here):   # a bare command word: a file of a folder the text runs in or a PATH folder under $HOME
-        out = []
-        for d in here + path_dirs:
-            if d not in listing:
-                try:
-                    listing[d] = set(os.listdir(d)) if os.path.isdir(d) else set()
-                except OSError:
-                    listing[d] = set()
-            if word in listing[d] and os.path.isfile(os.path.join(d, word)):
-                out.append(os.path.join(d, word))
-        return out
-
-    while rest:   # past 400 $(..) `..` <(..): the skim parses on, on its own clock
-        if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-            raise Slow()
-        more = [parse(piece) for piece in rest if not inert(piece)]
-        cmds = cmds + [c for m in more for c in m[0]]
-        plain = '\n'.join([plain] + [m[1] for m in more])
-        taint = taint.union(*(m[2] for m in more))
-        rest = [r for m in more for r in m[3]]
-    funcs = {m.group(1) or m.group(2) for m in FUNC_RE.finditer(plain)}
-    texts, runs, here, state, aliases = [], [], list(dirs), {'lost': False, 'loose': False}, {}
-    env = {}
-
-    def all_readings(c):   # the variables of the text are worked out once, the first time a command needs them
-        if not env:
-            env.update(variables(cmds, taint))
-            env['base'] = {'HOME': ctx['env'].get('HOME') or ''}
-        return readings(c, env)
-
-    def spell(word, what):
-        if hidden(word) or word == '{}':
-            raise SkimRefused(f'{what} in {where} that it cannot spell out (a brace or a glob, $X with no plain value '
-                              f'in the text, $(..)): `{redact(word.replace(HID, "?").replace(WILD, ""))}`')
-
-    def follow(how, word):
-        spell(word, 'a script name')
-        if std_stream(word):   # bash /dev/stdin: its input is the script
-            state['loose'] = True
-            return
-        name = redact(os.path.basename(word))
-        if state['lost'] and not os.path.isabs(os.path.expanduser(word)):
-            raise SkimRefused(f'the script `{name}` in {where}, in a folder it cannot work out (a `cd` to a $X)')
-        found = [q for d in here for q in [resolve_path(word, d)] if os.path.isfile(q)]
-        found += listed(word, here) if how == 'exec' and '/' not in word else []
-        if not found:
-            raise SkimRefused(f'the script `{name}` in {where}, which is not there to read (the call may write it '
-                              'first)')
-        runs.extend((how, q) for q in dict.fromkeys(found))
-
-    def command(toks):   # one reading of one command
-        if reads_stdin_as_shell(toks):
-            state['loose'] = True
-        h, via = head(toks)
-        if 'xargs' in via and (h is None or 'shell' in via or INTERPRETERS.match(os.path.basename(toks[h]))
-                               or '/' in toks[h]):
-            raise SkimRefused(f'`xargs` in {where}, which runs a shell or script on names it reads from its input')
-        if h is None:
-            return
-        w = toks[h]
-        base = os.path.basename(w)
-        spell(w, 'a command word')
-        if 'eval' in via:
-            for t in toks[h:]:
-                spell(t, 'a word eval runs')
-            texts.append(' '.join(toks[h:]))
-        elif 'shell' in via:   # the script of a shell or `source`, or the text of -c
-            if (h and SKIM_TEXT_FLAG.match(toks[h - 1])) or SKIM_TEXTY.search(w):
-                texts.append(w)
-            else:
-                follow('shell', w)
-        elif base in aliases:
-            for t in toks[h + 1:]:
-                spell(t, 'a word an alias gets')
-            texts.extend(v + ' ' + ' '.join(quote(t) for t in toks[h + 1:]) for v in aliases[base])
-        elif w in funcs:   # its body is in the text, read with it
-            return
-        elif INTERPRETERS.match(base):
-            args = toks[h + 1:]
-            if SKIM_CODE_ONLY & set(args):   # its code is in its words, read for guard words with the text
-                return
-            if '-m' in args and args.index('-m') + 1 < len(args):
-                mod = args[args.index('-m') + 1]
-                spell(mod, 'a module name')
-                runs.extend(('code', q) for d in here for n in (mod.replace('.', '/') + '.py',
-                                                                 mod.replace('.', '/') + '/__main__.py')
-                            for q in [os.path.join(d, n)] if os.path.isfile(q))
-                return
-            kind = re.sub(r'[\d.]+$', '', base)
-            pos = positional(args, set(INTERP_VALUE.get(kind, ())))
-            if pos:
-                follow('code', pos[0])
-        elif base in TEXT_ARGS:   # trap 'text' INT, ssh host 'text', su -c 'text', parallel 'text' ::: ..
-            for t in toks[h + 1:]:
-                if SKIM_TEXTY.search(t) or hidden(t):
-                    spell(t, f'a word `{base}` runs')
-                    texts.append(t)
-        elif base == 'git':   # git -c alias.x='!sh ..', -c core.pager=.., --exec=.., git config alias.x '!..'
-            for i, t in enumerate(toks[h + 1:], h + 1):
-                value = None
-                if toks[i - 1] == '-c':
-                    value = t.partition('=')[2]
-                elif GIT_RUNS.match(t):
-                    value = t.partition('=')[2] or (toks[i + 1] if i + 1 < len(toks) else '')
-                elif t.startswith('!') and 'config' in toks[h + 1:i]:
-                    value = t
-                if value is not None and (SKIM_TEXTY.search(value) or value.startswith('!') or hidden(value)):
-                    spell(value, 'a command git runs')
-                    texts.append(value.lstrip('!'))
-        elif base == 'find':
-            for i, t in enumerate(toks):
-                if t in SKIM_FIND:
-                    sub = toks[i + 1:]
-                    end = next((k for k, x in enumerate(sub) if x in (';', '+')), len(sub))
-                    if sub[:end]:
-                        command(sub[:end])
-        elif '/' in w:
-            follow('exec', w)
-        else:
-            runs.extend(('exec', q) for q in listed(w, here))
-
-    for k, c in enumerate(cmds):   # first the folders: `cd sub && bash x.sh` runs sub/x.sh, and the aliases
-        if k % 512 == 511 and ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-            raise Slow()
-        if not c['words'] or word_text(c['words'][0]) not in ('cd', 'pushd', 'alias'):
-            continue
-        lits = [word_text(w) for w in c['words']]
-        for a in [x for x in lits[1:] if x is None or not x.startswith('-')][:1 if lits[0] != 'alias' else None]:
-            if lits[0] == 'alias':
-                name, eq, val = (a or '').partition('=')
-                if a is None or (eq and SKIM_GLOBBY.search(name)):
-                    raise SkimRefused(f'an alias in {where} that it cannot spell out')
-                if eq:
-                    aliases.setdefault(name, []).append(val)
-            elif a is None or SKIM_GLOBBY.search(a):
-                state['lost'] = True
-            elif len(here) < 16:
-                here += [q for q in dict.fromkeys(resolve_path(a, d) for d in here) if q not in here]
-            else:
-                state['lost'] = True
-    for k, c in enumerate(cmds):
-        if k % 512 == 511 and ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-            raise Slow()
-        first = word_text(c['words'][0]) if c['words'] else None
-        if first is not None and not (first in WRAPPERS or first.startswith('-') or is_assign(first) or
-                                      is_dur(first) or first in ('export', 'local', 'declare', 'function', 'uv')):
-            h, via, quick = 0, (), [first]   # the command word is the first word: the rest need not be looked at
-        else:
-            quick = [t if t is not None else '_=' if split_assign(w) else HID   # y=$((y+1)) stays an assignment
-                     for w in c['words'] for t in [word_text(w)]]
-            h, via = head(quick)
-        if h is None and not via:
-            if reads_stdin_as_shell(quick):
-                state['loose'] = True
-            continue
-        if h is not None and not via and not hidden(quick[h]):
-            w = quick[h]
-            b = os.path.basename(w)
-            if not ('/' in w or b in SKIM_LOOKS or INTERPRETERS.match(b) or b in aliases or
-                    (w not in ('[', '[[') and SKIM_GLOBBY.search(w)) or listed(w, here)):
-                continue   # a command word that runs no script or text the skim follows: no readings needed
-        for toks in all_readings(c):
-            command(toks)
-    if state['loose']:   # a shell reads its input: a heredoc, a here-string, a pipe, a < file. All must be spelled out
-        for c in cmds:
-            texts.extend(c['docs'])
-            for w in c['words']:
-                if word_text(w) is None:
-                    for t in expand_word(w, {}):
-                        spell(t, 'a word next to a shell that reads its input')
-            for op, w in c['redirs']:
-                for t in (x for r in all_readings({'words': [w]}) for x in r):
-                    spell(t, 'a redirect next to a shell that reads its input')
-                    if op == '<<<':
-                        texts.append(t)
-    return texts, runs, state['loose']
-
-
-def skim(text, dirs, ctx, depth, seen, where, how='data', nest=0):
-    """Raises SkimRefused when the text, or a file it names or runs, holds a guard word, or when it runs something
-    the skim cannot spell out (skim_runs). how: what the text is ('shell', 'code' or 'data': read for words only)."""
-    if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-        raise Slow()
-    if nest > MAX_NEST:
-        raise SkimRefused(f'shell text nested too deep in {where}')
-    tok = skim_word(text)
-    if tok:
-        raise SkimRefused(f'{tok} in {where}')
-    texts, runs, loose = skim_runs(text, dirs, ctx, where) if how == 'shell' else ([], [], False)
-    if how == 'code' and depth >= MAX_DEPTH and any(crash_runner(w) for w in
-                                                    set(re.findall(r'[\w.+-]+', re.sub(r'[\'"\\]', '', text)))):
-        raise SkimRefused(f'{where}, {depth} files deep, which may run a shell or a program in turn (it reads no '
-                          'deeper)')
-    for t in texts:
-        skim(t, dirs, ctx, depth, seen, where, 'shell', nest + 1)
-    todo = {}
-    for kind, path in runs:
-        todo.setdefault((os.path.realpath(path), kind), path)
-    for path in skim_files(text, dirs, ctx):
-        todo.setdefault((os.path.realpath(path), 'shell' if loose else 'data'), path)
-    runs_text = []   # whether a word of the text is a shell, interpreter or runner: worked out once, when needed
-    for (real, kind), path in todo.items():
-        if (real, kind) in seen or is_self(path, ctx):
-            continue
-        seen[(real, kind)] = True
-        name = redact(os.path.basename(path))
-        if len(seen) > MAX_READINGS:
-            raise SkimRefused(f'more than {MAX_READINGS} files named (it reads no more)')
-        if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-            raise Slow()
-        body = read_text(path)
-        if body is None:
-            try:
-                with open(path, 'rb') as f:
-                    binary = b'\0' in f.read(8192)
-            except OSError:
-                binary = False
-            if binary:
-                if gh_file(path, ctx):
-                    raise SkimRefused(f'gh under another name ({name})')
-                continue
-            if not runs_text:
-                runs_text.append(any(crash_runner(w) for w in
-                                     set(re.findall(r'[\w.+-]+', re.sub(r'[\'"\\]', '', text)))))
-            if kind != 'data' or runs_text[0] or script_like(path):   # a script, or one something may run
-                tok = file_token(path)
-                if tok or kind != 'data':
-                    raise SkimRefused(f'{tok} in the file {name}' if tok and tok not in (TOO_BIG, NO_OPEN)
-                                      else f'the file {name}, which may run and is {tok or "not text"}')
-            continue
-        if kind == 'exec':
-            bang = shebang(body)
-            kind = 'shell' if not bang or bang in SHELLS else 'code'
-        if depth < MAX_DEPTH:
-            skim(body, [os.path.dirname(path)] + dirs, ctx, depth + 1, seen, f'the file {name}', kind)
-        elif kind != 'data':
-            raise SkimRefused(f'{where}, {depth} files deep, which runs the file {name} in turn (the skim reads no '
-                              'deeper)')
-        else:
-            tok = skim_word(body)
-            if tok:
-                raise SkimRefused(f'{tok} in the file {name}')
-
-
-def slow_reason(cmd, ctx):
-    """The guard ran out of time on this command: the refusal, or None when the skim of it finds no guard word.
-    The skim gets SKIM_TIME of its own (in the hook an alarm too); out of time again, it refuses."""
-    took = min(SKIM_TIME, SKIM_END - process_age())   # a hook that is late already (a slow start) has less
-    if took < 0.2:
-        return SLOW
-    ctx['stop_at'] = time.monotonic() + took
-    hook = __name__ == '__main__' and hasattr(signal, 'SIGALRM')
-    try:
-        if hook:
-            signal.signal(signal.SIGALRM, out_of_time)
-            signal.setitimer(signal.ITIMER_REAL, took + 0.3)
-        return skim_reason(cmd, ctx, f'the guard could not finish reading this command and the scripts it runs '
-                                     f'within {BUDGET:g} s', SLOW_HINT)
-    except BaseException:   # noqa: BLE001 - out of time again, or a failure: refused, as before the skim
-        return SLOW
-    finally:
-        if hook:
-            alarm_off()
-
-
 def pipe_span(runs, k):
     """The commands a pipe out of command k feeds: the next one, or every command of the group it starts
     (`cat f | (cd x && bash)`, `cat f | { true; bash; }`: the group's stdin is the pipe)."""
@@ -5190,14 +4775,6 @@ def decide_text(text, ctx, scan_raw=True):
     if nest > MAX_NEST:
         return stopped(text, 'shell text nested too deep to read', flow)
     cmds, plain, taint, rest = parse(text)
-    if len(cmds) > MAX_COMMANDS:   # this text only: the texts before and after it still get the full reading
-        ctx['parsed'] = (text, (cmds, plain, taint, rest))   # the skim's own split of it: the same, not done twice
-        r = skim_reason(text, ctx, f'a shell text of more than {MAX_COMMANDS:,} commands, more than the guard parses '
-                                   'in time', 'Run the part that calls gh or an HTTP client as a Bash call of its own.')
-        if r:
-            return r
-        flow['unknown'] = f'a shell text of more than {MAX_COMMANDS:,} commands'
-        return None
     if rest:   # more than 400 $(..) `..` <(..): what was not read is no harmless text
         r = stopped('\n'.join(rest) + '\n' + text, 'more than 400 $(..), `..` or <(..) in one text, more than the '
                     'guard reads', flow, 'Run it as smaller commands.')
@@ -5384,8 +4961,8 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     try:
         why = decide_text(cmd, ctx) or flow_reason(ctx['flow'])
     except Slow:
-        why = slow_reason(cmd, ctx)
-        ctx['cache'] = {}   # a reading cut off half-way keeps nothing (nor what the skim after it looked up)
+        why = SLOW
+        ctx['cache'] = {}   # a reading cut off half-way keeps nothing
     if why:
         why = owner_marker(why, cmd, ctx['cwd'], env, use_id)
     if saves is not None:
@@ -5609,9 +5186,11 @@ def answer():
         if QUICK and quick_pass(cmd) and not quick_shadowed(cmd, cwd, env):
             alarm_off()
             return passed()
-        left = BUDGET - process_age()   # none left (a slow start): decide() goes straight to the skim
+        left = BUDGET - process_age()
+        if left <= 0:
+            raise Slow()
         saves = []
-        why = decide(cmd, cwd, env, left - 1.0, ev.get('tool_use_id'), saves)
+        why = decide(cmd, cwd, env, max(left - 1.0, 0.0), ev.get('tool_use_id'), saves)
         if why:
             deny(why)   # the answer first: a slow or hung file system then holds up only the save, cut by the alarm
         save_quietly(saves)

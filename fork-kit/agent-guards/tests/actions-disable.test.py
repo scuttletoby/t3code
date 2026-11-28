@@ -1081,11 +1081,9 @@ class AttackTest(Case):
         # A hook that is not done at its time limit does not stop the command. So the guard stops itself first
         # and refuses: what it could not read to the end (a script the command runs, a word put together from
         # variables) may be the disabling call.
-        for cmd in ('A=dis; B=able; gh workflow $A$B 1', 'bash sub/dis.sh', 'bash sub/ok.sh'):
+        for cmd in ('A=dis; B=able; gh workflow $A$B 1', 'bash sub/dis.sh', 'bash sub/ok.sh', 'ls -la $X'):
             with self.subTest(cmd=cmd):
                 self.assertIn('could not finish', self.g.decide(cmd, self.dir, self.env, budget=-1) or '', cmd)
-        # out of time, the skim decides: a command with no guard word in it or in a file it names passes
-        self.assertIsNone(self.g.decide('ls -la $X', self.dir, self.env, budget=-1))
         # #1752: a command the fast exit passes needs no time at all (it reads nothing), so it passes out of time too
         self.assertIsNone(self.g.decide('ls -la', self.dir, self.env, budget=-1))
         self.assertIsNone(self.g.decide('gh pr list', self.dir, self.env, budget=60))
@@ -1476,7 +1474,6 @@ class GuardTest(Case):
         # the whole hook, with no time at all: it answers "deny" itself instead of running into the hook limit
         import contextlib, io
         from unittest import mock
-        self.write('x.sh', 'gh workflow dis' + 'able 1\n')   # out of time, the skim still finds it
         for cmd, verdict in (('bash x.sh', 'deny'), ('ls', None)):   # #1752: the fast exit needs no time
             out = io.StringIO()
             with mock.patch.object(self.g, 'BUDGET', -1), \
@@ -1495,7 +1492,6 @@ class GuardTest(Case):
         import contextlib, io
         from unittest import mock
         out = io.StringIO()
-        self.write('x.sh', 'gh workflow dis' + 'able 1\n')   # out of time, the skim still finds it
         with mock.patch.object(self.g, 'process_age', lambda: self.g.BUDGET + 1), \
                 mock.patch.object(sys, 'stdin', io.StringIO(self.event('bash x.sh'))), \
                 mock.patch.dict(os.environ, {'HOME': self.dir}), contextlib.redirect_stdout(out):
@@ -1522,7 +1518,6 @@ class GuardTest(Case):
         self.assertIn(last, text)
         body, _, tail = text.replace('\nBUDGET = 5.0\n', '\nBUDGET = 1.0\n', 1).rpartition(last)
         self.write('slow-hook', body + '\ntime.sleep(1.3)' + last + tail)
-        self.write('x.sh', 'gh workflow dis' + 'able 1\n')   # out of time, the skim still finds it
         for cmd in ('bash x.sh', 'ls -la'):
             r = subprocess.run([sys.executable, '-I', os.path.join(self.dir, 'slow-hook')], input=self.event(cmd),
                                capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', 'HOME': self.dir},
@@ -2174,11 +2169,8 @@ class FastExitTest(Case):
         # the clock is looked at after the fast exit: a hook that starts late answers a plain command with a pass
         import contextlib, io
         self.write('evil.py', 'x = "actions/permissions"\n', 0o644)
-        self.write('ok.py', 'print(1)\n', 0o644)
-        # python3 ok.py: no guard word in the command or the file it runs (the skim passes it). python3 gone.py: a
-        # script that is not there to read (the call may write it first), refused as on main (PR #1180 lens round 1)
         for cmd, refused in (('ls -la', False), ('git status', False), ('python3 evil.py', True),
-                             ('python3 ok.py', False), ('python3 gone.py', True)):
+                             ('python3 ok.py', True)):
             with self.subTest(cmd=cmd):
                 out = io.StringIO()
                 ev = json.dumps({'tool_name': 'Bash', 'cwd': self.dir, 'tool_input': {'command': cmd}})
@@ -2626,12 +2618,6 @@ class CacheTest(CacheCase):
             return real(p)
         with mock.patch.object(self.g, 'read_text', alarm):
             why = self.g.decide('python3 ok.py; python3 ok0.py; python3 ok1.py; python3 ok2.py', self.dir, self.env)
-        self.assertIsNone(why)   # out of time, the skim finds no guard word in the files: passed, and nothing kept
-        self.assertFalse(os.path.exists(self.cache_path()))
-        self.write('ok2.py', 'x = "actions/permissions"\n', 0o644)
-        del done[:]
-        with mock.patch.object(self.g, 'read_text', alarm):
-            why = self.g.decide('python3 ok.py; python3 ok0.py; python3 ok1.py; python3 ok2.py', self.dir, self.env)
         self.assertIn('could not finish', why)
         self.assertFalse(os.path.exists(self.cache_path()))
 
@@ -2780,9 +2766,8 @@ class SlowBackendTest(CacheCase):
         self.assertEqual(out['permissionDecision'], 'deny')
         self.assertIn('could not finish', out['permissionDecisionReason'])
         # The budget is 5 s from the start of the process (the limit is 10 s) and every read takes 2 s or more, so a
-        # hook that keeps its budget starts at most 3 of the 6 reads, and the skim after it (2 s) one more; a loaded
-        # machine only makes that fewer.
-        self.assertLessEqual(slow_calls(self).count('read'), 4, slow_calls(self))
+        # hook that keeps its budget starts at most 3 of the 6 reads; a loaded machine only makes that fewer.
+        self.assertLessEqual(slow_calls(self).count('read'), 3, slow_calls(self))
 
     def test_a_slow_log_never_holds_or_doubles_the_answer(self):
         # the refusal is written out before the log line, and the log gets 2 s past the budget at most
@@ -3932,11 +3917,12 @@ class Pr1108Round1Test(Case):
                      f"node -e '{blk}'", f"node -e '{tpl}'")
 
 
-class OutOfTimeSkimTest(Case):
-    """Agent-speed study (67 hook errors or timeouts, 21 refusals at the 5 s budget): the guard parses at most
-    MAX_COMMANDS commands of shell text per call and skims past that, a command it runs out of time on is skimmed
-    instead of refused outright, and a refusal says what it refused and what to do instead. Red on main where the
-    behaviour is new (the out-of-time passes, the parse limit, the message)."""
+class OutOfTimeTest(Case):
+    """Agent-speed study (67 hook errors or timeouts, 21 refusals at the 5 s budget), PR #1180. Out of time the guard
+    still refuses whatever the command is, as on main: the skim that passed calls it could not read in time was
+    dropped after two review rounds, since every version of it let switch-offs through that main refuses (see
+    Pr1180SkimBypassTest). What stays: a big script reads faster (head() keeps its answers), and a refusal says what
+    it refused and what to do instead."""
     pipe = GuardTest.pipe
     event = GuardTest.event
     DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
@@ -3968,14 +3954,12 @@ class OutOfTimeSkimTest(Case):
                 self.assertIsNotNone(self.decide(cmd), cmd)   # the full reading refuses it
                 self.assertIn('could not finish', self.g.decide(cmd, self.dir, self.env, budget=-1) or '', cmd)
 
-    def test_unrelated_commands_pass_out_of_time(self):
-        # Question: out of time, does an unrelated Bash call still run? (main refused every one of them)
+    def test_out_of_time_every_call_is_refused_as_on_main(self):
+        # Question: out of time, is an unrelated call refused too (main's answer: the guard cannot tell, so no skim)?
         self.files()
-        for cmd in ('ls -la $X', 'git status && grep -rn foo . | head', 'pnpm test', 'bash plain.sh',
-                    'python3 ok.py', 'for f in *.txt; do wc -l "$f"; done',
-                    "cat > brief.md <<'EOF'\nThe guard reads text. Run the tests, then push.\nEOF\nawk 'NR<3' x.txt"):
-            with self.subTest(cmd=cmd):
-                self.assertIsNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)
+        for cmd in ('ls -la $X', 'pnpm test', 'bash plain.sh', 'python3 ok.py', 'for f in *.txt; do wc -l "$f"; done'):
+            with self.subTest(cmd=cmd):   # (a plain call such as `git status | head` passes the fast exit first)
+                self.assertIn('could not finish', self.g.decide(cmd, self.dir, self.env, budget=-1) or '', cmd)
 
     def test_heredoc_text_and_plain_commands_pass(self):
         # Question: does text in a heredoc (also naming gh commands) and an ordinary command still pass in full?
@@ -3986,30 +3970,29 @@ class OutOfTimeSkimTest(Case):
             with self.subTest(cmd=cmd[:40]):
                 self.assertIsNone(self.decide(cmd))
 
-    def test_large_input_is_parsed_only_up_to_the_limit(self):
-        # Question: does a big shell text (a 15,000-line script, the same as a heredoc into bash) stay under the
-        # budget? Counted as commands parsed, not as time (#1150): main parsed all of them (4 s for 2 MB, idle).
+    def test_large_input_is_read_in_full(self):
+        # Question: is a big shell text (a 15,000-line script, the same as a heredoc into bash) read in full, so a
+        # switch-off hidden at its end is refused and the harmless one passes? (No limit, no skim: main's reading.)
         self.files()
-        limit = getattr(self.g, 'MAX_COMMANDS', 10_000)
         lines = 'echo "line $X" | grep line\n' * 15_000
         self.write('big.sh', lines)
         self.write('bigoff.sh', lines + 'bash ./off.sh\n')
         self.write('bigvar.sh', 'D=.\n' + lines + 'bash "$D/off.sh"\n')
         self.write('biggh.sh', lines + self.DIS + '\n')
-        real, seen = self.g.segment_reason, []
-        def count(*a, **k):
-            seen.append(1)
-            return real(*a, **k)
         for cmd, refused in (('bash big.sh', False), (f"bash <<'EOF'\n{lines}EOF", False), ('bash bigoff.sh', True),
                              ('bash bigvar.sh', True), ('bash biggh.sh', True)):
             with self.subTest(cmd=cmd[:30]):
-                del seen[:]
-                with mock.patch.object(self.g, 'segment_reason', count):
-                    why = self.decide(cmd)
-                self.assertLessEqual(len(seen), limit + 10, cmd[:30])
+                why = self.decide(cmd)
                 self.assertEqual(why is not None, refused, why)
-                if refused:
-                    self.assertIn('off.sh' if 'off' in cmd or 'var' in cmd else 'workflow', why)
+
+    def test_head_keeps_its_answers_unchangeable(self):
+        # Question: is a kept head() answer the same each time, and can no caller change it for the next one?
+        toks = ['sudo', '-u', 'x', 'bash', 'run.sh']
+        first = self.g.head(list(toks))
+        self.assertEqual(first, self.g.head(list(toks)))
+        with self.assertRaises(AttributeError):
+            first[1].add('eval')
+        self.assertEqual(self.g.head(list(toks)), first)
 
     def test_an_internal_error_on_a_real_shape_denies(self):
         # Question: when the guard itself fails, is a real switch-off still refused (through the real hook)?
@@ -4019,23 +4002,21 @@ class OutOfTimeSkimTest(Case):
                 r = self.pipe(self.event(cmd), {'ACTIONS_DISABLE_GUARD_TEST_CRASH': '1'})
                 self.assertEqual(json.loads(r.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
 
-    def test_the_hook_out_of_time_skims(self):
-        # Question: the whole hook, started too late to read anything: does it refuse the switch-off and pass the
-        # unrelated call, inside its 10 s?
+    def test_the_hook_out_of_time_refuses(self):
+        # Question: the whole hook, started too late to read anything: does it refuse, the switch-off and the
+        # unrelated call alike, inside its 10 s?
         import contextlib, io
         self.files()
-        for cmd, verdict in (('bash off.sh', 'deny'), ('git status && ls -la $X', None), ('bash plain.sh', None)):
+        for cmd in ('bash off.sh', 'git status && ls -la $X', 'bash plain.sh'):
             out = io.StringIO()
             with mock.patch.object(self.g, 'process_age', lambda: self.g.BUDGET + 1), \
                     mock.patch.object(sys, 'stdin', io.StringIO(self.event(cmd))), \
                     mock.patch.dict(os.environ, {'HOME': self.dir}), contextlib.redirect_stdout(out):
                 self.assertEqual(self.g.main(), 0)
-            if verdict is None:   # passed: no decision (a machine file problem may still be reported)
-                self.assertNotIn('permissionDecision', out.getvalue(), cmd)
-                continue
             got = json.loads(out.getvalue())['hookSpecificOutput']
-            self.assertEqual(got['permissionDecision'], 'deny')
-            self.assertIn('found `workflow disable` in the file off.sh', got['permissionDecisionReason'])
+            self.assertEqual(got['permissionDecision'], 'deny', cmd)
+            self.assertIn('could not finish', got['permissionDecisionReason'])
+            self.assertIn('What to do instead:', got['permissionDecisionReason'])
 
     def test_a_refusal_says_what_and_what_to_do(self):
         # Question: does the refusal of a text-only command next to a tool the guard cannot read say what text went
@@ -4055,74 +4036,128 @@ class OutOfTimeSkimTest(Case):
         self.assertIsNone(self.decide('cat msg.md'))
 
 
-class Lens1180SkimBypassTest(Case):
-    """PR #1180 lens round 1 (3 blockers): the skim must fail closed. A name it cannot map to a file exactly (brace
-    expansion, `$'..'`, `:` and `,` in a name), a chain deeper than it reads, and a big harmless script earlier in the
-    call must not let a switch-off through that the full reading (and main) refuse."""
+class Pr1180SkimBypassTest(Case):
+    """PR #1180: the skim of rounds 1 and 2 (out of time, and for one text over 10,000 commands) passed switch-offs that
+    main refuses. Code lens round 1 (3 blockers) and Neon security+state round 2 (6 blocker classes). Each shape
+    here must be refused by the full reading, padded past the old 10,000-command limit, and out of time. Red on
+    43fbba4f9 and b07938196 (out of time and padded), green with the skim dropped."""
     DIS = 'gh workflow dis' + 'able 1'
     PAD = ':\n' * 10_001
 
     def files(self):
-        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        w = self.write
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
         for n in ('x:y.sh', 'a,b.sh'):
-            self.write(n, f'{self.DIS}\n')
-        self.write('l1.sh', 'bash l2.sh\n')   # four files deep: l1 -> l2 -> l3 -> off
+            w(n, f'{self.DIS}\n')
+        w('l1.sh', 'bash l2.sh\n')   # four files deep: l1 -> l2 -> l3 -> off
+        w('l2.sh', 'bash l3.sh\n')
+        w('l3.sh', 'bash off.sh\n')
+        w('big.sh', ':\n' * 10_001)
+        w('a.sh', '#!/bin/sh\nbash {off,zz}.sh\n')
+        w('ok.sh', '#!/bin/sh\necho ok\n')
+        w('sub/ok.sh', '#!/bin/sh\nbash {off,zz}.sh\n')
+        w('evil.js', "require('child_process').execSync('" + self.DIS + "')\n", 0o644)
+        w('ok.js', 'console.log(1)\n', 0o644)
+        w('x.txt', 'hi\n', 0o644)
+        w('example_garden.py', 'print(1)\n', 0o644)
+        w('gh/config.yml', 'version: 1\naliases:\n    myalias: workflow dis' + 'able 1\n', 0o644)
+        w('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n', 0o644)
+        w('node_modules/@anthropic-ai/claude-code/cli.js', '#!/usr/bin/env node\nconsole.log(1)\n')
+        w('node_modules/@openai/codex/bin/codex.js', '#!/usr/bin/env node\nconsole.log(1)\n')
+        for link, to in (('cc', '@anthropic-ai/claude-code/cli.js'), ('cx', '@openai/codex/bin/codex.js')):
+            if not os.path.lexists(os.path.join(self.dir, link)):   # links to the agent programs, by another name
+                os.symlink(os.path.join(self.dir, 'node_modules', to), os.path.join(self.dir, link))
+
+    def refused(self, shapes, full=True, padded=True):
+        self.files()
+        for cmd in shapes:
+            with self.subTest(cmd=cmd):
+                if full:
+                    self.assertIsNotNone(self.decide(cmd), cmd)              # the full reading refuses it
+                if padded:
+                    self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)   # past the old limit: still read in full
+                self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)   # out of time
+
+    def test_lens_r1_names_the_skim_could_not_spell(self):
+        # Question (lens r1 blockers 1, 3): do brace, `:`/`,` and $'..' names, `bash -c` text and a chain 4 files
+        # deep stay refused?
+        self.refused(('bash {off,zz}.sh', 'bash {o,}ff.sh', 'bash x:y.sh', 'bash a,b.sh', "bash $'off.sh'",
+                      'bash l1.sh', "bash -c 'bash {off,zz}.sh'"), full=False)
+
+    def test_lens_r1_a_big_harmless_script_first_does_not_open_the_door(self):
+        # Question (lens r1 blocker 2): does a big harmless script earlier in the call leave a later one unread?
+        self.refused(('bash a.sh', 'bash big.sh; bash a.sh'), padded=False)
+
+    def test_neon_r2_1_overwriting_a_harmless_script_then_running_it(self):
+        # Question: is an existing harmless ok.sh, overwritten in the call and then run, read as what it becomes?
+        self.refused(("cat > ok.sh <<'EOF'\nbash {off,zz}.sh\nEOF\nbash ok.sh",
+                      "printf 'bash {off,zz}.sh\\n' > ok.sh; bash ok.sh", 'cp a.sh ok.sh && bash ok.sh',
+                      'ln -sf a.sh ok.sh && bash ok.sh'))
+
+    def test_neon_r2_2_text_piped_into_a_shell(self):
+        # Question: is shell text piped into a shell, or brace-named files cat into one, refused?
+        self.refused(("echo 'bash {off,zz}.sh' | bash", "printf 'bash {off,zz}.sh' | sh", 'cat {off,zz}.sh | bash'))
+
+    def test_neon_r2_3_flags_with_values_and_env_split(self):
+        # Question: do a flag that takes a value (bash -e, env -i, sudo -n) and env -S keep the shell text read?
+        self.write('ok.sh', '#!/bin/sh\necho ok\n')
+        self.refused(('bash -e {off,ok}.sh', "env -i bash -c 'bash {off,zz}.sh'", "sudo -n bash -c 'bash {off,zz}.sh'",
+                      "env -S 'bash {off,zz}.sh'", "env --split-string='bash {off,zz}.sh'"))
+
+    def test_neon_r2_4_tools_and_launchers_that_run_code(self):
+        # Question: are tools that run a command or code (sed e, awk system, taskset, sg, rg --pre, sort
+        # --compress-program, at, node -r, a glued git -c alias) refused?
+        self.refused(("sed -n '1e bash {off,zz}.sh' x.txt", """awk 'BEGIN{system("bash {off,zz}.sh")}'""",
+                      'taskset 1 bash {off,zz}.sh', 'taskset 1 ./a.sh', "sg users -c 'bash {off,zz}.sh'",
+                      'rg --pre ./a.sh x x.txt', 'sort --compress-program=./a.sh x.txt',
+                      "at now <<'EOF'\nbash {off,zz}.sh\nEOF", 'node -r ./evil ok.js', 'node -r ./evil -e 1',
+                      "git -calias.x='!bash {off,zz}.sh' x"))
+
+    def test_neon_r2_5_cd_and_alias_in_groups_keywords_and_nested_text(self):
+        # Question: are an alias or cd inside { }, if..then or builtin, and a cd before bash -c or eval, followed?
+        self.refused(('{ alias b=bash; b {off,zz}.sh; }', 'if true; then alias b=bash; b {off,zz}.sh; fi',
+                      'builtin alias b=bash; b {off,zz}.sh', 'if true; then cd sub; fi; bash ok.sh',
+                      "cd sub && bash -c 'bash ok.sh'", "cd sub && eval 'bash ok.sh'"))
+
+    def test_neon_r2_6_ansi_c_names_agent_copies_and_refuse_script_flags(self):
+        # Question: are gh, codex and claude spelled in $'..', links to the agent programs, and a refuseScripts flag
+        # in a variable refused?
+        env = dict(self.env, GH_CONFIG_DIR=os.path.join(self.dir, 'gh'))
+        self.env = env
+        self.refused(("$'\\x67\\x68' myalias", "$'\\x67\\x68' api -X PUT \"$URL\"",
+                      "$'\\x67\\x68' $'\\x77'orkflow \"$ACT\" 1", "$'\\x63\\x6f\\x64\\x65\\x78'",
+                      "$'\\x63\\x6c\\x61\\x75\\x64\\x65' -p hi", './cc --bare', './cx exec hi'))
+        self.refused(('F=--fix; python3 example_garden.py "$F"', 'F=--fix\npython3 example_garden.py "$F"'),
+                     full=False, padded=False)
+
+
+class Lens1180R2SkimTest(Case):
+    """PR #1180 code lens round 2, its failing test as given (17 failures on b07938196, OK with main's guard): a script
+    behind a command word the skim did not follow, or behind a `cd` that is not the first word."""
+    DIS = 'gh workflow dis' + 'able 1'
+    PAD = ':\n' * 10_001
+    SHAPES = ('foo bash l1.sh', 'strace -f bash l1.sh', 'npx bash l1.sh', 'xvfb-run bash l1.sh',
+              'unshare -r bash l1.sh', 'screen -dm bash l1.sh', 'make -f l1.sh', 'env -S "bash l1.sh"',
+              'script -c "bash l1.sh"', 'expect -c "spawn bash l1.sh"', 'tmux new -d "bash l1.sh"',
+              'echo "bash l1.sh" | at now', 'awk \'BEGIN{system("bash l1.sh")}\'',
+              'builtin cd sub && bash x.sh', 'if cd sub; then bash x.sh; fi', '{ cd sub; bash x.sh; }',
+              'time cd sub; bash x.sh')
+
+    def test_a_script_behind_an_unfollowed_word_is_refused(self):
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('l1.sh', 'bash l2.sh\n')
         self.write('l2.sh', 'bash l3.sh\n')
         self.write('l3.sh', 'bash off.sh\n')
-        self.write('big.sh', ':\n' * 10_001)
-        self.write('a.sh', 'bash {off,zz}.sh\n')
-
-    SHAPES = ('bash {off,zz}.sh', 'bash {o,}ff.sh', 'bash x:y.sh', 'bash a,b.sh', "bash $'off.sh'", 'bash l1.sh',
-              "bash -c 'bash {off,zz}.sh'")
-
-    def test_padded_switch_offs_are_refused(self):
-        self.files()
+        self.write('x.sh', 'echo hi\n')   # the skim reads this one as the script; bash runs sub/x.sh
+        self.write('sub/x.sh', 'bash l2.sh\n')
+        self.write('sub/l2.sh', 'bash l3.sh\n')
+        self.write('sub/l3.sh', 'bash off.sh\n')
+        self.write('sub/off.sh', f'#!/bin/sh\n{self.DIS}\n')
         for cmd in self.SHAPES:
             with self.subTest(cmd=cmd):
                 self.assertIsNotNone(self.decide(cmd), cmd)            # the full reading refuses it
                 self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)  # padded past MAX_COMMANDS: must too
                 self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)   # out of time
-
-    def test_a_big_harmless_script_first_does_not_open_the_door(self):
-        self.files()
-        self.assertIsNotNone(self.decide('bash a.sh'))
-        self.assertIsNotNone(self.decide('bash big.sh; bash a.sh'))
-        self.assertIsNotNone(self.decide('bash big.sh\nbash l1.sh'))
-
-    # found by the writer of round 2: shapes beyond the lens's, each refused by the full reading (and by main out of
-    # time) and passed by the skim of 43fbba4f9. a.sh runs `bash {off,zz}.sh`.
-    MORE = ("cat > r.sh <<'EOF'\nbash {off,zz}.sh\nEOF\nbash r.sh", "printf 'bash {off,zz}.sh' > r.sh; bash r.sh",
-            'bash < a.sh', 'alias b=bash; b {off,zz}.sh', "eval 'bash {off,zz}.sh'",
-            "git -c alias.x='!bash {off,zz}.sh' x", 'source a.sh', '. ./a.sh', 'bash "$(echo off.sh)"')
-    # ... and shapes the full reading passes (old holes, #1208) but the skim cannot spell out: refused there
-    SKIM_ONLY = ('cat a.sh | bash', 'find . -name off.sh -exec bash {} \\;', 'ls | xargs bash',
-                 'f() { bash "$1"; }; f off.sh', 'for f in *.sh; do bash $f; done', 'bash gone.sh',
-                 'cd "$X" && bash off.sh')
-
-    def test_more_shapes_are_refused_by_the_skim(self):
-        self.files()
-        for cmd in self.MORE + self.SKIM_ONLY:
-            with self.subTest(cmd=cmd):
-                if cmd in self.MORE:
-                    self.assertIsNotNone(self.decide(cmd), cmd)
-                self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)
-                self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)
-                self.write('wrap.sh', cmd + '\n')
-                self.assertIsNotNone(self.decide(self.PAD + 'bash wrap.sh'), cmd)   # one file down
-
-    def test_big_harmless_input_still_passes(self):
-        # the speed win stays: a big script that runs only scripts and words the skim can spell out
-        self.write('ok.sh', '#!/bin/sh\necho ok\n')
-        self.write('ok.py', 'print(1)\n', 0o644)
-        self.write('sub/in.sh', 'ls -la\n')
-        lines = ''.join(f'echo "line {i} $HOME" | grep -q x && y=$((y+1))\nif [ -f a{i} ]; then cp a{i} b{i}; fi\n'
-                        for i in range(6000))
-        body = 'D=sub\n' + lines + 'bash ok.sh\npython3 ok.py\n./ok.sh\nbash "$D/in.sh"\ncd sub && bash in.sh\n'
-        self.write('big.sh', body)
-        for cmd in ('bash big.sh', "bash <<'EOF'\n" + body + 'EOF\n', body, 'bash big.sh; bash ok.sh'):
-            with self.subTest(cmd=cmd[:30]):
-                self.assertIsNone(self.decide(cmd))
-                self.assertIsNone(self.g.decide(cmd, self.dir, self.env, budget=-1))
 
 
 if __name__ == '__main__':

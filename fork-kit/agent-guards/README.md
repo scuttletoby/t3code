@@ -43,13 +43,8 @@ g=/usr/local/bin/capacity-pipe-guard; [ -r "$g" ] || { echo "capacity-pipe-guard
 A hook that runs past its timeout is ended by Claude Code. For the open hooks the call then goes on. The
 `actions-disable-guard` entry sets `"onFailure": "block"`, so a timeout or a hook that cannot start refuses the
 call. Claude Code honours `onFailure` from version 2.1.295 on; an older one ignores it, and there a hook that fails
-or times out lets the call run, so run 2.1.295 or later. The guard also answers by itself well inside its 10 s: at 5 s
-from its start it stops reading and skims the command and the files it names for a guard word (gh, an HTTP client,
-a guarded path, `workflow`, `disable`, an agent session). The skim fails closed: a guard word found, a script or
-shell text it cannot spell out exactly (`{a,b}`, a glob, an unknown `$X`, `$(..)`, a script not there yet), a file
-too deep that still runs something, or no time left for the skim either: refused. Otherwise it passes, so a loaded
-machine no longer refuses unrelated calls. One shell text of over 10,000 commands (a big script) is skimmed the same
-way instead of parsed; the texts before and after it in the call still get the full reading.
+or times out lets the call run, so run 2.1.295 or later. The guard also answers by itself within 5 s of its start (it
+refuses when it runs out of time with a guarded word unread), well inside its 10 s.
 
 **The fast path** (#1094). Every Bash call runs actions-disable-guard, capacity-pipe-guard and memory-index-guard.
 A Python script is compiled on every start, and actions-disable-guard is 5,000 lines: ~55 ms a call on an idle
