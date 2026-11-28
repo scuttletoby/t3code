@@ -102,10 +102,12 @@ describe("settings saved by an older build", () => {
         "projectOverride.handoff",
         "projectOverride.reviewRules",
         "projectOverride.placementNeeds",
+        "projectOverride.accountOrder",
       ]),
     );
     // A project's saved overrides are read by these names: renaming one loses what projects saved.
     expect(Object.keys(ForkProjectOverrideFields).toSorted()).toEqual([
+      "accountOrder",
       "handoff",
       "mcpProfile",
       "mcpSubagentProfile",

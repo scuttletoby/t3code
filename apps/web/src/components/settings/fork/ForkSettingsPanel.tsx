@@ -22,7 +22,7 @@ import { PlaytestSettings } from "./PlaytestSettings";
 import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
 import { ModelPolicySettings } from "./ModelPolicySettings";
-import { UsagePacingSettings } from "./UsagePacingSettings";
+import { AccountOrderSettings, UsagePacingSettings } from "./UsagePacingSettings";
 import { WorkPanelSettings } from "./WorkPanelSettings";
 
 export function ForkSettingsPanel() {
@@ -48,7 +48,7 @@ export function ForkSettingsPanel() {
         title="Plan usage and machine load"
         description="Keep part of each plan for yourself and stop agents from crowding a machine."
       >
-        {server(<UsagePacingSettings />)}
+        {isProjectScope ? <AccountOrderSettings /> : <UsagePacingSettings />}
         {server(<AgentSlotsSettings />)}
         {server(<StopFinishedChildrenSettings />)}
       </ForkGroup>

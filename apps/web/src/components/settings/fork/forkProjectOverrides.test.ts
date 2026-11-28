@@ -15,6 +15,7 @@ import { reviewRulesSummary } from "../reviewRulesSettings.logic";
 import {
   applyPendingScopedWrites,
   createScopedSettingsWriter,
+  planScopedSettingsClear,
   planScopedSettingsPatch,
   resolveScopedSettingsTargets,
 } from "../scopedSettings";
@@ -47,7 +48,7 @@ function host(file: object) {
     return { _tag: "Success" as const, value: stored };
   });
   const write = createScopedSettingsWriter(() => stored);
-  const save = (patch: ServerSettingsPatch) =>
+  const run = (planner: Parameters<typeof write>[1]) =>
     write(
       [
         {
@@ -57,11 +58,20 @@ function host(file: object) {
           serverConfig: { settings: stored },
         },
       ],
-      (current) => planScopedSettingsPatch(scope, current, patch),
+      planner,
       persistServer,
       vi.fn(),
     );
-  return { save, project: () => stored.projectSettingsOverrides[projectId] };
+  const save = (patch: ServerSettingsPatch) =>
+    run((current) => planScopedSettingsPatch(scope, current, patch));
+  const clear = (keys: Parameters<typeof planScopedSettingsClear>[2]) =>
+    run((current) => planScopedSettingsClear(scope, current, keys));
+  return {
+    save,
+    clear,
+    server: () => stored,
+    project: () => stored.projectSettingsOverrides[projectId],
+  };
 }
 
 describe("a project's handoff and playtest overrides", () => {
@@ -155,4 +165,49 @@ describe("a project's null for playtest, handoff or reviewRules on the project s
       shown(pending!.serverConfig.settings, key);
     },
   );
+});
+
+describe("a project's account order on the project screen", () => {
+  const order = (...ids: ReadonlyArray<string>) => ids as ReadonlyArray<never>;
+
+  it("saves as the project's own order and leaves the environment's as it was", async () => {
+    const machine = host({ accountOrder: order("claude_b") });
+
+    await machine.save({ accountOrder: [...order("claude_c", "claude_b")] });
+
+    expect(machine.project()?.accountOrder).toEqual(["claude_c", "claude_b"]);
+    expect(machine.server().accountOrder).toEqual(["claude_b"]);
+  });
+
+  it("keeps an emptied order empty (nothing moves by order), not the environment's", async () => {
+    const machine = host({
+      accountOrder: order("claude_b"),
+      projectSettingsOverrides: { [projectId]: { accountOrder: order("claude_c") } },
+    });
+
+    await machine.save({ accountOrder: [] });
+
+    expect(machine.project()?.accountOrder).toEqual([]);
+  });
+
+  it("is cleared by the row's reset, so the project uses the environment's again", async () => {
+    const machine = host({
+      accountOrder: order("claude_b"),
+      projectSettingsOverrides: { [projectId]: { accountOrder: order("claude_c") } },
+    });
+
+    await machine.clear(["accountOrder"]);
+
+    expect(machine.project()?.accountOrder).toBeUndefined();
+    const [target] = resolveScopedSettingsTargets(scope as never, [
+      {
+        environmentId,
+        label: "Laptop",
+        connection: { phase: "connected" as const },
+        serverConfig: { settings: machine.server() },
+      },
+    ]);
+    expect(target?.settings.accountOrder).toEqual(["claude_b"]);
+    expect(target?.sources.accountOrder).toBe("environment");
+  });
 });
