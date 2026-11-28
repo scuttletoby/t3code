@@ -4,12 +4,12 @@
  * (fork-kit/common/free_contract.py), and passes the same cases (packages/shared/src/capacity/free-fixtures.json).
  */
 
-export const FREE_EXIT = 0;
-export const BUSY_EXIT = 75;
+const FREE_EXIT = 0;
+const BUSY_EXIT = 75;
 /** The most a free script may print on stdout. */
 export const FREE_MAX_BYTES = 4096;
 /** Facts further than this from the reader's clock (either way) are not available. */
-export const FREE_MAX_AGE_MS = 60_000;
+const FREE_MAX_AGE_MS = 60_000;
 const VERSION = 1;
 
 export type FreeVerdict =

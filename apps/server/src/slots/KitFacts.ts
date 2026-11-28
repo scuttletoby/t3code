@@ -18,9 +18,9 @@ import * as ProcessRunner from "../processRunner.ts";
 import { FREE_MAX_BYTES, judgeFree } from "./freeAnswer.ts";
 
 /** Where the kit's installer keeps the release in use (fork-kit/heavy/README.md, "Files"). */
-export const KIT_HEAVY_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
+const KIT_HEAVY_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
 /** heavy's own callers give `heavy facts` this long (fork-kit/heavy/README.md, "Facts"). */
-export const KIT_FACTS_TIMEOUT = Duration.seconds(5);
+const KIT_FACTS_TIMEOUT = Duration.seconds(5);
 
 export type KitAnswer =
   /** No kit here: the gate's own rule alone decides, as before. */
@@ -73,7 +73,7 @@ type Resolved =
  * The file `command` (absolute) leads to, its path as written followed one part at a time (the
  * port of `free_contract.resolve` and `unsafe`): folders, links and the file are judged.
  */
-export const resolveTrusted = async (command: string, uid: number): Promise<Resolved> => {
+const resolveTrusted = async (command: string, uid: number): Promise<Resolved> => {
   const parts = command.split("/").slice(1);
   let path = "/";
   let links = 0;
@@ -183,7 +183,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
 });
 
 /** The kit at `heavyPath` (tests give their own); `uid`: the user this server runs as. */
-export const layerAt = (heavyPath: string, uid: number) =>
+const layerAt = (heavyPath: string, uid: number) =>
   Layer.effect(
     KitFacts,
     Effect.gen(function* () {
