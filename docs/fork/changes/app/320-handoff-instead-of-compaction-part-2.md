@@ -2,4 +2,4 @@
 - Why: Long threads keep their children, PRs and waits instead of compacting.
 - Setting: `server.handoff`, `projectOverride.handoff`
 - Default: off
-- PR: [#320](https://github.com/scuttletoby/t3code/pull/320)
+- PR: [#320](https://github.com/scuttletoby/t3code/pull/320), [#1209](https://github.com/scuttletoby/t3code/pull/1209)
