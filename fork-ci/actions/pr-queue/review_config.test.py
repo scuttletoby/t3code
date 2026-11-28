@@ -306,6 +306,16 @@ class Refusals(unittest.TestCase):
         block['rounds']['max'] = 3
         self.assertIn('rounds.max 3 is below rounds.approach_at 4', refusal(block))
 
+    def test_the_release_notes_say_what_to_upgrade_before_approach_at_null(self):
+        """Does the entry that adds approach_at null name every older reader that refuses it, and what to do first?"""
+        with open(os.path.join(HERE, '..', '..', 'RELEASE-NOTES.md'), encoding='utf-8') as f:
+            notes = f.read()
+        entry = notes.split('### review rounds: `approach_at: null` is no approach lens\n', 1)[1].split('\n### ', 1)[0]
+        upgrade = re.search(r'^\*\*Upgrade:\*\* (.+?)(?:\n\n|\Z)', entry, re.M | re.S)
+        self.assertTrue(upgrade, 'the entry has no **Upgrade:** line')
+        for reader in ('`ci/v36` and older', '`fork-kit/review`', 'T3 server', '`lens_start`'):
+            self.assertIn(reader, ' '.join(upgrade.group(1).split()))
+
     def test_rounds_approach_at_null_is_no_approach_lens(self):
         """Can a config say "no approach lens, ever", and does only an explicit null say it?"""
         block = recommended()
