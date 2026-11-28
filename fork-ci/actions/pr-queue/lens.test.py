@@ -1046,6 +1046,29 @@ class UnicodeVersion(unittest.TestCase):
             self.assertEqual(lens.lens_header(body), ('code', SHA_A))
             self.assertEqual(review_judge.read_findings(body)[0], [('major', 'major: \u00e9 \U0001f600')])
 
+    def test_a_reason_shows_text_as_the_gates_unicode_writes_it(self):
+        """Does a reason that quotes a comment read the same on a Python whose Unicode assigns a symbol the gate's does
+        not? Python's repr would print it there and escape it on the gate's Python (py_repr pins it to PY_UNICODE)."""
+        with self.other_unicode({0x1F600}):
+            self.assertEqual(lens.py_repr('a \U0001f600 \u00e9'), "'a \\U0001f600 \u00e9'")
+            self.assertEqual(lens.py_repr("it's \u0436"), '"it\'s \u0436"')   # quotes and kept letters as repr writes them
+            body = ('lens: code \U0001f600 \u00b7 reviewer: x \u00b7 read at: ' + SHA_A + '\nlens: x \u00b7 read at: '
+                    + SHA_A + '\nmajor: none')
+            review = lens.Review((), 'tool ready --head', 'OWNER', ('OWNER',))
+            self.assertIn("starts with 'lens: code \\U0001f600 \u00b7", review.looks_problem({'body': body}))
+        with self.other_unicode({0x1F600}), mock.patch.object(lens, 'PY_UNICODE', lens.UNIDATA):
+            self.assertEqual(lens.py_repr('\U0001f600'), repr('\U0001f600'))   # the gate's own Unicode: Python's repr
+
+    def test_a_reason_quoting_a_code_point_only_the_gates_unicode_assigns_is_refused(self):
+        """Can this Python write such a code point as the gate's would? No: it cannot tell whether that one prints it,
+        so the text is refused (UnicodeDrift), as every rule refuses it."""
+        starts, ends = lens.py_assigned()
+        table = (sorted(starts + [0xE0080]), sorted(ends + [0xE0080]))   # unassigned in every Unicode so far
+        with mock.patch.multiple(lens, UNIDATA='99.0.0', _ASSIGNED=table):
+            with self.assertRaises(lens.UnicodeDrift) as e:
+                lens.py_repr('x \U000e0080')
+            self.assertEqual(e.exception.code_points, ['U+E0080'])
+
     def test_the_same_unicode_reads_any_text(self):   # whatever Unicode the runner's own Python has
         with mock.patch.multiple(lens, UNIDATA=lens.PY_UNICODE, _ASSIGNED=([], [])):   # the table is never read
             self.assertEqual(lens.lens_header('lens: c\u0435de \u00b7 read at: ' + SHA_A), ('c\u0435de', SHA_A))
