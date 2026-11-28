@@ -308,6 +308,8 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "reviewRules",
   // A project's needs replace the server's whole.
   "placementNeeds",
+  // A project's order replaces the server's whole; an empty one moves nothing for that project.
+  "accountOrder",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 
 /** Drops a `null`: it is a save's "clear", never a project's own value. */
@@ -350,6 +352,12 @@ export const ForkProjectOverrideFields = {
    * server's), kept as written.
    */
   placementNeeds: nullReadsAsUnset(PlacementNeedsFromSettingsFile),
+  /**
+   * Read leniently, as the server's: a bad entry or a repeat is dropped, and a value that is not a
+   * list reads as empty (that project moves nothing), never as the server's. `null` reads as left
+   * out, so the project uses the server's order.
+   */
+  accountOrder: nullReadsAsUnset(AccountOrderFromSettingsFile),
 } satisfies Record<(typeof FORK_PROJECT_SCOPED_KEYS)[number], unknown>;
 
 /**
@@ -365,6 +373,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
   handoff: null,
   reviewRules: null,
   placementNeeds: null,
+  accountOrder: null,
 } as const satisfies Partial<Record<keyof typeof ForkProjectOverrideFields, "" | null>>;
 
 /** A project's overrides of fork settings in a patch (each project's set is replaced whole). */
@@ -394,6 +403,11 @@ export const ForkProjectOverridePatchFields = {
    * the stored one). Left out keeps the stored value; `null` clears it.
    */
   placementNeeds: Schema.optionalKey(Schema.NullOr(PlacementNeedsProjectPatch)),
+  /**
+   * Strict, as the server's: a repeat or an id that is not an instance id is refused. Left out
+   * keeps the stored value; `null` clears it (the project then uses the server's order).
+   */
+  accountOrder: Schema.optionalKey(Schema.NullOr(AccountOrder)),
 } satisfies Record<keyof typeof ForkProjectOverrideFields, unknown>;
 
 /**
