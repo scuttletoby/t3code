@@ -840,7 +840,8 @@ sha=$(git ls-remote https://github.com/FORK_OWNER/FORK refs/heads/ci-release | c
 
 It prints the sha, the hash of the download and every installed path. Add `--slice NAME`, `--grace SECONDS`, or
 `--memory-high 5G --memory-max 6G --swap-max 1G --cpu-weight 40` to have it write the slice unit (then each user
-runs `systemctl --user daemon-reload`). Add `--sweep-timer` to install the leftover sweep's user units (each user
+runs `systemctl --user daemon-reload`). Or add `--memory-auto` instead of `--memory-high`/`--memory-max` to have
+the installer work both out from the machine (below). Add `--sweep-timer` to install the leftover sweep's user units (each user
 then runs `systemctl --user daemon-reload && systemctl --user enable --now heavy-sweep.timer`; `--no-sweep-timer`
 removes them again). Upgrade: the same line again. Remove:
 `/usr/local/sbin/heavy-install uninstall` (puts an old plain `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity`
@@ -858,10 +859,48 @@ that path and to run `heavy-install` (or check that the path is the link to
 (`heavy-install self-check` then says `changed since install`), and one written beside it and renamed over it puts
 a plain copy back (`heavy --self-check` says the link differs and warns about the copy).
 
+## Memory caps from the machine (`--memory-auto`)
+
+With `--memory-auto` the installer writes the slice's caps from this machine's memory, not from numbers someone
+picked, so a fresh install needs no sizes:
+
+- **MemoryMax** = `MemTotal` (`/proc/meminfo`) less the margin t3-capacity keeps free on this machine and less the
+  start cost of the agents the capacity rule always lets run (`floors.agent` agents of the `writers.kind` kind), so a
+  build in the slice can never take the memory those need. The margin is the kit's own (`lib/capacity_rule.py`
+  `_margin`, with the rule loaded and checked by its `shipped_rule`): `margin.minMb`, or `margin.totalPercent` of the
+  total when that is more, widened to `noSwapOrNoCapsPercent` of that (rounded up) when the machine has no swap, its
+  swap cannot be read, or it has no cgroup v2 (heavy's users run under their own manager, so cgroup v2 gives them the
+  piece caps). No number is copied here; a rule the kit's loader refuses (a bool, a fraction, a negative number) is
+  refused with nothing written.
+- **MemoryHigh** = 90 % of MemoryMax (as the fleet launcher's job units), so the kernel slows a build before it is
+  killed.
+- **Rounded down to 64 MB**, both, so a `MemTotal` that moves a few MB (a kernel upgrade) leaves the unit as it is.
+- Examples with today's rule: 16 GB with swap gets `MemoryMax=13184M` (16384 less a 1638 MB margin and 2 x 768 MB of
+  agents is 13210) and `MemoryHigh=11840M`; 8 GB with swap `5632M` and `5056M`; 16 GB without swap `12352M` (margin
+  2458 MB) and `11072M`; 8 GB without swap `5120M` and `4608M`.
+- **Too small:** under 1024 MB left for the slice (today: under 3584 MB of memory with swap, 4096 MB without) is
+  refused, with nothing written: give `--memory-max` there. No `MemTotal` in `/proc/meminfo` is refused the same
+  way. A machine that is given less memory later and drops under that refuses every install, upgrades too, until
+  fixed caps are given.
+- **Follows the machine:** the unit says its caps are automatic (its second line, `# memory caps: auto ...`), and
+  every later run (the same upgrade line, without options) works them out again from the memory the machine has
+  then: a machine given more or less memory gets new caps on its next install, which says `daemon-reload` when the
+  unit changed. Nothing changes when the memory is the same. The unit, not the config, holds the setting, and it is
+  written before the config, so a run that stops between the two keeps the new way (automatic or fixed).
+- `--swap-max` and `--cpu-weight` can be given with it; later runs keep them (read back from the unit), and a run
+  that gives either replaces both (the ones given are the ones kept). `--memory-high` or `--memory-max` turn the
+  automatic caps off again (the given numbers stay until changed); the two ways together are refused.
+- **A unit someone else wrote** at the slice's path is refused before anything is written, whatever the config says,
+  so a refused run never leaves a config that lets a later run overwrite it.
+- **Rollback:** an installer from before `--memory-auto` leaves the unit as last written; rolling forward works the
+  caps out again.
+- **Not seen:** a container's memory limit. t3-capacity counts the smaller of `MemTotal` and the container's cgroup
+  limit; this reads `MemTotal` only, so inside a container with a lower limit give `--memory-max` instead.
+
 ## Runs again, stops half-way, old or empty state
 
 - **Runs again:** every step checks what is there and only fixes what differs; a second run changes nothing.
-- **Stops half-way:** the steps run in this order: check, folders, copy, self-test, config, slice unit, switch,
+- **Stops half-way:** the steps run in this order: check, folders, copy, self-test, slice unit, config, switch,
   links, sweep units, record. A version folder is copied to a temporary name and renamed; a half-copied or changed
   one is made again. The old `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity` keep working until the links
   step, which copies each to its kept folder before its link replaces it in one rename. The sweep's units are
