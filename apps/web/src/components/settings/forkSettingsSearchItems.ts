@@ -79,7 +79,8 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
       "accountOrder account failover fallback next account limit spent out of usage order provider",
     ],
     environmentOnly: true,
-    scope: "environment-defaults",
+    // A project may set its own order.
+    scope: "project-defaults",
   },
   {
     id: "usage-pacing",
@@ -150,6 +151,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "handoff-roles",
+    title: "Threads with a role",
+    to: FORK_PAGE,
+    searchTerms: ["handoff roles assistant orchestrator role thread mode"],
+    environmentOnly: true,
+    scope: "project-defaults",
+  },
+  {
     id: "handoff-threads",
     title: "Choice per thread",
     to: FORK_PAGE,
@@ -188,6 +197,23 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["handoff instructions text prompt"],
     environmentOnly: true,
     scope: "project-defaults",
+  },
+  {
+    id: "calm-sidebar",
+    title: "Calm sidebar",
+    to: FORK_PAGE,
+    searchTerms: [
+      "calm sidebar calmSidebarEnabled roles assistant orchestrator fold other threads",
+    ],
+    environmentOnly: true,
+  },
+  {
+    id: "thread-roles",
+    title: "Thread roles",
+    to: FORK_PAGE,
+    searchTerms: ["threadRoles role assistant orchestrator project missing remove"],
+    environmentOnly: true,
+    scope: "environment-defaults",
   },
   {
     id: "playtest",

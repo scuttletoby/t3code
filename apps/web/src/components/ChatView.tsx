@@ -364,6 +364,9 @@ import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEn
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
+import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
+import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
+import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -2757,6 +2760,7 @@ export default function ChatView(props: ChatViewProps) {
     return item ? [item] : [];
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
+  const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -2780,6 +2784,8 @@ export default function ChatView(props: ChatViewProps) {
       : null,
     messages,
   );
+  const forkNoEffortItems = useForkNoEffortItems(routeThreadRef); // Fork (model policy)
+  const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)
   const composerBannerItems = (() => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2860,7 +2866,10 @@ export default function ChatView(props: ChatViewProps) {
         ...freshSessionItems,
         ...heldSendItems,
         ...forkPlaytestItems, // Fork (playtest)
+        ...forkHandoffWaitingItems, // Fork (HO5)
         ...systemComposerBannerItems,
+        ...forkNoEffortItems, // Fork (model policy)
+        ...forkPromptMirrorItems, // Fork (prompt mirror)
       ];
     }
     return [
@@ -2873,7 +2882,10 @@ export default function ChatView(props: ChatViewProps) {
       ...freshSessionItems,
       ...heldSendItems,
       ...forkPlaytestItems, // Fork (playtest)
+      ...forkHandoffWaitingItems, // Fork (HO5)
       ...systemComposerBannerItems,
+      ...forkNoEffortItems, // Fork (model policy)
+      ...forkPromptMirrorItems, // Fork (prompt mirror)
       branchMismatchBannerItem(
         {
           mismatchKey: activeBranchMismatchKey,

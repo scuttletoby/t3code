@@ -35,6 +35,7 @@ export const FORK_REPORT_PROJECT_FEATURES = [
   "reviewRules",
   "handoff",
   "playtest",
+  "accountOrder",
 ] as const satisfies ReadonlyArray<ForkFeature & (typeof FORK_PROJECT_SCOPED_KEYS)[number]>;
 type ForkProjectFeature = (typeof FORK_REPORT_PROJECT_FEATURES)[number];
 
@@ -62,12 +63,12 @@ export function forkFeaturesWhere(
     reviewRules: whereOn(settings.reviewRules, overrides("reviewRules"), reviewRulesOn),
     handoff: whereOn(settings.handoff, overrides("handoff"), handoffWhere),
     playtest: whereOn(settings.playtest, overrides("playtest"), playtestOn),
+    accountOrder: whereOn(settings.accountOrder, overrides("accountOrder"), accountOrderOn),
   } satisfies Record<ForkProjectFeature, ReadonlyArray<string>>;
   return {
     agentSlots: server(settings.agentSlots.enabled),
     waitFor: server(settings.waitFor.enabled),
     usagePacingGate: server(settings.usagePacingGate !== "off"),
-    accountOrder: server(settings.accountOrder.length > 0),
     automaticUpdates: server(settings.automaticUpdates),
     ...perProject,
     modelPolicy: server(settings.modelPolicy.mode !== "off"),
@@ -85,6 +86,7 @@ const when =
     isOn(value) ? [at] : [];
 const reviewRulesOn = when((value: ReviewRules) => effectiveReviewRules(value).preset !== "off");
 const playtestOn = when((value: PlaytestSettings) => value.enabled);
+const accountOrderOn = when((value: ServerSettings["accountOrder"]) => value.length > 0);
 /** The value's own mode, and each thread whose entry is `handoff` (it wins over the mode). */
 const handoffWhere: WhereOn<HandoffSettings> = (value, at) => [
   ...(value.mode === "handoff" ? [at] : []),

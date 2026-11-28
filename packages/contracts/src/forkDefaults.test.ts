@@ -94,6 +94,7 @@ describe("settings saved by an older build", () => {
         "server.mcpThreadProfiles",
         "server.assistant",
         "server.stopFinishedChildren",
+        "server.lanes",
         "projectOverride.waitChecks",
         "projectOverride.mcpProfile",
         "projectOverride.mcpSubagentProfile",
@@ -101,10 +102,12 @@ describe("settings saved by an older build", () => {
         "projectOverride.handoff",
         "projectOverride.reviewRules",
         "projectOverride.placementNeeds",
+        "projectOverride.accountOrder",
       ]),
     );
     // A project's saved overrides are read by these names: renaming one loses what projects saved.
     expect(Object.keys(ForkProjectOverrideFields).toSorted()).toEqual([
+      "accountOrder",
       "handoff",
       "mcpProfile",
       "mcpSubagentProfile",

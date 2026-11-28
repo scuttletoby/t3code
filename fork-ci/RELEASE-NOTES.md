@@ -20,6 +20,64 @@ after the checkout, `phase: end` as the job's last step with `if: always()` and 
 succeed leaves the numbers as the notice the one automatic re-run reads. It never fails the job. Nothing changes for a
 project that does not use it.
 
+### review rounds: `approach_at: null` is no approach lens
+
+`review.rounds.approach_at` may be `null`: no round requires the approach lens, and `approach_lens` may then be left
+out. A missing `approach_at` is still refused, and a config with a number reads as before.
+
+**Upgrade:** every older reader refuses `approach_at: null` and fails closed: a `ci/v36` and older gate fails every
+head and its queue stops, a `fork-kit/review` checkout from before this release stops its plan (exit 2), and a T3
+server built before this change refuses the config, so its `lens_start` starts no lens on that repo's pull requests.
+Before a repo sets `null`: move every pin to this release, update its `fork-kit/review` checkout, and install a T3
+build with this change. The fork sets it in this change (its gate runs at its own commit), so there only T3 waits:
+`lens_start` stops on the fork's pull requests until a T3 build with this change is installed. T3 now also refuses
+the `rounds` values the gate already refused (`approach_at` 0 or 21, `max` below it, an undeclared `approach_lens`);
+a config the gate reads needs nothing.
+
+### lanes: a general test-lane pool and claims rule (#890)
+
+New: [`lanes/`](lanes/README.md). `pool.py run` runs one lane's command once its servers are claimed and the pool
+admits it from measured free memory, less what lanes admitted a moment ago have not used yet; `claims.py` is the
+rule (shared or alone, a waiting restart first on every server it needs, dead holders swept by pid, start time and
+process group or by unit, garbage claim files swept, one lock); `contract.py` holds the contract tests a project runs
+against its own adapter. The claims folder and the limits a pull request must not loosen come from the runner's
+environment (`FORK_CI_LANES_*`), never from the project's config. A lane's cost is the larger of `lane_mb` and its
+own measured peaks (kept by config file and lane id). A newer release's claim is swept when its holder is gone and
+otherwise holds only the server it names (a lane that needs it waits). Servers are released only once none of the
+lane's process group runs (on a signal, and when the command leaves a process running, that is stopped first).
+Runner users that share one folder (`FORK_CI_LANES_DIR`, group-writable, not sticky) can use each other's lock and
+claims; without it, a lane is refused while another user's lanes run.
+
+**Upgrade:** none (nothing used it before).
+
+### nightly-lock, mutation-report: two scheduled-run tools move in (#936)
+
+New actions, ported from a project's own copies, with project facts as inputs or config.
+
+- **nightly-lock** runs a heavy command under a machine-wide flock, so a long step (a mutation run) and a short one
+  (a soak, `first: true`, which goes first) never run at once. The wait is bounded (`wait` or `until`); a give-up exits
+  75 with the output `gave_up` naming the holder. The lock is held until everything the command started has ended. A
+  lock folder that cannot be used is exit 71, not a traceback. The step `exec`s the tool, so a cancel's signal reaches
+  it. A caller now always looks once and says why it waits, and its give-up line names what it saw at its last look.
+  A `wait` or `until` that is not finite or is negative (`nan` never ran out) is exit 2, and a holder note that is
+  not text no longer crashes a caller that waits.
+- **mutation-report** writes the kill rates, the trend and the red issue. It now reads every issue with its title,
+  open or closed: a closed rolling issue is reopened with its trend (it was replaced by a new one, and the trend
+  started again), two open copies are merged into the oldest and the other closed. Only issues opened by the
+  config's `author` (default `app/github-actions`) count: a stranger's issue with the same title is never merged,
+  closed or written. Titles, labels and the author come from a config (defaults: no labels). A token that writes as
+  another account than `author` fails the step, naming the login to set, and leaves no new issue open.
+
+**Upgrade:** a project with its own copies passes its old lock `name` (and `dir`) and its old issue titles in the
+config, so the action continues the same lock and issue; then it deletes its copies.
+
+### owner-questions: a new action that lists and labels owner questions (#887)
+
+[owner-questions](actions/owner-questions/README.md) lists a repository's open owner questions (the label
+`status:needs-owner-decision`, or a title starting "Owner question" or "<Topic> Q<n>:", with no "Owner decision:"
+answer from the repository's owner, a member or a collaborator newer than its last asking) and, with `mode: label`,
+keeps the label on exactly the waiting ones. Its rule is T3's, checked against the same cases. New, so nothing changes for a project that does not add it.
+
 ### checkout-state: a lint for checkout state a self-hosted runner keeps (#932)
 
 New action. It fails a workflow whose jobs on a self-hosted runner could leave checkout state in the shared work
@@ -30,6 +88,19 @@ the fleet-watch example now say to drop their sparse checkout (or run git-clean 
 
 **Upgrade:** a project with its own copy of this lint keeps its config file (same format), runs the action, and
 deletes its copy.
+
+### test-select: follow_calls, --check-config; the trace check keeps a cut-off run's results (#935)
+
+A new config key, `follow_calls`, names large shared Python modules whose top-level functions count only for the tests
+that can reach them (by name, from every file the test can run or read, folders it lists included; a name it cannot
+work out, such as `getattr` or `operator.attrgetter` by a variable, counts the whole module).
+`--check-config --runs GLOB...` checks that the config's tests are exactly what the full run runs, with the selector's
+own matching and each tracked file once (also during a merge conflict): a project's own copy of that check can go. The trace check prints each test's
+result as its trace ends, also writes it to a `report` file (the trace action's new `report` output), and on a cancel
+or timeout kills every traced test at once and ends with a `cut off` line (exit 1). Its README example now says why a
+skip read failed and uploads the report with `if: always()`.
+
+**Upgrade:** none needed. To use the report, add the README's upload step after the trace step.
 
 ### pr-queue, head-check: merge as GitHub's update does; a cancelled re-run no longer hides an old base's red (#924, #1033)
 

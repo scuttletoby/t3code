@@ -344,6 +344,7 @@ const resolved = (
   profile: { servers, t3Tools },
   narrowedByParent: false,
   unknownToolGroups: [],
+  assistantLineage: false,
 });
 const ALL = resolved("all", "all");
 const isRefusal = Schema.is(ClaudeMcpProfileError);
