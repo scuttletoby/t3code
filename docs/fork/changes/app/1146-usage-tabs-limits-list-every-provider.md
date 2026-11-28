@@ -1,0 +1,5 @@
+- Change: The Usage tab's limits list every provider account across the linked machines, once each, with the machines that use it, each window's room left and reset, and where and how long ago it was read; a machine or account with no fresh answer is grey and says unknown and why. Each machine reports its own accounts on `t3_environment_read` (`usage`: names and windows, ids hashed).
+- Why: One place to see how much of every plan is left, whichever machine uses it.
+- Setting: none
+- Default: on with a linked machine; without one, the tab is upstream's
+- PR: [#1146](https://github.com/scuttletoby/t3code/issues/1146)
