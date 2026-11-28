@@ -42,7 +42,7 @@ const contentVersion = (raw: string) =>
   NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
 
 /** The largest file read: the schema allows 50 names, which fit many times over. */
-export const MAX_ISSUES_CONFIG_BYTES = 64 * 1024;
+const MAX_ISSUES_CONFIG_BYTES = 64 * 1024;
 
 /** What is in the file's place, when it is not a small regular file to read. */
 class NotReadable {
