@@ -1027,6 +1027,25 @@ describe("__fork-report settings", () => {
     expect(report.fork.settings).toMatchObject({ activityProbe: true });
   });
 
+  it("counts the account order as on where a project has its own, even with the server's empty", () => {
+    const report = settingsReport({
+      projectSettingsOverrides: {
+        "project-1": { accountOrder: ["claude_b"] },
+        // An empty project order moves nothing there, so it is no place where the feature is on.
+        "project-2": { accountOrder: [] },
+      },
+    }).fork;
+    expect(report.featuresOn).toEqual(["accountOrder"]);
+    expect(report.featuresWhere).toEqual({ accountOrder: ["project:project-1"] });
+    // A project's empty order does not hide the server's being on for the other projects.
+    expect(
+      settingsReport({
+        accountOrder: ["claude_b"],
+        projectSettingsOverrides: { "project-1": { accountOrder: [] } },
+      }).fork.featuresWhere,
+    ).toEqual({ accountOrder: ["server"] });
+  });
+
   it("names review rules, handoff and playtest when on, also from one project's override", () => {
     const step = (name: string) => ({ argv: ["/usr/local/bin/playtest", name] });
     const playtest = {
