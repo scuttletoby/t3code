@@ -5,6 +5,9 @@ import {
   isOwnerDecision,
   isOwnerDecisionComment,
   isOwnerQuestion,
+  isOwnerQuestionAnswered,
+  type OwnerDecisionComment,
+  type OwnerQuestionLabelEvent,
   ownerQuestionStatus,
   ownerQuestionTitleForms,
   type OwnerQuestionRule,
@@ -56,6 +59,10 @@ describe("isOwnerDecision", () => {
   it.each([
     ["Owner decision: yes.", true],
     ["Owner decision (in chat, 2026-11-22): a version of C.", true],
+    // The dated form, as real decisions write it.
+    ["Owner decision 2026-11-14: **yes**. Go.", true],
+    ["Owner decision 2026-11-27 (in chat, #1073): keep both.", true],
+    ["Owner decision 2026-11-14 needed first", false],
     ["**Owner decision:** keep it.", true],
     ["**Owner decision**: keep it.", true],
     // An agent's status note names the decision without giving it.
@@ -111,6 +118,28 @@ describe("ownerQuestionStatus", () => {
     expect(ownerQuestionStatus(question, owner, DEFAULT_OWNER_QUESTION_RULE)).toBe("answered");
   });
 
+  it("is waiting again when a person labelled it after the decision", () => {
+    const labelled = issue("Bug", ["status:needs-owner-decision"]);
+    const at = (createdAt: string, byBot = false) => ({
+      label: "status:needs-owner-decision",
+      byBot,
+      createdAt,
+    });
+    const owner = [
+      {
+        body: "Owner decision: no.",
+        authorAssociation: "OWNER",
+        createdAt: "2026-11-20T00:00:00Z",
+      },
+    ];
+    const rule = DEFAULT_OWNER_QUESTION_RULE;
+    const status = (events: ReadonlyArray<OwnerQuestionLabelEvent>) =>
+      ownerQuestionStatus(labelled, owner, rule, events);
+    expect(status([at("2026-11-25T00:00:00Z")])).toBe("waiting");
+    expect(status([at("2026-11-25T00:00:00Z", true)])).toBe("answered");
+    expect(status([at("2026-11-01T00:00:00Z")])).toBe("answered");
+  });
+
   it("is unknown while the comments are not read yet", () => {
     expect(ownerQuestionStatus(question, undefined, DEFAULT_OWNER_QUESTION_RULE)).toBe("unknown");
   });
@@ -142,6 +171,14 @@ describe("the cases shared with the owner-questions action", () => {
       readonly rule: "default" | "renamed";
       readonly body: string;
       readonly authorAssociation?: string | null;
+      readonly expect: boolean;
+    }>;
+    readonly answers: ReadonlyArray<{
+      readonly "//": string;
+      readonly rule: "default" | "renamed";
+      readonly labelled: boolean;
+      readonly comments: ReadonlyArray<OwnerDecisionComment>;
+      readonly labelEvents: ReadonlyArray<OwnerQuestionLabelEvent>;
       readonly expect: boolean;
     }>;
   };
@@ -177,6 +214,22 @@ describe("the cases shared with the owner-questions action", () => {
       expect(
         isOwnerDecisionComment(comment, ruleOf(entry.rule)),
         `${entry.authorAssociation} ${entry.body}`,
+      ).toBe(entry.expect);
+    }
+  });
+
+  // The re-ask rule, so the "Waiting on you" page and the action agree on it.
+  it("answers a question as it is asked now, in the shared answer cases", () => {
+    expect(cases.answers.length).toBeGreaterThan(0);
+    for (const entry of cases.answers) {
+      expect(
+        isOwnerQuestionAnswered(
+          entry.labelled,
+          entry.comments,
+          entry.labelEvents,
+          ruleOf(entry.rule),
+        ),
+        entry["//"],
       ).toBe(entry.expect);
     }
   });
