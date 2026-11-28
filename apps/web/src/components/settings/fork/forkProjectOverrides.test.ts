@@ -179,7 +179,7 @@ describe("a project's account order on the project screen", () => {
     expect(machine.server().accountOrder).toEqual(["claude_b"]);
   });
 
-  it("keeps an emptied order empty (the project moves nothing), not the environment's", async () => {
+  it("keeps an emptied order empty (nothing moves by order), not the environment's", async () => {
     const machine = host({
       accountOrder: order("claude_b"),
       projectSettingsOverrides: { [projectId]: { accountOrder: order("claude_c") } },

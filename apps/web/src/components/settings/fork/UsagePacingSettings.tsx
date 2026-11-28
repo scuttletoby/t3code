@@ -125,7 +125,8 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
 
 /**
  * A project screen's account order: the project's own order replaces the environment's whole for
- * the project's delegated tasks (an empty one moves nothing); the row's reset gives it back.
+ * the project's delegated tasks (an empty one moves nothing by order; the pacing gate, when on,
+ * can still move a task); the row's reset gives it back.
  */
 export function AccountOrderSettings() {
   const updateSettings = useUpdateScopedSettings();
@@ -154,7 +155,7 @@ function AccountOrderRows({
   const scopeNote = !isProjectScope
     ? ""
     : source === "project"
-      ? " This project's order replaces the environment's whole; an empty one moves nothing."
+      ? " This project's order replaces the environment's whole: it decides which account a task moves to by order, and an empty one moves nothing by order. Usage pacing, when on, can still move a task to another account with room."
       : " A change here gives this project its own order, starting from the environment's.";
   const rows = accountOrderRows(providers, order);
   const addable = accountOrderAddable(providers, order);

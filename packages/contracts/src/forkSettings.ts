@@ -308,7 +308,7 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "reviewRules",
   // A project's needs replace the server's whole.
   "placementNeeds",
-  // A project's order replaces the server's whole; an empty one moves nothing for that project.
+  // A project's order replaces the server's whole; an empty one moves nothing by order there.
   "accountOrder",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 
@@ -354,7 +354,7 @@ export const ForkProjectOverrideFields = {
   placementNeeds: nullReadsAsUnset(PlacementNeedsFromSettingsFile),
   /**
    * Read leniently, as the server's: a bad entry or a repeat is dropped, and a value that is not a
-   * list reads as empty (that project moves nothing), never as the server's. `null` reads as left
+   * list reads as empty (nothing moves by order there), never as the server's. `null` reads as left
    * out, so the project uses the server's order.
    */
   accountOrder: nullReadsAsUnset(AccountOrderFromSettingsFile),

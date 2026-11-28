@@ -230,6 +230,8 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
+- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
+  account order yet, neither a project's nor the server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -1659,9 +1661,12 @@ text is refused); only `null` clears it, as for `playtest`.
 
 A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
 server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
-that project's tasks never move by order, even when the server has one. Not set: the server's. It
+that project's tasks never move by order, even when the server has one. The order only decides
+moves by order: with `usagePacingGate` on, the pacing gate runs after it, reads no order, and can
+still move a task to another account of the same provider that has room. Remote handoffs and
+`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
-not a list reads as empty (that project moves nothing, never the server's order), and a save with
+not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
 either is refused. A project save that leaves this key out (an older client) keeps the stored
 value; only `null` clears it, as for `playtest`.
 
