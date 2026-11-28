@@ -58,7 +58,8 @@ function post(lens: string, sha: string, rest = CLEAN, over: Partial<LensStartPo
   } satisfies LensStartPost;
 }
 /** One second per post, in order (an ISO time, so its text sorts as the gate sorts it). */
-const whenOf = (id: number) => new Date(Date.UTC(2026, 10, 28, 10, 0, id)).toISOString();
+const whenOf = (id: number) =>
+  `2026-11-28T10:${String(Math.floor(id / 60)).padStart(2, "0")}:${String(id % 60).padStart(2, "0")}Z`;
 /** A comment of any body, posted after the ones before it. */
 function raw(body: string, over: Partial<LensStartPost> = {}): LensStartPost {
   const id = next++;
