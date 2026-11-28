@@ -40,13 +40,20 @@
         ]
       }
     },
-    "packages/client-runtime/package.json": {
-      "why": "The calm sidebar's shared logic (fork file src/state/threadRoles.ts) is exported for the web and phone lists with one line; it is announced for the sidebar PR that first imports it. One line, since the four-line form's closing brace is a line upstream already has.",
+    "packages/source-control-github/src/server/gitHubIssueJson.ts": {
+      "why": "Waiting on you applies the owner-question re-ask rule (fork file packages/contracts/src/forkOwnerQuestions.ts): a person's label after the last decision asks again, a bot's does not. Upstream's issue read already asks GitHub for each actor's __typename but drops it, so the page cannot tell a bot's label from a person's. The fork's line marks a bot actor with isBot, as upstream's pull request read does (gitHubPullRequestJson.ts toActor). Drop this seam when upstream's issue actors carry isBot.",
       "added": [],
       "announced": {
-        "since": "2026-11-22",
-        "added": ["\"./state/thread-roles\": \"./src/state/threadRoles.ts\","]
+        "since": "2026-11-28",
+        "added": [
+          "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
+          "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+        ]
       }
+    },
+    "packages/client-runtime/package.json": {
+      "why": "The calm sidebar's shared logic (fork file src/state/threadRoles.ts) is exported for the web and phone lists with one line, added with the web sidebar that first imports it. One line, since the four-line form's closing brace is a line upstream already has.",
+      "added": ["\"./state/thread-roles\": \"./src/state/threadRoles.ts\","]
     },
     "packages/shared/src/serverSettings.ts": {
       "why": "A settings patch's fork fields are applied by forkSettingsPatch.ts, by the rules in forkSettings.ts.",
@@ -179,7 +186,7 @@
       ]
     },
     "apps/server/src/peer/RemoteDelegation.ts": {
-      "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts.",
+      "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. MCP profiles PR 6 (#875): the carry also gets the call's input, so a delegate_task to another machine that names a narrower `mcpProfile` carries that profile (checked within the parent's) instead of the parent's.",
       "added": [
         "// Fork: from the launch on, the task is recorded and followed even if this call is",
         "// interrupted (the parent's turn moved on), else the thread there runs with nothing here",
@@ -196,7 +203,7 @@
         "const forwarding = replyForwarding; // Fork: a reply there on another version is still read.",
         "import * as RemoteMcpProfile from \"../fork/remoteMcpProfile.ts\"; // Fork: MCP profile carry",
         "const carryMcpProfile = yield* RemoteMcpProfile.makeCarry(links); // Fork: MCP profile carry",
-        "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId); // Fork: before the launch",
+        "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId, input); // Fork: before the launch",
         "...carried, // Fork: the parent's MCP profile"
       ]
     },
@@ -222,7 +229,7 @@
       ]
     },
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": {
-      "why": "MCP profiles part 2: a Claude thread's MCP profile is applied to its session (strict MCP mode or an allowlist of outside servers, from apps/server/src/fork/claudeMcpProfile.ts), is part of the live-query key, refuses the turn when it cannot be applied, and adds a PreToolUse hook (merged into the adapter's hooks) that refuses a call to a server outside the profile. Additions only; tested in apps/server/src/fork/claudeMcpProfile.adapter.test.ts.",
+      "why": "MCP profiles part 2: a Claude thread's MCP profile is applied to its session (strict MCP mode or an allowlist of outside servers, from apps/server/src/fork/claudeMcpProfile.ts), is part of the live-query key, refuses the turn when it cannot be applied, and adds a PreToolUse hook (merged into the adapter's hooks) that refuses a call to a server outside the profile. Additions only; tested in apps/server/src/fork/claudeMcpProfile.adapter.test.ts. Background wait (F7, #1094): each task_notification is recorded in the ended-task memory of apps/server/src/fork/backgroundWait.ts, so a later t3_background_wait on that task answers it under \"ended\"; tested in apps/server/src/fork/backgroundWait.test.ts.",
       "added": [
         "import * as ClaudeMcpProfile from \"../../fork/claudeMcpProfile.ts\";",
         "readonly mcpProfileOptions?: ClaudeMcpProfile.ClaudeMcpProfilePlan[\"options\"];",
@@ -234,7 +241,9 @@
         "const checkMcpProfile = ClaudeMcpProfile.checkClaudeSession(mcpProfile, mcpOverrides);",
         "mcpProfileOptions: mcpProfile.options,",
         "...input.mcpProfileOptions?.hooks,",
-        "Effect.tap(({ querySession }) => checkMcpProfile(querySession)),"
+        "Effect.tap(({ querySession }) => checkMcpProfile(querySession)),",
+        "import * as BackgroundWait from \"../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
+        "yield* BackgroundWait.remember(input.nativeThreadId, message); // Fork: background wait (F7)"
       ]
     },
     "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts": {
@@ -242,6 +251,16 @@
       "added": [
         "import * as CodexMcpProfile from \"../../fork/codexMcpProfile.ts\"; // Fork: MCP profiles",
         "...(yield* CodexMcpProfile.profiledClientFactory(clientFactory)), // Fork: MCP profiles"
+      ]
+    },
+    "apps/server/src/orchestration-v2/ThreadManagementService.ts": {
+      "why": "An awaited t3_background_wait on a task that already ended answers with that task under a new \"ended\" field (its status and summary), read from the ended-task memory the Claude adapter fills (fork/backgroundWait.ts), instead of refusing it unmatched (#1094, F7). Additions only. The model policy backstop (fork issue 876, M4): every thread command an agent dispatches through an MCP call (a calling thread here, or a linked machine's agent) that names a model, or forks a thread onto its source's model, is checked against modelPolicy before it is dispatched, unless the call's own route already checked its picks. One import and one step in dispatch, beside upstream's own check of the target instance; the logic is in apps/server/src/fork/modelPolicyBackstop.ts.",
+      "added": [
+        "import * as BackgroundWait from \"../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
+        "const ended = yield* BackgroundWait.read(providerThread, input.taskIds, matched); // Fork: background wait (F7)",
+        "if (ended.length > 0) return BackgroundWait.result(input.taskIds, matched, ended); // Fork: background wait (F7)",
+        "import * as ModelPolicyBackstop from \"../fork/modelPolicyBackstop.ts\"; // Fork: model policy backstop",
+        "Effect.andThen(ModelPolicyBackstop.check(command, orchestrator, receipts, serverSettings)), // Fork: model policy backstop"
       ]
     },
     "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": {
@@ -322,7 +341,7 @@
       ]
     },
     "apps/server/src/scheduledTasks/ScheduledTaskService.ts": {
-      "why": "A scheduled run (on its schedule, run now, webhook) takes a slot from the agent slot gate delegate_task uses; refused, a run on its schedule stays due and is tried again at the next poll, run now fails, a webhook delivery waits for a slot (a direct one is stored for the stored-delivery worker on its first refusal, so a restart keeps it; one whose task is saved while it waits is not started on its old copy, and the stored-delivery worker keeps its row and runs it again on the task as saved, #719); a run that fails before its dispatch ends frees its slot (fork/agentSlotRoutes.ts, #706). A save records the MCP profile of the thread that made it, and refuses a narrower thread's change that would let the task's runs get more than its own profile; a run that starts a new thread is refused when that thread would get more than the recorded profile (fork/scheduledTaskMcpProfile.ts, #699). The stored-delivery worker names its own delivery to keepStored, and a delivery it removes before its run (payload not prepared, prompt too long) leaves its place in line at once rather than at the sweep (fork/agentSlotRoutes.ts, #941).",
+      "why": "A scheduled run (on its schedule, run now, webhook) takes a slot from the agent slot gate delegate_task uses; refused, a run on its schedule stays due and is tried again at the next poll, run now fails, a webhook delivery waits for a slot (a direct one is stored for the stored-delivery worker on its first refusal, so a restart keeps it; one whose task is saved while it waits is not started on its old copy, and the stored-delivery worker keeps its row and runs it again on the task as saved, #719); a run that fails before its dispatch ends frees its slot (fork/agentSlotRoutes.ts, #706). A save records the MCP profile of the thread that made it, and refuses a narrower thread's change that would let the task's runs get more than its own profile; a run that starts a new thread is refused when that thread would get more than the recorded profile (fork/scheduledTaskMcpProfile.ts, #699). The stored-delivery worker names its own delivery to keepStored, and a delivery it removes before its run (payload not prepared, prompt too long) leaves its place in line at once rather than at the sweep (fork/agentSlotRoutes.ts, #941). A run refused by the model policy backstop records the refusal's text, not the launch error that wraps it (fork/modelPolicyBackstop.ts, #876 M4).",
       "added": [
         "import { makeScheduledRunSlots } from \"../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
         "const runSlots = yield* makeScheduledRunSlots(WebhookDeliverySkipped); // Fork: agent slots",
@@ -334,7 +353,10 @@
         "yield* runSlots.saving(task, existingTask); // Fork: the saving thread's MCP profile",
         "if (yield* runSlots.keepStored(taskId, entry.delivery_id)) continue; // Fork: a delivery saved while it waited runs again on the task as saved",
         "yield* runSlots.leaveStored(entry.delivery_id); // Fork: a delivery removed before its run leaves its place in line",
-        "yield* runSlots.leaveStored(entry.delivery_id); // Fork: a delivery removed before its run leaves its place in line"
+        "yield* runSlots.leaveStored(entry.delivery_id); // Fork: a delivery removed before its run leaves its place in line",
+        "import * as ModelPolicyBackstop from \"../fork/modelPolicyBackstop.ts\"; // Fork: model policy backstop",
+        "const refused = ModelPolicyBackstop.refusalText(failure); // Fork: a policy refusal keeps its text",
+        "if (refused !== undefined) return refused; // Fork: a policy refusal keeps its text"
       ]
     },
     "apps/server/src/mcp/toolkits/orchestrator/handlers.ts": {
@@ -346,6 +368,17 @@
         "import * as AgentSlotRoutes from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
         "yield* AgentSlotRoutes.checkSendSlot(scope.thread?.threadId, input.threadId); // Fork: agent slots"
       ]
+    },
+    "apps/server/src/mcp/toolkits/orchestrator/tools.ts": {
+      "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Still announced, not spent: the taskId alias of taskIds. Advertising it grows upstream's tool-list budget (agentContextBudget.json stays upstream's), and McpHttpServer refuses an argument it does not advertise. Additions only.",
+      "added": [
+        "import * as BackgroundWait from \"../../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
+        ".setSuccess(BackgroundWait.Success) // Fork: background wait (F7)"
+      ],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [".setParameters(BackgroundWait.Parameters) // Fork: background wait (F7)"]
+      }
     },
     "apps/server/src/mcp/toolkits/attachment/handlers.ts": {
       "why": "t3_thread_send_attachments from an agent that would start a run in an idle thread takes a slot from the agent slot gate like t3_thread_send, or is refused slots_full and nothing is sent (fork/agentSlotRoutes.ts, #711).",
@@ -395,122 +428,112 @@
     },
     "apps/web/src/components/threadActionMenu.logic.ts": {
       "why": "The thread menu gets \"Hand off now\" (handoff, HO5): one more menu id, one optional state field the menu's callers fill, and the item spread into the list; the item and its rules are in fork/handoff/handoffMenu.ts. The thread menu gets the MCP profile entry (MCP profile design PR 3): the thread's effective profile and, for a client that may change settings, the owner's pick or clear. One more menu id type, one optional state field the menu's callers fill, and the entry spread into the list before Copy; the entry and its rules are in fork/mcpProfile/threadMcpProfile.logic.ts. The thread menu gets Role (calm sidebar, #878 CAL4): one more menu id type, one optional state field the callers fill, and the entry spread in before Copy; the entry and its rules are in fork/calmSidebar/threadRoleMenu.logic.ts.",
-      "added": [],
+      "added": [
+        "import * as ForkRoleMenu from \"./fork/calmSidebar/threadRoleMenu.logic\"; // Fork (calm sidebar)",
+        "| ForkRoleMenu.ThreadRoleMenuId // Fork (calm sidebar)",
+        "readonly forkThreadRole?: ForkRoleMenu.ThreadRoleMenuState | undefined; // Fork (calm sidebar)",
+        "...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)",
+        "import * as ForkHandoffMenu from \"./fork/handoff/handoffMenu\"; // Fork (HO5)",
+        "readonly forkHandoff?: ForkHandoffMenu.HandoffMenuState; // Fork (HO5)",
+        "...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)"
+      ],
       "announced": {
         "since": "2026-11-27",
         "added": [
-          "import * as ForkHandoffMenu from \"./fork/handoff/handoffMenu\"; // Fork (HO5)",
           "| typeof ForkHandoffMenu.HAND_OFF_NOW; // Fork (HO5)",
-          "readonly forkHandoff?: ForkHandoffMenu.HandoffMenuState; // Fork (HO5)",
-          "...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)",
           "import * as ForkMcpMenu from \"./fork/mcpProfile/threadMcpProfile.logic\"; // Fork (MCP profile)",
           "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
           "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
-          "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)",
-          "import * as ForkRoleMenu from \"./fork/calmSidebar/threadRoleMenu.logic\"; // Fork (calm sidebar)",
-          "| ForkRoleMenu.ThreadRoleMenuId // Fork (calm sidebar)",
-          "readonly forkThreadRole?: ForkRoleMenu.ThreadRoleMenuState | undefined; // Fork (calm sidebar)",
-          "...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)"
+          "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
         ]
       }
     },
     "apps/web/src/hooks/useThreadActionMenu.ts": {
-      "why": "The thread menu's hook reads the handoff state for \"Hand off now\" before it builds the menu and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The thread menu's hook fills the MCP profile entry's state as it builds the menu and hands the entry's clicks to the fork, which saves that one thread's pick (MCP profile design PR 3; fork/mcpProfile/threadMcpProfileMenu.ts). The state is read synchronously, so the menu still opens at once. The thread menu's hook fills the Role entry's state (read synchronously) and hands its picks to the fork, which saves one threadRoles pointer (calm sidebar, #878 CAL4; fork/calmSidebar/threadRoleMenu.ts).",
-      "added": [],
+      "why": "The thread menu's hook reads the handoff state for \"Hand off now\" when the menu opens (openMenu, before it builds the menu, and only for a thread on the app's own server, so a menu for any other thread still opens at once; the command palette's synchronous readMenu has no handoff entry) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The thread menu's hook fills the MCP profile entry's state as it builds the menu and hands the entry's clicks to the fork, which saves that one thread's pick (MCP profile design PR 3; fork/mcpProfile/threadMcpProfileMenu.ts). The state is read synchronously, so the menu still opens at once. The thread menu's hook fills the Role entry's state (read synchronously) and hands its picks to the fork, which saves one threadRoles pointer (calm sidebar, #878 CAL4; fork/calmSidebar/threadRoleMenu.ts).",
+      "added": [
+        "import * as ForkRoles from \"../components/fork/calmSidebar/threadRoleMenu\"; // Fork (calm sidebar)",
+        "forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)",
+        "if (ForkRoles.runIfThreadRoleMenuAction(threadRef, action)) return; // Fork (calm sidebar)",
+        "import * as ForkHandoffMenu from \"../components/fork/handoff/handoffMenu\"; // Fork (HO5)",
+        "const forkHandoff: { state: ForkHandoffMenu.HandoffMenuState } = { state: null }; // Fork (HO5): openMenu fills it",
+        "forkHandoff: forkHandoff.state, // Fork (HO5)",
+        "forkHandoff.state = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)",
+        "case ForkHandoffMenu.HAND_OFF_NOW: // Fork (HO5)",
+        "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
+        "if (threadRef.environmentId === primaryEnvironmentId)",
+        "// Fork (HO5): only the app's own server hands off"
+      ],
       "announced": {
-        "since": "2026-11-27",
+        "since": "2026-11-28",
         "added": [
-          "import * as ForkHandoffMenu from \"../components/fork/handoff/handoffMenu\"; // Fork (HO5)",
-          "forkHandoff: await ForkHandoffMenu.readHandoffMenuState(threadRef), // Fork (HO5)",
-          "case ForkHandoffMenu.HAND_OFF_NOW: // Fork (HO5)",
-          "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
           "import * as ForkMcp from \"../components/fork/mcpProfile/threadMcpProfileMenu\"; // Fork (MCP profile)",
           "forkMcpProfile: ForkMcp.readMcpProfileMenuState(threadRef), // Fork (MCP profile)",
-          "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, action)) return; // Fork (MCP profile)",
-          "import * as ForkRoles from \"../components/fork/calmSidebar/threadRoleMenu\"; // Fork (calm sidebar)",
-          "forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)",
-          "if (ForkRoles.runIfThreadRoleMenuAction(threadRef, action)) return; // Fork (calm sidebar)"
+          "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, action)) return; // Fork (MCP profile)"
         ]
       }
     },
     "apps/web/src/components/Sidebar.tsx": {
       "why": "The sidebar builds its own thread menu: it reads the handoff state for \"Hand off now\" before the menu opens (the menu is built in a callback that does not await) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The sidebar builds its own thread menu: it fills the MCP profile entry's state and hands the entry's clicks to the fork, like the thread menu's hook (MCP profile design PR 3; fork/mcpProfile/threadMcpProfileMenu.ts). The calm sidebar (#878 CAL3, CAL4; fork/calmSidebar): one hook call; its list input spread after upstream's `threads:` (empty while calm is off); its top rows (role rows drawn with the list's own row, the Other threads group) spread first into the rows; a role row's thread for the menu, which the list no longer holds; and the menu's Role entry, filled and run like the MCP profile entry's.",
-      "added": [],
+      "added": [
+        "import * as ForkRoles from \"./fork/calmSidebar/threadRoleMenu\"; // Fork (calm sidebar)",
+        "import { useForkCalmSidebar } from \"./fork/calmSidebar/useForkCalmSidebar\"; // Fork (calm sidebar)",
+        "// Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).",
+        "const forkCalm = useForkCalmSidebar({ listedThreads, scopedProjectKeys, isSearchingThreads });",
+        "...forkCalm.sidebarInput(routeRowThreadKey), // Fork (calm sidebar)",
+        "forkCalm.roleThread(threadKey) ?? // Fork (calm sidebar): role rows are not in the list",
+        "forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)",
+        "if (ForkRoles.runIfThreadRoleMenuAction(threadRef, clicked.value)) return; // Fork (calm sidebar)",
+        "...forkCalm.topRows(renderThreadRow), // Fork (calm sidebar)",
+        "import * as ForkHandoffMenu from \"./fork/handoff/handoffMenu\"; // Fork (HO5)",
+        "const forkHandoff = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)",
+        "forkHandoff, // Fork (HO5)",
+        "case ForkHandoffMenu.HAND_OFF_NOW: // Fork (HO5)",
+        "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)"
+      ],
       "announced": {
         "since": "2026-11-27",
         "added": [
-          "import * as ForkHandoffMenu from \"./fork/handoff/handoffMenu\"; // Fork (HO5)",
-          "const forkHandoff = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)",
-          "forkHandoff, // Fork (HO5)",
-          "case ForkHandoffMenu.HAND_OFF_NOW: // Fork (HO5)",
-          "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
           "import * as ForkMcp from \"./fork/mcpProfile/threadMcpProfileMenu\"; // Fork (MCP profile)",
           "forkMcpProfile: ForkMcp.readMcpProfileMenuState(threadRef), // Fork (MCP profile)",
-          "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)",
-          "import * as ForkRoles from \"./fork/calmSidebar/threadRoleMenu\"; // Fork (calm sidebar)",
-          "import { useForkCalmSidebar } from \"./fork/calmSidebar/useForkCalmSidebar\"; // Fork (calm sidebar)",
-          "// Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).",
-          "const forkCalm = useForkCalmSidebar({ listedThreads, scopedProjectKeys, isSearchingThreads });",
-          "...forkCalm.sidebarInput(routeRowThreadKey), // Fork (calm sidebar)",
-          "forkCalm.roleThread(threadKey) ?? // Fork (calm sidebar): role rows are not in the list",
-          "forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)",
-          "if (ForkRoles.runIfThreadRoleMenuAction(threadRef, clicked.value)) return; // Fork (calm sidebar)",
-          "...forkCalm.topRows(renderThreadRow), // Fork (calm sidebar)"
+          "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
         ]
       }
     },
     "apps/web/src/components/chat/ChatHeader.tsx": {
       "why": "The thread header shows the thread's role badge, Assistant or Orchestrator (calm sidebar, #878 CAL3): one import and one element after upstream's linked-environment badge, hidden while the title is renamed; the badge and its rule are in fork/calmSidebar/ForkThreadRoleBadge.tsx.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import { ForkThreadRoleBadge } from \"../fork/calmSidebar/ForkThreadRoleBadge\"; // Fork (calm sidebar)",
-          "{renamingTitle === null ? <ForkThreadRoleBadge threadRef={activeThreadRef} /> : null}"
-        ]
-      }
+      "added": [
+        "import { ForkThreadRoleBadge } from \"../fork/calmSidebar/ForkThreadRoleBadge\"; // Fork (calm sidebar)",
+        "{renamingTitle === null ? <ForkThreadRoleBadge threadRef={activeThreadRef} /> : null}"
+      ]
     },
     "apps/web/src/components/ChatView.tsx": {
-      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import { useForkHandoffWaitingItems } from \"./fork/handoff/useForkHandoffWaitingItems\"; // Fork (HO5)",
-          "const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)",
-          "...forkHandoffWaitingItems, // Fork (HO5)",
-          "...forkHandoffWaitingItems, // Fork (HO5)",
-          "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
-          "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
-          "...forkPlaytestItems, // Fork (playtest)",
-          "...forkPlaytestItems, // Fork (playtest)"
-        ]
-      }
+      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts).",
+      "added": [
+        "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
+        "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
+        "...forkPlaytestItems, // Fork (playtest)",
+        "...forkPlaytestItems, // Fork (playtest)",
+        "import { useForkNoEffortItems } from \"./fork/modelPolicy/useForkNoEffortItems\"; // Fork (model policy)",
+        "const forkNoEffortItems = useForkNoEffortItems(routeThreadRef); // Fork (model policy)",
+        "...forkNoEffortItems, // Fork (model policy)",
+        "...forkNoEffortItems, // Fork (model policy)",
+        "import { useForkHandoffWaitingItems } from \"./fork/handoff/useForkHandoffWaitingItems\"; // Fork (HO5)",
+        "const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)",
+        "...forkHandoffWaitingItems, // Fork (HO5)",
+        "...forkHandoffWaitingItems, // Fork (HO5)",
+        "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
+        "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
+        "...forkPromptMirrorItems, // Fork (prompt mirror)",
+        "...forkPromptMirrorItems, // Fork (prompt mirror)"
+      ]
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
-      "why": "A handoff's first message shows the handoff divider in place of \"New session\" (handoff, HO5): a scope around upstream's fresh-session row tells that row which message it is (fork/handoff/handoffDivider.tsx). JSX children cannot end in a // comment, so a JSX comment line marks the two tags.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-21",
-        "added": [
-          "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
-          "{/* Fork (HO5): a handoff's first message shows the handoff divider. */}",
-          "<ForkHandoffDivider.Scope row={row}>",
-          "</ForkHandoffDivider.Scope>"
-        ]
-      }
-    },
-    "apps/web/src/components/chat/V2LifecycleRow.tsx": {
-      "why": "Upstream's fresh-session row shows the handoff divider's label when its scope (TimelineUserMessageRow.tsx) marks a handoff (handoff, HO5; fork/handoff/handoffDivider.tsx).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-21",
-        "added": [
-          "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
-          "const forkHandoffLabel = ForkHandoffDivider.useLabel(); // Fork (HO5)",
-          "if (forkHandoffLabel) return <TimelineSystemDivider label={forkHandoffLabel} icon={EraserIcon} />; // Fork (HO5)"
-        ]
-      }
+      "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
+      "added": [
+        "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
+        "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
+        "<ForkHandoffDivider.Label row={row} />"
+      ]
     },
     "apps/web/src/components/chat/RightPanelSurfaceContent.tsx": {
       "why": "A chat file link naming another environment (/t3-environment/<id>/<path>, #1046) opens in the files viewer: a file surface with such a path renders the fork's panel (components/chat/forkEnvironmentFilePanel.tsx), which reads the file through that environment's own connection and file-read scope, instead of upstream's FilePreviewPanel, which reads through the thread's environment. One import and one line before upstream's file branch, so no upstream line changes (owner decision #1072).",
@@ -543,7 +566,7 @@
       ]
     },
     "packages/contracts/src/orchestratorMcp.ts": {
-      "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here.",
+      "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here. MCP profiles PR 6 (#875, owner decision #102): delegate_task takes the fork's own input fields with one spread of forkOrchestratorMcp.ts's ForkDelegateTaskInputFields (first `mcpProfile`, a narrower profile for the sub-agent), so later fork fields on this input need no new line here.",
       "added": [
         "// Fork: set only on the delegate_task call the usage pacing gate acted on or could not judge.",
         "usagePacingNote: Schema.optional(Schema.String).annotate({",
@@ -554,11 +577,12 @@
         "// Fork: the agent slot gate refused a new delegated agent; the message names the rule.",
         "\"slots_full\",",
         "import * as ForkOrchestratorMcp from \"./forkOrchestratorMcp.ts\"; // Fork: its result fields",
-        "...ForkOrchestratorMcp.ForkDelegateTaskResultFields,"
+        "...ForkOrchestratorMcp.ForkDelegateTaskResultFields,",
+        "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile"
       ]
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
-      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import.",
+      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start.",
       "added": [
         "import * as DelegateChecks from \"../fork/delegateChecks.ts\";",
         "// Fork: the fork's delegation checks (pacing, slots, a child's own options) at their seats.",
@@ -595,7 +619,8 @@
         "requested: request.target,",
         "target: resolvedTarget,",
         "});",
-        "DelegateChecks.promptEndsWait(result) || // Fork: a secret request ends a wait"
+        "DelegateChecks.promptEndsWait(result) || // Fork: a secret request ends a wait",
+        "request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded"
       ]
     },
     "apps/server/src/peer/PeerLinks.ts": {
@@ -669,62 +694,74 @@
       "why": "The work panel (fork issue 1136) reads one fork RPC, `fork.workPanel`, defined in the fork file forkWorkPanel.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket.",
       "added": [
         "import { WsForkWorkPanelRpc } from \"./forkWorkPanel.ts\"; // Fork (work panel)",
-        "WsForkWorkPanelRpc, // Fork (work panel)"
-      ],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import { WsForkFleetUsageRpc } from \"./forkFleetUsage.ts\"; // Fork (fleet usage)",
-          "WsForkFleetUsageRpc, // Fork (fleet usage)"
-        ]
-      }
+        "WsForkWorkPanelRpc, // Fork (work panel)",
+        "import { WsForkFleetUsageRpc } from \"./forkFleetUsage.ts\"; // Fork (fleet usage)",
+        "WsForkFleetUsageRpc, // Fork (fleet usage)"
+      ]
     },
     "apps/server/src/auth/RpcAuthorization.ts": {
       "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the work panel's `fork.workPanel` (fork issue 1136) is a read, like upstream's host resources read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read.",
-      "added": ["\"fork.workPanel\": AuthOrchestrationReadScope, // Fork (work panel)"],
-      "announced": {
-        "since": "2026-11-27",
-        "added": ["\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)"]
-      }
+      "added": [
+        "\"fork.workPanel\": AuthOrchestrationReadScope, // Fork (work panel)",
+        "\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)"
+      ]
     },
     "apps/server/src/observability/RpcInstrumentation.ts": {
       "why": "Every RPC in the group names its span category: the work panel's `fork.workPanel` (fork issue 1136) is a server read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read.",
-      "added": ["\"fork.workPanel\": \"server\", // Fork (work panel)"],
-      "announced": {
-        "since": "2026-11-27",
-        "added": ["\"fork.fleetUsage\": \"server\", // Fork (fleet usage)"]
-      }
+      "added": [
+        "\"fork.workPanel\": \"server\", // Fork (work panel)",
+        "\"fork.fleetUsage\": \"server\", // Fork (fleet usage)"
+      ]
     },
     "apps/server/src/ws.ts": {
       "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change.",
       "added": [
         "import * as ForkWorkPanel from \"./fork/workPanel/workPanel.ts\"; // Fork (work panel)",
-        "\"fork.workPanel\": (input) => ForkWorkPanel.read(input), // Fork (work panel)"
-      ],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import * as ForkFleetUsage from \"./fork/fleetUsage/fleetUsage.ts\"; // Fork (fleet usage)",
-          "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)"
-        ]
-      }
+        "\"fork.workPanel\": (input) => ForkWorkPanel.read(input), // Fork (work panel)",
+        "import * as ForkFleetUsage from \"./fork/fleetUsage/fleetUsage.ts\"; // Fork (fleet usage)",
+        "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)"
+      ]
     },
     "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
       "why": "The Usage tab's limits (fork issue 1146) get the fork's fleet list first: one import and one element at the top of upstream's list, which renders nothing while the server it is connected to has no linked machine (components/fork/fleetUsage).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import { ForkFleetUsage } from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
-          "<ForkFleetUsage now={now} />"
-        ]
-      }
+      "added": [
+        "import { ForkFleetUsage } from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
+        "<ForkFleetUsage now={now} />"
+      ]
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
       "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel).",
       "added": [
         "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
         "<ForkWorkPanel {...props} density={density} />"
+      ]
+    },
+    "apps/server/src/vcs/GitVcsDriver.ts": {
+      "why": "A checkpoint restore (a thread rewind) writes the index while a new worktree's background index refresh may hold index.lock to swap its refreshed copy in, so a rewind right after its task folder was recreated failed with \"Git's index is locked\" (flaky CheckpointRollbackService.taskFolder test \"restores a task folder storage cleanup removed before rewinding it\"). restoreCheckpoint first stops the refresh of the worktree it restores in and waits for it, through fork/worktreeIndexRefreshes.ts (see the GitVcsDriverCore.ts entry). Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream fixes it.",
+      "added": [
+        "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
+        "yield* WorktreeIndexRefreshes.stopWithin(input.cwd); // Fork: a refresh swap holds index.lock"
+      ]
+    },
+    "apps/server/src/vcs/GitVcsDriverCore.ts": {
+      "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) writes index.t3-refresh and index.lock in the worktree's Git folder, which `git worktree remove` deletes: a refresh still running made the remove fail (\"failed to delete '.git/worktrees/<id>': Directory not empty\") and keep the worktree, so a cancelled launch kept its task folder (flaky ThreadLaunchService test \"cancels task folder setup with side chat\"). fork/worktreeIndexRefreshes.ts tracks each refresh by worktree path; removeWorktree stops it and waits before Git runs, and a new refresh at the same path stops the older one first. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Upstream has the same race; drop these lines if upstream fixes it.",
+      "added": [
+        "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
+        "const indexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: removals stop it first",
+        "yield* indexRefreshes.stop(worktreePath);",
+        "Effect.tap((fiber) => indexRefreshes.track(worktreePath, fiber)),",
+        "yield* indexRefreshes.stop(target);"
+      ]
+    },
+    "apps/web/src/components/CommandPaletteContent.tsx": {
+      "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
+      "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
+    },
+    "apps/server/src/provider/AgentContextBudget.test.ts": {
+      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
+      "added": [
+        "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
+        "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
       ]
     }
   },

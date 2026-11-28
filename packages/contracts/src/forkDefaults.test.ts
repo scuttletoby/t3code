@@ -80,6 +80,7 @@ describe("settings saved by an older build", () => {
         "server.usagePacing",
         "server.usagePacingGate",
         "server.usagePacingLowerEffort",
+        "server.accountOrder",
         "server.waitFor",
         "server.waitChecks",
         "server.agentSlots",
@@ -93,6 +94,7 @@ describe("settings saved by an older build", () => {
         "server.mcpThreadProfiles",
         "server.assistant",
         "server.stopFinishedChildren",
+        "server.lanes",
         "projectOverride.waitChecks",
         "projectOverride.mcpProfile",
         "projectOverride.mcpSubagentProfile",
@@ -100,10 +102,12 @@ describe("settings saved by an older build", () => {
         "projectOverride.handoff",
         "projectOverride.reviewRules",
         "projectOverride.placementNeeds",
+        "projectOverride.accountOrder",
       ]),
     );
     // A project's saved overrides are read by these names: renaming one loses what projects saved.
     expect(Object.keys(ForkProjectOverrideFields).toSorted()).toEqual([
+      "accountOrder",
       "handoff",
       "mcpProfile",
       "mcpSubagentProfile",
@@ -158,6 +162,7 @@ describe("settings saved by an older build", () => {
       mcpThreadProfiles: { "thread-1": "lean" },
       assistant: { enabled: true },
       stopFinishedChildren: { enabled: true },
+      accountOrder: ["claude_second", "claude_main"],
     };
     const settings = decodeServerFile(saved);
     expect(settings).toMatchObject(saved);
