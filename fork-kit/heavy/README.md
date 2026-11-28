@@ -840,7 +840,8 @@ sha=$(git ls-remote https://github.com/FORK_OWNER/FORK refs/heads/ci-release | c
 
 It prints the sha, the hash of the download and every installed path. Add `--slice NAME`, `--grace SECONDS`, or
 `--memory-high 5G --memory-max 6G --swap-max 1G --cpu-weight 40` to have it write the slice unit (then each user
-runs `systemctl --user daemon-reload`). Add `--sweep-timer` to install the leftover sweep's user units (each user
+runs `systemctl --user daemon-reload`). Or add `--memory-auto` instead of `--memory-high`/`--memory-max` to have
+the installer work both out from the machine (below). Add `--sweep-timer` to install the leftover sweep's user units (each user
 then runs `systemctl --user daemon-reload && systemctl --user enable --now heavy-sweep.timer`; `--no-sweep-timer`
 removes them again). Upgrade: the same line again. Remove:
 `/usr/local/sbin/heavy-install uninstall` (puts an old plain `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity`
@@ -857,6 +858,32 @@ that path and to run `heavy-install` (or check that the path is the link to
 `/usr/local/libexec/heavy/current/bin/t3-capacity`): a copy over the link would land in the release's own folder
 (`heavy-install self-check` then says `changed since install`), and one written beside it and renamed over it puts
 a plain copy back (`heavy --self-check` says the link differs and warns about the copy).
+
+## Memory caps from the machine (`--memory-auto`)
+
+With `--memory-auto` the installer writes the slice's caps from this machine's memory, not from numbers someone
+picked, so a fresh install needs no sizes:
+
+- **MemoryMax** = `MemTotal` (`/proc/meminfo`) less the capacity rule's margin (the memory it always keeps free:
+  `margin.minMb`, or `margin.totalPercent` of the total when that is more) and less the start cost of the agents the
+  rule always lets run (`floors.agent` agents of the `writers.kind` kind). The numbers are read from the release's
+  `capacity-rule.json`; none is copied here. A build in the slice can then never take the memory those need.
+- **MemoryHigh** = 90 % of MemoryMax (as the fleet launcher's job units), so the kernel slows a build before it is
+  killed.
+- Example with today's rule: a 16 GB machine gets `MemoryMax=13210M` (16384 less a 1638 MB margin and 2 x 768 MB of
+  agents) and `MemoryHigh=11889M`; an 8 GB one `5632M` and `5068M`.
+- **Too small:** under 1024 MB left for the slice (today: a machine with under 3584 MB) is refused, with nothing
+  written: give `--memory-max` there. No `MemTotal` in `/proc/meminfo` is refused the same way.
+- **Follows the machine:** the config remembers `memory_auto`, and every later run (the same upgrade line, without
+  options) works the caps out again from the memory the machine has then: a machine given more or less memory gets
+  new caps on its next install, which says `daemon-reload` when the unit changed. Nothing changes when the memory is
+  the same.
+- `--swap-max` and `--cpu-weight` can be given with it; later runs keep them, and a run that gives either replaces
+  both (the ones given are the ones kept). `--memory-high` or `--memory-max` turn the automatic caps off again (the
+  given numbers stay until changed); the two ways together are refused.
+- **Rollback:** an installer from before `--memory-auto` rewrites the config without it and keeps the unit as last
+  written: after rolling forward, give `--memory-auto` once more.
+- **Not seen:** a cap that a container or VM puts on the machine without showing it in `/proc/meminfo`.
 
 ## Runs again, stops half-way, old or empty state
 

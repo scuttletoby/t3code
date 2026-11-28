@@ -2,7 +2,8 @@
 """heavy-install: install, uninstall or check the heavy kit, as root (fork-kit/heavy/README.md).
 
   heavy-install install --source KIT_FOLDER --sha RELEASE_SHA [--slice NAME] [--grace SECONDS]
-                        [--memory-high SIZE] [--memory-max SIZE] [--swap-max SIZE] [--cpu-weight N]
+                        [--memory-high SIZE] [--memory-max SIZE] [--memory-auto] [--swap-max SIZE]
+                        [--cpu-weight N]
                         [--sweep-timer | --no-sweep-timer] [--replace-t3-capacity]
   heavy-install uninstall
   heavy-install self-check
@@ -16,7 +17,9 @@ own copy, which its own scripts may read) or a link someone else made there is l
 --replace-t3-capacity is given: then a plain copy is kept in /usr/local/libexec/heavy-kept/ (outside the folders
 every uninstall deletes, an older installer's too), linked, and put back by uninstall. With a --memory-*,
 --swap-max or --cpu-weight option it also writes the slice unit /etc/systemd/user/<slice> (every user's manager reads
-it after `systemctl --user daemon-reload`; a user's own ~/.config/systemd/user/<slice> wins over it). With
+it after `systemctl --user daemon-reload`; a user's own ~/.config/systemd/user/<slice> wins over it).
+--memory-auto works out MemoryMax and MemoryHigh from this machine's memory (auto_caps) instead, and every later run
+works them out again, so the caps follow the machine; --memory-high or --memory-max turn it off again. With
 --sweep-timer it also writes the user units heavy-sweep.service and heavy-sweep.timer to /etc/systemd/user/ (each
 user enables the timer); --no-sweep-timer removes them. Safe to run again, and to stop at any step.
 """
@@ -58,6 +61,9 @@ SLICE_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,200}\.slice\Z')
 SIZE_RE = re.compile(r'^(?:[0-9]+[KMGT]?|[0-9]{1,3}%|infinity)\Z')
 LIMITS = {'memory_high': 'MemoryHigh', 'memory_max': 'MemoryMax', 'swap_max': 'MemorySwapMax',
           'cpu_weight': 'CPUWeight'}
+MEMINFO = '/proc/meminfo'
+AUTO_HIGH_PERCENT = 90   # --memory-auto: MemoryHigh is this share of MemoryMax (the fleet launcher's job units too)
+AUTO_MIN_MB = 1024       # --memory-auto: a smaller MemoryMax is refused (the fleet launcher's least job MemoryMax)
 STEPS = ('check', 'folders', 'copy', 'self-test', 'config', 'slice-unit', 'switch', 'links', 'sweep-units', 'record')
 
 
@@ -249,6 +255,12 @@ def slice_unit_text(name, limits):
     return '\n'.join(lines) + '\n'
 
 
+def valid_limit(key, v):
+    if not isinstance(v, str):
+        return False
+    return (v.isdigit() and 1 <= int(v) <= 10000) if key == 'cpu_weight' else bool(SIZE_RE.match(v))
+
+
 def check_options(a):
     if not SHA_RE.match(a.sha or ''):
         raise Refused('--sha must be the full 40-character release commit')
@@ -269,13 +281,68 @@ def check_options(a):
         v = getattr(a, key)
         if v is None:
             continue
-        ok = (v.isdigit() and 1 <= int(v) <= 10000) if key == 'cpu_weight' else bool(SIZE_RE.match(v))
-        if not ok:
+        if not valid_limit(key, v):
             raise Refused(f'bad --{key.replace("_", "-")} {v!r}')
         limits[key] = v
-    if limits and not any(k in limits for k in ('memory_high', 'memory_max')):
-        raise Refused('a slice unit needs --memory-high or --memory-max (heavy refuses a slice without one)')
-    return limits
+    return limits   # a limit without a memory cap is refused in install, which knows an earlier --memory-auto
+
+
+def mem_total_mb():
+    """This machine's MemTotal in MB (1 MB = 1048576 bytes), from /proc/meminfo."""
+    try:
+        with open(p(MEMINFO), encoding='ascii') as f:
+            for line in f:
+                m = re.fullmatch(r'MemTotal:\s+([0-9]{1,15}) kB\s*', line)
+                if m:
+                    return int(m.group(1)) // 1024
+    except (OSError, UnicodeDecodeError):
+        pass
+    raise Refused(f'--memory-auto: no MemTotal in {MEMINFO} (give --memory-max instead)')
+
+
+def auto_caps(total_mb, rule):
+    """(MemoryMax, MemoryHigh) in MB for a machine of TOTAL_MB, from the capacity rule's own numbers: the total less
+    the memory the rule always keeps free (its margin) and the start cost of the agents it always lets run (the agent
+    floor, as writers), so a build in the slice can never take those; MemoryHigh is AUTO_HIGH_PERCENT of MemoryMax."""
+    try:
+        margin = max(int(rule['margin']['minMb']), total_mb * int(rule['margin']['totalPercent']) // 100)
+        agents = int(rule['floors']['agent']) * int(rule['kinds'][rule['writers']['kind']]['startMb'])
+    except (KeyError, TypeError, ValueError) as e:
+        raise Refused(f'--memory-auto: the capacity rule lacks a number it needs ({e!r})')
+    top = total_mb - margin - agents
+    if top < AUTO_MIN_MB:
+        raise Refused(f'--memory-auto: this machine has {total_mb} MB of memory; less the capacity rule\'s margin '
+                      f'({margin} MB) and its agent floor ({agents} MB) that leaves {top} MB for the slice, under '
+                      f'{AUTO_MIN_MB} MB: give --memory-max instead')
+    return top, top * AUTO_HIGH_PERCENT // 100
+
+
+def slice_limits(a, given, old):
+    """The slice unit's limits for this run, and whether its memory caps are automatic. Fixed --memory-high or
+    --memory-max win; --memory-auto, or an earlier run's, works the caps out from this machine now (the other limits
+    given this run, else the ones that run kept). No limits at all: {} (an earlier fixed unit is kept as it is)."""
+    fixed = any(k in given for k in ('memory_high', 'memory_max'))
+    if a.memory_auto and fixed:
+        raise Refused('--memory-auto or --memory-high/--memory-max, not both')
+    if fixed or not (a.memory_auto or old.get('memory_auto') is True):
+        return given, False
+    extras = given
+    if not extras:
+        kept = old.get('slice_extras') or {}
+        if not isinstance(kept, dict) or any(k not in ('swap_max', 'cpu_weight') or not valid_limit(k, v)
+                                             for k, v in kept.items()):
+            raise Refused(f'{CONFIG}: bad slice_extras {kept!r}: give --swap-max/--cpu-weight again, or remove it')
+        extras = kept
+    rule_path = source_file(a.source, 'capacity/capacity-rule.json')
+    try:
+        with open(rule_path, encoding='utf-8') as f:
+            rule = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Refused(f'--memory-auto: cannot read the capacity rule {rule_path}: {e}')
+    total = mem_total_mb()
+    top, high = auto_caps(total, rule)
+    say(f'memory caps from this machine ({total} MB of memory): MemoryMax {top}M, MemoryHigh {high}M')
+    return {'memory_high': f'{high}M', 'memory_max': f'{top}M', **extras}, True
 
 
 def check_old_state(replace_capacity=False):
@@ -351,9 +418,14 @@ def install(a, stop_after=None):
 
     if os.geteuid() != ROOT_UID:
         raise Refused('run this as root')
-    limits = check_options(a)
+    given = check_options(a)
     check_old_state(a.replace_t3_capacity)
     old = read_config()
+    if not a.memory_auto and old.get('memory_auto') is not True and given and not any(
+            k in given for k in ('memory_high', 'memory_max')):
+        raise Refused('a slice unit needs --memory-high, --memory-max or --memory-auto '
+                      '(heavy refuses a slice without one)')
+    limits, memory_auto = slice_limits(a, given, old)
     units_left = any(ours_unit(u) for u in sweep_unit_paths())
     if a.sweep_timer is not None:
         sweep_timer = a.sweep_timer
@@ -388,6 +460,9 @@ def install(a, stop_after=None):
         unit_path = f'{UNIT_DIR}/{cfg["slice"]}'
     if unit_path:
         cfg['slice_unit'] = unit_path
+    if memory_auto:
+        cfg['memory_auto'] = True
+        cfg['slice_extras'] = {k: v for k, v in limits.items() if k not in ('memory_high', 'memory_max')}
     if sweep_timer or units_left:
         cfg['sweep_timer'] = sweep_timer
     write_file(CONFIG, json.dumps(cfg, indent=2, sort_keys=True) + '\n')
@@ -523,6 +598,7 @@ def main(argv, stop_after=None):
     i.add_argument('--grace')
     for key in LIMITS:
         i.add_argument('--' + key.replace('_', '-'), dest=key)
+    i.add_argument('--memory-auto', action='store_true')
     i.add_argument('--sweep-timer', dest='sweep_timer', action='store_true', default=None)
     i.add_argument('--no-sweep-timer', dest='sweep_timer', action='store_false')
     i.add_argument('--replace-t3-capacity', action='store_true')
