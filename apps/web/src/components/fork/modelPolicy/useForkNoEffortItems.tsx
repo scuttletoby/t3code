@@ -29,7 +29,11 @@ import { deriveLockedProvider } from "../../ChatView.logic";
 import { draftFanoutSelectionsAtom } from "../../chat/chatViewSend";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 import { useComposerProviderModel } from "../../chat/useComposerProviderModel";
-import { draftThreadModelSelections, noEffortWarning } from "./noEffortWarning.logic";
+import {
+  draftThreadModelSelections,
+  nextTurnSelections,
+  noEffortWarning,
+} from "./noEffortWarning.logic";
 
 const NO_ITEMS: ReadonlyArray<ComposerBannerStackItem> = [];
 const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
@@ -38,7 +42,7 @@ const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
  * The selections the thread's next turn sends: the composer's own selection hook
  * (`useComposerProviderModel`) fed what ChatView feeds the composer, so it reads the draft's
  * pick, else the thread's selection, else a new draft's project default (or fallback model).
- * A fan-out sends each of its models.
+ * A draft's fan-out sends each of its models, the composer's own one as the composer has it now.
  */
 function useNextTurnSelections(threadRef: ScopedThreadRef): {
   readonly selections: ReadonlyArray<ModelSelection>;
@@ -124,7 +128,14 @@ function useNextTurnSelections(threadRef: ScopedThreadRef): {
     selectedModel,
     composerProviderState.modelOptionsForDispatch,
   );
-  return { selections: fanout ?? [selection], providers, known: thread !== null };
+  // The send reads the fan-out only on a draft route; a fan-out starts new threads, so a draft
+  // route's thread is never on the server while its fan-out is set.
+  const selections = nextTurnSelections({
+    selection,
+    fanout,
+    draft: serverThread === null && draftThread !== null,
+  });
+  return { selections, providers, known: thread !== null };
 }
 
 /** Zero or one banner: the thread's next turn names no effort while the model policy is on. */
