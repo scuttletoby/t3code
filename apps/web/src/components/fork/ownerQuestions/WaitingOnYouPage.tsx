@@ -7,7 +7,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
-import { DEFAULT_OWNER_QUESTION_RULE, type IssueComment } from "@t3tools/contracts";
+import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -37,32 +37,33 @@ import { issueEnvironment, useIssueList } from "~/state/issues";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
-  commentsOfDetail,
   type CutScope,
   listingGaps,
   OWNER_QUESTION_LIST_LIMIT,
   ownerQuestionCandidates,
   ownerQuestionRuleText,
+  type OwnerQuestionRead,
   ownerQuestionTargets,
   readInFull,
+  readOfDetail,
   waitingOnYou,
 } from "./waitingOnYou.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
 
-type CommentsByCandidate = ReadonlyArray<ReadonlyArray<IssueComment> | null>;
+type ReadsByCandidate = ReadonlyArray<OwnerQuestionRead | null>;
 type CandidateRef = Pick<
   EnvironmentIssueEntry,
   "environmentId" | "projectId" | "tracker" | "host" | "scope" | "key"
 >;
 
-// The comments of each candidate, read through the detail query the issue panel shares, in one
-// atom per candidate list: React cannot subscribe to a list of atoms whose length changes. A read
-// that failed counts as no answer (commentsOfDetail), so the question shows.
-const candidateComments = Atom.family((key: string) =>
-  Atom.make((get): CommentsByCandidate =>
+// The comments and label events of each candidate, read through the detail query the issue panel
+// shares, in one atom per candidate list: React cannot subscribe to a list of atoms whose length
+// changes. A read that failed counts as no answer (readOfDetail), so the question shows.
+const candidateReads = Atom.family((key: string) =>
+  Atom.make((get): ReadsByCandidate =>
     (JSON.parse(key) as ReadonlyArray<CandidateRef>).map((candidate) =>
-      commentsOfDetail(
+      readOfDetail(
         get(
           issueEnvironment.detail({
             environmentId: candidate.environmentId,
@@ -77,7 +78,7 @@ const candidateComments = Atom.family((key: string) =>
         ),
       ),
     ),
-  ).pipe(Atom.withLabel(`fork:owner-questions:comments:${key}`)),
+  ).pipe(Atom.withLabel(`fork:owner-questions:reads:${key}`)),
 );
 
 function candidatesKey(candidates: ReadonlyArray<EnvironmentIssueEntry>): string {
@@ -156,13 +157,9 @@ export function WaitingOnYouPage() {
   });
   const complete = readInFull(gaps);
   const candidates = ownerQuestionCandidates(answers, RULE);
-  const comments = useAtomValue(candidateComments(candidatesKey(candidates)));
-  const commentsOf = new Map(candidates.map((candidate, index) => [candidate, comments[index]]));
-  const view = waitingOnYou(
-    candidates,
-    (candidate) => commentsOf.get(candidate) ?? undefined,
-    RULE,
-  );
+  const reads = useAtomValue(candidateReads(candidatesKey(candidates)));
+  const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
+  const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
   const showEnvironment = targets.all.length > 1;
   // Both listings read the same projects, so a project that failed fails in both.

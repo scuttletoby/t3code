@@ -40,6 +40,17 @@
         ]
       }
     },
+    "packages/source-control-github/src/server/gitHubIssueJson.ts": {
+      "why": "Waiting on you applies the owner-question re-ask rule (fork file packages/contracts/src/forkOwnerQuestions.ts): a person's label after the last decision asks again, a bot's does not. Upstream's issue read already asks GitHub for each actor's __typename but drops it, so the page cannot tell a bot's label from a person's. The fork's line marks a bot actor with isBot, as upstream's pull request read does (gitHubPullRequestJson.ts toActor). Drop this seam when upstream's issue actors carry isBot.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
+          "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+        ]
+      }
+    },
     "packages/client-runtime/package.json": {
       "why": "The calm sidebar's shared logic (fork file src/state/threadRoles.ts) is exported for the web and phone lists with one line, added with the web sidebar that first imports it. One line, since the four-line form's closing brace is a line upstream already has.",
       "added": ["\"./state/thread-roles\": \"./src/state/threadRoles.ts\","]
