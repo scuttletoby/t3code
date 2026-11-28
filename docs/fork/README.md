@@ -639,7 +639,8 @@ default:
 
 - `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
   says where the child would run; nothing is moved) or `enforce` (not built yet: it reads as
-  `advise`, and the reply says so).
+  `advise`, and the reply says so). Either of the last two also lets a worktree child run on a
+  linked machine the caller names, from the parent's pushed commit (below).
 - `labels`: `[]`. What this machine has, as free words (`"gpu"`, `"ci-runner"`, `"owner-logins"`):
   each is one word of at most 64 characters, at most 64 labels. They are stored trimmed and
   lower-cased (`"GPU"` is `"gpu"`), a repeat dropped. There is no Unicode normalisation: `café`
@@ -690,12 +691,30 @@ status read) and all in parallel, beside this machine's own read. The placement 
 machine, and the reply's note says which one a worktree child would run on, why, the order, and
 each machine left out with the rule it fails, named by its link's label. A machine whose read ran
 out of time is marked slow or unreachable, not only "did not answer". Only a worktree child is
-placed; the note says that a shared child (no isolation) stays here, since the check is not told
-the task's isolation yet (the row that moves work passes it). The pick is logged too. Nothing is
+placed: a shared child (no isolation, or `shared`) gets no note and nothing is read for it, as it
+works in this checkout. The pick is logged too. Nothing is
 moved: the task runs where it would without placement. The advice never fails or holds the task: a slow lookup here (the link
 store, this project's repository key: 2 seconds each) drops only its own part, so the advice still
 comes; a read that fails, or advice that takes longer than 13 seconds in all, gives a note that
 says so instead.
+
+A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
+While `mode` is `advise` or `enforce`, a `delegate_task` that names a `target.environmentId` and
+asks for `isolation: "worktree"` runs there in a new worktree at the parent's commit, which
+upstream refuses (and still refuses while `mode` is `off`). First this machine checks that the
+commit is pushed: it fetches the parent checkout's branch from its remote (its upstream, or the
+same name on `origin`), never trusting a tracking ref it already has, and the commit must be that
+branch's tip or behind it. Otherwise the call is refused with `parent_not_pushed` and the reason:
+no branch (detached), no remote, the branch not on the remote, the remote not readable now, or
+commits the remote lacks (a force-pushed branch that no longer holds the commit counts as not
+pushed). The child's worktree starts at exactly the checked commit, not at the branch, so a push
+after the check changes nothing for it. The machine there fetches that commit from its own
+checkout's remote first when it lacks it (only for a launch a linked machine sends with a full
+commit id, never from a URL the sender names, within 60 seconds); if it cannot, its base check
+refuses the launch and no thread is made. A machine there on an older build refuses it the same
+way. Uncommitted edits are not copied, as for a worktree child here. A retry with the same
+`clientRequestId` finds the thread it started there and makes no second worktree; each new child
+there gets a new branch name of its own. Nothing picks the machine yet: the caller names it.
 
 Threat notes for the rows that act on it (P4 and later). `placement` (and `factsCommand` with it)
 is a guard against mistakes, not against an agent that sets out to get around it: an agent with a
