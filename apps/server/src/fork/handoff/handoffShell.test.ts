@@ -3,6 +3,7 @@
  * its reads: the JavaScript one (`threadShellFromProjection`) and the SQL one (the shell and
  * awareness snapshots), over a real projection store (SQLite in memory). Every other run is as before.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -79,7 +80,10 @@ const nextRun = run({
 });
 const nextMessage = message({ id: MessageId.make("message-3"), runId: nextRunId });
 
-const storeLayer = ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+const storeLayer = ProjectionStore.layer.pipe(
+  Layer.provide(NodeCrypto.layerDigest),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
 
 interface World {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
@@ -389,7 +393,10 @@ describe("the thread shell of a completed quiet handoff run", () => {
         const sql = yield* SqlClient.SqlClient;
         const restarted = yield* readStop().pipe(
           Effect.provide(
-            ProjectionStore.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql))),
+            ProjectionStore.layer.pipe(
+              Layer.provide(NodeCrypto.layerDigest),
+              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+            ),
           ),
         );
         expectStop(restarted, true, handoffRunId);
