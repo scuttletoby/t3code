@@ -107,6 +107,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem, wasCutOwingOutput } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import * as BackgroundWait from "../fork/backgroundWait.ts"; // Fork: background wait (F7)
 
 /** The run without lost work of runs the wait is not for, which is only recorded on it. */
 function withOwnLostWork(
@@ -2639,6 +2640,8 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+    const ended = yield* BackgroundWait.read(providerThread, input.taskIds, matched); // Fork: background wait (F7)
+    if (ended.length > 0) return BackgroundWait.result(input.taskIds, matched, ended); // Fork: background wait (F7)
     if (input.awaited && matched.length === 0) {
       return yield* new ThreadManagementBackgroundWaitError({
         threadId: input.threadId,
