@@ -61,6 +61,7 @@ import { DocumentText } from "./DocumentText.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import * as ForkToolInputFields from "../fork/forkToolInputFields.ts"; // Fork: counted in forkAgentContextBudget.json
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
@@ -184,6 +185,7 @@ it.effect("agent context matches the committed budget", () =>
               name: tool.name,
               description: tool.description,
               inputSchema: tool.inputSchema,
+              ...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget
             })),
         ),
       ),
