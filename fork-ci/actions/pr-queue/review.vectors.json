@@ -1,5 +1,5 @@
 {
-  "about": "Shared test vectors of the review rules (README.md, \"Review rules\"). The Python tests (review_glob.test.py, review_judge.test.py) read this file, and the TypeScript side reads the same file: a change to the matching or the judge that updates one side only fails the other side's tests. Paths are made up. `globs`: [glob, path, matches]. `cases`: a config from `configs` (a whole `review` block, which must parse), the changed paths as `git diff --name-status -M` prints them ([status, path] or [R<score>|C<score>, old, new]), and the expected weight, required lenses (in order), rules hit (in rule order) and protected paths (in diff order). The config file is `config_path`. `findings`: a lens report body and what review_judge.read_findings reads in it ([kind, line] of each blocker or major, and whether it has a findings section); `group` says which rule it shows. `scans`: counted posts (by the lens author association, in order, one second apart, `edited` and `hidden` as GitHub records them) and what lens.Review.lens_scan reads with `override_prefix` (the history of [name, sha] and each lens key's newest [sha, why]; a lens report, one with the lens marker, that is not one valid read is a `comment without a first-line lens header` entry that reads nothing, and so is a post without the marker that looks like a report and holds an open finding (a blocker or major, or NOT SAFE, as review_judge.read_findings reads it); `not_lens`, when there is one: [where, why] of each post that looks like a report but has no lens marker, so is no lens report, as lens.Review.not_lens_reports names them). `rounds`: review_judge.judge_rounds on a history, each lens key's newest entry [how, body], `decided`, and `changes` (sha -> what the pull request changes at it; a sha not listed is its own change). `reads`: posts as in `scans` (each by its `author`, else `someone`; an override comment is `<override_prefix> <sha>: ...`), the `head`, the reads that are its change merged with the base (`same`) and `override_authors`, under the `basic` rules in enforce with findings judged: lens.Review.lens_reads (each lens key's sha), the keys head_check.review_rounds fails until that lens posts again (`again`: UNREAD, or a report with no findings section) and whether head_check.verdict with the `required` lenses and the rounds pass (`passes`); T3's lens_start reads the same (lensStart.ts), and its vectors hold no finding in a report that counts and stay under the round cap. `unicode`: `refused` is what T3 refuses on a runtime that assigns those code points (a letter, number, mark, format character or space there), as written or as an HTML number reference writes it (`&#x1C89;`; only the findings rules, which fold the text, read a reference): a new symbol reads alike on both sides. `written`: a report a lens child hands T3's lens_report (`body`, by `reviewer`, for lens `lens` at `head`), the `comment` T3 posts (its header line, a blank line, the report without leading blank lines or trailing space) and `refused` (null: posted; else part of why T3 refuses it), and `expect`: what the gate reads of that comment as the only post, as in `reads` with `required` the lens; a report T3 posts reads the head. Every section is run by both sides: a test fails if one side meets a section or a vector it does not run. How a vector is made: README.md, \"Review rules\".",
+  "about": "Shared test vectors of the review rules (README.md, \"Review rules\"). The Python tests (review_glob.test.py, review_judge.test.py) read this file, and the TypeScript side reads the same file: a change to the matching or the judge that updates one side only fails the other side's tests. Paths are made up. `globs`: [glob, path, matches]. `cases`: a config from `configs` (a whole `review` block, which must parse), the changed paths as `git diff --name-status -M` prints them ([status, path] or [R<score>|C<score>, old, new]), and the expected weight, required lenses (in order), rules hit (in rule order) and protected paths (in diff order). The config file is `config_path`. `findings`: a lens report body and what review_judge.read_findings reads in it ([kind, line] of each blocker or major, and whether it has a findings section); `group` says which rule it shows. `scans`: counted posts (by the lens author association, in order, one second apart, `edited` and `hidden` as GitHub records them) and what lens.Review.lens_scan reads with `override_prefix` (the history of [name, sha] and each lens key's newest [sha, why]; a lens report, one with the lens marker, that is not one valid read is a `comment without a first-line lens header` entry that reads nothing, and so is a post without the marker that looks like a report and holds an open finding (a blocker or major, or NOT SAFE, as review_judge.read_findings reads it); `not_lens`, when there is one: [where, why] of each post that looks like a report but has no lens marker, so is no lens report, as lens.Review.not_lens_reports names them). `round_configs`: a `review.rounds` value put into the `basic` config, and whether the config then `reads` (review_config.parse_review takes it; T3's parseQueueConfig reads the same, with the same numbers) or is refused by both; JSON cannot tell 2.0 from 2 on the TypeScript side, so no vector writes a whole number with a fraction part. `rounds`: review_judge.judge_rounds on a history, each lens key's newest entry [how, body], `decided`, and `changes` (sha -> what the pull request changes at it; a sha not listed is its own change). `reads`: posts as in `scans` (each by its `author`, else `someone`; an override comment is `<override_prefix> <sha>: ...`), the `head`, the reads that are its change merged with the base (`same`) and `override_authors`, under the `basic` rules in enforce with findings judged: lens.Review.lens_reads (each lens key's sha), the keys head_check.review_rounds fails until that lens posts again (`again`: UNREAD, or a report with no findings section) and whether head_check.verdict with the `required` lenses and the rounds pass (`passes`); T3's lens_start reads the same (lensStart.ts), and its vectors hold no finding in a report that counts and stay under the round cap. `unicode`: `refused` is what T3 refuses on a runtime that assigns those code points (a letter, number, mark, format character or space there), as written or as an HTML number reference writes it (`&#x1C89;`; only the findings rules, which fold the text, read a reference): a new symbol reads alike on both sides. `written`: a report a lens child hands T3's lens_report (`body`, by `reviewer`, for lens `lens` at `head`), the `comment` T3 posts (its header line, a blank line, the report without leading blank lines or trailing space) and `refused` (null: posted; else part of why T3 refuses it), and `expect`: what the gate reads of that comment as the only post, as in `reads` with `required` the lens; a report T3 posts reads the head. Every section is run by both sides: a test fails if one side meets a section or a vector it does not run. How a vector is made: README.md, \"Review rules\".",
   "config_path": ".github/pr-queue.json",
   "override_prefix": "override for head",
   "globs": [
@@ -227,6 +227,55 @@
       },
       "findings": false,
       "state_line": false
+    },
+    "no-approach": {
+      "version": 1,
+      "mode": "enforce",
+      "rules": [
+        {
+          "name": "data",
+          "weight": "critical",
+          "paths": ["src/storage/**", "migrations/**"],
+          "lenses": ["data-1", "data-2"]
+        },
+        {
+          "name": "docs",
+          "weight": "light",
+          "paths": ["docs/**", "**/*.md"],
+          "lenses": []
+        },
+        {
+          "name": "code",
+          "weight": "normal",
+          "paths": ["**"],
+          "lenses": ["code"]
+        }
+      ],
+      "lenses": {
+        "data-1": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "data-2": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "code": {
+          "prompt": ".github/lenses/code.md"
+        },
+        "approach": {
+          "prompt": ".github/lenses/approach.md"
+        }
+      },
+      "min_lenses": {
+        "critical": 2,
+        "normal": 1,
+        "light": 0
+      },
+      "rounds": {
+        "approach_at": null,
+        "max": 2
+      },
+      "findings": true,
+      "state_line": true
     }
   },
   "cases": [
@@ -3599,6 +3648,53 @@
         ],
         "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
       }
+    },
+    {
+      "name": "with approach_at null no round needs the approach lens: round 2 of 2 passes on its other lenses",
+      "config": "no-approach",
+      "history": [
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["code r2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code r2 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 2,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 2 of 2; no blocker or major open"
+      }
+    },
+    {
+      "name": "with approach_at null round 3 is past the cap of 2 and still names no approach lens",
+      "config": "no-approach",
+      "history": [
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["code r2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        ["code r3", "cccccccccccccccccccccccccccccccccccccccc"]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough"
+        ],
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough"
+      }
     }
   ],
   "reads": [
@@ -4773,5 +4869,170 @@
         "passes": false
       }
     }
+  ],
+  "round_configs": [
+    {
+      "name": "the old numbers",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": "approach" },
+      "reads": true
+    },
+    {
+      "name": "the smallest",
+      "rounds": { "approach_at": 1, "max": 1, "approach_lens": "approach" },
+      "reads": true
+    },
+    {
+      "name": "the largest",
+      "rounds": { "approach_at": 20, "max": 20, "approach_lens": "approach" },
+      "reads": true
+    },
+    {
+      "name": "approach_at null with no approach_lens",
+      "rounds": { "approach_at": null, "max": 2 },
+      "reads": true
+    },
+    {
+      "name": "approach_at null with a declared approach_lens",
+      "rounds": { "approach_at": null, "max": 2, "approach_lens": "approach" },
+      "reads": true
+    },
+    {
+      "name": "approach_at null with max 1",
+      "rounds": { "approach_at": null, "max": 1 },
+      "reads": true
+    },
+    {
+      "name": "approach_at null with max 20",
+      "rounds": { "approach_at": null, "max": 20 },
+      "reads": true
+    },
+    {
+      "name": "approach_at 0",
+      "rounds": { "approach_at": 0, "max": 2, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at -1",
+      "rounds": { "approach_at": -1, "max": 2, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at 1.5",
+      "rounds": { "approach_at": 1.5, "max": 2, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at 21",
+      "rounds": { "approach_at": 21, "max": 21, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at a string",
+      "rounds": { "approach_at": "3", "max": 4, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at \"never\"",
+      "rounds": { "approach_at": "never", "max": 4, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at false",
+      "rounds": { "approach_at": false, "max": 4, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "approach_at missing",
+      "rounds": { "max": 4, "approach_lens": "approach" },
+      "reads": false
+    },
+    { "name": "approach_at missing and no lens", "rounds": { "max": 4 }, "reads": false },
+    {
+      "name": "max below approach_at",
+      "rounds": { "approach_at": 3, "max": 2, "approach_lens": "approach" },
+      "reads": false
+    },
+    { "name": "max 0", "rounds": { "approach_at": null, "max": 0 }, "reads": false },
+    { "name": "max 21", "rounds": { "approach_at": null, "max": 21 }, "reads": false },
+    {
+      "name": "max -1",
+      "rounds": { "approach_at": 1, "max": -1, "approach_lens": "approach" },
+      "reads": false
+    },
+    {
+      "name": "max 2.5",
+      "rounds": { "approach_at": 1, "max": 2.5, "approach_lens": "approach" },
+      "reads": false
+    },
+    { "name": "max null", "rounds": { "approach_at": null, "max": null }, "reads": false },
+    {
+      "name": "max true",
+      "rounds": { "approach_at": 1, "max": true, "approach_lens": "approach" },
+      "reads": false
+    },
+    { "name": "max missing", "rounds": { "approach_at": null }, "reads": false },
+    {
+      "name": "a number with no approach_lens",
+      "rounds": { "approach_at": 3, "max": 4 },
+      "reads": false
+    },
+    {
+      "name": "approach_lens empty",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": "" },
+      "reads": false
+    },
+    {
+      "name": "approach_lens undeclared",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": "design" },
+      "reads": false
+    },
+    {
+      "name": "approach_lens null with a number",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": null },
+      "reads": false
+    },
+    {
+      "name": "approach_lens empty under null",
+      "rounds": { "approach_at": null, "max": 2, "approach_lens": "" },
+      "reads": false
+    },
+    {
+      "name": "approach_lens undeclared under null",
+      "rounds": { "approach_at": null, "max": 2, "approach_lens": "design" },
+      "reads": false
+    },
+    {
+      "name": "approach_lens null under null",
+      "rounds": { "approach_at": null, "max": 2, "approach_lens": null },
+      "reads": false
+    },
+    {
+      "name": "approach_lens a number under null",
+      "rounds": { "approach_at": null, "max": 2, "approach_lens": 7 },
+      "reads": false
+    },
+    {
+      "name": "approach_lens a round marker under null",
+      "rounds": { "approach_at": null, "max": 2, "approach_lens": "r2" },
+      "reads": false
+    },
+    {
+      "name": "approach_lens a placeholder",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": "<approach>" },
+      "reads": false
+    },
+    {
+      "name": "approach_lens with blanks around it",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": " approach" },
+      "reads": false
+    },
+    {
+      "name": "an unknown key",
+      "rounds": { "approach_at": 3, "max": 4, "approach_lens": "approach", "after": 5 },
+      "reads": false
+    },
+    { "name": "rounds null", "rounds": null, "reads": false },
+    { "name": "rounds a list", "rounds": [3, 4, "approach"], "reads": false },
+    { "name": "rounds a string", "rounds": "never", "reads": false }
   ]
 }

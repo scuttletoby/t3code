@@ -1,5 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
 // Fork: the `lens_start` tool's run (lensStartRun.ts): what it reads, which children it starts through the
 // delegate_task path, its refusals, a repeat, and `afterCi` (a wait on the CI checks the config names).
+import * as NodeFS from "node:fs";
 import { effectiveReviewRules, type EffectiveReviewRules } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -474,4 +476,75 @@ describe("lens_start: which posts count", () => {
       assert.strictEqual(started.length, 1);
     }),
   );
+});
+
+describe("lens_start: rounds.approach_at null is no approach lens", () => {
+  const withRounds = (rounds: unknown) => ({ ...CONFIG, review: { ...CONFIG.review, rounds } });
+  const read = (rounds: unknown) => parseQueueConfig(JSON.stringify(withRounds(rounds)));
+  const NOT_READ = "its `review` block is not one the gate reads";
+
+  it("reads an explicit null, with or without approach_lens; an old 3 / 4 file reads the same", () => {
+    for (const rounds of [
+      { approach_at: null, max: 2 },
+      { approach_at: null, max: 2, approach_lens: "approach" },
+      { approach_at: 3, max: 4, approach_lens: "approach" },
+    ]) {
+      const config = read(rounds);
+      if (typeof config === "string") throw new Error(config);
+      assert.deepStrictEqual(config.review?.rounds, rounds);
+    }
+  });
+
+  it("refuses an absent approach_at, a value that is no round and a number without its lens", () => {
+    for (const rounds of [
+      { max: 2 },
+      { max: 2, approach_lens: "approach" },
+      { approach_at: "never", max: 2 },
+      { approach_at: 3, max: 4 },
+      { approach_at: null, max: 2, approach_lens: 7 },
+    ]) {
+      assert.include(read(rounds), NOT_READ, JSON.stringify(rounds));
+    }
+  });
+
+  it.effect("round 2 starts no approach lens under 2 / null; under 2 / 2 it does", () =>
+    Effect.gen(function* () {
+      const posts = [lensPost("code", OLD[0]!, "2026-11-20T00:00:00Z")];
+      const lenses = (rounds: unknown) =>
+        Effect.gen(function* () {
+          const { w, started } = world({ config: withRounds(rounds), pull: { posts } });
+          yield* runLensStart(w, { pr: 7 });
+          return started.map((c) => c.lens).toSorted();
+        });
+      assert.deepStrictEqual(yield* lenses({ approach_at: null, max: 2 }), ["code"]);
+      assert.deepStrictEqual(yield* lenses({ approach_at: 2, max: 2, approach_lens: "approach" }), [
+        "approach",
+        "code",
+      ]);
+    }),
+  );
+});
+
+describe("lens_start: the shared round_configs vectors", () => {
+  const V = JSON.parse(
+    NodeFS.readFileSync(
+      new URL("../../../../../fork-ci/actions/pr-queue/review.vectors.json", import.meta.url),
+      "utf8",
+    ),
+  );
+
+  it("parseQueueConfig takes a review.rounds value exactly when review_config.py does", () => {
+    assert.isAtLeast(V.round_configs.length, 39);
+    for (const v of V.round_configs) {
+      const review = { ...V.configs.basic, rounds: v.rounds };
+      const config = parseQueueConfig(JSON.stringify({ ...CONFIG, review }));
+      if (v.reads) {
+        if (typeof config === "string") throw new Error(`${v.name}: ${config}`);
+        assert.deepStrictEqual(config.review?.rounds, v.rounds, v.name);
+      } else {
+        assert.isString(config, v.name);
+        assert.include(config as string, "rounds", v.name);
+      }
+    }
+  });
 });
