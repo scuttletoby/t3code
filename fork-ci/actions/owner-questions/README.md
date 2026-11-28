@@ -46,7 +46,8 @@ Known limits (the first two fail toward "waiting": the label stays, the question
 
 - Reads every open issue of each repository (all pages) and the comments of each owner question that has any, and the
   label events of a labelled one that a decider has answered (and once, when a person's label event is found, the
-  token's own login: `GET /user`, refused with a 403 for a token with no user, which is fine).
+  token's own login: `GET /user`; a 403 there means a token with no user, read as none, but a rate-limited 403 or a
+  429 fails the step).
 - Writes the waiting questions to the job summary (a table) and the log, and sets the outputs.
 - **`label` mode:** puts the label on a waiting question that lacks it (a question asked by title), and takes it off an
   answered one that still has it. Nothing else is written, and a second run changes nothing. GitHub creates the label

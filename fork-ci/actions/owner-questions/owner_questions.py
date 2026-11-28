@@ -20,9 +20,8 @@ DEFAULT_RULE = {
     'decisionPrefix': 'Owner decision',
 }
 # A topic of a few words, then ` Q<n>:` (the same bound as the TypeScript rule).
-TOPIC_QUESTION = re.compile(r'^[^\s:][^:\n]{0,80} Q\d{1,3}:')
+TOPIC_QUESTION = re.compile(r'^[^\s:][^:\n]{0,80} Q[0-9]{1,3}:')   # ASCII digits, as the page's \d
 NOT_FOUND = re.compile(r'\(HTTP 404\)')   # how `gh api` ends its message for a 404
-# A token with no user (the workflow's GITHUB_TOKEN, an app's) is refused `GET /user` with a 403.
 # A token with no user (GITHUB_TOKEN, an app's): GET /user is a 403. A rate limit is a 403 too, and fails.
 NO_USER = re.compile(r'\(HTTP 403\)')
 RATE_LIMITED = re.compile(r'rate limit', re.IGNORECASE)

@@ -52,6 +52,7 @@
     { "rule": "default", "title": "Q1: no topic before it", "labels": [], "expect": false },
     { "rule": "default", "title": "Fix Q1 numbers in the report", "labels": [], "expect": false },
     { "rule": "default", "title": "Topic Q1234: too many digits", "labels": [], "expect": false },
+    { "rule": "default", "title": "Topic Q١: not ASCII digits", "labels": [], "expect": false },
     {
       "rule": "default",
       "title": "Plain bug report",
