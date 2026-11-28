@@ -11,6 +11,7 @@ import {
   MCP_PROFILE_ASSISTANT,
   MCP_PROFILE_T3_ONLY,
   MCP_SUBAGENT_INHERIT,
+  MCP_T3_NARROW_GROUPS,
   MCP_T3_TOOL_GROUPS,
   type McpT3ToolGroup,
   isBuiltInMcpProfileName,
@@ -43,6 +44,11 @@ export interface McpProfileThread {
   };
   /** True for a delegated child thread (a `delegate_task` sub-agent or a task from a linked environment). */
   readonly delegated: boolean;
+  /**
+   * True for a thread recorded as started by the assistant (or by a thread it started), on the
+   * thread itself: a top-level thread it launched, or a child whose parent is gone.
+   */
+  readonly assistantMarked?: boolean | undefined;
 }
 
 /**
@@ -77,6 +83,11 @@ export interface McpProfileResolved {
   readonly narrowedByParent: boolean;
   /** T3 tool groups the profile names that this build does not know; they keep nothing. */
   readonly unknownToolGroups: ReadonlyArray<string>;
+  /**
+   * True for the `threadRoles.assistant` thread and every thread it started, here or (carried as
+   * `assistant`) on another machine, whatever profile each one has: they get the owner rule.
+   */
+  readonly assistantLineage: boolean;
 }
 
 export type McpProfileProblem =
@@ -129,7 +140,8 @@ export const MCP_BUILT_IN_PROFILES: Readonly<Record<string, McpProfileSet>> = {
   [MCP_PROFILE_T3_ONLY]: { servers: [], t3Tools: "all" },
   [MCP_PROFILE_ASSISTANT]: {
     servers: [],
-    t3Tools: ["orchestration", "threads", "projects"],
+    // Only these: never `orchestration`, `threads` or `projects` whole (the owner's decision).
+    t3Tools: ["read", "start", "message"],
     builtinTools: MCP_BUILTIN_TOOLS_NONE,
   },
 };
@@ -271,7 +283,9 @@ export type McpProfileCarried = {
 
 /** A resolved profile as it is carried to another machine with a delegated task. */
 export const carryMcpProfile = (resolved: McpProfileResolved): McpProfileCarried => ({
-  name: resolved.name,
+  // The assistant's lineage is carried by this name, the one signal an older build reads too:
+  // the other machine cuts the task to `assistant` and gives it the owner rule.
+  name: resolved.assistantLineage ? MCP_PROFILE_ASSISTANT : resolved.name,
   ...resolved.profile,
 });
 
@@ -303,14 +317,21 @@ export function readCarried(value: unknown): CarriedLookup {
   if (!t3Tools.ok) return { ok: false, name, issue: t3Tools.issue };
   const builtinTools = parseBuiltinTools(value.builtinTools);
   if (!builtinTools.ok) return { ok: false, name, issue: builtinTools.issue };
-  return {
-    ok: true,
-    name,
-    profile: withBuiltinTools(
-      { servers: servers.value, t3Tools: t3Tools.value.groups },
-      builtinTools.value,
-    ),
-  };
+  const profile = withBuiltinTools(
+    { servers: servers.value, t3Tools: t3Tools.value.groups },
+    builtinTools.value,
+  );
+  // A carried `assistant` is re-narrowed as it is read: one recorded before the split names
+  // the whole groups `orchestration`, `threads` and `projects`, and keeps only what the built-in
+  // `assistant` keeps now. An older build's own profile of that name is cut the same way.
+  if (name === MCP_PROFILE_ASSISTANT) {
+    return {
+      ok: true,
+      name,
+      profile: cutTo(profile, MCP_BUILT_IN_PROFILES[MCP_PROFILE_ASSISTANT]!),
+    };
+  }
+  return { ok: true, name, profile };
 }
 
 /** A set value; empty or absent means "not set". */
@@ -342,6 +363,35 @@ function ownChoice(
   return { name: nonEmpty(settings.mcpProfile) ?? MCP_PROFILE_ALL, source: "environment" };
 }
 
+/**
+ * True when the keep-list has the group, or (for a narrow group) every whole group its tools are
+ * in (`MCP_T3_NARROW_GROUPS`), which then keeps all of its tools too.
+ */
+const keepsGroup = (groups: ReadonlyArray<McpT3ToolGroup>, group: McpT3ToolGroup): boolean => {
+  if (groups.includes(group)) return true;
+  const wholes = MCP_T3_NARROW_GROUPS[group];
+  return wholes !== undefined && wholes.every((whole) => groups.includes(whole));
+};
+
+/**
+ * The T3 groups two keep-lists both keep: each group one list keeps that the other also keeps
+ * (a narrow group counts as kept by a list with all of its whole groups). A whole group cut to a
+ * list of narrow groups keeps those narrow groups, never the whole group; a narrow group the kept
+ * whole groups already cover is not added.
+ */
+const bothKeep = (
+  child: ReadonlyArray<McpT3ToolGroup>,
+  parent: ReadonlyArray<McpT3ToolGroup>,
+): ReadonlyArray<McpT3ToolGroup> => {
+  const kept = child.filter((group) => keepsGroup(parent, group));
+  return unique([
+    ...kept,
+    ...parent.filter(
+      (group) => !child.includes(group) && keepsGroup(child, group) && !keepsGroup(kept, group),
+    ),
+  ]);
+};
+
 /** `child` cut down to `parent`: a keep-list keeps only what both keep. */
 function cutTo(child: McpProfileSet, parent: McpProfileSet): McpProfileSet {
   const servers =
@@ -355,7 +405,7 @@ function cutTo(child: McpProfileSet, parent: McpProfileSet): McpProfileSet {
       ? child.t3Tools
       : child.t3Tools === "all"
         ? parent.t3Tools
-        : child.t3Tools.filter((group) => parent.t3Tools.includes(group));
+        : bothKeep(child.t3Tools, parent.t3Tools);
   // Either one without built-in tools leaves the thread without them.
   return withBuiltinTools({ servers, t3Tools }, child.builtinTools ?? parent.builtinTools);
 }
@@ -466,6 +516,28 @@ function resolveAt(
   };
 }
 
+/**
+ * True when `lineage` (a thread, then its parents) has the `threadRoles.assistant` thread or a
+ * thread marked as started by it, or its top came from another machine's assistant (carried as
+ * `assistant`).
+ */
+function inAssistantLineage(
+  settings: McpProfileSettings,
+  lineage: ReadonlyArray<McpProfileThread>,
+  carried: unknown,
+): boolean {
+  const roles: unknown = settings.threadRoles;
+  const assistant = isRecord(roles) ? roles.assistant : undefined;
+  return (
+    lineage.some(
+      (thread) =>
+        thread.assistantMarked === true ||
+        (typeof assistant === "string" && thread.threadId === assistant),
+    ) ||
+    (isRecord(carried) && carried.name === MCP_PROFILE_ASSISTANT)
+  );
+}
+
 function resolveOwnAt(
   settings: McpProfileSettings,
   lineage: ReadonlyArray<McpProfileThread>,
@@ -483,6 +555,7 @@ function resolveOwnAt(
     profile: found.profile,
     narrowedByParent: false,
     unknownToolGroups: found.unknown,
+    assistantLineage: inAssistantLineage(settings, lineage.slice(index), carried),
   };
   // The owner's pick is final; a thread without a parent, here or on the machine that delegated
   // it, has nothing to be cut to.
