@@ -1,4 +1,4 @@
-- Change: agent-guards kit: ready-made commands `fork-ci-why` (a PR's failing required checks, error lines only), `fork-clone` (blob-less clone, offline install), `fork-precheck`; `facts` lists them.
+- Change: agent-guards kit: ready-made commands `fork-ci-why` (a PR's failing required checks, error lines only), `fork-clone` (blob-less clone, offline install), `fork-precheck` (fmt, lint, the fork checks and touched tests); `facts` lists them.
 - Why: Agents rebuilt these pipelines each time, several turns each.
 - Setting: none
 - Default: installed with the kit
