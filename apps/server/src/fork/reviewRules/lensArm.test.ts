@@ -567,6 +567,44 @@ describe("a quick check of this head that is not a bare yes holds the head (revi
   });
 });
 
+describe("T3's own override never covers a comment the gate cannot read (review r2)", () => {
+  // The shared `reads` vectors show the gate: such a comment fails the head, and any newer override passes it.
+  const report = `lens: code · reviewer: x · read at: ${A}\n${CLEAN}`;
+  const shapes = () => [
+    raw(`\`\`\`text\n${report}\n\`\`\``),
+    raw(`Code read of the fix\n\n${report}`),
+  ];
+
+  it("an uncited why is refused: only T3's planned override would cover it", () => {
+    for (const shape of shapes()) {
+      refusedWith(
+        arm({ posts: [post("code", B), shape], why: "typo fix" }),
+        "posts",
+        /only T3's own override/u,
+      );
+    }
+  });
+
+  it("T3's own posted override covering it is refused too (a second call)", () => {
+    for (const shape of shapes()) {
+      refusedWith(
+        arm({ posts: [post("code", B), shape, overrideNow(A, POSTER)] }),
+        "posts",
+        /only T3's own override/u,
+      );
+    }
+  });
+
+  it("an override newer than it that is not T3's covers it, as the gate does", () => {
+    for (const shape of shapes()) {
+      assert.strictEqual(
+        arm({ posts: [post("code", B), shape, overrideNow(A, "someone")] }).kind,
+        "arm",
+      );
+    }
+  });
+});
+
 describe("lens_arm refuses a review block the gate's parser refuses (review r2)", () => {
   it("override_authors as a string, findings missing, bad rounds, a normal rule with no lenses: all refused", () => {
     const major = [post("code", A, "state: fine\nblocker: none\nmajor: x")];

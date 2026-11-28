@@ -4213,6 +4213,104 @@
         "again": [],
         "passes": false
       }
+    },
+    {
+      "name": "a lens report inside a fence reads nothing, so the gate fails the head",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "```text\nlens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstate: fine\nblocker: none\nmajor: none\n```"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, holds a lens header line that is not its first plain line (a later line, a code block, quote or table), starts with '```text')": null
+        },
+        "again": [],
+        "passes": false
+      }
+    },
+    {
+      "name": "an override newer than a fenced lens report covers it, so an override alone passes the head",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "```text\nlens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstate: fine\nblocker: none\nmajor: none\n```"
+        },
+        {
+          "body": "override for head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: typo fix"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, holds a lens header line that is not its first plain line (a later line, a code block, quote or table), starts with '```text')": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "again": [],
+        "passes": true
+      }
+    },
+    {
+      "name": "a lens report under a title line reads nothing, so the gate fails the head",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "Code read of the fix\n\nlens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstate: fine\nblocker: none\nmajor: none"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, holds a lens header line that is not its first plain line (a later line, a code block, quote or table), starts with 'Code read of the fix')": null
+        },
+        "again": [],
+        "passes": false
+      }
+    },
+    {
+      "name": "an override newer than a lens report under a title line covers it, so an override alone passes the head",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "Code read of the fix\n\nlens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "override for head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: typo fix"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, holds a lens header line that is not its first plain line (a later line, a code block, quote or table), starts with 'Code read of the fix')": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "again": [],
+        "passes": true
+      }
     }
   ],
   "linear": [

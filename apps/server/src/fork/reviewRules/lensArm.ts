@@ -412,11 +412,14 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
   }
   // T3's own overrides lose their author: none is a person's (see `poster`).
   const ours = poster.toLowerCase();
+  /** T3's own posts, author dropped. */
+  const t3s = new Set<LensStartPost>();
   const pull: LensArmPullRequest = {
     ...read,
     posts: read.posts.map((post) => {
       if (post.author?.toLowerCase() !== ours) return post;
       const { author: _author, ...rest } = post;
+      t3s.add(rest);
       return rest;
     }),
   };
@@ -556,6 +559,23 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
                 "nit-only: the head needs a clean lens round of its own or a person's override, not an override",
         );
       }
+    }
+    // A comment the gate cannot read as a report (NO_HEADER: a title line above the header, a fence, a quote...)
+    // fails the head until an override newer than it covers it, and then its findings are read loosely. T3's own
+    // override, posted or planned, is never what covers one: an override that is not T3's must, or that lens posts a
+    // report the gate reads.
+    for (const [key, { at }] of entries) {
+      if (!key.startsWith(NO_HEADER)) continue;
+      const covered = pull.posts.some(
+        (post, i) => trustedOverride(post) && !t3s.has(post) && olderThan(at, [post.when, i]),
+      );
+      if (covered) continue;
+      return refuse(
+        "posts",
+        `the comment ${pull.posts[at[1]]!.where} holds a lens report the gate cannot read as one (${key}); only ` +
+          "T3's own override would cover it: that lens posts its report with the lens header as the first line, " +
+          "or a person writes an override",
+      );
     }
     const now = judge(block, plan, named, pull.posts, pull, head, input.overridePrefix);
     const arm = (override: string | null, rounds: Rounds, notes: string[]): LensArmPlan => ({
