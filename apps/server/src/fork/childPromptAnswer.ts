@@ -106,7 +106,8 @@ const refused = (code: ChildPromptAnswerRefusal, reason: string): ChildPromptAns
   reason,
 });
 
-const isOwnTask = (input: ChildPromptAnswerInput): boolean =>
+/** Whether the target is a task the caller delegated, by the caller's own task records. */
+export const isOwnTask = (input: Pick<ChildPromptAnswerInput, "callerTasks" | "target">): boolean =>
   input.callerTasks.some((task) =>
     input.target.environmentId === null
       ? task.remoteChild === undefined && task.childThreadId === input.target.threadId
@@ -143,10 +144,24 @@ export const childPromptAnswerCommandId = (
   return CommandId.make(`fork:child-answer:${digest}`);
 };
 
-export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromptAnswerPlan => {
-  if (!isOwnTask(input)) {
-    return refused("notOwnTask", "Only a task this thread delegated can be answered from here.");
-  }
+export type ChildPromptAnswerRefused = Extract<ChildPromptAnswerPlan, { readonly type: "refused" }>;
+
+export const NOT_OWN_TASK: ChildPromptAnswerRefused = {
+  type: "refused",
+  code: "notOwnTask",
+  reason: "Only a task this thread delegated can be answered from here.",
+};
+
+export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromptAnswerPlan =>
+  isOwnTask(input) ? planRequestAnswer(input) : NOT_OWN_TASK;
+
+/**
+ * The rules that need the request, run where it lives: on its own machine for a linked task,
+ * whose machine there checked the caller's task records before it sent the call.
+ */
+export const planRequestAnswer = (
+  input: Omit<ChildPromptAnswerInput, "callerTasks">,
+): ChildPromptAnswerPlan => {
   const request = input.request;
   if (request === undefined || request.id !== input.requestId) {
     return refused("notFound", `That thread has no request ${input.requestId}.`);
@@ -213,7 +228,7 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
 };
 
 const answerWith = (
-  input: ChildPromptAnswerInput,
+  input: Omit<ChildPromptAnswerInput, "callerTasks">,
   body:
     | { readonly decision: ProviderApprovalDecision }
     | { readonly answers: ProviderUserInputAnswers },

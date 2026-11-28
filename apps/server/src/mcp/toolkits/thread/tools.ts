@@ -30,6 +30,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as ForkApprovals from "../../../fork/pendingRequestDecision.ts"; // Fork: task approvals
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
@@ -137,8 +138,10 @@ const PendingRequestTool = Tool.make("t3_pending_request", {
     threadId: Schema.optional(ThreadId),
     requestId: Schema.optional(RuntimeRequestId),
     answers: Schema.optional(ProviderUserInputAnswers),
+    ...ForkApprovals.parameterFields, // Fork: task approvals
   }),
   success: Schema.Union([
+    ForkApprovals.ListSuccess, // Fork: task approvals
     Schema.Struct({ requestIds: Schema.Array(RuntimeRequestId) }),
     Schema.Struct({ requestId: RuntimeRequestId, questions: Schema.Array(question) }),
     OrchestrationV2DispatchCommandResult,

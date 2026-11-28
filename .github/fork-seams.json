@@ -314,12 +314,12 @@
       ]
     },
     "apps/server/src/mcp/McpToolAccess.ts": {
-      "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts.",
+      "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts. checkForwarded also gets the machine the call goes to, so an approval's decision is sent only for a task the calling thread delegated to that machine (prompts row 4, fork issue 808; fork/pendingRequestDecision.ts).",
       "added": [
         "import * as LaunchMcpProfile from \"../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.refuseUnlessHere(caller); // Fork: MCP profile launch",
         "LaunchMcpProfile.startsHere(caller); // Fork: MCP profile launch",
-        "yield* LaunchMcpProfile.checkForwarded(name, params); // Fork: MCP profile launch"
+        "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch"
       ]
     },
     "apps/server/src/mcp/McpToolExposure.ts": {
@@ -388,7 +388,7 @@
       ]
     },
     "apps/server/src/mcp/toolkits/thread/handlers.ts": {
-      "why": "t3_thread_transfer's fork from a thread whose MCP profile is narrower than \"all\" is refused when the fork would get more than the caller's profile, and run_scheduled_task_now on a task whose runs would start such a thread (fork/launchMcpProfile.ts, #693); run_scheduled_task_now refused by the agent slot gate answers slots_full (fork/agentSlotRoutes.ts, #706; the prettier-ignore keeps upstream's run_scheduled_task_now lines as they are, since a second pipe step would make the formatter reflow them). An agent's t3_thread_configure that changes a thread's model is checked against the model policy before it is dispatched; the owner's client is not (fork/modelPolicyCheck.ts, #731).",
+      "why": "t3_thread_transfer's fork from a thread whose MCP profile is narrower than \"all\" is refused when the fork would get more than the caller's profile, and run_scheduled_task_now on a task whose runs would start such a thread (fork/launchMcpProfile.ts, #693); run_scheduled_task_now refused by the agent slot gate answers slots_full (fork/agentSlotRoutes.ts, #706; the prettier-ignore keeps upstream's run_scheduled_task_now lines as they are, since a second pipe step would make the formatter reflow them). An agent's t3_thread_configure that changes a thread's model is checked against the model policy before it is dispatched; the owner's client is not (fork/modelPolicyCheck.ts, #731). Prompts row 4 (fork issue 808): t3_pending_request's list adds the thread's pending approvals, and a respond with a decision goes to fork/pendingRequestDecision.ts, which answers it only by fork/childPromptAnswer.ts's rules (own delegated task, one request, accept only from full access, never the owner's approvals).",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkForkMcpProfile(projection.thread, targetThreadId); // Fork: MCP profile launch",
@@ -397,7 +397,18 @@
         "// prettier-ignore",
         "Effect.mapError(AgentSlotRoutes.runNowSlotRefusal), // Fork: agent slots",
         "import * as ModelPolicyCheck from \"../../../fork/modelPolicyCheck.ts\"; // Fork: model policy",
-        "yield* ModelPolicyCheck.checkConfigure(modelSelection); // Fork: model policy"
+        "yield* ModelPolicyCheck.checkConfigure(modelSelection); // Fork: model policy",
+        "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
+        "...(yield* ForkApprovals.listApprovals(input.threadId)), // Fork: task approvals",
+        "if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals"
+      ]
+    },
+    "apps/server/src/mcp/toolkits/thread/tools.ts": {
+      "why": "Prompts row 4 (fork issue 808): t3_pending_request takes the fork's decision field (one spread, counted in forkAgentContextBudget.json through fork/forkToolInputFields.ts, so upstream's tool-list budget stays as it is) and its list result may carry approvals (the fork's struct first in the union, so encoding keeps them; an older machine's result without them still decodes). Upstream's description stays for the same budget; the decision field's own description says what it does. Additions only.",
+      "added": [
+        "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
+        "...ForkApprovals.parameterFields, // Fork: task approvals",
+        "ForkApprovals.ListSuccess, // Fork: task approvals"
       ]
     },
     "apps/server/src/mcp/toolkits/environment/handlers.ts": {
