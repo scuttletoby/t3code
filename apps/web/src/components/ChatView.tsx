@@ -391,6 +391,7 @@ import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEn
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
+import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -2940,6 +2941,7 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const forkNoEffortItems = useForkNoEffortItems(routeThreadRef); // Fork (model policy)
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
     const fallbackSelection = draftFallback?.selection;
@@ -3023,6 +3025,7 @@ export default function ChatView(props: ChatViewProps) {
         ...forkPlaytestItems, // Fork (playtest)
         ...systemComposerBannerItems,
         ...handoffItems,
+        ...forkNoEffortItems, // Fork (model policy)
       ];
     }
     return [
@@ -3037,6 +3040,7 @@ export default function ChatView(props: ChatViewProps) {
       ...forkPlaytestItems, // Fork (playtest)
       ...systemComposerBannerItems,
       ...handoffItems,
+      ...forkNoEffortItems, // Fork (model policy)
       branchMismatchBannerItem(
         {
           mismatchKey: activeBranchMismatchKey,
