@@ -384,22 +384,25 @@ class SkillFormat(unittest.TestCase):
                 self.assertEqual(int(re.search(r'\*\*(\d+)', cell).group(1)), mins[weight])
 
     def test_the_skill_runner_text_is_the_kits_default(self):
-        """The tier table's `Opus 5.5 high` and §5's runner defaults are the kit's DEFAULTS, read, not copied."""
+        """The tier table's `Opus 5.5 <effort>` per tier and §5's runner defaults are the kit's DEFAULTS, read, not
+        copied: a tier takes its `weight_runners` entry, else `runner`."""
         skill = ' '.join(kit_text('SKILL.md').split())
         for key in ('runner', 'audit_runner'):
             r = review_kit.DEFAULTS[key]
             with self.subTest(setting=key):
                 self.assertIn(f"`{key}` (default `{r['model']}`, effort `{r['effort']}`)", skill)
-        r = review_kit.DEFAULTS['runner']
-        m = re.fullmatch(r'claude-([a-z]+)-(\d+)-(\d+)', r['model'])
-        self.assertTrue(m, f"the default runner {r['model']!r} has no display name rule here")
-        shown = f"{m.group(1).capitalize()} {m.group(2)}.{m.group(3)} {r['effort']}"
+        for weight, r in review_kit.DEFAULTS['weight_runners'].items():
+            with self.subTest(setting=f'weight_runners.{weight}'):
+                self.assertIn(f"`weight_runners` (default `{weight}`: `{r['model']}`, effort `{r['effort']}`)", skill)
         rows = re.findall(r'^\| (\w+) +\|[^|]*\| ([^|]*)\|\s*$', kit_text('SKILL.md'), re.M)
         with_lenses = [(w, cell) for w, cell in rows if w in review_config.WEIGHTS and 'lens' in cell]
         self.assertTrue(with_lenses)
         for weight, cell in with_lenses:
+            r = review_kit.DEFAULTS['weight_runners'].get(weight) or review_kit.DEFAULTS['runner']
+            m = re.fullmatch(r'claude-([a-z]+)-(\d+)-(\d+)', r['model'])
+            self.assertTrue(m, f"the runner {r['model']!r} has no display name rule here")
             with self.subTest(weight=weight):
-                self.assertIn(shown, cell)
+                self.assertIn(f"{m.group(1).capitalize()} {m.group(2)}.{m.group(3)} {r['effort']}", cell)
 
     def test_the_skill_names_the_gates_protected_paths(self):
         """The skill's always-critical list is the gate's: the config, every lens prompt and the workflows glob, and

@@ -8,6 +8,8 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
   type EnvironmentId,
   NodeId,
+  PROMPT_MIRROR_PATH,
+  PromptMirror as PromptMirrorShape,
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
@@ -152,7 +154,7 @@ const serve = (world: World) =>
         const threads = yield* ThreadManagement.ThreadManagementService;
         return HttpRouter.add(
           "GET",
-          PromptMirror.PROMPT_MIRROR_PATH,
+          PROMPT_MIRROR_PATH,
           PromptMirror.handlePromptMirror(auth, threads, PromptMirror.cachedReader(read)),
         );
       }),
@@ -167,7 +169,7 @@ const serve = (world: World) =>
     const client = Context.get(services, HttpClient.HttpClient);
     return (token: string | null, query = `?threadId=${parentThread}`) =>
       client.execute(
-        HttpClientRequest.get(`${PromptMirror.PROMPT_MIRROR_PATH}${query}`, {
+        HttpClientRequest.get(`${PROMPT_MIRROR_PATH}${query}`, {
           headers: token === null ? {} : { authorization: `Bearer ${token}` },
         }),
       );
@@ -194,7 +196,7 @@ const makeWorld = (): World => ({
   asks: 0,
 });
 
-const decodeMirror = Schema.decodeUnknownSync(PromptMirror.PromptMirror);
+const decodeMirror = Schema.decodeUnknownSync(PromptMirrorShape);
 
 describe("the prompt mirror route", () => {
   it.effect("a reader sees each open prompt here and there as a card, no secret value", () =>
