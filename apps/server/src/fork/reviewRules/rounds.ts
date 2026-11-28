@@ -11,10 +11,10 @@ const ROUND_RE = /^r(\p{Nd}{1,9})$/u;
 
 /** How each lens's newest entry is read (the gate's head_check.review_rounds says which one it is). */
 export const REPORT = "report";
-const LOOSE = "loose";
-const UNREAD = "unread";
+export const LOOSE = "loose";
+export const UNREAD = "unread";
 export const CLEARED = "cleared";
-const NOT_JUDGED = "skip";
+export const NOT_JUDGED = "skip";
 export type EntryHow =
   | typeof REPORT
   | typeof LOOSE
