@@ -1,16 +1,19 @@
 /**
- * Fork: a task delegated to a linked machine carries its parent's MCP profile. A profile narrower
+ * Fork: a task delegated to a linked machine carries its parent's MCP profile, or the narrower one
+ * the call names for it (`narrowMcpProfile`), checked within the parent's. A profile narrower
  * than `all` goes only to a Claude instance on a machine whose fork/forkFeatures.ts route says it
  * applies one; any other is refused here, before anything is sent, never run with more.
  */
 import {
   type EnvironmentId,
+  MCP_PROFILE_ASSISTANT,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
   type ProviderDriverKind,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Tool from "effect/ai/Tool";
 import { HttpClient } from "effect/http";
@@ -18,9 +21,20 @@ import { HttpClient } from "effect/http";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
-import { type LineageThread, makeThreadMcpProfiles } from "./claudeMcpProfile.ts";
+import {
+  type LineageThread,
+  makeStarterPickCheck,
+  makeThreadMcpProfiles,
+} from "./claudeMcpProfile.ts";
+import { remoteStarterPick } from "./delegateMcpProfile.ts";
 import { readForkFeatures } from "./forkFeatures.ts";
-import { MCP_PROFILE_REMOTE_DRIVERS, carryMcpProfile, isEveryMcpTool } from "./mcpProfile.ts";
+import {
+  MCP_PROFILE_REMOTE_DRIVERS,
+  type McpProfileCarried,
+  carryMcpProfile,
+  isEveryMcpTool,
+} from "./mcpProfile.ts";
+import { REMOTE_KEY_PREFIX, makeStarterPickStore } from "./starterMcpProfiles.ts";
 
 /** `orchestrator_capabilities` there, as peer/RemoteDelegation.ts describes it: its providers. */
 const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
@@ -40,6 +54,8 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
   links: Pick<PeerLinks.PeerLinks["Service"], "resolve">,
 ) {
   const profileFor = yield* makeThreadMcpProfiles;
+  const { check: checkPick } = yield* makeStarterPickCheck();
+  const store = yield* makeStarterPickStore;
   const http = yield* HttpClient.HttpClient;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   return Effect.fn("RemoteMcpProfile.carry")(function* (
@@ -56,23 +72,77 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     },
     /** The provider instance there the launch names: where the task would run. */
     instanceId: ProviderInstanceId,
+    /** The call's input: its `narrowMcpProfile`, a narrower profile for the task. */
+    input: {
+      readonly narrowMcpProfile?: string | undefined;
+      readonly clientRequestId?: string | undefined;
+    },
   ) {
     const { environmentId } = target;
-    const resolved = yield* profileFor(parent).pipe(
-      Effect.mapError(
-        (refusal) =>
-          new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: `This thread's MCP profile cannot be worked out, so it cannot delegate a task to another machine. ${refusal.reason}`,
-          }),
-      ),
+    const unknown = (refusal: { readonly reason: string }) =>
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: `This thread's MCP profile cannot be worked out, so it cannot delegate a task to another machine. ${refusal.reason}`,
+      });
+    // Per clientRequestId the first pick sent stands: a retry naming none carries it again, one
+    // naming another is refused before anything is asked or sent.
+    const key =
+      store !== undefined && input.clientRequestId !== undefined
+        ? `${REMOTE_KEY_PREFIX}${encodeURIComponent(scope.requestNamespace)}:${encodeURIComponent(input.clientRequestId)}`
+        : undefined;
+    const asked = input.narrowMcpProfile?.trim() ?? "";
+    const pick = key === undefined ? asked : yield* remoteStarterPick.resolve(store!, key, asked);
+    const recorded = Effect.suspend(() =>
+      key === undefined
+        ? Effect.void
+        : Effect.flatMap(DateTime.now, (now) =>
+            remoteStarterPick.record(store!, key, pick, {
+              parentThreadId: parent.id,
+              recordedAt: DateTime.formatIso(now),
+            }),
+          ),
     );
-    const mcpProfile = carryMcpProfile(resolved);
+    let mcpProfile: McpProfileCarried;
+    /** The parent is the assistant's or a thread it started: carried as `assistant` either way. */
+    let assistantLineage: boolean;
+    if (pick === "") {
+      const resolved = yield* profileFor(parent).pipe(Effect.mapError(unknown));
+      mcpProfile = carryMcpProfile(resolved);
+      assistantLineage = resolved.assistantLineage;
+    } else {
+      // The pick, within the parent's profile, is what is sent: the machine there cuts the task to
+      // it, never to the parent's wider one. Checked before anything is asked or sent.
+      const checked = yield* checkPick(parent, pick, false).pipe(Effect.mapError(unknown));
+      const picked = checked.pick;
+      if (!picked.ok) {
+        return yield* new OrchestratorMcpFailure(
+          picked.problem === "wider"
+            ? {
+                code: "capability_denied",
+                message: `This thread's MCP profile is "${checked.base.name}", and narrowMcpProfile "${pick}" keeps ${picked.parts} that one does not, so the task was not sent: a pick may only take tools away. Pick a profile within "${checked.base.name}", or omit narrowMcpProfile.`,
+              }
+            : {
+                code: "invalid_request",
+                message: `${picked.message} So narrowMcpProfile "${pick}" cannot be given to the task and it was not sent: name a profile from Settings here, or omit narrowMcpProfile.`,
+              },
+        );
+      }
+      // The assistant's lineage is carried by the name `assistant` (carryMcpProfile), so the machine
+      // there still gives the task the owner's rule; the pick's set is what is sent.
+      assistantLineage = checked.base.assistantLineage;
+      mcpProfile = {
+        name: assistantLineage ? MCP_PROFILE_ASSISTANT : picked.name,
+        ...picked.profile,
+      };
+    }
     // `all` takes nothing away there, so an older machine, which gives the task its own profile
     // for its role as before, widens nothing; it is not asked. Unless the thread is the assistant's
     // (carried as `assistant`): there it must still get the owner's rule, which only a machine that
     // applies a carried profile, and only on Claude, gives it.
-    if (isEveryMcpTool(resolved.profile) && !resolved.assistantLineage) return { mcpProfile };
+    if (isEveryMcpTool(mcpProfile) && !assistantLineage) {
+      yield* recorded;
+      return { mcpProfile };
+    }
     const peer = yield* links
       .resolve(environmentId)
       .pipe(
@@ -97,13 +167,13 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     if (features.mcpProfileCarry === false) {
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
-        message: `${peer.link.label} does not take a task that carries a narrower MCP profile now (its mcpCarriedProfiles is "refuse", or its settings cannot be read), so the task was not sent: this thread's profile is "${mcpProfile.name}". Delegate the task on this machine, or have the owner set mcpCarriedProfiles to "apply" on ${peer.link.label}.`,
+        message: `${peer.link.label} does not take a task that carries a narrower MCP profile now (its mcpCarriedProfiles is "refuse", or its settings cannot be read), so the task was not sent: ${pick === "" ? "this thread's profile" : "the task's picked profile"} is "${mcpProfile.name}". Delegate the task on this machine, or have the owner set mcpCarriedProfiles to "apply" on ${peer.link.label}.`,
       });
     }
     if (features.mcpProfileCarry !== true) {
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
-        message: `${peer.link.label} runs a T3 Code version that does not apply this thread's MCP profile ("${mcpProfile.name}") to a task, so the task was not sent: there it would get every MCP server that machine's own profile allows. Update T3 Code on ${peer.link.label}, or delegate the task on this machine.`,
+        message: `${peer.link.label} runs a T3 Code version that does not apply ${pick === "" ? "this thread's" : "the task's picked"} MCP profile ("${mcpProfile.name}") to a task, so the task was not sent: there it would get every MCP server that machine's own profile allows. Update T3 Code on ${peer.link.label}, or delegate the task on this machine.`,
       });
     }
     // Only Claude applies a profile there. With no instance named, upstream picked one from that
@@ -122,9 +192,11 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
           driverKind === undefined
             ? `${peer.link.label} lists no provider instance ${instanceId}, so it cannot be told whether the task's provider applies`
             : `Provider instance ${instanceId} on ${peer.link.label} uses driver ${driverKind}, which does not apply`
-        } this thread's MCP profile ("${mcpProfile.name}"), so the task was not sent: there it would get every MCP server and T3 tool. Pass a Claude instance there (target.driverKind "claudeAgent"), or delegate the task on this machine.`,
+        } ${pick === "" ? "this thread's" : "the task's picked"} MCP profile ("${mcpProfile.name}"), so the task was not sent: there it would get every MCP server and T3 tool. Pass a Claude instance there (target.driverKind "claudeAgent"), or delegate the task on this machine.`,
       });
     }
+    // Recorded only now, after every check there passed: a refused call leaves nothing.
+    yield* recorded;
     return { mcpProfile };
   });
 });
