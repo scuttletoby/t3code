@@ -3,10 +3,12 @@
  * (Settings: review rules, or the project's own); the T3 tool rule (fork/mcpT3ToolRule.ts) asks this on every
  * `tools/list` and `tools/call`, and `tool_search` keeps it out unless the thread's last check found the rules on.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { effectiveReviewRules, type ThreadId } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -33,7 +35,8 @@ export const makeLensStartOn = Effect.gen(function* () {
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const store = Option.isSome(sql)
     ? yield* ProjectionStore.ProjectionStoreV2.pipe(
-        Effect.provide(ProjectionStore.layer),
+        // Upstream's store layer needs a Digest; this read builds its own store.
+        Effect.provide(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
         Effect.provideService(SqlClient.SqlClient, sql.value),
       )
     : undefined;
