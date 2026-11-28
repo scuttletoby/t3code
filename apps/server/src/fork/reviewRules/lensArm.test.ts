@@ -464,6 +464,31 @@ describe("lens_arm refuses what it cannot arm", () => {
   });
 });
 
+describe("lens_arm refuses a review block the gate's parser refuses (review r2)", () => {
+  it("override_authors as a string, findings missing, bad rounds, a normal rule with no lenses: all refused", () => {
+    const major = [post("code", A, "state: fine\nblocker: none\nmajor: x")];
+    const cases: Array<[string, ReviewBlock, LensStartPost[]]> = [
+      ["override_authors", { ...basic, override_authors: "owner" as unknown as string[] }, major],
+      ["findings", { ...basic, findings: undefined as unknown as boolean }, major],
+      ["rounds", { ...basic, rounds: { ...basic.rounds, max: 2 } }, [post("code", A)]],
+      [
+        "approach_lens",
+        { ...basic, rounds: { ...basic.rounds, approach_lens: "audit" } },
+        [post("code", A)],
+      ],
+      [
+        "no lenses",
+        { ...basic, rules: basic.rules.map((r) => (r.name === "code" ? { ...r, lenses: [] } : r)) },
+        [],
+      ],
+    ];
+    for (const [what, review, posts] of cases) {
+      refusedWith(arm({ posts, base: { review } }), "config", /the gate's parser refuses/u);
+      assert.ok(what);
+    }
+  });
+});
+
 describe("lens_arm answers the state question", () => {
   it("runs again: the same input gives the same plan; stores nothing", () => {
     const q = quick(A, "yes");

@@ -358,8 +358,9 @@ class Rounds(unittest.TestCase):
 # Every section of review.vectors.json, replayed whole: the TypeScript side (apps/server/src/reviewRules) runs the same
 # sections, and each side fails on a section or a vector field it does not run, so neither can skip one quietly.
 SECTIONS = {'about', 'config_path', 'override_prefix', 'globs', 'configs', 'cases', 'findings', 'scans', 'rounds',
-            'reads', 'linear', 'py_unicode', 'unicode', 'written'}
-FIELDS = {'written': {'name', 'lens', 'reviewer', 'head', 'body', 'comment', 'refused', 'expect'},
+            'reads', 'linear', 'py_unicode', 'unicode', 'written', 'review_configs'}
+FIELDS = {'review_configs': {'name', 'review', 'refused'},
+          'written': {'name', 'lens', 'reviewer', 'head', 'body', 'comment', 'refused', 'expect'},
           'linear': {'name', 'fn', 'parts', 'expect', 'ms'},
           'unicode': {'name', 'body', 'findings', 'section', 'unassigned', 'refused'},
           'reads': {'name', 'posts', 'head', 'same', 'override_authors', 'required', 'expect', 'override_prefix'},
@@ -509,6 +510,17 @@ class SharedVectors(unittest.TestCase):
         for v in VECTORS['scans']:
             with self.subTest(v['name']):
                 self.assertEqual(scan(v['posts']), (v['history'], v['entries'], v.get('not_lens', [])))
+
+    def test_every_review_configs_vector(self):   # T3's lens_arm refuses exactly the blocks this parser refuses
+        self.assertGreaterEqual(len(VECTORS['review_configs']), 30)
+        for v in VECTORS['review_configs']:
+            with self.subTest(v['name']):
+                try:
+                    rc.parse_review(v['review'])
+                    refused = False
+                except rc.ConfigError:
+                    refused = True
+                self.assertEqual(refused, v['refused'])
 
     def test_every_reads_vector(self):   # lens_start's copy of lens_reads, review_rounds' UNREAD and verdict
         self.assertGreaterEqual(len(VECTORS['reads']), 10)

@@ -57,6 +57,8 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   linear: ["name", "fn", "parts", "expect", "ms"],
   py_unicode: null,
   unicode: ["name", "body", "findings", "section", "unassigned", "refused"],
+  // Run by reviewConfig.test.ts: the port of review_config.parse_review's refusals.
+  review_configs: ["name", "review", "refused"],
   // Run by lensStart.test.ts: lens_start's copy of lens_reads, review_rounds and verdict.
   reads: [
     "name",
