@@ -1711,7 +1711,7 @@ const withScheduleTaskHandler = <A, E, R>(
   Effect.scoped(
     Effect.gen(function* () {
       const dependencies = Layer.mergeAll(
-        ProjectionStore.layer,
+        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
         serviceDependencies(NARROWED, world),
         threadManagement(world),
         Layer.succeed(McpInvocationContext.McpInvocationContext, scopeOf(CALLER)),

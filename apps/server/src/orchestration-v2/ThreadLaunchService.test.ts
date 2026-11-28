@@ -1243,7 +1243,7 @@ it.effect("keeps a preparation held when the server stops, and the next server p
         Layer.mergeAll(
           CommandReceiptStore.layer,
           IdAllocator.layer,
-          ProjectionStore.layer,
+          ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
           NodeServices.layer,
         ),
       ),
