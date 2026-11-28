@@ -105,6 +105,12 @@ export interface LensArmInput {
   readonly repo: string;
   /** The config's `override.prefix`: T3's override is `<prefix> <head>: <why>`. */
   readonly overridePrefix: string;
+  /**
+   * The GitHub login T3 posts its override as; null: not known. An override by this login is never a person's here,
+   * even when `review.override_authors` lists it (T3 may post as the owner's own login), so T3's own override
+   * never clears a finding, the cap or the approach lens. A person's override from that same login is not told apart.
+   */
+  readonly poster: string | null;
   /** The call: the pull request, the head the caller expects, and why an override may vouch for it. */
   readonly pr: { readonly number: number; readonly head?: string; readonly why?: string };
   /** What the caller read of it; undefined: GitHub does not know it. */
@@ -329,8 +335,26 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
         "around it, so the gate refuses the config",
     );
   }
-  const pull = input.pull;
-  if (pull === undefined) return refuse("noPull", `${input.repo} has no pull request #${pr}`);
+  const poster = input.poster;
+  if (poster === null || !LOGIN.test(poster)) {
+    return refuse(
+      "base",
+      `the login T3 posts its override as (${JSON.stringify(poster)}) is not known, so T3 cannot tell its own ` +
+        "override from a person's: nothing is armed",
+    );
+  }
+  const read = input.pull;
+  if (read === undefined) return refuse("noPull", `${input.repo} has no pull request #${pr}`);
+  // T3's own overrides lose their author: none is a person's (see `poster`).
+  const ours = poster.toLowerCase();
+  const pull: LensArmPullRequest = {
+    ...read,
+    posts: read.posts.map((post) => {
+      if (post.author?.toLowerCase() !== ours) return post;
+      const { author: _author, ...rest } = post;
+      return rest;
+    }),
+  };
   const head = pull.head.toLowerCase();
   if (pull.state !== "open")
     return refuse("notOpen", `it is ${pull.state}: only an open one is armed`);
@@ -489,7 +513,19 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       head,
       input.overridePrefix,
     );
-    if (after.passes) return arm(override, after.rounds, []);
+    if (after.passes) {
+      const listed = (block.override_authors ?? []).some((login) => login.toLowerCase() === ours);
+      return arm(
+        override,
+        after.rounds,
+        listed
+          ? [
+              `T3 posts this override as ${poster}, which review.override_authors lists, so the gate counts it as ` +
+                "a person's; lens_arm checked the head as if it were not",
+            ]
+          : [],
+      );
+    }
     const left = [...after.rounds.problems];
     if (after.unread.length > 0) {
       left.unshift(

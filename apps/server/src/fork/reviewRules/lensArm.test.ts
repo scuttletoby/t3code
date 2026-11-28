@@ -35,6 +35,8 @@ const REPO = "owner/repo";
 const [A, B, C] = ["a", "b", "c"].map((x) => x.repeat(40)) as [string, string, string];
 const URL_OF = (id: number) => `https://github.com/${REPO}/pull/7#issuecomment-${id}`;
 const CLEAN = "state: fine\nblocker: none\nmajor: none";
+/** The login T3 posts its override as. */
+const POSTER = "agent-login";
 
 let next = 1;
 /** A lens comment at `sha`, posted after the ones before it, with its own comment URL. */
@@ -86,13 +88,14 @@ function arm(
     head?: string;
     pull?: Partial<LensArmPullRequest> | null;
     base?: Partial<LensArmBase> | null;
-  } & Partial<Pick<LensArmInput, "rules" | "repo" | "overridePrefix">> = {},
+  } & Partial<Pick<LensArmInput, "rules" | "repo" | "overridePrefix" | "poster">> = {},
 ): LensArmPlan {
   const { posts = [], why, head, pull, base: b, ...rest } = over;
   return planLensArm({
     rules: ON,
     repo: REPO,
     overridePrefix: PREFIX,
+    poster: POSTER,
     pr: {
       number: 7,
       ...(head === undefined ? {} : { head }),
@@ -459,10 +462,38 @@ describe("lens_arm answers the state question", () => {
       where: URL_OF(next++),
       when: "2026-11-28T12:00:00Z",
       override: A,
+      author: POSTER,
     };
     const again = arm({ posts: [...posts, posted], why: "names only" });
     assert.strictEqual(again.kind, "arm");
     if (again.kind === "arm") assert.strictEqual(again.override, null);
+  });
+
+  it("T3's own posted override is never a person's, even when its login is in override_authors (until #916)", () => {
+    const review = { ...basic, override_authors: ["Owner"] };
+    const major = post("code", A, "state: fine\nblocker: none\nmajor: x");
+    const t3s = personOverride(A, "owner");
+    refusedWith(
+      arm({ posts: [major, t3s], poster: "OWNER", base: { review } }),
+      "findings",
+      /reported a major/u,
+    );
+    // The same override from a login T3 does not post as is a person's.
+    assert.strictEqual(arm({ posts: [major, t3s], poster: POSTER, base: { review } }).kind, "arm");
+    // Armed with an override posted as a listed login: the plan says the gate will count it as a person's.
+    const plan = arm({
+      posts: [post("code", B)],
+      why: "names only",
+      poster: "owner",
+      base: { review },
+    });
+    assert.strictEqual(plan.kind, "arm");
+    if (plan.kind === "arm") assert.match(plan.notes.join(" "), /counts it as a person's/u);
+  });
+
+  it("a poster that is no GitHub login is refused: T3 cannot tell its own override from a person's", () => {
+    refusedWith(arm({ poster: null }), "base", /login T3 posts/u);
+    refusedWith(arm({ poster: "not a login" }), "base", /login T3 posts/u);
   });
 
   it("a push after the override (a new head): refused until the new head is read or vouched for", () => {
