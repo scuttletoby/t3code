@@ -5,6 +5,7 @@
  */
 import { expect, it } from "@effect/vitest";
 import {
+  CALM_HOST_PRESSURE,
   ENVIRONMENT_FILE_LINK_AGENT_HINT,
   EnvironmentId,
   ProviderInstanceId,
@@ -113,11 +114,6 @@ const layerWorld = (world: World) =>
           ? settingsGoneAfterFirstRead()
           : Effect.succeed(world.settings ?? SLOTS_ON),
     }),
-    world.host === "missing"
-      ? Layer.empty
-      : Layer.mock(HostResources.HostResources)({
-          read: world.host === "hangs" ? Effect.never : Effect.succeed(host),
-        }),
     world.usage === "missing"
       ? Layer.empty
       : Layer.mock(SlotGate.SlotGate)({ usage: world.usage ?? Effect.succeed(usageOf(1)) }),
@@ -126,6 +122,26 @@ const layerWorld = (world: World) =>
       : Layer.mock(FactsCommands)({
           run: world.facts ?? (() => Effect.die("factsCommand runs only when one is set")),
         }),
+  );
+
+/**
+ * The host sampler. Upstream's handler needs one and reads it itself (its `machine` field), so a
+ * world with no sampler or a hanging one is read through the fork's facts alone (`readFactsAlone`).
+ */
+const layerHost = (world: World) =>
+  Layer.mock(HostResources.HostResources)({
+    read: world.host === "hangs" ? Effect.never : Effect.succeed(host),
+    readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+  });
+
+/** The fork's own facts, as the handler spreads them into its answer. */
+const readFactsAlone = (world: World) =>
+  EnvironmentFacts.read.pipe(
+    Effect.provide(
+      world.host === "missing"
+        ? layerWorld(world)
+        : Layer.merge(layerWorld(world), layerHost(world)),
+    ),
   );
 
 /** Calls the tool as the MCP server does: the handler's result, then its JSON encoding. */
@@ -145,7 +161,7 @@ const readFacts = (world: World) =>
   }).pipe(
     Effect.provide(
       McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
-        Layer.provideMerge(layerWorld(world)),
+        Layer.provideMerge(Layer.merge(layerWorld(world), layerHost(world))),
       ),
     ),
   );
@@ -267,7 +283,7 @@ it.effect("a full machine, or one below its memory floor, is not available", () 
 
 it.effect("no host sampler leaves hostResources out; placement still comes", () =>
   Effect.gen(function* () {
-    const result = yield* readFacts({ host: "missing" });
+    const result = yield* readFactsAlone({ host: "missing" });
     expect(result).not.toHaveProperty("hostResources");
     expect(result.placement).toMatchObject({ available: true, slotsFree: 2 });
   }),
@@ -275,7 +291,7 @@ it.effect("no host sampler leaves hostResources out; placement still comes", () 
 
 it.effect("a host read that hangs is given up at its own limit; placement still comes", () =>
   Effect.gen(function* () {
-    const fiber = yield* readFacts({ host: "hangs" }).pipe(Effect.forkChild);
+    const fiber = yield* readFactsAlone({ host: "hangs" }).pipe(Effect.forkChild);
     yield* TestClock.adjust(EnvironmentFacts.HOST_READ_TIMEOUT);
     const result = yield* Fiber.join(fiber);
     expect(result).not.toHaveProperty("hostResources");

@@ -308,6 +308,8 @@ it.effect("a preferences update never writes waitFor, waitChecks or agentSlots",
         updateSettings: (patch) =>
           Effect.sync(() => void patches.push(patch)).pipe(Effect.as(DEFAULT_SERVER_SETTINGS)),
       }),
+      // Every environment tool now names the host sampler; a preferences update never reads it.
+      Layer.mock(HostResources.HostResources)({}),
     );
     yield* Effect.gen(function* () {
       const toolkit = yield* EnvironmentToolkit;
