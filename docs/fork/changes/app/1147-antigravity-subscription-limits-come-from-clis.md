@@ -1,5 +1,5 @@
-- Change: Antigravity subscription limits come from the CLI's own `/usage` report, run with the instance's environment at most every 10 minutes and on a refresh (opening the Usage tab), never two at once and stopped after 30 seconds; the last reading keeps its time, and a failed run adds a short reason.
-- Why: Upstream stopped reading Google's internal quota API, which can get an account flagged; the CLI's own command calls no Google API from T3 and handles no token.
-- Setting: none
-- Default: always, for Google account instances
+- Change: Antigravity subscription limits come from the CLI's own `/usage` report, run with the instance's own sign-in (a copy in a throwaway home, so the real `~/.gemini` and the instance's sign-in file are never touched) at most every 10 minutes while background usage reads may run (the headless usage interval on, the host not locked, on battery or in low power), and a minute after the last run on a refresh (opening the Usage tab) or a turn that hit a usage limit; never two at once, stopped after 30 seconds. The last reading keeps its time, a failed run adds a short reason, a sign-out drops the reading, and a CLI that answers with a model turn is not asked again until its version changes, also after a restart. A CLI T3 did not install uses the version its chat handshake reported.
+- Why: Upstream stopped reading Google's internal quota API, which can get an account flagged; the CLI's own command calls no Google API from T3, and T3 copies the sign-in file without reading it.
+- Setting: `server.antigravityUsageLimits`
+- Default: on, for Google account instances
 - PR: [#1147](https://github.com/scuttletoby/t3code/pull/1147), [#1149](https://github.com/scuttletoby/t3code/pull/1149)

@@ -74,5 +74,11 @@ describe("Antigravity /usage report", () => {
     expect(versionIssue("1.5.9")).toBe(MESSAGES.tooOld("1.5.9"));
     expect(versionIssue("1.1.11")).toBe(MESSAGES.tooOld("1.1.11"));
     expect(versionIssue(null)).toBe(MESSAGES.noVersion);
+    // The probe says "unknown" for a CLI T3 did not install; a partial version cannot be compared.
+    expect(versionIssue("unknown")).toBe(MESSAGES.noVersion);
+    expect(versionIssue("1.10")).toBe(MESSAGES.noVersion);
+    expect(versionIssue("")).toBe(MESSAGES.noVersion);
+    expect(versionIssue(" 1.5.18 ")).toBeNull();
+    expect(versionIssue("1.6.0-beta.1")).toBeNull();
   });
 });

@@ -1,6 +1,7 @@
 /**
  * Fork: reads the Antigravity CLI's own `/usage` report (`antigravity -p /usage --output-format
- * json`). It is the CLI's supported command, so T3 calls no Google API and reads no token.
+ * json`). It is the CLI's supported command, so T3 calls no Google API and reads no token (it
+ * only copies the instance's sign-in file for the run, see antigravityLimits.ts).
  */
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -61,16 +62,27 @@ export const MESSAGES = {
   signedOut: "Antigravity says it is not signed in. Sign in again to see limits.",
   spentTurn: "This Antigravity CLI answers /usage with a model turn, so T3 stopped asking it.",
   timedOut: "Antigravity's /usage report took longer than 30 seconds. Refresh limits to retry.",
-  noVersion: "T3 could not read the Antigravity CLI version, so it does not ask it for limits.",
+  noVersion:
+    "T3 does not know this Antigravity CLI's version yet, so it does not ask it for limits. Start a chat with this instance once.",
+  noSignIn: "T3 could not find this instance's Antigravity sign-in. Sign in again to see limits.",
   tooOld: (version: string) =>
     `Antigravity CLI ${version} is older than ${MINIMUM_USAGE_CLI_VERSION}; update it to see limits.`,
 } as const;
 
+const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]*)?$/;
+
+/** A version T3 can compare, or undefined: null, empty, the probe's "unknown" or a partial one. */
+export function knownVersion(version: string | null | undefined): string | undefined {
+  const trimmed = version?.trim();
+  return trimmed && RELEASE_VERSION.test(trimmed) ? trimmed : undefined;
+}
+
 /** null when the CLI may report usage; otherwise why not. */
 export function versionIssue(version: string | null | undefined): string | null {
-  if (!version) return MESSAGES.noVersion;
-  return compareSemverVersions(version, MINIMUM_USAGE_CLI_VERSION) < 0
-    ? MESSAGES.tooOld(version)
+  const known = knownVersion(version);
+  if (known === undefined) return MESSAGES.noVersion;
+  return compareSemverVersions(known, MINIMUM_USAGE_CLI_VERSION) < 0
+    ? MESSAGES.tooOld(known)
     : null;
 }
 
