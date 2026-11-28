@@ -280,6 +280,27 @@ describe("lens_arm reads a quick check the why cites (owner's rule, #888)", () =
     );
   });
 
+  it("a quick check of this head saying `nit-only: no` is refused when the why does not cite it (review r1)", () => {
+    const posts = [post("code", B), quick(A, "no")];
+    refusedWith(arm({ posts, why: "typo fix after the code lens" }), "quickCheck", /nit-only: no/u);
+    refusedWith(arm({ posts, why: "quick check says nit-only" }), "quickCheck", /nit-only: no/u);
+  });
+
+  it("any lens reading this head whose newest report says `nit-only: no` is refused, with or without a why", () => {
+    const posts = [post("code", A, `nit-only: no\n${CLEAN}`)];
+    refusedWith(arm({ posts }), "quickCheck", /nit-only: no/u);
+    refusedWith(
+      arm({ posts: [post("code", B), post("quick-check", A)], why: "x" }),
+      "quickCheck",
+      /no `nit-only:` line/u,
+    );
+  });
+
+  it("an older head's `nit-only: no` is no read of this head: it does not block an override", () => {
+    const plan = arm({ posts: [quick(B, "no"), post("code", B)], why: "names only" });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+  });
+
   it("a cited lens report that is no quick check is only cited", () => {
     const r = post("code", B);
     const plan = arm({ posts: [r], why: `round 1 ${idOf(r)}, test names only since` });

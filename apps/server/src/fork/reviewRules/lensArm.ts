@@ -185,6 +185,9 @@ export function nitOnlyValues(body: string): string[] {
   return out;
 }
 
+/** A `nit-only:` value that lets the head through. */
+const isYes = (value: string) => /^yes\b/u.test(value);
+
 /** Why a cited quick check does not let `head` through, or null when it does. */
 function quickCheckProblem(
   post: LensStartPost,
@@ -206,7 +209,7 @@ function quickCheckProblem(
   }
   const said = nitOnlyValues(post.body);
   if (said.length === 0) return `the quick check ${where} has no \`nit-only:\` line`;
-  const no = said.find((value) => !/^yes\b/u.test(value));
+  const no = said.find((value) => !isYes(value));
   if (no !== undefined) {
     return `the quick check ${where} says \`nit-only: ${no}\`, so the fix is not nit-only: it goes to the next lens round, not to an override`;
   }
@@ -387,6 +390,26 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
         key === null ? undefined : entries.get(key)?.at,
       );
       if (problem !== null) return refuse("quickCheck", problem);
+    }
+    // The newest report of every lens that reads this head: a `nit-only:` line other than yes (or a quick check
+    // with none) refuses, cited or not, so a `why` that does not name it cannot arm past it.
+    const sameChange = pull.sameChange ?? (() => false);
+    for (const [key, { at, sha, body }] of entries) {
+      if (sha === null || !SHA.test(sha) || (sha !== head && !sameChange(sha))) continue;
+      const said = nitOnlyValues(body);
+      const where = pull.posts[at[1]]!.where;
+      if (said.length === 0) {
+        if (key !== QUICK_CHECK) continue;
+        return refuse("quickCheck", `the quick check ${where} has no \`nit-only:\` line`);
+      }
+      const no = said.find((value) => !isYes(value));
+      if (no !== undefined) {
+        return refuse(
+          "quickCheck",
+          `the newest ${key} report ${where} of this head says \`nit-only: ${no}\`, so the fix is not ` +
+            "nit-only: it goes to the next lens round, not to an override",
+        );
+      }
     }
     const now = judge(block, plan, named, pull.posts, pull, head, input.overridePrefix);
     const arm = (override: string | null, rounds: Rounds, notes: string[]): LensArmPlan => ({
