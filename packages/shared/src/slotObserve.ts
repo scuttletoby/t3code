@@ -314,7 +314,7 @@ export function recordAgentPeak(peaks: AgentPeaks, kind: string, peakMb: number)
 }
 
 /** The version of the agent peaks file; a file with any other version is read as no runs. */
-export const AGENT_PEAKS_FILE_VERSION = 1;
+const AGENT_PEAKS_FILE_VERSION = 1;
 
 /** The text of the agent peaks file for `peaks` (the server writes it after every learned run). */
 export function encodeAgentPeaks(peaks: AgentPeaks): string {
