@@ -42,6 +42,7 @@ const base = (overrides: Partial<ChildPromptAnswerInput> = {}): ChildPromptAnswe
   target: { environmentId: null, threadId: local },
   requestId,
   request: pending("command"),
+  approval: {},
   answer: { type: "decision", decision: "accept" },
   ...overrides,
 });
@@ -184,6 +185,19 @@ describe("planChildPromptAnswer", () => {
           "ownerOnly",
         );
       }
+    }
+  });
+
+  it("is an approval whose own item was not read refused, for every decision (fails closed)?", () => {
+    for (const decision of ["accept", "decline", "cancel"] as const) {
+      assert.strictEqual(
+        refusal(
+          planChildPromptAnswer(
+            base({ approval: undefined, answer: { type: "decision", decision } }),
+          ),
+        ),
+        "unread",
+      );
     }
   });
 

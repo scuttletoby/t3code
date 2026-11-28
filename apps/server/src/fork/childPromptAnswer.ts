@@ -37,11 +37,13 @@ export interface ChildPromptAnswerInput {
         "id" | "kind" | "status" | "responseCapability" | "decision"
       >
     | undefined;
-  /** An approval's own fields from its `approval_request` item, when the item was read. */
-  readonly approval?: {
-    readonly fullAccessOverride?: ProviderApprovalFullAccessOverride | undefined;
-    readonly options?: ReadonlyArray<Pick<ProviderApprovalOption, "decision">> | undefined;
-  };
+  /** An approval's own fields from its `approval_request` item; undefined when it was not read. */
+  readonly approval:
+    | {
+        readonly fullAccessOverride?: ProviderApprovalFullAccessOverride | undefined;
+        readonly options?: ReadonlyArray<Pick<ProviderApprovalOption, "decision">> | undefined;
+      }
+    | undefined;
   readonly answer:
     | { readonly type: "decision"; readonly decision: ProviderApprovalDecision }
     | { readonly type: "answers"; readonly answers: ProviderUserInputAnswers };
@@ -58,6 +60,8 @@ export type ChildPromptAnswerRefusal =
   | "notResumable"
   /** A person answers it: an approval the owner's rules keep, an MCP input request, a sign-in. */
   | "ownerOnly"
+  /** An approval whose own item was not read, so its owner-only marks are unknown. */
+  | "unread"
   /** A kind of request no answer here is for. */
   | "notAnswerable"
   /** A decision for a question, answers for an approval, or empty answers. */
@@ -175,7 +179,10 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
   if (!APPROVAL_KINDS.has(request.kind)) {
     return refused("notAnswerable", `A ${request.kind} request is not answered here.`);
   }
-  if (input.approval?.fullAccessOverride !== undefined) {
+  if (input.approval === undefined) {
+    return refused("unread", "This approval's details could not be read; the owner answers.");
+  }
+  if (input.approval.fullAccessOverride !== undefined) {
     return refused(
       "ownerOnly",
       input.approval.fullAccessOverride === "ask_rule"
@@ -192,7 +199,7 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
       `${answer.decision} lasts past this request; only the owner gives it.`,
     );
   }
-  const options = input.approval?.options;
+  const options = input.approval.options;
   if (options !== undefined && !options.some((option) => option.decision === answer.decision)) {
     return refused("notOffered", `This approval does not offer ${answer.decision}.`);
   }
