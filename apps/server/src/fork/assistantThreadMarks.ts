@@ -26,7 +26,7 @@ export type AssistantThreadMarksRead =
 const NO_MARKS: AssistantThreadMarksRead = { ok: true, threads: new Set() };
 
 /** The file's text as marks, or what is wrong with it. */
-export const decodeAssistantThreadMarks = (text: string): AssistantThreadMarksRead => {
+const decodeAssistantThreadMarks = (text: string): AssistantThreadMarksRead => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
