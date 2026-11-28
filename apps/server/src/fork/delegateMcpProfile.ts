@@ -49,7 +49,7 @@ const named = (pick: string) =>
   pick === "" ? "no narrowMcpProfile" : `narrowMcpProfile "${pick}"`;
 
 /** The refusal of an accepted retry whose pick differs from the first call's. */
-export const acceptedRetryRefusal = (first: string, pick: string, what: string) =>
+const acceptedRetryRefusal = (first: string, pick: string, what: string) =>
   failure(
     "invalid_request",
     `This call retries a delegate_task already accepted (the same clientRequestId), whose ${what} started with ${named(first)}, so it cannot be given ${named(pick)}: a running sub-agent's MCP profile does not change. Retry with ${named(first)}, or use a new clientRequestId for a new sub-agent.`,
@@ -128,7 +128,7 @@ export const bindStarterPick = Effect.fnUntraced(function* (
  * Drops one share of a claim. The last one removes a record it wrote when nothing was made
  * (`accepted` reads false): a refusal or a stop before the dispatch leaves no pick behind.
  */
-export const releaseStarterPick = (
+const releaseStarterPick = (
   store: StarterPickStore,
   key: string,
   accepted: Effect.Effect<boolean>,
