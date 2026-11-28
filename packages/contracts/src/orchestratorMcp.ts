@@ -200,6 +200,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  ...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
