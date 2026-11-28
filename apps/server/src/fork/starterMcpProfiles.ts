@@ -13,6 +13,9 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 
+/** Keys of tasks sent to another machine (by clientRequestId), beside the children's thread ids. */
+export const REMOTE_KEY_PREFIX = "remote-delegate:";
+
 /** The record's file name, in the server's state folder. */
 export const STARTER_MCP_PROFILES_FILE = "starter-mcp-profiles.json";
 
@@ -63,7 +66,12 @@ function decodeStarterPicks(text: string): StarterPicks {
     if (unknown.length > 0) {
       return bad(`its entry has fields this version does not know (${unknown.join(", ")})`);
     }
-    if (typeof entry.profile !== "string" || entry.profile.trim() === "") {
+    // A task for another machine records "" for one sent with no pick; a child here never does.
+    const noPick = threadId.startsWith(REMOTE_KEY_PREFIX) ? "" : undefined;
+    if (
+      typeof entry.profile !== "string" ||
+      (entry.profile.trim() === "" && noPick === undefined)
+    ) {
       return bad("it names no profile");
     }
     if (typeof entry.parentThreadId !== "string") return bad("it has no parentThreadId");

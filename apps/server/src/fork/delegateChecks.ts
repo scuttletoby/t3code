@@ -312,9 +312,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const usagePacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const slotGate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const launchMcpProfile = yield* LaunchMcpProfile.makeLaunchMcpProfileCheck;
-  const delegateMcpProfile = yield* DelegateMcpProfile.makeDelegateMcpProfile({
-    hasReceipt: (commandId) => threadManagement.hasReceipt(commandId),
-  });
+  const delegateMcpProfile = yield* DelegateMcpProfile.makeDelegateMcpProfile();
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();

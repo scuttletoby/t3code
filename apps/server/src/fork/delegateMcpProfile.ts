@@ -8,8 +8,11 @@ import { type CommandId, OrchestratorMcpFailure, type ThreadId } from "@t3tools/
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import { type FindThread, type LineageThread, makeStarterPickCheck } from "./claudeMcpProfile.ts";
 import {
   type StarterPickRecord,
@@ -56,20 +59,17 @@ const acceptedRetryRefusal = (first: string, pick: string, what: string) =>
   );
 
 /**
- * Binds `pick` (`""`: none) to `key` under the store's lock, for a call not accepted yet: a call in
- * flight on the same key must name the same pick; a record left by a call that made nothing is
- * replaced (or dropped for no pick). `accepted`: the child or task was made; it keeps its record.
+ * Binds `pick` (`""`: none) to the child `key` under the store's lock. A call in flight on the same
+ * key must name the same pick. A made child (`accepted`) keeps its record; a record no child got is
+ * replaced (or dropped for no pick). `accepted` failing to read refuses: it never means "not made".
  */
-export const bindStarterPick = Effect.fnUntraced(function* (
+const bindStarterPick = Effect.fnUntraced(function* (
   store: StarterPickStore,
   input: {
     readonly key: string;
     readonly pick: string;
-    readonly accepted: Effect.Effect<boolean>;
+    readonly accepted: Effect.Effect<boolean, string>;
     readonly entry: Omit<StarterPickRecord, "profile">;
-    readonly what: string;
-    /** `false`: no claim is kept (a remote task, whose launch has no scope here to release it). */
-    readonly hold?: boolean;
   },
 ) {
   const { key, pick } = input;
@@ -80,58 +80,71 @@ export const bindStarterPick = Effect.fnUntraced(function* (
         if (inFlight.pick !== pick) {
           return yield* failure(
             "invalid_request",
-            `Another delegate_task call with the same clientRequestId is starting this ${input.what} now with ${named(inFlight.pick)}, so this one, with ${named(pick)}, was refused. Retry with ${named(inFlight.pick)}, or use a new clientRequestId for a new sub-agent.`,
+            inFlight.started
+              ? `This sub-agent was just made with ${named(inFlight.pick)} and is still being prepared (its workspace), so this call, with ${named(pick)}, was refused. Retry in a moment with the same clientRequestId (with ${named(inFlight.pick)} or none, which keeps it), or use a new clientRequestId for a new sub-agent.`
+              : `Another delegate_task call with the same clientRequestId is starting this sub-agent now with ${named(inFlight.pick)}, so this one, with ${named(pick)}, was refused. Retry with ${named(inFlight.pick)}, or use a new clientRequestId for a new sub-agent.`,
           );
         }
         inFlight.count += 1;
-        return { claim: inFlight, accepted: false };
+        return inFlight;
       }
-      const accepted = yield* input.accepted;
       const loaded = yield* store.read;
       if (!loaded.ok) {
         // A call with no pick changes nothing here; the child's turns are refused while the
         // record cannot be read anyway.
-        if (pick === "") return { claim: undefined, accepted };
+        if (pick === "") return undefined;
         return yield* failure("invalid_request", unreadableStarterPicks(store.where, loaded.issue));
       }
+      const has = loaded.picks.has(key);
+      // Only a call that would change the record needs to know whether the child was made.
+      if (pick === "" && !has) {
+        const claim = { pick, count: 1, wrote: false, started: false };
+        store.claims.set(key, claim);
+        return claim;
+      }
+      const accepted = yield* input.accepted.pipe(
+        Effect.mapError((issue) =>
+          failure(
+            "invalid_request",
+            `Whether this sub-agent was already made cannot be read (${issue}), so its MCP profile is not changed and nothing was started: retry.`,
+          ),
+        ),
+      );
       const first = loaded.picks.get(key)?.profile ?? "";
       if (accepted) {
         // No pick on a retry keeps the first one; a different one is refused.
-        if (pick === "" || first === pick) return { claim: undefined, accepted };
-        return yield* acceptedRetryRefusal(first, pick, input.what);
+        if (pick === "" || first === pick) return undefined;
+        return yield* acceptedRetryRefusal(first, pick, "sub-agent");
       }
       const wrote = pick !== "";
-      if (wrote || loaded.picks.has(key)) {
-        const picks = new Map(loaded.picks);
-        if (wrote) picks.set(key, { ...input.entry, profile: pick });
-        else picks.delete(key);
-        yield* store
-          .write(picks)
-          .pipe(
-            Effect.mapError((issue) =>
-              failure(
-                "invalid_request",
-                `The ${input.what}'s MCP profile could not be recorded (${store.where}: ${issue}), so nothing was started: retry, ${OMIT}.`,
-              ),
+      const picks = new Map(loaded.picks);
+      if (wrote) picks.set(key, { ...input.entry, profile: pick });
+      else picks.delete(key);
+      yield* store
+        .write(picks)
+        .pipe(
+          Effect.mapError((issue) =>
+            failure(
+              "invalid_request",
+              `The sub-agent's MCP profile could not be recorded (${store.where}: ${issue}), so nothing was started: retry, ${OMIT}.`,
             ),
-          );
-      }
-      if (input.hold === false) return { claim: undefined, accepted };
+          ),
+        );
       const claim = { pick, count: 1, wrote, started: false };
       store.claims.set(key, claim);
-      return { claim, accepted };
+      return claim;
     }),
   );
 });
 
 /**
- * Drops one share of a claim. The last one removes a record it wrote when nothing was made
- * (`accepted` reads false): a refusal or a stop before the dispatch leaves no pick behind.
+ * Drops one share of a claim. The last one removes a record it wrote only when it is known that no
+ * child was made: a failed read keeps it (a record left over only narrows).
  */
 const releaseStarterPick = (
   store: StarterPickStore,
   key: string,
-  accepted: Effect.Effect<boolean>,
+  accepted: Effect.Effect<boolean, string>,
 ) =>
   store.locked(
     Effect.gen(function* () {
@@ -140,7 +153,8 @@ const releaseStarterPick = (
       claim.count -= 1;
       if (claim.count > 0) return;
       store.claims.delete(key);
-      if (!claim.wrote || claim.started || (yield* accepted)) return;
+      if (!claim.wrote || claim.started) return;
+      if (yield* accepted.pipe(Effect.orElseSucceed(() => true))) return;
       const loaded = yield* store.read;
       if (!loaded.ok || loaded.picks.get(key)?.profile !== claim.pick) return;
       const picks = new Map(loaded.picks);
@@ -158,15 +172,93 @@ const releaseStarterPick = (
   );
 
 /**
- * The seat-2 check and claim. `hasReceipt` says whether a command was accepted (the thread
- * service's); `findThread` replaces the thread store (tests).
+ * A task for another machine, per clientRequestId (`key`): the first pick sent stands (`""` for
+ * none). A later call naming another is refused; one naming none carries the first. Recorded under
+ * the lock after the checks there, last before the launch, so a refused call leaves nothing.
  */
-export const makeDelegateMcpProfile = Effect.fnUntraced(function* (options: {
-  readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
-  readonly findThread?: FindThread;
-}) {
-  const { check: checkPick, findThread } = yield* makeStarterPickCheck(options.findThread);
+export const remoteStarterPick = {
+  /** The pick to send: the call's, or the recorded one when it names none; refused if different. */
+  resolve: Effect.fnUntraced(function* (store: StarterPickStore, key: string, pick: string) {
+    const loaded = yield* store.read;
+    if (!loaded.ok) {
+      if (pick === "") return pick;
+      return yield* failure("invalid_request", unreadableStarterPicks(store.where, loaded.issue));
+    }
+    const first = loaded.picks.get(key)?.profile;
+    if (first === undefined || first === pick) return pick;
+    if (pick === "") return first;
+    return yield* acceptedRetryRefusal(first, pick, "task on another machine");
+  }),
+  /** Records the pick sent, unless one is: two calls at once that differ, the second is refused. */
+  record: (
+    store: StarterPickStore,
+    key: string,
+    pick: string,
+    entry: Omit<StarterPickRecord, "profile">,
+  ) =>
+    store.locked(
+      Effect.gen(function* () {
+        const loaded = yield* store.read;
+        if (!loaded.ok) {
+          if (pick === "") return;
+          return yield* failure(
+            "invalid_request",
+            unreadableStarterPicks(store.where, loaded.issue),
+          );
+        }
+        const first = loaded.picks.get(key)?.profile;
+        if (first === pick) return;
+        if (first !== undefined)
+          return yield* acceptedRetryRefusal(first, pick, "task on another machine");
+        const picks = new Map(loaded.picks);
+        picks.set(key, { ...entry, profile: pick });
+        yield* store
+          .write(picks)
+          .pipe(
+            Effect.mapError((issue) =>
+              failure(
+                "invalid_request",
+                `The task's MCP profile could not be recorded (${store.where}: ${issue}), so it was not sent: retry, or omit narrowMcpProfile.`,
+              ),
+            ),
+          );
+      }),
+    ),
+};
+
+/**
+ * The seat-2 check and claim. A child counts as made when the thread store has it or the command
+ * has a receipt; either read failing is an error, never "not made". `findThread` and `receipts`
+ * replace the stores (tests).
+ */
+export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
+  options: {
+    readonly findThread?: FindThread;
+    readonly receipts?: (commandId: CommandId) => Effect.Effect<boolean, string>;
+  } = {},
+) {
+  const {
+    check: checkPick,
+    findThread,
+    threadExists,
+  } = yield* makeStarterPickCheck(options.findThread);
   const store = yield* makeStarterPickStore;
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const receiptStore = Option.isSome(sql)
+    ? yield* CommandReceiptStore.CommandReceiptStoreV2.pipe(
+        Effect.provide(CommandReceiptStore.layer),
+        Effect.provideService(SqlClient.SqlClient, sql.value),
+      )
+    : undefined;
+  const hasReceipt =
+    options.receipts ??
+    ((commandId: CommandId): Effect.Effect<boolean, string> =>
+      receiptStore === undefined
+        ? Effect.fail("this T3 server has no receipt store to read it from")
+        : receiptStore.getByCommandId(commandId).pipe(
+            Effect.map(Option.isSome),
+            Effect.mapError((error) => `its receipt cannot be read (${error.message})`),
+          ));
   const pickOf = (input: DelegateMcpProfileInput) =>
     input.request?.input.narrowMcpProfile?.trim() ?? "";
 
@@ -230,7 +322,9 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (options: {
     const request = input.request;
     if (request === undefined || store === undefined) return Effect.succeed(NO_HOLD);
     const key = IdAllocator.derive.delegatedTaskThread({ commandId: request.commandId });
-    const accepted = options.hasReceipt(request.commandId).pipe(Effect.orElseSucceed(() => false));
+    const accepted: Effect.Effect<boolean, string> = threadExists(key).pipe(
+      Effect.flatMap((made) => (made ? Effect.succeed(true) : hasReceipt(request.commandId))),
+    );
     // Each call drops its share once, from `release` or from its scope, whichever runs first.
     let dropped = false;
     const drop = Effect.suspend(() => {
@@ -246,11 +340,10 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (options: {
           pick: pickOf(input),
           accepted: input.isRetry ? Effect.succeed(true) : accepted,
           entry: { parentThreadId: input.callerThreadId, recordedAt },
-          what: "sub-agent",
         }),
-        ({ claim: held }) => (held === undefined ? Effect.void : drop),
+        (held) => (held === undefined ? Effect.void : drop),
       ).pipe(
-        Effect.map(({ claim: held }) =>
+        Effect.map((held) =>
           held === undefined
             ? NO_HOLD
             : {

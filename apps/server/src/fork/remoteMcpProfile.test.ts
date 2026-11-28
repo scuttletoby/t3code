@@ -181,11 +181,14 @@ const makeHarness = (
   pick?: string,
   /** A state folder here, so a retry's pick is matched against the first call's. */
   remember = false,
+  /** The task's record here fails once (the launch there was accepted: stopped half-way). */
+  recordFailsOnce = false,
 ) =>
   Effect.gen(function* () {
     const launched: Array<Record<string, unknown>> = [];
     /** Command ids this machine's thread service recorded. */
     const receipts = new Set<string>();
+    let recordFails = recordFailsOnce ? 1 : 0;
     /** Each `orchestrator_capabilities` call to the box. */
     let capabilityAsks = 0;
     const capabilitiesAsked = yield* Deferred.make<void>();
@@ -269,7 +272,15 @@ const makeHarness = (
             })) as never,
       hasReceipt: (commandId: string) => Effect.sync(() => receipts.has(commandId)),
       dispatch: (command: { readonly commandId: string }) =>
-        Effect.sync(() => receipts.add(command.commandId)).pipe(
+        (recordFails-- > 0
+          ? (Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "the record failed",
+              }),
+            ) as never)
+          : Effect.sync(() => receipts.add(command.commandId))
+        ).pipe(
           Effect.as({
             storedEvents: [{ event: { type: "subagent.updated", payload: { id: taskId } } }],
           } as never),
@@ -840,6 +851,12 @@ describe("a sub-agent's narrower profile picked by its starter (#875 PR 6)", () 
         yield* harness.delegateWith("review");
         yield* harness.delegateWith(undefined);
         assert.strictEqual(harness.launched.length, 3);
+        // The call naming none sends the first pick again, never the parent's wider profile.
+        assert.deepStrictEqual(harness.carried()[2], {
+          name: "review",
+          servers: ["docs"],
+          t3Tools: ["threads"],
+        });
       }),
     ),
   );
@@ -861,6 +878,60 @@ describe("a sub-agent's narrower profile picked by its starter (#875 PR 6)", () 
         assert.include(JSON.stringify(added), "invalid_request");
         assert.include(JSON.stringify(added), "started with no narrowMcpProfile");
         assert.strictEqual(harness.launched.length, 1);
+      }),
+    ),
+  );
+
+  it.effect("a task stopped half-way keeps its first pick: a retry naming another is refused", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          "review",
+          true,
+          true,
+        );
+        // The launch there is accepted; the record here fails, so there is no receipt here.
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(harness.delegate)));
+        assert.strictEqual(harness.launched.length, 1);
+        const other = yield* Effect.exit(harness.delegateWith("t3-only"));
+        assert.include(JSON.stringify(other), 'started with narrowMcpProfile \\"review\\"');
+        assert.strictEqual(harness.launched.length, 1);
+        // A retry naming none sends the first pick again.
+        yield* harness.delegateWith(undefined);
+        assert.deepStrictEqual(harness.carried()[1], {
+          name: "review",
+          servers: ["docs"],
+          t3Tools: ["threads"],
+        });
+      }),
+    ),
+  );
+
+  it.effect("a call the machine there refuses records no pick", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "refuses",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          "review",
+          true,
+        );
+        const first = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(first), "capability_denied");
+        // Nothing was recorded, so a retry with another pick meets the same refusal there, not a
+        // mismatch with a pick that was never sent.
+        const other = yield* Effect.exit(harness.delegateWith("t3-only"));
+        assert.include(JSON.stringify(other), "capability_denied");
+        assert.notInclude(JSON.stringify(other), "started with");
+        assert.deepStrictEqual(harness.launched, []);
       }),
     ),
   );

@@ -1353,14 +1353,16 @@ so a later change in Settings can never make it wider. The person's pick for the
 while one is starting the child, another that names a different pick (or none, against a pick) is
 refused; once the child is made, a retry keeps the first pick, and one that names a different pick
 is refused. A retry that names none drops a pick a stopped server left for a child it never made.
-A task sent to another machine carries the pick, checked within the parent's profile, instead of
-the parent's; a retry of an accepted one that names a different pick (or adds one) is refused
-there too. Two such remote calls at once are not held apart: the task there keeps the profile of
-the launch it got first, never more than the parent's.
+A child counts as made when the thread store has it or its command has a receipt; when neither
+can be read, the call is refused and the record left as it is (a record only narrows). A task sent
+to another machine carries the pick, checked within the parent's profile, instead of the parent's.
+Per `clientRequestId` the first pick sent there stands, recorded once every check there passed: a
+retry (or a call at the same time) that names another is refused, and one that names none sends the
+first again.
 
 A pick whose profile is later deleted or broken refuses the child's turn; it never falls back to the
-wider default. While the file cannot be read, every `delegate_task` child (and its own sub-agents)
-is refused its turn, and a new pick is refused; deleting the file gives each sub-agent the profile
+wider default. While the file cannot be read (or a server has no state folder to read it from),
+every `delegate_task` child (and its own sub-agents) is refused its turn, and a new pick is refused; deleting the file gives each sub-agent the profile
 it would get without its starter's pick (never more than its parent's). Records stay after their
 thread is gone (a few dozen bytes each). A server downgraded to a version from before this ignores
 the file, so a running child with a pick gets the profile it would get without it, which is still

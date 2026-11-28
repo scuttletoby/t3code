@@ -19,7 +19,11 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
-import { type LineageThread, makeThreadMcpProfilesWith } from "./claudeMcpProfile.ts";
+import {
+  type LineageThread,
+  claudeMcpProfileForThread,
+  makeThreadMcpProfilesWith,
+} from "./claudeMcpProfile.ts";
 import { makeDelegateMcpProfile } from "./delegateMcpProfile.ts";
 import type { McpProfileSet } from "./mcpProfile.ts";
 import { STARTER_MCP_PROFILES_FILE } from "./starterMcpProfiles.ts";
@@ -65,10 +69,15 @@ const harness = Effect.gen(function* () {
     });
   /** Command ids the dispatch accepted (the thread service's receipts). */
   const receipts = new Set<string>();
+  /** `fail`: every receipt read fails; `failAfterCommit`: they fail once the dispatch committed. */
+  const receiptReads = { fail: false, failAfterCommit: false };
   const seat = yield* withSettings(
     makeDelegateMcpProfile({
       findThread,
-      hasReceipt: (commandId) => Effect.sync(() => receipts.has(commandId)),
+      receipts: (commandId) =>
+        receiptReads.fail
+          ? Effect.fail("the receipt store is down")
+          : Effect.sync(() => receipts.has(commandId)),
     }),
   );
   const profileFor = yield* withSettings(makeThreadMcpProfilesWith(findThread));
@@ -91,8 +100,9 @@ const harness = Effect.gen(function* () {
     pick: string | undefined,
     isRetry = false,
     options: {
-      readonly stop?: "slots_full" | "dispatch fails";
+      readonly stop?: "slots_full" | "dispatch fails" | "after commit";
       readonly whileHeld?: Effect.Effect<void>;
+      readonly whileStarted?: Effect.Effect<void>;
     } = {},
   ) =>
     Effect.scoped(
@@ -115,8 +125,17 @@ const harness = Effect.gen(function* () {
           return yield* new OrchestratorMcpFailure({ code: "orchestration_error", message: "no" });
         }
         receipts.add(commandId);
+        if (options.stop === "after commit") {
+          // The dispatch committed, but the call fails before the child shows in the store.
+          if (receiptReads.failAfterCommit) receiptReads.fail = true;
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "late",
+          });
+        }
         dispatched(commandId);
         yield* hold.started;
+        if (options.whileStarted !== undefined) yield* options.whileStarted;
         yield* hold.release;
       }),
     );
@@ -127,7 +146,17 @@ const harness = Effect.gen(function* () {
     const text = yield* fs.readFileString(recordFile);
     return (JSON.parse(text) as { threads: Record<string, { profile: string }> }).threads;
   });
-  return { settings, threads, profileFor, recordFile, dispatched, delegate, receipts, recorded };
+  return {
+    settings,
+    threads,
+    profileFor,
+    recordFile,
+    dispatched,
+    delegate,
+    receipts,
+    receiptReads,
+    recorded,
+  };
 });
 
 const run = <A, E>(
@@ -399,6 +428,130 @@ describe("delegate_task narrowMcpProfile: a starter gives its sub-agent fewer to
         yield* h.delegate("command:padded", "review", true);
         assert.strictEqual((yield* h.profileFor(lineageThread(child, PARENT))).name, "review");
       }),
+    ),
+  );
+
+  it.effect(
+    "a retry that finds its child in the thread store keeps its pick, whatever the receipt says",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          yield* h.delegate("command:made", "review");
+          const child = h.dispatched("command:made");
+          // The retry read no receipt (it is not a retry to the service), but the child is there.
+          h.receipts.delete("command:made");
+          yield* h.delegate("command:made", undefined);
+          const wider = failureOf(yield* Effect.exit(h.delegate("command:made", "docs")));
+          assert.include(wider.message, 'started with narrowMcpProfile \\"review\\"');
+          assert.strictEqual((yield* h.profileFor(lineageThread(child, PARENT))).name, "review");
+        }),
+      ),
+  );
+
+  it.effect("a receipt read that fails refuses the retry; the running child keeps its pick", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        yield* h.delegate("command:unread", "review");
+        const child = childOf("command:unread");
+        // The thread store does not show the child yet, and its receipt cannot be read.
+        h.threads.delete(child);
+        h.receiptReads.fail = true;
+        const none = failureOf(yield* Effect.exit(h.delegate("command:unread", undefined)));
+        assert.strictEqual(none.code, "invalid_request");
+        assert.include(none.message, "cannot be read");
+        const wider = failureOf(yield* Effect.exit(h.delegate("command:unread", "docs")));
+        assert.include(wider.message, "cannot be read");
+        assert.strictEqual((yield* h.recorded)[child]?.profile, "review");
+      }),
+    ),
+  );
+
+  it.effect(
+    "a call that fails after its child was made keeps the pick when nothing proves otherwise",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          // The dispatch commits (a receipt), the call fails before the child is marked started, and
+          // the receipt read then fails: the record stays.
+          h.receiptReads.failAfterCommit = true;
+          const exit = yield* Effect.exit(
+            h.delegate("command:committed", "review", false, { stop: "after commit" }),
+          );
+          assert.isTrue(Exit.isFailure(exit));
+          const child = childOf("command:committed");
+          assert.strictEqual((yield* h.recorded)[child]?.profile, "review");
+          h.receiptReads.fail = false;
+          h.dispatched("command:committed");
+          assert.strictEqual((yield* h.profileFor(lineageThread(child, PARENT))).name, "review");
+        }),
+      ),
+  );
+
+  it.effect("a retry while the child is still being prepared is told so", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const held = yield* Deferred.make<void>();
+        const go = yield* Deferred.make<void>();
+        const first = yield* Effect.forkChild(
+          h.delegate("command:preparing", "review", false, {
+            whileStarted: Effect.andThen(Deferred.succeed(held, undefined), Deferred.await(go)),
+          }),
+        );
+        yield* Deferred.await(held);
+        const early = failureOf(
+          yield* Effect.exit(h.delegate("command:preparing", undefined, true)),
+        );
+        assert.include(early.message, "still being prepared");
+        yield* Deferred.succeed(go, undefined);
+        yield* Fiber.join(first);
+        yield* h.delegate("command:preparing", undefined, true);
+      }),
+    ),
+  );
+
+  it.effect("the plan read reads the pick too", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        yield* h.delegate("command:plan", "review");
+        const child = h.dispatched("command:plan");
+        const plan = yield* claudeMcpProfileForThread(
+          fromFile(h.settings.current),
+          lineageThread(child, PARENT),
+          ["t3-code"],
+          (id) => Effect.succeed(h.threads.get(id) ?? null),
+        );
+        assert.strictEqual(plan.name, "review");
+      }),
+    ),
+  );
+});
+
+describe("starter picks with no state folder (#875 PR 6)", () => {
+  it.effect("a delegated child whose picks cannot be read is refused, never run without them", () =>
+    Effect.gen(function* () {
+      const child = childOf("command:no-folder");
+      const threads = new Map([
+        [PARENT, lineageThread(PARENT, null)],
+        [child, lineageThread(child, PARENT)],
+      ]);
+      const profileFor = yield* makeThreadMcpProfilesWith((id) =>
+        Effect.succeed(threads.get(id) ?? null),
+      );
+      const exit = yield* Effect.exit(profileFor(lineageThread(child, PARENT)));
+      assert.include(JSON.stringify(exit), "no state folder");
+      // A thread that is no delegated child reads none, so it runs.
+      assert.strictEqual((yield* profileFor(lineageThread(PARENT, null))).name, "all");
+    }).pipe(
+      Effect.provide(
+        ServerSettingsService.ServerSettingsService.layerTest().pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
     ),
   );
 });
