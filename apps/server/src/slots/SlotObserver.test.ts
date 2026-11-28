@@ -1385,6 +1385,53 @@ describe("SlotGate enforce mode (the default)", () => {
       }),
   );
 
+  /**
+   * One light child runs with its own scope at `mb` (read by an ask beside it), then ends; the next
+   * light start beside two running agents. Margin 2458 MB; the two owe 768 MB: 574 MB free.
+   */
+  const afterOneRun = (mb: number) =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      return yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          const gate = yield* SlotGate.SlotGate;
+          yield* warmUp;
+          const allowed = yield* ask(LIGHT_KIND);
+          assert.strictEqual(allowed.type, "allow");
+          const token = allowed.type === "allow" ? allowed.token : null;
+          yield* gate.started(token, ThreadId.make("l1"));
+          yield* gate.release(token);
+          world.threads.push({ id: "l1", unit: "l1.scope" });
+          scopeFiles(world, "l1.scope", mb);
+          // An ask while l1 runs reads its memory (and its start entry ends: l1 shows a run).
+          const beside = yield* ask(LIGHT_KIND);
+          yield* gate.release(beside.type === "allow" ? beside.token : null);
+          world.threads = [...TWO_RUNNING];
+          return [yield* ask(LIGHT_KIND), yield* status] as const;
+        }),
+      );
+    });
+
+  it.effect("a light run that used 1000 MB makes the next light start owe 1152 MB", () =>
+    Effect.gen(function* () {
+      const [next, shown] = yield* afterOneRun(1000);
+      assert.strictEqual(next.type, "refuse");
+      if (next.type === "refuse") assert.include(next.message, "574 MB of memory is free");
+      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", costMb: 1152 });
+    }),
+  );
+
+  it.effect("a light run that stayed small keeps the rule's light cost", () =>
+    Effect.gen(function* () {
+      const [next, shown] = yield* afterOneRun(200);
+      assert.strictEqual(next.type, "allow");
+      assert.deepInclude(shown?.last, { rule: "allow", reason: "fits", costMb: 384 });
+    }),
+  );
+
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
     Effect.gen(function* () {
       // Four agents started as light, with no scopes to read (growth unseen): four writers.
