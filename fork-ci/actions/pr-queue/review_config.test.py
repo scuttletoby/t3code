@@ -306,6 +306,38 @@ class Refusals(unittest.TestCase):
         block['rounds']['max'] = 3
         self.assertIn('rounds.max 3 is below rounds.approach_at 4', refusal(block))
 
+    def test_the_release_notes_say_what_to_upgrade_before_approach_at_null(self):
+        """Does the entry that adds approach_at null name every older reader that refuses it, and what to do first?"""
+        with open(os.path.join(HERE, '..', '..', 'RELEASE-NOTES.md'), encoding='utf-8') as f:
+            notes = f.read()
+        entry = notes.split('### review rounds: `approach_at: null` is no approach lens\n', 1)[1].split('\n### ', 1)[0]
+        upgrade = re.search(r'^\*\*Upgrade:\*\* (.+?)(?:\n\n|\Z)', entry, re.M | re.S)
+        self.assertTrue(upgrade, 'the entry has no **Upgrade:** line')
+        for reader in ('`ci/v36` and older', '`fork-kit/review`', 'T3 server', '`lens_start`'):
+            self.assertIn(reader, ' '.join(upgrade.group(1).split()))
+
+    def test_rounds_approach_at_null_is_no_approach_lens(self):
+        """Can a config say "no approach lens, ever", and does only an explicit null say it?"""
+        block = recommended()
+        self.assertEqual(rc.parse_review(block).rounds, rc.Rounds(3, 4, 'approach'))   # an old file reads the same
+        block['rounds'] = {'approach_at': None, 'max': 2}   # approach_lens may then be left out
+        self.assertEqual(rc.parse_review(block).rounds, rc.Rounds(None, 2, None))
+        block['rounds']['max'] = 1   # no approach_at for max to be below
+        self.assertEqual(rc.parse_review(block).rounds, rc.Rounds(None, 1, None))
+        block['rounds']['approach_lens'] = 'approach'   # or named: it must still be a declared lens
+        self.assertEqual(rc.parse_review(block).rounds, rc.Rounds(None, 1, 'approach'))
+        block['rounds']['approach_lens'] = 'design'
+        self.assertIn("rounds.approach_lens 'design' has no entry in lenses", refusal(block))
+        for rounds, why in (({'max': 2}, 'rounds: approach_at is missing'),   # absent is not null
+                            ({'approach_at': None}, 'rounds: max is missing'),
+                            ({'approach_at': None, 'max': None}, 'rounds.max is null'),
+                            ({'approach_at': 3, 'max': 4}, 'rounds: approach_lens is missing'),
+                            ({'approach_at': 'never', 'max': 2}, 'rounds.approach_at is "never"'),
+                            ({'approach_at': 0, 'max': 2}, 'rounds.approach_at is 0'),
+                            ({'approach_at': 3, 'max': 2, 'approach_lens': 'approach'}, 'rounds.max 2 is below')):
+            block['rounds'] = rounds
+            self.assertIn(why, refusal(block), rounds)
+
     def test_rule_shape(self):
         block = recommended()
         block['rules'][1]['name'] = 'data'

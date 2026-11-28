@@ -13,6 +13,20 @@ nothing.
 
 ## After ci/v14
 
+### review rounds: `approach_at: null` is no approach lens
+
+`review.rounds.approach_at` may be `null`: no round requires the approach lens, and `approach_lens` may then be left
+out. A missing `approach_at` is still refused, and a config with a number reads as before.
+
+**Upgrade:** every older reader refuses `approach_at: null` and fails closed: a `ci/v36` and older gate fails every
+head and its queue stops, a `fork-kit/review` checkout from before this release stops its plan (exit 2), and a T3
+server built before this change refuses the config, so its `lens_start` starts no lens on that repo's pull requests.
+Before a repo sets `null`: move every pin to this release, update its `fork-kit/review` checkout, and install a T3
+build with this change. The fork sets it in this change (its gate runs at its own commit), so there only T3 waits:
+`lens_start` stops on the fork's pull requests until a T3 build with this change is installed. T3 now also refuses
+the `rounds` values the gate already refused (`approach_at` 0 or 21, `max` below it, an undeclared `approach_lens`);
+a config the gate reads needs nothing.
+
 ### lanes: a general test-lane pool and claims rule (#890)
 
 New: [`lanes/`](lanes/README.md). `pool.py run` runs one lane's command once its servers are claimed and the pool
