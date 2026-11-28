@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   MCP_PROFILE_MAX_LINEAGE,
   type McpProfileResolution,
+  type McpProfileSet,
   type McpProfileSettings,
   type McpProfileThread,
   carryMcpProfile,
@@ -13,6 +14,7 @@ import {
   isWithinMcpProfile,
   mcpProfileWiderParts,
   readCarried,
+  mcpStarterPickWithin,
 } from "./mcpProfile.ts";
 
 /** The settings as a load decodes them from a settings file's JSON. */
@@ -744,6 +746,109 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
     expect(refused(resolveMcpProfile(shadowed, [top("a1")])).profileName).toBe("assistant");
     const missing = fromFile({ threadRoles: roles, mcpThreadProfiles: { a1: "gone" } });
     expect(refused(resolveMcpProfile(missing, [top("a1")])).problem).toBe("missing");
+  });
+});
+
+describe("MCP profile resolver: the starter's pick for a sub-agent (#875 PR 6)", () => {
+  /** A delegated child whose starter picked `pick` for it (its record in the state folder). */
+  const picked = (threadId: string, pick: string): McpProfileThread => ({
+    ...child(threadId),
+    starterPick: pick,
+  });
+  const settings = fromFile({
+    mcpProfiles: PROFILES,
+    mcpThreadProfiles: { "docs-parent": "docs", "owner-picked": "review" },
+  });
+
+  it("gives the child the narrower profile its starter picked", () => {
+    const result = resolved(resolveMcpProfile(settings, [picked("c1", "review"), top("p1")]));
+    expect(result.name).toBe("review");
+    expect(result.source).toBe("starter-pick");
+    expect(result.profile).toEqual(PROFILES.review);
+    expect(result.narrowedByParent).toBe(false);
+  });
+
+  it("cuts the pick to the parent on every read, never wider", () => {
+    const result = resolved(resolveMcpProfile(settings, [picked("c1", "all"), top("docs-parent")]));
+    expect(result.source).toBe("starter-pick");
+    expect(result.profile).toEqual(PROFILES.docs);
+    expect(result.narrowedByParent).toBe(true);
+  });
+
+  it("cuts the pick to what the owner's sub-agent rule gives the child, never more", () => {
+    const ruled = fromFile({ mcpProfiles: PROFILES, mcpSubagentProfile: "lean" });
+    const result = resolved(resolveMcpProfile(ruled, [picked("c1", "all"), top("p1")]));
+    expect(result.profile).toEqual(PROFILES.lean);
+    expect(result.narrowedByParent).toBe(true);
+  });
+
+  it("cuts the pick's own sub-agents and their sub-agents to it (the lineage)", () => {
+    const lineage = [child("grandchild"), picked("c1", "review"), top("p1")];
+    expect(resolved(resolveMcpProfile(settings, lineage)).profile).toEqual(PROFILES.review);
+  });
+
+  it("lets the owner's pick for the child stand over the starter's", () => {
+    const result = resolved(
+      resolveMcpProfile(settings, [picked("owner-picked", "t3-only"), top("p1")]),
+    );
+    expect(result.source).toBe("thread-pick");
+    expect(result.profile).toEqual(PROFILES.review);
+  });
+
+  it("refuses a pick whose profile is gone or broken, never falling back to the parent's", () => {
+    const gone = refused(resolveMcpProfile(settings, [picked("c1", "removed-later"), top("p1")]));
+    expect(gone.problem).toBe("missing");
+    expect(gone.profileName).toBe("removed-later");
+    const broken = fromFile({ mcpProfiles: { bad: { servers: 5 } } });
+    expect(refused(resolveMcpProfile(broken, [picked("c1", "bad"), top("p1")])).problem).toBe(
+      "broken",
+    );
+  });
+
+  it("keeps a child picked under the assistant in the assistant's lineage", () => {
+    const owner = fromFile({
+      mcpProfiles: PROFILES,
+      threadRoles: { assistant: "a1", orchestrators: {} },
+    });
+    const result = resolved(resolveMcpProfile(owner, [picked("c1", "review"), top("a1")]));
+    expect(result.source).toBe("starter-pick");
+    expect(result.assistantLineage).toBe(true);
+  });
+
+  it("reads a blank pick as none: the child resolves as before", () => {
+    const result = resolved(resolveMcpProfile(settings, [picked("c1", " "), top("docs-parent")]));
+    expect(result.source).toBe("environment");
+    expect(result.profile).toEqual(PROFILES.docs);
+  });
+});
+
+describe("mcpStarterPickWithin (#875 PR 6)", () => {
+  const settings = fromFile({ mcpProfiles: PROFILES });
+  const sets = PROFILES as unknown as Record<keyof typeof PROFILES, McpProfileSet>;
+  it("takes a pick within what the child would get, and names what a wider one keeps", () => {
+    expect(mcpStarterPickWithin(settings, "review", sets.docs)).toEqual({
+      ok: true,
+      name: "review",
+      profile: PROFILES.review,
+    });
+    const wider = mcpStarterPickWithin(settings, "docs", sets.review);
+    expect(wider).toEqual({ ok: false, problem: "wider", parts: "MCP servers or T3 tools" });
+  });
+
+  it("refuses a name that is no profile, or one this build cannot read", () => {
+    expect(mcpStarterPickWithin(settings, "nope", sets.docs)).toMatchObject({
+      ok: false,
+      problem: "missing",
+    });
+    expect(mcpStarterPickWithin(settings, "inherit", sets.docs)).toMatchObject({
+      ok: false,
+      problem: "missing",
+    });
+    const broken = fromFile({ mcpProfiles: { bad: { servers: 5 } } });
+    expect(mcpStarterPickWithin(broken, "bad", sets.docs)).toMatchObject({
+      ok: false,
+      problem: "broken",
+    });
   });
 });
 

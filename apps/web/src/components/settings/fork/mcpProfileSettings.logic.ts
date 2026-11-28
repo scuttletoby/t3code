@@ -426,6 +426,7 @@ export const shownProfileRef = (value: string | undefined, fallback: string): st
 
 const SOURCE_TEXT = {
   "thread-pick": "picked for this thread",
+  "starter-pick": "picked by the thread that started it",
   "subagent-rule": "the sub-agent rule",
   project: "the project's default",
   environment: "the default profile",
