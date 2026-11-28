@@ -403,6 +403,7 @@ import { useProactivePanels } from "../hooks/useProactivePanels";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
+import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -3045,6 +3046,7 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
+  const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -3149,6 +3151,7 @@ export default function ChatView(props: ChatViewProps) {
         ...projectCloneItems,
         ...freshSessionItems,
         ...heldSendItems,
+        ...forkPlaytestItems, // Fork (playtest)
         ...systemComposerBannerItems,
         ...handoffItems,
       ];
@@ -3162,6 +3165,7 @@ export default function ChatView(props: ChatViewProps) {
       ...projectCloneItems,
       ...freshSessionItems,
       ...heldSendItems,
+      ...forkPlaytestItems, // Fork (playtest)
       ...systemComposerBannerItems,
       ...handoffItems,
       branchMismatchBannerItem(
