@@ -32,6 +32,8 @@ import {
 import { ForkAdvanced, ForkRow, useForkRowLock } from "./ForkRow";
 import {
   MCP_ALWAYS_KEPT_NOTE,
+  MCP_NARROW_GROUPS_NOTE,
+  mcpT3GroupHint,
   MCP_NOT_A_SANDBOX_NOTE,
   MCP_BLANK_PICK_ISSUE,
   MCP_PICK_APPLIES_NOTE,
@@ -115,12 +117,15 @@ function ListOrAll<T extends string>({
   allLabel,
   value,
   options,
+  hintOf,
   onChange,
 }: {
   readonly legend: string;
   readonly allLabel: string;
   readonly value: "all" | ReadonlyArray<T>;
   readonly options: ReadonlyArray<T>;
+  /** A short note shown beside an option's name, if it has one. */
+  readonly hintOf?: (option: T) => string | null;
   readonly onChange: (next: "all" | ReadonlyArray<T>) => void;
 }) {
   const list = value === "all" ? [] : value;
@@ -149,6 +154,9 @@ function ListOrAll<T extends string>({
                 }
               />
               {option}
+              {hintOf?.(option) == null ? null : (
+                <span className="text-muted-foreground">({hintOf(option)})</span>
+              )}
             </label>
           ))}
         </div>
@@ -228,8 +236,12 @@ function ProfileEditor({
         allLabel="All T3 tools"
         value={draft.t3Tools}
         options={MCP_T3_TOOL_GROUPS}
+        hintOf={mcpT3GroupHint}
         onChange={(next) => setDraft({ ...draft, t3Tools: next })}
       />
+      {draft.t3Tools === "all" ? null : (
+        <p className="text-xs text-muted-foreground">{MCP_NARROW_GROUPS_NOTE}</p>
+      )}
       <p className="text-xs text-muted-foreground">{MCP_ALWAYS_KEPT_NOTE}</p>
       <p className="text-xs text-muted-foreground">{MCP_NOT_A_SANDBOX_NOTE}</p>
       <label className="flex items-center gap-2 text-xs">
