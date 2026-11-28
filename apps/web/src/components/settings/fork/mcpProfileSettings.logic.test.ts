@@ -12,6 +12,7 @@ import {
   mcpProfileChoices,
   mcpProfileRows,
   mcpProfileUsers,
+  mcpT3GroupHint,
   mcpThreadPickRows,
   notSetUpNotes,
   saveMcpProfilePatch,
@@ -33,6 +34,17 @@ function serverSave(settings: ServerSettings, patch: unknown): ServerSettings {
 }
 
 const LEAN = { servers: ["docs"], t3Tools: ["threads", "orchestration"] };
+
+describe("the T3 tool group hints", () => {
+  it("names the whole groups each narrow group is part of, and none for a whole group", () => {
+    expect(mcpT3GroupHint("read")).toBe(
+      "part of orchestration, threads and projects: reading only",
+    );
+    expect(mcpT3GroupHint("start")).toBe("part of orchestration and projects: starting threads");
+    expect(mcpT3GroupHint("message")).toBe("part of orchestration: writing to threads");
+    expect(mcpT3GroupHint("orchestration")).toBeNull();
+  });
+});
 
 describe("MCP profile list", () => {
   it("shows the built-ins read-only from an old settings file, and nothing else", () => {
