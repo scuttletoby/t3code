@@ -54,17 +54,18 @@ compare it with what the plan says.
 
 Optional: `.github/review-kit.json`. No file means the defaults. Every key is optional except `version`:
 
-| Key                 | Default                                                                                        |
-| ------------------- | ---------------------------------------------------------------------------------------------- |
-| `version`           | `1` (a newer version is refused with a plain message: update the kit)                          |
-| `queue_config`      | `.github/pr-queue.json`                                                                        |
-| `runner`            | `{"model": "claude-opus-5-5", "effort": "high"}`: every lens                                   |
-| `lens_runners`      | `{}`: `{"<lens>": {"model", "effort"}}` for a lens that needs another runner                   |
-| `audit_runner`      | `{"model": "claude-fable-5-2", "effort": "high"}`: the one audit of a pull request still stuck |
-| `forbidden_efforts` | `["low", "max"]`: a runner with one of these is refused                                        |
-| `lens_rounds`       | `2`: lens rounds before the orchestrator checks fix diffs itself and stuck means an audit      |
-| `minors`            | `same-round` (fixed in the PR or dropped; see `MINORS` in lib/review_kit.py) or `issue`        |
-| `state_question`    | _What happens when this runs again, stops half-way, or meets existing, old or empty state?_    |
+| Key                 | Default                                                                                                                            |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `version`           | `1` (a newer version is refused with a plain message: update the kit)                                                              |
+| `queue_config`      | `.github/pr-queue.json`                                                                                                            |
+| `runner`            | `{"model": "claude-opus-5-5", "effort": "medium"}`: every lens `weight_runners` does not set                                       |
+| `weight_runners`    | `{"critical": {"model": "claude-opus-5-5", "effort": "high"}}`: every lens of a critical change (a file's value replaces it whole) |
+| `lens_runners`      | `{}`: `{"<lens>": {"model", "effort"}}` for a lens that needs another runner (wins over both)                                      |
+| `audit_runner`      | `{"model": "claude-fable-5-2", "effort": "high"}`: the one audit of a pull request still stuck                                     |
+| `forbidden_efforts` | `["low", "max"]`: a runner with one of these is refused                                                                            |
+| `lens_rounds`       | `2`: lens rounds before the orchestrator checks fix diffs itself and stuck means an audit                                          |
+| `minors`            | `same-round` (fixed in the PR or dropped; see `MINORS` in lib/review_kit.py) or `issue`                                            |
+| `state_question`    | _What happens when this runs again, stops half-way, or meets existing, old or empty state?_                                        |
 
 [review-kit.example.json](review-kit.example.json) shows one. An empty file, an unknown key or a wrong value is
 refused with a plain message naming every problem, so a typo never turns into a silent default. A project that keeps
