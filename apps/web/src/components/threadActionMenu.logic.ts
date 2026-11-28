@@ -3,8 +3,10 @@ import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled"
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../i18n/messages";
+import * as ForkRoleMenu from "./fork/calmSidebar/threadRoleMenu.logic"; // Fork (calm sidebar)
 
 export type ThreadActionMenuId =
+  | ForkRoleMenu.ThreadRoleMenuId // Fork (calm sidebar)
   | "find"
   | "new-thread-on-branch"
   | "filter-by-project"
@@ -130,6 +132,7 @@ export interface ThreadActionMenuState {
   readonly canContinueElsewhere?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
+  readonly forkThreadRole?: ForkRoleMenu.ThreadRoleMenuState | undefined; // Fork (calm sidebar)
 }
 
 /** Local navigation, read markers, and copying remain available to read-only clients. */
@@ -305,6 +308,7 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
+    ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
     {
       id: "copy",
       label: resolve(msg("Copy", { $context: "submenu of things to copy" })),
