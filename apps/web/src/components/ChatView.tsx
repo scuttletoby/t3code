@@ -388,6 +388,7 @@ import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/Compos
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
+import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -2939,6 +2940,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
   const forkNoEffortItems = useForkNoEffortItems(routeThreadRef); // Fork (model policy)
+  const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
     const fallbackSelection = draftFallback?.selection;
@@ -3024,6 +3026,7 @@ export default function ChatView(props: ChatViewProps) {
         ...systemComposerBannerItems,
         ...handoffItems,
         ...forkNoEffortItems, // Fork (model policy)
+        ...forkPromptMirrorItems, // Fork (prompt mirror)
       ];
     }
     return [
@@ -3040,6 +3043,7 @@ export default function ChatView(props: ChatViewProps) {
       ...systemComposerBannerItems,
       ...handoffItems,
       ...forkNoEffortItems, // Fork (model policy)
+      ...forkPromptMirrorItems, // Fork (prompt mirror)
       branchMismatchBannerItem(
         {
           mismatchKey: activeBranchMismatchKey,
