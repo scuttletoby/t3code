@@ -1,8 +1,8 @@
 /**
  * Fork: a thread started by a narrower thread (`t3_thread_launch`, `create_threads`, a
  * `schedule_task` whose runs start new threads, a `t3_thread_transfer` fork) is refused unless its
- * profile is within the starter's; `delegate_task` cuts a child to its parent as before. The
- * scheduled task service checks a save and a run again (`scheduledTaskMcpProfile.ts`).
+ * profile is within the starter's; `delegate_task` cuts a child to its parent. The assistant's
+ * lineage marks what it starts (`assistantThreadMarks.ts`) or is refused.
  */
 import {
   OrchestratorMcpFailure,
@@ -33,6 +33,7 @@ import {
   type McpProfileResolved,
 } from "./mcpProfile.ts";
 import { boundToWiderRefusal } from "./scheduledTaskMcpProfile.ts";
+import { type AssistantThreadMarks, makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
 
 type Refusal = { readonly reason: string };
 
@@ -46,8 +47,8 @@ const launcherUnknown = (refusal: Refusal) =>
 const named = (resolved: McpProfileResolved) => `"${resolved.name}"`;
 
 /**
- * Stands in for a new thread whose id is not known before its dispatch (`create_threads`): it has
- * no pick of its own, so its project's or the server's profile applies.
+ * Stands in for a new thread a check is not told the id of: it has no pick of its own, so its
+ * project's or the server's profile applies. Nothing is marked for it.
  */
 const UNNAMED_NEW_THREAD = ThreadId.make("(new thread)");
 
@@ -60,13 +61,69 @@ export interface Launched {
   readonly route?: "t3_thread_launch" | "create_threads";
 }
 
+/** The launch check proper, for a launcher narrower than `all`. */
+const checkWithin = Effect.fn("LaunchMcpProfile.within")(function* (
+  profileFor: (
+    thread: LineageThread,
+  ) => Effect.Effect<McpProfileResolved, { readonly reason: string }>,
+  own: McpProfileResolved,
+  launched: Launched,
+) {
+  const threadId = launched.threadId ?? UNNAMED_NEW_THREAD;
+  const theirs = yield* profileFor({
+    id: threadId,
+    projectId: launched.projectId,
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+  }).pipe(
+    Effect.mapError(
+      (refusal) =>
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `The new thread's MCP profile cannot be worked out, so it was not started. ${refusal.reason}`,
+        }),
+    ),
+  );
+  if (isWithinMcpProfile(theirs.profile, own.profile)) return;
+  const instead =
+    launched.route === "create_threads"
+      ? `Use delegate_task (its sub-agent keeps this thread's profile), or ask the owner to start it.`
+      : `Use delegate_task (its sub-agent keeps this thread's profile), start the thread in a project whose MCP profile is within ${named(own)}, or ask the owner to start it.`;
+  return yield* new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message: `This thread's MCP profile is ${named(own)}, and a thread it starts in that project would get ${named(theirs)}, which keeps ${mcpProfileWiderParts(theirs.profile, own.profile)} ${named(own)} does not, so it was not started. ${instead}`,
+  });
+});
+
+/**
+ * Marks `threadId` as started by the assistant when `own` (its starter's profile) is the
+ * assistant's lineage, before the thread is made: refused when that cannot be recorded, as the
+ * thread would then run without the owner's rule.
+ */
+const markIfAssistant = (
+  marks: AssistantThreadMarks,
+  own: McpProfileResolved,
+  threadId: ThreadId | undefined,
+) =>
+  !own.assistantLineage || threadId === undefined
+    ? Effect.void
+    : marks.mark(threadId).pipe(
+        Effect.mapError(
+          (reason) =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `This thread is the assistant or one it started, and the new thread could not be recorded as one it started, so it was not started (it would not get the owner's rule). ${reason}`,
+            }),
+        ),
+      );
+
 /**
  * Refuses a launch whose new top-level thread in `projectId` would get anything the launcher's
- * profile does not keep (both from one settings read). No calling thread (the owner's client, a
- * task delegated here) is not checked. A retry checks again.
+ * profile does not keep. No calling thread is not checked. The assistant's lineage, on any
+ * profile, marks the new thread, so it gets the owner's rule though it has no parent.
  */
 export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
   const reads = yield* makeThreadMcpProfileReads;
+  const marks = yield* makeAssistantThreadMarks;
   return Effect.fn("LaunchMcpProfile.check")(function* (
     launcher: LineageThread | undefined,
     launched: Launched,
@@ -74,30 +131,8 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     if (launcher === undefined) return;
     const profileFor = yield* Effect.mapError(reads, launcherUnknown);
     const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
-    if (isEveryMcpTool(own.profile)) return;
-    const threadId = launched.threadId ?? UNNAMED_NEW_THREAD;
-    const theirs = yield* profileFor({
-      id: threadId,
-      projectId: launched.projectId,
-      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-    }).pipe(
-      Effect.mapError(
-        (refusal) =>
-          new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: `The new thread's MCP profile cannot be worked out, so it was not started. ${refusal.reason}`,
-          }),
-      ),
-    );
-    if (isWithinMcpProfile(theirs.profile, own.profile)) return;
-    const instead =
-      launched.route === "create_threads"
-        ? `Use delegate_task (its sub-agent keeps this thread's profile), or ask the owner to start it.`
-        : `Use delegate_task (its sub-agent keeps this thread's profile), start the thread in a project whose MCP profile is within ${named(own)}, or ask the owner to start it.`;
-    return yield* new OrchestratorMcpFailure({
-      code: "capability_denied",
-      message: `This thread's MCP profile is ${named(own)}, and a thread it starts in that project would get ${named(theirs)}, which keeps ${mcpProfileWiderParts(theirs.profile, own.profile)} ${named(own)} does not, so it was not started. ${instead}`,
-    });
+    if (!isEveryMcpTool(own.profile)) yield* checkWithin(profileFor, own, launched);
+    yield* markIfAssistant(marks, own, launched.threadId);
   });
 });
 
@@ -109,32 +144,44 @@ export const checkLaunchMcpProfile = (
 
 /**
  * Refuses a thread `launcher` starts when `started`, as it would be made, would get anything the
- * launcher's profile does not keep (both from one settings read). `what` names the new thread in the refusal ("a thread it
- * starts in that project"); `instead` says how to go on. A launcher on `all` is not checked.
+ * launcher's profile does not keep; `what` names it, `instead` says how to go on. The assistant's
+ * lineage marks it (`mark`) or is refused (`unmarked`: no id yet, so no owner's rule).
  */
 const checkStarted = Effect.fn("LaunchMcpProfile.checkStarted")(function* (
   launcher: LineageThread,
   started: LineageThread,
   what: string,
   instead: (own: string) => string,
+  assistant: { readonly mark: true } | { readonly unmarked: string },
 ) {
   const profileFor = yield* Effect.mapError(yield* makeThreadMcpProfileReads, launcherUnknown);
   const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
-  if (isEveryMcpTool(own.profile)) return;
-  const theirs = yield* profileFor(started).pipe(
-    Effect.mapError(
-      (refusal) =>
-        new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: `The new thread's MCP profile cannot be worked out, so it was not started. ${refusal.reason}`,
-        }),
-    ),
-  );
-  if (isWithinMcpProfile(theirs.profile, own.profile)) return;
-  return yield* new OrchestratorMcpFailure({
-    code: "capability_denied",
-    message: `This thread's MCP profile is ${named(own)}, and ${what} would get ${named(theirs)}, which keeps ${mcpProfileWiderParts(theirs.profile, own.profile)} ${named(own)} does not, so it was not started. ${instead(named(own))}`,
-  });
+  if (own.assistantLineage && "unmarked" in assistant) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `This thread is the assistant or one it started, and ${what} would not get the owner's rule, so it was not started. ${assistant.unmarked}`,
+    });
+  }
+  if (!isEveryMcpTool(own.profile)) {
+    const theirs = yield* profileFor(started).pipe(
+      Effect.mapError(
+        (refusal) =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `The new thread's MCP profile cannot be worked out, so it was not started. ${refusal.reason}`,
+          }),
+      ),
+    );
+    if (!isWithinMcpProfile(theirs.profile, own.profile)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `This thread's MCP profile is ${named(own)}, and ${what} would get ${named(theirs)}, which keeps ${mcpProfileWiderParts(theirs.profile, own.profile)} ${named(own)} does not, so it was not started. ${instead(named(own))}`,
+      });
+    }
+  }
+  if ("mark" in assistant) {
+    yield* markIfAssistant(yield* makeAssistantThreadMarks, own, started.id);
+  }
 });
 
 /** A top-level thread in `projectId`, as a launch or a scheduled run makes it. */
@@ -147,6 +194,12 @@ const topLevel = (threadId: ThreadId, projectId: ProjectId): LineageThread => ({
 /** The thread a scheduled run starts has no id until it runs, and no pick can name it. */
 const scheduledRun = (projectId: ProjectId) =>
   topLevel(ThreadId.make(`scheduled-task-run:${projectId}`), projectId);
+
+/** A scheduled run's thread is made when it runs, with no starter to mark it by. */
+const SCHEDULE_UNMARKED = {
+  unmarked:
+    "Bind the task to this thread (bindToCurrentThread: true), whose runs keep its rule, or ask the owner to schedule it.",
+} as const;
 
 const SCHEDULE_INSTEAD = (own: string) =>
   `Bind the task to this thread (bindToCurrentThread: true), schedule it in a project whose MCP profile is within ${own}, use delegate_task, or ask the owner to schedule it.`;
@@ -172,6 +225,7 @@ export const checkScheduleMcpProfile = Effect.fn("LaunchMcpProfile.schedule")(fu
     scheduledRun(projectId),
     "a thread this task's runs start in that project",
     SCHEDULE_INSTEAD,
+    SCHEDULE_UNMARKED,
   );
 });
 
@@ -248,6 +302,7 @@ const checkTaskRuns = Effect.fn("LaunchMcpProfile.taskRuns")(function* (
     scheduledRun(task.projectId),
     "a thread this task's runs start in its project",
     (own) => `${SCHEDULE_INSTEAD(own)} delete_scheduled_task removes it. The ${done.slice(4)}.`,
+    SCHEDULE_UNMARKED,
   );
 });
 
@@ -293,6 +348,7 @@ export const checkForkMcpProfile = Effect.fn("LaunchMcpProfile.fork")(function* 
     "a fork of that thread",
     (own) =>
       `Fork this thread instead, or a thread whose MCP profile is within ${own}, use delegate_task, or ask the owner to fork it.`,
+    { mark: true },
   );
 });
 
@@ -307,6 +363,13 @@ const refuseLaunchElsewhere = Effect.fn("LaunchMcpProfile.elsewhere")(function* 
 ) {
   if (launcher === undefined) return;
   const own = yield* Effect.mapError((yield* makeThreadMcpProfiles)(launcher), launcherUnknown);
+  // A thread started there carries no mark of the assistant, so it would not get the owner's rule.
+  if (own.assistantLineage) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `This thread is the assistant or one it started, and a thread started on another machine would not get the owner's rule, so ${done}. Use delegate_task with environmentId (the task is carried there as the assistant's), or start the thread on this machine.`,
+    });
+  }
   if (isEveryMcpTool(own.profile)) return;
   return yield* new OrchestratorMcpFailure({
     code: "capability_denied",
