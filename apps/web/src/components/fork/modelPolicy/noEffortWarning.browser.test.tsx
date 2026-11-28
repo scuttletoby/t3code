@@ -55,32 +55,33 @@ vi.mock(import("~/hooks/useSettings"), async (original) => {
   };
 });
 
+const provider = {
+  ...CODEX_PROVIDER,
+  models: [
+    {
+      slug: "gpt-5.4",
+      name: "GPT-5.4",
+      isCustom: false,
+      capabilities: createModelCapabilities({
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning",
+            type: "select",
+            currentValue: "medium",
+            options: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+      }),
+    },
+  ],
+};
+
 it("warns while the next turn names no effort, until one is picked", async () => {
-  const provider = {
-    ...CODEX_PROVIDER,
-    models: [
-      {
-        slug: "gpt-5.4",
-        name: "GPT-5.4",
-        isCustom: false,
-        capabilities: createModelCapabilities({
-          optionDescriptors: [
-            {
-              id: "reasoningEffort",
-              label: "Reasoning",
-              type: "select",
-              currentValue: "medium",
-              options: [
-                { id: "low", label: "Low" },
-                { id: "medium", label: "Medium" },
-                { id: "high", label: "High" },
-              ],
-            },
-          ],
-        }),
-      },
-    ],
-  };
   const thread = {
     ...threadWithHistory("thread-no-effort", 1),
     modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
