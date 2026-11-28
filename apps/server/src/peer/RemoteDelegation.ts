@@ -12,6 +12,7 @@ import {
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadTimelineItem,
   type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type ProjectId,
   type ProviderInstanceId,
@@ -42,6 +43,7 @@ import {
   taskPrompt,
   withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
+import { isLiveCallerShell } from "../mcp/threadAccess.ts"; // Fork: background subagent parent run
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -174,6 +176,23 @@ const make = Effect.gen(function* () {
   const followers = yield* Scope.Scope;
   const carryMcpProfile = yield* RemoteMcpProfile.makeCarry(links); // Fork: MCP profile carry
 
+  /** Fork: the settled latest run a live background subagent of the caller's instance still acts under, if any. */
+  const backgroundSubagentRun = (
+    scope: ThreadScope,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ): Effect.Effect<OrchestrationV2Run | undefined> =>
+    threads.getThreadShell(scope.thread.threadId).pipe(
+      Effect.map((shell) =>
+        shell === null ||
+        shell.activeRunId !== null ||
+        shell.latestRunId === null ||
+        !isLiveCallerShell(shell, scope.thread.providerInstanceId)
+          ? undefined
+          : runs.find((run) => run.id === shell.latestRunId),
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+
   // One follower runs per open task and holds what it read across a wait of
   // up to FOLLOW_WAIT_MS, so it reads its own task, never the parent's whole
   // task list: a parent with thousands of tasks made every restart decode
@@ -280,9 +299,11 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      const parentRun = parent.runs
-        .filter(ThreadManagement.isActiveRun)
-        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+      // Fork: as a local task (OrchestratorMcpService's backgroundSubagentRun), a background subagent of this
+      // provider instance delegates under the latest run once that run settled. The slot filler calls as one.
+      const parentRun =
+        ThreadManagement.latestActiveRun(parent) ??
+        (yield* backgroundSubagentRun(scope, parent.runs));
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||

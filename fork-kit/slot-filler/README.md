@@ -209,7 +209,10 @@ checkout:
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not
   know) may hide a start there. The marker then stays on that machine, it counts as a slot there, and the item is
   asked again only there (same request id, after its backoff) until that machine answers with a task or a clear
-  refusal. Only then is another machine tried.
+  refusal. Only then is another machine tried. An `orchestration_error` whose message is the tool's own refusal
+  as JSON (servers before the fix for an idle parent sent `parent_not_active` this way) counts as that inner code.
+  The log names the case: `parent idle` (the orchestrator thread had no run to start it under; the machine was not
+  asked) or `machine unreachable` (the linked machine did not answer).
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the

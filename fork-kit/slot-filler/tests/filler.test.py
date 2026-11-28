@@ -832,6 +832,33 @@ class StopsHalfWay(Base):
                          ['env-north', 'env-north', None])
         self.assertEqual(self.started_ids(), ['w1'])
 
+    def test_an_idle_parent_wrapped_by_an_older_server_is_a_clear_refusal_named_parent_idle(self):
+        # 11-28: an older server sent parent_not_active wrapped in orchestration_error, so the item stayed pinned
+        # as "it may have started there" and the log read like a machine fault.
+        self.cfg['machines']['north']['maxAgents'] = 2
+        inner = json.dumps({'_tag': 'OrchestratorMcpFailure', 'code': 'parent_not_active',
+                            'message': 'Delegated tasks require an active run owned by this MCP provider session.'})
+        self.w.api.refuse_next = [('orchestration_error', inner)]
+        self.item('w1', kind='other', machines=['north', 'local'])
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])        # nothing pinned
+        self.assertTrue(any('refused w1 on north: parent_not_active: parent idle' in l for l in self.log_lines()),
+                        self.log_lines())
+        self.assertFalse(any('no clear answer' in l or 'unreachable' in l for l in self.log_lines()))
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts],
+                         ['env-north', None])                                        # moved on to local
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_machine_that_did_not_answer_is_named_unreachable(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 2
+        self.w.api.refuse_next = [('orchestration_error', 'rift WSL did not answer at https://rift:3773.')]
+        self.item('w1')
+        self.run_filler()
+        self.assertTrue(any('no clear answer for w1 on north: orchestration_error: machine unreachable: rift WSL '
+                            'did not answer' in l for l in self.log_lines()), self.log_lines())
+        self.assertFalse(any('parent idle' in l for l in self.log_lines()))
+
     def test_a_settled_parent_stops_before_a_left_over_start_is_asked(self):
         self.item('w1')
         real = self.w.api.start
@@ -1425,6 +1452,13 @@ MUTATIONS = {
     'no alarm when full': (
         "            if free_a == 0:\n                continue\n", "",
         'IdleAlarm.test_never_when_the_slots_are_full'),
+    'a wrapped refusal from an older server is read': (
+        "    if code == 'orchestration_error' and isinstance(msg, str):\n",
+        "    if False:\n",
+        'StopsHalfWay.test_an_idle_parent_wrapped_by_an_older_server_is_a_clear_refusal_named_parent_idle'),
+    'the log names a machine that did not answer': (
+        "    if UNREACHABLE_RE.search(msg or ''):\n", "    if False:\n",
+        'StopsHalfWay.test_a_machine_that_did_not_answer_is_named_unreachable'),
     'lens rounds': (
         "if len(rounds) >= int(lw.get('maxRounds', 2)):", "if False:",
         'Lenses.test_a_new_head_is_a_new_round_and_rounds_stop_at_the_limit'),

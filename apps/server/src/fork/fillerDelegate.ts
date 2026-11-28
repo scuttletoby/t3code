@@ -275,17 +275,33 @@ export const runFillerNotify = Effect.fn("FillerDelegate.notify")(function* (
     : notifyRefused("slots_full", "no agent slot is free to give the parent a run; nothing sent");
 });
 
-/** One `delegate_task` answer, read from its tool result. */
-function startAnswerOf(result: McpSchema.CallToolResult): StartAnswer {
+const FailureJson = Schema.fromJsonString(
+  Schema.Struct({ code: Schema.String, message: Schema.optional(Schema.String) }),
+);
+const decodeFailureText = Schema.decodeUnknownOption(FailureJson);
+
+/**
+ * One `delegate_task` answer, read from its tool result. A refusal (its "return"-mode failure) carries no
+ * structuredContent: the MCP server writes the encoded OrchestratorMcpFailure as the text content, so its code is
+ * read from there. Without that, every refusal read as orchestration_error and an idle parent was never woken.
+ */
+export function startAnswerOf(result: McpSchema.CallToolResult): StartAnswer {
   const content = result.structuredContent as Record<string, unknown> | undefined;
   if (result.isError === true || content === undefined || typeof content.taskId !== "string") {
     const text = result.content
       .flatMap((part) => (part.type === "text" ? [part.text] : []))
       .join(" ");
-    return refused(
-      typeof content?.code === "string" ? content.code : "orchestration_error",
-      typeof content?.message === "string" ? content.message : text || "delegate_task refused",
-    );
+    if (typeof content?.code === "string") {
+      return refused(
+        content.code,
+        typeof content.message === "string" ? content.message : text || "delegate_task refused",
+      );
+    }
+    const failure = decodeFailureText(text);
+    if (Option.isSome(failure)) {
+      return refused(failure.value.code, failure.value.message ?? "delegate_task refused");
+    }
+    return refused("orchestration_error", text || "delegate_task refused");
   }
   return {
     type: "started",
