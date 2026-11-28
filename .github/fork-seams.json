@@ -528,27 +528,14 @@
       ]
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
-      "why": "A handoff's first message shows the handoff divider in place of \"New session\" (handoff, HO5): a scope around upstream's fresh-session row tells that row which message it is (fork/handoff/handoffDivider.tsx). JSX children cannot end in a // comment, so a JSX comment line marks the two tags.",
+      "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
       "added": [],
       "announced": {
-        "since": "2026-11-21",
+        "since": "2026-11-28",
         "added": [
           "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
-          "{/* Fork (HO5): a handoff's first message shows the handoff divider. */}",
-          "<ForkHandoffDivider.Scope row={row}>",
-          "</ForkHandoffDivider.Scope>"
-        ]
-      }
-    },
-    "apps/web/src/components/chat/V2LifecycleRow.tsx": {
-      "why": "Upstream's fresh-session row shows the handoff divider's label when its scope (TimelineUserMessageRow.tsx) marks a handoff (handoff, HO5; fork/handoff/handoffDivider.tsx).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-21",
-        "added": [
-          "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
-          "const forkHandoffLabel = ForkHandoffDivider.useLabel(); // Fork (HO5)",
-          "if (forkHandoffLabel) return <TimelineSystemDivider label={forkHandoffLabel} icon={EraserIcon} />; // Fork (HO5)"
+          "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
+          "<ForkHandoffDivider.Label row={row} />"
         ]
       }
     },
