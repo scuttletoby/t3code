@@ -182,6 +182,10 @@ const openKeyPaths = (schema: unknown, at = "$"): ReadonlyArray<string> => {
     // (the test below): only a record, whose value has a schema here, keeps one.
     (node.additionalProperties !== null && typeof node.additionalProperties === "object") ||
     node.patternProperties !== undefined ||
+    // A record of values of any shape names no value schema at all: a bare object type.
+    (node.type === "object" &&
+      node.properties === undefined &&
+      node.additionalProperties === undefined) ||
     !SHAPED.some((key) => key in node);
   const children = (value: unknown): ReadonlyArray<readonly [string, unknown]> =>
     value !== null && typeof value === "object" ? Object.entries(value) : [];
@@ -237,6 +241,10 @@ const openKeysIn = (tool: Tool.Any): ReadonlyArray<string> => [
 /** ModelSelection reads its fields leniently, then decodes to a closed shape. */
 const MODEL_SELECTION =
   "upstream's ModelSelection (contracts modelSelection.ts) decodes these to a string instance id, a model name and options as id/value pairs; nothing else is kept";
+/** A turn's result schema. */
+const OUTPUT_SCHEMA =
+  "the JSON schema a turn's submitted result must match, kept with that turn; never merged into settings";
+
 /** A child's model options. */
 const TARGET_OPTIONS =
   "model options for the new thread, each checked against its model's options (an unknown id is refused); they go to that thread's model selection only";
@@ -245,6 +253,10 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
   "create_threads $.threads[].target.options": TARGET_OPTIONS,
   "delegate_task $.target.options": TARGET_OPTIONS,
   "list_issues $.cursors": "paging cursors handed back to the issue tracker; read only",
+  "t3_pending_request $.answers":
+    "a pending question's answers, handed to the provider as the reply; never merged into settings",
+  "t3_thread_launch $.outputSchema": OUTPUT_SCHEMA,
+  "t3_thread_send $.outputSchema": OUTPUT_SCHEMA,
   "t3_project_create $.defaultModelSelection.instanceId": MODEL_SELECTION,
   "t3_project_create $.defaultModelSelection.model": MODEL_SELECTION,
   "t3_project_create $.defaultModelSelection.options": MODEL_SELECTION,
@@ -403,6 +415,7 @@ describe("person-only fork settings", () => {
       parameters: Schema.Struct({
         threadId: Schema.String,
         patch: Schema.Record(Schema.String, Schema.String),
+        loose: Schema.Record(Schema.String, Schema.Unknown),
         options: Schema.Struct({ extra: Schema.Unknown, list: Schema.Array(Schema.Unknown) }),
         either: Schema.Union([Schema.String, Schema.Record(Schema.String, Schema.Number)]),
       }),
@@ -410,6 +423,7 @@ describe("person-only fork settings", () => {
     expect(openKeysIn(tool).toSorted()).toEqual(
       [
         "fake_open $.patch",
+        "fake_open $.loose",
         "fake_open $.options.extra",
         "fake_open $.options.list[]",
         "fake_open $.either",
