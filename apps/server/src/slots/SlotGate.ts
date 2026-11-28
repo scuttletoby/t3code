@@ -1,7 +1,8 @@
 /**
  * Fork: the agent slot gate on `delegate_task` and every route that starts an agent. `fixed` reads
  * only the settings; `observe` runs the capacity rule beside it; `enforce` (default) lets it decide.
- * Memory only; held slots come from the wait store (`attachReservations`).
+ * Memory only; held slots come from the wait store (`attachReservations`), and the agent costs
+ * learned from finished runs from `agent-peaks.json` (`AgentPeaksFile`, dynamic slots D5).
  */
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -71,6 +72,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
+import * as AgentPeaksFile from "./AgentPeaksFile.ts";
 import { makeSlotObserver } from "./SlotObserver.ts";
 
 /** `enforce`: how often the gate reads the machine between asks. */
@@ -672,9 +674,13 @@ const make = Effect.gen(function* () {
   const runPeaks = new Map<string, number>();
   /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
-   * D5). Memory only: a restart learns again from the rule's start costs, never lower ones.
+   * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
+   * over `layerOver` without it keeps them in memory only), so a restart goes on from them.
    */
-  let agentPeaks: AgentPeaks = {};
+  const peaksFile = yield* Effect.serviceOption(AgentPeaksFile.AgentPeaksFile);
+  let agentPeaks: AgentPeaks = Option.isSome(peaksFile)
+    ? yield* peaksFile.value.load(CAPACITY_RULE)
+    : {};
 
   /** A child the gate started is no longer running or starting: its run's peak teaches its kind. */
   const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
@@ -683,6 +689,7 @@ const make = Effect.gen(function* () {
     if (peakMb === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
     const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
+    if (Option.isSome(peaksFile)) yield* peaksFile.value.save(agentPeaks);
     const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     if (afterMb !== beforeMb) {
       yield* Effect.logInfo("agent slots: an agent kind's cost learned from its last runs", {
@@ -1641,11 +1648,18 @@ const make = Effect.gen(function* () {
   });
 });
 
-/** The gate over a given read of the running agents (tests give their own). */
+/**
+ * The gate over a given read of the running agents (tests give their own). With no
+ * `AgentPeaksFile` to read, the learned agent costs are memory only.
+ */
 export const layerOver = Layer.effect(SlotGate, make);
 
 /**
- * The server's gate, reading the running agents through `ActiveRunShells`. One constant, so
- * runtimeLayer.ts and server.ts share one gate (layers memoize by reference).
+ * The server's gate, reading the running agents through `ActiveRunShells` and keeping the learned
+ * agent costs in the state folder (`AgentPeaksFile`, a requirement here so a server wired without
+ * it is a type error, not a gate that forgets on every restart). One constant, so runtimeLayer.ts
+ * and server.ts share one gate (layers memoize by reference).
  */
-export const layer = layerOver.pipe(Layer.provide(ActiveRunShells.layer));
+export const layer = layerOver.pipe(
+  Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer)),
+);
