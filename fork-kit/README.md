@@ -16,6 +16,7 @@ Every kit follows the same pattern:
 | Kit                                          | What                                                                                                                                                                                                                       |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [agent-guards](agent-guards/README.md)       | Claude Code hooks that guard every agent on a machine: no disabling Actions, no piped capacity check, a memory index in budget, no stop with a background command, agent slots (Linux)                                     |
+| [claude-login](claude-login/README.md)       | `claude-login`: sign Claude Code accounts in on a machine with no browser (the owner opens a link, an agent types the code), and an hourly check that opens an issue before a login ends (Linux, tmux, gh)                 |
 | [claude-settings](claude-settings/README.md) | `claude-settings`: merge one config's keys (skill list, connectors, ...) into each user's Claude Code `settings.json` and check they stay; no installer (Linux, macOS, Windows)                                            |
 | [cleaner](cleaner/README.md)                 | `fork-cleaner`: free disk space by rules (`worktrees` with merged branches, `tmp`, `agent-scratch`, `docker`; `compress-cold` and `dedupe` delete no content) and never what could be needed; daily timer (Linux, systemd) |
 | [desk](desk/README.md)                       | A desktop's side of a fork fleet desk pool: runner users, walls, desk agent; one folder (Linux, WSL2)                                                                                                                      |
@@ -23,6 +24,7 @@ Every kit follows the same pattern:
 | [gh-apps](gh-apps/README.md)                 | GitHub App tokens for agents through `gh-as`, without giving agents the keys (Linux)                                                                                                                                       |
 | [golive](golive/README.md)                   | Move a T3 boot service to a new build with a cold copy first, and back; installs from `ci-release` (Linux)                                                                                                                 |
 | [heavy](heavy/README.md)                     | `heavy <command>`: run builds and tests in a capped slice, stop what they leave behind (Linux, systemd)                                                                                                                    |
+| [homelab](homelab/README.md)                 | `homelab check` of the private machine file's machines, and test-machine leases any project can take; from a checkout for now (Linux, macOS)                                                                               |
 | [model-guard](model-guard/README.md)         | A Claude Code hook that keeps agents' model picks (T3 tools and `Agent`) inside a policy file (Linux)                                                                                                                      |
 | [pc-agents](pc-agents/README.md)             | Run T3's agents on a Windows PC in a walled WSL2 distro, checked before every start (WSL2)                                                                                                                                 |
 | [placement-facts](placement-facts/README.md) | Example `factsCommand` programs for placement (Linux, macOS, Windows): busy file, busy programs, battery, `gpu`, `ci-runner`; no installer, copied by hand                                                                 |
@@ -33,7 +35,7 @@ Every kit follows the same pattern:
 
 [common](common/README.md) is code the kits share, copied into each kit's version folder: the loader of the one
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
-bootstrap of the agent-guards, cleaner, gardener, golive, schedule-kick and update-policy kits.
+bootstrap of the agent-guards, claude-login, cleaner, gardener, golive, schedule-kick and update-policy kits.
 
 [review](review/README.md), [placement-facts](placement-facts/README.md) and [claude-settings](claude-settings/README.md) have no
 installer: review is a skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose

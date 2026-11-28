@@ -693,6 +693,7 @@ describe("__fork-report on old, newer and empty state", () => {
       agentSlots: "off",
       waitFor: "off",
       usagePacingGate: "off",
+      accountOrder: "off",
       automaticUpdates: "off",
       reviewRules: "off",
       handoff: "off",
@@ -1145,6 +1146,7 @@ describe("__fork-report settings", () => {
       "placement: settings only so far; nothing reads them yet (later placement rows)",
     threadRoles: "calm sidebar: settings only so far; nothing reads them yet",
     assistant: "only offers Make assistant; the assistant is the threadRoles.assistant thread",
+    lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {
@@ -1489,6 +1491,7 @@ describe("__fork-report contract", () => {
       "settings",
     ]);
     expect(keys(report.fork.features)).toEqual([
+      "accountOrder",
       "activityProbe",
       "agentSlots",
       "automaticUpdates",
@@ -1502,6 +1505,7 @@ describe("__fork-report contract", () => {
     ]);
     expect(keys(report.fork.settings)).toEqual(
       [
+        "accountOrder",
         "activityProbe",
         "agentSlots",
         "automaticUpdates",

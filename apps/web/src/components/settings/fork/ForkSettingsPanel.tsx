@@ -13,6 +13,7 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings
 import { useSearchableSetting } from "../settingsSearch";
 import { AgentSlotsSettings, WaitsSettings } from "../WaitsAndSlotsSettings";
 import { AssistantSettings } from "./AssistantSettings";
+import { CalmSidebarSettings } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
 import { HandoffSettings } from "./HandoffSettings";
 import { McpProfileSettings } from "./McpProfileSettings";
@@ -22,6 +23,7 @@ import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
 import { ModelPolicySettings } from "./ModelPolicySettings";
 import { UsagePacingSettings } from "./UsagePacingSettings";
+import { WorkPanelSettings } from "./WorkPanelSettings";
 
 export function ForkSettingsPanel() {
   const { connectedEnvironments, scope } = useSettingsScope();
@@ -67,6 +69,8 @@ export function ForkSettingsPanel() {
       <HandoffSettings isProjectScope={isProjectScope} />
       <ReviewRulesSettings isProjectScope={isProjectScope} />
       {server(<AssistantSettings />)}
+      {server(<WorkPanelSettings />)}
+      {server(<CalmSidebarSettings />)}
       <PlaytestSettings isProjectScope={isProjectScope} />
       {server(<UpdatesSettings />)}
       {server(<OwnerQuestionsSettings />)}
