@@ -19,12 +19,13 @@ skill"). Adopting the kit: [REVIEW.md](REVIEW.md). The comment format the gate r
 
 The tier of a change is the gate's `weight`: each rule of the review block gives its paths a weight, and the heaviest
 weight any changed path hits decides. The tiers, with their defaults (the gate's `min_lenses` in
-[review.recommended.json](../../fork-ci/actions/pr-queue/review.recommended.json) and the kit's `runner`):
+[review.recommended.json](../../fork-ci/actions/pr-queue/review.recommended.json) and the kit's `weight_runners` and
+`runner`):
 
 | Tier     | Typical paths                                                                                                 | Lenses (default)                                                                                |
 | -------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | critical | stored data, migrations, deploy, security, the merge path, anything that can lose, duplicate or lock out data | at least **2 independent** lenses, each Opus 5.5 high, + one attack test or end-to-end scenario |
-| normal   | other code                                                                                                    | at least **1** lens, Opus 5.5 high                                                              |
+| normal   | other code                                                                                                    | at least **1** lens, Opus 5.5 medium                                                            |
 | light    | docs and other paths the rules mark light (never a protected path, below)                                     | **0**: CI only                                                                                  |
 
 **Always critical** (the gate's built-in protected paths, whatever rule they fall under): the queue config file, every
@@ -206,11 +207,13 @@ passes `--all-lenses` (that adds other lenses' reports and `not a lens:` notes, 
 
 ## 5. Who runs what
 
-Runners are kit settings, not rules: `runner` (default `claude-opus-5-5`, effort `high`) for every lens, `lens_runners`
-for a lens that needs another (a project may give its critical twin lenses `xhigh`; it may also raise the effort for
-authors and fixes of critical code, which no kit key sets), `audit_runner` (default `claude-fable-5-2`, effort `high`)
-for the stuck-PR audit and design options, and `forbidden_efforts` (default `low` and `max`: the highest effort cost
-about 3x for no reliable gain). The audit model is never a lens, and a cheaper model is never the only reviewer of
+Runners are kit settings, not rules: `weight_runners` (default `critical`: `claude-opus-5-5`, effort `high`) for every
+lens of a change of that tier, its code lens too, `runner` (default `claude-opus-5-5`, effort `medium`) for every
+other lens (medium matched high on normal code in the 2026-11-28 eval, not on critical code), `lens_runners` for a
+lens that needs another (a project may give its critical twin lenses `xhigh`; it may also raise the effort for authors
+and fixes of critical code, which no kit key sets), `audit_runner` (default `claude-fable-5-2`, effort `high`) for the
+stuck-PR audit and design options, and `forbidden_efforts` (default `low` and `max`: the highest effort cost about 3x
+for no reliable gain). The audit model is never a lens, and a cheaper model is never the only reviewer of
 important code (it missed a blocker in both its eval runs). The plan prints the runner of each lens. A project changes
 them from eval numbers ([eval/](eval/README.md)): the cheapest setting whose worst-case recall equals the best.
 
