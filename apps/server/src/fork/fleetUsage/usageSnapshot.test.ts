@@ -8,6 +8,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
+import { mergeFleet } from "./fleetMerge.ts";
 import {
   accountKey,
   type FleetUsageSource,
@@ -25,6 +26,7 @@ const limits = (over: Partial<ServerProviderUsageLimits> = {}): ServerProviderUs
 const account = (over: Partial<FleetUsageSourceAccount> = {}): FleetUsageSourceAccount => ({
   driver: "claudeAgent",
   identity: "claudeAgent:someone@example.test",
+  base: "claudeAgent:someone@example.test",
   local: "claude-main",
   name: "Claude",
   plan: "Max",
@@ -97,6 +99,70 @@ describe("usage snapshot", () => {
     }),
   );
 
+  // One Codex login whose workspace only one machine has read yet (Codex reports it only from a
+  // successful limits read): is it one account, as upstream's Limits key it, or two?
+  it.effect("counts one login once when only one machine reports its workspace", () =>
+    Effect.gen(function* () {
+      const codex = (over: Partial<FleetUsageSourceAccount>) =>
+        account({ driver: "codex", base: "codex:dev@example.test", name: "Codex", ...over });
+      const machineA = yield* readSnapshot([
+        source([codex({ identity: "codex:dev@example.test:ws-1", local: "codex-a" })]),
+      ]);
+      const machineB = yield* readSnapshot([
+        source([
+          codex({
+            identity: "codex:dev@example.test",
+            local: "codex-b",
+            limits: limits({ windows: [], unavailable: { reason: "probeFailed" } }),
+          }),
+        ]),
+      ]);
+      const NOW = Date.parse("2026-11-27T12:00:00Z");
+      const round = (id: string, shot: typeof machineA) => ({
+        environmentId: id as never,
+        label: id,
+        here: id === "a",
+        now: { _tag: "answered" as const, snapshot: shot },
+        last: { snapshot: shot!, receivedAt: NOW },
+      });
+      const answer = mergeFleet({
+        answeredAt: NOW,
+        linked: true,
+        machines: [round("a", machineA), round("b", machineB)],
+      });
+      expect(answer.accounts).toHaveLength(1);
+      expect(answer.accounts[0]?.machines.map((machine) => machine.label)).toEqual(["a", "b"]);
+      expect(answer.accounts[0]?.state).toBe("known");
+      expect(JSON.stringify([machineA, machineB])).not.toContain("dev@example.test");
+    }),
+  );
+
+  // On one machine: a provider and a hub report the same login, one without the workspace.
+  it.effect("keeps one login once on a machine when one source has no workspace", () =>
+    Effect.gen(function* () {
+      const withWorkspace = account({ identity: "claudeAgent:someone@example.test:org-1" });
+      const shot = yield* readSnapshot([source([withWorkspace]), source([account()])]);
+      expect(shot?.accounts).toHaveLength(1);
+      expect(shot?.accounts[0]?.key).toBe(accountKey(withWorkspace));
+    }),
+  );
+
+  // Two workspaces of one login are known: which one a report without a workspace belongs to is
+  // not known, so (as upstream's Limits) it is shown for this machine only.
+  it.effect("does not guess the workspace when the login has two", () =>
+    Effect.gen(function* () {
+      const shot = yield* readSnapshot([
+        source([
+          account({ identity: "claudeAgent:someone@example.test:org-1", local: "one" }),
+          account({ identity: "claudeAgent:someone@example.test:org-2", local: "two" }),
+          account({ local: "three" }),
+        ]),
+      ]);
+      expect(shot?.accounts).toHaveLength(3);
+      expect(shot?.accounts.filter((reading) => !reading.shared)).toHaveLength(1);
+    }),
+  );
+
   it.effect("reports no usage on a server with none of the sources", () =>
     Effect.gen(function* () {
       expect(yield* readSnapshot()).toBeNull();
@@ -128,6 +194,7 @@ describe("usage snapshot", () => {
         name: "Codex (work)",
         plan: "Plus",
         identity: "codex:dev@example.test",
+        base: "codex:dev@example.test",
       });
     }),
   );

@@ -16,6 +16,9 @@ import {
 } from "./baseSchemas.ts";
 import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
 
+/** Older than this, a reading's numbers are not shown (the server's and the client's limit). */
+export const FORK_FLEET_USAGE_STALE_AFTER_MS = 30 * 60 * 1000;
+
 /** The method name. Not in upstream's `WS_METHODS`: it is the fork's own. */
 export const FORK_FLEET_USAGE_METHOD = "fork.fleetUsage" as const;
 
@@ -28,6 +31,12 @@ export const ForkUsageReading = Schema.Struct({
   key: TrimmedNonEmptyString,
   /** `true`: `key` names the account on every machine, so the same account is shown once. */
   shared: Schema.Boolean,
+  /**
+   * With `shared`: a hash of the stable id without the workspace (equal to `key` when no workspace
+   * is reported). A reading with no workspace joins the one account with a workspace of the same
+   * `base`, as upstream's Limits key them. Absent from an older version: matched by `key` only.
+   */
+  base: Schema.optionalKey(TrimmedNonEmptyString),
   /** The provider driver (`claudeAgent`, `codex`, ...), a plain string so a new one still decodes. */
   driver: TrimmedNonEmptyString,
   /** The name the provider already shows for it (the instance's name, or the provider's). */

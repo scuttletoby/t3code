@@ -4,18 +4,40 @@
  * machine. A number is shown only from a machine that answered this round with a reading younger
  * than `STALE_AFTER_MS`; otherwise the account is `unknown` with why, never 0 or 100.
  */
-import type {
-  EnvironmentId,
-  ForkFleetMachineRef,
-  ForkFleetUsageAccount,
-  ForkFleetUsageAnswer,
-  ForkFleetUsageMachine,
-  ForkUsageReading,
-  ForkUsageSnapshot,
+import {
+  FORK_FLEET_USAGE_STALE_AFTER_MS,
+  type EnvironmentId,
+  type ForkFleetMachineRef,
+  type ForkFleetUsageAccount,
+  type ForkFleetUsageAnswer,
+  type ForkFleetUsageMachine,
+  type ForkUsageReading,
+  type ForkUsageSnapshot,
 } from "@t3tools/contracts";
 
 /** Older than this, a reading is not shown (the usage pacer's limit too: six missed UI checks). */
-export const STALE_AFTER_MS = 30 * 60 * 1000;
+export const STALE_AFTER_MS = FORK_FLEET_USAGE_STALE_AFTER_MS;
+
+/**
+ * The shared key a reading is shown under, by upstream's Limits rule (`accountKeyResolver` in
+ * packages/shared/src/usageLimits.ts): a reading with no workspace (`key` equal to its `base`)
+ * joins the one account of its `base` that has a workspace; with two or more such accounts it is
+ * not merged (`null`); with none it keeps its key. A reading with a workspace keeps its key.
+ */
+export const sharedKeyResolver = (readings: Iterable<ForkUsageReading>) => {
+  const workspaces = new Map<string, Set<string>>();
+  for (const reading of readings) {
+    if (!reading.shared || reading.base === undefined || reading.base === reading.key) continue;
+    workspaces.set(reading.base, (workspaces.get(reading.base) ?? new Set()).add(reading.key));
+  }
+  return (reading: ForkUsageReading): string | null => {
+    if (!reading.shared) return null;
+    if (reading.base === undefined || reading.base !== reading.key) return reading.key;
+    const known = workspaces.get(reading.base);
+    if (known === undefined) return reading.key;
+    return known.size === 1 ? [...known][0]! : null;
+  };
+};
 
 export const REASON_OLD_VERSION =
   "This machine's version does not report its usage, so its accounts are unknown here.";
@@ -107,6 +129,9 @@ export const mergeFleet = (input: {
 }): ForkFleetUsageAnswer => {
   const machines: Array<ForkFleetUsageMachine> = [];
   const seen = new Map<string, Array<Seen>>();
+  const sharedKey = sharedKeyResolver(
+    input.machines.flatMap((round) => round.last?.snapshot.accounts ?? []),
+  );
   for (const round of input.machines) {
     const ref = { environmentId: round.environmentId, label: round.label };
     const answeredAgoMs =
@@ -127,8 +152,8 @@ export const mergeFleet = (input: {
     );
     if (round.last === null) continue;
     for (const reading of round.last.snapshot.accounts) {
-      // An account with no stable id is this machine's alone: it is never merged with another's.
-      const key = reading.shared ? reading.key : `${round.environmentId}:${reading.key}`;
+      // An account with no stable id (or no single workspace to join) is this machine's alone.
+      const key = sharedKey(reading) ?? `${round.environmentId}:${reading.key}`;
       const entry: Seen = {
         machine: ref,
         reading,

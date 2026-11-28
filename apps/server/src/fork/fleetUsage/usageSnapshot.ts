@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { UsageLimitSources } from "../../usage/UsageLimitSources.ts";
+import { sharedKeyResolver } from "./fleetMerge.ts";
 
 /** One account a source found, before its id is hashed. Nothing here leaves the machine. */
 export interface FleetUsageSourceAccount {
@@ -32,6 +33,8 @@ export interface FleetUsageSourceAccount {
    * provider gives none, so the account is shown for this machine only.
    */
   readonly identity: string | null;
+  /** `identity` without the workspace (equal to it when none is reported); `null` with it. */
+  readonly base: string | null;
   /** Names the account on this machine when `identity` is `null` (the instance id). */
   readonly local: string;
   readonly name: string;
@@ -60,15 +63,15 @@ const hubIdentity = (account: {
   readonly email?: string | undefined;
   readonly workspaceId?: string | undefined;
   readonly usageLimits: ServerProviderUsageLimits;
-}): string | null => {
+}): Pick<FleetUsageSourceAccount, "identity" | "base"> => {
   const email = account.email?.trim().toLowerCase();
   const base = email
     ? `${account.driver}:${email}`
     : account.usageLimits.credentialFingerprint
       ? `${account.driver}:credential:${account.usageLimits.credentialFingerprint}`
       : null;
-  if (base === null) return null;
-  return account.workspaceId ? `${base}:${account.workspaceId}` : base;
+  if (base === null) return { identity: null, base: null };
+  return { identity: account.workspaceId ? `${base}:${account.workspaceId}` : base, base };
 };
 
 /** The providers this machine runs, as its Limits show them (`providersWithLimits`). */
@@ -92,6 +95,7 @@ export const providerSource: FleetUsageSource = {
               : identity.workspaceId
                 ? `${identity.base}:${identity.workspaceId}`
                 : identity.base,
+          base: identity?.base ?? null,
           local: provider.instanceId,
           name: provider.displayName?.trim() || driverName(provider.driver),
           plan: provider.auth.label?.trim() || undefined,
@@ -113,7 +117,7 @@ const hubSource: FleetUsageSource = {
     return snapshots.flatMap((source) =>
       source.accounts.map((account) => ({
         driver: account.driver,
-        identity: hubIdentity(account),
+        ...hubIdentity(account),
         local: `${source.id}:${account.id}`,
         name: `${driverName(account.driver)} (${source.label})`,
         plan: account.plan,
@@ -152,6 +156,9 @@ const toReading = (account: FleetUsageSourceAccount): ForkUsageReading => {
   return {
     key: accountKey(account),
     shared: account.identity !== null,
+    ...(account.identity !== null && account.base !== null
+      ? { base: accountKey({ identity: account.base, local: account.local }) }
+      : {}),
     driver: account.driver,
     name: account.name,
     ...(account.plan ? { plan: account.plan } : {}),
@@ -164,7 +171,7 @@ const toReading = (account: FleetUsageSourceAccount): ForkUsageReading => {
 /**
  * This machine's snapshot, or `null` when it has none of the sources (a server wired without
  * them, as in a test): then `usage` is left out of `t3_environment_read`, as on an older build.
- * The same account found twice here (a provider and a hub) is kept once, the fresher reading.
+ * One account found twice here (a provider and a hub, with or without workspace) is kept once.
  */
 export const readSnapshot = Effect.fn("ForkFleetUsage.readSnapshot")(function* (
   sources: ReadonlyArray<FleetUsageSource> = FLEET_USAGE_SOURCES,
@@ -187,7 +194,19 @@ export const readSnapshot = Effect.fn("ForkFleetUsage.readSnapshot")(function* (
   );
   const byKey = new Map<string, ForkUsageReading>();
   // A reading the schema would refuse is dropped, so it can never fail the whole answer.
-  for (const reading of found.flat().map(toReading).filter(isReading)) {
+  const readings = found.flat().map(toReading).filter(isReading);
+  const sharedKey = sharedKeyResolver(readings);
+  for (const read of readings) {
+    const key = sharedKey(read);
+    // No single workspace to join: shown for this machine only, as upstream's Limits do.
+    const reading: ForkUsageReading =
+      key === null
+        ? read.shared
+          ? (({ base: _base, ...rest }) => ({ ...rest, shared: false }))(read)
+          : read
+        : key === read.key
+          ? read
+          : { ...read, key };
     const seen = byKey.get(reading.key);
     if (seen === undefined || Date.parse(reading.checkedAt) > Date.parse(seen.checkedAt))
       byKey.set(reading.key, reading);

@@ -78,6 +78,51 @@ describe("mergeFleet", () => {
     expect(account?.ageMs).toBe(5000);
   });
 
+  // A machine that has not read the workspace yet reports the login without it (`key` = `base`).
+  it("joins a reading without a workspace to the one account of its login that has one", () => {
+    const answer = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("a", { snapshot: snapshot([reading({ key: "login:ws-1", base: "login" })]) }),
+        machine("b", {
+          snapshot: snapshot([
+            reading({ key: "login", base: "login", windows: [], unavailable: "probe failed" }),
+          ]),
+        }),
+      ],
+    });
+    expect(answer.accounts).toHaveLength(1);
+    expect(answer.accounts[0]).toMatchObject({ key: "login:ws-1", state: "known" });
+    expect(answer.accounts[0]?.machines.map((entry) => entry.label)).toEqual([
+      "Machine a",
+      "Machine b",
+    ]);
+  });
+
+  it("keeps a reading without a workspace per machine when its login has two workspaces", () => {
+    const answer = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("a", {
+          snapshot: snapshot([
+            reading({ key: "login:ws-1", base: "login" }),
+            reading({ key: "login:ws-2", base: "login" }),
+          ]),
+        }),
+        machine("b", { snapshot: snapshot([reading({ key: "login", base: "login" })]) }),
+        machine("c", { snapshot: snapshot([reading({ key: "login", base: "login" })]) }),
+      ],
+    });
+    expect(answer.accounts.map((account) => account.key).toSorted()).toEqual([
+      "b:login",
+      "c:login",
+      "login:ws-1",
+      "login:ws-2",
+    ]);
+  });
+
   it("never merges accounts without a stable id, even with the same local key", () => {
     const local = reading({ key: "same", shared: false });
     const answer = mergeFleet({
