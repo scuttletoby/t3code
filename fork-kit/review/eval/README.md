@@ -1,10 +1,10 @@
 # Review model eval
 
 This measures which model and effort finds the **confirmed** blocker and major bugs of past pull requests, so a
-project picks its lens runners (the kit settings' `runner` and `lens_runners`, [../REVIEW.md](../REVIEW.md)) from
-numbers. Run it again when new models arrive, or with more cases. Everything about the project (its repo, cases,
-work folder, the configs to compare, prices, where transcripts are) is in one eval config file; the harness is
-[../lib/review_eval.py](../lib/review_eval.py).
+project picks its lens runners (the kit settings' `runner`, `weight_runners` and `lens_runners`,
+[../REVIEW.md](../REVIEW.md)) from numbers. Run it again when new models arrive, or with more cases. Everything about
+the project (its repo, cases, work folder, the configs to compare, prices, where transcripts are) is in one eval config
+file; the harness is [../lib/review_eval.py](../lib/review_eval.py).
 
 ## What one earlier run showed
 
@@ -38,9 +38,9 @@ check, the CI test runner). Hits of each confirmed blocker or major bug, out of 
 - **Normal code: medium is at parity.** It found each bug at least as often as high (13 of 16 hits against 12 of 16;
   the state bugs of B and C included), with the same false positives (4 in 12 runs each). Over all cases a run cost
   0.68x ($0.95 against $1.40) and took 0.6x the time (2.5 against 4.1 active minutes).
-- **Critical code: it is not.** Medium missed the lazy-list bug and the lost-prints bug (a kill half-way) once more
-  each than high. So the kit's default is medium for `runner` and high for every lens of a critical change
-  (`weight_runners`).
+- **Critical code: not shown to be at parity.** Medium missed the lazy-list bug and the lost-prints bug (a kill
+  half-way) once more each than high. So the kit's default is medium for `runner` and high for every lens of a
+  critical change (`weight_runners`).
 - **Medium finds fewer minors** (24 of 68 against 33 of 68) and fewer new real issues (46 against 55). A project that
   wants its minors found keeps high.
 
