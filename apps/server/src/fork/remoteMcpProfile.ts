@@ -6,6 +6,7 @@
  */
 import {
   type EnvironmentId,
+  MCP_PROFILE_ASSISTANT,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
@@ -102,8 +103,12 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
           ),
     );
     let mcpProfile: McpProfileCarried;
+    /** The parent is the assistant's or a thread it started: carried as `assistant` either way. */
+    let assistantLineage: boolean;
     if (pick === "") {
-      mcpProfile = carryMcpProfile(yield* profileFor(parent).pipe(Effect.mapError(unknown)));
+      const resolved = yield* profileFor(parent).pipe(Effect.mapError(unknown));
+      mcpProfile = carryMcpProfile(resolved);
+      assistantLineage = resolved.assistantLineage;
     } else {
       // The pick, within the parent's profile, is what is sent: the machine there cuts the task to
       // it, never to the parent's wider one. Checked before anything is asked or sent.
@@ -122,11 +127,19 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
               },
         );
       }
-      mcpProfile = { name: picked.name, ...picked.profile };
+      // The assistant's lineage is carried by the name `assistant` (carryMcpProfile), so the machine
+      // there still gives the task the owner's rule; the pick's set is what is sent.
+      assistantLineage = checked.base.assistantLineage;
+      mcpProfile = {
+        name: assistantLineage ? MCP_PROFILE_ASSISTANT : picked.name,
+        ...picked.profile,
+      };
     }
     // `all` takes nothing away there, so an older machine, which gives the task its own profile
-    // for its role as before, widens nothing; it is not asked.
-    if (isEveryMcpTool(mcpProfile)) {
+    // for its role as before, widens nothing; it is not asked. Unless the thread is the assistant's
+    // (carried as `assistant`): there it must still get the owner's rule, which only a machine that
+    // applies a carried profile, and only on Claude, gives it.
+    if (isEveryMcpTool(mcpProfile) && !assistantLineage) {
       yield* recorded;
       return { mcpProfile };
     }

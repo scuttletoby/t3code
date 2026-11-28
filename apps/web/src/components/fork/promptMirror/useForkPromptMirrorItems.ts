@@ -1,0 +1,78 @@
+/**
+ * Fork (prompt mirror): what a parent thread's open delegated tasks wait on, as read-only banners
+ * (`GET /api/fork/prompt-mirror`), joined into both ChatView banner lists. Read on each thread
+ * change and polled, since a child's prompt need not change the parent's shell. Primary only.
+ */
+import type { MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import { useEffect, useState } from "react";
+
+import { useQuietThreadShell } from "../../../state/entities";
+import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
+import type { PromptMirrorRead } from "./promptMirrorApi";
+import { promptMirrorItems } from "./promptMirrorItems";
+
+/** While cards show: they go once their prompt is answered, which the parent's shell may not carry. */
+export const PROMPT_MIRROR_POLL_SHOWN_MS = 10_000;
+/** While none show: a child may start waiting without the parent's shell changing. */
+export const PROMPT_MIRROR_POLL_IDLE_MS = 30_000;
+
+const NO_ENTRIES: ReadonlyArray<MirrorEntry> = [];
+
+/** The mirror calls load on the first read, not with the composer (outside the hook: the React Compiler cannot compile `import()`). */
+const loadPromptMirrorApi = () => import("./promptMirrorApi");
+
+/** When to read again after a read: `null` stops (the thread is on another environment). */
+export function nextPromptMirrorRead(read: PromptMirrorRead): number | null {
+  if (read.type === "elsewhere") return null;
+  if (read.type === "failed") return PROMPT_MIRROR_POLL_IDLE_MS;
+  return read.mirror.entries.length > 0 ? PROMPT_MIRROR_POLL_SHOWN_MS : PROMPT_MIRROR_POLL_IDLE_MS;
+}
+
+/** The cards a read shows: none unless it read them (a failed read is never kept as old cards). */
+export function promptMirrorEntries(read: PromptMirrorRead): ReadonlyArray<MirrorEntry> {
+  return read.type === "read" ? read.mirror.entries : NO_ENTRIES;
+}
+
+const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
+
+export function useForkPromptMirrorItems(
+  threadRef: ScopedThreadRef | null,
+): ReadonlyArray<ComposerBannerStackItem> {
+  const environmentId = threadRef?.environmentId ?? null;
+  const threadId = threadRef?.threadId ?? null;
+  const shell = useQuietThreadShell(threadRef);
+  // The thread's change marker: a turn end, a request, a wake from a waiting task.
+  const changed = shell?.updatedAt ?? null;
+  const [read, setRead] = useState<{
+    readonly key: string;
+    readonly entries: ReadonlyArray<MirrorEntry>;
+  } | null>(null);
+  const key = environmentId !== null && threadId !== null ? `${environmentId}:${threadId}` : null;
+  const entries = read !== null && read.key === key ? read.entries : NO_ENTRIES;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's prompt mirror for this thread when it changes, and polls while the thread is open
+  useEffect(() => {
+    if (key === null || environmentId === null || threadId === null || changed === null) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const readOnce = async () => {
+      const { readPromptMirror } = await loadPromptMirrorApi();
+      const result = await readPromptMirror(
+        { environmentId, threadId },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      // A failed read shows nothing: the cards are a hint, the task's own thread holds the prompt.
+      setRead({ key, entries: promptMirrorEntries(result) });
+      const wait = nextPromptMirrorRead(result);
+      if (wait !== null) timer = setTimeout(() => void readOnce(), wait);
+    };
+    void readOnce();
+    return () => {
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [key, environmentId, threadId, changed]);
+
+  return entries.length === 0 ? NONE : promptMirrorItems(entries);
+}
