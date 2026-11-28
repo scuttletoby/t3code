@@ -3,6 +3,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { CAPACITY_RULE, capacityLevel, type CapacityFacts } from "./capacityRule.ts";
 import {
   AGENT_PEAK_RUNS,
+  AGENT_RUNS_TO_LOWER,
+  type AgentPeaks,
   ENFORCE_START,
   enforceCeilings,
   enforceCosts,
@@ -361,6 +363,13 @@ describe("enforce: costs come from the rule file", () => {
   });
 });
 
+/** `count` finished runs of `kind`, each at `mb`. */
+const runsOf = (kind: string, mb: number, count: number) => {
+  let peaks: AgentPeaks = {};
+  for (let run = 0; run < count; run++) peaks = recordAgentPeak(peaks, kind, mb);
+  return peaks;
+};
+
 describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
   it("no run yet: the start cost; then the highest peak x 1.15, rounded up to 128 MB", () => {
     expect(learnedAgentMb(CAPACITY_RULE, {}, LIGHT_KIND)).toBe(LIGHT_MB);
@@ -373,9 +382,57 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
     expect(learnedAgentMb(CAPACITY_RULE, more, WRITER_KIND)).toBe(WRITER_MB);
   });
 
-  it("learning only raises a cost: small runs keep the start cost", () => {
+  it("a few small runs keep the start cost", () => {
     const peaks = recordAgentPeak({}, WRITER_KIND, 100);
     expect(learnedAgentMb(CAPACITY_RULE, peaks, WRITER_KIND)).toBe(WRITER_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, runsOf(LIGHT_KIND, 200, 9), LIGHT_KIND)).toBe(LIGHT_MB);
+  });
+
+  it("enough small runs lower a cost below the start cost, to the learned one", () => {
+    // 200 MB x 1.15 = 230, up to 256: below the light start cost of 384 after 10 runs.
+    expect(AGENT_RUNS_TO_LOWER).toBe(10);
+    const light = runsOf(LIGHT_KIND, 200, AGENT_RUNS_TO_LOWER);
+    expect(learnedAgentMb(CAPACITY_RULE, light, LIGHT_KIND)).toBe(256);
+    // 500 MB x 1.15 = 575, up to 640: below the writer start cost of 768.
+    const writer = runsOf(WRITER_KIND, 500, AGENT_RUNS_TO_LOWER);
+    expect(learnedAgentMb(CAPACITY_RULE, writer, WRITER_KIND)).toBe(640);
+    // The raises still multiply the lowered cost.
+    expect(enforceCosts(CAPACITY_RULE, 1, light)[LIGHT_KIND]?.mb).toBe(320);
+  });
+
+  it("a lowered cost never goes under the rule's floor (minPercent of the start cost)", () => {
+    // 1 MB runs (a hostile or broken file's) learn 128 MB: the floor is 50 % of 384, 192.
+    const tiny = runsOf(LIGHT_KIND, 1, AGENT_PEAK_RUNS);
+    expect(learnedAgentMb(CAPACITY_RULE, tiny, LIGHT_KIND)).toBe(
+      Math.ceil((LIGHT_MB * CAPACITY_RULE.learnedBounds.minPercent) / 100),
+    );
+    expect(learnedAgentMb(CAPACITY_RULE, tiny, LIGHT_KIND)).toBe(192);
+    expect(learnedAgentMb(CAPACITY_RULE, runsOf(WRITER_KIND, 1, 20), WRITER_KIND)).toBe(384);
+  });
+
+  it("one big run raises a lowered cost again at once", () => {
+    const small = runsOf(LIGHT_KIND, 200, AGENT_PEAK_RUNS);
+    expect(learnedAgentMb(CAPACITY_RULE, small, LIGHT_KIND)).toBe(256);
+    expect(
+      learnedAgentMb(CAPACITY_RULE, recordAgentPeak(small, LIGHT_KIND, 1000), LIGHT_KIND),
+    ).toBe(1152);
+  });
+
+  it("peaks that are no reading (NaN, negative, zero, infinite) are no runs and never lower", () => {
+    let peaks = runsOf(LIGHT_KIND, 200, AGENT_RUNS_TO_LOWER - 1);
+    for (const bad of [Number.NaN, -1, 0, -0, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      for (let run = 0; run < AGENT_PEAK_RUNS; run++)
+        peaks = recordAgentPeak(peaks, LIGHT_KIND, bad);
+    }
+    expect(peaks[LIGHT_KIND]).toHaveLength(AGENT_RUNS_TO_LOWER - 1);
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(LIGHT_MB);
+    // A file of them reads as no runs: the start cost.
+    // Written as text: 1e400 parses to Infinity (JSON cannot hold NaN).
+    const zeros = Array(AGENT_PEAK_RUNS).fill(0).join(", ");
+    const text = `{ "version": 1, "peaks": { "${LIGHT_KIND}": [${zeros}, -5, 1e400, "1"] } }`;
+    const read = decodeAgentPeaks(CAPACITY_RULE, text).peaks;
+    expect(read).toEqual({});
+    expect(learnedAgentMb(CAPACITY_RULE, read, LIGHT_KIND)).toBe(LIGHT_MB);
   });
 
   it("only the last 20 runs count, so one big run is forgotten", () => {
@@ -391,7 +448,7 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
 
   it("a peak that is not a whole reading changes nothing", () => {
     const peaks = recordAgentPeak({}, LIGHT_KIND, 1000);
-    for (const bad of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+    for (const bad of [Number.NaN, -1, 0, Number.POSITIVE_INFINITY]) {
       expect(recordAgentPeak(peaks, LIGHT_KIND, bad)).toBe(peaks);
     }
   });
@@ -419,8 +476,14 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
 describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)", () => {
   it("reads back what it writes", () => {
     const peaks = recordAgentPeak(recordAgentPeak({}, LIGHT_KIND, 1000), WRITER_KIND, 900.2);
-    expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks(peaks))).toEqual(peaks);
-    expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks({}))).toEqual({});
+    expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks(peaks))).toEqual({
+      peaks,
+      newer: false,
+    });
+    expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks({}))).toEqual({
+      peaks: {},
+      newer: false,
+    });
   });
 
   it("a file that does not parse, or has another version or shape, holds no runs", () => {
@@ -432,12 +495,24 @@ describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)
       "[]",
       '"text"',
       JSON.stringify({ peaks }),
-      JSON.stringify({ version: 2, peaks }),
+      JSON.stringify({ version: 0, peaks }),
+      JSON.stringify({ version: 1.5, peaks }),
       JSON.stringify({ version: "1", peaks }),
+      JSON.stringify({ version: "2", peaks }),
       JSON.stringify({ version: 1, peaks: [1000] }),
       JSON.stringify({ version: 1, peaks: null }),
     ]) {
-      expect(decodeAgentPeaks(CAPACITY_RULE, text), text).toEqual({});
+      expect(decodeAgentPeaks(CAPACITY_RULE, text), text).toEqual({ peaks: {}, newer: false });
+    }
+  });
+
+  it("a newer server's file holds no runs for this one and is marked newer, not to overwrite", () => {
+    const peaks = { [LIGHT_KIND]: [1000] };
+    for (const text of [
+      JSON.stringify({ version: 2, peaks }),
+      JSON.stringify({ version: 7, peaks: "a shape this server does not know" }),
+    ]) {
+      expect(decodeAgentPeaks(CAPACITY_RULE, text), text).toEqual({ peaks: {}, newer: true });
     }
   });
 
@@ -454,16 +529,14 @@ describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)
         "no-such-kind": [5000],
       },
     });
-    expect(decodeAgentPeaks(CAPACITY_RULE, text)).toEqual({
+    expect(decodeAgentPeaks(CAPACITY_RULE, text).peaks).toEqual({
       [LIGHT_KIND]: [2000, 451],
       [WRITER_KIND]: many.slice(-AGENT_PEAK_RUNS),
     });
     // A kind kept as something other than a list of runs holds none.
     expect(
-      decodeAgentPeaks(
-        CAPACITY_RULE,
-        JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: 1000 } }),
-      ),
+      decodeAgentPeaks(CAPACITY_RULE, JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: 1000 } }))
+        .peaks,
     ).toEqual({});
   });
 });
