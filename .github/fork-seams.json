@@ -42,12 +42,30 @@
     },
     "packages/source-control-github/src/server/gitHubIssueJson.ts": {
       "why": "Waiting on you applies the owner-question re-ask rule (fork file packages/contracts/src/forkOwnerQuestions.ts): a person's label after the last decision asks again, a bot's does not. Upstream's issue read already asks GitHub for each actor's __typename but drops it, so the page cannot tell a bot's label from a person's. The fork's line marks a bot actor with isBot, as upstream's pull request read does (gitHubPullRequestJson.ts toActor). Drop this seam when upstream's issue actors carry isBot.",
+      "added": [
+        "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
+        "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+      ]
+    },
+    "packages/contracts/src/issue.ts": {
+      "why": "Waiting on you counts an owner decision only from the repository's owner, a member or a collaborator, as the owner-questions action does (fork file packages/contracts/src/forkOwnerQuestions.ts). An issue comment carries GitHub's author association in one optional field, read by the fork's own query (fork file packages/source-control-github/src/server/forkIssueCommentAuthors.ts); a tracker that does not say leaves it out. Drop this seam when upstream's comments carry an author association.",
       "added": [],
       "announced": {
         "since": "2026-11-28",
         "added": [
-          "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
-          "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+          "authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions"
+        ]
+      }
+    },
+    "packages/source-control-github/src/server/GitHubIssueTracker.ts": {
+      "why": "An issue's decision comments get GitHub's author association (owner questions' author check): getIssue hands its comments to the fork file forkIssueCommentAuthors.ts, which reads GitHub's REST comment list once more only for an issue with a comment the rule reads as a decision, and gives a failed read's decisions null (decides nothing). Upstream's issue query asks for no association; asking GraphQL for it would add its enum to the shared generated schema file, which stays upstream's. Drop this seam when upstream's issue read carries an author association.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as ForkIssueCommentAuthors from \"./forkIssueCommentAuthors.ts\"; // Fork: owner questions",
+          "const forkCommentAuthors = yield* ForkIssueCommentAuthors.make; // Fork: owner questions",
+          "comments: yield* forkCommentAuthors(input, detail.comments), // Fork: owner questions"
         ]
       }
     },
