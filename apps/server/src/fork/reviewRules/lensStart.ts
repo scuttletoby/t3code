@@ -417,7 +417,8 @@ function readPull(
   );
   const rounds = startRounds(block, history, head, pull.changeOf);
   // The lenses this base can start, by key: the config's, then the input's names (built-in prompt).
-  const approachKey = lensKey(block.rounds.approach_lens);
+  const approachLens = block.rounds.approach_lens;
+  const approachKey = approachLens === undefined ? null : lensKey(approachLens);
   const known = new Map<string, KnownLens>();
   for (const [name, { prompt }] of Object.entries(block.lenses)) {
     const key = lensKey(name);
@@ -478,7 +479,16 @@ function readPull(
           : ""),
     };
   }
-  if (rounds.approach) add(block.rounds.approach_lens);
+  if (rounds.approach) {
+    if (approachLens === undefined) {
+      return {
+        refused:
+          `the \`review\` block at ${pull.base} has rounds.approach_at ${block.rounds.approach_at}, but it ` +
+          "names no approach lens (rounds.approach_lens): no lens is started rather than too few",
+      };
+    }
+    add(approachLens);
+  }
   const sameChange = pull.sameChange ?? (() => false);
   // In enforce, with findings judged, the gate fails these until that lens posts again.
   const again =
