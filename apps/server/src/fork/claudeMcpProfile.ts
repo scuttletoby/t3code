@@ -4,6 +4,7 @@
  * the groups fixed as each query opens. A profile that cannot be applied refuses the turn instead
  * of starting it with every tool: the owner chose refusing over warning.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   BUILTIN_TOOL_NAMES,
   type HookCallback,
@@ -28,6 +29,7 @@ import {
 import { isDelegatedTaskThread } from "@t3tools/provider-core/server/IdAllocator";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -772,7 +774,8 @@ const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread)
   }
   const store = Option.isSome(sql)
     ? yield* ProjectionStore.ProjectionStoreV2.pipe(
-        Effect.provide(ProjectionStore.layer),
+        // Upstream's store layer needs a Digest; this read builds its own store.
+        Effect.provide(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
         Effect.provideService(SqlClient.SqlClient, sql.value),
       )
     : undefined;
