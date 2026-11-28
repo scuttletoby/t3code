@@ -16,7 +16,9 @@ import {
   type LensStartPlan,
   type LensStartPost,
 } from "./lensStart.ts";
+import { lensHeader, lensKey, namesALens } from "./lensComment.ts";
 import type { ReviewBlock } from "./plan.ts";
+import { strip } from "./pyText.ts";
 
 /** One comment, review or inline review comment as GitHub gave it, in the gate's list order. */
 export interface RawPost {
@@ -149,6 +151,54 @@ export interface QueueConfig {
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+const ROUND_KEYS = ["approach_at", "max", "approach_lens"];
+const MAX_ROUNDS = 20;
+const isRound = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_ROUNDS;
+
+/** review_config._lens_name and a declared lens: one name, written the way the gate reads it in a lens header. */
+function namesDeclaredLens(name: unknown, lenses: Readonly<Record<string, unknown>>): boolean {
+  if (typeof name !== "string" || name === "" || strip(name) !== name || /[\n\r]/u.test(name))
+    return false;
+  try {
+    const header = lensHeader(`lens: ${name}`);
+    return (
+      namesALens(name) &&
+      header !== null &&
+      lensKey(header[0]) === lensKey(name) &&
+      Object.hasOwn(lenses, name)
+    );
+  } catch {
+    return false; // a code point this runtime and the gate's Python read differently: refused, as no lens
+  }
+}
+
+/**
+ * Why `review.rounds` is not one review_config._rounds reads, or null: the same values pass, held to the shared
+ * `round_configs` vectors. approach_at a round 1-20, or null for no approach lens (a missing one is refused); max a
+ * round 1-20, not below approach_at; approach_lens a declared lens, which may be left out only when approach_at is null.
+ */
+function roundsRefusal(rounds: unknown, lenses: Readonly<Record<string, unknown>>): string | null {
+  if (!isRecord(rounds)) return "`review.rounds` is not an object";
+  const unknown = Object.keys(rounds).find((key) => !ROUND_KEYS.includes(key));
+  if (unknown !== undefined)
+    return `\`review.rounds\` has the unknown key ${JSON.stringify(unknown)}`;
+  if (!Object.hasOwn(rounds, "approach_at")) {
+    return "`review.rounds` has no approach_at (null is no approach lens)";
+  }
+  const at = rounds.approach_at;
+  if (at !== null && !isRound(at)) {
+    return `\`review.rounds.approach_at\` is not a whole number 1-${MAX_ROUNDS} or null`;
+  }
+  if (!isRound(rounds.max)) return `\`review.rounds.max\` is not a whole number 1-${MAX_ROUNDS}`;
+  if (at !== null && rounds.max < at) return "`review.rounds.max` is below approach_at";
+  if (at === null && !Object.hasOwn(rounds, "approach_lens")) return null;
+  if (!namesDeclaredLens(rounds.approach_lens, lenses)) {
+    return "`review.rounds.approach_lens` names no lens declared in `review.lenses`";
+  }
+  return null;
+}
+
 const isStrings = (value: unknown): value is ReadonlyArray<string> =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
@@ -182,21 +232,18 @@ export function parseQueueConfig(text: string): QueueConfig | string {
   }
   const review = raw.review;
   if (review !== undefined) {
-    const rounds = isRecord(review) ? review.rounds : undefined;
     if (
       !isRecord(review) ||
       !Array.isArray(review.rules) ||
       !isRecord(review.lenses) ||
-      !isRecord(rounds) ||
-      typeof rounds.approach_at !== "number" ||
-      typeof rounds.max !== "number" ||
-      typeof rounds.approach_lens !== "string" ||
       Object.values(review.lenses).some(
         (lens) => !isRecord(lens) || typeof lens.prompt !== "string",
       )
     ) {
       return "its `review` block is not one the gate reads";
     }
+    const why = roundsRefusal(review.rounds, review.lenses);
+    if (why !== null) return `its \`review\` block is not one the gate reads: ${why}`;
   }
   return {
     requiredChecks: raw.required_checks,
