@@ -3,6 +3,7 @@
  * runs again, restarts, grows its owed set, stops half-way, meets an unreadable or first-format
  * record, a busy or stopped parent, and rows with no delivery state; a task is reminded once.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   type CommandId,
@@ -257,9 +258,10 @@ const warningLogs = (into: Array<string>) =>
   );
 
 // Upstream's projection and the reminder's own reads, over one real database.
-const realStores = Layer.mergeAll(DelegatedResultsStore.layer, ProjectionStore.layer).pipe(
-  Layer.provideMerge(SqlitePersistence.layerMemory),
-);
+const realStores = Layer.mergeAll(
+  DelegatedResultsStore.layer,
+  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
 
 /** Lets forked fibers reach their next sleep (or finish) before the clock moves or a check. */
 const settle = Effect.repeat(Effect.yieldNow, { times: 20 });
