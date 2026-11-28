@@ -1,6 +1,7 @@
 // Fork: a chat file link naming an environment downloads, previews media and opens in the files
 // viewer through that environment's own connection.
 import {
+  type AuthEnvironmentScope,
   AuthFilesystemReadScope,
   AuthStandardClientScopes,
   EnvironmentId,
@@ -13,6 +14,7 @@ import { act, render } from "../../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
 import { filesystemEnvironment } from "../../state/filesystem";
+import type { environmentSession } from "../../state/session";
 
 const state = vi.hoisted(() => ({
   createAssetUrl: vi.fn(),
@@ -44,18 +46,21 @@ vi.mock(import("../../state/server"), async (original) => {
   };
 });
 vi.mock(import("../../state/session"), async (original) => {
-  const { AuthStandardClientScopes } = await import("@t3tools/contracts");
-  const granted = new Set<string>(AuthStandardClientScopes);
-  const hasScope = (environmentId: unknown, scope: string) =>
-    environmentId !== null &&
-    granted.has(scope) &&
-    !(state.noFileRead && environmentId === "env-there" && scope === AuthFilesystemReadScope);
   const actual = await original();
   const { Atom, AsyncResult } = await import("effect/reactivity");
+  const { appAtomRegistry } = await import("../../rpc/atomRegistry");
   // This device's session on the environment, which `setup` reads as answered: a connected
   // environment whose session is not read yet is still connecting, so its scopes may yet pass.
   const session = Atom.make(AsyncResult.initial<unknown>()).pipe(Atom.keepAlive);
   state.sessionAtom = session;
+  // Scopes come from that session, as the real readers' do: none while it is not read.
+  const hasScope = (environmentId: unknown, scope: AuthEnvironmentScope) =>
+    environmentId !== null &&
+    actual.sessionHasScope(
+      appAtomRegistry.get(session) as Parameters<typeof actual.sessionHasScope>[0],
+      scope,
+    ) &&
+    !(state.noFileRead && environmentId === "env-there" && scope === AuthFilesystemReadScope);
   return {
     ...actual,
     environmentSession: {
@@ -108,6 +113,9 @@ import { toastManager } from "../ui/toast";
 
 const HERE = EnvironmentId.make("env-here");
 
+/** What the real session atom fails with, so the mock's session is set as the real one could be. */
+type SessionError = Atom.Failure<ReturnType<typeof environmentSession.sessionStateAtom>>;
+
 const SESSION_READ = AsyncResult.success({
   authenticated: true,
   scopes: [...AuthStandardClientScopes],
@@ -116,12 +124,12 @@ const SESSION_READ = AsyncResult.success({
 function setup(
   connected: ReadonlyArray<string>,
   saved: ReadonlyArray<[string, { label: string; phase: string }]> = [],
-  session: AsyncResult.AsyncResult<unknown, unknown> = SESSION_READ,
+  session: AsyncResult.AsyncResult<unknown, SessionError> = SESSION_READ,
 ) {
   state.connected = new Set(connected);
   state.noFileRead = false;
   appAtomRegistry.set(
-    state.sessionAtom as Atom.Writable<AsyncResult.AsyncResult<unknown>>,
+    state.sessionAtom as Atom.Writable<AsyncResult.AsyncResult<unknown, SessionError>>,
     session,
   );
   appAtomRegistry.set(
