@@ -251,7 +251,12 @@ function judge(
   pull: LensArmPullRequest,
   head: string,
   overridePrefix: string,
-): { readonly rounds: Rounds; readonly unread: ReadonlyArray<string>; readonly passes: boolean } {
+): {
+  readonly rounds: Rounds;
+  readonly unread: ReadonlyArray<string>;
+  readonly split: string | null;
+  readonly passes: boolean;
+} {
   const sameChange = pull.sameChange ?? (() => false);
   const rounds = gateRounds(block, posts, head, sameChange, pull.changeOf, overridePrefix);
   const required = new Map<string, string>();
@@ -274,7 +279,16 @@ function judge(
           .filter(([key]) => !required.has(key) && off(key))
           .map(([key, read]) => read.name ?? key),
       ];
-  return { rounds, unread, passes: passes && rounds.problems.length === 0 };
+  // Each lens reads this head's change, but not one commit: the gate needs one.
+  const split =
+    passes || unread.length > 0
+      ? null
+      : `the lens comments read different commits of this head's change (` +
+        [...reads]
+          .map(([key, read]) => `${read.name ?? key} reads ${read.sha?.slice(0, 12)}`)
+          .join(", ") +
+        "), and the gate needs every lens comment to name one head";
+  return { rounds, unread, split, passes: passes && rounds.problems.length === 0 };
 }
 
 /** review_config._override_authors: GitHub logins, each once (case-insensitive), at most 20; else why not. */
@@ -495,6 +509,7 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
     }
     if (why === undefined) {
       if (now.rounds.problems.length > 0) return refuse("findings", now.rounds.problems.join("; "));
+      if (now.split !== null) return refuse("unread", `${now.split}: call lens_start`);
       return refuse(
         "unread",
         `lens ${now.unread.join(", ")} does not read this head ${head}: call lens_start, or give \`why\` ` +
@@ -533,6 +548,7 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       );
     }
     const left = [...after.rounds.problems];
+    if (after.split !== null) left.unshift(after.split);
     if (after.unread.length > 0) {
       left.unshift(
         `lens ${after.unread.join(", ")} has no read an override can cover (an override adds no lens; the approach ` +

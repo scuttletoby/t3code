@@ -273,6 +273,14 @@ describe("lens_arm arms only a head the gate passes", () => {
     if (plan.kind === "arm") assert.strictEqual(plan.round, 3);
   });
 
+  it("two lenses reading two commits of the head's change: the refusal names both reads (review r1)", () => {
+    const plan = arm({
+      posts: [post("code", A), post("other", B)],
+      pull: { sameChange: (s) => s === B },
+    });
+    refusedWith(plan, "unread", /read different commits.*code reads a{12}.*other reads b{12}/u);
+  });
+
   it("a round past the cap is refused", () => {
     const posts = [post("code", C), post("code r2", B), post("code r5", A)];
     refusedWith(arm({ posts }), "findings", /past the cap of 4/u);
