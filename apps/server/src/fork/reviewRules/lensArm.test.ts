@@ -301,6 +301,42 @@ describe("lens_arm reads a quick check the why cites (owner's rule, #888)", () =
     assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
   });
 
+  it("only a bare `yes` lets the head through: `yes|no`, `yes/no`, `yes, but` and `yes? no` are refused", () => {
+    for (const nit of [
+      "yes|no",
+      "yes/no",
+      "yes, but the parser change is not",
+      "yes? no",
+      "yes no",
+    ]) {
+      const q = quick(A, nit);
+      refusedWith(
+        arm({ posts: [post("code", B), q], why: q.where }),
+        "quickCheck",
+        /says `nit-only:/u,
+      );
+    }
+    const q = quick(A, "Yes");
+    assert.strictEqual(arm({ posts: [post("code", B), q], why: q.where }).kind, "arm");
+  });
+
+  it("an escaped, entity, zero-width or look-alike `nit-only: no` is read as the gate reads lines", () => {
+    for (const line of [
+      "nit-only\\: no",
+      "nit-only&#58; no",
+      "nit\u200b-only: no",
+      "nit-оnly: no",
+    ]) {
+      assert.include(nitOnlyValues(line), "no", line);
+      const q = post("quick-check", A, `nit-only: yes\n${line}\n${CLEAN}`);
+      refusedWith(
+        arm({ posts: [post("code", B), q], why: q.where }),
+        "quickCheck",
+        /nit-only: no/u,
+      );
+    }
+  });
+
   it("a cited lens report that is no quick check is only cited", () => {
     const r = post("code", B);
     const plan = arm({ posts: [r], why: `round 1 ${idOf(r)}, test names only since` });

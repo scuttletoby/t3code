@@ -6,7 +6,7 @@
 import type { EffectiveReviewRules } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-import { readFindings } from "./findings.ts";
+import { fold, readFindings } from "./findings.ts";
 import {
   NO_HEADER,
   fenceStep,
@@ -50,7 +50,8 @@ export const LENS_ARM_WHY_MAX = 500;
 const QUICK_CHECK = "quick-check";
 /** A comment a `why` cites: the anchor of a GitHub comment, review or inline comment URL. */
 const CITED_RE = /#(issuecomment-\d+|pullrequestreview-\d+|discussion_r\d+)\b/giu;
-const NIT_ONLY_RE = /^nit-only\s*:\s*(.*)$/iu;
+/** A `nit-only:` line, also spelled `nit only` or `nit_only`, read folded (review_judge.fold). */
+const NIT_ONLY_RE = /^nit[\s_-]*only\s*:\s*(.*)$/iu;
 /** Newer than any GitHub date, so T3's planned override is the newest post, as it is once posted. */
 const PLANNED_WHEN = "9999-12-31T23:59:59Z";
 
@@ -171,7 +172,11 @@ export function gateRounds(
   return judgeRounds(review, history, reports, decided, changeOf, overridePrefix);
 }
 
-/** The values of a comment's `nit-only:` lines outside fences, indented blocks and quotes, lower-case. */
+/**
+ * The values of a comment's `nit-only:` lines outside fences, indented blocks and quotes, lower-case, each line read
+ * as review_judge.has_state_line reads one (folded: escapes, entities, format characters and look-alikes gone) and
+ * also with the narrow markdown reading, so a `nit-only\\: no` GitHub shows as `nit-only: no` is read too.
+ */
 export function nitOnlyValues(body: string): string[] {
   const out: string[] = [];
   let fence: string | null = null;
@@ -179,14 +184,18 @@ export function nitOnlyValues(body: string): string[] {
     let fenced: boolean;
     [fence, fenced] = fenceStep(fence, raw);
     if (fenced || /^(?: {4}|\t| {0,3}>)/u.test(raw)) continue;
-    const m = NIT_ONLY_RE.exec(normLine(raw));
-    if (m) out.push(m[1]!.trim().toLowerCase());
+    const line = new Set<string>();
+    for (const narrow of [false, true]) {
+      const m = NIT_ONLY_RE.exec(normLine(fold(raw), narrow));
+      if (m) line.add(m[1]!.trim().toLowerCase());
+    }
+    out.push(...line);
   }
   return out;
 }
 
-/** A `nit-only:` value that lets the head through. */
-const isYes = (value: string) => /^yes\b/u.test(value);
+/** A `nit-only:` value that lets the head through: a bare `yes`, nothing after it (not `yes|no`, `yes, but`). */
+const isYes = (value: string) => value === "yes";
 
 /** Why a cited quick check does not let `head` through, or null when it does. */
 function quickCheckProblem(
