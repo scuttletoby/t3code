@@ -209,7 +209,7 @@ describe("lens_arm arms only a head the gate passes", () => {
         /override_authors/u,
       );
     }
-    const noAuthor: LensStartPost = { ...personOverride(A, "x"), author: undefined };
+    const { author: _author, ...noAuthor } = personOverride(A, "x");
     const rounds = gateRounds({ ...basic, override_authors: [""] }, [...posts, noAuthor], A);
     assert.isAbove(rounds.problems.length, 0, "an override with no author cleared the major");
     // The same helper lens_start's postAgainKeys uses.

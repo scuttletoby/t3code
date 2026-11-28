@@ -273,7 +273,7 @@ function newestOverride(
   posts.forEach((post, i) => {
     if (!trustedOverride(post) || !only(post)) return;
     const at: PostAt = [post.when, i];
-    if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override };
+    if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override! };
   });
   return newest;
 }
