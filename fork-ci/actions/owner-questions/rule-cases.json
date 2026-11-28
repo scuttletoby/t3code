@@ -52,6 +52,7 @@
     { "rule": "default", "title": "Q1: no topic before it", "labels": [], "expect": false },
     { "rule": "default", "title": "Fix Q1 numbers in the report", "labels": [], "expect": false },
     { "rule": "default", "title": "Topic Q1234: too many digits", "labels": [], "expect": false },
+    { "rule": "default", "title": "Topic Q١: not ASCII digits", "labels": [], "expect": false },
     {
       "rule": "default",
       "title": "Plain bug report",
@@ -89,7 +90,23 @@
     { "rule": "default", "body": "Waiting on the owner decision for this", "expect": false },
     { "rule": "default", "body": "", "expect": false },
     { "rule": "renamed", "body": "Decided: go.", "expect": true },
-    { "rule": "renamed", "body": "Owner decision: go.", "expect": false }
+    { "rule": "renamed", "body": "Owner decision: go.", "expect": false },
+    { "rule": "default", "body": "Owner decision 2026-11-14: **yes**. Go.", "expect": true },
+    {
+      "rule": "default",
+      "body": "Owner decision 2026-11-27 (in chat, #1073): keep both.",
+      "expect": true
+    },
+    { "rule": "default", "body": "**Owner decision 2026-11-14:** yes", "expect": true },
+    { "rule": "default", "body": "**Owner decision** 2026-11-14: yes", "expect": true },
+    { "rule": "default", "body": "Owner decision 2026-11-14 needed first", "expect": false },
+    { "rule": "default", "body": "Owner decision 2026-11-14", "expect": false },
+    { "rule": "default", "body": "Owner decision 2026-1-4: yes", "expect": false },
+    { "rule": "default", "body": "Owner decision 20261114: yes", "expect": false },
+    { "rule": "default", "body": "Owner decision ٢٠٢٦-١١-١٤: yes", "expect": false },
+    { "rule": "default", "body": "Owner decision ２０２６-１１-１４: yes", "expect": false },
+    { "rule": "default", "body": "Owner decision needed 2026-11-14: soon", "expect": false },
+    { "rule": "renamed", "body": "Decided 2026-11-14: go.", "expect": true }
   ],
   "//decisionComments": "Who wrote it: GitHub's author_association. Only the owner, a member or a collaborator decides; anyone can comment on a public repository. No authorAssociation key: the source does not say (T3's page), so the words alone count; null decides nothing.",
   "decisionComments": [
@@ -168,5 +185,250 @@
       "expect": true
     },
     { "rule": "renamed", "authorAssociation": "NONE", "body": "Decided: go.", "expect": false }
+  ],
+  "//answers": "Whether the decisions answer the question as it is asked now: a label a person (byBot false) put back after the last decision asks again; a bot's label does not; an unlabelled question is answered by any decision. Times are compared as times.",
+  "answers": [
+    {
+      "//": "no decision: waiting",
+      "rule": "default",
+      "labelled": false,
+      "comments": [
+        {
+          "body": "A note",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [],
+      "expect": false
+    },
+    {
+      "//": "a title question, decided: answered, whatever the label events",
+      "rule": "default",
+      "labelled": false,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "labelled, decided after the label went on: answered",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-01T00:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "labelled again by a person after the decision: asked again, waiting",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-01T00:00:00Z"
+        },
+        {
+          "label": "Status:Needs-Owner-Decision",
+          "byBot": false,
+          "createdAt": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "expect": false
+    },
+    {
+      "//": "a newer decision answers the re-asked question",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        },
+        {
+          "body": "Owner decision 2026-11-26: B",
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-11-26T00:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "a bot's label after the decision does not ask again",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": true,
+          "createdAt": "2026-11-20T10:00:05Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "another label after the decision does not ask again",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "bug",
+          "byBot": false,
+          "createdAt": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "labelled, no label events (a tracker without them): the decision counts",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [],
+      "expect": true
+    },
+    {
+      "//": "only a stranger's newer decision: still waiting",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        },
+        {
+          "body": "Owner decision: B",
+          "authorAssociation": "NONE",
+          "createdAt": "2026-11-27T00:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "expect": false
+    },
+    {
+      "//": "a decision with no time counts only while nobody asked by label",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-01T00:00:00Z"
+        }
+      ],
+      "expect": false
+    },
+    {
+      "//": "times in two ISO forms compare as times, not text",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00.500Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "a renamed rule's own label asks again",
+      "rule": "renamed",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Decided: go.",
+          "authorAssociation": "COLLABORATOR",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "needs-decision",
+          "byBot": false,
+          "createdAt": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "expect": false
+    }
   ]
 }

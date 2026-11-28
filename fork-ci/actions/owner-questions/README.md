@@ -10,11 +10,12 @@ you" page reads up to 200 per repository, plus every labelled one).
 An issue (not a pull request) **asks the owner** when it carries the label, or its title starts with one of the title
 prefixes as a word (`Owner question: ...`, not `Owner questions are ...`), or, with `topicQuestionTitles`, it reads
 `<Topic> Q<n>: ...` (`Issues page Q1: how far?`). Case does not matter. A comment **answers** it when it starts with
-the decision prefix and then `:` or ` (` (`Owner decision: yes`, `Owner decision (in chat): yes`, bold allowed);
-`Owner decision needed ...` does not. Only someone who may decide answers: the comment's GitHub `author_association` is
+the decision prefix, then an optional ISO date, then `:` or ` (` (`Owner decision: yes`, `Owner decision (in chat):
+yes`, `Owner decision 2026-11-14: yes`, bold allowed); `Owner decision needed ...` does not. Only someone who may decide answers: the comment's GitHub `author_association` is
 `OWNER`, `MEMBER` or `COLLABORATOR`. Anyone can comment on a public repository, and a stranger's `Owner decision:`
 answers nothing. A question asked again (its label put back by a person after the last decision) waits again until a
-newer decision; a label a bot put on (this action, on a question asked by title) does not ask again. The defaults:
+newer decision; a label this action put on (a bot's, or, with a personal access token, the token's own login's) does
+not ask again. The defaults:
 
 | Key                   | Default                       |
 | --------------------- | ----------------------------- |
@@ -24,12 +25,29 @@ newer decision; a label a bot put on (this action, on a question asked by title)
 | `decisionPrefix`      | `Owner decision`              |
 
 This is the rule of T3's own pages and tools (`packages/contracts/src/forkOwnerQuestions.ts`); both copies run the
-cases in [`rule-cases.json`](rule-cases.json), so they cannot drift.
+cases in [`rule-cases.json`](rule-cases.json) (who may decide, the dated form and the re-ask rule), so they cannot
+drift. T3's "Waiting on you" page applies the re-ask rule from the issue's label events (a bot's label counts as a
+person's until the GitHub issue read marks bots, a line announced in `.github/fork-seams.json`; the action then takes
+the label off within a run and the two agree again). It applies the author check once T3's issue read carries each
+comment's association; until then it reads a comment by its words, so a stranger's `Owner decision:` can hide a
+question there that this action keeps labelled.
+
+Known limits (the first two fail toward "waiting": the label stays, the question shows; the third toward "answered"):
+
+- **An edited comment.** A decision's time is when its comment was written. An older comment edited into a decision
+  counts, but not against a person's label put on after it was written: post a new decision instead.
+- **A private organisation member.** In an organisation's repository, a member whose membership is private may be
+  `CONTRIBUTOR` to the workflow's token, and their decisions then count for nothing. Make the membership public, add
+  them as a collaborator, or run with a token of a member of the organisation.
+- **A personal access token that is a person's.** The token's own label events are this action's writes, so a label
+  that person puts back by hand does not ask again either. Use `GITHUB_TOKEN`, an app's token or a bot account's.
 
 ## What it does
 
 - Reads every open issue of each repository (all pages) and the comments of each owner question that has any, and the
-  label events of a labelled one that a decider has answered.
+  label events of a labelled one that a decider has answered (and once, when a person's label event is found, the
+  token's own login: `GET /user`; a 403 there means a token with no user, read as none, but a rate-limited 403 or a
+  429 fails the step).
 - Writes the waiting questions to the job summary (a table) and the log, and sets the outputs.
 - **`label` mode:** puts the label on a waiting question that lacks it (a question asked by title), and takes it off an
   answered one that still has it. Nothing else is written, and a second run changes nothing. GitHub creates the label
@@ -91,8 +109,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   label:
-    # The default branch only: a workflow_dispatch may pick any branch, whose config could rename the label.
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # The default branch only: a workflow_dispatch may pick any branch, whose config could rename the label. A
+    # schedule's payload may have no repository, and a schedule runs on the default branch.
+    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
