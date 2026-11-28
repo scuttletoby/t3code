@@ -108,6 +108,32 @@ describe("the effective values", () => {
     );
   });
 
+  it("shows each weight's runner after the lens runners, and asks before a save drops them", () => {
+    const high = { driver: "claudeAgent", model: "claude-opus-5-5", effort: "high" };
+    const stored = fromFile({
+      preset: "recommended",
+      runner: { ...high, effort: "medium" },
+      weightRunners: { critical: high },
+    });
+    const rows = effectiveReviewRulesRows(stored);
+    expect(rows.map((row) => row.key).slice(0, 3)).toEqual([
+      "runner",
+      "lensRunners.approach",
+      "weightRunners.critical",
+    ]);
+    expect(rows.find((row) => row.key === "weightRunners.critical")).toMatchObject({
+      label: "Runner for every lens of a critical change",
+      value: "claudeAgent · claude-opus-5-5 · high effort",
+      fromPreset: false,
+    });
+    expect(handSetFields(stored)).toEqual(["runner", "weightRunners"]);
+    // The preset button replaces the value whole: never a silent drop of critical's high effort.
+    expect(planReviewRulesWrite([stored], "recommended")).toEqual({
+      kind: "confirm",
+      reasons: ["Saving removes the fields set by hand: lens runner, runners by weight."],
+    });
+  });
+
   it("says hand-set fields do nothing while the preset is off", () => {
     const value = fromFile({ preset: "off", minors: "free" });
     expect(handSetFields(value)).toEqual(["minors"]);
