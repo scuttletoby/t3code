@@ -320,6 +320,12 @@ describe("lens_arm reads a quick check the why cites (owner's rule, #888)", () =
       "quickCheck",
       /is edited/u,
     );
+    const unread = quick(A, "yes", CLEAN, { unread: true });
+    refusedWith(
+      arm({ posts: [post("code", B), unread], why: unread.where }),
+      "quickCheck",
+      /edit and hidden flags were not read/u,
+    );
     const first = quick(A, "yes");
     const later = quick(A, "no");
     refusedWith(

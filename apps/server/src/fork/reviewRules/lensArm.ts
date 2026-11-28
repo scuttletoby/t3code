@@ -215,7 +215,12 @@ function quickCheckProblem(
 ): string | null {
   const where = post.where;
   if (post.hidden || post.edited || post.unread) {
-    return `the quick check ${where} is ${post.hidden ? "hidden" : "edited"}, so the gate does not count it: a new quick check posts a new comment`;
+    const why = post.unread
+      ? "its edit and hidden flags were not read"
+      : post.hidden
+        ? "is hidden"
+        : "is edited";
+    return `the quick check ${where} ${why}, so the gate does not count it: a new quick check posts a new comment`;
   }
   const header = lensHeader(post.body);
   if (header === null) return `the quick check ${where} has no lens header, so it reads no head`;
