@@ -182,9 +182,23 @@ const makeHarness = (
   driverKind?: string,
   /** This machine's base folder (its state folder holds the assistant's marks); none unless named. */
   baseDir?: string,
+  /**
+   * `pick`: the call's `narrowMcpProfile`. `remember`: a state folder here, so a retry's pick is
+   * matched against the first call's. `recordFailsOnce`: the task's record here fails once (the
+   * launch there was accepted: stopped half-way).
+   */
+  starter: {
+    readonly pick?: string;
+    readonly remember?: boolean;
+    readonly recordFailsOnce?: boolean;
+  } = {},
 ) =>
   Effect.gen(function* () {
+    const { pick, remember = false, recordFailsOnce = false } = starter;
     const launched: Array<Record<string, unknown>> = [];
+    /** Command ids this machine's thread service recorded. */
+    const receipts = new Set<string>();
+    let recordFails = recordFailsOnce ? 1 : 0;
     /** Each `orchestrator_capabilities` call to the box. */
     let capabilityAsks = 0;
     const capabilitiesAsked = yield* Deferred.make<void>();
@@ -266,10 +280,21 @@ const makeHarness = (
               ],
               subagents: [{ id: taskId, remoteChild: { threadId: "thread:box-child" } }],
             })) as never,
-      dispatch: () =>
-        Effect.succeed({
-          storedEvents: [{ event: { type: "subagent.updated", payload: { id: taskId } } }],
-        } as never),
+      hasReceipt: (commandId: string) => Effect.sync(() => receipts.has(commandId)),
+      dispatch: (command: { readonly commandId: string }) =>
+        (recordFails-- > 0
+          ? (Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "the record failed",
+              }),
+            ) as never)
+          : Effect.sync(() => receipts.add(command.commandId))
+        ).pipe(
+          Effect.as({
+            storedEvents: [{ event: { type: "subagent.updated", payload: { id: taskId } } }],
+          } as never),
+        ),
     });
 
     const remote = yield* Layer.build(
@@ -294,11 +319,15 @@ const makeHarness = (
               uuidV4: Effect.succeed("00000000-0000-4000-8000-000000000000"),
             } as never),
             Layer.succeed(HttpClient.HttpClient, http),
-            baseDir === undefined
-              ? Layer.empty
-              : ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+            baseDir !== undefined
+              ? ServerConfig.layerTest(process.cwd(), baseDir).pipe(
                   Layer.provideMerge(NodeServices.layer),
-                ),
+                )
+              : remember
+                ? Layer.fresh(
+                    ServerConfig.layerTest(process.cwd(), { prefix: "t3code-remote-pick-" }),
+                  ).pipe(Layer.provideMerge(NodeServices.layer))
+                : Layer.empty,
           ),
         ),
       ),
@@ -311,7 +340,18 @@ const makeHarness = (
       ...(driverKind === undefined ? {} : { driverKind: ProviderDriverKind.make(driverKind) }),
     };
     return {
-      delegate: remote.delegate(scope, { ...input, target }),
+      delegate: remote.delegate(scope, {
+        ...input,
+        target,
+        ...(pick === undefined ? {} : { narrowMcpProfile: pick }),
+      }),
+      /** The same call (the same clientRequestId) with `other` as its pick. */
+      delegateWith: (other: string | undefined) =>
+        remote.delegate(scope, {
+          ...input,
+          target,
+          ...(other === undefined ? {} : { narrowMcpProfile: other }),
+        }),
       launched,
       asks,
       capabilityAsks: () => capabilityAsks,
@@ -618,6 +658,28 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
     threadRoles: { assistant: "thread:assistant", orchestrators: {} },
   };
 
+  it.effect("a narrower pick from the assistant's thread is still carried as the assistant's", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const baseDir = yield* markedBase();
+        const harness = yield* makeHarness(
+          { ...PICKED_ALL, mcpProfiles: { review: { servers: ["docs"], t3Tools: ["threads"] } } },
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          baseDir,
+          { pick: "review" },
+        );
+        yield* harness.delegate;
+        // The pick's set is sent under the name the machine there reads as the owner rule's.
+        assert.deepStrictEqual(harness.carried(), [
+          { name: "assistant", servers: ["docs"], t3Tools: ["threads"] },
+        ]);
+      }),
+    ),
+  );
+
   it.effect("asks the machine first, and carries the task as the assistant's", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -815,4 +877,179 @@ it("agents are not shown the carried profile; a machine that does not know a fie
     "threadId",
     "title",
   ]);
+});
+
+describe("a sub-agent's narrower profile picked by its starter (#875 PR 6)", () => {
+  const REVIEW = { mcpProfiles: { review: { servers: ["docs"], t3Tools: ["threads"] } } };
+
+  it.effect(
+    "carries the pick, not the parent's all, so the machine there is asked and cuts to it",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(
+            REVIEW,
+            "carries",
+            CLAUDE_THERE,
+            "claude",
+            undefined,
+            undefined,
+            { pick: "review" },
+          );
+          yield* harness.delegate;
+          assert.deepStrictEqual(harness.carried(), [
+            { name: "review", servers: ["docs"], t3Tools: ["threads"] },
+          ]);
+          assert.deepStrictEqual(harness.asks, ASKED);
+        }),
+      ),
+  );
+
+  it.effect("refuses, before any launch, a pick wider than the parent's profile", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          T3_ONLY,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          undefined,
+          { pick: "all" },
+        );
+        const exit = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(exit), "capability_denied");
+        assert.include(JSON.stringify(exit), "MCP servers");
+        assert.deepStrictEqual(harness.launched, []);
+        assert.deepStrictEqual(harness.asks, []);
+      }),
+    ),
+  );
+
+  it.effect("refuses a pick that names no profile, before asking the machine", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          undefined,
+          { pick: "gone" },
+        );
+        const exit = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(exit), "invalid_request");
+        assert.include(JSON.stringify(exit), '\\"gone\\"');
+        assert.deepStrictEqual(harness.launched, []);
+        assert.deepStrictEqual(harness.asks, []);
+      }),
+    ),
+  );
+
+  it.effect("a retry with the same clientRequestId keeps the first call's pick there", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          undefined,
+          { pick: "review", remember: true },
+        );
+        yield* harness.delegate;
+        // A different pick (narrower than the parent's all, so valid) is refused, nothing sent.
+        const other = yield* Effect.exit(harness.delegateWith("t3-only"));
+        assert.include(JSON.stringify(other), "invalid_request");
+        assert.include(JSON.stringify(other), 'started with narrowMcpProfile \\"review\\"');
+        assert.strictEqual(harness.launched.length, 1);
+        // The same pick, or none, replays as before.
+        yield* harness.delegateWith("review");
+        yield* harness.delegateWith(undefined);
+        assert.strictEqual(harness.launched.length, 3);
+        // The call naming none sends the first pick again, never the parent's wider profile.
+        assert.deepStrictEqual(harness.carried()[2], {
+          name: "review",
+          servers: ["docs"],
+          t3Tools: ["threads"],
+        });
+      }),
+    ),
+  );
+
+  it.effect("a retry cannot add a pick to a task first sent with none", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          undefined,
+          { remember: true },
+        );
+        yield* harness.delegate;
+        const added = yield* Effect.exit(harness.delegateWith("review"));
+        assert.include(JSON.stringify(added), "invalid_request");
+        assert.include(JSON.stringify(added), "started with no narrowMcpProfile");
+        assert.strictEqual(harness.launched.length, 1);
+      }),
+    ),
+  );
+
+  it.effect("a task stopped half-way keeps its first pick: a retry naming another is refused", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          undefined,
+          { pick: "review", remember: true, recordFailsOnce: true },
+        );
+        // The launch there is accepted; the record here fails, so there is no receipt here.
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(harness.delegate)));
+        assert.strictEqual(harness.launched.length, 1);
+        const other = yield* Effect.exit(harness.delegateWith("t3-only"));
+        assert.include(JSON.stringify(other), 'started with narrowMcpProfile \\"review\\"');
+        assert.strictEqual(harness.launched.length, 1);
+        // A retry naming none sends the first pick again.
+        yield* harness.delegateWith(undefined);
+        assert.deepStrictEqual(harness.carried()[1], {
+          name: "review",
+          servers: ["docs"],
+          t3Tools: ["threads"],
+        });
+      }),
+    ),
+  );
+
+  it.effect("a call the machine there refuses records no pick", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          REVIEW,
+          "refuses",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          undefined,
+          { pick: "review", remember: true },
+        );
+        const first = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(first), "capability_denied");
+        // Nothing was recorded, so a retry with another pick meets the same refusal there, not a
+        // mismatch with a pick that was never sent.
+        const other = yield* Effect.exit(harness.delegateWith("t3-only"));
+        assert.include(JSON.stringify(other), "capability_denied");
+        assert.notInclude(JSON.stringify(other), "started with");
+        assert.deepStrictEqual(harness.launched, []);
+      }),
+    ),
+  );
 });

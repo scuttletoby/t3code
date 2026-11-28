@@ -5,11 +5,15 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import type { Tool } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpServer } from "effect/ai";
 
+import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";
+import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
@@ -52,6 +56,43 @@ it.effect("fork tool context matches the fork's committed budget", () =>
     expect(
       measured,
       "Set forkAgentContextBudget.json to the measured value. Before you cut text to fit, run the evals that cover it (evals/README.md).",
-    ).toEqual(budget);
+    ).toEqual({ mcpToolListJsonBytes: budget.mcpToolListJsonBytes });
   }).pipe(Effect.provide(layerForkTools)),
 );
+
+/** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
+const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
+  Object.values(OrchestratorToolkit.tools).map((tool) => [tool.name, tool as Tool.Any]),
+);
+
+it("the fork's fields on upstream tools match the fork's committed budget", () => {
+  const measured = Object.entries(FORK_INPUT_FIELDS).reduce((bytes, [name, fields]) => {
+    const tool = upstreamTools.get(name);
+    expect(tool, `${name} is an upstream tool this test reads`).toBeDefined();
+    const inputSchema = advertisedJsonSchema(tool!) as { readonly properties?: object };
+    // A listed field its tool does not have would hide nothing and drift silently.
+    for (const field of fields) expect(Object.keys(inputSchema.properties ?? {})).toContain(field);
+    const without = withoutForkInputFields({ name, inputSchema }).inputSchema;
+    return bytes + utf8Bytes(JSON.stringify(inputSchema)) - utf8Bytes(JSON.stringify(without));
+  }, 0);
+  expect(
+    { upstreamToolForkInputJsonBytes: measured },
+    "Set forkAgentContextBudget.json to the measured value. Before you cut text to fit, run the evals that cover it (evals/README.md).",
+  ).toEqual({ upstreamToolForkInputJsonBytes: budget.upstreamToolForkInputJsonBytes });
+});
+
+it("measures a tool with no fork fields as upstream measures it", () => {
+  const tool = { name: "t3_thread_read", inputSchema: { type: "object", properties: { a: {} } } };
+  expect(withoutForkInputFields(tool)).toEqual({});
+  const delegate = {
+    name: "delegate_task",
+    inputSchema: {
+      type: "object",
+      properties: { task: {}, narrowMcpProfile: {} },
+      required: ["task"],
+    },
+  };
+  expect(withoutForkInputFields(delegate)).toEqual({
+    inputSchema: { type: "object", properties: { task: {} }, required: ["task"] },
+  });
+});
