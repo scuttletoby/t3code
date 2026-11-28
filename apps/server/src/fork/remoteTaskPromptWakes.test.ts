@@ -65,6 +65,8 @@ const makeWorld = (
     waitEndedThere: false,
     /** The engine refuses a cancel. */
     cancelFails: false,
+    /** A cancel fails without a receipt (as a failed read does): its id is free to use again. */
+    cancelBlips: false,
     /** A send of a wake whose message id has this in it fails (as a rejected send does, for good). */
     sendFailsFor: null as string | null,
     task: {
@@ -89,6 +91,7 @@ const makeWorld = (
       },
     ],
     receipts: new Map<CommandId, Command>(),
+    rejected: new Set<CommandId>(),
     /** Every command id sent, accepted or not. */
     sent: [] as Array<CommandId>,
     /** Accepted commands, in order: what the engine did. */
@@ -98,8 +101,14 @@ const makeWorld = (
     Effect.suspend(() => {
       world.sent.push(command.commandId);
       if (world.receipts.has(command.commandId)) return Effect.succeed({ sequence: 1 } as never);
+      // A rejected command id is replayed as rejected for good, as the engine's receipts do.
+      if (world.rejected.has(command.commandId)) return Effect.die("previously rejected");
       if (command.type === "queued-run.cancel" && world.cancelFails) {
+        world.rejected.add(command.commandId);
         return Effect.die("cancel refused");
+      }
+      if (command.type === "queued-run.cancel" && world.cancelBlips) {
+        return Effect.die("cancel not read");
       }
       if (
         command.type === "message.dispatch" &&
@@ -174,7 +183,9 @@ const makeWorld = (
         Effect.succeed(
           world.receipts.has(commandId)
             ? Option.some({ status: "accepted" } as never)
-            : Option.none(),
+            : world.rejected.has(commandId)
+              ? Option.some({ status: "rejected" } as never)
+              : Option.none(),
         ),
     }),
   );
@@ -589,6 +600,26 @@ describe("a restart between a remote wake and its prompt's end", () => {
       yield* watcher.tick;
       assert.strictEqual(of("queued-run.cancel").length, 1);
       assert.strictEqual(watcher.handled().size, 0);
+    }),
+  );
+});
+
+describe("a remote wake's cancel rejected", () => {
+  it.effect("is tried again by a new id", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld();
+      const first = yield* start;
+      world.there = { type: "known", prompts: asking() };
+      yield* first.tick;
+      world.there = { type: "known", prompts: NOTHING };
+      world.cancelFails = true;
+      yield* first.tick;
+      yield* first.tick;
+      assert.strictEqual(world.rejected.size, 2);
+      world.cancelFails = false;
+      yield* first.tick;
+      assert.strictEqual(of("queued-run.cancel").length, 1);
+      assert.strictEqual(first.handled().size, 0);
     }),
   );
 });

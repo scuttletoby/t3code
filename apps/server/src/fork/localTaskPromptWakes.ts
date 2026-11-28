@@ -119,6 +119,7 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
   const book = PromptWakeRecord.makeBook({
     name: "local task prompts",
     threads,
+    receipts,
     gate,
     queuedWakes,
     messagePrefix: WAKE_MESSAGE,
@@ -217,13 +218,16 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
         prompt,
       ).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("a local task prompt's wake could not be sent", {
-            threadId: open.parentThreadId,
-            taskId: open.taskId,
-            cause,
-          }).pipe(Effect.as("retry" as const)),
+          book.quiet
+            .warn(`send:${id}`, "a local task prompt's wake could not be sent", {
+              threadId: open.parentThreadId,
+              taskId: open.taskId,
+              cause,
+            })
+            .pipe(Effect.as("retry" as const)),
         ),
       );
+      if (outcome === "sent") yield* book.quiet.fine(`send:${id}`);
       if (outcome === "sent") book.add(id, open.parentThreadId, taskKey);
     }
   });
@@ -232,33 +236,42 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
     yield* book.sweep;
     const round = PromptWakeRecord.newRound();
     const tasks = yield* openTasks;
+    yield* book.quiet.fine("open-tasks");
     yield* Effect.forEach(
       tasks,
-      (open) =>
-        checkTask(open, round).pipe(
+      (open) => {
+        const taskKey = PromptWakeRecord.taskKeyOf(open.parentThreadId, open.taskId);
+        return checkTask(open, round).pipe(
+          Effect.andThen(book.quiet.fine(`check:${taskKey}`)),
           Effect.catchCause((cause) =>
-            Effect.logWarning("a local task's prompts could not be checked", {
-              threadId: open.parentThreadId,
-              taskId: open.taskId,
-              cause,
-            }).pipe(
-              // Kept: an error says nothing about its prompts.
-              Effect.andThen(
-                Effect.sync(() => {
-                  round.unsure.add(PromptWakeRecord.taskKeyOf(open.parentThreadId, open.taskId));
-                  round.unsureParents.add(open.parentThreadId);
-                }),
+            // Once until it reads again: a parent that cannot be read is not logged every tick.
+            book.quiet
+              .warn(`check:${taskKey}`, "a local task's prompts could not be checked", {
+                threadId: open.parentThreadId,
+                taskId: open.taskId,
+                cause,
+              })
+              .pipe(
+                // Kept: an error says nothing about its prompts.
+                Effect.andThen(
+                  Effect.sync(() => {
+                    round.unsure.add(taskKey);
+                    round.unsureParents.add(open.parentThreadId);
+                  }),
+                ),
               ),
-            ),
           ),
-        ),
+        );
+      },
       { discard: true },
     );
     // Its task, run or thread ended (also while the server was down): nothing is left to say.
     yield* book.finish(round);
   }).pipe(
     Effect.catchCause((cause) =>
-      Effect.logWarning("local task prompts: the open tasks could not be read", { cause }),
+      book.quiet.warn("open-tasks", "local task prompts: the open tasks could not be read", {
+        cause,
+      }),
     ),
   );
 

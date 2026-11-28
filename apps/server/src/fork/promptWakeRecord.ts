@@ -6,9 +6,10 @@
 import { CommandId, MessageId, type RunId, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
-import type * as Option from "effect/Option";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import type * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import type * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import type * as SlotGate from "../slots/SlotGate.ts";
 import { leaveLine } from "./agentSlotRoutes.ts";
@@ -33,6 +34,25 @@ interface Wake {
 const SWEEP_EVERY = 12;
 /** Failed cancels of one queued run before it is left alone (until the next start). */
 const CANCEL_TRIES = 5;
+/** Cancel ids of one run looked at for one not yet rejected; past them the run is left alone. */
+const CANCEL_IDS = 50;
+
+/** Warns once per key until that key is fine again: a read failing every tick says so once. */
+export const makeQuietWarnings = () => {
+  const failing = new Set<string>();
+  return {
+    warn: (key: string, message: string, fields: Record<string, unknown>) =>
+      Effect.suspend(() => {
+        if (failing.has(key)) return Effect.void;
+        failing.add(key);
+        return Effect.logWarning(message, fields);
+      }),
+    fine: (key: string) =>
+      Effect.sync(() => {
+        failing.delete(key);
+      }),
+  };
+};
 
 /**
  * Every queued run whose message id starts with `prefix`, across all threads, with the task its
@@ -96,13 +116,15 @@ export const newRound = (): Round => ({
 export const makeBook = <E, R>(options: {
   readonly name: string;
   readonly threads: ThreadManagement.ThreadManagementService["Service"];
+  readonly receipts: CommandReceiptStore.CommandReceiptStoreV2["Service"];
   readonly gate: Option.Option<SlotGate.SlotGate["Service"]>;
   readonly queuedWakes: Effect.Effect<ReadonlyArray<QueuedWake>, E, R>;
   readonly messagePrefix: string;
   readonly cancelPrefix: string;
   readonly placeOf: (id: string) => string;
 }) => {
-  const { threads, gate } = options;
+  const { threads, receipts, gate } = options;
+  const quiet = makeQuietWarnings();
   const wakes = new Map<string, Wake>();
   /** Failed cancels by queued run; at CANCEL_TRIES the run is left alone. */
   const failures = new Map<RunId, number>();
@@ -128,12 +150,30 @@ export const makeBook = <E, R>(options: {
       });
     }
     sweepIn = SWEEP_EVERY - 1;
+    yield* quiet.fine("sweep");
   }).pipe(
     // Not read: the book keeps what it has, and the next tick reads again.
     Effect.catchCause((cause) =>
-      Effect.logWarning(`${options.name}: the queued wakes could not be read`, { cause }),
+      quiet.warn("sweep", `${options.name}: the queued wakes could not be read`, { cause }),
     ),
   );
+
+  /**
+   * The run's first cancel id not rejected yet. A rejected id is replayed as rejected for good (also
+   * after a restart), so each rejected try moves on to the next; an id a failed read left without a
+   * receipt is used again.
+   */
+  const cancelCommand = Effect.fn("PromptWakeRecord.cancelCommand")(function* (
+    id: string,
+    runId: RunId,
+  ) {
+    for (let next = 0; next < CANCEL_IDS; next += 1) {
+      const commandId = CommandId.make(`${options.cancelPrefix}${id}:${runId}:${next}`);
+      const receipt = yield* receipts.getByCommandId(commandId);
+      if (Option.isNone(receipt) || receipt.value.status !== "rejected") return commandId;
+    }
+    return undefined;
+  });
 
   /** Cancels each wake's queued runs; a wake leaves the book once none is left queued. */
   const cancel = Effect.fn("PromptWakeRecord.cancel")(function* (
@@ -151,11 +191,20 @@ export const makeBook = <E, R>(options: {
       );
       let done = true;
       for (const run of queued) {
+        // By run: a run of this message queued later is not answered by this one's receipt.
+        const commandId = yield* cancelCommand(id, run.id);
+        if (commandId === undefined) {
+          leftAlone.add(run.id);
+          yield* Effect.logWarning(
+            `${options.name}: a queued wake's cancels were all rejected; left alone`,
+            { threadId: parentThreadId, runId: run.id },
+          );
+          continue;
+        }
         const ok = yield* threads
           .dispatch({
             type: "queued-run.cancel",
-            // By run: a run of this message queued later is not answered by this one's receipt.
-            commandId: CommandId.make(`${options.cancelPrefix}${id}:${run.id}`),
+            commandId,
             threadId: parentThreadId,
             runId: run.id,
           })
@@ -165,7 +214,7 @@ export const makeBook = <E, R>(options: {
               const tries = (failures.get(run.id) ?? 0) + 1;
               failures.set(run.id, tries);
               if (tries < CANCEL_TRIES) return Effect.succeed(false);
-              // A rejection is replayed for its command id, so trying on may never get through.
+              // A backstop: a run that cannot be cancelled is not tried every tick for good.
               leftAlone.add(run.id);
               failures.delete(run.id);
               return Effect.logWarning(
@@ -184,11 +233,16 @@ export const makeBook = <E, R>(options: {
   /** A failed cancel stays in the book, tried again next tick. */
   const cancelKept = (parentThreadId: ThreadId, ids: ReadonlyArray<string>) =>
     cancel(parentThreadId, ids).pipe(
+      Effect.andThen(quiet.fine(`cancel:${parentThreadId}`)),
       Effect.catchCause((cause) =>
-        Effect.logWarning(`${options.name}: cancelling a prompt's wake failed`, {
-          threadId: parentThreadId,
-          cause,
-        }),
+        quiet.warn(
+          `cancel:${parentThreadId}`,
+          `${options.name}: cancelling a prompt's wake failed`,
+          {
+            threadId: parentThreadId,
+            cause,
+          },
+        ),
       ),
     );
 
@@ -227,6 +281,7 @@ export const makeBook = <E, R>(options: {
     sweep,
     answered,
     finish,
+    quiet,
     has: (id: string) => wakes.has(id),
     add: (id: string, parentThreadId: ThreadId, taskKey: string) => {
       wakes.set(id, { parentThreadId, taskKey });

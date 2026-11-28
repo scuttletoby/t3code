@@ -108,6 +108,7 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
   const book = PromptWakeRecord.makeBook({
     name: "remote task prompts",
     threads,
+    receipts,
     gate,
     queuedWakes,
     messagePrefix: WAKE_MESSAGE,
@@ -239,13 +240,16 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
       if (book.has(id)) continue;
       const outcome = yield* wake(task, parent.thread.modelSelection, parent.runs, prompt).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("a remote task prompt's wake could not be sent", {
-            threadId: parentThreadId,
-            taskId,
-            cause,
-          }).pipe(Effect.as("retry" as const)),
+          book.quiet
+            .warn(`send:${id}`, "a remote task prompt's wake could not be sent", {
+              threadId: parentThreadId,
+              taskId,
+              cause,
+            })
+            .pipe(Effect.as("retry" as const)),
         ),
       );
+      if (outcome === "sent") yield* book.quiet.fine(`send:${id}`);
       if (outcome === "sent") book.add(id, parentThreadId, taskKey);
     }
   });
@@ -255,33 +259,42 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
     const round = PromptWakeRecord.newRound();
     const down = new Set<EnvironmentId>();
     const tasks = yield* projections.getOpenRemoteDelegatedTasks;
+    yield* book.quiet.fine("open-tasks");
     yield* Effect.forEach(
       tasks,
-      ({ parentThreadId, taskId }) =>
-        checkTask(parentThreadId, taskId, round, down).pipe(
+      ({ parentThreadId, taskId }) => {
+        const taskKey = PromptWakeRecord.taskKeyOf(parentThreadId, taskId);
+        return checkTask(parentThreadId, taskId, round, down).pipe(
+          Effect.andThen(book.quiet.fine(`check:${taskKey}`)),
           Effect.catchCause((cause) =>
-            Effect.logWarning("a remote task's prompts could not be checked", {
-              threadId: parentThreadId,
-              taskId,
-              cause,
-            }).pipe(
-              // Kept: an error says nothing about its prompts.
-              Effect.andThen(
-                Effect.sync(() => {
-                  round.unsure.add(PromptWakeRecord.taskKeyOf(parentThreadId, taskId));
-                  round.unsureParents.add(parentThreadId);
-                }),
+            // Once until it reads again: a parent that cannot be read is not logged every tick.
+            book.quiet
+              .warn(`check:${taskKey}`, "a remote task's prompts could not be checked", {
+                threadId: parentThreadId,
+                taskId,
+                cause,
+              })
+              .pipe(
+                // Kept: an error says nothing about its prompts.
+                Effect.andThen(
+                  Effect.sync(() => {
+                    round.unsure.add(taskKey);
+                    round.unsureParents.add(parentThreadId);
+                  }),
+                ),
               ),
-            ),
           ),
-        ),
+        );
+      },
       { discard: true },
     );
     // Its task ended (also while the server was down): nothing is left for the wake to say.
     yield* book.finish(round);
   }).pipe(
     Effect.catchCause((cause) =>
-      Effect.logWarning("remote task prompts: the open tasks could not be read", { cause }),
+      book.quiet.warn("open-tasks", "remote task prompts: the open tasks could not be read", {
+        cause,
+      }),
     ),
   );
 

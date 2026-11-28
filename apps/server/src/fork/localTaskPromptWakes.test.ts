@@ -69,6 +69,8 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
     parentFails: false,
     /** The engine refuses a cancel (as when the read or the dispatch fails). */
     cancelFails: false,
+    /** A cancel fails without a receipt (as a failed read does): its id is free to use again. */
+    cancelBlips: false,
     /** The queued runs cannot be listed. */
     queuedFails: false,
     /** A send of a wake whose message id has this in it fails (as a rejected send does, for good). */
@@ -101,6 +103,7 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
       items: [] as Array<Record<string, unknown>>,
     },
     receipts: new Map<CommandId, Command>(),
+    rejected: new Set<CommandId>(),
     sent: [] as Array<CommandId>,
     accepted: [] as Array<Command>,
   };
@@ -108,8 +111,14 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
     Effect.suspend(() => {
       world.sent.push(command.commandId);
       if (world.receipts.has(command.commandId)) return Effect.succeed({ sequence: 1 } as never);
+      // A rejected command id is replayed as rejected for good, as the engine's receipts do.
+      if (world.rejected.has(command.commandId)) return Effect.die("previously rejected");
       if (command.type === "queued-run.cancel" && world.cancelFails) {
+        world.rejected.add(command.commandId);
         return Effect.die("cancel refused");
+      }
+      if (command.type === "queued-run.cancel" && world.cancelBlips) {
+        return Effect.die("cancel not read");
       }
       if (
         command.type === "message.dispatch" &&
@@ -176,7 +185,9 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
         Effect.succeed(
           world.receipts.has(commandId)
             ? Option.some({ status: "accepted" } as never)
-            : Option.none(),
+            : world.rejected.has(commandId)
+              ? Option.some({ status: "rejected" } as never)
+              : Option.none(),
         ),
     }),
   );
@@ -600,6 +611,48 @@ describe("a restart between a wake and its prompt's end", () => {
       // Nor is the run taken back in by the next sweep of the queued runs.
       for (let tick = 0; tick < 13; tick += 1) yield* watcher.tick;
       assert.strictEqual(cancels(), 5);
+    }),
+  );
+
+  it.effect("a rejected cancel is tried again by a new id, also after a restart", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld();
+      const first = yield* start;
+      world.child.requests = [approvalRequest()];
+      yield* first.tick;
+      world.child.requests = [];
+      world.cancelFails = true;
+      for (let tick = 0; tick < 6; tick += 1) yield* first.tick;
+      assert.strictEqual(world.rejected.size, 5);
+      assert.deepStrictEqual(of("queued-run.cancel"), []);
+      // The engine takes cancels again; a new start does not replay the five rejected ids.
+      world.cancelFails = false;
+      yield* (yield* start).tick;
+      const [cancel, ...more] = of("queued-run.cancel");
+      assert.deepStrictEqual(more, []);
+      assert.isFalse(world.rejected.has(cancel!.commandId));
+      assert.deepStrictEqual(
+        world.runs.map((run) => run.status),
+        ["completed", "cancelled"],
+      );
+    }),
+  );
+
+  it.effect("a cancel that failed without a receipt is tried again by the same id", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld();
+      const watcher = yield* start;
+      world.child.requests = [approvalRequest()];
+      yield* watcher.tick;
+      world.child.requests = [];
+      world.cancelBlips = true;
+      yield* watcher.tick;
+      world.cancelBlips = false;
+      yield* watcher.tick;
+      const tries = world.sent.filter((id) => id.startsWith("server:local-task-prompt-cancel:"));
+      assert.strictEqual(tries.length, 2);
+      assert.strictEqual(tries[0], tries[1]);
+      assert.strictEqual(of("queued-run.cancel").length, 1);
     }),
   );
 
