@@ -6,7 +6,12 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId, ServerSettings, ThreadId } from "@t3tools/contracts";
+import {
+  CALM_HOST_PRESSURE,
+  ProviderInstanceId,
+  ServerSettings,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -51,7 +56,11 @@ const hostResourcesOf = (cpuCount: number) => ({
  */
 const layerMachine = (cpuCount: number, maxPerMachine: number, used: number) =>
   Layer.mergeAll(
-    Layer.mock(HostResources.HostResources)({ read: Effect.succeed(hostResourcesOf(cpuCount)) }),
+    Layer.mock(HostResources.HostResources)({
+      read: Effect.succeed(hostResourcesOf(cpuCount)),
+      // Upstream's own `machine` field on the same read samples pressure too.
+      readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+    }),
     Layer.mock(SlotGate.SlotGate)({
       usage: Effect.succeed({
         machine: { used, max: maxPerMachine },
