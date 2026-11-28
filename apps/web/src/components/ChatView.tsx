@@ -438,6 +438,13 @@ import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEn
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
+import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
+import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
+import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
+import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
+import { ForkAssistantCorner } from "./fork/assistantPanel/ForkAssistantCorner"; // Fork (assistant panel)
+import { useForkAssistantPanel } from "./fork/assistantPanel/useForkAssistantPanel"; // Fork (assistant panel)
+import { useForkOrchestratorLink } from "./fork/lineagePins/useForkOrchestratorLink"; // Fork (sub-orchestrator link)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
@@ -1193,6 +1200,7 @@ export default function ChatView(props: ChatViewProps) {
       ? originRef.environmentId
       : null);
   const originEnvironmentLabel = useEnvironmentLabel(originEnvironmentId);
+  const forkLead = useForkOrchestratorLink(activeThread); // Fork (sub-orchestrator link)
   const { threadError, sessionDismissal: threadErrorSessionDismissal } = resolveThreadErrorBanner({
     isServerThread,
     localServerError,
@@ -2488,6 +2496,15 @@ export default function ChatView(props: ChatViewProps) {
       )
     : linkedThreadPullRequestKey;
   const activeRunningTurnId = activeRuntime?.activeRunId ?? null;
+  const forkAssistantPanel = useForkAssistantPanel({
+    threadRef: embedded || poppedOut ? null : activeThreadRef, // Fork (assistant panel)
+    composerRef, // Fork (assistant panel)
+    canvasStore: chatCanvasStore, // Fork (assistant panel)
+    preview: canvasPreview, // Fork (assistant panel)
+    rightPanelOpen, // Fork (assistant panel)
+    rightPanelMaximized, // Fork (assistant panel)
+    rightPanelSheet: shouldUsePlanSidebarSheet, // Fork (assistant panel)
+  }); // Fork (assistant panel)
   useProactivePanels({
     threadRef: isServerThread && !embedded ? activeThreadRef : null,
     enabled: settings.proactivePanelsEnabled && !shouldUsePlanSidebarSheet && !embedded,
@@ -2510,6 +2527,7 @@ export default function ChatView(props: ChatViewProps) {
     activeSubagentsKey: proactiveSubagents.activeKey,
     hasActiveSubagents,
     onDiffPanelOpen,
+    ...forkAssistantPanel.proactive, // Fork (assistant panel)
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consumes a pending maximize request from the right panel store once the panel can maximize
   useEffect(() => {
@@ -3195,6 +3213,7 @@ export default function ChatView(props: ChatViewProps) {
     return item ? [item] : [];
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
+  const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -3223,6 +3242,8 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const forkNoEffortItems = useForkNoEffortItems(routeThreadRef, draftModelNowMs); // Fork (model policy)
+  const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)
   const codexCliNotice = useCodexCliNotice({
     environmentId,
     provider: activeProviderStatus,
@@ -3316,8 +3337,11 @@ export default function ChatView(props: ChatViewProps) {
         ...freshSessionItems,
         ...heldSendItems,
         ...forkPlaytestItems, // Fork (playtest)
+        ...forkHandoffWaitingItems, // Fork (HO5)
         ...systemComposerBannerItems,
         ...handoffItems,
+        ...forkNoEffortItems, // Fork (model policy)
+        ...forkPromptMirrorItems, // Fork (prompt mirror)
       ];
     }
     return [
@@ -3331,8 +3355,11 @@ export default function ChatView(props: ChatViewProps) {
       ...freshSessionItems,
       ...heldSendItems,
       ...forkPlaytestItems, // Fork (playtest)
+      ...forkHandoffWaitingItems, // Fork (HO5)
       ...systemComposerBannerItems,
       ...handoffItems,
+      ...forkNoEffortItems, // Fork (model policy)
+      ...forkPromptMirrorItems, // Fork (prompt mirror)
       branchMismatchBannerItem(
         {
           mismatchKey: activeBranchMismatchKey,
@@ -3775,6 +3802,28 @@ export default function ChatView(props: ChatViewProps) {
   };
   const onWorktreeSetupWorkLocallyStable = useStableCallback(onWorktreeSetupWorkLocally);
   const onComposerSendStable = useStableCallback(onSend);
+  const forkSendProps = useForkSendWhenReady({
+    target: composerDraftTarget, // Fork (send when ready)
+    send: onComposerSendStable, // Fork (send when ready)
+    bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)
+    disconnected: activeEnvironmentUnavailable, // Fork (send when ready)
+    environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)
+    previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)
+    syncPhase: threadSyncPhase, // Fork (send when ready)
+    preparingMachine: isEnvironmentChanging, // Fork (send when ready)
+    preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)
+    rewinding: isRevertingCheckpoint, // Fork (send when ready)
+    sendingFeedback: feedbackUploading, // Fork (send when ready)
+    canOperate: canOperateThread, // Fork (send when ready)
+    approvalPending: activePendingApproval !== null, // Fork (send when ready)
+    questionPending: pendingUserInputs.length > 0, // Fork (send when ready)
+    editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)
+    cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)
+    busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)
+    running: phase === "running" || phase === "connecting", // Fork (send when ready)
+    canSteer, // Fork (send when ready)
+    followUpBehavior: settings.followUpBehavior, // Fork (send when ready)
+  }); // Fork (send when ready)
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
@@ -4278,6 +4327,7 @@ export default function ChatView(props: ChatViewProps) {
               onOpenOrigin={openOriginStable}
               originThreadEnvironmentId={originRef?.environmentId}
               originThreadId={originRef?.threadId}
+              {...forkLead.header}
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
               // A pop-out is pinned to its thread, so its project is a label there.
               {...(poppedOut ? {} : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
@@ -4427,6 +4477,7 @@ export default function ChatView(props: ChatViewProps) {
                   onOpenThread={onOpenRelatedThreadStable}
                   subagentRequests={subagentRequests}
                   parentThreadLink={timelineOriginLink}
+                  {...forkLead.row}
                   workflowOpening={workflowOpening}
                   supportsConversationRollback={supportsConversationRollback}
                   threadStartCheckpointAvailable={threadStartCheckpointAvailable}
@@ -4735,6 +4786,7 @@ export default function ChatView(props: ChatViewProps) {
                                   queuedRunEdit.canMoveEditToStash
                                 }
                                 onMoveEditingQueuedMessageToStash={queuedRunEdit.removeEditedRun}
+                                {...forkSendProps}
                               />
                             )}
                           </div>
@@ -5038,6 +5090,7 @@ export default function ChatView(props: ChatViewProps) {
           {rightPanelContent}
         </ChatRightPanel>
       ) : null}
+      <ForkAssistantCorner {...forkAssistantPanel.corner} />
 
       <RevertConfirmHost
         threadKey={routeThreadKey}
