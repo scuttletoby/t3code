@@ -166,7 +166,10 @@ describe("orderThatApplies (#881)", () => {
   const PROJECT = ProjectId.make("project:a");
   const read = (
     accountOrder: ReadonlyArray<ProviderInstanceId>,
-    projectSettingsOverrides: Record<string, { readonly accountOrder?: ReadonlyArray<ProviderInstanceId> }> = {},
+    projectSettingsOverrides: Record<
+      string,
+      { readonly accountOrder?: ReadonlyArray<ProviderInstanceId> }
+    > = {},
   ) => orderThatApplies({ accountOrder, projectSettingsOverrides } as never, PROJECT);
 
   it("no order anywhere (the default): none applies", () => {
