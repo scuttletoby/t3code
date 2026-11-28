@@ -18,6 +18,7 @@ export {
   isEveryMcpTool,
   isWithinMcpProfile,
   mcpProfileWiderParts,
+  mcpStarterPickWithin,
   readCarried,
   resolveMcpProfile,
   type CarriedLookup,
@@ -30,6 +31,7 @@ export {
   type McpProfileSettings,
   type McpProfileSource,
   type McpProfileThread,
+  type McpStarterPickCheck,
 } from "@t3tools/contracts";
 
 /**

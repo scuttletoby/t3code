@@ -106,6 +106,7 @@ import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import * as ForkToolInputFields from "../fork/forkToolInputFields.ts"; // Fork: counted in forkAgentContextBudget.json
 
 const layerOfflineHttpClient = Layer.succeed(
   HttpClient.HttpClient,
@@ -378,6 +379,7 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
                 name: tool.name,
                 description: tool.description,
                 inputSchema: tool.inputSchema,
+                ...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget
               })),
           ),
         ),
