@@ -22,6 +22,7 @@ import {
   FALLBACK_REVIEW,
   gateReads,
   gateReadsPass,
+  isOverride,
   isPersonsOverride,
   trustedOverride,
   type LensStartBase,
@@ -29,7 +30,7 @@ import {
   type LensStartPullRequest,
 } from "./lensStart.ts";
 import { ReviewPlanError, planReview, type ReviewBlock, type ReviewPlan } from "./plan.ts";
-import { PyTextError, splitlines } from "./pyText.ts";
+import { PyTextError, splitlines, strip } from "./pyText.ts";
 import {
   CLEARED,
   LOOSE,
@@ -130,8 +131,6 @@ export type LensArmPlan =
       readonly code: LensArmCode;
       readonly reason: string;
     };
-
-const isOverride = (post: LensStartPost) => post.override !== undefined;
 
 /**
  * head_check.review_rounds on the posts: each lens's newest entry judged as the gate judges it (a person's override
@@ -321,10 +320,13 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       return refuse("call", `\`why\` is longer than ${LENS_ARM_WHY_MAX} characters`);
     }
   }
-  if (!input.overridePrefix.trim()) {
+  const prefix = input.overridePrefix;
+  // config._text: the gate's config parser refuses a prefix that is empty, has blanks around it or a line break.
+  if (prefix === "" || strip(prefix) !== prefix || prefix.includes("\n")) {
     return refuse(
-      "base",
-      "the config's `override.prefix` was not read: no override can be written",
+      "config",
+      `the config's \`override.prefix\` ${JSON.stringify(prefix)} is not one line of text without blanks ` +
+        "around it, so the gate refuses the config",
     );
   }
   const pull = input.pull;

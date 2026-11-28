@@ -362,7 +362,7 @@ SECTIONS = {'about', 'config_path', 'override_prefix', 'globs', 'configs', 'case
 FIELDS = {'written': {'name', 'lens', 'reviewer', 'head', 'body', 'comment', 'refused', 'expect'},
           'linear': {'name', 'fn', 'parts', 'expect', 'ms'},
           'unicode': {'name', 'body', 'findings', 'section', 'unassigned', 'refused'},
-          'reads': {'name', 'posts', 'head', 'same', 'override_authors', 'required', 'expect'},
+          'reads': {'name', 'posts', 'head', 'same', 'override_authors', 'required', 'expect', 'override_prefix'},
           'cases': {'name', 'config', 'changes', 'weight', 'lenses', 'hits', 'protected'},
           'findings': {'name', 'group', 'body', 'findings', 'section'},
           'scans': {'name', 'posts', 'history', 'entries', 'not_lens'},
@@ -432,17 +432,21 @@ def replay_reads(v):
     """What the gate reads of the lens posts at `head`, under the `basic` rules in enforce with findings judged:
     lens.Review.lens_reads (each key's sha), the keys review_rounds fails until that lens posts again (UNREAD, or a
     report with no findings section), and whether head_check.verdict and the rounds pass. `same`: the reads that are
-    the head's change merged with the base (head_check.same_change)."""
+    the head's change merged with the base (head_check.same_change). `override_prefix`: the config's, if not the
+    vectors' own (an override whose prefix reads as a lens header is a lens post too: lens.Review.scan_posts)."""
     head = v['head']
     pr = {**vector_pr(v['posts']), 'isDraft': False, 'headRefOid': head}
     rules = dataclasses.replace(CONFIGS['basic'], mode='enforce', findings=True,
                                 override_authors=tuple(v['override_authors']))
     checkout = _MergeCommit(head)
+    prefix = v.get('override_prefix', VECTORS['override_prefix'])
+    scan = SCAN if prefix == VECTORS['override_prefix'] else lens.Review((), prefix, 'OWNER', ('OWNER',),
+                                                                            log=lambda *_: None)
     same = lambda _checkout, h, read: (read == h or read in v['same'], 'the same change')   # noqa: E731
     with unittest.mock.patch.object(head_check, 'same_change', same):
-        reads = {k: sha for k, (sha, _, _) in SCAN.lens_reads(pr).items()}
-        rounds, why = head_check.review_rounds(rules, SCAN, pr, checkout, VECTORS['override_prefix'])
-        ok, _, _ = head_check.verdict(pr, SCAN, checkout, {lens.lens_key(n): n for n in v['required']})
+        reads = {k: sha for k, (sha, _, _) in scan.lens_reads(pr).items()}
+        rounds, why = head_check.review_rounds(rules, scan, pr, checkout, prefix)
+        ok, _, _ = head_check.verdict(pr, scan, checkout, {lens.lens_key(n): n for n in v['required']})
     if rounds is None:
         raise AssertionError(why)
     again = sorted(m.group(1) for p in rounds.problems for m in [AGAIN_RE.match(p)] if m)

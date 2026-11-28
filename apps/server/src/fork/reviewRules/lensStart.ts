@@ -86,6 +86,12 @@ export interface LensStartPost extends LensPost {
    * review_rounds); any other override covers an entry's read but clears nothing. Absent: no person's override.
    */
   readonly author?: string;
+  /**
+   * An override whose author has no lens author association (lens.Review.counts false): the gate reads it only as an
+   * override. Absent: the gate also reads it as a lens post (lens.Review.scan_posts), so an override prefix that
+   * reads as a lens header (`lens: override`) makes it a lens entry too, as there.
+   */
+  readonly overrideOnly?: boolean;
 }
 
 /** One pull request as the caller read it from GitHub, its head first. */
@@ -243,7 +249,8 @@ export function gateReads(
   return reads;
 }
 
-const isOverride = (post: LensStartPost) => post.override !== undefined;
+/** A post the gate does not scan as a lens post: an override by an author with no lens association. */
+export const isOverride = (post: LensStartPost): boolean => post.overrideOnly === true;
 
 /**
  * An override the gate counts (lens.Review.override_sha): a full sha, never edited, not hidden, its flags read. The

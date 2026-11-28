@@ -115,7 +115,8 @@ describe("lens_arm judges rounds as the gate does (the shared `reads` vectors)",
   it("every reads vector: the lenses that must post again, and whether the gate passes", () => {
     assert.isAtLeast(V.reads.length, 10);
     for (const v of V.reads) {
-      const posts = vectorPosts(v.posts as VectorPost[], PREFIX);
+      const prefix: string = v.override_prefix ?? PREFIX;
+      const posts = vectorPosts(v.posts as VectorPost[], prefix);
       const review: ReviewBlock = {
         ...basic,
         mode: "enforce",
@@ -123,7 +124,7 @@ describe("lens_arm judges rounds as the gate does (the shared `reads` vectors)",
         override_authors: v.override_authors,
       };
       const sameChange = (read: string) => (v.same as string[]).includes(read);
-      const rounds = gateRounds(review, posts, v.head, sameChange, undefined, PREFIX);
+      const rounds = gateRounds(review, posts, v.head, sameChange, undefined, prefix);
       const again = rounds.problems
         .flatMap(
           (p) =>
@@ -132,7 +133,7 @@ describe("lens_arm judges rounds as the gate does (the shared `reads` vectors)",
             )?.[1] ?? [],
         )
         .toSorted(byCodePoint);
-      const reads = gateReads(posts, PREFIX);
+      const reads = gateReads(posts, prefix);
       const passes =
         gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange) &&
         rounds.problems.length === 0;
@@ -233,6 +234,26 @@ describe("lens_arm arms only a head the gate passes", () => {
       refusedWith(arm({ posts: [post("code", B), over], base: { review } }), "unread", undefined);
       const major = [post("code", A, "state: fine\nblocker: none\nmajor: x"), over];
       refusedWith(arm({ posts: major, base: { review } }), "findings", /reported a major/u);
+    }
+  });
+
+  it("an override prefix the gate reads as a lens header makes T3's override a lens entry, so nothing arms", () => {
+    const plan = arm({
+      posts: [post("code", B)],
+      why: "names only",
+      overridePrefix: "lens: override",
+    });
+    refusedWith(plan, "findings", /even after the override/u);
+  });
+
+  it("an override prefix the gate's config refuses (blank around it, a line break) is refused", () => {
+    for (const overridePrefix of [
+      " override for head",
+      "override for head ",
+      "override\nfor head",
+      "",
+    ]) {
+      refusedWith(arm({ overridePrefix }), "config", /override\.prefix/u);
     }
   });
 
@@ -400,7 +421,6 @@ describe("lens_arm refuses what it cannot arm", () => {
     refusedWith(arm({ why: "  " }), "call", /empty/u);
     refusedWith(arm({ why: "two\nlines" }), "call", /one line/u);
     refusedWith(arm({ why: "x".repeat(LENS_ARM_WHY_MAX + 1) }), "call", /longer than/u);
-    refusedWith(arm({ overridePrefix: " " }), "base");
     refusedWith(arm({ pull: null }), "noPull");
     refusedWith(arm({ pull: { state: "merged" } }), "notOpen");
     refusedWith(arm({ pull: { draft: true } }), "draft");

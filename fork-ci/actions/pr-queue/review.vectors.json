@@ -4189,6 +4189,30 @@
         "again": [],
         "passes": false
       }
+    },
+    {
+      "name": "an override prefix that reads as a lens header is a lens post too, so the head fails",
+      "override_prefix": "lens: override",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "lens: override aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: nit only"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "override aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: nit only": null
+        },
+        "again": [],
+        "passes": false
+      }
     }
   ],
   "linear": [

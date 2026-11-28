@@ -242,13 +242,16 @@ function lensPosts(raw: ReadonlyArray<RawPost>, config: QueueConfig): LensStartP
       post.hidden === false
         ? overrideRe.exec(post.body)?.[1]
         : undefined;
+    const lensAuthor =
+      post.association !== null && config.lensAssociations.includes(post.association);
     if (sha !== undefined) {
       posts.push({
         ...base,
         override: sha,
         ...(post.login === null ? {} : { author: post.login }),
+        ...(lensAuthor ? {} : { overrideOnly: true }),
       });
-    } else if (post.association !== null && config.lensAssociations.includes(post.association)) {
+    } else if (lensAuthor) {
       posts.push(base);
     }
   }
