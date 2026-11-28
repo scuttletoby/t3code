@@ -71,10 +71,17 @@ import {
 import { handoffMessageText } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
-import { handoffInstanceBlocked, threadHandoff } from "./handoffOwner.ts";
+import { handoffInstanceBlocked, threadHandoff, threadHandoffSettings } from "./handoffOwner.ts";
 
 /** Part 3 reads the turn items of this many latest runs; the budget keeps the newest of them. */
 const TRANSCRIPT_RUNS = 20;
+
+/**
+ * The idle timers live in memory, so a restart drops them; at start the service sets them again
+ * (`rearm`). It reads only the active threads touched this long before the start: a prompt cache
+ * lasts from its request, and no provider's lasts longer (Claude's longest is one hour).
+ */
+const HANDOFF_REARM_LOOKBACK = Duration.hours(1);
 
 /** A handoff refused a slot asks again after this (or at the thread's next event). */
 export const HANDOFF_SLOT_RETRY = Duration.seconds(5);
@@ -681,7 +688,7 @@ export const make = Effect.gen(function* () {
       threadId: ThreadId,
       sourceRunId: RunId,
       waiting: Waiting,
-      firstTrigger: "turn-end" | "asked",
+      firstTrigger: "turn-end" | "idle-timer" | "asked",
     ) {
       let runId = sourceRunId;
       let trigger: HandoffTrigger = firstTrigger;
@@ -923,7 +930,7 @@ export const make = Effect.gen(function* () {
   const handOffWhenDue = (
     threadId: ThreadId,
     sourceRunId: RunId,
-    trigger: "turn-end" | "asked" = "turn-end",
+    trigger: "turn-end" | "idle-timer" | "asked" = "turn-end",
   ) => {
     const waiting: Waiting = { key: undefined };
     const marked = Effect.sync(() => {
@@ -1120,6 +1127,53 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  /**
+   * After a restart: the idle timer of each handoff thread whose last turn ended in a warm prompt
+   * cache. It is set as the idle timer, not as a turn end: a restart is no turn end, so the size
+   * backstop waits for the next one, and the decision sleeps to the window or skips a cold cache.
+   * A thread that already has a loop (a turn end or a press since the start) keeps it.
+   */
+  const rearm = Effect.fn("HandoffService.rearm")(function* () {
+    const startMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const threads = yield* orchestrator.listActiveThreads();
+    const lookbackMs = Duration.toMillis(HANDOFF_REARM_LOOKBACK);
+    // Read once, so a server with handoff off (the default) reads no thread; `readThread` reads
+    // the settings again for each thread it reads.
+    const current = yield* serverSettings.getSettings;
+    for (const entry of threads) {
+      if (startMs - DateTime.toEpochMillis(entry.updatedAt) > lookbackMs) continue;
+      if (threadHandoffSettings(current, entry.projectId, entry.id).mode !== "handoff") continue;
+      const rearmed = Effect.gen(function* () {
+        const read = yield* readThread(entry.id);
+        if (read === null) return;
+        const last = handoffThreadFacts(read.records).lastRun;
+        if (last?.kind !== "turn" || last.state !== "completed") return;
+        yield* FiberMap.run(
+          timers,
+          entry.id,
+          handOffWhenDue(entry.id, last.id as RunId, "idle-timer"),
+          {
+            onlyIfMissing: true,
+          },
+        );
+        yield* Effect.logInfo("handoff idle timer set again after a restart", {
+          threadId: entry.id,
+        });
+      });
+      // One thread that cannot be read leaves the others' timers.
+      yield* rearmed.pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("handoff idle timer not set again after a restart", {
+              threadId: entry.id,
+              cause: Cause.pretty(cause),
+            }),
+        ),
+      );
+    }
+  });
+
   const start = Effect.fn("HandoffService.start")(function* () {
     // Off the event stream: a dispatch from inside its handler would wait on the stream itself.
     const followUps = yield* FiberSet.make();
@@ -1178,6 +1232,17 @@ export const make = Effect.gen(function* () {
             yield* FiberMap.run(timers, event.threadId, handOffWhenDue(event.threadId, run.id));
           }
         }),
+      ),
+    );
+    yield* forkParked(
+      rearm().pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("handoff idle timers not set again after a restart", {
+              cause: Cause.pretty(cause),
+            }),
+        ),
       ),
     );
   });
