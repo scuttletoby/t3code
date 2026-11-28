@@ -1013,7 +1013,11 @@ jobs:
           (
             set +e
             vpr typecheck
-            echo "$?" > "$RUNNER_TEMP/typecheck-status"
+            status=$?
+            # vp can drop the failed task's errors when it stops the others (#1149):
+            # name the failed tasks and rerun each one that failed on its own.
+            [ "$status" = 0 ] || python3 -I .github/scripts/fork-typecheck-failures.py
+            echo "$status" > "$RUNNER_TEMP/typecheck-status"
           ) > "$RUNNER_TEMP/typecheck.log" 2>&1 < /dev/null &
 
       - name: Finish installing browser secret helper build libraries
