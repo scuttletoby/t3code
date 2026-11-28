@@ -1743,22 +1743,19 @@ class ForkConfigRules(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn('has no findings section', out)
 
-    def test_round_three_needs_the_approach_lens_and_round_five_is_past_the_cap(self):   # #100
+    def test_no_round_needs_the_approach_lens_and_round_three_is_past_the_cap(self):   # #100, cap of 2 (2026-11-16)
         base, head = self.pair()
+        self.assertEqual(self.check(base, head, [self.said('code', head)])[0], 0)
         two = [self.said('code', OLD[0]), self.said('code r2', head)]
-        self.assertEqual(self.check(base, head, two)[0], 0)
+        code, out = self.check(base, head, two)
+        self.assertEqual(code, 0, out)
+        self.assertIn('round 2 of 2; no blocker or major open', out)
+        self.assertNotIn('approach lens', out)
         three = [self.said('code', OLD[0]), self.said('code r2', OLD[1]), self.said('code r3', head)]
         code, out = self.check(base, head, three)
         self.assertEqual(code, 1, out)
-        self.assertIn('required lens without a read: approach', out)
-        code, out = self.check(base, head, three + [self.said('approach', head)])
-        self.assertEqual(code, 0, out)
-        self.assertIn('round 3 of 4, approach lens approach required from round 3', out)
-        five = [self.said('code', sha) for sha in OLD] + [self.said('code', head), self.said('approach', head)]
-        code, out = self.check(base, head, five)
-        self.assertEqual(code, 1, out)
-        self.assertIn('review round 5 is past the cap of 4 rounds (issue #100)', out)
-        code, out = self.check(base, head, five + [self.override(head)])   # no override author: no person decides
+        self.assertIn('review round 3 is past the cap of 2 rounds (issue #100)', out)
+        code, out = self.check(base, head, three + [self.override(head)])   # no override author: no person decides
         self.assertEqual(code, 1, out)
         self.assertIn('no one is listed in review.override_authors yet, so no override is accepted', out)
 
@@ -1770,12 +1767,12 @@ class ForkConfigRules(unittest.TestCase):
         base, head = self.pair(mode='shadow')
         code, out = self.check(base, head, [self.said('code', head, 'major: two writers race')])
         self.assertEqual(code, 0, out)
-        self.assertIn('findings and rounds (shadow): they would have said: round 1 of 4; lens code reported a major',
+        self.assertIn('findings and rounds (shadow): they would have said: round 1 of 2; lens code reported a major',
                       out)
         five = [self.said('code', sha) for sha in OLD] + [self.said('code', head)]
         code, out = self.check(base, head, five)
         self.assertEqual(code, 0, out)
-        self.assertIn('findings and rounds (shadow): they would have said: round 5 of 4', out)
+        self.assertIn('findings and rounds (shadow): they would have said: round 5 of 2', out)
 
 
 class ForkConfigRulesBare(ForkConfigRules):
