@@ -36,6 +36,8 @@ LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20
 RULE_KEYS = ('name', 'weight', 'paths', 'lenses')
 ROUND_KEYS = ('approach_at', 'max', 'approach_lens')
+# rounds.approach_at null: no round requires the approach lens, and approach_lens may be left out. A missing
+# approach_at is not null: it is refused.
 MAX_LENSES = 10
 MAX_ROUNDS = 20
 # Characters of glob dialects this one does not have: a project that wrote `{a,b}`, `[ab]` or `!x` would otherwise get
@@ -69,9 +71,9 @@ class MinLenses:
 
 @dataclass(frozen=True)
 class Rounds:
-    approach_at: int
+    approach_at: 'int | None'   # None: no round requires the approach lens
     max: int
-    approach_lens: str
+    approach_lens: 'str | None'   # None only when approach_at is None
 
 
 @dataclass(frozen=True)
@@ -284,13 +286,13 @@ def prompt_problem(p):
     return None
 
 
-def _keys(obj, keys, where, problems):
-    """True when `obj` is an object; names its unknown and missing keys."""
+def _keys(obj, keys, where, problems, optional=()):
+    """True when `obj` is an object; names its unknown keys and its missing keys but the `optional` ones."""
     if not isinstance(obj, dict):
         problems.append(f'{where} is {_show(obj)}: must be an object')
         return False
     problems.extend(f'{where}: unknown key {k!r} (known: {", ".join(keys)})' for k in obj if k not in keys)
-    problems.extend(f'{where}: {k} is missing' for k in keys if k not in obj)
+    problems.extend(f'{where}: {k} is missing' for k in keys if k not in obj and k not in optional)
     return True
 
 
@@ -421,14 +423,16 @@ def _rules(raw, declared, mins, problems):
 
 
 def _rounds(raw, declared, problems):
-    if not _keys(raw, ROUND_KEYS, 'rounds', problems):
+    never = isinstance(raw, dict) and 'approach_at' in raw and raw['approach_at'] is None
+    if not _keys(raw, ROUND_KEYS, 'rounds', problems, ('approach_lens',) if never else ()):
         return None
     ok = True
     for k in ('approach_at', 'max'):
-        if k in raw and not _int(raw[k], 1, MAX_ROUNDS):
-            problems.append(f'rounds.{k} is {_show(raw[k])}: must be a whole number 1-{MAX_ROUNDS}')
+        if k in raw and not (k == 'approach_at' and never) and not _int(raw[k], 1, MAX_ROUNDS):
+            problems.append(f'rounds.{k} is {_show(raw[k])}: must be a whole number 1-{MAX_ROUNDS}'
+                            + (', or null for no approach lens' if k == 'approach_at' else ''))
             ok = False
-    if ok and 'approach_at' in raw and 'max' in raw and raw['max'] < raw['approach_at']:
+    if ok and not never and 'approach_at' in raw and 'max' in raw and raw['max'] < raw['approach_at']:
         problems.append(f'rounds.max {raw["max"]} is below rounds.approach_at {raw["approach_at"]}: the approach '
                         f'lens would never be asked for')
         ok = False
@@ -439,9 +443,9 @@ def _rounds(raw, declared, problems):
         elif name not in declared:
             problems.append(f'rounds.approach_lens {name!r} has no entry in lenses')
             ok = False
-    if not ok or any(k not in raw for k in ROUND_KEYS):
+    if not ok or any(k not in raw for k in ROUND_KEYS if not (never and k == 'approach_lens')):
         return None
-    return Rounds(raw['approach_at'], raw['max'], raw['approach_lens'])
+    return Rounds(raw['approach_at'], raw['max'], raw.get('approach_lens'))
 
 
 def parse_review(obj, where='review'):

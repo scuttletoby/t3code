@@ -172,6 +172,13 @@ class Plan(Project):
         self.assertIn(f'minors: {review_kit.MINORS["same-round"]}\n', out)
         self.assertIn('state line: required by config, not enforced by the gate yet', out)
 
+    def test_rounds_with_no_approach_lens(self):
+        """Does the plan say the gate asks for no approach lens when rounds.approach_at is null?"""
+        self.config({**REVIEW, 'rounds': {'approach_at': None, 'max': 2}})
+        code, out, err = self.plan(changes(('M', 'src/app.ts')))
+        self.assertEqual(code, 0, err)
+        self.assertIn('; the gate caps rounds at 2 and asks for no approach lens\n', out)
+
     def test_minors_default_to_same_round_and_issue_still_works(self):
         # #1006: with no `minors` key the plan says the same-round rule; a project that sets `issue` keeps it.
         self.assertEqual(review_kit.DEFAULTS['minors'], 'same-round')
