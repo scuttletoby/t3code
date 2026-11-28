@@ -1,9 +1,7 @@
 /**
- * Fork: wakes a parent here once per prompt its task's thread on a linked machine waits on, as
- * upstream's DelegatedTaskQuestionReactor does for a local question: a blocking wait is ended (its
- * wake set to `always`, only while its run lasts), else one queued message, cancelled while queued
- * once answered there or its task ends, also when that happened while the server was down
- * (fork/promptWakeRecord.ts).
+ * Fork: wakes a parent here once per prompt its task's thread on a linked machine waits on: a
+ * blocking wait is ended (only while its run lasts), else one queued message, cancelled once
+ * answered there or its task ends, also while the server was down (fork/promptWakeRecord.ts).
  */
 import {
   CommandId,

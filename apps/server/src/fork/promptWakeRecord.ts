@@ -1,9 +1,7 @@
 /**
- * Fork: the record both prompt-wake watchers (fork/localTaskPromptWakes.ts,
- * fork/remoteTaskPromptWakes.ts) keep of the wakes they queued in a parent. It lives in memory, so
- * a start rebuilds it from the parents' queued runs: a prompt answered, a run interrupted or a task
- * settled while the server was down still has its stale wake cancelled. A wake stays in it until
- * its cancel went through or no queued run is left for it, so a failed cancel is tried again.
+ * Fork: the prompt-wake watchers' record of wakes queued in a parent, rebuilt at a start from the
+ * queued runs so a prompt that ended while the server was down still has its wake cancelled. A
+ * wake stays until its cancel went through.
  */
 import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
