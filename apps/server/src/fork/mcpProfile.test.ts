@@ -11,6 +11,7 @@ import {
   isEveryMcpTool,
   resolveMcpProfile,
   isWithinMcpProfile,
+  mcpProfileWiderParts,
   readCarried,
 } from "./mcpProfile.ts";
 
@@ -746,6 +747,38 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
   });
 });
 
+describe("the assistant's lineage, whatever its profiles are called", () => {
+  const settings = fromFile({
+    mcpProfiles: { tiny: { servers: [], t3Tools: ["read"], builtinTools: "none" } },
+    threadRoles: { assistant: "a1", orchestrators: {} },
+    mcpThreadProfiles: { a1: "tiny", t2: "tiny" },
+    mcpSubagentProfile: "tiny",
+  });
+
+  it("marks the assistant on its own pick and every thread it started, no other", () => {
+    const own = resolved(resolveMcpProfile(settings, [top("a1")]));
+    expect([own.name, own.assistantLineage]).toEqual(["tiny", true]);
+    const grandchild = resolved(resolveMcpProfile(settings, [child("g1"), child("c1"), top("a1")]));
+    expect([grandchild.name, grandchild.assistantLineage]).toEqual(["tiny", true]);
+    expect(resolved(resolveMcpProfile(settings, [top("t2")])).assistantLineage).toBe(false);
+    expect(resolved(resolveMcpProfile(settings, [child("c2"), top("t2")])).assistantLineage).toBe(
+      false,
+    );
+    // No role set: nothing is the assistant's.
+    expect(resolved(resolveMcpProfile(fromFile({}), [top("a1")])).assistantLineage).toBe(false);
+  });
+
+  it("carries it to another machine as assistant, which marks the task there", () => {
+    const own = resolved(resolveMcpProfile(settings, [top("a1")]));
+    const carried = carryMcpProfile(own);
+    expect(carried.name).toBe("assistant");
+    // Within assistant already, so the cut there takes nothing away.
+    const there = resolved(resolveMcpProfile(fromFile({}), [top("task")], carried));
+    expect([there.profile.t3Tools, there.assistantLineage]).toEqual([["read"], true]);
+    expect(carryMcpProfile(resolved(resolveMcpProfile(settings, [top("t2")]))).name).toBe("tiny");
+  });
+});
+
 describe("the narrow groups read, start and message (#980)", () => {
   const WHOLE = ["orchestration", "threads", "projects"] as const;
   const set = (t3Tools: "all" | ReadonlyArray<string>) =>
@@ -758,6 +791,24 @@ describe("the narrow groups read, start and message (#980)", () => {
     expect(isWithinMcpProfile(set(["read"]), set(["orchestration", "threads"]))).toBe(false);
     expect(isWithinMcpProfile(set(WHOLE), set(["read", "start", "message"]))).toBe(false);
     expect(isWithinMcpProfile(set(["threads"]), set(["read"]))).toBe(false);
+  });
+
+  it("a whole group is within a parent with it and a narrow group of it, never wider", () => {
+    const parent = set(["orchestration", "message"]);
+    expect(isWithinMcpProfile(set(["orchestration"]), parent)).toBe(true);
+    expect(mcpProfileWiderParts(set(["orchestration"]), parent)).toBe("");
+    expect(isWithinMcpProfile(set(["orchestration", "threads"]), parent)).toBe(false);
+    // The cut of the wider one keeps orchestration once, with no narrow group beside it.
+    const settings = fromFile({
+      mcpProfiles: {
+        both: { servers: [], t3Tools: ["orchestration", "message"] },
+        orch: { servers: [], t3Tools: ["orchestration", "threads"] },
+      },
+      mcpThreadProfiles: { p1: "both" },
+      mcpSubagentProfile: "orch",
+    });
+    const sub = resolved(resolveMcpProfile(settings, [child("c1"), top("p1")]));
+    expect(sub.profile.t3Tools).toEqual(["orchestration"]);
   });
 
   it("an existing profile with the whole groups keeps them; its child keeps a narrow default", () => {

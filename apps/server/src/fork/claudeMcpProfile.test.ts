@@ -56,10 +56,13 @@ const thread = (id: string, parent: string | null = null): LineageThread => ({
 const store = (threads: ReadonlyArray<LineageThread>) => (threadId: ThreadId) =>
   Effect.succeed(threads.find((entry) => entry.id === threadId) ?? null);
 const noReads = () => Effect.die("read a parent thread");
+/** The plan of a thread outside the assistant's lineage. */
+const planOf = (name: string, profile: Parameters<typeof claudeMcpProfilePlan>[0]["profile"]) =>
+  claudeMcpProfilePlan({ name, profile, assistantLineage: false }, T3);
 
 describe("claudeMcpProfilePlan", () => {
   it("takes a profile that limits T3's own tools: no Claude option, T3's server cuts them", () => {
-    const result = claudeMcpProfilePlan("lean", { servers: "all", t3Tools: ["threads"] }, T3);
+    const result = planOf("lean", { servers: "all", t3Tools: ["threads"] });
     assert.isFalse(isRefusal(result));
     assert.deepStrictEqual(result, {
       name: "lean",
@@ -67,7 +70,7 @@ describe("claudeMcpProfilePlan", () => {
       servers: "all",
       t3Tools: ["threads"],
     });
-    const none = claudeMcpProfilePlan("bare", { servers: [], t3Tools: [] }, T3);
+    const none = planOf("bare", { servers: [], t3Tools: [] });
     assert.deepStrictEqual(isRefusal(none) ? none.message : none.t3Tools, []);
   });
 });
@@ -78,7 +81,7 @@ describe("the assistant's owner rule (#980)", () => {
     isRefusal(plan) ? [] : (plan.options.hooks?.UserPromptSubmit ?? []);
 
   it("gives every prompt of the profile assistant the rule, and no other profile", async () => {
-    const plan = claudeMcpProfilePlan("assistant", ASSISTANT as never, T3);
+    const plan = planOf("assistant", ASSISTANT as never);
     const hooks = promptHooks(plan).flatMap((matcher) => matcher.hooks);
     assert.lengthOf(hooks, 1);
     const output = await hooks[0]!({} as never, undefined, {
@@ -96,8 +99,61 @@ describe("the assistant's owner rule (#980)", () => {
     assert.isFalse(isRefusal(plan));
     assert.lengthOf(isRefusal(plan) ? [] : (plan.options.hooks?.PreToolUse ?? []), 2);
     // The same set under another name has no rule.
-    assert.deepStrictEqual(promptHooks(claudeMcpProfilePlan("narrow", ASSISTANT as never, T3)), []);
+    assert.deepStrictEqual(promptHooks(planOf("narrow", ASSISTANT as never)), []);
   });
+
+  const TINY = { servers: [], t3Tools: ["read"], builtinTools: "none" };
+  const ruleOf = (
+    file: Record<string, unknown>,
+    self: LineageThread,
+    threads: Array<LineageThread>,
+  ) =>
+    claudeMcpProfileForThread(fromFile(file), self, T3, store(threads)).pipe(
+      Effect.map((plan) => ({
+        name: plan.name,
+        rules: promptHooks(plan).length,
+        key: ClaudeMcpProfileTesting.planKey(plan),
+      })),
+    );
+
+  it.effect("gives it by where the thread comes from: the assistant on its own narrower pick", () =>
+    Effect.gen(function* () {
+      const file = {
+        mcpProfiles: { tiny: TINY },
+        threadRoles: { assistant: "a1", orchestrators: {} },
+        mcpThreadProfiles: { a1: "tiny", t2: "tiny" },
+      };
+      const own = yield* ruleOf(file, thread("a1"), []);
+      assert.deepStrictEqual([own.name, own.rules], ["tiny", 1]);
+      assert.include(String(own.key), "\u0003assistant");
+      // The same pick on a thread the assistant did not start has no rule.
+      const other = yield* ruleOf(file, thread("t2"), []);
+      assert.deepStrictEqual([other.name, other.rules], ["tiny", 0]);
+      assert.notInclude(String(other.key), "\u0003assistant");
+    }),
+  );
+
+  it.effect("gives it to every thread the assistant started, on any profile", () =>
+    Effect.gen(function* () {
+      const file = {
+        mcpProfiles: { tiny: TINY },
+        threadRoles: { assistant: "a1", orchestrators: {} },
+        mcpSubagentProfile: "tiny",
+      };
+      const lineage = [thread("a1"), thread("c1", "a1")];
+      const child = yield* ruleOf(file, thread("c1", "a1"), lineage);
+      assert.deepStrictEqual([child.name, child.rules], ["tiny", 1]);
+      // Two threads down, and on the owner's pick of all, which the cut leaves wide: still the rule,
+      // and a key all's process has not.
+      const picked = { ...file, mcpThreadProfiles: { g1: "all" } };
+      const grandchild = yield* ruleOf(picked, thread("g1", "c1"), lineage);
+      assert.deepStrictEqual([grandchild.name, grandchild.rules], ["all", 1]);
+      assert.isDefined(grandchild.key);
+      // A child of another thread on the same profile has none.
+      const stranger = yield* ruleOf(file, thread("c2", "t2"), [thread("t2")]);
+      assert.deepStrictEqual([stranger.name, stranger.rules], ["tiny", 0]);
+    }),
+  );
 });
 
 describe("claudeMcpServersOutsidePlan", () => {
