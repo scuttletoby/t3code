@@ -17,6 +17,33 @@ is a small sample, and 1-2 bugs between settings is noise, but three results sha
   critical paths get two independent lenses.
 - **The highest effort cost about 3x for no reliable gain**, and a cheaper model missed a blocker in both its runs.
 
+## Opus 5.5 medium against high (2026-11-28)
+
+The fork ran 48 reviews: 6 cases from its own pull requests (8 confirmed blocker and major bugs, 17 minors) x
+Opus 5.5 high and medium x 4 runs, with this folder's lens and one blind Fable 5.2 high judge per case and batch. The
+cases were 3 normal (a server watcher, a capacity tool, a queue filler) and 3 critical (the merge queue, the doc
+check, the CI test runner). Hits of each confirmed blocker or major bug, out of 4 runs:
+
+| Case (tier)  | Bug                                                                 | High | Medium |
+| ------------ | ------------------------------------------------------------------- | ---- | ------ |
+| A (critical) | blocker: a cache with no `refs/queue` yet is refused on every run   | 4    | 4      |
+| A (critical) | major: a reused file name is never reported again (runs again)      | 4    | 4      |
+| B (normal)   | major: one failed send stops every cancel of that parent (half-way) | 4    | 4      |
+| C (normal)   | major: a debt in two reserved folders is taken off twice            | 4    | 4      |
+| C (normal)   | major: another user's reservations are never read (other state)     | 0    | 1      |
+| D (normal)   | major: a usage refusal holds the machine, not the account           | 4    | 4      |
+| E (critical) | major: a lazy list line hides links in the next paragraph           | 3    | 2      |
+| F (critical) | major: a killed test's prints are lost (the buffer is not flushed)  | 4    | 3      |
+
+- **Normal code: medium is at parity.** It found each bug at least as often as high (13 of 16 hits against 12 of 16;
+  the state bugs of B and C included), with the same false positives (4 in 12 runs each). Over all cases a run cost
+  0.68x ($0.95 against $1.40) and took 0.6x the time (2.5 against 4.1 active minutes).
+- **Critical code: it is not.** Medium missed the lazy-list bug and the lost-prints bug (a kill half-way) once more
+  each than high. So the kit's default is medium for `runner` and high for every lens of a critical change
+  (`weight_runners`).
+- **Medium finds fewer minors** (24 of 68 against 33 of 68) and fewer new real issues (46 against 55). A project that
+  wants its minors found keeps high.
+
 ## Method
 
 1. **Truth set** (`truth`): one case per reviewed commit of a real pull request, with only findings the author
