@@ -92,6 +92,9 @@ const accountView = (account: ForkFleetUsageAccount, now: number): FleetAccountV
   };
 };
 
+/** Since it arrived: a refresh (once a minute) was missed, so the answer is a kept one. */
+const KEPT_AFTER_MS = 2 * 60_000;
+
 /**
  * The answer as of `now`: each reading's age grows by the time since this client received it (one
  * clock), and past the stale limit an account is unknown, as on the server. So an answer kept after
@@ -103,10 +106,15 @@ function agedFleetUsage(
 ): ForkFleetUsageAnswer | null {
   if (received === null) return null;
   const elapsed = Math.max(0, now - received.receivedAt);
+  const kept = elapsed >= KEPT_AFTER_MS;
   return {
     ...received.answer,
     accounts: received.answer.accounts.map((account): ForkFleetUsageAccount => {
-      if (account.state !== "known") return account;
+      // The server's reason was true when it answered; a kept one says how long ago that was.
+      if (account.state !== "known")
+        return kept && account.reason !== undefined
+          ? { ...account, reason: `${account.reason} (as of ${agoText(elapsed)})` }
+          : account;
       const ageMs = (account.ageMs ?? 0) + elapsed;
       if (ageMs <= FORK_FLEET_USAGE_STALE_AFTER_MS) return { ...account, ageMs };
       const { readFrom, ageMs: _age, ...rest } = account;
@@ -127,16 +135,24 @@ export function fleetUsageView(
 ): FleetUsageView | null {
   const answer = agedFleetUsage(received, now);
   if (answer === null || !answer.linked) return null;
+  const elapsed = Math.max(0, now - received!.receivedAt);
+  // A kept answer's "answered" was then, not now: say how long it has not been refreshed.
+  const current = elapsed < KEPT_AFTER_MS;
   return {
     accounts: answer.accounts.map((account) => accountView(account, now)),
-    machines: answer.machines.map((machine) => ({
-      environmentId: machine.environmentId,
-      known: machine.state === "answered",
-      text:
-        machine.state === "answered"
-          ? `${machine.label}${machine.here ? " (this server)" : ""}: answered`
-          : `${machine.label}: unknown. ${machine.reason ?? "It did not answer."}`,
-    })),
+    machines: answer.machines.map((machine) => {
+      const name = `${machine.label}${machine.here ? " (this server)" : ""}`;
+      return {
+        environmentId: machine.environmentId,
+        known: machine.state === "answered" && current,
+        text:
+          machine.state !== "answered"
+            ? `${machine.label}: unknown. ${machine.reason ?? "It did not answer."}`
+            : current
+              ? `${name}: answered`
+              : `${name}: not refreshed for ${inText(elapsed)}.`,
+      };
+    }),
   };
 }
 

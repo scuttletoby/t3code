@@ -1728,7 +1728,8 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
   it); no e-mail, fingerprint or instance id leaves the machine. It is named as the provider shows
   it (the instance's name and the plan). A machine that reports the login without its workspace
   (Codex reads it only with its limits) counts as the same account when that login has one known
-  workspace, as upstream's Limits match it; with two it is shown per machine. An account with no
+  workspace, as upstream's Limits match it; with two it is shown per machine (also from a machine
+  on an older version, which sends no hash without the workspace). An account with no
   stable id is shown per machine, never merged. The hash is not salted (every machine must compute the same one), so it hides the id
   from a casual reader, not from someone who already guesses the e-mail.
 - **Fresh or unknown.** The shown reading is the freshest one from a machine that answered now; its
@@ -1737,8 +1738,9 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
   on a machine that did not answer are grey "unknown" with why, never 0 or 100. A machine that
   does not answer within 10 seconds, or whose version does not report usage, is unknown with why;
   its accounts from its last answer stay listed, unknown. When the server the app is connected to
-  stops answering, the tab keeps its last answer but ages it on the app's own clock: past 30
-  minutes an account is unknown, never its old numbers. A machine relinked while a round runs is
+  stops answering, the tab keeps its last answer but ages it on the app's own clock, which ticks
+  every minute: past 30 minutes an account is unknown, never its old numbers, and from a missed
+  refresh on the machine lines say how long they have not been refreshed. A machine relinked while a round runs is
   unknown until the next round (at most a minute).
 - **Cost.** Nothing runs while nobody looks. One round asks every linked machine at once and serves
   every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the

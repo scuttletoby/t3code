@@ -109,6 +109,20 @@ describe("fleetUsageView", () => {
     });
   });
 
+  // A kept answer's machine lines and unknown reasons were true when it arrived: do they say so?
+  it("marks a kept answer's machines not refreshed and dates its unknown reasons", () => {
+    const view = fleetUsageView(received(), NOW + 5 * MINUTE);
+    expect(view?.machines[0]).toEqual({
+      environmentId: "here",
+      known: false,
+      text: "Desk (this server): not refreshed for 5 min.",
+    });
+    expect(view?.accounts[1]?.detail).toBe(
+      "Unknown: Laptop did not answer: It did not answer within 10 seconds. (as of 5 min ago)",
+    );
+    expect(fleetUsageView(received(), NOW + MINUTE)?.machines[0]?.known).toBe(true);
+  });
+
   it("says why a machine is unknown", () => {
     const view = fleetUsageView(received(), NOW);
     expect(view?.machines).toEqual([

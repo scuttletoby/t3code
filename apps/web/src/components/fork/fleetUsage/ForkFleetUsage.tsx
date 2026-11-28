@@ -8,9 +8,12 @@
 import { cn } from "../../../lib/utils";
 import { fleetUsageView } from "./fleetUsage.logic";
 import { useForkFleetUsage } from "./fleetUsageAtom";
+import { useFleetUsageNow } from "./fleetUsageClock";
 
 export function ForkFleetUsage(props: { readonly now: number }) {
-  const view = fleetUsageView(useForkFleetUsage(), props.now);
+  // The page's `now` moves only on a limits refresh; this one ticks, so a kept answer ages.
+  const now = useFleetUsageNow(props.now);
+  const view = fleetUsageView(useForkFleetUsage(), now);
   if (view === null) return null;
   return (
     <section
