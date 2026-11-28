@@ -2,15 +2,16 @@
 the ones still waiting.
 
 An issue asks the owner when it carries the rule's label or its title starts with one of the rule's prefixes (or
-`<Topic> Q<n>:`); a comment starting with the decision prefix, then `:` or ` (`, answers it, when someone who may
-decide wrote it (the repository's owner, a member or a collaborator) after the question was last asked. This is a
+`<Topic> Q<n>:`); a comment starting with the decision prefix, then an optional ISO date, then `:` or ` (`, answers
+it, when someone who may decide wrote it (the repository's owner, a member or a collaborator) after the question was
+last asked. This is a
 copy of packages/contracts/src/forkOwnerQuestions.ts (T3's pages and tools); rule-cases.json holds the cases both
 copies run.
 The project's config file (default `.t3code/issues.json`, optional) may name the repositories (`repositories`) and
 rename the rule (`ownerQuestions`). GitHub only, through `gh api` with GH_TOKEN. Python standard library only.
 Usage: README.md next to this file.
 """
-import argparse, json, os, re, subprocess, sys, urllib.parse
+import argparse, datetime, json, os, re, subprocess, sys, urllib.parse
 
 DEFAULT_RULE = {
     'label': 'status:needs-owner-decision',
@@ -19,8 +20,13 @@ DEFAULT_RULE = {
     'decisionPrefix': 'Owner decision',
 }
 # A topic of a few words, then ` Q<n>:` (the same bound as the TypeScript rule).
-TOPIC_QUESTION = re.compile(r'^[^\s:][^:\n]{0,80} Q\d{1,3}:')
+TOPIC_QUESTION = re.compile(r'^[^\s:][^:\n]{0,80} Q[0-9]{1,3}:')   # ASCII digits, as the page's \d
 NOT_FOUND = re.compile(r'\(HTTP 404\)')   # how `gh api` ends its message for a 404
+# A token with no user (GITHUB_TOKEN, an app's): GET /user is a 403. A rate limit is a 403 too, and fails.
+NO_USER = re.compile(r'\(HTTP 403\)')
+RATE_LIMITED = re.compile(r'rate limit', re.IGNORECASE)
+# The day a decision may carry after its prefix (`Owner decision 2026-11-14: ...`).
+DECISION_DATE = re.compile(r'^ [0-9]{4}-[0-9]{2}-[0-9]{2}')   # ASCII digits, as the page's \d
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 MODES = ('list', 'label')
 # Who may decide: GitHub's author_association of the repository's owner, its organisation's members and its
@@ -59,7 +65,7 @@ def is_owner_decision(body, rule):
     prefix = rule['decisionPrefix']
     if text[:len(prefix)].lower() != prefix.lower():
         return False
-    rest = _drop_bold(text[len(prefix):])
+    rest = _drop_bold(DECISION_DATE.sub('', _drop_bold(text[len(prefix):]), count=1))
     return rest.startswith(':') or rest.startswith(' (')
 
 
@@ -70,6 +76,31 @@ def is_owner_decision_comment(comment, rule):
     if 'authorAssociation' in comment and comment['authorAssociation'] not in DECIDERS:
         return False
     return is_owner_decision(comment.get('body') or '', rule)
+
+
+def _time(text, unknown):
+    # GitHub writes `...Z`, which fromisoformat reads only from Python 3.11 on; a time with no zone is UTC.
+    try:
+        t = datetime.datetime.fromisoformat(re.sub(r'Z$', '+00:00', text))
+    except (TypeError, ValueError):
+        return unknown
+    return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).timestamp()
+
+
+def is_answered(labelled, comments, label_events, rule):
+    """True when a decision answers the question as it is asked now. A label a person put back after the last decision
+    asks again (a re-asked question waits for a newer decision); a label a bot put on (`byBot`) does not. An unlabelled
+    question is answered by any decision. A time that cannot be read fails toward waiting: a decision's counts as the
+    oldest, an asking's as the newest."""
+    decided = [_time(c.get('createdAt'), float('-inf')) for c in comments if is_owner_decision_comment(c, rule)]
+    if not decided:
+        return False
+    if not labelled:
+        return True
+    label = rule['label'].lower()
+    asked = [_time(e.get('createdAt'), float('inf')) for e in label_events
+             if not e['byBot'] and (e.get('label') or '').lower() == label]
+    return not asked or max(decided) > max(asked)
 
 
 def load_config(path, default_repo):
@@ -116,27 +147,44 @@ def _api_lines(gh, path, jq):
     return [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
 
 
-def _answered(gh, repo, number, labelled, rule):
-    """Whether a decider's decision answers the question as it is asked now. A label put back after the last decision
-    asks again (a re-asked question keeps its label); a label a bot put on (this action, on a question asked by title)
-    does not, so a decision posted while this action labelled the question still counts."""
+class TokenUser:
+    """The login of the token this run writes with, read once and only when a label event needs it. A personal access
+    token's own label events come from a User, not a Bot: they are this action's writes, not a person asking again.
+    None for a token with no user (GITHUB_TOKEN, an app's), whose label events are a Bot's anyway."""
+
+    def __init__(self, gh):
+        self.gh, self.read, self.login = gh, False, None
+
+    def __call__(self):
+        if not self.read:
+            r = self.gh('api', 'user', '--jq', '.login')
+            err = r.stderr or ''
+            if r.returncode and (not NO_USER.search(err) or RATE_LIMITED.search(err)):
+                raise RuntimeError(f'gh api user failed: {(r.stderr or "").strip()[:300]}')
+            self.read, self.login = True, (r.stdout.strip() or None) if not r.returncode else None
+        return self.login
+
+
+def _answered(gh, repo, number, labelled, rule, token_user):
+    """Whether a decider's decision answers the question as it is asked now (is_answered). The label events are read
+    only for a labelled question a decider answered; a label the action put on (a Bot's, or the token's own login's
+    through a personal access token) does not ask again, so a decision posted while a run labelled the question counts."""
     comments = _api_lines(
         gh, f'repos/{repo}/issues/{number}/comments?per_page=100',
         '.[] | {body, authorAssociation: .author_association, createdAt: .created_at} | @json')
-    decided = [c['createdAt'] for c in comments if is_owner_decision_comment(c, rule)]
-    if not decided or not labelled:
-        return bool(decided)
-    label = rule['label'].lower()
-    asked = [e['createdAt'] for e in _api_lines(
+    if not labelled or not is_answered(False, comments, [], rule):
+        return is_answered(labelled, comments, [], rule)
+    events = _api_lines(
         gh, f'repos/{repo}/issues/{number}/events?per_page=100',
-        '.[] | select(.event == "labeled") | {label: .label.name, bot: (.actor.type == "Bot"),'
+        '.[] | select(.event == "labeled") | {label: .label.name, bot: (.actor.type == "Bot"), login: .actor.login,'
         ' createdAt: .created_at} | @json')
-        if (e['label'] or '').lower() == label and not e['bot']]
-    # GitHub's times are one ISO form (2026-11-28T10:00:00Z), so they sort as text.
-    return not asked or max(decided) > max(asked)
+    own = token_user() if any(not e['bot'] for e in events) else None
+    label_events = [{'label': e['label'], 'createdAt': e['createdAt'],
+                     'byBot': e['bot'] or (own is not None and (e['login'] or '').lower() == own.lower())} for e in events]
+    return is_answered(True, comments, label_events, rule)
 
 
-def scan(gh, repo, rule):
+def scan(gh, repo, rule, token_user=None):
     """Every open owner question of the repository (all pages, pull requests left out), with whether it is answered."""
     issues = _api_lines(
         gh, f'repos/{repo}/issues?state=open&per_page=100',
@@ -147,7 +195,8 @@ def scan(gh, repo, rule):
         if not is_owner_question(issue['title'], issue['labels'], rule):
             continue
         labelled = any(name.lower() == rule['label'].lower() for name in issue['labels'])
-        answered = issue['comments'] > 0 and _answered(gh, repo, issue['number'], labelled, rule)
+        answered = issue['comments'] > 0 and _answered(gh, repo, issue['number'], labelled, rule,
+                                                       token_user or TokenUser(gh))
         found.append({'repo': repo, 'number': issue['number'], 'title': issue['title'], 'url': issue['url'],
                       'labelled': labelled, 'answered': answered})
     return found
@@ -205,7 +254,8 @@ def cli(argv=None, env=None, gh=None, out=print):
     a = p.parse_args(argv)
     try:
         repos, rule = load_config(a.config, a.repo)
-        questions = [q for repo in repos for q in scan(gh, repo, rule)]
+        token_user = TokenUser(gh)
+        questions = [q for repo in repos for q in scan(gh, repo, rule, token_user)]
         waiting = [q for q in questions if not q['answered']]
         changes = []
         if a.mode == 'label':
