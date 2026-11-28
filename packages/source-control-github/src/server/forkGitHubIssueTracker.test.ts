@@ -19,7 +19,7 @@ import * as GitHubQuota from "./GitHubQuota.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 
 const PAGE = { hasNextPage: false, endCursor: null };
-const OWNER = { __typename: "User", login: "toby", avatarUrl: "https://avatars/toby" };
+const OWNER = { __typename: "User", login: "octo-owner", avatarUrl: "https://avatars/octo-owner" };
 const BOT = { __typename: "Bot", login: "github-actions", avatarUrl: "https://avatars/actions" };
 
 const comment = (id: string, body: string, createdAt: string) => ({
@@ -39,7 +39,7 @@ function detailAnswer(
 ) {
   return {
     data: {
-      viewer: { login: "toby" },
+      viewer: { login: "octo-owner" },
       repository: {
         viewerPermission: "ADMIN",
         planningStatuses: null,
