@@ -88,12 +88,16 @@ nor add an output.
   - module-level code, classes (their bodies run on import), decorated functions (a decorator may register them) and
     dunder functions (`__getattr__`) always count, and so does every import the module makes;
   - a function is reached when that code, a reached function, or any other file among the test's inputs says its
-    name: in code, an import, an attribute (`build.make_x`), a keyword, or a word in a string or a script
-    (`mock.patch('tools.build.make_x')`, `python3 -c '...'` in a shell file). Names, not a call graph: a name in
-    common use picks more tests, never fewer;
+    name: in code, an import, an attribute (`build.make_x`), a keyword, or a word in a string, a script or a data
+    file (`mock.patch('tools.build.make_x')`, `python3 -c '...'` in a shell file). The test's inputs include every
+    tracked file under a folder it lists and matching a glob it names (and its `inputs` in this config), and what
+    those import or name. Names, not a call graph: a name in common use picks more tests, never fewer;
   - a name it cannot work out counts the whole module: `getattr`/`setattr`/`hasattr`/`delattr` with a name that is
-    not a written string, `globals()`, `locals()`, `vars()`, `dir()`, `eval`, `exec`, `inspect.getmembers`,
-    `.__dict__` or `sys.modules`, anywhere in the module or in the test's other inputs;
+    not a written string, `operator.attrgetter`/`methodcaller` or `__getattribute__` likewise, any of these passed
+    on as a value or imported under another name, `globals()`, `locals()`, `vars()`, `dir()`, `eval`, `exec`,
+    `inspect.getmembers`, `.__dict__` or `sys.modules`, anywhere in the module or in the test's other inputs (in a
+    shell or JavaScript input, any such call, as its text is not parsed); so does a file under a listed folder that
+    does not parse or imports a module it cannot find;
   - a change to the module itself still picks every test that imports it.
 
   The [trace check](#trace-check) measures it as it measures the rest. A glob that matches no tracked `.py` file
@@ -246,7 +250,8 @@ whose inputs run every test is reported and checked on. The last line gives the 
 not checked. Each test's lines print, and go to the `report` file (the action's output of that name), as soon as its
 trace ends. A cancelled or timed-out job (SIGTERM, SIGINT) kills every traced test's process group at once, so the
 step stops within seconds, and the run ends with `trace-check: cut off by ...` and fails: what finished stays in the
-report. Not seen: folder listings (the files read after them
+report. A test the stop catches while it is judged counts as not checked, and a second signal (SIGINT, then SIGTERM)
+only lets the cleanup finish. Not seen: folder listings (the files read after them
 are), files read by a process the test did not start, and files git reads.
 
 ## What it saves

@@ -932,6 +932,58 @@ class FollowCalls(Repo):
         self.cases({'tools/big.py': BIG + 'def run(name):\n    return globals()[name]()\n'},
                    [('build/c.gradle', ['tests/test_a.py', 'tests/test_b.py'])])
 
+    def test_attrgetter_and_getattribute_by_a_name_it_cannot_work_out_count_the_whole_module(self):
+        # operator.attrgetter(name)(big), methodcaller(name)(big), big.__getattribute__(name), getattr passed on as
+        # a value or imported under another name: any function can run. With a written name, only that one.
+        for line in ("import big, operator\noperator.attrgetter(os.environ['F'])(big)()\n",
+                     "import big\nfrom operator import methodcaller\nmethodcaller(os.environ['F'])(big)\n",
+                     "import big\nbig.__getattribute__(os.environ['F'])()\n",
+                     "import big\nobject.__getattribute__(big, os.environ['F'])()\n",
+                     "import big, functools\nfunctools.partial(getattr, big)(os.environ['F'])()\n",
+                     "import big\nfrom builtins import getattr as g\ng(big, os.environ['F'])()\n"):
+            with self.subTest(line):
+                self.cases({'tests/test_r.py': py(USES_BIG + line)}, [('build/c.gradle', ['tests/test_r.py'])])
+        self.cases({'tests/test_r.py': py(USES_BIG + "import big, operator\noperator.attrgetter('build_a')(big)()\n"
+                                          "big.__getattribute__('build_b')()\n")},
+                   [('build/a.gradle', ['tests/test_a.py', 'tests/test_r.py']),
+                    ('build/b.gradle', ['tests/test_b.py', 'tests/test_r.py']), ('build/c.gradle', [])])
+
+    def test_getattr_in_a_script_counts_the_whole_module(self):   # python3 -c '... getattr(big, sys.argv[1])()'
+        run = "import big\nimport subprocess\nsubprocess.run(['sh', os.path.join(ROOT, 'tools', 'run.sh'), 'x'])\n"
+        self.cases({'tests/test_s.py': py(USES_BIG + run),
+                    'tools/run.sh': 'python3 -c "import big, sys; getattr(big, sys.argv[1])()" "$1"\n'},
+                   [('build/c.gradle', ['tests/test_s.py'])])
+
+    def test_a_script_in_a_folder_the_test_lists_reaches(self):
+        # A test that runs every script of a folder it lists: what those scripts (and what they import or run) say
+        # reaches, as a script it names would. The config's inputs (what a test reads that the code does not show)
+        # count the same way.
+        lists = ("import big, subprocess\nd = os.path.join(ROOT, 'tools', 'scripts')\n"
+                 "for n in sorted(os.listdir(d)):\n    subprocess.run(['sh', os.path.join(d, n)])\n")
+        test = {'tests/test_x.py': py(USES_BIG + 'from big import build_a\n' + lists)}
+        self.cases({**test, 'tools/scripts/run.sh': "python3 -c 'import big; big.unused()'\n"},
+                   [('build/c.gradle', ['tests/test_x.py']), ('build/late.gradle', [])])
+        self.cases({**test, 'tools/scripts/run.sh': 'python3 "$(dirname "$0")/../helper.py"\n',
+                    'tools/helper.py': 'import sys\nsys.path.insert(0, "tools")\nimport big\nbig.unused()\n'},
+                   [('build/c.gradle', ['tests/test_x.py'])])
+        self.cases({**test, 'tools/scripts/run.py': 'import big\nbig.unused()\n'},
+                   [('build/c.gradle', ['tests/test_x.py'])])
+        self.cases({**test, 'tools/scripts/run.py': 'def (\n'},   # one it cannot read: the whole module
+                   [('build/c.gradle', ['tests/test_x.py']), ('build/late.gradle', ['tests/test_x.py'])])
+        self.config = {**self.config, 'inputs': [{'test': 'tests/test_y.py', 'reads': ['tools/jobs/**'],
+                                                  'why': 'its caller passes the jobs folder'}]}
+        self.cases({'tests/test_y.py': py(USES_BIG + 'from big import build_a\n'),
+                    'tools/jobs/j.sh': "python3 -c 'import big; big.unused()'\n"},
+                   [('build/c.gradle', ['tests/test_y.py'])])
+
+    def test_a_folder_a_reached_function_lists_can_reach_more(self):
+        # hooks() lists tools/hooks (a folder only, no file named): its scripts reach late(), on the next pass.
+        big = BIG + ('def hooks():\n    d = os.path.join(ROOT, "tools", "hooks")\n'
+                     '    return [subprocess.run(["sh", os.path.join(d, n)]) for n in os.listdir(d)]\n')
+        self.cases({'tools/big.py': big, 'tests/test_h.py': py(USES_BIG + 'from big import hooks\n'),
+                    'tools/hooks/h.sh': "python3 -c 'import big; big.late()'\n"},
+                   [('build/late.gradle', ['tests/test_h.py']), ('build/c.gradle', [])])
+
     def test_a_followed_module_that_does_not_parse_runs_every_test(self):
         self.runs_all({'tools/big.py': BIG, **GRADLE, **self.tests}, {'tools/big.py': 'def (\n'}, why='cannot parse')
 

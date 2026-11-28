@@ -97,6 +97,8 @@ def touched(log, root):
 
 RUNNING, STOP = set(), threading.Event()   # the traced tests' processes; set when the job is cancelled
 LOCK = threading.Lock()
+ARMED = threading.Event()   # set while main() waits on the traces: only then does a stop raise Cut (once)
+SIGNALS = []   # every stop signal of this run, in order (a second one during the cleanup is only recorded)
 
 
 class Cut(Exception):
@@ -105,12 +107,16 @@ class Cut(Exception):
 
 def stop(signum, frame):
     """A cancelled or timed-out job: kill every traced test now (its whole process group: strace, the test and what it
-    started), so the runner never waits on them; main() then reports what finished."""
+    started), so the runner never waits on them; main() then reports what finished. Only the first one raises: a
+    second one (GitHub's SIGINT, then SIGTERM) lands in main()'s cleanup, and that must finish and report."""
+    SIGNALS.append(signal.Signals(signum).name)
     STOP.set()
     with LOCK:
         for p in list(RUNNING):
             with_group(p, signal.SIGKILL)
-    raise Cut(signal.Signals(signum).name)
+    if ARMED.is_set():
+        ARMED.clear()
+        raise Cut(SIGNALS[-1])
 
 
 def with_group(p, sig):
@@ -219,11 +225,13 @@ def main(argv=None):
     repo = ts.Repo(root, tracked)
     graph = ts.Graph(repo, import_roots, declared, follow)
     STOP.clear()
+    ARMED.clear()
+    del SIGNALS[:]
     report = open(a.report, 'w', encoding='utf-8') if a.report else None
     if report and os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
             f.write(f'report={os.path.abspath(a.report)}\n')
-    misses, broken, done = [], [], []
+    misses, broken, done, judging = [], [], [], [None]
 
     def say(line):
         print(line, flush=True)
@@ -232,8 +240,14 @@ def main(argv=None):
             report.flush()
 
     def judge(t, got, note):
-        """Print one test's result as soon as its trace ends (a cut-off run keeps what finished)."""
+        """Print one test's result as soon as its trace ends (a cut-off run keeps what finished). A test counts as
+        done only once it is judged whole: a stop that lands while it is judged leaves it not checked."""
+        judging[0] = t
+        judge_whole(t, got, note)
+        judging[0] = None
         done.append(t)
+
+    def judge_whole(t, got, note):
         if note:   # still judged by what it touched; but never clean
             say(f'{t}: {note}')
             broken.append(t)
@@ -262,30 +276,39 @@ def main(argv=None):
     say(f'trace-check: tracing {len(every)} tests, {max(1, a.jobs)} at once')
     keep = tempfile.mkdtemp(prefix='trace-check-')
     old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT)}
-    cut = None
-    pool = ThreadPoolExecutor(max(1, a.jobs))
     try:
-        futures = {pool.submit(trace, root, t, a.run, keep): t for t in every}
-        for f in as_completed(futures):
-            judge(futures[f], *f.result())
-    except Cut as e:
-        cut = str(e)
+        cut = None
+        pool = ThreadPoolExecutor(max(1, a.jobs))
+        try:
+            ARMED.set()
+            futures = {pool.submit(trace, root, t, a.run, keep): t for t in every}
+            for f in as_completed(futures):
+                judge(futures[f], *f.result())
+        except Cut as e:
+            cut = str(e)
+        finally:
+            try:
+                ARMED.clear()   # from here a stop only kills and is recorded: the cleanup and the report finish
+            except Cut as e:   # (one that landed just as the loop ended)
+                cut = cut or str(e)
+            STOP.set()   # (also on an error: no test starts after it)
+            pool.shutdown(wait=True, cancel_futures=True)
+            shutil.rmtree(keep, ignore_errors=True)
+        cut = cut or (SIGNALS[0] if SIGNALS else None)
+        if cut and judging[0]:
+            say(f'{judging[0]}: not checked: the run was stopped while it was judged')
+        if cut:
+            say(f'trace-check: cut off by {cut} after {len(done)} of {len(every)} tests; {len(misses)} misses so far '
+                f'(the rest not checked)')
+        else:
+            say(f'trace-check: {len(every)} tests, {len(misses)} misses, {len(broken)} not traced or not checked '
+                f'(failed or skipped under the trace)')
+        if report:
+            report.close()
+        return 1 if misses or broken or cut else 0
     finally:
-        STOP.set()   # (also on an error: no test starts after it)
-        pool.shutdown(wait=True, cancel_futures=True)
         for s, h in old.items():
             signal.signal(s, h)
-        shutil.rmtree(keep, ignore_errors=True)
-    if cut:
-        say(f'trace-check: cut off by {cut} after {len(done)} of {len(every)} tests; {len(misses)} misses so far '
-            f'(the rest not checked)')
-    else:
-        say(f'trace-check: {len(every)} tests, {len(misses)} misses, {len(broken)} not traced or not checked '
-            f'(failed or skipped under the trace)')
-    if report:
-        report.close()
-    return 1 if misses or broken or cut else 0
-
 
 if __name__ == '__main__':
     sys.exit(main())

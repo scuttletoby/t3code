@@ -303,6 +303,70 @@ class CutOff(Repo):
         self.assertIn('trace-check: cut off by SIGTERM after 1 of 2 tests', report)
 
 
+class CutWhile(Repo):
+    """Where a stop lands, in-process and exactly: while a test is judged, and a second one during the cleanup."""
+
+    def setUp(self):
+        super().setUp()
+        self.write({'tests/test_a.py': '', 'data/x.txt': '', 'data/y.txt': ''})
+
+    def run_check(self, config=None, **patches):
+        traced = lambda root, test, run, keep: ({os.path.join(root, test): 'reads',   # noqa: E731
+                                                  os.path.join(root, 'data/x.txt'): 'reads',
+                                                  os.path.join(root, 'data/y.txt'): 'reads'}, None)
+        with mock.patch.object(TC.shutil, 'which', return_value='/usr/bin/strace'), \
+                mock.patch.object(TC, 'trace', traced), contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(TC, name, value))
+            return self.check(config or {'tests': ['tests/test_*.py']})
+
+    def test_a_stop_while_a_test_is_judged_leaves_it_not_checked(self):
+        # The stop lands after the first file is judged (a miss printed), before the second: the test is not done.
+        real, calls = TC.picks, []
+
+        def picks(*a):
+            calls.append(a)
+            if len(calls) == 2:
+                TC.stop(signal.SIGTERM, None)
+            return real(*a)
+        rc, out = self.run_check(picks=picks)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('tests/test_a.py: not checked: the run was stopped while it was judged', out)
+        self.assertIn('trace-check: cut off by SIGTERM after 0 of 1 tests', out)
+        self.assertNotIn('tracked files touched', out)
+
+    def test_a_second_stop_during_the_cleanup_ends_cleanly(self):
+        # GitHub's cancel: SIGINT, then SIGTERM while the pool shuts down. Exit 1 with the cut-off line, no traceback.
+        real_picks, real_rmtree = TC.picks, TC.shutil.rmtree
+
+        def picks(*a):
+            TC.stop(signal.SIGINT, None)
+            return real_picks(*a)
+
+        def rmtree(*a, **kw):
+            TC.stop(signal.SIGTERM, None)
+            return real_rmtree(*a, **kw)
+        with mock.patch.object(TC.shutil, 'rmtree', rmtree):
+            rc, out = self.run_check(picks=picks)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('trace-check: cut off by SIGINT after 0 of 1 tests', out)
+
+    def test_a_stop_in_the_cleanup_after_a_whole_run_still_fails_it(self):
+        # The traces all ended, then the cancel came: the run is reported as cut off, never as clean.
+        real_rmtree = TC.shutil.rmtree
+
+        def rmtree(*a, **kw):
+            TC.stop(signal.SIGTERM, None)
+            return real_rmtree(*a, **kw)
+        config = {'tests': ['tests/test_*.py'], 'inputs': [{'test': 'tests/test_a.py', 'reads': ['data/**'],
+                                                             'why': 'x'}]}
+        with mock.patch.object(TC.shutil, 'rmtree', rmtree):
+            rc, out = self.run_check(config)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('tests/test_a.py: 3 tracked files touched', out)
+        self.assertIn('trace-check: cut off by SIGTERM after 1 of 1 tests; 0 misses', out)
+
+
 class NoStrace(Repo):
     def test_fails_without_strace(self):
         self.write({'tests/test_a.py': ''})

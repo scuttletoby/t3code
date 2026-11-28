@@ -19,7 +19,8 @@ Each run derives every test file's inputs from the checkout (never a cache, so t
     folder, unless the file is inside it.
   - follow_calls (config): in a large shared module, what a plain top-level function names counts only when the
     function is reached: module-level code, a class, a decorated def, a reached function or another of the test's
-    inputs says its name; a name it cannot work out (getattr by a variable, globals(), sys.modules) counts it whole.
+    inputs (files under a folder it lists or a glob it names too) says its name; a name it cannot work out (getattr
+    or attrgetter by a variable, globals(), sys.modules) counts it whole.
 A test file runs when a changed path is one of its inputs or lies under one of its input folders. A deleted path
 counts as present, so a test that still names a deleted or renamed module or file is chosen (and fails).
 
@@ -89,6 +90,17 @@ IDENT = re.compile(r'[A-Za-z_]\w*')
 # function of a followed module (the module then counts whole for that test).
 REFLECT_CALLS = {'globals', 'locals', 'vars', 'eval', 'exec', 'dir', 'getmembers', 'getmembers_static'}
 NAME_CALLS = {'getattr', 'setattr', 'hasattr', 'delattr'}
+# ... and these take the name as their first argument (operator.attrgetter(name)(m), methodcaller(name)(m)) or their
+# last (m.__getattribute__(name), object.__getattribute__(m, name)).
+FIRST_NAME_CALLS = {'attrgetter', 'methodcaller'}
+LAST_NAME_CALLS = {'__getattribute__', '__getattr__'}
+BY_NAME = NAME_CALLS | FIRST_NAME_CALLS | LAST_NAME_CALLS
+# The same in the text of a shell or JavaScript input (python3 -c '...', a here-document): any such call, a literal
+# name or not, as the text is not parsed. exec( and eval( count only bare, not as child_process.exec( or a method.
+TEXT_REFLECT = re.compile(r'(?<![\w.$])(?:globals|locals|vars|eval|exec|dir)\s*\('
+                          r'|\b(?:getattr|setattr|hasattr|delattr)\s*\('
+                          r'|\b(?:getmembers|getmembers_static|attrgetter|methodcaller|__getattribute__|__dict__)\b'
+                          r'|\bsys\.modules\b')
 ASSIGN = re.compile(r'^[ \t]*(?:export[ \t]+|local[ \t]+|readonly[ \t]+|declare[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=(.*)$',
                     re.M)
 
@@ -252,18 +264,31 @@ def identifiers(tree):
     return out - {''}
 
 
+def literal(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 def reflection(tree, rel):
     """Why code can reach a function by a name it cannot work out (globals(), getattr(m, name), m.__dict__,
-    sys.modules), or None."""
+    sys.modules, operator.attrgetter(name), m.__getattribute__(name)), or None. getattr and the others passed on
+    as a value (map(getattr, ...), partial(getattr, m)) or imported under another name count too."""
+    called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     for n in ast.walk(tree):
         why = None
         if isinstance(n, ast.Call):
             f = last_name(n.func)
             if f in REFLECT_CALLS:
                 why = f'{f}()'
-            elif f in NAME_CALLS and (len(n.args) < 2 or not (isinstance(n.args[1], ast.Constant) and
-                                                             isinstance(n.args[1].value, str))):
+            elif f in NAME_CALLS and (len(n.args) < 2 or not literal(n.args[1])):
                 why = f'{f}() by a name it cannot work out'
+            elif f in FIRST_NAME_CALLS and (not n.args or not all(literal(a) for a in n.args) or n.keywords):
+                why = f'{f}() by a name it cannot work out'
+            elif f in LAST_NAME_CALLS and (not n.args or not literal(n.args[-1])):
+                why = f'{f}() by a name it cannot work out'
+        elif isinstance(n, (ast.Name, ast.Attribute)) and last_name(n) in BY_NAME and id(n) not in called:
+            why = f'{last_name(n)} used as a value'
+        elif isinstance(n, ast.alias) and n.asname and (n.name.rsplit('.', 1)[-1] in BY_NAME | REFLECT_CALLS):
+            why = f'{n.name} imported as {n.asname}'
         elif isinstance(n, ast.Attribute) and n.attr in ('__dict__', 'modules'):
             why = f'.{n.attr}'
         if why:
@@ -1255,34 +1280,97 @@ class Graph:
             raise self.memo[key]
         return self.memo[key]
 
-    def reached(self, module, closure):
+    def reached(self, module, closure, extra=frozenset()):
         """follow_calls: the top-level functions of `module` this test's other files can reach (frozenset), or None
         (the whole module: a name it cannot work out). A function is reached when module-level code (or a class, a
         decorated def) or a reached function says its name, or any other file of the test's inputs says it (in
-        code, a string or a script's text); never by a call graph that could miss a way in."""
+        code, a string, a script's or a data file's text); never by a call graph that could miss a way in. closure:
+        the files the test imports or names; extra: the rest it can run or read (scanned())."""
         units, said, why = self.pyfile(module).calls()
         if why:
             return None
         said = set(said)
-        for rel in sorted(closure):
+        for rel in sorted(set(closure) | set(extra)):
             if rel == module or rel not in self.repo.tracked:
                 continue
             kind = self.kind_of(rel)
             if kind == 'py':
-                bodies, top, why = self.pyfile(rel).calls()
+                try:
+                    bodies, top, why = self.pyfile(rel).calls()
+                except AllTests:
+                    return None   # (only in extra: a file in the closure that does not parse runs every test)
                 if why:
                     return None
                 said |= top
                 for body in bodies.values():
                     said |= body
-            elif kind == 'text':
-                said |= set(IDENT.findall(self.words_text(rel)))
+            else:   # a script (python3 -c '...'), or data a test feeds to one: every word counts
+                text = self.words_text(rel)
+                if kind == 'text' and TEXT_REFLECT.search(text):
+                    return None
+                said |= set(IDENT.findall(text))
         out, todo = set(), [n for n in said if n in units]
         while todo:
             n = todo.pop()
             if n not in out:
                 out.add(n)
                 todo += [m for m in units[n] if m in units]
+        return frozenset(out)
+
+    def scanned(self, closure, dirs, globs, search):
+        """follow_calls: the files a test can run or read that its closure does not follow: every tracked file under
+        a folder it lists and matching a glob it names (the config's inputs too), and what those import or name,
+        followed the same way. None when one cannot be read through (it does not parse, an import is not found where
+        it looks, it lists the repository): the followed module then counts whole for the test."""
+        key = ('scanned', frozenset(closure), frozenset(dirs), frozenset(globs), frozenset(search))
+        if key not in self.memo:
+            self.memo[key] = self._scanned(closure, dirs, globs, search)
+        return self.memo[key]
+
+    def under(self, dirs, globs):
+        """The tracked files under these folders or matching these globs (once per run for each set)."""
+        if not dirs and not globs:
+            return []
+        key = ('under', frozenset(dirs), frozenset(globs))
+        if key not in self.memo:
+            rxs = [docs_scope.glob_re(g) for g in sorted(globs)]
+            self.memo[key] = [f for f in sorted(self.repo.tracked)
+                              if any(d == '' or f.startswith(d + '/') for d in dirs) or any(rx.match(f) for rx in rxs)]
+        return list(self.memo[key])
+
+    def _scanned(self, closure, dirs, globs, search):
+        out, todo = set(), self.under(dirs, globs)
+        while todo:
+            rel = todo.pop()
+            if rel in out or rel in closure or rel not in self.repo.tracked:
+                continue
+            out.add(rel)
+            kind = self.kind_of(rel)
+            try:
+                if kind == 'py':
+                    pf = self.pyfile(rel)
+                    for level, name, names, _ in pf.imports:
+                        got = self.module(level, name, names, pf, search | pf.syspath)
+                        if got is None:
+                            return None
+                        todo += got
+                elif kind != 'text':
+                    continue   # data: its words are read (reached()), nothing in it is followed
+                named = self.named_inputs(rel, kind)
+            except AllTests:
+                return None
+            more_dirs, more_globs = set(), set()
+            for k, r in named:
+                if k == 'file':
+                    todo.append(r)
+                elif k == 'dir':
+                    more_dirs.add(r)
+                elif k == 'glob':
+                    more_globs.add(r)
+                elif k == 'always':
+                    return None
+            if more_dirs or more_globs:
+                todo += self.under(more_dirs, more_globs)
         return frozenset(out)
 
     def words_text(self, rel):
@@ -1298,6 +1386,7 @@ class Graph:
     def _inputs(self, test):
         files, dirs, globs, todo, search, done, unfound = {test}, set(), set(), [test], set(), set(), []
         always, deferred, applied = set(), set(), {}
+        declared = self.declared.get(test, ((), ''))[0]
 
         def take(rel, named):
             for k, r in named:
@@ -1346,13 +1435,18 @@ class Graph:
                 elif kind != 'text':
                     continue
                 take(rel, self.named_inputs(rel, kind))
-            # follow_calls: what a followed module's reached functions name; that may bring in files that reach more
-            for rel in sorted(deferred):
-                units = self.reached(rel, done)
-                if applied.get(rel, False) != units:
-                    applied[rel] = units
-                    take(rel, self.named_inputs(rel, 'py', units))
-        globs.update(self.declared.get(test, ((), ''))[0])
+            # follow_calls: what a followed module's reached functions name; that may bring in files (or folders,
+            # globs) that reach more. Until nothing changes: a new folder alone adds nothing to todo.
+            if deferred:
+                extra = self.scanned(done, dirs, globs | set(declared), search)
+                for rel in sorted(deferred):
+                    units = None if extra is None else self.reached(rel, done, extra)
+                    if applied.get(rel, False) != units:
+                        applied[rel] = units
+                        take(rel, self.named_inputs(rel, 'py', units))
+                        if not todo:
+                            todo.append(test)   # (done: only the follow_calls pass runs again)
+        globs.update(declared)
         if unfound:
             raise AllTests(f'{unfound[0]}: a module of that name is in the repository, but not where this import '
                            f'looks (sys.path entries it can work out, the file\'s folder)')
