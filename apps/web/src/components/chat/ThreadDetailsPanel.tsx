@@ -24,6 +24,7 @@ import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
+import { ForkWorkPanel } from "../fork/workPanel/ForkWorkPanel"; // Fork (work panel)
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
 import { ThreadServersPanel } from "./ThreadServersPanel";
 import {
@@ -328,6 +329,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               {visible.tasks && props.taskList ? (
                 <ThreadDetailsTasks plan={props.taskList} compact={density !== "full"} />
               ) : null}
+
+              <ForkWorkPanel {...props} density={density} />
 
               {visible.usage ? (
                 <ThreadDetailsUsage {...props.usage} environmentId={props.environmentId} />
