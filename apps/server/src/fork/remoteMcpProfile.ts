@@ -69,8 +69,10 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     );
     const mcpProfile = carryMcpProfile(resolved);
     // `all` takes nothing away there, so an older machine, which gives the task its own profile
-    // for its role as before, widens nothing; it is not asked.
-    if (isEveryMcpTool(resolved.profile)) return { mcpProfile };
+    // for its role as before, widens nothing; it is not asked. Unless the thread is the assistant's
+    // (carried as `assistant`): there it must still get the owner's rule, which only a machine that
+    // applies a carried profile, and only on Claude, gives it.
+    if (isEveryMcpTool(resolved.profile) && !resolved.assistantLineage) return { mcpProfile };
     const peer = yield* links
       .resolve(environmentId)
       .pipe(
@@ -95,13 +97,13 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     if (features.mcpProfileCarry === false) {
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
-        message: `${peer.link.label} does not take a task that carries a narrower MCP profile now (its mcpCarriedProfiles is "refuse", or its settings cannot be read), so the task was not sent: this thread's profile is "${resolved.name}". Delegate the task on this machine, or have the owner set mcpCarriedProfiles to "apply" on ${peer.link.label}.`,
+        message: `${peer.link.label} does not take a task that carries a narrower MCP profile now (its mcpCarriedProfiles is "refuse", or its settings cannot be read), so the task was not sent: this thread's profile is "${mcpProfile.name}". Delegate the task on this machine, or have the owner set mcpCarriedProfiles to "apply" on ${peer.link.label}.`,
       });
     }
     if (features.mcpProfileCarry !== true) {
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
-        message: `${peer.link.label} runs a T3 Code version that does not apply this thread's MCP profile ("${resolved.name}") to a task, so the task was not sent: there it would get every MCP server that machine's own profile allows. Update T3 Code on ${peer.link.label}, or delegate the task on this machine.`,
+        message: `${peer.link.label} runs a T3 Code version that does not apply this thread's MCP profile ("${mcpProfile.name}") to a task, so the task was not sent: there it would get every MCP server that machine's own profile allows. Update T3 Code on ${peer.link.label}, or delegate the task on this machine.`,
       });
     }
     // Only Claude applies a profile there. With no instance named, upstream picked one from that
@@ -120,7 +122,7 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
           driverKind === undefined
             ? `${peer.link.label} lists no provider instance ${instanceId}, so it cannot be told whether the task's provider applies`
             : `Provider instance ${instanceId} on ${peer.link.label} uses driver ${driverKind}, which does not apply`
-        } this thread's MCP profile ("${resolved.name}"), so the task was not sent: there it would get every MCP server and T3 tool. Pass a Claude instance there (target.driverKind "claudeAgent"), or delegate the task on this machine.`,
+        } this thread's MCP profile ("${mcpProfile.name}"), so the task was not sent: there it would get every MCP server and T3 tool. Pass a Claude instance there (target.driverKind "claudeAgent"), or delegate the task on this machine.`,
       });
     }
     return { mcpProfile };

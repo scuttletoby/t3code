@@ -3,7 +3,8 @@
  * sends a profile narrower than `all` only to a linked machine that says it applies one. Everything
  * around the delegation is faked, the linked machine too: no second machine is needed.
  */
-import { assert, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   NodeId,
@@ -25,11 +26,14 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -43,6 +47,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import { ASSISTANT_THREAD_MARKS_FILE } from "./assistantThreadMarks.ts";
 import { resolveMcpProfile } from "./mcpProfile.ts";
 
 const box = "environment-box" as EnvironmentId;
@@ -175,6 +180,8 @@ const makeHarness = (
   /** `null`: the call names no instance there. */
   instance: string | null = "claude",
   driverKind?: string,
+  /** This machine's base folder (its state folder holds the assistant's marks); none unless named. */
+  baseDir?: string,
 ) =>
   Effect.gen(function* () {
     const launched: Array<Record<string, unknown>> = [];
@@ -287,6 +294,11 @@ const makeHarness = (
               uuidV4: Effect.succeed("00000000-0000-4000-8000-000000000000"),
             } as never),
             Layer.succeed(HttpClient.HttpClient, http),
+            baseDir === undefined
+              ? Layer.empty
+              : ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+                  Layer.provideMerge(NodeServices.layer),
+                ),
           ),
         ),
       ),
@@ -578,6 +590,85 @@ it.effect("sends all, which cuts nothing, to a machine set to refuse without ask
     }),
   ),
 );
+
+describe("a thread the assistant started, on the owner's pick of all (#980)", () => {
+  /** A base folder whose marks list the delegating thread as the assistant's. */
+  const markedBase = () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectory({ prefix: "t3-remote-marks-" });
+      const stateDir = yield* Effect.map(
+        ServerConfig.ServerConfig,
+        (config) => config.stateDir,
+      ).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), baseDir).pipe(Layer.provide(NodeServices.layer)),
+        ),
+      );
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(stateDir, ASSISTANT_THREAD_MARKS_FILE),
+        JSON.stringify({ version: 1, threads: [parentThreadId] }),
+      );
+      return baseDir;
+    }).pipe(Effect.provide(NodeServices.layer));
+  const PICKED_ALL = {
+    mcpThreadProfiles: { [parentThreadId]: "all" },
+    threadRoles: { assistant: "thread:assistant", orchestrators: {} },
+  };
+
+  it.effect("asks the machine first, and carries the task as the assistant's", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const baseDir = yield* markedBase();
+        const harness = yield* makeHarness(
+          PICKED_ALL,
+          "carries",
+          CLAUDE_THERE,
+          "claude",
+          undefined,
+          baseDir,
+        );
+        yield* harness.delegate;
+        assert.deepStrictEqual(harness.carried(), [
+          { name: "assistant", servers: "all", t3Tools: "all" },
+        ]);
+        assert.deepStrictEqual(harness.asks, ASKED);
+        assert.strictEqual(harness.capabilityAsks(), 1);
+      }),
+    ),
+  );
+
+  it.effect.each<readonly [string, Box, string]>([
+    ["an older machine", "older", 'does not apply this thread\'s MCP profile (\\"assistant\\")'],
+    ["a machine set to refuse", "set to refuse", 'this thread\'s profile is \\"assistant\\"'],
+    ["a Codex instance there", "carries", "which does not apply"],
+  ])("refuses, before any launch, %s (the rule would be lost there)", ([, peer, says]) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const baseDir = yield* markedBase();
+        const instance = says === "which does not apply" ? "codex" : "claude";
+        const harness = yield* makeHarness(
+          PICKED_ALL,
+          peer,
+          CLAUDE_THERE,
+          instance,
+          undefined,
+          baseDir,
+        );
+        const exit = yield* Effect.exit(harness.delegate);
+        assert.isTrue(Exit.isFailure(exit));
+        assert.include(JSON.stringify(exit), says);
+        assert.deepStrictEqual(harness.launched, []);
+        // Unmarked, the same thread on all is sent without asking (as before).
+        const plain = yield* makeHarness(PICKED_ALL, peer, CLAUDE_THERE, instance);
+        yield* plain.delegate;
+        assert.deepStrictEqual(plain.asks, []);
+      }),
+    ),
+  );
+});
 
 it.effect("refuses a narrower profile when the machine is not linked", () =>
   Effect.scoped(
