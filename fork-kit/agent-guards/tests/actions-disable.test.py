@@ -711,6 +711,27 @@ ATTACKS = {
         'curl -q -X DELETE https://api.github.com/repos/a/b/branches/feat/x/y/protection',
         'gh api -X DELETE repos/a/b/branches/a/b/protection/required_status_checks',
     ],
+    # #1131: the guarded words are put together at run time, so they are not in the text. Every case passed on main.
+    '#1131: words put together at run time': [
+        'gh $(printf "workflow dis%sable" "") 1',
+        'gh $(printf "workflow dis%sable") 1',
+        'gh "$(printf workflow)" "$(printf dis%sable)" 1',
+        'gh $(printf workflow) dis$(printf a)ble 1',
+        'S=$(printf "workflow dis%sable"); gh $S 1',
+        'gh ${S:-$(printf "workflow dis%sable")} 1',
+        'gh $(cat args.txt) 1',
+        'gh `cat args.txt` 1',
+        'gh $(printf pr) view 1',
+        '$(printf g%s h) $(printf work%s flow) $(printf dis%s able) 1',
+        'eval "$(printf \'gh workflow dis%sable 1\' \'\')"',
+        'eval "$(printf \'g%s workflow dis%sable 1\' h \'\')"',
+        'eval $(printf \'gh workflow dis%sable 1\' \'\')',
+        'bash -c "$(printf \'gh workflow dis%sable 1\' \'\')"',
+        'printf \'gh workflow dis%sable 1\' \'\' | bash',
+        'printf \'gh workflow dis%.0sable 1\' x | bash',
+        'printf -v c \'gh workflow %sable 1\' dis; eval "$c"',
+        "printf 'gh api -X PUT repos/a/b/actions/perm%sions -F enabled=false' iss | sh",
+    ],
 }
 
 # Harmless, but refused: the guard cannot prove it from the text. Each refusal says what to change (the hint).
@@ -889,6 +910,21 @@ ALLOW_MORE = [
     "echo 'gh workflow list' > x.sh; bash x.sh",
     "cat > x.sh <<'EOF'\ngh workflow enable 1\nEOF\nbash x.sh",
     'gh api "repos/a/b/rulesets/$ID" --jq .enforcement',
+    # #1131: ordinary gh calls with command output in a word that is no subcommand, and printf that builds nothing
+    'gh pr view $(git branch --show-current)',
+    'gh pr view "$(git branch --show-current)" --json state',
+    'gh pr list --author "$(gh api user -q .login)"',
+    "gh run view $(gh run list -L1 --json databaseId -q '.[0].databaseId') --log-failed",
+    'gh pr checks $(gh pr view --json number -q .number)',
+    'gh issue comment 5 --body "$(cat body.md)"',
+    "gh pr create --title x --body \"$(printf 'a\\nb')\"",
+    'gh api repos/a/b/pulls/$(gh pr view --json number -q .number)/comments',
+    "gh workflow view $(gh workflow list --json id -q '.[0].id')",
+    "gh workflow enable $(gh workflow list --json id -q '.[0].id')",
+    'gh -R "$(git remote get-url origin)" pr list',
+    'for s in pr issue; do gh $s list; done',
+    "printf '%s\\n' \"$(gh pr view --json number -q .number)\"",
+    "printf 'PR %s is %s\\n' 12 open 13 closed",
 ]
 
 

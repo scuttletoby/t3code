@@ -377,10 +377,14 @@ def ansi_c(s):
     return ANSI.sub(one, s)
 
 
+SUB_MARK = '$('   # the text of an H piece a command's output makes (Lex)
+
+
 class Lex:
     """Shell text as a shell splits it. cmds: one dict per simple command with words (lists of pieces), redirs
     [(operator, word)] and docs [heredoc body]. A piece is (kind, text, quoted): L literal text, V a $NAME, H text
-    no reader can know ($(..), $1, ${X:-y}), M the same but maybe several words ("$@"). subs: the texts inside
+    no reader can know ($(..), $1, ${X:-y}; its text is SUB_MARK when a command's output makes it: $(..), `..`,
+    <(..), a ${..} with one inside), M the same but maybe several words ("$@"). subs: the texts inside
     $(..), `..`, <(..), which are commands too. taint: names that get a value no reader can know. Never raises:
     an unclosed quote or bracket runs to the end (a shell runs the lines before it all the same)."""
 
@@ -511,7 +515,7 @@ class Lex:
                 if nxt == '(':   # <(..) >(..)
                     j = self.close(i + 1, '(', ')')
                     self.subs.append(t[i + 2:j])
-                    self.piece('H', '', False)
+                    self.piece('H', SUB_MARK, False)
                     i = j + 1
                     continue
                 if self.word is not None and all(p[0] == 'L' and not p[2] and p[1].isdigit() for p in self.word):
@@ -588,7 +592,7 @@ class Lex:
         if c == '(':   # $(..) and $((..))
             j = self.close(i + 1, '(', ')')
             self.subs.append(t[i + 2:j])
-            self.piece('H', '', q)
+            self.piece('H', SUB_MARK, q)
             return j + 1
         if c == '{':
             j = self.close(i + 1, '{', '}')
@@ -601,8 +605,9 @@ class Lex:
                 m = NAME.match(body)
                 if m and re.match(r':?=', body[m.end():]):
                     self.taint.add(m.group())
-                self.subs += Lex(body).subs
-                self.piece('H', '', q)
+                inner = Lex(body).subs
+                self.subs += inner
+                self.piece('H', SUB_MARK if inner else '', q)
             return j + 1
         m = NAME.match(t, i + 1)
         if m:
@@ -630,7 +635,7 @@ class Lex:
         while j < self.n and t[j] != '`':
             j += 2 if t[j] == '\\' else 1
         self.subs.append(re.sub(r'\\([`$\\])', r'\1', t[i + 1:j]))
-        self.piece('H', '', q)
+        self.piece('H', SUB_MARK, q)
         return j + 1
 
     def close(self, i, opener, closer):
@@ -4768,6 +4773,86 @@ def pipe_span(runs, k):
     return list(range(k + 1, j + 1))
 
 
+PRINTF_SPEC = re.compile(r"%(?:%|([-+ #0']*)(\*|\d*)(?:\.(\*|\d*))?([a-zA-Z]))")
+
+
+def printf_output(args):
+    """What `printf ARGS` prints, near enough to read for guarded words (#1131): every %s %b %q %c %d .. takes the
+    next argument, a precision cuts it (`%.0s` prints nothing), the format is used again while arguments are left.
+    Hidden text counts as nothing; escapes stay as written (canon() decodes them)."""
+    args = [a.replace(HID, '').replace(WILD, '') for a in args]
+    if args[:1] == ['-v']:
+        args = args[2:]
+    if args[:1] == ['--']:
+        args = args[1:]
+    if not args:
+        return ''
+    fmt, rest, out = args[0], args[1:], []
+    for _ in range(64):
+        took = 0
+
+        def take():
+            nonlocal took
+            took += 1
+            return rest[took - 1] if took <= len(rest) else ''
+
+        def one(m):
+            if m.group(0) == '%%':
+                return '%'
+            if m.group(2) == '*':
+                take()
+            prec = take() if m.group(3) == '*' else m.group(3)
+            arg = take()
+            conv = m.group(4)
+            if conv == 'c':
+                return arg[:1]
+            if conv in 'sbq' and prec is not None:
+                return arg[:int(prec)] if prec.isdigit() else ''
+            return arg
+        out.append(PRINTF_SPEC.sub(one, fmt))
+        rest = rest[took:]
+        if not took or not rest:
+            break
+    return ''.join(out)
+
+
+def guarded_labels(text):
+    return {label for label, rx in TOKENS for s in [canon(text)] if s and rx.search(s)}
+
+
+def built_reason(runs, env, plain, ctx):
+    """#1131: words a command puts together at run time. `printf` that prints a guarded word the text itself never
+    writes (`gh $(printf 'workflow dis%sable' '') 1`, `eval "$(printf ..)"`, `printf .. | bash`), each printf alone
+    or all of them in a row; and `gh` whose subcommand comes from command output ($(..), `..`, <(..), or a
+    variable set from one), which the guard cannot read: refused whatever the output is."""
+    outs = []
+    for _, variants in runs:
+        toks = variants[0]
+        h = head(toks)[0] if toks else None
+        if h is not None and os.path.basename(toks[h]) == 'printf':
+            outs.append(printf_output(toks[h + 1:]))
+    if outs:
+        new = set().union(*(guarded_labels(o) for o in outs + [' '.join(outs)])) - guarded_labels(plain)
+        if new:
+            return reason(f'a command that builds {sorted(new)[0]} with `printf` at run time (the words are not in '
+                          'the text), so the guard cannot prove it is harmless', 'Write the words out in the command.')
+    closed = dict(env, open=False)
+
+    def built(w):
+        return any((k == 'H' and t == SUB_MARK) or
+                   (k == 'V' and t in env['set'] and any(hidden(x) for x in var_texts(t, closed))) for k, t, _ in w)
+    for cmd, _ in runs:
+        words = cmd['words']
+        wt = [''.join(t if k == 'L' else HID for k, t, _ in w) for w in words]
+        h = head(wt)[0]
+        if h is None or not is_gh(wt[h], ctx):
+            continue
+        if any(built(words[h + 1 + i]) for i in sub_candidates(wt[h + 1:])):
+            return reason('`gh` with a subcommand made at run time from command output ($(..), `..`, or a variable '
+                          'set from one): the guard cannot read which gh command it runs', UNREADABLE)
+    return None
+
+
 def decide_text(text, ctx, scan_raw=True):
     nest, flow = ctx.get('nest', 0), ctx.setdefault('flow', {})
     if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
@@ -4839,6 +4924,9 @@ def decide_text(text, ctx, scan_raw=True):
             gh_set += [a for a in text_aliases(toks, stdin_of(cmd, env, c), c) if a not in gh_set]
     c['gh_set'] = gh_set
     c['ghs'] = set(ctx.get('ghs', ())).union(*(gh_names(toks) for _, variants in runs for toks in variants if toks))
+    r = built_reason(runs, env, plain, c)
+    if r:
+        return r
     c['agents'] = dict(ctx.get('agents', {}))
     for _, variants in runs:
         for toks in (t for t in variants if t):
