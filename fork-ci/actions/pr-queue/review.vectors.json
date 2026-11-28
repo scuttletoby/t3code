@@ -3691,9 +3691,9 @@
         "over_cap": true,
         "findings": [],
         "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough"
         ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough"
       }
     }
   ],

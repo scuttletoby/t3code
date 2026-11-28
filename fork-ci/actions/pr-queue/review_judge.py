@@ -473,8 +473,9 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
     problems = []
     if over:
         problems.append(f'review round {n} is past the cap of {cap} rounds (issue #100): no more rounds; a person '
-                        f'decides: close the pull request, or {way}. A person\'s override alone is enough, also for a '
-                        f'required approach lens that never posted')
+                        f'decides: close the pull request, or {way}. A person\'s override alone is enough'
+                        + ('' if review.rounds.approach_at is None else
+                           ', also for a required approach lens that never posted'))
     found = []
     if review.findings:
         for key in sorted(reports):

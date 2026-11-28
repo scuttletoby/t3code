@@ -88,7 +88,10 @@ export function judgeRounds(
   if (overCap) {
     problems.push(
       `review round ${n} is past the cap of ${cap} rounds (issue #100): no more rounds; a person decides: close the ` +
-        `pull request, or ${way}. A person's override alone is enough, also for a required approach lens that never posted`,
+        `pull request, or ${way}. A person's override alone is enough` +
+        (review.rounds.approach_at === null
+          ? ""
+          : ", also for a required approach lens that never posted"),
     );
   }
   const found: Array<[string, FindingKind, string]> = [];
