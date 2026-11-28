@@ -32,6 +32,7 @@ sys.path.insert(0, GATE)
 sys.path.insert(0, os.path.join(os.path.dirname(GATE), 'head-check'))
 import config as gate_config  # noqa: E402
 import head_check  # noqa: E402
+import review_config  # noqa: E402
 import lens  # noqa: E402
 import review_judge  # noqa: E402
 
@@ -41,7 +42,10 @@ STATE_QUESTION = 'What happens when this runs again, stops half-way, or meets ex
 DEFAULTS = {
     'version': SETTINGS_VERSION,
     'queue_config': '.github/pr-queue.json',
-    'runner': {'model': 'claude-opus-5-5', 'effort': 'high'},
+    # The 2026-11-28 eval (eval/README.md): Opus 5.5 medium found every confirmed bug high found on normal code, at
+    # about two thirds of the cost; on critical code it missed two that high found, so critical lenses keep high.
+    'runner': {'model': 'claude-opus-5-5', 'effort': 'medium'},
+    'weight_runners': {'critical': {'model': 'claude-opus-5-5', 'effort': 'high'}},
     'lens_runners': {},
     'audit_runner': {'model': 'claude-fable-5-2', 'effort': 'high'},
     'forbidden_efforts': ['low', 'max'],
@@ -131,6 +135,12 @@ def load_settings(root, path=None, base=None):
         problems.append('lens_runners must be an object {"<lens name>": {"model", "effort"}}')
     else:
         problems += [_runner_problem(v, f'lens_runners.{k}', forbidden) for k, v in s['lens_runners'].items()]
+    if not isinstance(s['weight_runners'], dict):
+        problems.append('weight_runners must be an object {"<weight>": {"model", "effort"}}')
+    else:
+        problems += [f'weight_runners has {k!r}, which is no weight ({", ".join(review_config.WEIGHTS)})'
+                     for k in s['weight_runners'] if k not in review_config.WEIGHTS]
+        problems += [_runner_problem(v, f'weight_runners.{k}', forbidden) for k, v in s['weight_runners'].items()]
     if not isinstance(s['queue_config'], str) or not s['queue_config']:
         problems.append('queue_config must be the repo-relative path of the queue config')
     if not (isinstance(s['lens_rounds'], int) and not isinstance(s['lens_rounds'], bool) and 1 <= s['lens_rounds'] <= 20):
@@ -258,8 +268,9 @@ def changes_from(root, base=None, changes=None):
         raise Problem(str(e)) from None
 
 
-def runner_text(settings, name):
-    r = settings['lens_runners'].get(name) or settings['runner']
+def runner_text(settings, name, weight):
+    """A lens's runner: its own (`lens_runners`), else its change's weight's (`weight_runners`), else `runner`."""
+    r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or settings['runner']
     return f'{r["model"]} {r["effort"]}'
 
 
@@ -291,7 +302,7 @@ def plan(root, settings, cfg, note, changes):
         out.append(f'lenses: {", ".join(lenses)} ({how})')
         for n in lenses:
             prompt = prompts.get(n, 'the kit\'s built-in lens text (SKILL.md, "Lens prompt")')
-            out.append(f'  {n}: prompt {prompt}; runner {runner_text(settings, n)}')
+            out.append(f'  {n}: prompt {prompt}; runner {runner_text(settings, n, weight)}')
     out.append(f'why: {why}')
     out.append(f'state question (word for word in every lens prompt, answered on a `state:` line): '
                f'{settings["state_question"].strip()}')
@@ -303,7 +314,8 @@ def plan(root, settings, cfg, note, changes):
             out.append(f'note: lens_rounds {settings["lens_rounds"]} is above the gate\'s rounds.max '
                        f'{review.rounds.max}: the gate fails the head first')
     out.append(rounds)
-    out.append(f'stuck after the last lens round: one audit, {runner_text({**settings, "runner": settings["audit_runner"]}, "")}'
+    audit = {**settings, 'runner': settings['audit_runner'], 'lens_runners': {}, 'weight_runners': {}}
+    out.append(f'stuck after the last lens round: one audit, {runner_text(audit, "", "")}'
                f' ("good enough to merge / what next")')
     out.append(f'minors: {MINORS[settings["minors"]]}')
     out.append(f'findings: {"judged by the gate" if review is not None and review.findings else "not judged by the gate"}'
