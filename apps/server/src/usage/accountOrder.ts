@@ -4,12 +4,7 @@
  * room. Pure: the paces come from the `UsagePacer`, so "spent" and "has room" are read by the
  * pacer's own rules (its stale bound, its reset check, the owner's reserve).
  */
-import type {
-  ProjectId,
-  ProviderInstanceId,
-  ServerProvider,
-  ServerSettings,
-} from "@t3tools/contracts";
+import type { ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 
 import type { InstancePace, PaceUnknownReason, WindowPace } from "./UsagePacer.ts";
 import { sameAccount } from "./UsagePacingGate.ts";
@@ -49,21 +44,6 @@ export interface OrderCandidate {
 }
 
 /**
- * The order that applies to a project's delegated tasks: the project's own when it has one (an
- * empty one too: nothing moves there), else the server's. Undefined only when neither names one
- * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
- * any account with room, as before there was an order. Shared by the order and the pacing gate.
- */
-export function orderThatApplies(
-  settings: Pick<ServerSettings, "accountOrder" | "projectSettingsOverrides">,
-  projectId: ProjectId,
-): ReadonlyArray<ProviderInstanceId> | undefined {
-  const own = settings.projectSettingsOverrides[projectId]?.accountOrder;
-  if (own !== undefined) return own;
-  return settings.accountOrder.length === 0 ? undefined : settings.accountOrder;
-}
-
-/**
  * The accounts of the order a task on `current` may move to, in the order: the same provider, an
  * instance the server has, and not the same login as `current` (it shares its limits). The caller
  * takes the first `open` one the task can run on.
@@ -82,6 +62,11 @@ export function orderCandidateIds(input: {
       !sameAccount(provider, input.current)
     );
   });
+}
+
+export interface OrderCandidate {
+  readonly instanceId: ProviderInstanceId;
+  readonly state: AccountState;
 }
 
 const percent = (value: number) => `${Math.round(value)}%`;
