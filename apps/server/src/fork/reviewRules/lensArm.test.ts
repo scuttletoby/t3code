@@ -16,7 +16,7 @@ import {
   type LensArmPullRequest,
 } from "./lensArm.ts";
 import { lensKey } from "./lensComment.ts";
-import { gateReads, gateReadsPass, type LensStartPost } from "./lensStart.ts";
+import { gateReads, gateReadsPass, isPersonsOverride, type LensStartPost } from "./lensStart.ts";
 import type { ReviewBlock } from "./plan.ts";
 import { byCodePoint } from "./pyText.ts";
 import { vectorPosts, type VectorPost } from "./vectors.testkit.ts";
@@ -194,6 +194,31 @@ describe("lens_arm arms only a head the gate passes", () => {
     ];
     const plan = arm({ posts, base: { review: { ...basic, override_authors: ["owner"] } } });
     assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+  });
+
+  it("a blank override_authors entry never makes an override with no author a person's (review r1)", () => {
+    const posts = [post("code", A, "state: fine\nblocker: none\nmajor: x")];
+    for (const authors of [[""], [" "], ["owner", "Owner"], ["not a login"]]) {
+      refusedWith(
+        arm({ posts, why: "x", base: { review: { ...basic, override_authors: authors } } }),
+        "config",
+        /override_authors/u,
+      );
+    }
+    const noAuthor: LensStartPost = { ...personOverride(A, "x"), author: undefined };
+    const rounds = gateRounds({ ...basic, override_authors: [""] }, [...posts, noAuthor], A);
+    assert.isAbove(rounds.problems.length, 0, "an override with no author cleared the major");
+    // The same helper lens_start's postAgainKeys uses.
+    assert.isFalse(isPersonsOverride({ ...basic, override_authors: ["", " "] }, noAuthor));
+    assert.isFalse(
+      isPersonsOverride({ ...basic, override_authors: [""] }, { ...noAuthor, author: " " }),
+    );
+    assert.isTrue(
+      isPersonsOverride(
+        { ...basic, override_authors: ["Owner"] },
+        { ...noAuthor, author: "owner" },
+      ),
+    );
   });
 
   it("from round 3 the approach lens is required: an override cannot stand in for it", () => {

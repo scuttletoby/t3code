@@ -278,6 +278,18 @@ export function gateReadsPass(
   return sha !== null && sha !== undefined && (sha === head || sameChange(sha));
 }
 
+/**
+ * The override is a person's: its author is a login in `review.override_authors` (case-insensitive). An override with
+ * no author, or a blank entry in the list, is never one, so a list holding "" cannot make every override a person's.
+ */
+export function isPersonsOverride(review: ReviewBlock, post: LensStartPost): boolean {
+  const author = post.author?.trim().toLowerCase() ?? "";
+  if (author === "") return false;
+  return (review.override_authors ?? []).some(
+    (login) => login.trim() !== "" && login.toLowerCase() === author,
+  );
+}
+
 /** What the gate says of a lens whose newest entry fails it until that lens posts again. */
 const UNREAD_SAID = "reads nothing (only an override that is no person's covers it)";
 const NO_SECTION_SAID = "has a newest report with no findings section";
@@ -295,13 +307,11 @@ export function postAgainKeys(
   sameChange: (read: string) => boolean = () => false,
   overridePrefix?: string,
 ): Map<string, string> {
-  const people = new Set((review.override_authors ?? []).map((a) => a.toLowerCase()));
   const newest = newestOverride(posts);
   const person = newestOverride(
     posts,
     (post) =>
-      people.has((post.author ?? "").toLowerCase()) &&
-      (post.override === head || sameChange(post.override!)),
+      isPersonsOverride(review, post) && (post.override === head || sameChange(post.override!)),
   );
   const again = new Map<string, string>();
   for (const [key, { at, sha, body }] of lensEntries(posts, overridePrefix, isOverride).entries) {

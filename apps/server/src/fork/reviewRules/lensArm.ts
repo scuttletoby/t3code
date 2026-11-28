@@ -22,6 +22,7 @@ import {
   FALLBACK_REVIEW,
   gateReads,
   gateReadsPass,
+  isPersonsOverride,
   type LensStartBase,
   type LensStartPost,
   type LensStartPullRequest,
@@ -43,6 +44,10 @@ const isPlanError = Schema.is(ReviewPlanError);
 const isPyTextError = Schema.is(PyTextError);
 
 const SHA = /^[0-9a-f]{40}$/u;
+/** A GitHub login, as review_config.LOGIN_RE reads one. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u;
+/** review_config.MAX_OVERRIDE_AUTHORS. */
+const MAX_OVERRIDE_AUTHORS = 20;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/u;
 /** The longest `why` an override may carry. */
 export const LENS_ARM_WHY_MAX = 500;
@@ -139,7 +144,6 @@ export function gateRounds(
   changeOf?: (sha: string) => string,
   overridePrefix?: string,
 ): Rounds {
-  const people = new Set((review.override_authors ?? []).map((a) => a.toLowerCase()));
   let newest: PostAt | null = null;
   let person: PostAt | null = null;
   for (const [i, post] of posts.entries()) {
@@ -147,9 +151,8 @@ export function gateRounds(
     if (sha === undefined || !SHA.test(sha)) continue;
     const at: PostAt = [post.when, i];
     if (newest === null || !olderThan(at, newest)) newest = at;
-    const theirs = people.has((post.author ?? "").toLowerCase());
     if (
-      theirs &&
+      isPersonsOverride(review, post) &&
       (sha === head || sameChange(sha)) &&
       (person === null || !olderThan(at, person))
     ) {
@@ -268,6 +271,23 @@ function judge(
   return { rounds, unread, passes: passes && rounds.problems.length === 0 };
 }
 
+/** review_config._override_authors: GitHub logins, each once (case-insensitive), at most 20; else why not. */
+function overrideAuthorsProblem(authors: ReadonlyArray<string>): string | null {
+  if (authors.length > MAX_OVERRIDE_AUTHORS) {
+    return `override_authors has ${authors.length} logins: at most ${MAX_OVERRIDE_AUTHORS}`;
+  }
+  const seen = new Set<string>();
+  for (const login of authors) {
+    if (typeof login !== "string" || !LOGIN.test(login)) {
+      return `override_authors: ${JSON.stringify(login)} is not a GitHub login, so the gate refuses the config`;
+    }
+    if (seen.has(login.toLowerCase()))
+      return `override_authors: ${JSON.stringify(login)} is listed twice`;
+    seen.add(login.toLowerCase());
+  }
+  return null;
+}
+
 export function planLensArm(input: LensArmInput): LensArmPlan {
   const pr = input.pr.number;
   const refuse = (code: LensArmCode, reason: string): LensArmPlan => ({
@@ -351,6 +371,9 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
         `the \`review\` block at ${pull.base} has mode ${JSON.stringify(review.mode ?? null)}, not shadow or enforce`,
       );
     }
+    const authorsProblem =
+      review === null ? null : overrideAuthorsProblem(review.override_authors ?? []);
+    if (authorsProblem !== null) return refuse("config", authorsProblem);
     if (named.size === 0 && review?.mode !== "enforce") {
       return refuse(
         "config",
