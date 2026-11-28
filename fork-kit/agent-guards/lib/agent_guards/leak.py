@@ -12,6 +12,11 @@ File format, one pattern per line:
 import os, re
 
 MAX_FILE = 1_000_000   # a pattern file bigger than this is no pattern file (it is refused, not read)
+# the tools of the fork's own MCP server that post to GitHub (apps/server/src/mcp/toolkits/{issues,pullRequests}):
+# leak-guard reads every text in their input. One settings entry takes them (wiring.ENTRIES), the fast path never
+# passes them, and the hook tells them apart by this.
+POST_TOOLS_MATCHER = r'^mcp__.+__(create_issue|comment_on_issue|pull_request_(create|update|respond|review|merge))$'
+POST_TOOLS = re.compile(POST_TOOLS_MATCHER)
 
 
 class Patterns:

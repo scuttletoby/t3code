@@ -224,6 +224,8 @@ class LeakContractTest(LEAK.Case):
         for cmd in cases[:7]:
             self.assertFalse(fast.leak(event(cmd), {}), cmd)
         self.assertTrue(fast.leak(event('gh pr comment 1', 'Read'), {}))
+        self.assertFalse(fast.leak(event('', 'mcp__t3-code__pull_request_create'), {}))   # the hook reads it
+        self.assertTrue(fast.leak(event('', 'mcp__t3-code__read_issue'), {}))
         self.assertFalse(fast.passes('/x/leak-guard', b'{"tool_name": ["Bash"]}', {}))
         fx.use_machine(fx.machine_file(self.dir, text='{'))
         self.assertFalse(fast.leak(event('ls'), {}))   # a machine file problem: the hook says so

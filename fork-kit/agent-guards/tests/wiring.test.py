@@ -11,7 +11,7 @@ import io, json, os, shutil, subprocess, sys, tempfile, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 from guards_fixture import wiring  # noqa: E402
-from agent_guards import check  # noqa: E402
+from agent_guards import check, leak  # noqa: E402
 
 BASH = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'tool_input': {'command': 'ls'}, 'session_id': 's'}
 STAND_IN = '''import runpy, sys
@@ -52,6 +52,7 @@ class Entries(unittest.TestCase):
                                 for e, xs in wiring.hooks().items() for x in xs),
                          sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [10]),
                                  ('PreToolUse', 'Bash|Monitor', [10]), ('PreToolUse', 'Bash|Monitor', [10]),
+                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
                                  ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),

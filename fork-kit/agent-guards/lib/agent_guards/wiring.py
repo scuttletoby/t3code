@@ -28,8 +28,11 @@ file (`agent-guards hooks`). Monitor runs shell text like Bash, so every hook th
 Monitor too, except poll-loop-guard: an until-condition in a Monitor is the right way to wait for a file, so it
 is wired for Bash only. Claude Code still runs the Bash entries for a Monitor call, with tool_name "Bash", so
 poll-loop-guard tells a Monitor apart by its tool_use_id in the transcript and lets its local waits through.
+leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER).
 """
 import json
+
+from agent_guards.leak import POST_TOOLS_MATCHER
 
 BIN = '/usr/local/bin'
 DROP_IN_NAME = 'agent-guards.json'
@@ -52,7 +55,7 @@ WHAT_IS_LOST = {
     'poll-loop-guard': 'hook skipped, wait loops and self-kills are NOT checked',
     'read-size-guard': 'hook skipped, Read sizes are NOT checked',
     'batch-nudge': 'hook skipped, no batching hint',
-    'leak-guard': 'every Bash and Monitor command is refused until it is back',
+    'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
@@ -62,6 +65,7 @@ ENTRIES = (
     ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
     ('PreToolUse', 'Read', [('read-size-guard', 5)]),
     ('PreToolUse', 'Bash|Monitor', [('leak-guard', 10)]),
+    ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),

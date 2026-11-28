@@ -104,7 +104,8 @@ LEAK_NAMES = re.compile(r'(?<![A-Za-z0-9_])(gh|git|curl|wget|https?|xhs?)(?![A-Z
 
 
 def leak(data, env):
-    """leak-guard's own first step: a Bash or Monitor command that names no posting program, or another tool."""
+    """leak-guard's own first step: a Bash or Monitor command that names no posting program, or another tool than
+    the fork's GitHub post tools."""
     from agent_guards import config
     settings, problem = config.load('leakGuard')
     if problem:   # the guard says so in its answer
@@ -112,8 +113,10 @@ def leak(data, env):
     ev = json.loads(_text(data))
     if not isinstance(ev, dict):
         return False
-    if ev.get('tool_name') not in {'Bash', 'Monitor'}:
-        return True
+    tool = ev.get('tool_name')
+    if tool not in {'Bash', 'Monitor'}:   # the fork's GitHub post tools: the hook reads them
+        from agent_guards import leak
+        return not (isinstance(tool, str) and leak.POST_TOOLS.match(tool))
     cmd = (ev.get('tool_input') or {}).get('command')
     if not isinstance(cmd, str):
         return True

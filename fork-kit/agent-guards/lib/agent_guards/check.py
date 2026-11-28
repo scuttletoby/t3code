@@ -199,10 +199,16 @@ def _fake_claude(tmp):
 def leak_cases(bash):
     """leak-guard: a post that holds nothing passes; one that holds the first plain pattern of the machine's own
     pattern file is refused. The label names its line number only, never the pattern."""
+    import re
     from agent_guards import leak
-    pats = leak.load(config.load('leakGuard')[0]['patternsFile'])
+    settings = config.load('leakGuard')[0]
+    pats = leak.load(settings['patternsFile'])
+    # a repo the guard checks: the first of leakGuard.repos with its globs filled in (none: every repo is checked)
+    first = next((r for r in settings.get('repos') or []
+                  if isinstance(r, str) and re.fullmatch(r'[\w.*?\[\]-]+/[\w.*?\[\]-]+', r)), 'example/example')
+    repo = re.sub(r'\[[!^]?([^]])[^]]*\]|[*?]', lambda m: m.group(1) or 'x', first)
     out = [('leak-guard', 'PreToolUse', 'a comment with nothing personal',
-            bash("gh issue comment 1 -R example/example --body 'agent-guards check'"),
+            bash(f"gh issue comment 1 -R {repo} --body 'agent-guards check'"),
             'refused' if pats.problem else 'passed', None)]
     text = None
     try:
@@ -214,7 +220,7 @@ def leak_cases(bash):
         n = None
     if text and "'" not in text:
         out.append(('leak-guard', 'PreToolUse', f'a comment that holds pattern line {n}',
-                    bash(f"gh issue comment 1 -R example/example --body 'x {text} x'"), 'refused', None))
+                    bash(f"gh issue comment 1 -R {repo} --body 'x {text} x'"), 'refused', None))
     return out
 
 
