@@ -5,11 +5,13 @@
  */
 import { useAtomValue } from "@effect/atom-react";
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
-import { FORK_FLEET_USAGE_METHOD, type ForkFleetUsageAnswer } from "@t3tools/contracts";
+import { FORK_FLEET_USAGE_METHOD } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { primaryEnvironmentIdAtom } from "../../../state/primaryEnvironment";
+import type { ReceivedFleetUsage } from "./fleetUsage.logic";
 
 const FLEET_USAGE_REFRESH_MS = 60_000;
 
@@ -21,16 +23,23 @@ export const forkFleetUsageQueryAtom = createEnvironmentRpcQueryAtomFamily(conne
   idleTtlMs: 0,
 });
 
-/** The answer, or `null` while there is none (no server, not yet, or a version without it). */
-export const forkFleetUsageAtom = Atom.make((get): ForkFleetUsageAnswer | null => {
+/**
+ * The last answer and when this client received it (`null`: none yet, no server, or a version
+ * without it). A failed refresh keeps the last answer with its own time, so it ages and goes stale
+ * (`agedFleetUsage`) instead of showing as current.
+ */
+export const forkFleetUsageAtom = Atom.make((get): ReceivedFleetUsage | null => {
   const environmentId = get(primaryEnvironmentIdAtom);
   if (environmentId === null) return null;
-  return AsyncResult.getOrElse(
-    get(forkFleetUsageQueryAtom({ environmentId, input: {} })),
-    () => null,
-  );
+  const result = get(forkFleetUsageQueryAtom({ environmentId, input: {} }));
+  const success = AsyncResult.isFailure(result)
+    ? Option.getOrUndefined(result.previousSuccess)
+    : AsyncResult.isSuccess(result)
+      ? result
+      : undefined;
+  return success === undefined ? null : { answer: success.value, receivedAt: success.timestamp };
 }).pipe(Atom.withLabel("web-fork-fleet-usage"));
 
-export function useForkFleetUsage(): ForkFleetUsageAnswer | null {
+export function useForkFleetUsage(): ReceivedFleetUsage | null {
   return useAtomValue(forkFleetUsageAtom);
 }

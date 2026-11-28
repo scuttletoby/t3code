@@ -1726,15 +1726,20 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
 - **Once each, without the id.** An account is matched across machines by a hash of its stable id
   (the provider's e-mail or credential fingerprint, with the workspace, as upstream's Limits key
   it); no e-mail, fingerprint or instance id leaves the machine. It is named as the provider shows
-  it (the instance's name and the plan). An account with no stable id is shown per machine, never
-  merged. The hash is not salted (every machine must compute the same one), so it hides the id
+  it (the instance's name and the plan). A machine that reports the login without its workspace
+  (Codex reads it only with its limits) counts as the same account when that login has one known
+  workspace, as upstream's Limits match it; with two it is shown per machine. An account with no
+  stable id is shown per machine, never merged. The hash is not salted (every machine must compute the same one), so it hides the id
   from a casual reader, not from someone who already guesses the e-mail.
 - **Fresh or unknown.** The shown reading is the freshest one from a machine that answered now; its
   age counts on that machine's own clock, so machines with different clocks are not mixed. A
   reading older than 30 minutes, an account the provider gives no limits for, and an account only
   on a machine that did not answer are grey "unknown" with why, never 0 or 100. A machine that
   does not answer within 10 seconds, or whose version does not report usage, is unknown with why;
-  its accounts from its last answer stay listed, unknown.
+  its accounts from its last answer stay listed, unknown. When the server the app is connected to
+  stops answering, the tab keeps its last answer but ages it on the app's own clock: past 30
+  minutes an account is unknown, never its old numbers. A machine relinked while a round runs is
+  unknown until the next round (at most a minute).
 - **Cost.** Nothing runs while nobody looks. One round asks every linked machine at once and serves
   every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the
   last answers live in memory until the server stops.

@@ -12,7 +12,8 @@ const MINUTE = 60_000;
 const state = vi.hoisted(() => ({ answer: null as unknown }));
 
 vi.mock(import("./fleetUsageAtom"), () => ({
-  useForkFleetUsage: (() => state.answer) as never,
+  useForkFleetUsage: (() =>
+    state.answer === null ? null : { answer: state.answer, receivedAt: NOW }) as never,
 }));
 
 import { ForkFleetUsage } from "./ForkFleetUsage";

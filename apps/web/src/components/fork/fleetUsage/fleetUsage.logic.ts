@@ -4,11 +4,18 @@
  * work panel's usage row reads the same answer through `asLimitAccounts`.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type {
-  ForkFleetUsageAccount,
-  ForkFleetUsageAnswer,
-  ServerProviderUsageWindow,
+import {
+  FORK_FLEET_USAGE_STALE_AFTER_MS,
+  type ForkFleetUsageAccount,
+  type ForkFleetUsageAnswer,
+  type ServerProviderUsageWindow,
 } from "@t3tools/contracts";
+
+/** The server's last answer and when this client received it (this client's clock, ms). */
+export interface ReceivedFleetUsage {
+  readonly answer: ForkFleetUsageAnswer;
+  readonly receivedAt: number;
+}
 
 export interface FleetWindowView {
   readonly id: string;
@@ -85,11 +92,40 @@ const accountView = (account: ForkFleetUsageAccount, now: number): FleetAccountV
   };
 };
 
+/**
+ * The answer as of `now`: each reading's age grows by the time since this client received it (one
+ * clock), and past the stale limit an account is unknown, as on the server. So an answer kept after
+ * the server stopped answering never shows old numbers as current.
+ */
+export function agedFleetUsage(
+  received: ReceivedFleetUsage | null,
+  now: number,
+): ForkFleetUsageAnswer | null {
+  if (received === null) return null;
+  const elapsed = Math.max(0, now - received.receivedAt);
+  return {
+    ...received.answer,
+    accounts: received.answer.accounts.map((account): ForkFleetUsageAccount => {
+      if (account.state !== "known") return account;
+      const ageMs = (account.ageMs ?? 0) + elapsed;
+      if (ageMs <= FORK_FLEET_USAGE_STALE_AFTER_MS) return { ...account, ageMs };
+      const { readFrom, ageMs: _age, ...rest } = account;
+      return {
+        ...rest,
+        state: "unknown",
+        reason: `Last read ${agoText(ageMs)} on ${readFrom?.label ?? "an unnamed machine"}, too old to show.`,
+        windows: [],
+      };
+    }),
+  };
+}
+
 /** What the tab shows, or `null` to show nothing more than upstream's list. */
 export function fleetUsageView(
-  answer: ForkFleetUsageAnswer | null,
+  received: ReceivedFleetUsage | null,
   now: number,
 ): FleetUsageView | null {
+  const answer = agedFleetUsage(received, now);
   if (answer === null || !answer.linked) return null;
   return {
     accounts: answer.accounts.map((account) => accountView(account, now)),
@@ -106,10 +142,11 @@ export function fleetUsageView(
 
 /**
  * The fleet's accounts in the shape upstream's `LimitAccount` has for the work panel's usage row
- * (`usageAccounts` there): an unknown account carries its reason as `limits.unavailable`.
+ * (`usageAccounts` there), aged to `now`: an unknown account carries its reason as
+ * `limits.unavailable`.
  */
-export function asLimitAccounts(answer: ForkFleetUsageAnswer | null) {
-  return (answer?.accounts ?? []).map((account) => ({
+export function asLimitAccounts(received: ReceivedFleetUsage | null, now: number) {
+  return (agedFleetUsage(received, now)?.accounts ?? []).map((account) => ({
     key: account.key,
     driver: account.driver,
     displayName: account.plan ? `${account.name} · ${account.plan}` : account.name,
