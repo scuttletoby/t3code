@@ -68,7 +68,7 @@ other's issues. A failed lookup or create fails the run, so the timer turns red 
   that reason.
 
 Not opened: any issue of an account whose sign-in is running right now (`claude-login-<account>` tmux session, under
-30 minutes old): an agent is on it.
+30 minutes old, or of an age tmux cannot tell), or whose lock another `claude-login` holds: an agent is on it.
 
 ## State
 
@@ -76,10 +76,17 @@ Not opened: any issue of an account whose sign-in is running right now (`claude-
   start, finish) reads again, up to three times, while it is not valid.
 - **`start` twice.** The second is refused while the first sign-in runs (another agent may be about to finish it);
   `start ACCOUNT --again` replaces it. One start, finish or set-aside at a time per account: a lock in
-  `$XDG_RUNTIME_DIR/claude-login/` when that folder is the user's and nobody else can write to it, else in
-  `~/.local/state/claude-login/` (`$XDG_STATE_HOME`), never in a shared `/tmp`. The lock folder must be the user's
-  own with mode 0700, and the lock is opened without following a link; a tmux server started under it never holds
-  it.
+  `~/.local/state/claude-login/` (`$XDG_STATE_HOME`), never in a shared `/tmp`, and never in `$XDG_RUNTIME_DIR`
+  (set in a login shell, often not in ssh or a timer, so two runs would lock in two places). The lock folder must
+  be the user's own with mode 0700, and the lock is opened without following a link; a tmux server started under
+  it never holds it. `check` takes the same lock before it ends a stale sign-in.
+- **Two accounts whose names start alike.** Every tmux call names its session exactly (`-t =claude-login-a`, and
+  `=claude-login-a:` for its pane): a plain `-t claude-login-a` also reaches `claude-login-a-2`, so
+  `start a --again` would end, and `finish a` type into, the other account's sign-in. All calls go to a tmux server of
+  claude-login's own (`tmux -L claude-login -f /dev/null`): no user config, plugin or hook sees the sign-in, and the
+  user's own sessions are never touched.
+- **Stopped half-way.** SIGTERM or SIGHUP (a timeout, a closed ssh) during `finish` still deletes the tmux buffer,
+  and once the code may have been typed it ends the session and deletes the code file.
 - **A stale code.** `finish` prints only the error word the sign-in shows (the screen may still hold the code) and
   says to `start --again`. The code file is kept when nothing was typed (no sign-in runs, or tmux would not take the
   code). Once the code may be in the sign-in, the session is ended on every way out (no screen keeps the code) and
@@ -110,6 +117,9 @@ rm -f ~/.local/bin/claude-login                           # only the old helper'
 systemctl --user daemon-reload && systemctl --user enable --now claude-login-check.timer
 command -v claude-login                                   # /usr/local/bin/claude-login
 ```
+
+A sign-in the old helper left on the default tmux server (`tmux ls`) is not seen by the kit, which uses a tmux
+server of its own; end it with `tmux kill-session -t =<its name>`.
 
 Then close the old helper's open issues; check opens its own where one is still needed.
 

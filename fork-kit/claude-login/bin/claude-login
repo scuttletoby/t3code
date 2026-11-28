@@ -2,7 +2,8 @@
 """claude-login: sign Claude Code accounts in on a machine with no browser, and warn before a login ends.
 
   claude-login status                       every account: masked email, plan, login state, time left
-  claude-login start ACCOUNT [--again]      start the sign-in in a tmux session; prints the link for the owner
+  claude-login start ACCOUNT [--again]      start the sign-in in a tmux session (on tmux's
+                                            own `-L claude-login` server); prints the link for the owner
   claude-login finish ACCOUNT FILE          type the code from FILE (a secret prompt's file), check the new login,
                                             delete FILE
   claude-login set-aside ACCOUNT            move a credentials file that cannot be read out of the way (kept, with
@@ -25,7 +26,7 @@ or logs a token, the file's text or the code, hands the code to tmux on stdin (n
 claude with CLAUDE_CODE_OAUTH_TOKEN unset (a normal login, never a setup token). Part of fork-kit/claude-login
 (README.md there). Tests: tests/claude-login.test.py
 """
-import contextlib, fcntl, json, math, os, re, shlex, stat, subprocess, sys, time
+import contextlib, fcntl, json, math, os, re, shlex, signal, stat, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from claudelogin.creds import load_json, read_login, read_regular  # noqa: E402
@@ -53,6 +54,10 @@ class Fail(Exception):
     def __init__(self, text, code=1):
         super().__init__(text)
         self.code = code
+
+
+class Busy(Fail):
+    """Another claude-login holds the account's lock."""
 
 
 def shown(path):
@@ -183,40 +188,44 @@ def info(acct, cfg):
 
 
 def tmux(cfg, *args, input=None):
+    """A call to claude-login's own tmux server (`-L claude-login`, no config file): the user's sessions, plugins
+    and hooks never see the code. Targets are exact (`=NAME`, `=NAME:` for its pane): a plain `-t NAME` also
+    matches a session whose name starts with NAME, so account `a` would reach the sign-in of `a-2`."""
     # SHELL: the session's command is sh text, and a tmux started with no SHELL may find no shell to run it.
     # TMUX: run inside another tmux, the calls would go to that server, and check (from systemd) to the default one.
     env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
-    return run(['tmux', *args], cfg, dict(env, SHELL='/bin/sh'), input)
+    return run(['tmux', '-L', PROG, '-f', os.devnull, *args], cfg, dict(env, SHELL='/bin/sh'), input)
+
+
+def session(acct):
+    return '=' + acct.session
+
+
+def pane(acct):
+    return '=' + acct.session + ':'
 
 
 def running(acct, cfg):
-    """Whether a sign-in for the account runs now. One older than SIGN_IN_LIMIT_S (or of unknown age) is ended
-    here: left behind by a start nobody finished, it would keep check from opening an issue for good."""
-    r = tmux(cfg, 'has-session', '-t', acct.session)
+    """Whether a sign-in for the account runs now. One older than SIGN_IN_LIMIT_S is ended here: left behind by a
+    start nobody finished, it would keep check from opening an issue for good. One whose age cannot be read is
+    kept (it may be the one an agent is finishing)."""
+    r = tmux(cfg, 'has-session', '-t', session(acct))
     if not r or r.returncode:
         return False
-    r = tmux(cfg, 'display-message', '-p', '-t', acct.session, '#{session_created}')
+    r = tmux(cfg, 'display-message', '-p', '-t', pane(acct), '#{session_created}')
     created = (r.stdout or '').strip() if r and r.returncode == 0 else ''
-    if created.isdigit() and time.time() - int(created) <= SIGN_IN_LIMIT_S:
+    if not created.isdigit() or time.time() - int(created) <= SIGN_IN_LIMIT_S:
         return True
-    tmux(cfg, 'kill-session', '-t', acct.session)
+    tmux(cfg, 'kill-session', '-t', session(acct))
     print(f'{acct.name}: ended a sign-in older than {SIGN_IN_LIMIT_S // 60} minutes', file=sys.stderr)
     return False
 
 
 def lock_dir():
-    """The folder of the account locks: only the user's own, never a shared /tmp. $XDG_RUNTIME_DIR/claude-login when
-    $XDG_RUNTIME_DIR is the user's and others cannot write to it, else $XDG_STATE_HOME (~/.local/state)/claude-login."""
-    run_dir = os.environ.get('XDG_RUNTIME_DIR') or ''
-    try:
-        st = os.stat(run_dir) if os.path.isabs(run_dir) else None
-    except OSError:
-        st = None
-    if st and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022:
-        base = run_dir
-    else:
-        state = os.environ.get('XDG_STATE_HOME') or ''
-        base = state if os.path.isabs(state) else os.path.join(home(), '.local', 'state')
+    """The folder of the account locks: $XDG_STATE_HOME (~/.local/state)/claude-login, the user's own, never a shared
+    /tmp. Not $XDG_RUNTIME_DIR: a shell with it and a timer or ssh without it would lock in two places."""
+    state = os.environ.get('XDG_STATE_HOME') or ''
+    base = state if os.path.isabs(state) else os.path.join(home(), '.local', 'state')
     path = os.path.join(base, PROG)
     try:
         os.makedirs(base, 0o700, exist_ok=True)
@@ -247,7 +256,7 @@ def account_lock(acct):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise Fail(f'another {PROG} start, finish or set-aside for {acct.name} is running; run again when it ends')
+            raise Busy(f'another {PROG} start, finish or set-aside for {acct.name} is running; run again when it ends')
         yield
     finally:
         os.close(fd)
@@ -266,14 +275,14 @@ def cmd_start(cfg, acct, again):
             if not again:
                 raise Fail(f'a sign-in for {acct.name} is already running (finish it, or `{PROG} start {acct.name} '
                            '--again` to replace it)')
-            tmux(cfg, 'kill-session', '-t', acct.session)
+            tmux(cfg, 'kill-session', '-t', session(acct))
         r = tmux(cfg, 'new-session', '-d', '-s', acct.session, '-x', '400', '-y', '50',
                  acct.login_cmd(expand(cfg['claude'])))
         if not r or r.returncode:
             raise Fail('tmux could not start the sign-in')
         deadline = time.monotonic() + cfg['wait']
         while True:
-            r = tmux(cfg, 'capture-pane', '-p', '-J', '-t', acct.session)
+            r = tmux(cfg, 'capture-pane', '-p', '-J', '-t', pane(acct))
             m = LINK_RE.search(r.stdout if r else '')
             if m:
                 print(m.group())
@@ -283,7 +292,7 @@ def cmd_start(cfg, acct, again):
             if time.monotonic() >= deadline:
                 break
             time.sleep(min(1, cfg['wait']))
-        tmux(cfg, 'kill-session', '-t', acct.session)
+        tmux(cfg, 'kill-session', '-t', session(acct))
         raise Fail('no sign-in link appeared (the sign-in is ended); run start again')
 
 
@@ -327,24 +336,28 @@ def cmd_finish(cfg, acct, path):
                        + set_aside_hint(acct, ' --again'))
         before = facts.get('end') or 0
         buf = f'{PROG}-{acct.name}-{os.getpid()}'
-        r = tmux(cfg, 'load-buffer', '-b', buf, '-', input=code)   # on stdin: never in ps or /proc/*/cmdline
-        del code
-        if not r or r.returncode:
-            tmux(cfg, 'delete-buffer', '-b', buf)
-            raise Fail(f'could not hand the code to tmux; nothing typed, {shown(path)} is kept for a retry')
-        try:   # from here the code may be in the pane: every way out ends the session, so no screen keeps it
-            r = tmux(cfg, 'paste-buffer', '-d', '-b', buf, '-t', acct.session)
-            if r and r.returncode == 0:
-                r = tmux(cfg, 'send-keys', '-t', acct.session, 'Enter')
+        typing = False
+        try:   # every way out (also SIGTERM or SIGHUP, see main) deletes the buffer
+            r = tmux(cfg, 'load-buffer', '-b', buf, '-', input=code)   # on stdin: never in ps or /proc/*/cmdline
+            del code
             if not r or r.returncode:
-                tmux(cfg, 'delete-buffer', '-b', buf)
-                remove_code(path)   # its sign-in ends here, and a code fits only the sign-in that made its link
+                raise Fail(f'could not hand the code to tmux; nothing typed, {shown(path)} is kept for a retry')
+            # from here the code may be in the pane: every way out ends the session, so no screen keeps it, and
+            # deletes the code file, since a code fits only the sign-in that made its link
+            typing = True
+            r = tmux(cfg, 'paste-buffer', '-d', '-b', buf, '-t', pane(acct))
+            if r and r.returncode == 0:
+                r = tmux(cfg, 'send-keys', '-t', pane(acct), 'Enter')
+            if not r or r.returncode:
                 raise Fail(f'could not type the code into the sign-in, so it is ended (a retry would type the code '
                            f'twice); run `{PROG} start {acct.name} --again` for a new link and code')
             remove_code(path)
             return wait_for_login(cfg, acct, before)
         finally:
-            tmux(cfg, 'kill-session', '-t', acct.session)
+            if typing:
+                tmux(cfg, 'kill-session', '-t', session(acct))
+                remove_code(path)
+            tmux(cfg, 'delete-buffer', '-b', buf)
 
 
 def wait_for_login(cfg, acct, before):
@@ -352,7 +365,7 @@ def wait_for_login(cfg, acct, before):
     with no end date), or the login's end moved on by more than an hour."""
     deadline = time.monotonic() + cfg['wait']
     while True:
-        r = tmux(cfg, 'capture-pane', '-p', '-J', '-t', acct.session)
+        r = tmux(cfg, 'capture-pane', '-p', '-J', '-t', pane(acct))
         screen = r.stdout if r else ''
         exited = EXITED_RE.findall(screen)
         state, facts = read_login(acct, cfg)
@@ -360,7 +373,8 @@ def wait_for_login(cfg, acct, before):
             print(info(acct, cfg)['line'])
             return 0
         # only the matched words: the screen can still show the pasted code
-        words = sorted({w.lower() for w in ERROR_WORDS.findall('\n'.join(screen.splitlines()[-6:]))})
+        last = [line for line in screen.splitlines() if line.strip()][-6:]   # a pane of 50 rows ends in blank ones
+        words = sorted({w.lower() for w in ERROR_WORDS.findall('\n'.join(last))})
         if words:
             raise Fail(f'sign-in failed (the screen says: {" ".join(words)}); run `{PROG} start {acct.name} --again`')
         if exited and exited[-1] != '0':
@@ -446,6 +460,16 @@ def issues_for(cfg, acct, i):
     return found
 
 
+def sign_in_runs(acct, cfg):
+    """running(), under the account's lock, so check never ends a sign-in that a start or finish is using; a lock
+    another claude-login holds means one runs."""
+    try:
+        with account_lock(acct):
+            return running(acct, cfg)
+    except Busy:
+        return True
+
+
 def cmd_check(cfg):
     rc = 0
     for row in cfg['accounts']:
@@ -454,7 +478,7 @@ def cmd_check(cfg):
             i = info(acct, cfg)
             needed = issues_for(cfg, acct, i)
             no_end = i['login'] == 'ok' and i['days'] == '?'
-            if (needed or no_end) and running(acct, cfg):
+            if (needed or no_end) and sign_in_runs(acct, cfg):
                 print(f'{acct.name}: login={i["login"]}, but a sign-in for it is running; no issue opened')
                 continue
             for issue in needed:
@@ -468,7 +492,17 @@ def cmd_check(cfg):
     return rc
 
 
+def stop(signum, _frame):
+    """SIGTERM or SIGHUP (a timeout, a closed ssh): a Fail, so the cleanup of finish (the session, the buffer, the
+    code file) still runs. Further signals are ignored until it is done."""
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    raise Fail(f'stopped by {signal.Signals(signum).name}', 128 + signum)
+
+
 def main(argv):
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, stop)
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(__doc__.strip())
         return 0 if argv else 2

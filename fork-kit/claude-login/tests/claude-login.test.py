@@ -7,7 +7,7 @@ network, no real login, no real gh. RealTmux runs the real tmux on a socket of i
 
   python3 -I -B fork-kit/claude-login/tests/claude-login.test.py
 """
-import fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import fcntl, importlib.machinery, importlib.util, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -29,23 +29,42 @@ case "$2" in
 esac
 '''
 # The pane echoes what is typed, as a terminal does (a paste, or an older `send-keys -l`; each one is a line in
-# $STATE/typed); Enter runs $STATE/on-enter (the stand-in sign-in) if there is one. A session's start time is in
-# $STATE/created-<session>.
+# $STATE/typed, naming the session); Enter runs $STATE/on-enter (the stand-in sign-in) if there is one. A session's
+# start time is in $STATE/created-<session> ("?": tmux cannot tell). A target is found as tmux finds it: `=NAME`
+# exactly, else NAME itself, else the one session whose name starts with NAME. $STATE/hang-<command> makes that
+# command hang (where finish can be stopped).
 FAKE_TMUX = '''#!/bin/sh
 echo "$*" >> "$STATE/tmux.log"
 [ -z "$TMUX" ] || echo "TMUX was passed on" >> "$STATE/tmux.log"
-case "$1" in
-  has-session) [ -e "$STATE/session-$3" ] ;;
-  kill-session) rm -f "$STATE/session-$3" "$STATE/created-$3" ;;
-  new-session) touch "$STATE/session-$4"; date +%s > "$STATE/created-$4"
+while [ $# -gt 0 ]; do case "$1" in -L|-f|-S) shift 2 ;; -*) shift ;; *) break ;; esac; done
+cmd=$1; shift
+t= b= s= lit=
+while [ $# -gt 0 ]; do case "$1" in -t) t=$2; shift 2 ;; -b) b=$2; shift 2 ;; -s) s=$2; shift 2 ;;
+  -x|-y) shift 2 ;; -l) lit=1; shift ;; -?*) shift ;; *) break ;; esac; done
+target() {
+  n=${1%%:*}
+  case "$n" in =*) n=${n#=}; [ -e "$STATE/session-$n" ] && echo "$n"; return ;; esac
+  [ -e "$STATE/session-$n" ] && { echo "$n"; return; }
+  set -- "$STATE"/session-"$n"*
+  [ $# -eq 1 ] && [ -e "$1" ] && echo "${1##*/session-}"
+}
+hang() { [ ! -e "$STATE/hang-$cmd" ] || exec sleep 30; }
+x=$(target "$t")
+case "$cmd" in
+  has-session) [ -n "$x" ] ;;
+  kill-session) [ -n "$x" ] || exit 1; rm -f "$STATE/session-$x" "$STATE/created-$x" ;;
+  new-session) touch "$STATE/session-$s"; date +%s > "$STATE/created-$s"
                [ -e "$STATE/no-link" ] || echo "Visit https://claude.ai/oauth/authorize?x=1" > "$STATE/pane" ;;
-  display-message) cat "$STATE/created-$4" 2>/dev/null || date +%s ;;
-  capture-pane) cat "$STATE/pane" 2>/dev/null ;;
-  load-buffer) [ ! -e "$STATE/fail-load" ] || exit 1; cat > "$STATE/buffer-$3" ;;
-  delete-buffer) rm -f "$STATE/buffer-$3" ;;
-  paste-buffer) [ -e "$STATE/buffer-$4" ] || exit 1
-                { cat "$STATE/buffer-$4"; echo; } >> "$STATE/pane"; rm -f "$STATE/buffer-$4"; echo >> "$STATE/typed" ;;
-  send-keys) if [ "$4" = -l ]; then printf '%s\\n' "$5" >> "$STATE/pane"; echo >> "$STATE/typed"
+  display-message) [ -n "$x" ] || exit 1
+                   if [ -e "$STATE/created-$x" ]; then grep -v '?' "$STATE/created-$x"; else date +%s; fi ;;
+  capture-pane) [ -n "$x" ] || exit 1; cat "$STATE/pane" 2>/dev/null ;;
+  load-buffer) [ ! -e "$STATE/fail-load" ] || exit 1; cat > "$STATE/buffer-$b"; hang ;;
+  delete-buffer) [ -e "$STATE/buffer-$b" ] || exit 1; rm -f "$STATE/buffer-$b" ;;
+  paste-buffer) hang; [ -n "$x" ] && [ -e "$STATE/buffer-$b" ] || exit 1
+                { cat "$STATE/buffer-$b"; echo; } >> "$STATE/pane"; rm -f "$STATE/buffer-$b"
+                echo "$x" >> "$STATE/typed" ;;
+  send-keys) hang; [ -n "$x" ] || exit 1
+             if [ -n "$lit" ]; then printf '%s\\n' "$1" >> "$STATE/pane"; echo "$x" >> "$STATE/typed"
              else [ ! -e "$STATE/fail-enter" ] || exit 1; [ ! -x "$STATE/on-enter" ] || "$STATE/on-enter"; fi ;;
 esac
 '''
@@ -79,7 +98,7 @@ class Case(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home, self.state, fake = (os.path.join(self.tmp, n) for n in ('home', 'state', 'bin'))
         os.makedirs(self.state)
-        os.chmod(self.state, 0o700)   # $XDG_RUNTIME_DIR: a runtime folder is the user's alone, whatever the umask
+        os.chmod(self.state, 0o700)   # also $XDG_RUNTIME_DIR, where the lock must not go (LockTest)
         for name, body in (('claude', FAKE_CLAUDE), ('gh', FAKE_GH), ('tmux', FAKE_TMUX)):
             write(os.path.join(fake, name), body, 0o755)
         self.cfg = {'version': 1, 'claude': os.path.join(fake, 'claude'), 'issueRepo': 'o/r', 'labels': ['ops'],
@@ -110,7 +129,19 @@ class Case(unittest.TestCase):
             self.assertNotIn(secret, r.stdout + r.stderr, 'a secret in the output')
             self.assertNotIn(secret, logs, 'a secret on a command line')
         self.assertNotIn('Traceback', r.stderr)
+        self.own_server_and_exact_targets()
         return r.returncode, r.stdout, r.stderr
+
+    def own_server_and_exact_targets(self):
+        """Every tmux call goes to claude-login's own server with no config, and names its session exactly."""
+        for line in self.log().splitlines():
+            if line == 'TMUX was passed on':
+                continue
+            self.assertTrue(line.startswith('-L claude-login -f /dev/null '), line)
+            words = line.split()
+            for i, w in enumerate(words[:-1]):
+                if w == '-t':
+                    self.assertTrue(words[i + 1].startswith('=claude-login-'), line)
 
     def log(self):
         path = os.path.join(self.state, 'tmux.log')
@@ -406,44 +437,52 @@ class LockTest(Case):
     """r1 blocker 2: the start lock fell back to a shared /tmp, followed a link, ended in a traceback on another
     user's file, and finish and set-aside took no lock at all."""
 
-    def lock_path(self, base):
-        return os.path.join(base, 'claude-login', 'main.lock')
+    def lock_path(self, base=None):
+        return os.path.join(base or os.path.join(self.home, '.local', 'state'), 'claude-login', 'main.lock')
 
     def test_a_link_at_the_lock_is_refused_and_never_followed(self):
-        os.makedirs(os.path.join(self.state, 'claude-login'), 0o700)
+        os.makedirs(os.path.dirname(self.lock_path()), 0o700)
         planted = [os.path.join(self.tmp, n) for n in ('planted-1', 'planted-2')]
-        os.symlink(planted[0], self.lock_path(self.state))
+        os.symlink(planted[0], self.lock_path())
         os.symlink(planted[1], os.path.join(self.state, 'claude-login-main.lock'))   # where the old start looked
         code, _, err = self.run_it('start', 'main')
         self.assertEqual(code, 1)
         self.assertIn('cannot open the lock', err)
         self.assertEqual([os.path.exists(p) for p in planted], [False, False])
 
-    def test_a_runtime_folder_others_can_write_to_is_not_used(self):
-        os.chmod(self.state, 0o777)
-        self.addCleanup(os.chmod, self.state, 0o700)
+    def test_the_lock_is_in_the_state_folder_with_or_without_a_runtime_folder(self):
+        """r2 minor: with $XDG_RUNTIME_DIR the lock was there, without it (ssh, a timer) in ~/.local/state: two runs
+        of the same account could each hold "the" lock."""
         code, _, err = self.run_it('start', 'main')
         self.assertEqual(code, 0, err)
-        lock = self.lock_path(os.path.join(self.home, '.local', 'state'))
+        lock = self.lock_path()
         self.assertTrue(os.path.isfile(lock))
         self.assertEqual(os.stat(os.path.dirname(lock)).st_mode & 0o777, 0o700)
-
-    def test_without_a_runtime_folder_the_lock_is_in_the_users_state_folder(self):
-        del self.env['XDG_RUNTIME_DIR']
-        code, _, err = self.run_it('start', 'main')
-        self.assertEqual(code, 0, err)
-        self.assertTrue(os.path.isfile(self.lock_path(os.path.join(self.home, '.local', 'state'))))
+        self.assertFalse(os.path.exists(self.lock_path(self.state)), 'a lock in $XDG_RUNTIME_DIR')
+        fd = os.open(lock, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for runtime_dir in (True, False):   # the same lock, with $XDG_RUNTIME_DIR and without it
+            with self.subTest(runtime_dir=runtime_dir):
+                if not runtime_dir:
+                    del self.env['XDG_RUNTIME_DIR']
+                code, _, err = self.run_it('start', 'main', '--again')
+                self.assertEqual(code, 1)
+                self.assertIn('another claude-login start', err)
+        self.env['XDG_STATE_HOME'] = os.path.join(self.tmp, 'xs')
+        self.assertEqual(self.run_it('start', 'main', '--again')[0], 0)
+        self.assertTrue(os.path.isfile(self.lock_path(os.path.join(self.tmp, 'xs'))))
 
     def test_a_lock_folder_others_can_use_is_refused(self):
-        os.makedirs(os.path.join(self.state, 'claude-login'))
-        os.chmod(os.path.join(self.state, 'claude-login'), 0o755)
+        os.makedirs(os.path.dirname(self.lock_path()))
+        os.chmod(os.path.dirname(self.lock_path()), 0o755)
         code, _, err = self.run_it('start', 'main')
         self.assertEqual(code, 1)
         self.assertIn('only you can use', err)
 
     def test_finish_and_set_aside_wait_for_a_running_start(self):
-        os.makedirs(os.path.join(self.state, 'claude-login'), 0o700)
-        fd = os.open(self.lock_path(self.state), os.O_CREAT | os.O_RDWR, 0o600)
+        os.makedirs(os.path.dirname(self.lock_path()), 0o700)
+        fd = os.open(self.lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         f = self.sign_in('main', self.new_login('main', 30))
@@ -656,6 +695,116 @@ class FinishEdgeTest(Case):
         self.assertIn('claude exited 1', err)
 
 
+class RoundTwoTest(Case):
+    """r2 (state and code): `-t claude-login-a` also matched `claude-login-a-2`; a sign-in of unknown age was ended;
+    check ended sign-ins without the account's lock; an error above the pane's blank rows was missed; and SIGTERM
+    or SIGHUP during finish left the buffer, the session and the code file."""
+
+    def alike(self):
+        self.cfg['accounts'] = [{'name': 'a', 'configDir': ''}, {'name': 'a-2', 'configDir': '~/.claude-second'}]
+        self.save_config()   # a: the main files, a-2: the second's
+
+    def test_accounts_whose_names_start_alike_never_reach_each_others_sign_in(self):
+        self.alike()
+        self.sign_in('a-2')
+        os.unlink(self.cred('main'))   # a is signed out, and no sign-in for it runs
+        code, out, err = self.run_it('check')
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('a sign-in for it is running', out)
+        self.assertIn('Renew the Claude login of a on the test box (signed out)', ' '.join(self.gh('create')))
+        f = self.sign_in('a-2')
+        code, _, err = self.run_it('finish', 'a', f)
+        self.assertEqual(code, 1)
+        self.assertIn('no sign-in for a is running', err)
+        self.assertEqual(self.typed(), 0, 'the code of a was typed into the sign-in of a-2')
+        self.login('main', 20)
+        self.assertEqual(self.run_it('start', 'a')[0], 0, 'the sign-in of a-2 is not the one of a')
+        self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
+        self.assertTrue(os.path.exists(os.path.join(self.state, 'session-claude-login-a-2')), 'a-2 was ended')
+
+    def test_a_sign_in_whose_age_cannot_be_read_is_kept(self):
+        os.unlink(self.cred('main'))
+        self.sign_in('main')
+        write(os.path.join(self.state, 'created-claude-login-main'), '?\n')
+        code, out, _ = self.run_it('check')
+        self.assertEqual(code, 0)
+        self.assertIn('main: login=signed_out, but a sign-in for it is running', out)
+        self.assertTrue(os.path.exists(os.path.join(self.state, 'session-claude-login-main')))
+        self.assertEqual(self.gh('create'), [])
+
+    def test_check_ends_no_sign_in_while_another_claude_login_holds_the_lock(self):
+        os.unlink(self.cred('main'))
+        self.sign_in('main')
+        write(os.path.join(self.state, 'created-claude-login-main'), f'{int(time.time()) - 7200}\n')
+        lock = os.path.join(self.home, '.local', 'state', 'claude-login', 'main.lock')
+        os.makedirs(os.path.dirname(lock), 0o700)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        code, out, _ = self.run_it('check')
+        self.assertEqual(code, 0)
+        self.assertIn('a sign-in for it is running', out)
+        self.assertNotIn('kill-session', self.log())
+        self.assertEqual(self.gh('create'), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        code, _, err = self.run_it('check')   # the lock is free: the stale sign-in is ended, the issue opened
+        self.assertIn('ended a sign-in older than 30 minutes', err)
+        self.assertIn('(signed out)', ' '.join(self.gh('create')))
+
+    def test_an_error_above_the_blank_rows_of_the_pane_is_seen(self):
+        blank = 'printf "\\n\\n\\n\\n\\n\\n\\n\\n" >> "$STATE/pane"'   # a pane of 50 rows, mostly blank
+        f = self.sign_in('main', f'echo "Invalid code" >> "$STATE/pane"; {blank}\n')
+        code, _, err = self.run_it('finish', 'main', f)
+        self.assertEqual(code, 1)
+        self.assertIn('the screen says: invalid', err)
+
+    def stopped(self, command, sig):
+        """finish, stopped by `sig` while the stand-in tmux hangs in `command`."""
+        f = self.sign_in('main')
+        self.touch('hang-' + command)
+        p = subprocess.Popen([sys.executable, '-I', '-B', TOOL, 'finish', 'main', f], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env)
+        self.addCleanup(p.kill)
+        deadline = time.monotonic() + 20
+        while command not in self.log() or (command == 'load-buffer' and not self.buffers()):
+            self.assertLess(time.monotonic(), deadline, f'finish never reached {command}')
+            time.sleep(0.05)
+        time.sleep(0.3)   # the stand-in is in its sleep
+        os.unlink(os.path.join(self.state, 'hang-' + command))
+        p.send_signal(sig)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 128 + sig, err)
+        self.assertIn(f'stopped by {signal.Signals(sig).name}', err)
+        self.assertNotIn('Traceback', err)
+        for secret in (CODE, FAKE_TOKEN):
+            self.assertNotIn(secret, out + err + self.log())
+        self.own_server_and_exact_targets()
+        self.assertEqual(self.buffers(), [], 'the code is left in a tmux buffer')
+        return f
+
+    def buffers(self):
+        return [n for n in os.listdir(self.state) if n.startswith('buffer-')]
+
+    def session_left(self):
+        return os.path.exists(os.path.join(self.state, 'session-claude-login-main'))
+
+    def test_sigterm_while_pasting_ends_the_sign_in_and_deletes_the_buffer_and_the_code(self):
+        f = self.stopped('paste-buffer', signal.SIGTERM)
+        self.assertFalse(self.session_left(), 'a screen may keep the code')
+        self.assertFalse(os.path.exists(f))
+
+    def test_sighup_before_enter_ends_the_sign_in_and_deletes_the_code(self):
+        f = self.stopped('send-keys', signal.SIGHUP)
+        self.assertFalse(self.session_left())
+        self.assertFalse(os.path.exists(f))
+
+    def test_sigterm_while_the_buffer_loads_keeps_the_sign_in_and_the_code_for_a_retry(self):
+        f = self.stopped('load-buffer', signal.SIGTERM)
+        self.assertTrue(self.session_left(), 'nothing was typed')
+        self.assertTrue(os.path.exists(f))
+        self.assertEqual(self.typed(), 0)
+
+
 class MinorTest(Case):
     def setUp(self):
         super().setUp()
@@ -706,11 +855,17 @@ class RealTmux(unittest.TestCase):
         claude = os.path.join(self.tmp, 'claude')
         write(claude, '#!/bin/sh\necho "Visit https://claude.ai/oauth/authorize?code=x"\nsleep 600\n', 0o755)
         write(os.path.join(self.tmp, 'c.json'), json.dumps({'version': 1, 'claude': claude, 'accounts': [
-            {'name': 'a', 'configDir': ''}, {'name': 'b', 'configDir': '~/.b'}]}))
+            {'name': 'a', 'configDir': ''}, {'name': 'b', 'configDir': '~/.b'},
+            {'name': 'a-2', 'configDir': '~/.a2'}]}))
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'TMUX_TMPDIR': self.tmp, 'XDG_RUNTIME_DIR': run,
                     'TERM': 'xterm', 'CLAUDE_LOGIN_CONFIG': os.path.join(self.tmp, 'c.json')}
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.addCleanup(subprocess.run, ['tmux', 'kill-server'], env=self.env, capture_output=True, timeout=60)
+        for server in ([], ['-L', 'claude-login']):
+            self.addCleanup(subprocess.run, ['tmux', *server, 'kill-server'], env=self.env, capture_output=True,
+                            timeout=60)
+
+    def tmux(self, *args, server=('-L', 'claude-login')):
+        return subprocess.run(['tmux', *server, *args], env=self.env, capture_output=True, text=True, timeout=60)
 
     def run_it(self, *args):
         r = subprocess.run([sys.executable, '-I', '-B', TOOL, *args], capture_output=True, text=True, env=self.env,
@@ -725,7 +880,7 @@ class RealTmux(unittest.TestCase):
         self.assertIn('already running', out, 'the right reason, not "another start is running"')
         self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
         self.assertEqual(self.run_it('start', 'b')[0], 0)
-        subprocess.run(['tmux', 'kill-session', '-t', 'claude-login-a'], env=self.env, check=True, timeout=60)
+        self.assertEqual(self.tmux('kill-session', '-t', '=claude-login-a').returncode, 0)
         self.assertEqual(self.run_it('start', 'a')[0], 0)
 
     def test_finish_pastes_a_dash_code_into_the_real_sign_in(self):
@@ -746,9 +901,19 @@ class RealTmux(unittest.TestCase):
         self.assertIn('login=ok', out)
         self.assertNotIn(CODE, out)
         self.assertFalse(os.path.exists(f))
-        r = subprocess.run(['tmux', 'has-session', '-t', 'claude-login-a'], env=self.env, capture_output=True,
-                           timeout=60)
-        self.assertNotEqual(r.returncode, 0, 'the sign-in is ended')
+        self.assertNotEqual(self.tmux('has-session', '-t', '=claude-login-a').returncode, 0, 'the sign-in is ended')
+
+    def test_a_and_a_2_are_two_sign_ins_on_a_server_of_their_own(self):
+        """r2 major: `-t claude-login-a` is a prefix match in tmux, so with only a-2 signing in, a looked busy, and
+        `start a --again` or `finish a` would reach a-2. The sessions are on claude-login's own server."""
+        self.assertEqual(self.run_it('start', 'a-2')[0], 0)
+        code, out = self.run_it('start', 'a')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
+        r = self.tmux('list-sessions', '-F', '#{session_name}')
+        self.assertEqual(sorted(r.stdout.split()), ['claude-login-a', 'claude-login-a-2'], r.stderr)
+        self.assertNotEqual(self.tmux('has-session', '-t', '=claude-login-a', server=()).returncode, 0,
+                            'a session on the default server')
 
 
 if __name__ == '__main__':
