@@ -24,9 +24,10 @@ import * as ServerSettings from "../../serverSettings.ts";
 
 /**
  * A thread's handoff settings and mode: its project's override, else the server's; a thread that
- * holds a role (HO6) takes the settings' `roles` mode unless it has its own.
+ * holds a role (HO6) takes the settings' `roles` mode unless it has its own. Pure: the service's
+ * restart re-arm asks it before it reads a thread.
  */
-const threadHandoffSettings = (
+export const threadHandoffSettings = (
   current: Pick<ServerSettingsValue, "handoff" | "projectSettingsOverrides" | "threadRoles">,
   projectId: ProjectId,
   threadId: ThreadId,

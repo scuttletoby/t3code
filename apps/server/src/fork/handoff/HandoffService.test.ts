@@ -147,14 +147,19 @@ const harness = (state: {
     /** T3's stop (`run.interrupt`) is not honoured: the write run keeps running. */
     readonly ignoresStop?: boolean;
   };
+  /**
+   * The server just started: its active threads list the test thread, last touched this long
+   * before the start. None: the list is empty.
+   */
+  restart?: { readonly touchedAgoMs: number };
 }) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW_MS);
     const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
     const sent: Array<OrchestrationV2ServerCommand> = [];
     const commandRuns: Array<HandoffCommand.HandoffCommandInput> = [];
-    /** `text`: the reads that build a handoff's text (its transcript part). */
-    const reads = { count: 0, text: 0 };
+    /** `text`: the reads that build a handoff's text (its transcript part); `thread`: `getThread`. */
+    const reads = { count: 0, text: 0, thread: 0 };
     const ended = new Map<string, number>();
     const milestones: Array<{
       readonly name: string;
@@ -239,6 +244,23 @@ const harness = (state: {
                     : [awarenessShell(state.data, { updatedAt: state.data.updatedAt })],
               })),
         listActiveShellIndex: () => Effect.succeed([]),
+        listActiveThreads: () =>
+          Effect.sync(() =>
+            state.restart === undefined
+              ? []
+              : [
+                  {
+                    id: state.data.thread.id,
+                    projectId: state.data.thread.projectId,
+                    title: state.data.thread.title,
+                    lineage: state.data.thread.lineage,
+                    settledOverride: null,
+                    settledAt: null,
+                    snoozedUntil: null,
+                    updatedAt: at(-state.restart.touchedAgoMs),
+                  } satisfies ProjectionStore.ActiveThreadListEntry,
+                ],
+          ),
         dispatch: (command) =>
           Effect.gen(function* () {
             sent.push(command);
@@ -272,7 +294,11 @@ const harness = (state: {
           ),
       }),
       Layer.mock(ProjectionStore.ProjectionStoreV2)({
-        getThread: () => Effect.succeed(state.data.thread),
+        getThread: () =>
+          Effect.sync(() => {
+            reads.thread++;
+            return state.data.thread;
+          }),
         getThreadRecords: (_threadId, fields, options) =>
           Effect.sync(() => {
             reads.count++;
@@ -2583,4 +2609,125 @@ describe("HandoffService, agent source", () => {
       }),
     );
   });
+});
+
+describe("HandoffService: the idle timer after a restart (#877)", () => {
+  /**
+   * Starts the service as a restart does, and waits until it has looked at the active threads.
+   * Without that look the wait never ends, so each test has a short timeout.
+   */
+  const restarted = (state: Parameters<typeof harness>[0]) =>
+    Effect.gen(function* () {
+      const started = yield* harness(state);
+      yield* started.emit(null, "rearm", 1);
+      return started;
+    });
+
+  it.effect.each([
+    { name: "under the size backstop", usedTokens: 100_000 },
+    // A restart is no turn end: the size backstop's handoff waits for the next one.
+    { name: "over the size backstop", usedTokens: 200_000 },
+  ])(
+    "$name: re-arms the idle timer, which sends at the window, with no event",
+    ({ usedTokens }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        const { sent } = yield* restarted(state);
+        yield* settle;
+        expect(sent).toEqual([]);
+        // The agent source starts 4 minutes before the cache expires: at 6 minutes.
+        yield* TestClock.adjust(5 * MINUTE_MS);
+        expect(sent).toEqual([]);
+        yield* TestClock.adjust(MINUTE_MS);
+        yield* settle;
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect(
+    "a turn end after the restart replaces the re-armed timer: one handoff",
+    () =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        const { sent, emit } = yield* restarted(state);
+        yield* emit(runUpdated(run()), "readThread", 3);
+        yield* TestClock.adjust(6 * MINUTE_MS);
+        yield* settle;
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    {
+      name: "its prompt cache expired",
+      change: (state: { data: OrchestrationV2ThreadProjection }) => {
+        state.data = projection({ usedTokens: 100_000, cacheExpiresInMs: -MINUTE_MS });
+      },
+    },
+    {
+      name: "its last run failed",
+      change: (state: { data: OrchestrationV2ThreadProjection }) => {
+        state.data = { ...state.data, runs: [run({ status: "failed" })] };
+      },
+    },
+    {
+      name: "its last run is a handoff",
+      change: (state: { data: OrchestrationV2ThreadProjection }) => {
+        state.data = { ...state.data, runs: [run({ userMessageId: handoffMessageId })] };
+      },
+    },
+    {
+      name: "handoff is off",
+      change: (state: { settings: Partial<HandoffSettings> }) => {
+        state.settings = {};
+      },
+    },
+  ])(
+    "sends nothing when $name",
+    ({ change }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on as Partial<HandoffSettings>,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        change(state);
+        const { sent } = yield* restarted(state);
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        yield* settle;
+        expect(sent).toEqual([]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    { name: "last touched over an hour before the start", settings: on, touchedAgoMs: 61 },
+    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1 },
+  ])(
+    "a thread $name is not read",
+    ({ settings, touchedAgoMs }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: settings as Partial<HandoffSettings>,
+          restart: { touchedAgoMs: touchedAgoMs * MINUTE_MS },
+        };
+        const { sent, reads } = yield* restarted(state);
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        expect(reads).toMatchObject({ count: 0, thread: 0 });
+        expect(sent).toEqual([]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
 });
