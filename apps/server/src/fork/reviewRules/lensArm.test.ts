@@ -425,6 +425,7 @@ describe("lens_arm refuses what it cannot arm", () => {
     refusedWith(arm({ why: "two\nlines" }), "call", /one line/u);
     refusedWith(arm({ why: "x".repeat(LENS_ARM_WHY_MAX + 1) }), "call", /longer than/u);
     refusedWith(arm({ pull: null }), "noPull");
+    refusedWith(arm({ pull: { number: 8 } }), "call", /#8, not #7/u);
     refusedWith(arm({ pull: { state: "merged" } }), "notOpen");
     refusedWith(arm({ pull: { draft: true } }), "draft");
     refusedWith(arm({ head: B }), "moved", /read the pull request again/u);

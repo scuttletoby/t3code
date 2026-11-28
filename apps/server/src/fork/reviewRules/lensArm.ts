@@ -345,6 +345,12 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
   }
   const read = input.pull;
   if (read === undefined) return refuse("noPull", `${input.repo} has no pull request #${pr}`);
+  if (read.number !== pr) {
+    return refuse(
+      "call",
+      `the pull request read is #${read.number}, not #${pr}: read #${pr} again`,
+    );
+  }
   // T3's own overrides lose their author: none is a person's (see `poster`).
   const ours = poster.toLowerCase();
   const pull: LensArmPullRequest = {
