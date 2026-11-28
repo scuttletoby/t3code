@@ -1,4 +1,4 @@
-- Change: A task delegated to a thread on this machine wakes its parent once per approval, secret card or pairing card it waits on (questions already did), and `GET /api/fork/prompt-mirror` lists what a parent's open tasks wait on, here and on linked machines (machine, kind, label, status; never a value), for read-only cards in the parent thread.
+- Change: A task delegated to a thread on this machine wakes its parent once per approval, secret card or pairing card it waits on (questions already did), and `GET /api/fork/prompt-mirror` lists what a parent's open tasks wait on, here and on linked machines (machine, kind, label, status; never a value). The parent thread shows them as read-only banners above its composer (at most three, then a count), read when the thread changes and every 10 s while one shows (30 s otherwise); each is answered in its task's own thread.
 - Why: Upstream woke a parent only for a local question; a child's approval or card sat unseen.
 - Setting: none
 - Default: always
