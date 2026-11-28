@@ -61,6 +61,8 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   reads: ["name", "posts", "head", "same", "override_authors", "required", "expect"],
   // Run by lensReport.test.ts: the comment lens_report writes, and what the gate reads of it.
   written: ["name", "lens", "reviewer", "head", "body", "comment", "refused", "expect"],
+  // Run by lensStartRun.test.ts: parseQueueConfig takes a `review.rounds` value exactly when review_config does.
+  round_configs: ["name", "rounds", "reads"],
   rounds: [
     "name",
     "config",

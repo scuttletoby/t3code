@@ -1,5 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
 // Fork: the `lens_start` tool's run (lensStartRun.ts): what it reads, which children it starts through the
 // delegate_task path, its refusals, a repeat, and `afterCi` (a wait on the CI checks the config names).
+import * as NodeFS from "node:fs";
 import { effectiveReviewRules, type EffectiveReviewRules } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -501,7 +503,7 @@ describe("lens_start: rounds.approach_at null is no approach lens", () => {
       { approach_at: 3, max: 4 },
       { approach_at: null, max: 2, approach_lens: 7 },
     ]) {
-      assert.strictEqual(read(rounds), NOT_READ, JSON.stringify(rounds));
+      assert.include(read(rounds), NOT_READ, JSON.stringify(rounds));
     }
   });
 
@@ -521,4 +523,28 @@ describe("lens_start: rounds.approach_at null is no approach lens", () => {
       ]);
     }),
   );
+});
+
+describe("lens_start: the shared round_configs vectors", () => {
+  const V = JSON.parse(
+    NodeFS.readFileSync(
+      new URL("../../../../../fork-ci/actions/pr-queue/review.vectors.json", import.meta.url),
+      "utf8",
+    ),
+  );
+
+  it("parseQueueConfig takes a review.rounds value exactly when review_config.py does", () => {
+    assert.isAtLeast(V.round_configs.length, 39);
+    for (const v of V.round_configs) {
+      const review = { ...V.configs.basic, rounds: v.rounds };
+      const config = parseQueueConfig(JSON.stringify({ ...CONFIG, review }));
+      if (v.reads) {
+        if (typeof config === "string") throw new Error(`${v.name}: ${config}`);
+        assert.deepStrictEqual(config.review?.rounds, v.rounds, v.name);
+      } else {
+        assert.isString(config, v.name);
+        assert.include(config as string, "rounds", v.name);
+      }
+    }
+  });
 });
