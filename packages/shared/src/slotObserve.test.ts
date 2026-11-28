@@ -20,6 +20,8 @@ import {
   fallbackStep,
   kindOfRole,
   learnedAgentMb,
+  decodeAgentPeaks,
+  encodeAgentPeaks,
   LIGHT_KIND,
   MAX_AGENT_CEILING,
   maxRaises,
@@ -380,7 +382,8 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
     let peaks = recordAgentPeak({}, LIGHT_KIND, 2000);
     for (let run = 0; run < AGENT_PEAK_RUNS - 1; run++)
       peaks = recordAgentPeak(peaks, LIGHT_KIND, 300);
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(2304);
+    // 2000 x 1.15 = 2300, up to 2304: past the rule's 400 % (1536 MB), so 1536.
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(1536);
     peaks = recordAgentPeak(peaks, LIGHT_KIND, 300);
     expect(peaks[LIGHT_KIND]).toHaveLength(AGENT_PEAK_RUNS);
     expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(LIGHT_MB);
@@ -393,11 +396,75 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
     }
   });
 
+  it("a learned cost is clamped at the rule's upper bound, as the gate counts it", () => {
+    // The gate logs this number when a kind's cost changes: two runs past the bound change nothing.
+    const peaks = recordAgentPeak({}, LIGHT_KIND, 2000);
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(4 * LIGHT_MB);
+    expect(
+      learnedAgentMb(CAPACITY_RULE, recordAgentPeak(peaks, LIGHT_KIND, 2100), LIGHT_KIND),
+    ).toBe(4 * LIGHT_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, recordAgentPeak({}, WRITER_KIND, 9000), WRITER_KIND)).toBe(
+      4 * WRITER_MB,
+    );
+  });
+
   it("raises multiply the learned cost, and the rule still clamps it at its upper bound", () => {
     const peaks = recordAgentPeak({}, LIGHT_KIND, 1000);
     expect(enforceCosts(CAPACITY_RULE, 0, peaks)[LIGHT_KIND]?.mb).toBe(1152);
     expect(enforceCosts(CAPACITY_RULE, 1, peaks)[LIGHT_KIND]?.mb).toBe(1440);
     expect(enforceCosts(CAPACITY_RULE, 1, peaks)[WRITER_KIND]?.mb).toBe(960);
+  });
+});
+
+describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)", () => {
+  it("reads back what it writes", () => {
+    const peaks = recordAgentPeak(recordAgentPeak({}, LIGHT_KIND, 1000), WRITER_KIND, 900.2);
+    expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks(peaks))).toEqual(peaks);
+    expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks({}))).toEqual({});
+  });
+
+  it("a file that does not parse, or has another version or shape, holds no runs", () => {
+    const peaks = { [LIGHT_KIND]: [1000] };
+    for (const text of [
+      "",
+      "{ not json",
+      "null",
+      "[]",
+      '"text"',
+      JSON.stringify({ peaks }),
+      JSON.stringify({ version: 2, peaks }),
+      JSON.stringify({ version: "1", peaks }),
+      JSON.stringify({ version: 1, peaks: [1000] }),
+      JSON.stringify({ version: 1, peaks: null }),
+    ]) {
+      expect(decodeAgentPeaks(CAPACITY_RULE, text), text).toEqual({});
+    }
+  });
+
+  it("keeps only the rule's agent kinds, whole readings and the last 20 runs", () => {
+    const jobKind = Object.entries(CAPACITY_RULE.kinds).find(([, k]) => k.group === "job")?.[0];
+    expect(jobKind).toBeDefined();
+    const many = Array.from({ length: AGENT_PEAK_RUNS + 5 }, (_, run) => 100 + run);
+    const text = JSON.stringify({
+      version: 1,
+      peaks: {
+        [LIGHT_KIND]: [2000, -1, "900", null, Number.MAX_VALUE * 10, 450.5],
+        [WRITER_KIND]: many,
+        [jobKind!]: [5000],
+        "no-such-kind": [5000],
+      },
+    });
+    expect(decodeAgentPeaks(CAPACITY_RULE, text)).toEqual({
+      [LIGHT_KIND]: [2000, 451],
+      [WRITER_KIND]: many.slice(-AGENT_PEAK_RUNS),
+    });
+    // A kind kept as something other than a list of runs holds none.
+    expect(
+      decodeAgentPeaks(
+        CAPACITY_RULE,
+        JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: 1000 } }),
+      ),
+    ).toEqual({});
   });
 });
 
