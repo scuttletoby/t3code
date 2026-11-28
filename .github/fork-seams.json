@@ -58,14 +58,14 @@
       }
     },
     "packages/source-control-github/src/server/GitHubIssueTracker.ts": {
-      "why": "An issue's decision comments get GitHub's author association (owner questions' author check): getIssue hands its comments to the fork file forkIssueCommentAuthors.ts, which asks one more query only for an issue with a comment the rule reads as a decision, and gives a failed read's decisions null (decides nothing). Upstream's issue query asks for no association, and its generated query lines are upstream's. Drop this seam when upstream's issue read carries an author association.",
+      "why": "An issue's decision comments get GitHub's author association (owner questions' author check): getIssue hands its comments to the fork file forkIssueCommentAuthors.ts, which reads GitHub's REST comment list once more only for an issue with a comment the rule reads as a decision, and gives a failed read's decisions null (decides nothing). Upstream's issue query asks for no association; asking GraphQL for it would add its enum to the shared generated schema file, which stays upstream's. Drop this seam when upstream's issue read carries an author association.",
       "added": [],
       "announced": {
         "since": "2026-11-28",
         "added": [
           "import * as ForkIssueCommentAuthors from \"./forkIssueCommentAuthors.ts\"; // Fork: owner questions",
           "const forkCommentAuthors = yield* ForkIssueCommentAuthors.make; // Fork: owner questions",
-          "comments: yield* forkCommentAuthors(input.host, detail.comments), // Fork: owner questions"
+          "comments: yield* forkCommentAuthors(input, detail.comments), // Fork: owner questions"
         ]
       }
     },
