@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 import { describe } from "vite-plus/test";
 
+import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -34,16 +35,29 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import { Playtest } from "../playtest/PlaytestLayer.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
@@ -134,7 +148,15 @@ const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope 
     subagent: token === "child",
   },
   client: undefined,
-  capabilities: new Set(["orchestration", "pull-requests", "issues", "worktree"]),
+  // A provider that holds for background work, as T3's Claude threads do: t3_background_wait is
+  // offered.
+  capabilities: new Set([
+    "orchestration",
+    "pull-requests",
+    "issues",
+    "worktree",
+    "background-wait",
+  ]),
   issuedAt: 1,
 });
 
@@ -154,6 +176,13 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
       McpHttpServer.layerPullRequestsToolkit,
       McpHttpServer.layerForkTools,
       McpHttpServer.layerToolSearch,
+      // The toolkits of the assistant's old whole groups: orchestration, threads, projects,
+      // and send_to_user. The server registers their real tools, so a profile's cut is checked
+      // against the tools an agent would really be offered. No test calls reach their handlers.
+      McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerThreadToolkit,
+      McpHttpServer.layerProjectRegistration,
+      McpHttpServer.layerMessageToolkit,
       McpT3ToolRule.layer,
     ),
   ).pipe(
@@ -188,6 +217,26 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         }),
         Layer.mock(GitManager.GitManager)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({}),
+        // What the toolkits of the old whole groups are built with. Their handlers are never
+        // called here, so nothing is answered.
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+        Layer.mock(ThreadSearch.ThreadSearch)({}),
+        Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+        DocumentText.layer.pipe(Layer.provide(NodeServices.layer)),
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-tool-filter-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
       ),
     ),
     Layer.provide(shared),
@@ -506,6 +555,12 @@ const ASSISTANT_TOOLS = [
   "tool_search",
 ];
 
+/**
+ * The assistant's tools that `tools/list` shows: all but `tool_search`, which the server lists
+ * only to a provider session that defers tools (the tool-exposure header), and answers when called.
+ */
+const LISTED_ASSISTANT_TOOLS = ASSISTANT_TOOLS.filter((name) => name !== "tool_search");
+
 /** Tools of the assistant's old whole groups that change or remove things: never the assistant's. */
 const DESTRUCTIVE_TOOLS = [
   "t3_project_delete",
@@ -529,63 +584,76 @@ const DESTRUCTIVE_TOOLS = [
 ];
 
 describe("the assistant's tools: read, start and message only (#980)", () => {
+  // Linked environments on, as on the machines the assistant runs on: the link tools are offered
+  // at all, so the checks below cover them.
+  const LINKS_ON = { ...SETTINGS, linkedEnvironmentsEnabled: true };
   it.effect("tools/list: the assistant sees exactly its tools, none of the destructive ones", () =>
-    withServer(({ list }) =>
-      Effect.gen(function* () {
-        const all = yield* list("all");
-        // The server registers them all, so the checks below are not empty.
-        expect(DESTRUCTIVE_TOOLS.filter((name) => !all.includes(name))).toEqual([]);
-        expect(ASSISTANT_TOOLS.filter((name) => !all.includes(name))).toEqual([]);
-        expect((yield* list("assistant")).toSorted()).toEqual(ASSISTANT_TOOLS.toSorted());
-      }),
+    withServer(
+      ({ list }) =>
+        Effect.gen(function* () {
+          const all = yield* list("all");
+          // The server registers them all, so the checks below are not empty.
+          expect(DESTRUCTIVE_TOOLS.filter((name) => !all.includes(name))).toEqual([]);
+          expect(LISTED_ASSISTANT_TOOLS.filter((name) => !all.includes(name))).toEqual([]);
+          expect((yield* list("assistant")).toSorted()).toEqual(LISTED_ASSISTANT_TOOLS.toSorted());
+        }),
+      LINKS_ON,
     ),
   );
 
   it.effect("tools/call: a tool outside the three groups is refused, with a plain reason", () =>
-    withServer(({ call }) =>
-      Effect.gen(function* () {
-        for (const name of DESTRUCTIVE_TOOLS) {
-          const refused = yield* call("assistant", name, {});
-          expect(refused.error?.code, name).toBe(-32001);
-        }
-        expect((yield* call("assistant", "t3_project_delete", {})).error?.message).toBe(
-          'T3 refused "t3_project_delete": it is in the "projects" T3 tool group, and this thread\'s MCP profile "assistant" keeps only the read, start and message tools of T3, never this one. Tell the user what you would do, so they can do it themselves or in another thread.',
-        );
-        // Outside the old whole groups too.
-        expect((yield* call("assistant", "wait_list")).error?.code).toBe(-32001);
-      }),
+    withServer(
+      ({ call }) =>
+        Effect.gen(function* () {
+          for (const name of DESTRUCTIVE_TOOLS) {
+            const refused = yield* call("assistant", name, {});
+            expect(refused.error?.code, name).toBe(-32001);
+          }
+          expect((yield* call("assistant", "t3_project_delete", {})).error?.message).toBe(
+            'T3 refused "t3_project_delete": it is in the "projects" T3 tool group, and this thread\'s MCP profile "assistant" keeps only the read, start and message tools of T3, never this one. Tell the user what you would do, so they can do it themselves or in another thread.',
+          );
+          // Outside the old whole groups too.
+          expect((yield* call("assistant", "wait_list")).error?.code).toBe(-32001);
+        }),
+      LINKS_ON,
     ),
   );
 
   it.effect("tool_search: the assistant finds no destructive tool", () =>
-    withServer(({ call }) =>
-      Effect.gen(function* () {
-        const found = (reply: RpcReply) =>
-          (
-            (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })
-              ?.tools ?? []
-          ).map((tool) => tool.name);
-        const query = "delete project clone interrupt configure";
-        expect(found(yield* call("all", "tool_search", { query }))).toContain("t3_project_delete");
-        const assistant = found(yield* call("assistant", "tool_search", { query }));
-        expect(assistant.filter((name) => DESTRUCTIVE_TOOLS.includes(name))).toEqual([]);
-      }),
+    withServer(
+      ({ call }) =>
+        Effect.gen(function* () {
+          const found = (reply: RpcReply) =>
+            (
+              (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })
+                ?.tools ?? []
+            ).map((tool) => tool.name);
+          const query = "delete project clone interrupt configure";
+          expect(found(yield* call("all", "tool_search", { query }))).toContain(
+            "t3_project_delete",
+          );
+          const assistant = found(yield* call("assistant", "tool_search", { query }));
+          expect(assistant.filter((name) => DESTRUCTIVE_TOOLS.includes(name))).toEqual([]);
+        }),
+      LINKS_ON,
     ),
   );
 
   it.effect("an existing profile with the whole groups keeps every tool it had", () =>
-    withServer(({ list }) =>
-      Effect.gen(function* () {
-        const all = yield* list("all");
-        const whole = ["orchestration", "threads", "projects", "ungrouped"];
-        const expected = all.filter((name) =>
-          whole.includes(McpT3ToolRule.T3_TOOL_GROUPS.get(name) ?? ""),
-        );
-        expect(yield* list("whole")).toEqual(expected);
-        for (const name of [...DESTRUCTIVE_TOOLS, ...ASSISTANT_TOOLS]) {
-          expect(expected, name).toContain(name);
-        }
-      }),
+    withServer(
+      ({ list }) =>
+        Effect.gen(function* () {
+          const all = yield* list("all");
+          const whole = ["orchestration", "threads", "projects", "ungrouped"];
+          const expected = all.filter((name) =>
+            whole.includes(McpT3ToolRule.T3_TOOL_GROUPS.get(name) ?? ""),
+          );
+          expect(yield* list("whole")).toEqual(expected);
+          for (const name of [...DESTRUCTIVE_TOOLS, ...LISTED_ASSISTANT_TOOLS]) {
+            expect(expected, name).toContain(name);
+          }
+        }),
+      LINKS_ON,
     ),
   );
 });
