@@ -1638,13 +1638,67 @@ describe("OrchestratorMcpService account order", () => {
 
   it.effect("with the pacing gate on too, both notes are in the reply", () =>
     Effect.gen(function* () {
-      // The order moves the task to codex-second; the gate then finds it ahead and moves it on.
+      // The order moves the task to codex-second; the gate then finds it ahead and moves it on to
+      // the next account in the order.
       const { result, dispatched } = yield* delegate({
-        settings: { ...order(SECOND), usagePacingGate: "enforce" },
+        settings: { ...order(SECOND, THIRD), usagePacingGate: "enforce" },
         providers: [main(100), second(70), third(10)],
       });
       assert.include(textOf(result), "Account order: codex is at its limit");
       assert.include(textOf(result), "Usage pacing: codex-second is ahead of its usage pace");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("the pacing gate never moves a task past the server's order (#881)", () =>
+    Effect.gen(function* () {
+      // codex-third has room but is not in the order: the task is held, not moved there.
+      const { result, dispatched } = yield* delegate({
+        settings: { ...order(SECOND), usagePacingGate: "enforce" },
+        providers: [main(100), second(70), third(10)],
+      });
+      assert.isTrue(result._tag === "Failure");
+      assert.include(textOf(result), "No other account in the account order has room.");
+      assert.notInclude(textOf(result), "codex-third");
+      assert.strictEqual(dispatched.length, 0);
+    }),
+  );
+
+  it.effect("the pacing gate moves a task only within its project's own order (#881)", () =>
+    Effect.gen(function* () {
+      // Most room is on codex-second, which only the server's order names.
+      const projectOrder = (accountOrder: ReadonlyArray<ProviderInstanceId>) => ({
+        ...order(SECOND),
+        usagePacingGate: "enforce" as const,
+        projectSettingsOverrides: { [projectId]: { accountOrder } },
+      });
+      const moved = yield* delegate({
+        settings: projectOrder([THIRD]),
+        providers: [main(60), second(10), third(40)],
+      });
+      assert.include(textOf(moved.result), "runs on codex-third");
+      assert.deepStrictEqual(moved.dispatched[0]?.modelSelection, {
+        instanceId: THIRD,
+        model: MODEL,
+      });
+      // A project's empty order: nothing moves, by the order or by the pacing gate.
+      const kept = yield* delegate({
+        settings: projectOrder([]),
+        providers: [main(60), second(10), third(40)],
+      });
+      assert.isTrue(kept.result._tag === "Failure");
+      assert.include(textOf(kept.result), "No other account in the account order has room.");
+      assert.strictEqual(kept.dispatched.length, 0);
+    }),
+  );
+
+  it.effect("with no order anywhere, the pacing gate moves a task as before (#881)", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: { usagePacingGate: "enforce" },
+        providers: [main(60), second(40), third(10)],
+      });
+      assert.include(textOf(result), "runs on codex-third, which has room");
       assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
     }),
   );

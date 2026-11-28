@@ -191,6 +191,8 @@ What happens when an agent starts a task with `delegate_task`. `"off"`: nothing,
 `"advise"`: the task starts as asked and the reply carries a note about the pace. `"enforce"`: a task
 on an account that is ahead of its pace moves to another account of the same provider, runs at a
 lower effort (`usagePacingLowerEffort`), or is refused for now and the agent asks again later.
+With an account order set ([`accountOrder`](#serveraccountorder), or the project's own), it moves
+only to an account in that order, the first one with room; with none, to the one with most room.
 
 A `delegate_task` child that a linked machine sends here runs on this machine's accounts, so this
 machine's own setting decides it, before its agent slot, as for a task started here: the
@@ -227,6 +229,9 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - With no account in the order able to take it, the task starts as asked, with a note naming each
   account and why. Holding it is the pacing gate's call (`usagePacingGate`), which runs after the
   order on wherever the order left the task.
+- With an order set (this one, or a project's own), the pacing gate moves a task only to an
+  account in it, first to last, and never past it: with no room in the order it lowers the effort
+  or holds the task. With no order anywhere it may move a task to any account of the same provider.
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
@@ -1697,9 +1702,10 @@ text is refused); only `null` clears it, as for `playtest`.
 
 A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
 server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
-that project's tasks never move by order, even when the server has one. The order only decides
-moves by order: with `usagePacingGate` on, the pacing gate runs after it, reads no order, and can
-still move a task to another account of the same provider that has room. Remote handoffs and
+that project's tasks never move by order, even when the server has one. With `usagePacingGate` on,
+the pacing gate runs after it and moves a task only to an account in the project's order, first to
+last, so a project's `[]` keeps its tasks where they are (they run at a lower effort or are held
+instead). Remote handoffs and
 `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with

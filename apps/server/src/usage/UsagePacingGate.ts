@@ -115,17 +115,21 @@ export interface SwitchCandidate {
 /**
  * Accounts a task may move to, most room first: the same provider, another account, and a pace that
  * is known to have room. So never one that is ahead, unknown or marked `noLimits` (work that runs
- * on a subscription is not moved to a pay-per-use key by itself).
+ * on a subscription is not moved to a pay-per-use key by itself). With an `order`, only accounts in
+ * it, first to last.
  */
 export function switchCandidates(input: {
   readonly current: ServerProvider;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly paces: ReadonlyArray<InstancePace>;
   readonly nowMs: number;
+  readonly order?: ReadonlyArray<ProviderInstanceId> | undefined;
 }): ReadonlyArray<SwitchCandidate> {
-  return input.providers
+  const { order } = input;
+  const candidates = input.providers
     .flatMap((provider) => {
       if (provider.instanceId === input.current.instanceId) return [];
+      if (order !== undefined && !order.includes(provider.instanceId)) return [];
       if (provider.driver !== input.current.driver || sameAccount(provider, input.current)) {
         return [];
       }
@@ -136,6 +140,11 @@ export function switchCandidates(input: {
         : [];
     })
     .toSorted((left, right) => right.headroomPercent - left.headroomPercent);
+  return order === undefined
+    ? candidates
+    : candidates.toSorted(
+        (left, right) => order.indexOf(left.instanceId) - order.indexOf(right.instanceId),
+      );
 }
 
 /** Ids a model's effort control goes by; a select its agent marks `role: "reasoning"` counts too. */
@@ -217,6 +226,12 @@ export interface GateInput<Target, R> {
    */
   readonly linked?: boolean;
   readonly providers: ReadonlyArray<ServerProvider>;
+  /**
+   * The account order that applies to the task (`accountOrder`, or its project's own), when one is
+   * set: the task moves only to an account in it, first to last, and the reply names only those.
+   * Not set: to any other account of the same provider with room, most room first.
+   */
+  readonly order?: ReadonlyArray<ProviderInstanceId> | undefined;
   readonly descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined;
   readonly options: ReadonlyArray<ProviderOptionSelection> | undefined;
   /** The pace of one instance; undefined when it cannot be read. */
@@ -289,7 +304,10 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
   };
   if (current !== undefined) {
     const others = input.providers.filter(
-      (provider) => provider.instanceId !== from && provider.driver === current.driver,
+      (provider) =>
+        provider.instanceId !== from &&
+        provider.driver === current.driver &&
+        (input.order === undefined || input.order.includes(provider.instanceId)),
     );
     const paces = yield* Effect.forEach(others, (provider) => input.paceOf(provider.instanceId));
     const candidates = switchCandidates({
@@ -297,6 +315,7 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
       providers: others,
       paces: paces.filter((entry) => entry !== undefined),
       nowMs: input.nowMs,
+      order: input.order,
     });
     for (const candidate of candidates) {
       const on = yield* input.targetOn(candidate.instanceId);
@@ -321,10 +340,12 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
     }
   }
 
+  const accounts =
+    input.order === undefined
+      ? "no other account of this provider"
+      : "no other account in the account order";
   const noRoom =
-    cannot.length === 0
-      ? "no other account of this provider has room"
-      : `no other account of this provider can run it (${cannot.join("; ")})`;
+    cannot.length === 0 ? `${accounts} has room` : `${accounts} can run it (${cannot.join("; ")})`;
   // A named instance with room elsewhere is the caller's to change, not an effort to lower.
   const step =
     standing.hard || roomOn !== undefined

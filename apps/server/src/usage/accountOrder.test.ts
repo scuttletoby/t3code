@@ -4,6 +4,7 @@
  */
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -12,7 +13,12 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { accountStateOf, describeSkipped, orderCandidateIds } from "./accountOrder.ts";
+import {
+  accountStateOf,
+  describeSkipped,
+  orderCandidateIds,
+  orderThatApplies,
+} from "./accountOrder.ts";
 import { DEFAULT_PACING, paceInstance } from "./UsagePacer.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
@@ -153,5 +159,33 @@ describe("orderCandidateIds", () => {
       SECOND,
     ];
     assert.deepStrictEqual(orderCandidateIds({ order, current, providers }), [THIRD, SECOND]);
+  });
+});
+
+describe("orderThatApplies (#881)", () => {
+  const PROJECT = ProjectId.make("project:a");
+  const read = (
+    accountOrder: ReadonlyArray<ProviderInstanceId>,
+    projectSettingsOverrides: Record<string, { readonly accountOrder?: ReadonlyArray<ProviderInstanceId> }> = {},
+  ) => orderThatApplies({ accountOrder, projectSettingsOverrides } as never, PROJECT);
+
+  it("no order anywhere (the default): none applies", () => {
+    assert.isUndefined(read([]));
+    assert.isUndefined(read([], { [PROJECT]: {} }));
+  });
+
+  it("the server's order, unless the project has its own", () => {
+    assert.deepStrictEqual(read([MAIN, SECOND]), [MAIN, SECOND]);
+    assert.deepStrictEqual(read([MAIN, SECOND], { [PROJECT]: {} }), [MAIN, SECOND]);
+    assert.deepStrictEqual(read([MAIN, SECOND], { "project:b": { accountOrder: [THIRD] } }), [
+      MAIN,
+      SECOND,
+    ]);
+    assert.deepStrictEqual(read([MAIN], { [PROJECT]: { accountOrder: [THIRD] } }), [THIRD]);
+  });
+
+  it("a project's empty order applies as empty, also over a server with none", () => {
+    assert.deepStrictEqual(read([MAIN], { [PROJECT]: { accountOrder: [] } }), []);
+    assert.deepStrictEqual(read([], { [PROJECT]: { accountOrder: [] } }), []);
   });
 });

@@ -389,6 +389,22 @@ describe("UsagePacingGate switchCandidates", () => {
     ]);
   });
 
+  it("with an order: only accounts in it, first to last, whatever their room (#881)", () => {
+    const some = provider(SECOND, [weekly(45)], { email: "second@example.com" });
+    const most = provider(THIRD, [weekly(10)], { email: "third@example.com" });
+    const inOrder = (order: ReadonlyArray<ProviderInstanceId>) =>
+      switchCandidates({
+        current,
+        providers: [current, some, most],
+        paces: [some, most].map((other) => paceOfProvider(other)),
+        nowMs: NOW_MS,
+        order,
+      }).map((candidate) => candidate.instanceId);
+    assert.deepStrictEqual(inOrder([SECOND, THIRD]), [SECOND, THIRD]);
+    assert.deepStrictEqual(inOrder([MAIN, SECOND]), [SECOND]);
+    assert.deepStrictEqual(inOrder([]), []);
+  });
+
   it("never the same account, another provider, or the instance itself", () => {
     const sameLogin = provider(SECOND, [weekly(10)], { email: "Main@Example.com" });
     const otherDriver = provider(THIRD, [weekly(10)], { driver: CODEX, email: "x@example.com" });
@@ -717,6 +733,65 @@ describe("UsagePacingGate decide", () => {
           noteOf(outcome),
           "claude_second has room: pass it as target.providerInstanceId",
         );
+      }),
+  );
+
+  it.effect.each(MODES)(
+    "%s, ahead, with an account order: moves only to an account in it, first to last (#881)",
+    (mode) =>
+      Effect.gen(function* () {
+        // claude_third has the most room but is not in the order; claude_second is.
+        const providers = [main([weekly(60)]), second([weekly(45)]), third([weekly(10)])];
+        const { outcome, calls } = yield* run(providers, { mode, order: [MAIN, SECOND] });
+        if (mode === "enforce") {
+          assert.deepStrictEqual(outcome.action === "switch" ? outcome.target : undefined, {
+            on: SECOND,
+          });
+        } else {
+          assert.strictEqual(outcome.action, "pass");
+          assert.include(noteOf(outcome), "claude_second has room");
+        }
+        assert.notInclude(noteOf(outcome), "claude_third");
+        // An account outside the order is not even read.
+        assert.deepStrictEqual(calls.paceOf, [MAIN, SECOND]);
+        assert.deepStrictEqual(calls.targetOn, [SECOND]);
+        // The order wins over room: both have room, the first one in the order takes the task.
+        const ordered = yield* run(providers, { mode, order: [SECOND, THIRD] });
+        assert.deepStrictEqual(ordered.calls.targetOn, [SECOND]);
+        const reversed = yield* run(providers, { mode, order: [THIRD, SECOND] });
+        assert.deepStrictEqual(reversed.calls.targetOn, [THIRD]);
+      }),
+  );
+
+  it.effect(
+    "enforce, ahead, an account order with no other account with room: never past it (#881)",
+    () =>
+      Effect.gen(function* () {
+        const providers = [main([weekly(60)]), second([weekly(10)])];
+        for (const order of [[], [MAIN], [ProviderInstanceId.make("gone")]]) {
+          const { outcome, calls } = yield* run(providers, { order });
+          assert.strictEqual(outcome.action, "hold", JSON.stringify(order));
+          assert.include(noteOf(outcome), "No other account in the account order has room.");
+          assert.notInclude(noteOf(outcome), "claude_second");
+          assert.deepStrictEqual(calls.targetOn, []);
+          // With no way out in the order, the owner's lower effort applies, as with no room.
+          const lower = yield* run(providers, { order, lowerEffort: { high: "medium" } });
+          assert.strictEqual(lower.outcome.action, "lowerEffort");
+          assert.include(noteOf(lower.outcome), "no other account in the account order has room");
+        }
+        // Accounts in the order that cannot run the task are named as the order's.
+        const cannot = yield* run(providers, { order: [SECOND], cannotRunOn: [SECOND] });
+        assert.include(
+          noteOf(cannot.outcome),
+          "No other account in the account order can run it (claude_second has room, but it does not list this model).",
+        );
+        // A caller that named its instance hears only of an account T3 would pick itself.
+        const pinned = yield* run([...providers, third([weekly(10)])], {
+          pinned: true,
+          order: [THIRD],
+        });
+        assert.include(noteOf(pinned.outcome), "claude_third has room: pass it");
+        assert.notInclude(noteOf(pinned.outcome), "claude_second");
       }),
   );
 
