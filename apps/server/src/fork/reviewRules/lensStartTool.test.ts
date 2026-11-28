@@ -33,8 +33,16 @@ const CONFIG = JSON.stringify({
   review: {
     version: 1,
     mode: "enforce",
-    rules: [{ name: "code", weight: "normal", paths: ["**"], lenses: ["code"] }],
-    lenses: { code: { prompt: "lenses/code.md" }, approach: { prompt: "lenses/approach.md" } },
+    // A block the gate's parser takes: it needs a critical rule (the protected paths take its lenses).
+    rules: [
+      { name: "gate", weight: "critical", paths: [".github/**"], lenses: ["code", "state"] },
+      { name: "code", weight: "normal", paths: ["**"], lenses: ["code"] },
+    ],
+    lenses: {
+      code: { prompt: "lenses/code.md" },
+      state: { prompt: "lenses/state.md" },
+      approach: { prompt: "lenses/approach.md" },
+    },
     min_lenses: { critical: 2, normal: 1, light: 0 },
     rounds: { approach_at: 3, max: 4, approach_lens: "approach" },
     findings: true,
