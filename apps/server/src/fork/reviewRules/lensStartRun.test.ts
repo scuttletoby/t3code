@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import {
   ciChecksOf,
   delegateInputOf,
+  lensPosts,
   lensStartNamespace,
   parseQueueConfig,
   runLensStart,
@@ -20,7 +21,7 @@ import {
   type StoredChild,
   type WaitForCiAnswer,
 } from "./lensStartRun.ts";
-import type { LensStartChild } from "./lensStart.ts";
+import { gateReads, type LensStartChild } from "./lensStart.ts";
 
 const ON = effectiveReviewRules({ preset: "recommended" });
 const HEAD = "a".repeat(40);
@@ -476,6 +477,56 @@ describe("lens_start: which posts count", () => {
       assert.strictEqual(started.length, 1);
     }),
   );
+});
+
+describe("lensPosts reads overrides as the gate does (review r2)", () => {
+  const config = () => {
+    const parsed = parseQueueConfig(
+      JSON.stringify({ ...CONFIG, lens_author_associations: ["OWNER", "MEMBER"] }),
+    );
+    if (typeof parsed === "string") throw new Error(parsed);
+    return parsed;
+  };
+  const over = (extra: Partial<RawPost>): RawPost => ({
+    ...lensPost("code", HEAD, "2026-11-28T10:00:00Z"),
+    body: `override for head ${HEAD}: vouched`,
+    ...extra,
+  });
+
+  it("an override whose hidden flag was not read (hidden: null) is no override", () => {
+    const [post] = lensPosts([over({ hidden: null })], config());
+    assert.strictEqual(post?.override, undefined);
+    assert.strictEqual(post?.unread, true);
+  });
+
+  it("an override by an author with no lens association is overrideOnly; one by a lens author is not", () => {
+    const outside = parseQueueConfig(
+      JSON.stringify({
+        ...CONFIG,
+        override: { prefix: "override for head", author_association: "MEMBER" },
+      }),
+    );
+    if (typeof outside === "string") throw new Error(outside);
+    const [only] = lensPosts([over({ association: "MEMBER" })], outside);
+    assert.strictEqual(only?.override, HEAD);
+    assert.strictEqual(only?.overrideOnly, true);
+    const [lens] = lensPosts([over({})], config());
+    assert.strictEqual(lens?.override, HEAD);
+    assert.strictEqual(lens?.overrideOnly, undefined);
+  });
+
+  it("a `lens:` prefix override by a lens author is also a lens post, as the gate scans it", () => {
+    const prefixed = parseQueueConfig(
+      JSON.stringify({
+        ...CONFIG,
+        override: { prefix: "lens: override", author_association: "OWNER" },
+      }),
+    );
+    if (typeof prefixed === "string") throw new Error(prefixed);
+    const posts = lensPosts([over({ body: `lens: override ${HEAD}: vouched` })], prefixed);
+    assert.strictEqual(posts[0]?.overrideOnly, undefined);
+    assert.include([...gateReads(posts, "lens: override").keys()].join(" "), "override");
+  });
 });
 
 describe("lens_start: rounds.approach_at null is no approach lens", () => {
