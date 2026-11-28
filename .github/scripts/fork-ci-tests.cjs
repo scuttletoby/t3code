@@ -395,11 +395,9 @@ const THIS_WORKFLOW = ".github/workflows/fork-tests.yml";
 const UNITTEST_SHIM = ".github/scripts/fork-ci-unittest.py";
 // The node --test reporter each node test also reports to, which counts its tests (countTests()).
 const NODE_COUNTS = ".github/scripts/fork-ci-node-counts.cjs";
-// Git settings every test's git gets: no auto maintenance and no auto gc. A newer git (the runners' 2.56; not 2.43)
-// runs `git maintenance run --auto` detached after a commit, merge or fetch, so it takes and drops
-// .git/objects/maintenance.lock in a test's scratch repository while the test's cleanup removes that folder
-// (FileNotFoundError: 'maintenance.lock'). Through GIT_CONFIG_COUNT, after any the caller set, so a test's own HOME,
-// GIT_CONFIG_GLOBAL or GIT_CONFIG_NOSYSTEM keeps them, and a test that drops the caller's GIT_* keeps GIT_CONFIG_*.
+// Every test's git: no auto maintenance or gc. The runners' git 2.56 runs a detached `git maintenance run --auto`
+// that takes .git/objects/maintenance.lock while a test removes its scratch repo (FileNotFoundError).
+// Added after the caller's GIT_CONFIG_* entries, so a test's own HOME or GIT_CONFIG_GLOBAL keeps them.
 const QUIET_GIT = [
   ["maintenance.auto", "false"],
   ["gc.auto", "0"],
