@@ -1,0 +1,45 @@
+/**
+ * Fork (fleet usage, fork issue 1146): the `fork.fleetUsage` read of the server this client is
+ * connected to, refreshed once a minute while something shows it. The server answers every reader
+ * from one round, so a second reader (the work panel's usage row) asks no machine again.
+ */
+import { useAtomValue } from "@effect/atom-react";
+import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
+import { FORK_FLEET_USAGE_METHOD } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom } from "effect/reactivity";
+
+import { connectionAtomRuntime } from "../../../connection/runtime";
+import { primaryEnvironmentIdAtom } from "../../../state/primaryEnvironment";
+import type { ReceivedFleetUsage } from "./fleetUsage.logic";
+
+const FLEET_USAGE_REFRESH_MS = 60_000;
+
+export const forkFleetUsageQueryAtom = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "environment-data:fork:fleet-usage",
+  tag: FORK_FLEET_USAGE_METHOD,
+  staleTimeMs: FLEET_USAGE_REFRESH_MS / 2,
+  refreshIntervalMs: FLEET_USAGE_REFRESH_MS,
+  idleTtlMs: 0,
+});
+
+/**
+ * The last answer and when this client received it (`null`: none yet, no server, or a version
+ * without it). A failed refresh keeps the last answer with its own time, so it ages and goes stale
+ * (`fleetUsageView`, `asLimitAccounts` with `useFleetUsageNow`) instead of showing as current.
+ */
+export const forkFleetUsageAtom = Atom.make((get): ReceivedFleetUsage | null => {
+  const environmentId = get(primaryEnvironmentIdAtom);
+  if (environmentId === null) return null;
+  const result = get(forkFleetUsageQueryAtom({ environmentId, input: {} }));
+  const success = AsyncResult.isFailure(result)
+    ? Option.getOrUndefined(result.previousSuccess)
+    : AsyncResult.isSuccess(result)
+      ? result
+      : undefined;
+  return success === undefined ? null : { answer: success.value, receivedAt: success.timestamp };
+}).pipe(Atom.withLabel("web-fork-fleet-usage"));
+
+export function useForkFleetUsage(): ReceivedFleetUsage | null {
+  return useAtomValue(forkFleetUsageAtom);
+}
