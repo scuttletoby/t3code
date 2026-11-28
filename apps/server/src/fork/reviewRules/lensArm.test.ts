@@ -1,0 +1,366 @@
+// @effect-diagnostics nodeBuiltinImport:off
+// Fork: lens_arm's decision (lensArm.ts, review rules T5 part 1). Its round judging replays the gate's own shared
+// `reads` vectors (review_judge.test.py runs them through head_check.review_rounds), so it cannot drift from the gate.
+import * as NodeFS from "node:fs";
+import { effectiveReviewRules } from "@t3tools/contracts";
+import { assert, describe, it } from "@effect/vitest";
+
+import {
+  LENS_ARM_WHY_MAX,
+  gateRounds,
+  nitOnlyValues,
+  planLensArm,
+  type LensArmBase,
+  type LensArmInput,
+  type LensArmPlan,
+  type LensArmPullRequest,
+} from "./lensArm.ts";
+import { lensKey } from "./lensComment.ts";
+import { gateReads, gateReadsPass, type LensStartPost } from "./lensStart.ts";
+import type { ReviewBlock } from "./plan.ts";
+import { byCodePoint } from "./pyText.ts";
+import { vectorPosts, type VectorPost } from "./vectors.testkit.ts";
+
+const V = JSON.parse(
+  NodeFS.readFileSync(
+    new URL("../../../../../fork-ci/actions/pr-queue/review.vectors.json", import.meta.url),
+    "utf8",
+  ),
+);
+const basic = (V.configs as Record<string, ReviewBlock>).basic!;
+const PREFIX: string = V.override_prefix;
+const ON = effectiveReviewRules({ preset: "recommended" });
+const OFF = effectiveReviewRules({ preset: "off" });
+const REPO = "owner/repo";
+const [A, B, C] = ["a", "b", "c"].map((x) => x.repeat(40)) as [string, string, string];
+const URL_OF = (id: number) => `https://github.com/${REPO}/pull/7#issuecomment-${id}`;
+const CLEAN = "state: fine\nblocker: none\nmajor: none";
+
+let next = 1;
+/** A lens comment at `sha`, posted after the ones before it, with its own comment URL. */
+function post(lens: string, sha: string, rest = CLEAN, over: Partial<LensStartPost> = {}) {
+  const id = next++;
+  return {
+    body: `lens: ${lens} · reviewer: x · read at: ${sha}\n${rest}`,
+    edited: false,
+    hidden: false,
+    where: URL_OF(id),
+    when: `2026-11-28T10:00:${String(id).padStart(2, "0")}Z`,
+    ...over,
+  } satisfies LensStartPost;
+}
+const idOf = (p: LensStartPost) => p.where.slice(p.where.indexOf("#"));
+const quick = (sha: string, nit: string, rest = CLEAN, over: Partial<LensStartPost> = {}) =>
+  post("quick-check", sha, `covered: the fix diff\nnit-only: ${nit}\n${rest}`, over);
+const personOverride = (sha: string, author: string): LensStartPost => ({
+  body: `${PREFIX} ${sha}: a person decided`,
+  edited: false,
+  hidden: false,
+  where: URL_OF(next++),
+  when: "2026-11-28T11:00:00Z",
+  override: sha,
+  author,
+});
+
+function pullOf(over: Partial<LensArmPullRequest> = {}): LensArmPullRequest {
+  return {
+    number: 7,
+    state: "open",
+    draft: false,
+    head: A,
+    base: "main",
+    changes: [["M", "src/x.ts"]],
+    posts: [],
+    ...over,
+  };
+}
+
+function base(over: Partial<LensArmBase> = {}): LensArmBase {
+  return { review: basic, prompts: {}, requiredLenses: [], mergeMethod: "squash", ...over };
+}
+
+function arm(
+  over: {
+    posts?: LensStartPost[];
+    why?: string;
+    head?: string;
+    pull?: Partial<LensArmPullRequest> | null;
+    base?: Partial<LensArmBase> | null;
+  } & Partial<Pick<LensArmInput, "rules" | "repo" | "overridePrefix">> = {},
+): LensArmPlan {
+  const { posts = [], why, head, pull, base: b, ...rest } = over;
+  return planLensArm({
+    rules: ON,
+    repo: REPO,
+    overridePrefix: PREFIX,
+    pr: {
+      number: 7,
+      ...(head === undefined ? {} : { head }),
+      ...(why === undefined ? {} : { why }),
+    },
+    pull: pull === null ? undefined : pullOf({ posts, ...pull }),
+    base: b === null ? undefined : base(b ?? {}),
+    ...rest,
+  });
+}
+
+const refusedWith = (plan: LensArmPlan, code: string, text?: RegExp) => {
+  assert.strictEqual(plan.kind, "refused", JSON.stringify(plan));
+  if (plan.kind !== "refused") return;
+  assert.strictEqual(plan.code, code, plan.reason);
+  if (text) assert.match(plan.reason, text);
+};
+
+describe("lens_arm judges rounds as the gate does (the shared `reads` vectors)", () => {
+  it("every reads vector: the lenses that must post again, and whether the gate passes", () => {
+    assert.isAtLeast(V.reads.length, 10);
+    for (const v of V.reads) {
+      const posts = vectorPosts(v.posts as VectorPost[], PREFIX);
+      const review: ReviewBlock = {
+        ...basic,
+        mode: "enforce",
+        findings: true,
+        override_authors: v.override_authors,
+      };
+      const sameChange = (read: string) => (v.same as string[]).includes(read);
+      const rounds = gateRounds(review, posts, v.head, sameChange, undefined, PREFIX);
+      const again = rounds.problems
+        .flatMap(
+          (p) =>
+            /^lens (.+?): its newest report (?:reads nothing|has no findings section)/u.exec(
+              p,
+            )?.[1] ?? [],
+        )
+        .toSorted(byCodePoint);
+      const reads = gateReads(posts, PREFIX);
+      const passes =
+        gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange) &&
+        rounds.problems.length === 0;
+      assert.deepStrictEqual(
+        { again, passes },
+        { again: v.expect.again, passes: v.expect.passes },
+        v.name,
+      );
+    }
+  });
+});
+
+describe("lens_arm arms only a head the gate passes", () => {
+  it("every required lens read the head with no finding: armed, pinned to the head, no override", () => {
+    const plan = arm({ posts: [post("code", A)] });
+    assert.deepStrictEqual(plan, {
+      kind: "arm",
+      pr: 7,
+      head: A,
+      mergeMethod: "squash",
+      override: null,
+      round: 1,
+      notes: [],
+    });
+  });
+
+  it("a lens read an older head and no why is given: refused, and it says to call lens_start", () => {
+    refusedWith(
+      arm({ posts: [post("code", B)] }),
+      "unread",
+      /lens code does not read this head.*lens_start/u,
+    );
+  });
+
+  it("a lens read an older head and a why is given: armed with T3's override for the head", () => {
+    const plan = arm({ posts: [post("code", B)], why: "only test names changed since round 1" });
+    assert.strictEqual(plan.kind, "arm");
+    if (plan.kind !== "arm") return;
+    assert.strictEqual(plan.override, `${PREFIX} ${A}: only test names changed since round 1`);
+    assert.strictEqual(plan.head, A);
+  });
+
+  it("an open major at the head is refused, and T3's override does not clear it", () => {
+    const posts = [
+      post("code", A, "state: fine\nblocker: none\nmajor: the write is lost on retry"),
+    ];
+    refusedWith(arm({ posts }), "findings", /reported a major/u);
+    refusedWith(
+      arm({ posts, why: "it is fine" }),
+      "findings",
+      /even after the override.*reported a major/u,
+    );
+  });
+
+  it("a person's override for the head (a login in override_authors) clears the finding: armed", () => {
+    const posts = [
+      post("code", A, "state: fine\nblocker: none\nmajor: x"),
+      personOverride(A, "Owner"),
+    ];
+    const plan = arm({ posts, base: { review: { ...basic, override_authors: ["owner"] } } });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+  });
+
+  it("from round 3 the approach lens is required: an override cannot stand in for it", () => {
+    const posts = [post("code", C), post("code r2", B), quick(A, "yes")];
+    refusedWith(
+      arm({ posts, why: `quick check ${URL_OF(next - 1)}` }),
+      "findings",
+      /lens approach has no read an override can cover/u,
+    );
+    const withApproach = [...posts, post("approach", A)];
+    const plan = arm({ posts: withApproach, why: `quick check ${withApproach[2]!.where}` });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+    if (plan.kind === "arm") assert.strictEqual(plan.round, 3);
+  });
+
+  it("a round past the cap is refused", () => {
+    const posts = [post("code", C), post("code r2", B), post("code r5", A)];
+    refusedWith(arm({ posts }), "findings", /past the cap of 4/u);
+  });
+});
+
+describe("lens_arm reads a quick check the why cites (owner's rule, #888)", () => {
+  it("a quick check that says `nit-only: no` is refused", () => {
+    const q = quick(A, "no");
+    const plan = arm({ posts: [post("code", B), q], why: `quick check ${q.where}` });
+    refusedWith(plan, "quickCheck", /says `nit-only: no`/u);
+  });
+
+  it("a quick check of this head that says `nit-only: yes` with no finding: armed with the override", () => {
+    const q = quick(A, "yes");
+    const plan = arm({ posts: [post("code", B), q], why: `quick check ${q.where}` });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+    if (plan.kind === "arm") assert.include(plan.override!, q.where);
+  });
+
+  it("a quick check of another head, with a major, edited, or replaced by a newer one, is refused", () => {
+    const old = quick(B, "yes");
+    refusedWith(
+      arm({ posts: [post("code", C), old], why: old.where }),
+      "quickCheck",
+      /reads b{40}, not this head/u,
+    );
+    const major = quick(A, "yes", "state: fine\nblocker: none\nmajor: a test is weakened");
+    refusedWith(
+      arm({ posts: [post("code", B), major], why: major.where }),
+      "quickCheck",
+      /reports a major/u,
+    );
+    const edited = quick(A, "yes", CLEAN, { edited: true });
+    refusedWith(
+      arm({ posts: [post("code", B), edited], why: edited.where }),
+      "quickCheck",
+      /is edited/u,
+    );
+    const first = quick(A, "yes");
+    const later = quick(A, "no");
+    refusedWith(
+      arm({ posts: [post("code", B), first, later], why: first.where }),
+      "quickCheck",
+      /a newer quick-check comment replaced/u,
+    );
+  });
+
+  it("a quick check with no findings section, or yes on one line and no on another, is refused", () => {
+    const bare = quick(A, "yes", "state: fine");
+    refusedWith(
+      arm({ posts: [post("code", B), bare], why: bare.where }),
+      "quickCheck",
+      /no findings section/u,
+    );
+    const both = post("quick-check", A, `nit-only: yes\n- **nit-only:** no\n${CLEAN}`);
+    refusedWith(
+      arm({ posts: [post("code", B), both], why: both.where }),
+      "quickCheck",
+      /nit-only: no/u,
+    );
+  });
+
+  it("a cited comment T3 cannot see among the counted posts is refused: it cannot be checked", () => {
+    refusedWith(
+      arm({ posts: [post("code", B)], why: `see ${URL_OF(999)}` }),
+      "quickCheck",
+      /#issuecomment-999, which is no counted comment/u,
+    );
+  });
+
+  it("a cited lens report that is no quick check is only cited", () => {
+    const r = post("code", B);
+    const plan = arm({ posts: [r], why: `round 1 ${idOf(r)}, test names only since` });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+  });
+
+  it("reads the `nit-only:` line as the gate reads lines: markdown gone, fenced and quoted lines skipped", () => {
+    assert.deepStrictEqual(
+      nitOnlyValues("**Nit-only:** Yes\n```\nnit-only: no\n```\n> nit-only: no"),
+      ["yes"],
+    );
+    assert.deepStrictEqual(nitOnlyValues("lens: x\nnothing"), []);
+  });
+});
+
+describe("lens_arm refuses what it cannot arm", () => {
+  it("off, a bad call, no pull, closed, draft, moved, unread base, no lens required", () => {
+    refusedWith(arm({ rules: OFF }), "off");
+    refusedWith(arm({ repo: "nope" }), "call");
+    refusedWith(arm({ head: "abc" }), "call");
+    refusedWith(arm({ why: "  " }), "call", /empty/u);
+    refusedWith(arm({ why: "two\nlines" }), "call", /one line/u);
+    refusedWith(arm({ why: "x".repeat(LENS_ARM_WHY_MAX + 1) }), "call", /longer than/u);
+    refusedWith(arm({ overridePrefix: " " }), "base");
+    refusedWith(arm({ pull: null }), "noPull");
+    refusedWith(arm({ pull: { state: "merged" } }), "notOpen");
+    refusedWith(arm({ pull: { draft: true } }), "draft");
+    refusedWith(arm({ head: B }), "moved", /read the pull request again/u);
+    refusedWith(arm({ base: null }), "base");
+    refusedWith(arm({ base: { requiredLenses: null } }), "base");
+    refusedWith(arm({ base: { mergeMethod: null } }), "base", /merge_method/u);
+    refusedWith(
+      arm({ base: { review: { ...basic, mode: "shadow" } } }),
+      "config",
+      /requires no lens/u,
+    );
+    refusedWith(arm({ base: { requiredLenses: ["???"] } }), "config");
+  });
+});
+
+describe("lens_arm answers the state question", () => {
+  it("runs again: the same input gives the same plan; stores nothing", () => {
+    const q = quick(A, "yes");
+    const make = () => arm({ posts: [post("code", B), q], why: `quick check ${q.where}` });
+    next = 50;
+    const first = make();
+    next = 50;
+    assert.deepStrictEqual(make(), first);
+  });
+
+  it("after its own override is posted, a second call arms with no new override (no second post)", () => {
+    const posts = [post("code", B)];
+    const plan = arm({ posts, why: "names only" });
+    assert.strictEqual(plan.kind, "arm");
+    if (plan.kind !== "arm") return;
+    const posted: LensStartPost = {
+      body: plan.override!,
+      edited: false,
+      hidden: false,
+      where: URL_OF(next++),
+      when: "2026-11-28T12:00:00Z",
+      override: A,
+    };
+    const again = arm({ posts: [...posts, posted], why: "names only" });
+    assert.strictEqual(again.kind, "arm");
+    if (again.kind === "arm") assert.strictEqual(again.override, null);
+  });
+
+  it("a push after the override (a new head): refused until the new head is read or vouched for", () => {
+    const posted: LensStartPost = {
+      body: `${PREFIX} ${B}: names only`,
+      edited: false,
+      hidden: false,
+      where: URL_OF(next++),
+      when: "2026-11-28T12:00:00Z",
+      override: B,
+    };
+    refusedWith(arm({ posts: [post("code", C), posted] }), "unread");
+  });
+
+  it("empty state: no lens comment at all is refused, never armed", () => {
+    refusedWith(arm(), "unread", /lens code/u);
+  });
+});
