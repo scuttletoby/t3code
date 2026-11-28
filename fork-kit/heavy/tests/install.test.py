@@ -469,6 +469,168 @@ class Install(unittest.TestCase):
         self.assertEqual(self.run_main('uninstall')[0], 0)
         self.assertFalse(os.path.exists(unit))
 
+    def write_meminfo(self, total_mb, swap_mb=1024, cgroup2=True):
+        os.makedirs(self.path('/proc'), exist_ok=True)
+        with open(self.path('/proc/meminfo'), 'w') as f:
+            f.write(f'MemTotal:       {total_mb * 1024} kB\nMemFree:          524288 kB\n'
+                    f'SwapTotal:      {swap_mb * 1024} kB\nSwapFree:       {swap_mb * 1024} kB\n')
+        os.makedirs(self.path('/sys/fs/cgroup'), exist_ok=True)
+        controllers = self.path('/sys/fs/cgroup/cgroup.controllers')
+        if cgroup2:
+            with open(controllers, 'w') as f:
+                f.write('cpu memory pids\n')
+        elif os.path.exists(controllers):
+            os.unlink(controllers)
+
+    def slice_text(self, name='heavy.slice'):
+        with open(self.path(f'/etc/systemd/user/{name}')) as f:
+            return f.read()
+
+    def write_foreign_unit(self):
+        os.makedirs(self.path('/etc/systemd/user'), exist_ok=True)
+        with open(self.path('/etc/systemd/user/heavy.slice'), 'w') as f:
+            f.write('[Slice]\nMemoryMax=1G\n')
+
+    # (MemTotal MB, swap MB, cgroup v2, MemoryMax, MemoryHigh) with today's capacity rule. MemoryMax = MemTotal less
+    # t3-capacity's margin and the agent floor (2 x 768 MB), rounded down to 64 MB; MemoryHigh 90 % of it, rounded
+    # down. The margin is 10 % (at least 1024 MB) with swap and piece caps, 150 % of that without either (rounded up).
+    AUTO_CASES = [(16384, 1024, True, 13184, 11840),    # 16384 - 1638 - 1536 = 13210
+                  (8192, 1024, True, 5632, 5056),       # 8192 - 1024 - 1536 = 5632
+                  (16384, 0, True, 12352, 11072),       # no swap: 16384 - 2458 - 1536 = 12390
+                  (8192, 0, True, 5120, 4608),          # no swap: 8192 - 1536 - 1536 = 5120
+                  (16384, 1024, False, 12352, 11072)]   # no piece caps (cgroup v1): the wide margin too
+
+    def test_memory_auto_works_out_the_caps_from_the_machine(self):
+        for total, swap, cgroup2, top, high in self.AUTO_CASES:
+            with self.subTest(total=total, swap=swap, cgroup2=cgroup2):
+                self.write_meminfo(total, swap, cgroup2)
+                code, out, err = self.install('--memory-auto', '--cpu-weight', '40')
+                self.assertEqual(code, 0, err)
+                text = self.slice_text()
+                for line in (self.m.AUTO_MARK, f'MemoryMax={top}M', f'MemoryHigh={high}M', 'CPUWeight=40'):
+                    self.assertIn(line + '\n', text)
+                self.assertIn(f'MemoryMax {top}M, MemoryHigh {high}M', out)
+                self.assertEqual(self.run_main('self-check')[0], 0)
+
+    def test_memory_auto_caps_follow_the_machine_on_the_next_run(self):
+        self.write_meminfo(16384)
+        self.assertEqual(self.install('--memory-auto', '--swap-max', '1G')[0], 0)
+        self.write_meminfo(8192)                                  # the machine was given less memory
+        code, out, err = self.install(sha=SHA2)                   # the upgrade line: no options
+        self.assertEqual(code, 0, err)
+        text = self.slice_text()
+        for line in (self.m.AUTO_MARK, 'MemoryMax=5632M', 'MemoryHigh=5056M', 'MemorySwapMax=1G'):
+            self.assertIn(line + '\n', text)
+        self.assertIn('daemon-reload', out)
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        self.write_meminfo(16384)                                 # and more again: 13210 MB rounds down to 13184
+        self.assertEqual(self.install(sha=SHA2)[0], 0)
+        self.assertIn('MemoryMax=13184M\n', self.slice_text())
+        for total in (16384, 16380):                              # the same, then a kernel's few MB less
+            with self.subTest(total=total):
+                self.write_meminfo(total)
+                before = self.snapshot()
+                code, out, err = self.install(sha=SHA2)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn('daemon-reload', out)
+                self.assertEqual(self.snapshot(), before)
+        code, _, err = self.install('--cpu-weight', '40', sha=SHA2)   # an extra alone keeps the caps automatic
+        self.assertEqual(code, 0, err)
+        self.assertIn('MemoryMax=13184M\n', self.slice_text())
+        self.assertIn('CPUWeight=40\n', self.slice_text())
+        self.assertNotIn('MemorySwapMax', self.slice_text())    # the extras given are the extras kept
+
+    def test_fixed_limits_turn_memory_auto_off(self):
+        self.write_meminfo(16384)
+        self.assertEqual(self.install('--memory-auto')[0], 0)
+        self.assertEqual(self.install('--memory-max', '6G')[0], 0)
+        self.write_meminfo(8192)
+        self.assertEqual(self.install(sha=SHA2)[0], 0)
+        text = self.slice_text()
+        self.assertIn('MemoryMax=6G\n', text)
+        self.assertNotIn('MemoryHigh', text)
+        self.assertNotIn(self.m.AUTO_MARK, text)
+
+    def test_a_switch_that_stops_half_way_keeps_the_new_way_on_the_next_run(self):
+        for step in ('slice-unit', 'config'):
+            with self.subTest(step=step, to='fixed'):
+                self.write_meminfo(16384)
+                self.assertEqual(self.install('--memory-auto')[0], 0)
+                self.install('--memory-max', '6G', stop_after=step)
+                self.write_meminfo(8192)
+                self.assertEqual(self.install(sha=SHA2)[0], 0)
+                self.assertEqual(self.slice_text().count('MemoryMax=6G\n'), 1)
+                self.assertNotIn(self.m.AUTO_MARK, self.slice_text())
+            with self.subTest(step=step, to='auto'):
+                self.write_meminfo(16384)
+                self.install('--memory-auto', stop_after=step)
+                self.write_meminfo(8192)
+                self.assertEqual(self.install(sha=SHA2)[0], 0)
+                self.assertIn('MemoryMax=5632M\n', self.slice_text())
+
+    def test_memory_auto_refusals_write_nothing(self):
+        cases = [(['--memory-auto', '--memory-max', '6G'], 16384, 'not both'),
+                 (['--memory-auto', '--memory-high', '5G'], 16384, 'not both'),
+                 (['--memory-auto'], None, 'MemTotal'),            # no /proc/meminfo
+                 (['--memory-auto'], 3072, 'give --memory-max')]   # too small for a capped slice of 1 GB
+        for extra, total, want in cases:
+            with self.subTest(extra=extra, total=total):
+                shutil.rmtree(self.path('/proc'), ignore_errors=True)
+                if total:
+                    self.write_meminfo(total)
+                code, _, err = self.install(*extra)
+                self.assertEqual(code, 1, err)
+                self.assertIn(want, err)
+                self.assertFalse(os.path.exists(self.path('/etc/heavy')))
+
+    def test_memory_auto_refuses_a_bad_capacity_rule(self):
+        self.write_meminfo(16384)
+        top = tempfile.mkdtemp(prefix='heavy-source-')
+        self.addCleanup(shutil.rmtree, top, ignore_errors=True)
+        src = os.path.join(top, 'fork-kit', 'heavy')
+        shutil.copytree(KIT, src)
+        shutil.copytree(os.path.join(os.path.dirname(KIT), 'common'), os.path.join(top, 'fork-kit', 'common'))
+        shutil.copytree(CAPACITY, os.path.join(src, 'capacity'))
+        with open(os.path.join(CAPACITY, 'capacity-rule.json')) as f:
+            rule = json.load(f)
+        for where, value in ((('margin', 'minMb'), True), (('margin', 'minMb'), 10.9), (('margin', 'minMb'), -5),
+                             (('floors', 'agent'), '2')):
+            with self.subTest(where=where, value=value):
+                bad = json.loads(json.dumps(rule))
+                bad[where[0]][where[1]] = value
+                with open(os.path.join(src, 'capacity', 'capacity-rule.json'), 'w') as f:
+                    json.dump(bad, f)
+                code, _, err = self.install('--memory-auto', source=src)
+                self.assertEqual(code, 1, err)
+                self.assertIn('the capacity rule cannot be used', err)
+                self.assertFalse(os.path.exists(self.path('/etc/heavy')))
+
+    def test_memory_auto_refuses_a_broken_line_in_its_unit(self):
+        self.write_meminfo(16384)
+        self.assertEqual(self.install('--memory-auto', '--cpu-weight', '40')[0], 0)
+        path = self.path('/etc/systemd/user/heavy.slice')
+        text = self.slice_text()
+        with open(path, 'w') as f:
+            f.write(text.replace('CPUWeight=40\n', 'CPUWeight=40 x\n'))
+        code, _, err = self.install(sha=SHA2)
+        self.assertEqual(code, 1, err)
+        self.assertIn('bad line', err)
+        self.assertEqual(self.install('--cpu-weight', '50', sha=SHA2)[0], 0)   # given again: fixed
+        self.assertIn('CPUWeight=50\n', self.slice_text())
+
+    def test_a_refused_run_leaves_nothing_that_overwrites_a_foreign_unit_later(self):
+        for first in (['--memory-auto'], ['--memory-max', '6G']):
+            with self.subTest(first=first):
+                self.write_meminfo(16384)
+                self.write_foreign_unit()
+                for sha in (SHA1, SHA2):                          # refused, and refused again
+                    code, _, err = self.install(*first, sha=sha)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn('was not written by this kit', err)
+                self.assertEqual(self.install(sha=SHA2)[0], 0)    # the plain upgrade line: uses it as it is
+                self.assertEqual(self.slice_text(), '[Slice]\nMemoryMax=1G\n')
+                self.assertNotIn('slice_unit', self.config())
+
     def test_a_slice_unit_someone_else_wrote_is_not_overwritten(self):
         os.makedirs(self.path('/etc/systemd/user'))
         with open(self.path('/etc/systemd/user/heavy.slice'), 'w') as f:
