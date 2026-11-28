@@ -61,8 +61,15 @@ pressed. The menu reads the item's state only when the settings this app holds m
 for the thread; off, the menu opens at once.
 
 When a due handoff waits on a busy thread, a chip above the composer says "Handoff waiting on …"
-and goes once it no longer waits. The handoff's first message still shows upstream's "New session"
-divider; a "Handoff N" label there is still to come.
+and goes once it no longer waits.
+
+The handoff's first message shows a "Handoff N" divider (N counts the thread's handoffs, from 1) in
+place of upstream's "New session" one. The app knows that message by its id
+(`handoff:<thread>:<run>`, with `:loud` or `:retry1` after it) and by the `[T3 handoff N]` header
+its text starts with, and it starts a fresh session. Any other message keeps upstream's divider. The
+label is one fork element just before upstream's fresh-session line in `UserMessageRow`; it hides
+upstream's divider, its next sibling, with CSS, so no upstream line changes
+(`apps/web/src/components/fork/handoff/handoffDivider.tsx`).
 
 The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses with `POST
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read

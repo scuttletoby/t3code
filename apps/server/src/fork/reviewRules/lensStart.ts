@@ -7,7 +7,12 @@
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 
-import { type EffectiveReviewRules, type ReviewRunner, reviewLensRunner } from "@t3tools/contracts";
+import {
+  type EffectiveReviewRules,
+  type ReviewRunner,
+  reviewLensRunner,
+  reviewWeightRunner,
+} from "@t3tools/contracts";
 
 import {
   NO_HEADER,
@@ -86,6 +91,12 @@ export interface LensStartPost extends LensPost {
    * review_rounds); any other override covers an entry's read but clears nothing. Absent: no person's override.
    */
   readonly author?: string;
+  /**
+   * An override whose author has no lens author association (lens.Review.counts false): the gate reads it only as an
+   * override. Absent: the gate also reads it as a lens post (lens.Review.scan_posts), so an override prefix that
+   * reads as a lens header (`lens: override`) makes it a lens entry too, as there.
+   */
+  readonly overrideOnly?: boolean;
 }
 
 /** One pull request as the caller read it from GitHub, its head first. */
@@ -243,7 +254,20 @@ export function gateReads(
   return reads;
 }
 
-const isOverride = (post: LensStartPost) => post.override !== undefined;
+/** A post the gate does not scan as a lens post: an override by an author with no lens association. */
+export const isOverride = (post: LensStartPost): boolean => post.overrideOnly === true;
+
+/**
+ * An override the gate counts (lens.Review.override_sha): a full sha, never edited, not hidden, its flags read. The
+ * caller sets `override` only on such posts; this holds for any other caller too, so an edited or hidden one never
+ * covers a read or clears a finding.
+ */
+export const trustedOverride = (post: LensStartPost): boolean =>
+  post.override !== undefined &&
+  SHA.test(post.override) &&
+  !post.edited &&
+  !post.hidden &&
+  post.unread !== true;
 
 /** The newest override with a full sha (lens_reads: max over [when, index]), and its post; null: none. */
 function newestOverride(
@@ -252,9 +276,9 @@ function newestOverride(
 ): { at: PostAt; sha: string } | null {
   let newest: { at: PostAt; sha: string } | null = null;
   posts.forEach((post, i) => {
-    if (post.override === undefined || !SHA.test(post.override) || !only(post)) return;
+    if (!trustedOverride(post) || !only(post)) return;
     const at: PostAt = [post.when, i];
-    if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override };
+    if (newest === null || !olderThan(at, newest.at)) newest = { at, sha: post.override! };
   });
   return newest;
 }
@@ -278,6 +302,23 @@ export function gateReadsPass(
   return sha !== null && sha !== undefined && (sha === head || sameChange(sha));
 }
 
+/**
+ * The override is a person's: its author is a login in `review.override_authors` (case-insensitive). An override with
+ * no author, or a blank entry in the list, is never one, so a list holding "" cannot make every override a person's.
+ */
+export function isPersonsOverride(review: ReviewBlock, post: LensStartPost): boolean {
+  return (review.override_authors ?? []).some((login) => sameLogin(post.author, login));
+}
+
+/**
+ * Two GitHub logins are one, as the gate compares them (head_check.review_rounds: lower-case, nothing trimmed). A
+ * missing or blank login is never one, so a blank entry cannot match an override with no author.
+ */
+export function sameLogin(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined || a.trim() === "" || b.trim() === "") return false;
+  return a.toLowerCase() === b.toLowerCase();
+}
+
 /** What the gate says of a lens whose newest entry fails it until that lens posts again. */
 const UNREAD_SAID = "reads nothing (only an override that is no person's covers it)";
 const NO_SECTION_SAID = "has a newest report with no findings section";
@@ -295,13 +336,11 @@ export function postAgainKeys(
   sameChange: (read: string) => boolean = () => false,
   overridePrefix?: string,
 ): Map<string, string> {
-  const people = new Set((review.override_authors ?? []).map((a) => a.toLowerCase()));
   const newest = newestOverride(posts);
   const person = newestOverride(
     posts,
     (post) =>
-      people.has((post.author ?? "").toLowerCase()) &&
-      (post.override === head || sameChange(post.override!)),
+      isPersonsOverride(review, post) && (post.override === head || sameChange(post.override!)),
   );
   const again = new Map<string, string>();
   for (const [key, { at, sha, body }] of lensEntries(posts, overridePrefix, isOverride).entries) {
@@ -330,6 +369,8 @@ type PullNeed =
   | { readonly refused: string }
   | {
       readonly read: LensStartRead;
+      /** The change's weight (the plan's): its lenses' runner when `weightRunners` names it. */
+      readonly weight: ReviewPlan["weight"];
       readonly need: ReadonlyArray<KnownLens & { readonly key: string }>;
       readonly done: ReadonlyArray<string>;
       /** Each lens key's earlier reads, oldest first, each sha once. */
@@ -410,7 +451,8 @@ function readPull(
   );
   const rounds = startRounds(block, history, head, pull.changeOf);
   // The lenses this base can start, by key: the config's, then the input's names (built-in prompt).
-  const approachKey = lensKey(block.rounds.approach_lens);
+  const approachLens = block.rounds.approach_lens;
+  const approachKey = approachLens === undefined ? null : lensKey(approachLens);
   const known = new Map<string, KnownLens>();
   for (const [name, { prompt }] of Object.entries(block.lenses)) {
     const key = lensKey(name);
@@ -471,7 +513,16 @@ function readPull(
           : ""),
     };
   }
-  if (rounds.approach) add(block.rounds.approach_lens);
+  if (rounds.approach) {
+    if (approachLens === undefined) {
+      return {
+        refused:
+          `the \`review\` block at ${pull.base} has rounds.approach_at ${block.rounds.approach_at}, but it ` +
+          "names no approach lens (rounds.approach_lens): no lens is started rather than too few",
+      };
+    }
+    add(approachLens);
+  }
   const sameChange = pull.sameChange ?? (() => false);
   // In enforce, with findings judged, the gate fails these until that lens posts again.
   const again =
@@ -485,6 +536,7 @@ function readPull(
     if (!enforce && gateReadsPass(reads, named.keys(), head, sameChange)) {
       return {
         read: { number: pull.number, head, round: rounds.round },
+        weight: plan.weight,
         need: [],
         done: [...named.values()],
         earlier: new Map(),
@@ -582,6 +634,7 @@ function readPull(
   }
   return {
     read: { number: pull.number, head, round: rounds.round },
+    weight: plan.weight,
     need,
     done,
     earlier,
@@ -637,10 +690,21 @@ export function lensRequestId(
   return id.length <= REQUEST_ID_MAX ? id : `lens/${digest(id, 64)}`;
 }
 
-/** Who runs a lens: its own runner by key; else the approach lens's role runner for the config's approach lens. */
-function lensRunner(rules: OnRules, key: string, approach: boolean): ReviewRunner {
+/**
+ * Who runs a lens: its own runner by key; else the approach lens's role runner for the config's approach lens; else
+ * its change's weight's runner (a critical change's lenses never fall back to `runner`); else `runner`.
+ */
+function lensRunner(
+  rules: OnRules,
+  key: string,
+  approach: boolean,
+  weight: ReviewPlan["weight"],
+): ReviewRunner {
   if (Object.hasOwn(rules.lensRunners, key)) return reviewLensRunner(rules, key);
-  return approach ? reviewLensRunner(rules, APPROACH_RUNNER) : rules.runner;
+  if (approach && Object.hasOwn(rules.lensRunners, APPROACH_RUNNER)) {
+    return reviewLensRunner(rules, APPROACH_RUNNER);
+  }
+  return reviewWeightRunner(rules, weight);
 }
 
 /** The prompt the server gives one lens child; the agent never builds it. */
@@ -803,7 +867,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
         continue;
       }
       const text = prompts(lens)[lens.prompt]!;
-      const runner = lensRunner(rules, lens.key, lens.approach);
+      const runner = lensRunner(rules, lens.key, lens.approach, got.weight);
       const id = JSON.stringify([lens.key, lens.name, text, runner]);
       const group = groups.get(id) ?? { key: lens.key, lens, text, runner, reads: [] };
       group.reads.push({
