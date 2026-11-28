@@ -8,7 +8,11 @@ import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
-import { draftThreadModelSelections, noEffortWarning } from "./noEffortWarning.logic";
+import {
+  draftThreadModelSelections,
+  nextTurnSelections,
+  noEffortWarning,
+} from "./noEffortWarning.logic";
 
 const CODEX = ProviderInstanceId.make("codex");
 const CLAUDE = ProviderInstanceId.make("claudeAgent");
@@ -132,6 +136,46 @@ describe("noEffortWarning", () => {
         providers: [codex, claude],
       }),
     ).toEqual({ modelName: "Claude Opus 5.5" });
+  });
+});
+
+describe("nextTurnSelections", () => {
+  const opus = { instanceId: CLAUDE, model: "claude-opus-5-5" };
+  const warns = (selections: ReturnType<typeof nextTurnSelections>) =>
+    noEffortWarning({ mode: "advise", selections, providers: [codex, claude] });
+
+  it("sends the effort the composer picked after the fan-out was made: the banner clears", () => {
+    // The fan-out was made while GPT-5.4 named no effort; the composer has since picked one.
+    const selections = nextTurnSelections({
+      selection: withEffort,
+      fanout: [bare, { ...opus, options: [{ id: "effort", value: "high" }] }],
+      draft: true,
+    });
+    expect(selections).toEqual([
+      withEffort,
+      { ...opus, options: [{ id: "effort", value: "high" }] },
+    ]);
+    expect(warns(selections)).toBeNull();
+  });
+
+  it("sends Claude's no-effort choice picked after the fan-out was made: the banner shows", () => {
+    // The fan-out was made with Claude at high; the composer has since switched it to `default`.
+    const noEffort = { ...opus, options: [{ id: "effort", value: "default" }] };
+    const selections = nextTurnSelections({
+      selection: noEffort,
+      fanout: [withEffort, { ...opus, options: [{ id: "effort", value: "high" }] }],
+      draft: true,
+    });
+    expect(selections).toEqual([withEffort, noEffort]);
+    expect(warns(selections)).toEqual({ modelName: "Claude Opus 5.5" });
+  });
+
+  it("reads the fan-out only on a draft, as the send does", () => {
+    // A thread on the server sends the composer's selection alone, whatever fan-out is stored.
+    const selections = nextTurnSelections({ selection: withEffort, fanout: [opus], draft: false });
+    expect(selections).toEqual([withEffort]);
+    expect(warns(selections)).toBeNull();
+    expect(nextTurnSelections({ selection: bare, fanout: null, draft: true })).toEqual([bare]);
   });
 });
 

@@ -1,4 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
 import { createModelCapabilities } from "@t3tools/shared/model";
@@ -10,8 +11,10 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; importing it here keeps
 // that out of the test's timeout.
 import "~/components/ChatView";
+import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   CODEX_PROVIDER,
   ENVIRONMENT_ID,
@@ -55,32 +58,33 @@ vi.mock(import("~/hooks/useSettings"), async (original) => {
   };
 });
 
+const provider = {
+  ...CODEX_PROVIDER,
+  models: [
+    {
+      slug: "gpt-5.4",
+      name: "GPT-5.4",
+      isCustom: false,
+      capabilities: createModelCapabilities({
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning",
+            type: "select",
+            currentValue: "medium",
+            options: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+      }),
+    },
+  ],
+};
+
 it("warns while the next turn names no effort, until one is picked", async () => {
-  const provider = {
-    ...CODEX_PROVIDER,
-    models: [
-      {
-        slug: "gpt-5.4",
-        name: "GPT-5.4",
-        isCustom: false,
-        capabilities: createModelCapabilities({
-          optionDescriptors: [
-            {
-              id: "reasoningEffort",
-              label: "Reasoning",
-              type: "select",
-              currentValue: "medium",
-              options: [
-                { id: "low", label: "Low" },
-                { id: "medium", label: "Medium" },
-                { id: "high", label: "High" },
-              ],
-            },
-          ],
-        }),
-      },
-    ],
-  };
   const thread = {
     ...threadWithHistory("thread-no-effort", 1),
     modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
@@ -110,4 +114,42 @@ it("warns while the next turn names no effort, until one is picked", async () =>
   await page.getByRole("button", { name: /^GPT-5\.4\b/ }).click();
   await page.getByRole("radio", { name: "High" }).click();
   await expect.element(banner).not.toBeInTheDocument();
+});
+
+it("reads a stored fan-out only on a draft, as the send does", async () => {
+  // The thread names an effort; a fan-out stored under its key names none for the same model.
+  const thread = {
+    ...threadWithHistory("thread-with-effort", 1),
+    modelSelection: {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    },
+  };
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    providers: [provider],
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const fanoutAtom = draftFanoutSelectionsAtom(
+    scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, thread.id)),
+  );
+  appAtomRegistry.set(fanoutAtom, [
+    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+  ]);
+  using _resetFanout = { [Symbol.dispose]: () => appAtomRegistry.set(fanoutAtom, null) };
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText("Answer 0 for thread-with-effort.")).toBeVisible();
+
+  // The trigger shows the thread's effort, so the composer's selection has loaded; a server
+  // thread sends that selection alone, so no banner reads the stored fan-out.
+  await expect.element(page.getByRole("button", { name: /^GPT-5\.4\b.*High/ })).toBeVisible();
+  await expect.element(page.getByText("No effort set")).not.toBeInTheDocument();
 });
