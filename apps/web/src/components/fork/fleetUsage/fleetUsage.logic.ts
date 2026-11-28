@@ -97,7 +97,7 @@ const accountView = (account: ForkFleetUsageAccount, now: number): FleetAccountV
  * clock), and past the stale limit an account is unknown, as on the server. So an answer kept after
  * the server stopped answering never shows old numbers as current.
  */
-export function agedFleetUsage(
+function agedFleetUsage(
   received: ReceivedFleetUsage | null,
   now: number,
 ): ForkFleetUsageAnswer | null {
