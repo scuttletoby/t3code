@@ -353,7 +353,11 @@ written out in full. The message says when no effort is set.
 ## Limits
 
 - Timers, waits and the settle live in memory. After a server restart, the next turn end, or a late update of
-  an older run, decides again, with a fresh settle. A crash between the send and the cancel leaves a queued handoff
+  an older run, decides again, with a fresh settle. At start the service sets the idle timer again for each
+  active thread with handoff on whose last turn completed less than an hour before (no prompt cache lasts
+  longer): as the idle timer, not as a turn end, so it sleeps to the window, hands off at a quiet thread
+  while the cache is warm, and skips a cold one. A size backstop's handoff, or a wait on a busy thread, that
+  a restart cut short waits for the next turn end. A thread with a loop by then (a turn end, a press) keeps it. A crash between the send and the cancel leaves a queued handoff
   queued; it runs after the newer run.
 - A press of Hand off now lives in memory too: a restart before its settle ends forgets it, and
   the person presses again.
