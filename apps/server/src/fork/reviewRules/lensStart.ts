@@ -472,7 +472,16 @@ function readPull(
           : ""),
     };
   }
-  if (rounds.approach && approachLens !== undefined) add(approachLens);
+  if (rounds.approach) {
+    if (approachLens === undefined) {
+      return {
+        refused:
+          `the \`review\` block at ${pull.base} has rounds.approach_at ${block.rounds.approach_at}, but it ` +
+          "names no approach lens (rounds.approach_lens): no lens is started rather than too few",
+      };
+    }
+    add(approachLens);
+  }
   const sameChange = pull.sameChange ?? (() => false);
   // In enforce, with findings judged, the gate fails these until that lens posts again.
   const again =

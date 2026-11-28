@@ -4,7 +4,7 @@
  */
 import { lensKey } from "./lensComment.ts";
 import { fold, readFindings, type FindingKind } from "./findings.ts";
-import type { ReviewBlock, ReviewPlan } from "./plan.ts";
+import { ReviewPlanError, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { byCodePoint, digitValue, repr, split, stripChars } from "./pyText.ts";
 
 const ROUND_RE = /^r(\p{Nd}{1,9})$/u;
@@ -132,11 +132,25 @@ export function judgeRounds(
   };
 }
 
+/**
+ * The approach lens of a round that requires it. A block whose approach_at is a number but that names no lens (one
+ * the type does not allow, from an older reader or a cast) throws ReviewPlanError: never read as no approach lens.
+ */
+export function approachLensOf(review: ReviewBlock): string {
+  const { approach_at: at, approach_lens: name } = review.rounds;
+  if (typeof name !== "string") {
+    throw new ReviewPlanError({
+      reason: `rounds.approach_at is ${at}, but the config names no approach lens (rounds.approach_lens)`,
+    });
+  }
+  return name;
+}
+
 /** One line for the check summary. */
 export function roundsText(review: ReviewBlock, rounds: Rounds): string {
   let said = `round ${rounds.round} of ${review.rounds.max}`;
   if (rounds.approach) {
-    said += `, approach lens ${review.rounds.approach_lens} required from round ${review.rounds.approach_at}`;
+    said += `, approach lens ${approachLensOf(review)} required from round ${review.rounds.approach_at}`;
   }
   if (!review.findings) said += "; findings are not judged (findings: false)";
   return (
@@ -154,7 +168,6 @@ export function requiredLenses(
   const required = new Map<string, string>();
   const add = (name: string) => required.has(lensKey(name)) || required.set(lensKey(name), name);
   plan.lenses.forEach(add);
-  if (rounds.approach && review.rounds.approach_lens !== undefined)
-    add(review.rounds.approach_lens);
+  if (rounds.approach) add(approachLensOf(review));
   return required;
 }

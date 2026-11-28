@@ -1615,3 +1615,14 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
     assert.notStrictEqual(lensRequestId(REPO, "\ud800", many), lensRequestId(REPO, "�", many));
   });
 });
+
+describe("lens_start: a round that requires the approach lens but names none", () => {
+  it("is refused, never read as no approach lens", () => {
+    // The type says a number has its lens; a block from elsewhere (an older reader, a cast) may not.
+    const bad = { ...basic, rounds: { approach_at: 1, max: 4 } } as unknown as ReviewBlock;
+    const plan = planLensStart(input({ review: bad }));
+    assert.deepStrictEqual(lensesOf(plan), []);
+    assert.lengthOf(plan.refused, 1);
+    assert.include(plan.refused[0]!.reason, "names no approach lens");
+  });
+});

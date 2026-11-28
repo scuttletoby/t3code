@@ -421,6 +421,24 @@ describe("the T3 side's own edges", () => {
     assert.throws(() => planReview(noCatchAll, [], V.config_path), ReviewPlanError);
   });
 
+  it("a round that requires the approach lens but names none is refused, never read as no lens", () => {
+    const bad = { ...basic, rounds: { approach_at: 2, max: 2 } } as unknown as ReviewBlock;
+    const plan = planReview(bad, [["M", "src/x.ts"]], V.config_path);
+    const rounds = judgeRounds(
+      bad,
+      [
+        ["code", "a"],
+        ["code r2", "b"],
+      ],
+      {
+        code: [REPORT, `${HEAD}blocker: none\nmajor: none`],
+      },
+    );
+    assert.isTrue(rounds.approach);
+    assert.throws(() => requiredLenses(bad, plan, rounds), ReviewPlanError);
+    assert.throws(() => roundsText(bad, rounds), ReviewPlanError);
+  });
+
   it("adds the approach lens by key, once", () => {
     const review: ReviewBlock = { ...basic, override_authors: [] };
     const plan = planReview(review, [["M", "src/x.ts"]], V.config_path);
