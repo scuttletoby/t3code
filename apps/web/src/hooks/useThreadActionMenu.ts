@@ -54,6 +54,7 @@ import {
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
+import * as ForkRoles from "../components/fork/calmSidebar/threadRoleMenu"; // Fork (calm sidebar)
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
@@ -162,6 +163,7 @@ export function useThreadActionMenu(input: {
       canContinueElsewhere:
         threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
       canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+      forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)
     });
     const run = async (action: ThreadActionMenuId) => {
       const api = readLocalApi();
@@ -178,6 +180,7 @@ export function useThreadActionMenu(input: {
         );
         return;
       }
+      if (ForkRoles.runIfThreadRoleMenuAction(threadRef, action)) return; // Fork (calm sidebar)
       if (action.startsWith("snooze:")) {
         const preset =
           action === "snooze:custom"
