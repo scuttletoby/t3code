@@ -526,17 +526,12 @@
         "import { useForkHandoffWaitingItems } from \"./fork/handoff/useForkHandoffWaitingItems\"; // Fork (HO5)",
         "const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)",
         "...forkHandoffWaitingItems, // Fork (HO5)",
-        "...forkHandoffWaitingItems, // Fork (HO5)"
-      ],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
-          "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
-          "...forkPromptMirrorItems, // Fork (prompt mirror)",
-          "...forkPromptMirrorItems, // Fork (prompt mirror)"
-        ]
-      }
+        "...forkHandoffWaitingItems, // Fork (HO5)",
+        "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
+        "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
+        "...forkPromptMirrorItems, // Fork (prompt mirror)",
+        "...forkPromptMirrorItems, // Fork (prompt mirror)"
+      ]
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
       "why": "A handoff's first message shows the handoff divider in place of \"New session\" (handoff, HO5): a scope around upstream's fresh-session row tells that row which message it is (fork/handoff/handoffDivider.tsx). JSX children cannot end in a // comment, so a JSX comment line marks the two tags.",
@@ -777,6 +772,39 @@
         "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
         "<ForkWorkPanel {...props} density={density} />"
       ]
+    },
+    "apps/server/src/vcs/GitVcsDriverCore.ts": {
+      "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) writes index.t3-refresh and index.lock in the worktree's Git folder, which `git worktree remove` deletes: a refresh still running made the remove fail (\"failed to delete '.git/worktrees/<id>': Directory not empty\") and keep the worktree, so a cancelled launch kept its task folder (flaky ThreadLaunchService test \"cancels task folder setup with side chat\"). fork/worktreeIndexRefreshes.ts tracks each refresh by worktree path; removeWorktree stops it and waits before Git runs, and a new refresh at the same path stops the older one first. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Upstream has the same race; drop these lines if upstream fixes it.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
+          "const indexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: removals stop it first",
+          "yield* indexRefreshes.stop(worktreePath);",
+          "Effect.tap((fiber) => indexRefreshes.track(worktreePath, fiber)),",
+          "yield* indexRefreshes.stop(target);"
+        ]
+      }
+    },
+    "apps/web/src/components/CommandPaletteContent.tsx": {
+      "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
+      }
+    },
+    "apps/server/src/provider/AgentContextBudget.test.ts": {
+      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
+          "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
+        ]
+      }
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
