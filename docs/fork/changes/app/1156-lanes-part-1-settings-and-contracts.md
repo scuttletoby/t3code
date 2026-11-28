@@ -1,0 +1,5 @@
+- Change: Lanes, part 1: the settings and contracts. `lanes` (off) defines the lanes under a project's orchestrator, by name: the built-in `pr-queue` and `issues` exist without a word, and the settings add a lane, replace one or (`false`) remove a built-in one; each has what it does, the kinds of item it owns and its driver (`agent`). The orchestrator will only switch defined lanes on and off. A bad lane drops alone; a save is strict. Also the shapes later parts use (an item claim, a lane's note and escalation, the lane thread's generation) and a `lane` field in run records, not written yet. Nothing reads them yet.
+- Why: One orchestrator per project did everything; lanes split its work and its tokens.
+- Setting: `server.lanes`
+- Default: off
+- PR: [#1156](https://github.com/scuttletoby/t3code/issues/1156)
