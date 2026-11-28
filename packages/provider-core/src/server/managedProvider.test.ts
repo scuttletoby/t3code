@@ -348,8 +348,10 @@ describe("makeManagedServerProvider", () => {
           getSettings: Effect.succeed({ enabled: true }),
           streamSettings: Stream.empty,
           haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
-          // Like OpenCode: only an unhealthy instance is checked again on the interval.
+          // Like OpenCode: only an unhealthy instance is checked again on the interval, and a
+          // failed usage probe is recovered on its own.
           refreshOnInterval: (snapshot) => snapshot.status === "error",
+          recoverUsageOnInterval: true,
           initialSnapshot: () => Effect.succeed(initialSnapshot),
           checkProvider: Ref.get(probe),
           checkUsageLimits: Effect.undefined,
