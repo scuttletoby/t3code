@@ -2,10 +2,6 @@
  * Fork: a thread with a narrower MCP profile than `all` cannot start a thread that gets more
  * than its own profile, through upstream's real `t3_thread_launch` handler and access rules.
  */
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -22,8 +18,10 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
@@ -485,7 +483,9 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
     projectSettingsFolded: true,
     projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "tiny" } },
   } as unknown as Settings;
-  const freshBase = () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-assistant-marks-"));
+  const freshBase = Effect.flatMap(FileSystem.FileSystem, (fs) =>
+    fs.makeTempDirectory({ prefix: "t3-assistant-marks-" }),
+  );
   /** The state folder `ServerConfig.layerTest` makes under `baseDir`, and the marks file in it. */
   const stateOf = (baseDir: string) =>
     Effect.map(ServerConfig.ServerConfig, (config) => config.stateDir).pipe(
@@ -494,7 +494,28 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
       ),
     );
   const marksFile = (baseDir: string) =>
-    Effect.map(stateOf(baseDir), (dir) => NodePath.join(dir, ASSISTANT_THREAD_MARKS_FILE));
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      return path.join(yield* stateOf(baseDir), ASSISTANT_THREAD_MARKS_FILE);
+    });
+  const readText = (file: string) =>
+    Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(file));
+  const readJson = (file: string) => Effect.map(readText(file), (text) => JSON.parse(text));
+  /** Writes `text` to `file`, its folder made first. */
+  const writeText = (file: string, text: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+      yield* fs.writeFileString(file, text);
+    });
+  /** The id of the one thread a launch made; a launch with no id fails the test. */
+  const madeId = (launched: ReadonlyArray<{ readonly threadId?: ThreadId | undefined }>) => {
+    const threadId = launched[0]?.threadId;
+    return threadId === undefined
+      ? Effect.die("the launch made no thread with an id")
+      : Effect.succeed(threadId);
+  };
   /** A top-level thread's profile in `projectId`, read as its turn would read it. */
   const profileOf = (
     settings: Settings,
@@ -527,13 +548,13 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
 
   it.effect("a launch into a project on a narrower profile marks the new thread first", () =>
     Effect.gen(function* () {
-      const baseDir = freshBase();
+      const baseDir = yield* freshBase;
       const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
       expect(refusal(yield* launch({ projectId: NARROW_PROJECT, clientRequestId: "k1" }))).toBe(
         undefined,
       );
       expect(launched).toHaveLength(1);
-      const child = launched[0]!.threadId;
+      const child = yield* madeId(launched);
       // A root thread on "tiny", not named assistant: the rule comes from its mark.
       expect(yield* profileOf(AS_ASSISTANT, baseDir, child, NARROW_PROJECT)).toEqual({
         name: "tiny",
@@ -541,7 +562,7 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         ownerRule: true,
       });
       const file = yield* marksFile(baseDir);
-      expect(JSON.parse(NodeFS.readFileSync(file, "utf8"))).toEqual({
+      expect(yield* readJson(file)).toEqual({
         version: 1,
         threads: [child],
       });
@@ -549,32 +570,32 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
       expect(refusal(yield* launch({ projectId: NARROW_PROJECT, clientRequestId: "k1" }))).toBe(
         undefined,
       );
-      expect(JSON.parse(NodeFS.readFileSync(file, "utf8")).threads).toEqual([child]);
+      expect((yield* readJson(file)).threads).toEqual([child]);
       // The same project's thread that nothing marked has no rule.
       expect(
         yield* profileOf(AS_ASSISTANT, baseDir, ThreadId.make("thread:other"), NARROW_PROJECT),
       ).toEqual({ name: "tiny", lineage: false, ownerRule: undefined });
-    }),
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("a thread off the assistant's lineage marks nothing", () =>
     Effect.gen(function* () {
-      const baseDir = freshBase();
+      const baseDir = yield* freshBase;
       const settings = { ...AS_ASSISTANT, threadRoles: { assistant: null, orchestrators: {} } };
       const { launched, launch } = harness(settings as Settings, { baseDir });
       expect(refusal(yield* launch({ projectId: NARROW_PROJECT }))).toBeUndefined();
       expect(launched).toHaveLength(1);
-      expect(NodeFS.existsSync(yield* marksFile(baseDir))).toBe(false);
-    }),
+      const fs = yield* FileSystem.FileSystem;
+      expect(yield* fs.exists(yield* marksFile(baseDir))).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("a thread it started, on the owner's pick of all, marks its launch too", () =>
     Effect.gen(function* () {
-      const baseDir = freshBase();
+      const baseDir = yield* freshBase;
       const file = yield* marksFile(baseDir);
-      NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
       // Old state: the caller was marked as the assistant's, and the role has moved since.
-      NodeFS.writeFileSync(file, JSON.stringify({ version: 1, threads: [CALLER] }));
+      yield* writeText(file, JSON.stringify({ version: 1, threads: [CALLER] }));
       const settings = {
         ...AS_ASSISTANT,
         threadRoles: { assistant: "thread:new-assistant", orchestrators: {} },
@@ -582,10 +603,8 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
       } as unknown as Settings;
       const { launched, launch, forwarded, schedule, scheduled } = harness(settings, { baseDir });
       expect(refusal(yield* launch({ projectId: PROJECT }))).toBeUndefined();
-      const child = launched[0]!.threadId;
-      expect(JSON.parse(NodeFS.readFileSync(file, "utf8")).threads).toEqual(
-        [CALLER, child].toSorted(),
-      );
+      const child = yield* madeId(launched);
+      expect((yield* readJson(file)).threads).toEqual([CALLER, child].toSorted());
       expect(yield* profileOf(settings, baseDir, child, PROJECT)).toEqual({
         name: "all",
         lineage: true,
@@ -603,25 +622,24 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
       expect(scheduled).toHaveLength(0);
       // Bound to the caller (the default in its own project), its runs keep the caller's rule.
       expect(refusal(yield* schedule({}))).toContain("scheduled here");
-    }),
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("a list that cannot be read refuses the launch, never taken as empty", () =>
     Effect.gen(function* () {
-      const baseDir = freshBase();
+      const baseDir = yield* freshBase;
       const file = yield* marksFile(baseDir);
-      NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
       for (const broken of ["{not json", JSON.stringify({ version: 2, threads: [] })]) {
-        NodeFS.writeFileSync(file, broken);
+        yield* writeText(file, broken);
         const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
         expect(refusal(yield* launch({ projectId: NARROW_PROJECT }))).toContain(
           ASSISTANT_THREAD_MARKS_FILE,
         );
         expect(launched).toHaveLength(0);
         // Left as it was.
-        expect(NodeFS.readFileSync(file, "utf8")).toBe(broken);
+        expect(yield* readText(file)).toBe(broken);
       }
-    }),
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 

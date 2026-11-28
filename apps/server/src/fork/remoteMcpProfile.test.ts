@@ -3,10 +3,6 @@
  * sends a profile narrower than `all` only to a linked machine that says it applies one. Everything
  * around the delegation is faked, the linked machine too: no second machine is needed.
  */
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -30,7 +26,9 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -597,7 +595,9 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
   /** A base folder whose marks list the delegating thread as the assistant's. */
   const markedBase = () =>
     Effect.gen(function* () {
-      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-remote-marks-"));
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectory({ prefix: "t3-remote-marks-" });
       const stateDir = yield* Effect.map(
         ServerConfig.ServerConfig,
         (config) => config.stateDir,
@@ -606,13 +606,13 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
           ServerConfig.layerTest(process.cwd(), baseDir).pipe(Layer.provide(NodeServices.layer)),
         ),
       );
-      NodeFS.mkdirSync(stateDir, { recursive: true });
-      NodeFS.writeFileSync(
-        NodePath.join(stateDir, ASSISTANT_THREAD_MARKS_FILE),
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(stateDir, ASSISTANT_THREAD_MARKS_FILE),
         JSON.stringify({ version: 1, threads: [parentThreadId] }),
       );
       return baseDir;
-    });
+    }).pipe(Effect.provide(NodeServices.layer));
   const PICKED_ALL = {
     mcpThreadProfiles: { [parentThreadId]: "all" },
     threadRoles: { assistant: "thread:assistant", orchestrators: {} },
