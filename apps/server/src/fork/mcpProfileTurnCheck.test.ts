@@ -4,6 +4,7 @@
  * instance registry as server.ts wires it, over upstream's settings test service and a real
  * thread store (SQLite in memory), so each route a thread takes meets it at turn start.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -248,7 +249,10 @@ const withCheck = <A, E>(
         Layer.provideMerge(
           Layer.mergeAll(
             settingsLayer,
-            ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+            ProjectionStore.layer.pipe(
+              Layer.provide(NodeCrypto.layerDigest),
+              Layer.provideMerge(SqlitePersistence.layerMemory),
+            ),
             ManagedPolicy.layerTest(),
             Layer.fresh(ServerConfig.layerTest(process.cwd(), { prefix: "t3code-turn-check-" })),
           ).pipe(Layer.provideMerge(NodeServices.layer)),
