@@ -360,12 +360,19 @@ lens on `claude-fable-5-2` at `high`, the state question "What happens when this
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
 and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens); a field written out while `preset` is `off` does nothing. A fork update may change the
-preset's values; write the fields out to keep them fixed. Efforts an agent may not use are the model
-policy's, not this setting's.
+per lens, `weightRunners` per weight); a field written out while `preset` is `off` does nothing. A
+fork update may change the preset's values; write the fields out to keep them fixed. Efforts an
+agent may not use are the model policy's, not this setting's.
 
-Fields: `runner` and each `lensRunners` entry are `{driver, model, effort}` (a driver kind, not a
-provider instance), and a lens name is not a built-in object key such as `constructor`;
+Fields: `runner` and each `lensRunners` and `weightRunners` entry are `{driver, model, effort}` (a
+driver kind, not a provider instance), and a lens name is not a built-in object key such as
+`constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight the repo's
+config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A lens runs
+on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its change's
+`weightRunners` entry, else `runner`; the preset sets no weight runner, so without the field every
+lens keeps `runner`. To run normal changes at `medium` and every lens of a critical change at
+`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`. An
+unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
 `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
 rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
 `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
