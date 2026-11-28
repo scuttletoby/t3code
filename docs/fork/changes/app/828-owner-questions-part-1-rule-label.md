@@ -2,4 +2,4 @@
 - Why: Owner questions spread over several repositories, in one place inside T3.
 - Setting: `client.ownerQuestionsPage`
 - Default: on (owner decision)
-- PR: [#828](https://github.com/scuttletoby/t3code/issues/828), [#976](https://github.com/scuttletoby/t3code/pull/976), [#1121](https://github.com/scuttletoby/t3code/pull/1121)
+- PR: [#828](https://github.com/scuttletoby/t3code/issues/828), [#976](https://github.com/scuttletoby/t3code/pull/976), [#1121](https://github.com/scuttletoby/t3code/pull/1121), [#1227](https://github.com/scuttletoby/t3code/pull/1227)
