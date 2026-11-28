@@ -1511,8 +1511,8 @@ reads as off, and a bad `graceSeconds` as 60; a save with a bad value is refused
 Lanes under a project's orchestrator
 ([#1156](https://github.com/scuttletoby/t3code/issues/1156)): the orchestrator stays the one thread
 the person talks to, and each lane (a long-lived child thread) owns one kind of work, such as the
-pull request queue, with its own workers. Settings only so far: nothing reads them yet, and no lane
-runs.
+pull request queue, with its own workers. So far: the settings, and the lane store below. No tool
+starts a lane yet (part 3), so no lane runs.
 
 - `enabled` (off): no lane can be switched on, whatever is defined.
 - `definitions`: changes to the lanes that exist. The built-in lanes `pr-queue` (owns `pr`) and
@@ -1534,6 +1534,36 @@ lane no longer defined keeps the name; whatever acts on it treats the lane as un
 An item a lane claims is written `pr:<owner>/<repo>#<n>` or `issue:<owner>/<repo>#<n>`, owner and
 repository in lower case (GitHub ignores case, so one item has one reference); `.` and `..` are
 never an owner or repository.
+
+**The lane store** (part 2) keeps each project's lanes in `<stateDir>/lanes/<projectId>.json`,
+written whole and atomically after each change, one change at a time, so it survives a restart:
+
+- **Registry:** each lane that ran, `running` or `stopped`, and the thread that acts for it now
+  with its **generation**. A start or a replacement (a new thread for a lane whose thread died or
+  was switched out) takes the next generation; a number is never used twice, so a replaced thread
+  can no longer act for the lane: its steps are refused. Repeating a start or a replacement that
+  already happened changes nothing, so a step half-done can be run again.
+- **Claims:** one owner per item (`pr:owner/repo#12`, `issue:owner/repo#3`; owner and repository
+  in any case are one item, kept lower-case), and only an item of a kind the lane `owns`. A second
+  lane's claim is refused while the first lane runs. The claims of a lane whose thread died stay
+  its own and move to its next thread. A claim of a lane stopped, no longer defined, or no longer
+  owning that kind of item is stale: the next claim on the item takes it. Stopping a lane releases
+  its claims.
+- **Outbox:** escalations for the main orchestrator, kept until delivered and keyed by lane and
+  trimmed id: the same lane's id twice is kept once while it waits (once delivered, the id is free
+  again), and at 200 waiting a new one is refused (never dropped).
+- **Notes:** short reports for the board; each lane keeps its last 50.
+
+While `enabled` is off every step is refused and no lane file is read or written: claims on disk
+wait unchanged until lanes are on again. A lane file that exists but cannot be read (not JSON,
+another version, a broken entry) counts as unknown, not empty: every step for that project is
+refused and the file is kept until it reads again. A file that cannot be written (disk,
+permissions) refuses the step as `store-unwritable` and changes nothing. No step writes a file a
+later read would refuse: text that could not be read back (empty, over 2000 characters, an item
+that is not one) is refused, and every new state is checked before it is written. Lane and item
+names are looked up as the file's own keys only, so a name like `constructor` finds nothing. Run
+records name the lane a run worked for (a lane's thread, or one of its workers) in `lane`; for a
+stopped lane, only runs that ended by its stop.
 
 ```json
 {
@@ -1721,6 +1751,9 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   reason, the slot gate's first; the counts stay. With `agentSlots` off it is `true`, with a
   reason and no counts: the machine sets no limit and does not count its agents. With no
   `factsCommand` set, only the slots decide.
+- `usage` (fork issue 1146): this machine's provider accounts for the fleet's Usage tab, below.
+  Left out on a server without a provider registry or usage hubs. Placement never reads it: a
+  `usage` it cannot decode never refuses a machine.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a
@@ -1754,6 +1787,42 @@ rule passes, ranked last; a linked machine without them is not. Its weight still
 or an unknown word keeps it out), and so does upstream's 5 % free-memory limit when memory was
 measured. With agent slots on, its gate checks again at launch; with them off, nothing checks,
 as in upstream's own launch on this machine.
+
+## Usage across linked machines
+
+Fork issue 1146. While the server the app is connected to has a linked machine (Linked
+environments in Settings → Labs, and at least one link), the Usage tab's limits start with
+**Across linked machines**: every provider account of that server and of every linked machine,
+once each. Without a linked machine nothing is added and the tab is upstream's.
+
+- **Read where they live.** Each machine reports its own accounts in its `t3_environment_read`
+  answer (`usage`, above): its providers with limits (as its own Limits show them) and the
+  accounts of its usage hubs. The server the app is connected to asks each linked machine for that
+  read over the existing link, the read placement makes: no new tool, credential or token. Sources
+  are one list in `apps/server/src/fork/fleetUsage/usageSnapshot.ts`; a new kind of usage (such as
+  the Antigravity usage command) joins it as one more entry.
+- **Once each, without the id.** An account is matched across machines by a hash of its stable id
+  (the provider's e-mail or credential fingerprint, with the workspace, as upstream's Limits key
+  it); no e-mail, fingerprint or instance id leaves the machine. It is named as the provider shows
+  it (the instance's name and the plan). A machine that reports the login without its workspace
+  (Codex reads it only with its limits) counts as the same account when that login has one known
+  workspace, as upstream's Limits match it; with two it is shown per machine (also from a machine
+  on an older version, which sends no hash without the workspace). An account with no
+  stable id is shown per machine, never merged. The hash is not salted (every machine must compute the same one), so it hides the id
+  from a casual reader, not from someone who already guesses the e-mail.
+- **Fresh or unknown.** The shown reading is the freshest one from a machine that answered now; its
+  age counts on that machine's own clock, so machines with different clocks are not mixed. A
+  reading older than 30 minutes, an account the provider gives no limits for, and an account only
+  on a machine that did not answer are grey "unknown" with why, never 0 or 100. A machine that
+  does not answer within 10 seconds, or whose version does not report usage, is unknown with why;
+  its accounts from its last answer stay listed, unknown. When the server the app is connected to
+  stops answering, the tab keeps its last answer but ages it on the app's own clock, which ticks
+  every minute: past 30 minutes an account is unknown, never its old numbers, and from a missed
+  refresh on the machine lines say how long they have not been refreshed. A machine relinked while a round runs is
+  unknown until the next round (at most a minute).
+- **Cost.** Nothing runs while nobody looks. One round asks every linked machine at once and serves
+  every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the
+  last answers live in memory until the server stops.
 
 ## Install the fork today
 
