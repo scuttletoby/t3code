@@ -23,6 +23,7 @@ import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
+import { ForkWorkPanel } from "../fork/workPanel/ForkWorkPanel"; // Fork (work panel)
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
 import { ThreadServersPanel } from "./ThreadServersPanel";
 import {
@@ -361,6 +362,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           <>
             <div className="group/details-items">
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
+              <ForkWorkPanel {...props} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled.
                   `:not(:empty)` instead of `>*` makes WebKit restyle the page for each added icon. */}
