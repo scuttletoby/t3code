@@ -47,10 +47,20 @@ function post(lens: string, sha: string, rest = CLEAN, over: Partial<LensStartPo
     edited: false,
     hidden: false,
     where: URL_OF(id),
-    when: `2026-11-28T10:00:${String(id).padStart(2, "0")}Z`,
+    when: whenOf(id),
     ...over,
   } satisfies LensStartPost;
 }
+/** One second per post, in order (an ISO time, so its text sorts as the gate sorts it). */
+const whenOf = (id: number) => new Date(Date.UTC(2026, 10, 28, 10, 0, id)).toISOString();
+/** A comment of any body, posted after the ones before it. */
+function raw(body: string, over: Partial<LensStartPost> = {}): LensStartPost {
+  const id = next++;
+  return { body, edited: false, hidden: false, where: URL_OF(id), when: whenOf(id), ...over };
+}
+/** An override comment, posted after the ones before it (no author: no person's). */
+const overrideNow = (sha: string, author?: string): LensStartPost =>
+  raw(`${PREFIX} ${sha}: vouched`, { override: sha, ...(author === undefined ? {} : { author }) });
 const idOf = (p: LensStartPost) => p.where.slice(p.where.indexOf("#"));
 const quick = (sha: string, nit: string, rest = CLEAN, over: Partial<LensStartPost> = {}) =>
   post("quick-check", sha, `covered: the fix diff\nnit-only: ${nit}\n${rest}`, over);
@@ -461,6 +471,99 @@ describe("lens_arm refuses what it cannot arm", () => {
       /requires no lens/u,
     );
     refusedWith(arm({ base: { requiredLenses: ["???"] } }), "config");
+  });
+});
+
+describe("a quick check of this head that is not a bare yes holds the head (review r2)", () => {
+  const OWNER = { ...basic, override_authors: ["owner"] };
+  it("a clean newer lens round of the head releases it, with no override", () => {
+    const plan = arm({ posts: [post("code", B), quick(A, "no"), post("code", A)] });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
+  });
+
+  it("a person's override of the head newer than the hold releases it", () => {
+    const posts = [post("code", B), quick(A, "no"), overrideNow(A, "owner")];
+    assert.strictEqual(arm({ posts, base: { review: OWNER } }).kind, "arm");
+  });
+
+  it("T3's own override never releases it, older or newer than the hold, posted or planned", () => {
+    const older = [post("code", B), overrideNow(A, POSTER), quick(A, "no")];
+    refusedWith(arm({ posts: older }), "quickCheck", /nit-only: no/u);
+    const newer = [post("code", B), quick(A, "no"), overrideNow(A, POSTER)];
+    refusedWith(
+      arm({ posts: newer, base: { review: OWNER }, poster: "owner" }),
+      "quickCheck",
+      /nit-only: no/u,
+    );
+    refusedWith(
+      arm({ posts: [post("code", B), quick(A, "no")], why: "typo" }),
+      "quickCheck",
+      /nit-only: no/u,
+    );
+  });
+
+  it("a person's override older than the hold does not release it", () => {
+    const posts = [post("code", B), overrideNow(A, "owner"), quick(A, "no")];
+    refusedWith(arm({ posts, base: { review: OWNER } }), "quickCheck", /nit-only: no/u);
+  });
+
+  it("the hold is the quick check's own read: a report that says no is not its own clean round", () => {
+    refusedWith(
+      arm({ posts: [post("code", A, `nit-only: no\n${CLEAN}`)] }),
+      "quickCheck",
+      /nit-only: no/u,
+    );
+  });
+
+  it("whatever shape the quick check has: title line, fence, quote, no lens marker, edited, hidden, short sha", () => {
+    const body = (sha: string) =>
+      `lens: quick-check · reviewer: x · read at: ${sha}\nnit-only: no\n${CLEAN}`;
+    const shapes: LensStartPost[] = [
+      raw(`Quick check of the fix\n\n${body(A)}`),
+      raw(`\`\`\`text\n${body(A)}\n\`\`\``),
+      raw(
+        body(A)
+          .split("\n")
+          .map((l) => `> ${l}`)
+          .join("\n"),
+      ),
+      raw(`Quick check of ${A}\nnit-only: no\nblocker: none\nmajor: none`),
+      raw(body(A), { edited: true }),
+      raw(body(A), { hidden: true }),
+      raw(body(A.slice(0, 12))),
+    ];
+    for (const shape of shapes) {
+      for (const review of [basic, { ...basic, findings: false }]) {
+        const plan = arm({ posts: [post("code", B), shape], why: "typo fix", base: { review } });
+        refusedWith(plan, "quickCheck", /nit-only: no/u);
+      }
+    }
+  });
+
+  it("a quick check named `quick check` or `quickcheck` with no `nit-only:` line holds too", () => {
+    for (const name of ["quick check", "quickcheck", "Quick_Check"]) {
+      const q = post(name, A);
+      refusedWith(
+        arm({ posts: [post("code", B), q], why: "typo" }),
+        "quickCheck",
+        /no `nit-only:` line/u,
+      );
+      refusedWith(
+        arm({ posts: [post("code", B), q], why: q.where }),
+        "quickCheck",
+        /no `nit-only:` line/u,
+      );
+    }
+  });
+
+  it("per head: a later quick check of an older head does not hide this head's `no`", () => {
+    const posts = [post("code", B), quick(A, "no"), quick(B, "yes")];
+    refusedWith(arm({ posts, why: "typo" }), "quickCheck", /nit-only: no/u);
+  });
+
+  it("per head: a newer quick check of this head saying yes replaces its older no", () => {
+    const plan = arm({ posts: [post("code", B), quick(A, "no"), quick(A, "yes")], why: "typo" });
+    assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
   });
 });
 

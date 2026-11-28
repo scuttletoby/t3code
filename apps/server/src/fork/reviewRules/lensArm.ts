@@ -53,7 +53,7 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/u;
 /** The longest `why` an override may carry. */
 export const LENS_ARM_WHY_MAX = 500;
 /** The lens key of a quick check (fork-kit/review COMMENTS.md). */
-const QUICK_CHECK = "quick-check";
+const QUICK_CHECK = "quickcheck";
 /** A comment a `why` cites: the anchor of a GitHub comment, review or inline comment URL. */
 const CITED_RE = /#(issuecomment-\d+|pullrequestreview-\d+|discussion_r\d+)\b/giu;
 /** A `nit-only:` line, also spelled `nit only` or `nit_only`, read folded (review_judge.fold). */
@@ -201,6 +201,63 @@ export function nitOnlyValues(body: string): string[] {
     out.push(...line);
   }
   return out;
+}
+
+/** A lens name that reads as a quick check (`quick-check`, `quick check`, `quickcheck`, `Quick_Check r2`). */
+export const isQuickCheckName = (name: string): boolean =>
+  lensKey(name).replace(/[\s_-]+/gu, "") === QUICK_CHECK;
+
+/** A `lens:` line anywhere in a body, read folded: its name is the text before the first field. */
+const LENS_LINE_RE = /^lens\s*:\s*(.*?)(?:\s+[·|]\s+|\s+(?:reviewer|read\s+at)\s*:|$)/iu;
+/** A sha or its short form, as text (a run of 7 to 40 hex digits). */
+const HEX_RE = /(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])/gu;
+
+/** One comment that holds the head: where it is, and what its `nit-only:` line says (null: it has none). */
+export interface QuickCheckHold {
+  readonly index: number;
+  readonly at: PostAt;
+  readonly where: string;
+  readonly said: string | null;
+}
+
+/**
+ * The comments that hold `head`: per lens and per head, the newest comment of this head with a `nit-only:` value that
+ * is not a bare yes, or a quick check with no such line. Read in any shape the gate may not read as a report (a title
+ * line above the header, a fence, a quote, no lens marker, edited, hidden, a short sha): every line, folded. A comment
+ * that names no sha at all is taken as one of this head; one that names only other commits is not.
+ */
+export function quickCheckHolds(
+  posts: ReadonlyArray<LensStartPost>,
+  head: string,
+  sameChange: (read: string) => boolean = () => false,
+): QuickCheckHold[] {
+  const newest = new Map<string, { index: number; at: PostAt; said: string | null }>();
+  posts.forEach((post, index) => {
+    if (trustedOverride(post) || post.overrideOnly === true) return;
+    const lines = splitlines(post.body).flatMap((raw) =>
+      [false, true].map((narrow) => normLine(fold(raw), narrow)),
+    );
+    const values = [
+      ...new Set(lines.flatMap((line) => NIT_ONLY_RE.exec(line)?.[1]?.trim().toLowerCase() ?? [])),
+    ];
+    const name = lines.map((line) => LENS_LINE_RE.exec(line)?.[1]?.trim()).find((n) => n) ?? null;
+    const quick = name !== null && isQuickCheckName(name);
+    if (values.length === 0 && !quick) return;
+    const tokens = [...fold(post.body).toLowerCase().matchAll(HEX_RE)].map((m) => m[0]);
+    const here = tokens.some((t) =>
+      t.length === 40 ? t === head || sameChange(t) : head.startsWith(t),
+    );
+    if (!here && tokens.length > 0) return;
+    const group = name === null ? `post ${index}` : `lens ${lensKey(name)}`;
+    const at: PostAt = [post.when, index];
+    const was = newest.get(group);
+    if (was !== undefined && olderThan(at, was.at)) return;
+    const said = values.length === 0 ? null : (values.find((value) => !isYes(value)) ?? "yes");
+    newest.set(group, { index, at, said });
+  });
+  return [...newest.values()]
+    .filter((hold) => hold.said !== "yes")
+    .map((hold) => ({ ...hold, where: posts[hold.index]!.where }));
 }
 
 /** A `nit-only:` value that lets the head through: a bare `yes`, nothing after it (not `yes|no`, `yes, but`). */
@@ -452,8 +509,7 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       const post = pull.posts[index]!;
       const header = lensHeader(post.body);
       const quick =
-        (header !== null && lensKey(header[0]) === QUICK_CHECK) ||
-        nitOnlyValues(post.body).length > 0;
+        (header !== null && isQuickCheckName(header[0])) || nitOnlyValues(post.body).length > 0;
       if (!quick || post.override !== undefined) continue;
       const key = header === null ? null : lensKey(header[0]);
       const problem = quickCheckProblem(
@@ -464,23 +520,40 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       );
       if (problem !== null) return refuse("quickCheck", problem);
     }
-    // The newest report of every lens that reads this head: a `nit-only:` line other than yes (or a quick check
-    // with none) refuses, cited or not, so a `why` that does not name it cannot arm past it.
+    // A quick check of this head that is not a bare yes holds it, whatever its shape (quickCheckHolds). Only a
+    // person's override newer than the hold, or a clean read of the head that stands without the hold and without
+    // any override, releases it: never T3's own override, posted or planned.
     const sameChange = pull.sameChange ?? (() => false);
-    for (const [key, { at, sha, body }] of entries) {
-      if (sha === null || !SHA.test(sha) || (sha !== head && !sameChange(sha))) continue;
-      const said = nitOnlyValues(body);
-      const where = pull.posts[at[1]]!.where;
-      if (said.length === 0) {
-        if (key !== QUICK_CHECK) continue;
-        return refuse("quickCheck", `the quick check ${where} has no \`nit-only:\` line`);
-      }
-      const no = said.find((value) => !isYes(value));
-      if (no !== undefined) {
+    const people = (post: LensStartPost) =>
+      trustedOverride(post) &&
+      isPersonsOverride(block, post) &&
+      (post.override === head || sameChange(post.override!));
+    const holds = quickCheckHolds(pull.posts, head, sameChange).filter(
+      (hold) => !pull.posts.some((post, i) => people(post) && olderThan(hold.at, [post.when, i])),
+    );
+    if (holds.length > 0) {
+      // A person's override newer than a hold released it above; an older one, like any other override, does not.
+      const bare = pull.posts.filter((post) => !trustedOverride(post));
+      const held = new Set(holds.map((hold) => pull.posts[hold.index]));
+      const stands =
+        judge(block, plan, named, bare, pull, head, input.overridePrefix).passes &&
+        judge(
+          block,
+          plan,
+          named,
+          bare.filter((post) => !held.has(post)),
+          pull,
+          head,
+          input.overridePrefix,
+        ).passes;
+      if (!stands) {
+        const [hold] = holds;
         return refuse(
           "quickCheck",
-          `the newest ${key} report ${where} of this head says \`nit-only: ${no}\`, so the fix is not ` +
-            "nit-only: it goes to the next lens round, not to an override",
+          hold!.said === null
+            ? `the quick check ${hold!.where} of this head has no \`nit-only:\` line`
+            : `the newest report ${hold!.where} of this head says \`nit-only: ${hold!.said}\`, so the fix is not ` +
+                "nit-only: the head needs a clean lens round of its own or a person's override, not an override",
         );
       }
     }
