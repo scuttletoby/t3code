@@ -31,6 +31,8 @@ import {
   LensReportToolInput,
   LensReportToolResult,
 } from "../../../fork/reviewRules/lensReportTool.ts";
+import { RolePassToolInput, RolePassToolResult } from "../../../fork/threadRolePassTool.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -172,6 +174,29 @@ const LensReportTool = Tool.make("lens_report", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (calm sidebar CAL6, owner decision #140): a project's orchestrator passes its role on without
+// a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
+const RolePassTool = Tool.make("role_pass", {
+  description:
+    "Pass this thread's role as its project's orchestrator to another top-level thread of the project, such as the one replacing it. Only the thread holding the role can; this thread then holds none.",
+  parameters: RolePassToolInput,
+  success: RolePassToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ServerSettings.ServerSettingsService,
+  ],
+})
+  .annotate(Tool.Title, "Pass the orchestrator role")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // A repeat after a pass changes nothing.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -180,4 +205,5 @@ export const WaitsToolkit = Toolkit.make(
   PlaytestTool,
   LensStartTool,
   LensReportTool,
+  RolePassTool,
 );

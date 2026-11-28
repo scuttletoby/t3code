@@ -1491,7 +1491,22 @@ role row, no badge) until the thread is unarchived. **Settings → Fork → Calm
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
 sub-agent, or in another project), with Remove for each.
 
-Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
+Only the person can change it; agents cannot (the settings tool refuses it as person-only), with
+one exception the owner chose ([#140](https://github.com/scuttletoby/t3code/issues/140)):
+
+**Passing the orchestrator role on (`role_pass {threadId}`).** A project's orchestrator can pass its
+own role to another top-level thread of its project without a click, for example to the thread
+that replaces it. The T3 tool is in the `orchestration` group of MCP profiles. Only the thread the
+pointer names may call it, and only while the calm sidebar would read that pointer as its role (the
+thread is not archived, a sub-agent or a delegated task). The new thread must be a top-level, not
+archived thread of the same project and not the assistant. Afterwards the caller holds no role. The
+save changes only that project's entry, and it is compare-and-set: it is refused, with nothing
+written, unless the settings read inside the settings writer's lock still name the caller, so a
+person who moved the role a moment earlier keeps their pick. A repeat after a pass answers `already`.
+The assistant role cannot be passed: it also sets the assistant's tool limits, which a pass would
+lift from the old thread. Code: `apps/server/src/fork/threadRolePass.ts`.
+
+A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
 thread (not a sub-agent, a side chat or a task delegated from a linked machine) and, for an
 orchestrator, belongs to the project its entry names. Where the server cannot read threads, such a
