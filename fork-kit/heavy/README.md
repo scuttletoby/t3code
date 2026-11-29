@@ -685,8 +685,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice` (a "CI light" slice for small tooling steps; nested
   slices such as `.../ci.slice/ci-light.slice` too), with the same `inUseFromMb` / `budgetMb` rule: while it is
   busy every other caller keeps room for what it can still grow to. Not there (or its user manager is not): idle.
-  There but unreadable (no memory controller, a `memory.stat` that cannot be read): idle too, with a note (the
-  slice's own `MemoryMax` and earlyoom bound it, so it never holds every caller back). One that is, holds or is in
+  There but unreadable (no memory controller, a `memory.stat` that cannot be read, a read error): it fails closed
+  and holds its whole budget, with a note, as an unreadable hold outside `user.slice` does. One that is, holds or is in
   heavy's slice or T3's agent slices (`app.slice`, `app-t3code*`, a `t3code-*.scope`) holds nothing, with a note:
   those are counted in the ledger already.
 - **Cache:** `/run/user/<uid>/heavy-facts-v<version>-<hash>.json`, one file per kit version and settings (slice,

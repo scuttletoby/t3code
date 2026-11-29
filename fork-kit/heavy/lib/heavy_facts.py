@@ -820,8 +820,9 @@ def counted_already(cgroup, heavy_rel):
 def held_cgroups(host, holds, user, heavy_rel=None):
     """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) or a slice of a user
     manager (#949: a "CI light" slice) that is in use keeps its budget less what it uses, as a reservation, for every
-    user but its own (`users`). A user manager's slice that cannot be read, or that heavy or T3 counts already
-    (counted_already; heavy_rel: heavy's slice below each manager), holds nothing, with a note.
+    user but its own (`users`). One that is not there holds nothing; one that is there but cannot be read holds its
+    whole budget, with a note (fails closed, a user manager's slice too). A user manager's slice that heavy or T3
+    counts already (counted_already; heavy_rel: heavy's slice below each manager) holds nothing, with a note.
     ([reservation], notes)"""
     out, notes = [], []
     for h in holds:
@@ -830,8 +831,7 @@ def held_cgroups(host, holds, user, heavy_rel=None):
         folder = f'{rd.CGROUP}/{h["cgroup"]}'
         if not os.path.isdir(ROOT + folder):
             continue                                # not there: nothing runs in it
-        light = user_manager_slice(h['cgroup']) is not None
-        if light:
+        if user_manager_slice(h['cgroup']) is not None:
             why = counted_already(h['cgroup'], heavy_rel)
             if why:
                 notes.append(f'hold {h["label"]}: {why}')
@@ -839,26 +839,20 @@ def held_cgroups(host, holds, user, heavy_rel=None):
             try:
                 use = rd.read_piece_demand(host, 'v2', cg(folder))
             except OSError as e:
-                notes.append(f'hold {h["label"]}: it cannot be read ({e.strerror or e}): counted as idle')
+                notes.append(f'hold {h["label"]}: it cannot be read ({e.strerror or e}): holds its whole budget '
+                             f'{h["budgetMb"]} MB')
+                out.append({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0})
                 continue
         else:
             use = rd.read_piece_demand(host, 'v2', cg(folder))
         if use.get('gone'):
             if not os.path.isdir(ROOT + folder):
                 continue                            # ended between the two looks: nothing runs in it
-            if light:
-                # A user manager's slice is bounded by its own MemoryMax (and earlyoom): one that cannot be read
-                # never holds every caller back.
-                notes.append(f'hold {h["label"]}: no memory controller (no memory.stat): counted as idle')
-                continue
             # There, but no memory.stat: the memory controller is off for it (its parent's cgroup.subtree_control),
             # so its use and limit cannot be known: it holds its whole budgetMb.
             notes.append(f'hold {h["label"]}: no memory controller (no memory.stat): holds its whole budget '
                          f'{h["budgetMb"]} MB')
             out.append({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0})
-            continue
-        if use['demandMb'] is None and light:
-            notes.append(f'hold {h["label"]}: its memory.stat cannot be read: counted as idle')
             continue
         if use['demandMb'] is None:
             notes.append(f'hold {h["label"]}: its memory.stat cannot be read: holds its whole budget')

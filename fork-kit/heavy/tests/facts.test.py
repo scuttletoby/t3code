@@ -1124,7 +1124,7 @@ class Holds(Case):
         self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
         self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
 
-    def test_a_missing_or_unreadable_user_manager_slice_is_idle(self):
+    def test_a_missing_user_manager_slice_is_idle(self):
         self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
         code, d, held = self.held()                 # the slice is not there
         self.assertEqual((code, held), (0, {}), d['notes'])
@@ -1133,24 +1133,27 @@ class Holds(Case):
         os.unlink(self.m.cache)                     # other settings start "elevated" (#945): a first call here
         code, d, held = self.held()                 # its user manager is not there either
         self.assertEqual((code, held), (0, {}), d['notes'])
+
+    def test_an_unreadable_user_manager_slice_holds_its_whole_budget(self):
+        # fails closed, as an unreadable hold outside user.slice does: there, but its use cannot be known
         self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
-        os.unlink(self.m.cache)
         os.makedirs(f'{self.m.root}/sys/fs/cgroup/{self.LIGHT}')    # there, no memory.stat (no memory controller)
         code, d, held = self.held()
-        self.assertEqual((code, held), (0, {}), 'a user manager slice it cannot read is idle')
-        self.assertTrue(any(n.startswith('hold ci-light: no memory controller') and 'idle' in n
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-light: no memory controller') and 'whole budget 6144 MB' in n
                             for n in d['notes']), d['notes'])
         self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', 'anon 1')     # cut short: its use is not known
         code, d, held = self.held()
-        self.assertEqual((code, held), (0, {}))
-        self.assertTrue(any('memory.stat cannot be read' in n and 'idle' in n for n in d['notes']), d['notes'])
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any('memory.stat cannot be read' in n and 'whole budget' in n for n in d['notes']), d['notes'])
         self.light(500)
         hold = dict(label='ci-light', cgroup=self.LIGHT, inUseFromMb=64, budgetMb=6144, users=[])
         with mock.patch.object(hf, 'ROOT', self.m.root), \
                 mock.patch.object(hf.rd, 'read_piece_demand', side_effect=PermissionError(13, 'denied')):
             held, notes = hf.held_cgroups(hf.rd.RealHost(self.m.root), [hold], 'someone')
-        self.assertEqual(held, [], 'an unreadable slice never crashes the answer')
-        self.assertTrue(any('cannot be read' in n and 'idle' in n for n in notes), notes)
+        self.assertEqual([(r['name'], r['mb'], r['useMb']) for r in held], [('ci-light', 6144, 0)],
+                         'a read error never crashes the answer and holds the whole budget')
+        self.assertTrue(any('cannot be read' in n and 'whole budget 6144 MB' in n for n in notes), notes)
 
     def test_a_user_manager_slice_that_is_counted_already_is_not_held(self):
         # heavy's own slice and T3's agent slices are pieces of the ledger: holding them too would count them twice
