@@ -2322,6 +2322,206 @@ class AnyMachine(Base):
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertFalse(any('refused w1' in l for l in self.log_lines()))
 
+    def test_a_retry_from_a_left_over_marker_is_not_refused_for_its_length_with_a_new_preamble(self):
+        # A brief that fit on its first try, then a preamble added before the retry: the two together are over the
+        # limit, but the first start passed the check, and a refusal now would leave its task unrecorded.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'P' * 64 + '\n')}
+        for minutes in (1, 2):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)          # one task in T3, recorded
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertFalse(any('refused w1' in l for l in self.log_lines()))
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w2', machines=['north'])                       # a new start is still checked
+        self.brief('w2', 'x' * (sf.MAX_INLINE - 10))
+        self.run_filler()
+        self.assertTrue(any('refused w2 on north: brief' in l and 'is over 100000 characters' in l
+                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w2.json')))
+
+    def test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused(self):
+        self.write('notes.md', 'notes\n')                        # a file at the top of the home folder
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=9, maxWriters=9)
+        link = os.path.join(tempfile.mkdtemp(prefix='slot-filler-link-'), 'x.md')
+        self.addCleanup(shutil.rmtree, os.path.dirname(link), True)
+        os.symlink(self.rules, link)                              # outside the home folder, to a file in it
+        forms = {'w1': '$HOME/rules/lens-rules.md', 'w2': '${HOME}/rules/lens-rules.md', 'w3': '~/notes.md',
+                 'w4': '$HOME/notes.md', 'w5': link}
+        for iid, path in forms.items():
+            self.item(iid, machines=['north'])
+            self.brief(iid, f'Read {path}, then go.\n')
+        self.item('ok', machines=['north'])                       # not files here, or not this machine's: fine
+        self.brief('ok', f'Clone into $HOME/work/x, ~/nothing.md, ${{HOME}}/no/such.md, $HOMEX/rules/lens-rules.md, '
+                         'see https://example.com/a/b, run /usr/bin/env.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task ok'])
+        for iid, path in forms.items():
+            with self.subTest(iid=iid):
+                self.assertTrue(any(f'refused {iid} on north: brief' in l
+                                    and f'names files only this machine has ({path})' in l for l in self.log_lines()))
+
+    def lose_post_once(self):
+        """The next new POST is lost before it reaches the server (no answer: the marker stays, nothing started)."""
+        real, lost = self.w.api.start, []
+
+        def start(body):
+            if not body.get('lookupOnly') and not lost:
+                lost.append(body)
+                raise sf.ApiError('POST /api/fork/delegate: connection reset')
+            return real(body)
+        self.w.api.start = start
+        return lost
+
+    def server_limit(self):
+        """The real route: the 120,000-character prompt limit is checked while the body is decoded, before the
+        request id is looked up."""
+        real = self.w.api.start
+
+        def start(body):
+            if len(body['task']['task']) > 120_000:
+                self.w.api.starts.append(body)
+                return {'state': 'refused', 'code': 'bad_request', 'message': 'task: longer than 120000 characters'}
+            return real(body)
+        self.w.api.start = start
+
+    def inflight(self):
+        d = os.path.join(self.state, 'inflight')
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_a_retry_resends_the_prompt_its_first_try_checked(self):
+        # The code lens's repro: the first POST is lost, then the brief is edited to name a home file and to be over
+        # the limit (or the item is queued again with the same id and brief). The retry sends what was checked.
+        self.write('notes.md', 'notes\n')
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'short brief\n')
+        lost = self.lose_post_once()
+        self.run_filler()
+        self.assertEqual(self.inflight(), ['w1.json'])
+        self.brief('w1', 'Read ~/notes.md.\n' + 'x' * (sf.MAX_INLINE + 5000))
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'NEW RULES.\n')}
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()
+        sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
+        self.assertEqual(sent, [lost[0]['task']['task']])                  # the first try's text, unchanged
+        self.assertIn('short brief', sent[0])
+        self.assertNotIn('notes.md', sent[0])
+        self.assertNotIn('NEW RULES', sent[0])
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.inflight(), [])
+
+    def test_a_retry_is_never_bigger_than_its_first_try(self):
+        # The first try made the task and its answer was lost; then a 30k preamble is added and the brief grows.
+        # The retry resends the same text, so the server's 120,000 limit (checked before the id) never refuses it.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.server_limit()
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'P' * 30_000 + '\n')}
+        self.brief('w1', 'x' * (sf.MAX_INLINE * 2))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()
+        sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + 200)
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.inflight(), [])
+
+    def test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking(self):
+        # The server checks the body before it looks the request id up: the first try's task may exist.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.w.api.refuse_next = [('bad_request', 'task: Expected a string')]
+        self.cfg['machines']['local']['maxAgents'] = 3           # room here too: it is never started elsewhere
+        for minutes in (1, 2, 30):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len([b for b in self.w.api.starts if not b.get('lookupOnly')]), 2)   # asked once again
+        self.assertEqual(self.inflight(), ['w1.json'])
+        with open(os.path.join(self.state, 'inflight', 'w1.json')) as f:
+            self.assertEqual(json.load(f)['stopped']['code'], 'bad_request')
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertEqual(len([l for l in self.log_lines() if 'stopped asking for w1 on north' in l]), 1)
+        self.assertFalse(any('fix or remove the queue item' in l for l in self.log_lines()))
+
+    def test_an_old_marker_without_its_prompt_is_checked_as_a_new_start(self):
+        self.write('notes.md', 'notes\n')
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.lose_post_once()
+        self.run_filler()
+        mk = os.path.join(self.state, 'inflight', 'w1.json')
+        with open(mk) as f:
+            intent = json.load(f)
+        intent.pop('prompt', None)                                # as written before the prompt was kept
+        with open(mk, 'w') as f:
+            json.dump(intent, f)
+        self.brief('w1', 'Read ~/notes.md.\n')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('refused w1 on north: brief' in l and '(~/notes.md)' in l for l in self.log_lines()))
+        self.assertEqual(self.inflight(), ['w1.json'])           # kept: asked only there again
+        self.brief('w1', 'Fixed brief.\n')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual([b['requestId'] for b in self.w.api.starts], [intent['requestId']])
+        self.assertIn('Fixed brief.', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_quoted_home_paths_and_paths_with_spaces_are_server_files(self):
+        self.write('notes.md', 'notes\n')
+        self.write('my notes.md', 'notes\n')
+        self.write('my dir/more notes.md', 'notes\n')
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=9, maxWriters=9)
+        forms = {'q1': ('"$HOME"/notes.md', '$HOME/notes.md'),
+                 'q2': ("'${HOME}'/rules/lens-rules.md", '${HOME}/rules/lens-rules.md'),
+                 's1': ('$HOME/my notes.md', '$HOME/my notes.md'),
+                 's2': ('"~/my dir/more notes.md"', '~/my dir/more notes.md'),
+                 's3': (f'{self.tmp}/my notes.md', f'{self.tmp}/my notes.md')}
+        for iid, (written, _) in forms.items():
+            self.item(iid, machines=['north'])
+            self.brief(iid, f'Read {written}, then go.\n')
+        self.item('ok', machines=['north'])                       # no such files: fine
+        self.brief('ok', 'Clone into "$HOME"/work/x, read $HOME/my other notes.md and "$HOMEX"/notes.md.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task ok'])
+        for iid, (_, shown) in forms.items():
+            with self.subTest(iid=iid):
+                self.assertTrue(any(f'refused {iid} on north: brief' in l
+                                    and f'names files only this machine has ({shown})' in l
+                                    for l in self.log_lines()), self.log_lines())
+
+    def test_a_relative_server_only_path_is_refused_in_the_config(self):
+        for bad in (['srv'], ['./srv'], ['/srv', 'state/x'], ['$NO_SUCH_SLOT_FILLER_VAR/x']):
+            with self.subTest(bad=bad):
+                self.cfg['serverOnlyPaths'] = bad
+                with self.assertRaises(sf.ConfigError) as e:
+                    sf.load_config(self.cfg_file())
+                self.assertIn('is not an absolute path', str(e.exception))
+        self.cfg['serverOnlyPaths'] = ['/srv', '~', '$HOME/work', '~/.local/state']
+        sf.load_config(self.cfg_file())
+
     def idle_runs(self, n=3):
         for i in range(n):
             self.w.now = lambda m=i: NOW + datetime.timedelta(minutes=m)
@@ -2891,16 +3091,42 @@ MUTATIONS = {
     'no server-only file in an inlined brief': (
         "            if local:\n                raise BriefTooLong(", "            if False:\n                raise BriefTooLong(",
         'AnyMachine.test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can'),
-    'a marker retry is not refused for its brief': (
-        "            local = [] if retry else self.local_files(preamble + text)\n",
-        "            local = self.local_files(preamble + text)\n",
-        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
-    'a marker retry is not refused for a missing preamble': (
-        "                    if not retry:\n                        raise\n", "                    raise\n",
-        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
+    'a marker retry resends the text its first try checked': (
+        "        kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None\n",
+        '        kept = None\n',
+        'AnyMachine.test_a_retry_resends_the_prompt_its_first_try_checked'),
+    'the checked text is kept in the marker': (
+        "            intent['prompt'] = body['task']['task']\n",
+        '            pass\n',
+        'AnyMachine.test_a_retry_is_never_bigger_than_its_first_try'),
+    'a bad_request on a retry keeps the marker': (
+        "        if retry and code == 'bad_request':\n",
+        '        if False:\n',
+        'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
+    'a stopped marker is not asked again': (
+        "            if isinstance(intent.get('stopped'), dict):\n",
+        '            if False:\n',
+        'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
+    'every form of a home path is a path': (
+        "((?:~|\\$HOME|\\$\\{HOME\\})(?:/[\\w.@+-]+)+|", "((?:~)(?:/[\\w.@+-]+){2,}|",
+        'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
+    'a quoted "$HOME"/x is a home path': (
+        "    text = QUOTED_HOME_RE.sub(r'\\2', text)\n",
+        '',
+        'AnyMachine.test_quoted_home_paths_and_paths_with_spaces_are_server_files'),
+    'a path is tried with the words after a space': (
+        '        for _ in range(PATH_SPACES):\n',
+        '        for _ in range(0):\n',
+        'AnyMachine.test_quoted_home_paths_and_paths_with_spaces_are_server_files'),
+    'a link to a server file is a server file': (
+        "self.server_only_path(f(full)) for f in (os.path.normpath, os.path.realpath)):",
+        "self.server_only_path(f(full)) for f in (os.path.normpath,)):",
+        'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
+    'a relative serverOnlyPaths entry is refused': (
+        "        if not os.path.isabs(expand(x)):\n", "        if False:\n",
+        'AnyMachine.test_a_relative_server_only_path_is_refused_in_the_config'),
     'only files in this machine\'s own folders are server files': (
-        "if p not in out and self.server_only_path(full) and os.path.isfile(full):",
-        "if p not in out and os.path.isfile(full):",
+        "if p not in out and os.path.isfile(full) and any(\n", "if p not in out and os.path.isfile(full) and (\n",
         'AnyMachine.test_system_paths_every_machine_has_are_not_server_files'),
     'the home, queue and state folders are this machine\'s own': (
         "        sp = ['~', self.q, self.state] if sp is None else sp\n", "        sp = [] if sp is None else sp\n",
