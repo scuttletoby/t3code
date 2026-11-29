@@ -4,11 +4,13 @@ between the plan and its delete (the last check keeps it, and reads only that en
 (only what git ignores goes), an entry that is or holds a clone (never taken), a KEEP file above, and a machine file
 without the section (the rule looks at nothing). A delete stopped half-way (a failure or a killed run, then a new
 run) and an entry whose folder or inode times alone changed (chmod, a move out and back) take no place among the
-newest that stay. RedCheck breaks each rule in a copy of the code and shows its test then fails.
+newest that stay. The newest are ranked by when each entry was made: a copy that keeps its source's file times
+(cp -a) and rotated copies of unchanged data rank right, one born with the last that stays stays too, and where a
+birth time cannot be read every entry stays. RedCheck breaks each rule in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/cleaner/tests/idle.test.py
 """
-import os, sys, unittest
+import os, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +28,23 @@ class Case(fx.Case):
         self.file(os.path.join(top, *(['run'] * (depth - 1)), holds), 'motd=test')
         self.file(os.path.join(top, 'world', 'level.dat'), 'level')
         return self.age(top, days)
+
+    def tick(self, path):
+        """Waits until an entry made now is born after `path`: the kernel's file times move in steps of a few ms, so
+        entries made one after the other may share a birth time, and those tie (all stay)."""
+        born = getattr(self.c.idle, 'birth_time', None)
+        if born is None:            # a copy of the code that ranks by something else
+            time.sleep(0.02)
+            return path
+        then, probe = born(path, os.lstat(path)), self.path('.tick')
+        for _ in range(200):
+            os.mkdir(probe)
+            now = born(probe, os.lstat(probe))
+            os.rmdir(probe)
+            if then is None or now is None or now > then:
+                return path
+            time.sleep(0.005)
+        raise AssertionError(f'the birth time never moved past {path}')
 
     def idle_cfg(self, *folders, **section):
         return self.cfg(idle={'folders': list(folders)}, **section)
@@ -74,7 +93,8 @@ class Idle(Case):
 
     def test_its_newest_stay_and_names_pick_the_group(self):
         root = self.mkdir('backups')
-        made = [self.age(self.file(os.path.join(root, f'copy-{n}.tar')), days) for n, days in ((1, 40), (2, 30), (3, 20))]
+        made = [self.tick(self.age(self.file(os.path.join(root, f'copy-{n}.tar')), days))
+                for n, days in ((1, 40), (2, 30), (3, 20))]
         other = self.age(self.file(os.path.join(root, 'switch-1.tar')), 40)
         cfg = self.idle_cfg({'root': root, 'names': ['copy-*'], 'days': 7, 'keepNewest': 2})
         plan = self.plan(cfg)
@@ -139,7 +159,7 @@ class Idle(Case):
 
     def test_the_last_check_reads_it_all_again(self):
         root = self.mkdir('backups')
-        old = self.server('backups', 'copy-1', days=40)
+        old = self.tick(self.server('backups', 'copy-1', days=40))
         self.server('backups', 'copy-2', days=30)
         cfg = self.idle_cfg({'root': root, 'days': 7, 'keepNewest': 1})
         item = self.assertDeletes(self.plan(cfg), old)
@@ -162,7 +182,7 @@ class Idle(Case):
             d = self.mkdir('backups', f'copy-{n}')
             self.file(os.path.join(d, 'a.bin'))
             self.file(os.path.join(d, 'b.bin'))
-            made.append(self.age(d, old))
+            made.append(self.tick(self.age(d, old)))
         return made
 
     def intact(self, made):
@@ -269,6 +289,89 @@ class Idle(Case):
                     self.run_cleaner(cfg)
                 self.assertEqual(self.intact(made), ['copy-1', 'copy-3', 'copy-4'])   # copy-1: changed now, so not yet
 
+    def left(self, root='backups'):
+        return sorted(os.listdir(self.path(root)))
+
+    def test_a_copy_ranks_by_when_it_was_made_not_by_the_times_of_its_files(self):
+        # cp -a, rsync -a and tar x keep the source's file times: the October copy still holds a log that was
+        # rotated away before the November copy was made, so its newest file is newer than any in November's.
+        old = self.mkdir('backups', 'app-2026-10-01')
+        self.file(os.path.join(old, 'app.jar'), days=60)
+        self.file(os.path.join(old, 'run.log'), days=50)
+        self.age(self.tick(old), 50)
+        new = self.mkdir('backups', 'app-2026-11-01')
+        self.file(os.path.join(new, 'app.jar'), days=60)
+        os.utime(new, (self.now - 20 * fx.DAY,) * 2)
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 1})
+        self.assertDeletes(self.plan(cfg), old, 'idle')
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual((code, self.left()), (0, ['app-2026-11-01']), lines)
+        self.run_cleaner(cfg)                               # runs again: the newest copy still stays
+        self.assertEqual(self.left(), ['app-2026-11-01'])
+
+    def test_rotated_copies_rank_by_when_each_was_made(self):
+        # logrotate style: state.1 is the newest; each round renames the others up and makes a new state.1. The data
+        # did not change, so every copy has the same file times; a rename keeps when the copy was made.
+        for _ in range(3):
+            for n in (2, 1):
+                if os.path.isdir(self.path('backups', f'state.{n}')):
+                    os.rename(self.path('backups', f'state.{n}'), self.path('backups', f'state.{n + 1}'))
+            made = self.mkdir('backups', 'state.1')
+            self.file(os.path.join(made, 'a'), days=60)
+            self.tick(self.age(made, 60))
+        for n, days in ((1, 10), (2, 20), (3, 30)):
+            os.utime(self.path('backups', f'state.{n}'), (self.now - days * fx.DAY,) * 2)
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 1})
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual((code, self.left()), (0, ['state.1']), lines)
+
+    def test_an_entry_born_with_the_last_that_stays_stays_too(self):
+        made = self.backups(40, 30, 20, 10)
+        born = dict(zip(made, (100.0, 200.0, 200.0, 300.0)))   # copy-2 and copy-3 were made in the same tick
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 2})
+        with mock.patch.object(self.c.idle, 'birth_time', lambda path, st: born[path]):
+            plan = self.plan(cfg)
+            item = self.assertDeletes(plan, made[0], 'idle')
+            for path in made[1:]:
+                self.assertNotCandidate(plan, path)
+            self.assertEqual([path for path, _ in item.stay], [made[3], made[2], made[1]])
+            self.assertIsNone(self.c.rules.recheck(cfg, self.facts(cfg), item))
+            self.run_cleaner(cfg)
+        self.assertEqual(self.left(), ['copy-2', 'copy-3', 'copy-4'])
+
+    def test_without_a_birth_time_nothing_of_that_folder_entry_is_ranked_or_taken(self):
+        made = self.backups(40, 30, 20, 10)
+        young = self.tick(self.age(self.mkdir('backups', 'copy-5'), 1))
+        self.file(os.path.join(young, 'a.bin'))
+        real = self.c.idle.birth_time
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 2})
+        with mock.patch.object(self.c.idle, 'birth_time', lambda path, st: None if path == made[2] else real(path, st)):
+            plan = self.plan(cfg)
+            for path in made:
+                self.assertKept(plan, path, 'could not read', f'the birth time of {made[2]}')
+            self.assertEqual([k for k in plan.kept if k.path == young], [])     # too young to be taken: not named
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual(self.left(), ['copy-1', 'copy-2', 'copy-3', 'copy-4', 'copy-5'], lines)
+            nothing = self.idle_cfg({'root': self.path('backups'), 'days': 7})       # no ranking: no birth time needed
+            self.assertDeletes(self.plan(nothing), made[0], 'idle')
+
+    def test_a_birth_time_is_read_or_said_unknown(self):
+        made = self.mkdir('backups', 'copy-1')
+        st, before = os.lstat(made), self.c.idle.birth_time
+        born = before(made, st)
+        if born is None:
+            self.skipTest('this file system keeps no birth time')
+        self.assertLess(abs(born - time.time()), 60)
+        os.rename(made, self.path('backups', 'copy-0'))
+        self.mkdir('backups', 'copy-1')
+        self.assertIsNone(before(made, st))                 # another entry now has its name
+        zero = self.file(self.path('bin', 'stat'), f'#!{sys.executable} -I\nimport os, sys\n'
+                         'st = os.lstat(sys.argv[-1])\nprint(st.st_dev, st.st_ino, 0)\n')    # a file system without one
+        os.chmod(zero, 0o755)
+        for stat_command in (zero, self.path('bin', 'no-such-stat')):
+            with self.subTest(stat=stat_command), mock.patch.object(self.c.idle, 'STAT', stat_command):
+                self.assertIsNone(self.c.idle.birth_time(made, os.lstat(made)))
+
     def test_an_entry_that_is_or_holds_a_clone_is_never_taken(self):
         root = self.mkdir('projects')
         clone = self.clone('game', into=root)                   # clean, everything pushed
@@ -343,22 +446,35 @@ MUTATIONS = {
                     'test_a_server_idle_for_its_days_goes_and_the_rest_stay'),
     'idle: depth': ('idle', 'for _ in range(depth):', 'for _ in range(9):', Idle,
                     'test_a_server_idle_for_its_days_goes_and_the_rest_stay'),
-    'idle: newest stay': ('idle', 'entries[folder.keep:]', 'entries', Idle, 'test_its_newest_stay_and_names_pick_the_group'),
+    'idle: newest stay': ('idle', 'entries[cut:]', 'entries', Idle, 'test_its_newest_stay_and_names_pick_the_group'),
     'idle: the first entry': ('idle', '    for folder in cfg.idle_folders:', '    for folder in reversed(cfg.idle_folders):',
                               Idle, 'test_a_folder_entry_that_comes_first_takes_the_name'),
     'idle: unread is the oldest': ('idle', 'FILES, NO_FILES, UNREAD_RANK = 2, 1, 0', 'FILES, NO_FILES, UNREAD_RANK = 2, 1, 3',
                                    Idle, 'test_an_entry_that_cannot_be_read_never_pushes_another_out_of_the_newest'),
-    'idle: ranked by content': ('idle', 'rank = (FILES, content) if content is not None else (NO_FILES, 0.0)',
-                                'rank = (FILES, top)', Idle, 'test_a_folder_or_inode_time_alone_never_makes_an_entry_newer'),
-    'idle: a stopped delete ranks by content': ('idle', 'rank = (FILES, content) if content is not None else (NO_FILES, 0.0)',
-                                                'rank = (FILES, top)', Idle,
-                                                'test_a_delete_stopped_part_way_takes_no_place_among_the_newest'),
-    'idle: no file ranks below': ('idle', 'rank = (FILES, content) if content is not None else (NO_FILES, 0.0)',
-                                  'rank = (FILES, content) if content is not None else (FILES, top)', Idle,
+    'idle: ranked by birth': ('idle', '(FILES if has_file(path, st) else NO_FILES, born)', '(FILES, top)', Idle,
+                              'test_a_folder_or_inode_time_alone_never_makes_an_entry_newer'),
+    'idle: a stopped delete ranks by birth': ('idle', '(FILES if has_file(path, st) else NO_FILES, born)', '(FILES, top)',
+                                              Idle, 'test_a_delete_stopped_part_way_takes_no_place_among_the_newest'),
+    'idle: a copy ranks by birth': ('idle', '(FILES if has_file(path, st) else NO_FILES, born)',   # by its newest file
+                                    '(FILES, max(e.stat().st_mtime for e in os.scandir(path)))', Idle,
+                                    'test_a_copy_ranks_by_when_it_was_made_not_by_the_times_of_its_files'),
+    'idle: a rotated copy ranks by birth': ('idle', 'entries.sort(key=lambda e: (e[0] or (0, 0.0), e[1]), reverse=True)',
+                                            'entries.sort(key=lambda e: e[1], reverse=True)', Idle,
+                                            'test_rotated_copies_rank_by_when_each_was_made'),
+    'idle: no file ranks below': ('idle', '(FILES if has_file(path, st) else NO_FILES, born)', '(FILES, born)', Idle,
                                   'test_a_folder_with_no_file_in_it_ranks_below_one_with_files'),
-    'idle: content is files only': ('idle', '                elif newest is None or est.st_mtime > newest:',
-                                    '                if newest is None or est.st_mtime > newest:', Idle,
-                                    'test_a_folder_with_no_file_in_it_ranks_below_one_with_files'),
+    'idle: a folder only holds no file': ('idle', '                if entry.is_dir(follow_symlinks=False):\n                    stack.append(entry.path)\n                else:',
+                                          '                if True:', Idle,
+                                          'test_a_folder_with_no_file_in_it_ranks_below_one_with_files'),
+    'idle: a tie with the last that stays stays': ('idle', '            cut += 1            # born with the last that stays',
+                                                   '            break            # born with the last that stays', Idle,
+                                                   'test_an_entry_born_with_the_last_that_stays_stays_too'),
+    'idle: no birth time keeps all': ('idle', 'if folder.keep and any(rank is None for rank, *_ in entries):', 'if False:',
+                                      Idle, 'test_without_a_birth_time_nothing_of_that_folder_entry_is_ranked_or_taken'),
+    'idle: stat 0 is unknown': ('idle', 'return born if born > 0 else None', 'return born', Idle,
+                                'test_a_birth_time_is_read_or_said_unknown'),
+    'idle: the birth time is of that entry': ('idle', 'if done.returncode != 0 or (int(dev), int(ino)) != (st.st_dev, st.st_ino):',
+                                              'if done.returncode != 0:', Idle, 'test_a_birth_time_is_read_or_said_unknown'),
     'idle: half deleted takes no place': ('idle', '            continue            # half deleted: the engine names it',
                                           '            pass            # half deleted: the engine names it', Idle,
                                           'test_a_half_deleted_entry_in_the_journal_takes_no_place_among_the_newest'),

@@ -12,14 +12,19 @@ one above it. A KEEP file in a folder above, or in the folder itself, keeps ever
 git clone, a worktree or a bare repository is never taken: a clone is the worktrees rule's, which asks git itself and
 keeps a clone's ignored files that cannot be made again (worlds, local settings).
 
-The newest that stay (`keepNewest`) are ranked by what the entries hold (`content_time`: the content time of the
-newest file in each), never by folder or inode times, which a delete that stopped part-way, chmod or chown, or a move
-out and back change. An entry a delete started on and did not end (the engine's journal, written before each delete,
-so it holds across a crash or a restart) takes no place among them, and the engine keeps it as half deleted.
+The newest that stay (`keepNewest`) are ranked by when each entry itself was made (`birth_time`: the birth time of
+the entry, never what is in it): a copy keeps its source's file times (cp -a, rsync -a, tar x), and unchanged data
+has the same file times in every copy, but the entry a copy makes is born when it is made, and chmod, chown, a
+rename, a move out and back or a delete that stopped part-way never change that time. Where a birth time cannot be
+read (a file system or kernel that does not keep one) the rule cannot tell which are the newest, so it keeps every
+entry of that folder entry and says why. An entry born at the same time as the last one that stays stays too. A
+folder with no file in it ranks below those with files (an emptied copy holds nothing to keep). An entry a delete
+started on and did not end (the engine's journal, written before each delete, so it holds across a crash or a
+restart) takes no place among them, and the engine keeps it as half deleted.
 
 The engine checks each entry again just before its delete (`recheck`): that entry, the folders above it, and that the
 newest which stay at the plan are still there as they were; not the whole folder again."""
-import os, stat
+import os, stat, subprocess
 
 from . import guard
 from .config import matches
@@ -30,7 +35,9 @@ RULE = 'idle'
 DAY = 86400
 NEVER = ('.*',)         # a hidden entry is somebody's settings or a tool's own state, never an idle folder
 UNREAD = float('-inf')  # the time of an entry that could not be read: it is never taken
-FILES, NO_FILES, UNREAD_RANK = 2, 1, 0  # the ranking of the newest: by content time, then a folder with no file, then unread
+FILES, NO_FILES, UNREAD_RANK = 2, 1, 0  # the ranking of the newest: by birth time, then a folder with no file, then unread
+STAT = 'stat'          # GNU stat, from /usr/bin or /bin: its %W is the statx birth time, which os.stat lacks on Linux
+STAT_SECONDS = 30
 
 
 def folder_of(cfg, root, name):
@@ -62,24 +69,40 @@ def holding(path, names, depth):
     return False
 
 
-def content_time(path, st):
-    """When what the entry `path` (its lstat `st`) holds last changed, to rank its newest: its content time when it is
-    not a folder, else the latest content time of anything in it that is not a folder (never through a link); None
-    for a folder with no file in it. Folder times and inode times do not count: a delete that stopped part-way changes
-    its folders, and chmod, chown or a move out and back its inode times, not its files. Raises OSError when a folder
-    in it cannot be read."""
+def has_file(path, st):
+    """True when the entry `path` (its lstat `st`) is not a folder, or holds something that is not a folder (never
+    through a link). Raises OSError when a folder in it cannot be read."""
     if not stat.S_ISDIR(st.st_mode):
-        return st.st_mtime
-    newest, stack = None, [path]
+        return True
+    stack = [path]
     while stack:
         with os.scandir(stack.pop()) as it:
             for entry in it:
-                est = entry.stat(follow_symlinks=False)
-                if stat.S_ISDIR(est.st_mode):
+                if entry.is_dir(follow_symlinks=False):
                     stack.append(entry.path)
-                elif newest is None or est.st_mtime > newest:
-                    newest = est.st_mtime
-    return newest
+                else:
+                    return True
+    return False
+
+
+def birth_time(path, st):
+    """When the entry `path` (its lstat `st`) itself was made: its birth time, which a copy (it is made new), chmod,
+    chown, a rename or a delete inside it never changes. None when it is not known: the file system or the kernel
+    keeps none (stat says 0), stat is missing or fails, or `path` is no longer the entry of `st`."""
+    born = getattr(st, 'st_birthtime', None)    # FreeBSD and macOS (and Windows); not Linux before Python 3.15
+    if born:
+        return born
+    try:
+        done = subprocess.run([STAT, '-c', '%d %i %.9W', '--', path], capture_output=True, text=True,
+                              env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}, timeout=STAT_SECONDS,
+                              stdin=subprocess.DEVNULL)
+        dev, ino, born = done.stdout.split()
+        if done.returncode != 0 or (int(dev), int(ino)) != (st.st_dev, st.st_ino):
+            return None
+        born = float(born)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return born if born > 0 else None
 
 
 def in_progress(cfg):
@@ -93,14 +116,16 @@ def started_in(path, started):
     return next((s for s in sorted(started) if s.startswith(path + '/')), None)
 
 
-def candidates(cfg, root, names, started):
+def candidates(cfg, root, names, started, now=None):
     """(taken, kept). `taken`: (path, folder entry, its own time, the newest that stay) of each entry of `root` the
     rule takes by its name and what it holds, less the `keepNewest` newest of each folder entry, ranked by
-    `content_time` (a folder with no file in it below one with files); the newest that stay are (path, (device,
-    inode)) each, None for one that could not be read. An entry in `started` (a delete started on it and did not end)
+    `birth_time` (a folder with no file in it below one with files), and less any born at the same time as the last
+    of those; the newest that stay are (path, (device, inode)) each, None for one that could not be read. When the
+    birth time of an entry of a folder entry with `keepNewest` cannot be read, none of that folder entry's entries is
+    taken: each that is `days` old at `now` (any, when None) is in `kept`. An entry in `started` (a delete started on it and did not end)
     takes no place among the newest and is not taken: the engine keeps it. One that could not be read is never taken
     and ranks below the others, so it never pushes another out of the newest. `kept`: (path, refusal) of those that
-    could not be read or that hold a path in `started`."""
+    could not be read, that hold a path in `started`, or whose newest could not be ranked."""
     found, kept = {}, []
     for name in names:
         folder = folder_of(cfg, root, name)
@@ -118,8 +143,10 @@ def candidates(cfg, root, names, started):
             if folder.holds and not (stat.S_ISDIR(st.st_mode) and holding(path, folder.holds, folder.depth)):
                 continue
             top, ident = guard.changed(st), (st.st_dev, st.st_ino)
-            content = content_time(path, st) if folder.keep else None
-            rank = (FILES, content) if content is not None else (NO_FILES, 0.0)
+            rank = None
+            if folder.keep:
+                born = birth_time(path, st)
+                rank = None if born is None else (FILES if has_file(path, st) else NO_FILES, born)
         except FileNotFoundError:
             continue            # gone, or changing now: not taken this time
         except OSError as ex:
@@ -128,9 +155,19 @@ def candidates(cfg, root, names, started):
         found.setdefault(id(folder), (folder, []))[1].append((rank, name, path, top, ident))
     taken = []
     for folder, entries in found.values():
-        entries.sort(reverse=True)
-        stay = tuple((path, ident) for _, _, path, _, ident in entries[:folder.keep])
-        taken += [(path, folder, top, stay) for _, _, path, top, _ in entries[folder.keep:] if top != UNREAD]
+        if folder.keep and any(rank is None for rank, *_ in entries):
+            unknown = next(path for rank, _, path, _, _ in entries if rank is None)
+            kept += [(path, Refusal('could not read', f'the birth time of {unknown} (its file system or kernel keeps '
+                                    f'none, or stat failed): which {folder.keep} are the newest is not known'))
+                     for _, _, path, top, _ in entries
+                     if top != UNREAD and (now is None or now - top >= folder.days * DAY)]
+            continue
+        entries.sort(key=lambda e: (e[0] or (0, 0.0), e[1]), reverse=True)
+        cut = folder.keep
+        while 0 < cut < len(entries) and entries[cut][0] == entries[cut - 1][0]:
+            cut += 1            # born with the last that stays: which is newer is not known, so it stays too
+        stay = tuple((path, ident) for _, _, path, _, ident in entries[:cut])
+        taken += [(path, folder, top, stay) for _, _, path, top, _ in entries[cut:] if top != UNREAD]
     return sorted(taken, key=lambda t: t[0]), kept
 
 
@@ -207,7 +244,7 @@ def plan_idle(cfg, facts, plan, measure):
         if problem:
             plan.kept.append(Kept(root, RULE, problem.code, problem.detail))
             continue
-        taken, kept = candidates(cfg, root, names or (), started)
+        taken, kept = candidates(cfg, root, names or (), started, facts.now)
         for path, refusal in kept:
             plan.kept.append(Kept(path, RULE, refusal.code, refusal.detail))
         taken = [t for t in taken if facts.now - t[2] >= t[1].days * DAY]
@@ -243,7 +280,7 @@ def recheck(cfg, facts, item):
     if folder is None:
         return Refusal('not a candidate', 'not in a folder of the idle rule in the machine file')
     stay = getattr(item, 'stay', None)
-    if stay is None or len(stay) != folder.keep:
+    if stay is None or len(stay) < folder.keep:
         return Refusal('not a candidate', f'the plan did not rank it among {folder.keep} newest that stay')
     try:
         started = in_progress(cfg)

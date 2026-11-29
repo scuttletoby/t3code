@@ -403,14 +403,18 @@ of the machine file says:
   link). `["server.properties"]` takes a test server and never the plugin's own source folder beside it;
 - `days`: days nothing in the entry changed (7 or more): the newest content or inode time of the entry and of
   everything in it, as for `tmp`;
-- `keepNewest`: how many of the entries it takes, the newest by what they hold, always stay (default 0). The
-  ranking uses the content time of the newest file in each entry (never through a link), not folder or inode
-  times: a delete that stopped part-way changes its folders, and `chmod`, `chown` or a move out and back its inode
-  times, and none of those makes an old entry one of the newest. A folder with no file in it ranks below those with
-  files. An entry that could not be read ranks last and is never taken, so it never pushes another out of the
-  newest. An entry a delete started on and did not end (the journal of deletes in progress, written before each
-  delete, so it holds across a crash and a restart) takes no place among the newest: the engine keeps it as half
-  deleted, and one that holds such a path is kept as `half deleted` too.
+- `keepNewest`: how many of the entries it takes, the newest by when each was made, always stay (default 0). The
+  ranking uses the birth time of the entry itself (statx `btime`, read with `stat -c %W`), not the times of its
+  files or its folder or inode times: `cp -a`, `rsync -a` and `tar x` keep the source's file times, and copies of
+  unchanged data have the same ones, but a copy is born when it is made; a rename, `chmod`, `chown`, a move out and
+  back or a delete that stopped part-way never changes that time. Where the birth time of one of the entries
+  cannot be read (a file system or kernel that keeps none: `stat` says 0), the rule cannot tell which are the
+  newest and keeps every entry of that folder entry as `could not read`. An entry born at the same time as the last
+  one that stays stays too. A folder with no file in it ranks below those with files. An entry that could not be
+  read ranks last and is never taken, so it never pushes another out of the newest. An entry a delete started on
+  and did not end (the journal of deletes in progress, written before each delete, so it holds across a crash and
+  a restart) takes no place among the newest: the engine keeps it as half deleted, and one that holds such a path
+  is kept as `half deleted` too.
 
 The first entry whose root and names take an entry is the one that counts. Every refusal of the guard holds for each
 entry (`KEEP`, credential names such as `forwarding.secret`, in use by a process or a systemd unit). A `KEEP` file in the root
@@ -889,7 +893,7 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                             |
 | `idle.folders[].depth`                   | 3                                         | folders down `holds` looks (1: directly in the entry; 1 to 8)                                        |
 | `idle.folders[].days`                    | required                                  | days nothing in the entry changed (7 or more)                                                        |
-| `idle.folders[].keepNewest`              | 0                                         | the newest entries it takes that always stay                                                         |
+| `idle.folders[].keepNewest`              | 0                                         | the newest entries it takes that always stay, by when each was made (see above)                      |
 | `agentScratch.enabled`                   | false                                     | turns the rule on                                                                                    |
 | `agentScratch.root`                      | `/tmp/claude-{uid}`                       | the folder of the project folders; `{uid}` is the user's id; one user's own folder (see above)       |
 | `agentScratch.transcripts`               | `["~/.claude*/projects/*"]`               | the folders of the sessions' transcripts (patterns; at least one; one matching nothing keeps all)    |
