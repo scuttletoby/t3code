@@ -1,6 +1,8 @@
 """catch-up-rebase: a PR made stale by a fork-follow catch-up is replayed onto main and pushed; one that really
 conflicts gets one rebase writer item; main's .github/.gitattributes (merge=union on fork-ci-tests.txt) is
-honoured by the replay; and the state question (runs again, stops half-way, meets old, empty or broken state).
+honoured by the replay; a PR another writer works on is left alone; a PR whose fork point no tag covers, or
+whose own commits are old-series ones, is never pushed; and the state question (runs again, stops half-way,
+meets old, empty or broken state).
 Real git repositories in a temp folder; GitHub is a fake `gh` (a PR list file and a comment log). No network.
 
   python3 -I -B fork-kit/slot-filler/tests/catch-up.test.py
@@ -23,6 +25,10 @@ with open(os.path.join(d, "calls.jsonl"), "a") as f:
     f.write(json.dumps(args) + "\n")
 if args[:2] == ["pr", "list"]:
     print(open(os.path.join(d, "prs.json")).read())
+elif args[:2] == ["pr", "view"]:
+    p = os.path.join(d, "comments.jsonl")
+    rows = [json.loads(x) for x in open(p)] if os.path.exists(p) else []
+    print(json.dumps({"comments": [{"body": r["body"]} for r in rows if r["pr"] == args[2]]}))
 elif args[:2] == ["pr", "comment"]:
     fail = os.path.join(d, "comment-fails")
     if os.path.exists(fail):
@@ -178,6 +184,7 @@ class Base(unittest.TestCase):
                       f)
         self.mergeable = {1: 'CONFLICTING', 2: 'CONFLICTING'}
         self.extra = []
+        self.live = {}   # parentThreadId -> live taskIds (None: T3 cannot be asked)
 
     def list_prs(self, heads=None):
         if heads is None:   # GitHub moves refs/pull/<n>/head with the branch
@@ -194,9 +201,21 @@ class Base(unittest.TestCase):
         self.list_prs(heads)
         cfg, c = cu.load_config(self.cfg_path)
         out = []
-        tool = (tool_cls or cu.Tool)(cfg, c, now=now, out=out)
-        tool.run(only_pr=only_pr)
+        test = self
+
+        class Live(tool_cls or cu.Tool):
+            def live_children(self, parent):
+                return test.live.get(parent)
+        tool = Live(cfg, c, now=now, out=out)
+        self.code = tool.run(only_pr=only_pr)
         return out
+
+    def put(self, name, item, started=False):
+        with open(os.path.join(self.queue, 'started' if started else '', f'{name}.json'), 'w') as f:
+            json.dump(item, f)
+
+    def ours(self, n):
+        return [i for i in self.items() if i.startswith(f'rebase-{n}-')]
 
     def jsonl(self, name):
         p = os.path.join(self.gh_dir, name)
@@ -336,9 +355,11 @@ class CatchUp(Base):
         self.assertEqual(self.repo.branch('pr1'), moved)
         self.assertNotIn('1', self.read_state()['prs'])
         self.assertTrue(any('push refused' in line for line in out), out)
+        # Not done: the PR is still to try, so the next ordinary run takes the moved head.
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')
         self.repo.push_pr(1, moved)
-        # The catch-up is done (nothing was UNKNOWN), so --pr takes the moved head.
-        self.run_tool(only_pr=1)
+        self.run_tool()
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
         new = self.repo.branch('pr1')
         self.assertEqual(self.repo.og('rev-list', '--parents', '-n', '1', new).split()[1:],
                          [moved, self.repo.new_main])
@@ -360,7 +381,7 @@ class CatchUp(Base):
         self.run_tool()
         out = self.run_tool(now=datetime.datetime.now(UTC) + datetime.timedelta(hours=7))
         self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
-        self.assertTrue(any('still unknown' in line for line in out), out)
+        self.assertTrue(any('still to try' in line for line in out), out)
 
     def test_left_alone_drafts_labels_other_repos_mergeable(self):
         self.repo.catch_up()
@@ -370,7 +391,10 @@ class CatchUp(Base):
                 'isDraft': False, 'url': ''}
         self.extra = [{**base, 'number': 2, 'headRefName': 'pr2', 'isDraft': True},
                       {**base, 'number': 3, 'headRefName': 'pr2', 'labels': [{'name': 'do-not-touch'}]},
-                      {**base, 'number': 4, 'headRefName': 'pr2', 'isCrossRepository': True}]
+                      {**base, 'number': 4, 'headRefName': 'pr2', 'isCrossRepository': True},
+                      {k: v for k, v in {**base, 'number': 6, 'headRefName': 'pr2'}.items()
+                       if k != 'isCrossRepository'},                  # field missing: not known to be ours
+                      {**base, 'number': 7, 'headRefName': 'main'}]   # head is the base branch
         self.run_tool()
         self.assertEqual((self.repo.branch('pr1'), self.repo.branch('pr2')), (self.repo.pr_heads[1], h))
         self.assertEqual(self.items(), [])
@@ -433,6 +457,7 @@ class CatchUp(Base):
         self.run_tool()
         self.assertEqual(self.repo.branch('pr5'), mine)    # no pending catch-up: not looked at
         self.run_tool(only_pr=5)
+        self.assertEqual(self.code, 0)
         new = self.repo.branch('pr5')
         self.assertEqual(self.repo.show(new, '.github/fork-ci-tests.txt').splitlines(),
                          ['t1', 't2', 'tM', 'tQ', 'tP', 't3'])
@@ -445,6 +470,228 @@ class CatchUp(Base):
             json.dump(cfg, f)
         self.assertEqual(cu.main(['--config', self.cfg_path]), 0)
         self.assertFalse(os.path.exists(os.path.join(self.state, 'catch-up.json')))
+
+
+    # --- fix round 1 (lens reads of de8316e1) ------------------------------------------------------------
+    def test_existing_orchestrator_rebase_item(self):
+        self.repo.catch_up()
+        self.put('w-rebase-2', {'id': 'w-rebase-2', 'kind': 'writer'})
+        out = self.run_tool()
+        self.assertEqual([i for i in self.items() if '2' in i], ['w-rebase-2.json'])
+        self.assertNotIn('2', self.read_state()['prs'])
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')   # tried again next run
+        self.assertTrue(any('#2: a writer works on it (queued w-rebase-2)' in line for line in out), out)
+
+    def test_queued_writer_named_in_title_or_brief_or_pr_field_blocks_the_push(self):
+        brief = os.path.join(self.tmp, 'brief.md')
+        with open(brief, 'w') as f:
+            f.write('TASK: fix round 1 for PR #1 (its CI)\n')
+        for item in ({'id': 'w-misc', 'kind': 'writer', 'brief': brief},
+                     {'id': 'w-misc', 'kind': 'writer', 'title': '#1 fix the test'},
+                     {'id': 'w-misc', 'kind': 'other', 'pr': 1},
+                     {'id': 'w-fix-1-test', 'kind': 'writer'}):
+            with self.subTest(item=item):
+                self.setUp()
+                self.repo.catch_up()
+                self.put('w-misc', item)
+                self.run_tool()
+                self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+                self.assertNotIn('1', self.read_state()['prs'])
+
+    def test_lens_items_and_other_prs_do_not_block(self):
+        self.repo.catch_up()
+        self.put('lens-1-code-r1', {'id': 'lens-1-code-r1', 'kind': 'lens', 'title': '#1 lens'})
+        self.put('w-fix-12', {'id': 'w-fix-12', 'kind': 'writer', 'title': '#12 something'})
+        self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_started_writer_blocks_while_live_only(self):
+        self.repo.catch_up()
+        self.put('w-fix-1', {'id': 'w-fix-1', 'kind': 'writer', 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.live = {'p': {'t1'}}
+        out = self.run_tool()
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        self.assertTrue(any('started w-fix-1' in line for line in out), out)
+        self.live = {'p': None}   # T3 cannot be asked: counted as running
+        self.run_tool()
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        self.live = {'p': set()}   # finished
+        self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_new_head_while_writer_queued(self):
+        self.repo.catch_up()
+        self.mergeable = {1: 'UNKNOWN', 2: 'CONFLICTING'}
+        self.run_tool()
+        first = self.ours(2)
+        moved = self.repo.commit({'app.txt': lines('a1 by B later', *APP[1:])}, 'B later',
+                                 parent=self.repo.pr_heads[2])
+        self.repo.push_pr(2, moved, branch='pr2')
+        self.run_tool()
+        self.assertEqual(self.ours(2), [f'rebase-2-{moved[:7]}.json'])
+        self.assertEqual(os.listdir(os.path.join(self.tmp, 'cancelled')), first)
+        self.assertEqual(self.read_state()['prs']['2']['head'], moved)
+
+    def test_new_head_while_our_writer_runs_adds_nothing(self):
+        self.repo.catch_up()
+        self.run_tool()
+        old = self.ours(2)[0][:-5]
+        os.replace(os.path.join(self.queue, f'{old}.json'), os.path.join(self.queue, 'started', f'{old}.json'))
+        with open(os.path.join(self.queue, 'started', f'{old}.json')) as f:
+            item = json.load(f)
+        self.put(old, {**item, 'taskId': 't9', 'parentThreadId': 'p'}, started=True)
+        self.live = {'p': {'t9'}}
+        moved = self.repo.commit({'app.txt': lines('a1 by B later', *APP[1:])}, 'B later',
+                                 parent=self.repo.pr_heads[2])
+        self.repo.push_pr(2, moved, branch='pr2')
+        self.run_tool(only_pr=2)
+        self.assertEqual(self.ours(2), [])
+        self.assertEqual(self.code, cu.SKIPPED)
+
+    def test_older_item_waits_while_the_filler_runs(self):
+        self.repo.catch_up()
+        self.mergeable = {1: 'UNKNOWN', 2: 'CONFLICTING'}
+        self.run_tool()
+        first = self.ours(2)
+        moved = self.repo.commit({'app.txt': lines('a1 by B later', *APP[1:])}, 'B later',
+                                 parent=self.repo.pr_heads[2])
+        self.repo.push_pr(2, moved, branch='pr2')
+        import fcntl
+        with open(os.path.join(self.state, 'filler.lock'), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.run_tool()
+        self.assertEqual(self.ours(2), first)
+        self.run_tool()
+        self.assertEqual(self.ours(2), [f'rebase-2-{moved[:7]}.json'])
+
+    def test_no_tag_replays_old_series(self):
+        r = self.repo
+        old = r.commit({'dropped.txt': 'old series only\n'}, 'old series extra', parent=r.old_main)
+        pr = r.commit({'app.txt': lines('a1', 'a2 by A', *APP[2:])}, 'A', parent=old)
+        r.push_pr(1, pr, branch='pr1')
+        u1 = r.commit({'up.txt': 'new upstream\n'}, 'upstream U1', parent=r.u0)
+        new_main = r.commit({'u.txt': r.show(r.old_main, 'u.txt'),
+                             '.github/fork-ci-tests.txt': r.show(r.old_main, '.github/fork-ci-tests.txt'),
+                             '.github/.gitattributes': UNION_ATTRS}, 'series rebased, extra dropped', parent=u1)
+        r.g('push', '-q', '-f', 'origin', f'{new_main}:refs/heads/main')   # this catch-up left no pre tag
+        self.mergeable = {1: 'CONFLICTING'}
+        self.run_tool(only_pr=1)
+        # Not pushed: the branch is the PR's own head (the lens repro checked for the old-series file in the
+        # pushed tree; the PR's own head has it as an ancestor, so the right check is "no push").
+        self.assertEqual(r.branch('pr1'), pr)
+        self.assertEqual(self.ours(1), [f'rebase-1-{pr[:7]}.json'])
+        rec = self.read_state()['prs']['1']
+        self.assertIn('no fork-follow/pre-* tag', rec['refused'])
+        with open(os.path.join(self.queue, 'briefs', f'rebase-1-{pr[:7]}.md')) as f:
+            self.assertIn('did not push its replay', f.read())
+
+    def test_pr_43_shape_fork_point_older_than_every_tag(self):
+        """PR forked from an older series that no tag kept (catch-ups before tags existed): its merge base with
+        main and with every tag is an old upstream point. Never pushed."""
+        r = self.repo
+        s0 = r.commit({'f0.txt': 'older series\n'}, 'fork series F0 (older, untagged)', parent=r.u0)
+        pr = r.commit({'app.txt': lines('a1', 'a2 by C', *APP[2:])}, 'C', parent=s0)
+        r.push_pr(3, pr, branch='pr3')
+        r.catch_up()
+        self.mergeable = {3: 'CONFLICTING'}
+        self.run_tool()
+        self.assertEqual(r.branch('pr3'), pr)
+        self.assertIn('old upstream point', self.read_state()['prs']['3']['refused'])
+        self.assertEqual(self.ours(3), [f'rebase-3-{pr[:7]}.json'])
+
+    def test_own_commit_from_an_old_series_is_not_pushed(self):
+        """A PR from an untagged older series that later merged the then-main (a tagged series that holds a
+        copy of the older commit): the tag covers its merge base, but one of its own commits is an old-series
+        one (same patch-id, different author date)."""
+        r = self.repo
+        s0 = r.commit({'f0.txt': 'older series\n'}, 'fork F0', parent=r.u0,
+                      env={'GIT_AUTHOR_DATE': '2026-01-01T00:00:00Z'})
+        a = r.commit({'app.txt': lines('a1', 'a2 by C', *APP[2:])}, 'C', parent=s0)
+        s1 = r.commit({'f0.txt': 'older series\n'}, 'fork F0 (rebased, reworded)', parent=r.old_main)
+        r.g('checkout', '-q', '--detach', a)
+        r.g('merge', '-q', '--no-edit', s1)
+        head = r.g('rev-parse', 'HEAD')
+        r.push_pr(3, head, branch='pr3')
+        r.catch_up(tag='fork-follow/pre-v9-s1')
+        r.g('tag', '-a', '-m', 'old series', 'fork-follow/pre-v9-s1b', s1)
+        r.g('push', '-q', 'origin', 'refs/tags/fork-follow/pre-v9-s1b')
+        self.mergeable = {3: 'CONFLICTING'}
+        self.run_tool()
+        self.assertEqual(r.branch('pr3'), head)
+        self.assertIn('same patch-id', self.read_state()['prs']['3']['refused'])
+        cache = os.listdir(os.path.join(self.state, 'catch-up-series'))
+        self.assertIn(f'{r.og("rev-parse", "fork-follow/pre-v9-s1b^{commit}")}.json', cache)
+
+    def test_old_series_commit_found_by_author_date_and_subject(self):
+        r = self.repo
+        env = {'GIT_AUTHOR_DATE': '2026-01-01T00:00:00Z'}
+        s0 = r.commit({'f0.txt': 'older series\n'}, 'fork F0', parent=r.u0, env=env)
+        a = r.commit({'app.txt': lines('a1', 'a2 by C', *APP[2:])}, 'C', parent=s0)
+        s1 = r.commit({'f0.txt': 'older series, resolved\n'}, 'fork F0', parent=r.old_main, env=env)
+        r.g('checkout', '-q', '--detach', a)
+        r.g('merge', '-q', '--no-edit', '-X', 'theirs', s1)
+        head = r.g('rev-parse', 'HEAD')
+        r.push_pr(3, head, branch='pr3')
+        r.catch_up()
+        r.g('tag', '-a', '-m', 'old series', 'fork-follow/pre-v9-s1b', s1)
+        r.g('push', '-q', 'origin', 'refs/tags/fork-follow/pre-v9-s1b')
+        self.mergeable = {3: 'CONFLICTING'}
+        self.run_tool()
+        self.assertEqual(r.branch('pr3'), head)
+        self.assertIn('same author, date and subject', self.read_state()['prs']['3']['refused'])
+
+    def test_a_pr_that_merged_main_after_an_earlier_catch_up_is_still_pushed(self):
+        """Its old-series commits are on a tag, so they are not its own: no false refusal."""
+        r = self.repo
+        r.catch_up()
+        self.run_tool()   # PR 1 pushed: a merge of main into it
+        merged = r.branch('pr1')
+        # The next catch-up: today's main becomes an old series with its own tag.
+        up2 = r.commit({'up2.txt': 'u2\n'}, 'upstream U2', parent=r.og('rev-parse', 'main~1'))
+        series = {k: r.show(r.new_main, k) for k in ('u.txt', '.github/.gitattributes')}
+        series['.github/fork-ci-tests.txt'] = lines('t1', 't2', 'tM', 'tN', 't3')
+        main3 = r.commit(series, 'fork series F1 (rebased again)', parent=up2)
+        r.g('tag', '-a', '-m', 'old series', 'fork-follow/pre-v10-old', r.new_main)
+        r.g('push', '-q', '-f', 'origin', f'{main3}:refs/heads/main', 'refs/tags/fork-follow/pre-v10-old')
+        self.mergeable = {1: 'CONFLICTING'}
+        out = self.run_tool()
+        new = r.branch('pr1')
+        self.assertNotEqual(new, merged, out)
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', new).split()[1:], [merged, main3])
+        self.assertEqual(r.show(new, 'app.txt').splitlines()[1], 'a2 by A')
+
+    def test_no_second_comment_after_a_kill_between_post_and_save(self):
+        self.repo.catch_up()
+
+        class Killed(cu.Tool):
+            def save(self, st):
+                if any(r.get('commented') is True for r in st['prs'].values()):
+                    raise Crash()
+                return super().save(st)
+        with self.assertRaises(Crash):
+            self.run_tool(tool_cls=Killed)
+        self.assertEqual(len(self.comments()), 1)
+        out = self.run_tool()
+        self.assertEqual(len(self.comments()), 1, out)
+        self.assertIs(self.read_state()['prs']['1']['commented'], True)
+
+    def test_pr_mode_exit_codes(self):
+        self.repo.catch_up()
+        self.mergeable = {1: 'MERGEABLE', 2: 'CONFLICTING'}
+        self.run_tool(only_pr=1)
+        self.assertEqual(self.code, cu.SKIPPED)
+        self.run_tool(only_pr=9)
+        self.assertEqual(self.code, cu.SKIPPED)
+        self.run_tool(only_pr=2)
+        self.assertEqual(self.code, 0)
+        self.run_tool(only_pr=2)   # already done for this head
+        self.assertEqual(self.code, 0)
+        import fcntl
+        with open(os.path.join(self.state, 'catch-up.lock'), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(cu.main(['--config', self.cfg_path, '--pr', '2']), cu.SKIPPED)
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 0)
 
 
 class WithoutAttributes(Base):
