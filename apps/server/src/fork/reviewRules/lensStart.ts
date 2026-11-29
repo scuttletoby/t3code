@@ -547,7 +547,8 @@ function readPull(
     notes.push(
       `#${pull.number}: lens ${REVIEW_SECOND_LENS} is this machine's second reviewer for a ${plan.weight} ` +
         `change (review rules: secondReviewers.${plan.weight}, ${second.driver} ${second.model}); the gate does ` +
-        "not require it, but once it posts, its findings hold the head and it reads each new head too",
+        "not require it, but lens_arm arms no head it has not read with no blocker and no major; once it posts, " +
+        "the gate needs it to read each new head too (and in enforce its findings hold the head)",
     );
   }
   const sameChange = pull.sameChange ?? (() => false);
