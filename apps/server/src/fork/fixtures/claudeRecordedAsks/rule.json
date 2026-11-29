@@ -1,0 +1,23 @@
+{
+  "initPermissionMode": "default",
+  "recorded": [
+    {
+      "type": "control_request",
+      "request_id": "b3a4d75e-4f99-464c-86fd-ca6e4e526669",
+      "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "display_name": "Bash",
+        "input": {
+          "command": "touch recorded-ask.txt",
+          "description": "Create empty file recorded-ask.txt"
+        },
+        "description": "Create empty file recorded-ask.txt",
+        "decision_reason_type": "rule",
+        "decision_reason_rule_source": "flagSettings",
+        "server_policy_ask_only": false,
+        "tool_use_id": "toolu_01FEHLjvpQRNEYNkidobFsu9"
+      }
+    }
+  ]
+}
