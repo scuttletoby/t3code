@@ -27,7 +27,10 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "readSize":       {"enabled": true, "maxChars": 20000},
     "batchNudge":     {"enabled": true, "afterTurns": 3, "tailBytes": 1048576,
                        "readOnlyTools": ["Read", "Grep", "Glob", "LS", "NotebookRead"],
-                       "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]}
+                       "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
+    "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
+                       "t3Binaries": ["/opt/t3/bin/t3"],
+                       "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...]}
   }
 
 The three speed hooks (pollLoop, readSize, batchNudge) differ in one way: a problem in their own part, or in the
@@ -125,6 +128,48 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
                       'git', 'facts', 'true']
 
 
+RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc')   # rule-guard's patterns (ruleGuard.off)
+# rule-guard's heavyCommands: whole-repo runs that belong to CI, not to a shared machine (#1220). A row's "words" are
+# the command's first words (globs allowed), its "scopedBy" the flags that narrow it to a part; any other argument
+# that is no flag (a file, a filter) narrows it too
+HEAVY_COMMANDS = [
+    {'words': ['knip'], 'scopedBy': ['--workspace', '-W'], 'why': 'a whole-repo knip run'},
+    {'words': ['vp', 'run', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['pnpm', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['pnpm', 'run', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['npm', 'run', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['vp', 'test'], 'scopedBy': [], 'why': 'the whole test suite'},
+    {'words': ['vp', 'test', 'run'], 'scopedBy': [], 'why': 'the whole test suite'},
+    {'words': ['vp', 'run', '-r', 'test'], 'scopedBy': ['--filter'], 'why': 'the whole test suite'},
+    {'words': ['vp', 'run', '--recursive', 'test'], 'scopedBy': ['--filter'], 'why': 'the whole test suite'},
+    {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
+    {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
+    {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'},
+]
+
+
+def _rules(value):
+    for v in value:
+        if v not in RULES:
+            return f'every entry must be one of {", ".join(RULES)}, not {v!r}'
+    return None
+
+
+def _heavy_problem(k, v):
+    """The problem of one ruleGuard.heavyCommands row, or None."""
+    if not isinstance(v, dict) or set(v) - {'words', 'scopedBy', 'why'} or not isinstance(v.get('words'), list) \
+            or not isinstance(v.get('scopedBy', []), list) or not isinstance(v.get('why', ''), str):
+        return f'entry {k} must be {{"words": ["<word>", ...], "scopedBy": ["<flag>", ...], "why": "<text>"}}'
+    if not v['words'] or not all(isinstance(w, str) and re.match(r'^[A-Za-z0-9*?._:+/-]{1,64}$', w)
+                                 for w in v['words']):
+        return f'entry {k}: "words" must be one or more plain words (letters, digits, * ? . _ : + / -)'
+    if not re.match(r'^[A-Za-z0-9._+-]+$', v['words'][0]):
+        return f'entry {k}: the first word must be a command name, not {v["words"][0]!r}'
+    if not all(isinstance(f, str) and re.match(r'^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$', f) for f in v.get('scopedBy', [])):
+        return f'entry {k}: "scopedBy" must be options like --workspace'
+    return None
+
+
 def _scripts(value):
     for k, v in enumerate(value):
         p = _row_problem(k, v)
@@ -181,6 +226,13 @@ SPEC = {
     'readSize': {
         'enabled': (bool, True, None),
         'maxChars': (int, 20000, _positive),
+    },
+    'ruleGuard': {
+        'off': (list, [], _rules),
+        'upstreamRepos': (list, [], _repos),
+        't3Names': (list, ['t3'], _commands),
+        't3Binaries': (list, [], _paths),
+        'heavyCommands': (list, HEAVY_COMMANDS, None),
     },
     'batchNudge': {
         'enabled': (bool, True, None),
@@ -313,7 +365,8 @@ def _record_problem(k, v):
     return None
 
 
-ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem}
+ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
+              'heavyCommands': _heavy_problem}
 
 
 def _own(section, hook):

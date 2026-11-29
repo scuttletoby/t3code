@@ -98,6 +98,16 @@
       ]
     },
     "capacityPipe": { "commands": ["t3-capacity"] },
+    "ruleGuard": {
+      "off": [],
+      "upstreamRepos": ["example-upstream/repo"],
+      "t3Names": ["t3"],
+      "t3Binaries": ["/opt/example/t3/bin/t3"],
+      "heavyCommands": [
+        { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
+        { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
+      ]
+    },
     "harnessEnv": [
       { "name": "API_TIMEOUT_MS", "value": "300000" },
       { "name": "DISABLE_AUTOUPDATER", "value": null }

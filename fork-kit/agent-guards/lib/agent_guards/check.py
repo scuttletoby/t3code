@@ -105,6 +105,7 @@ def cases(tmp, sid):
          bash("echo 'gh workflow disable 1 is refused'"), 'passed', None),
         ('capacity-pipe-guard', 'PreToolUse', f'{cap} piped', bash(f'{cap} 2048 | tail -1 && true'), 'refused', None),
         ('capacity-pipe-guard', 'PreToolUse', f'{cap} gating', bash(f'{cap} 2048 && true'), 'passed', None),
+        ('rule-guard', 'PreToolUse', 'git stash list', bash('git stash list'), 'passed', None),
         ('memory-index-guard', 'PreToolUse', 'Write of an index over budget',
          write('x' * (mem['maxChars'] + 1)), 'refused', None),
         ('memory-index-guard', 'PreToolUse', 'Write of a small index', write('- [a](a.md) - ok\n'), 'passed', None),
@@ -118,6 +119,8 @@ def cases(tmp, sid):
         ('agent-slots', 'Stop', 'a session it does not watch', {'hook_event_name': 'Stop', 'session_id': sid},
          'passed', None),
     ]
+    if 'gitStash' not in config.load('ruleGuard')[0]['off']:   # a machine may turn that rule off
+        out.append(('rule-guard', 'PreToolUse', 'git stash', bash('git stash'), 'refused', None))
     out += speed_cases(tmp, sid, bash)
     out += leak_cases(bash)
     fc = config.load('facts')[0]       # read only: the machine's own tables and record repos, if any; the hook
