@@ -12,6 +12,12 @@ rounds, what happens to minors, the state question) and requiring the `state:` l
   python3 -I fork-kit/review/lib/review_kit.py plan  [--root DIR] [--settings FILE] (--base REF | --changes FILE|-)
   python3 -I fork-kit/review/lib/review_kit.py check [--root DIR] [--settings FILE] [--head SHA] FILE|-
   python3 -I fork-kit/review/lib/review_kit.py doc   [FILE]
+  python3 -I fork-kit/review/lib/review_kit.py merge [--settings FILE] --repo OWNER/NAME --pr N
+                                                     [--head SHA] [--required-lenses TEXT] [--dry-run]
+
+`merge` merges one pull request only when the head gate would pass its head now, judged by the gate's own code
+(lib/review_merge.py); anything else holds it (exit 1), turns auto-merge off and says why. It reads its settings at the
+base tip (FILE there) and runs only from an up-to-date checkout of the base branch.
 
 No state: every run reads the files again, so the same input gives the same output. A missing, empty, old or broken
 file gives a plain message and exit 2, never a traceback.
@@ -453,11 +459,31 @@ def _args(argv, flags, positional=0):
     return opts, rest
 
 
+def merge_command(argv, out):
+    """`merge`: review_merge.merge (0 merged, 1 held). The kit settings (`--settings`, else the default file) are read
+    at the base tip by review_merge, never from the working tree: a pull request's checkout cannot pick its config."""
+    dry_run = '--dry-run' in argv
+    opts, _ = _args([a for a in argv if a != '--dry-run'], ('--settings', '--repo', '--pr', '--head', '--required-lenses'))
+    for need in ('--repo', '--pr'):
+        if need not in opts:
+            raise Problem(f'merge needs {need}')
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', opts['--pr']):
+        raise Problem(f'--pr {opts["--pr"]!r} is not a pull request number')
+    if os.path.dirname(os.path.abspath(__file__)) not in sys.path:   # python3 -I does not add the script's folder
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import review_merge   # imports the gate's head_gate too: only this command needs it
+    return review_merge.merge(opts['--repo'], int(opts['--pr']), opts.get('--settings'),
+                              opts.get('--required-lenses', ''), opts.get('--head'), dry_run,
+                              out=lambda line: print(line, file=out))
+
+
 def main(argv, out=sys.stdout):
-    if not argv or argv[0] not in ('plan', 'check', 'doc'):
+    if not argv or argv[0] not in ('plan', 'check', 'doc', 'merge'):
         print(__doc__.split('\n\n')[2], file=out)
         return 2
     cmd, argv = argv[0], argv[1:]
+    if cmd == 'merge':
+        return merge_command(argv, out)
     if cmd == 'doc':
         _, rest = _args(argv, (), 1)
         text = read_text(rest[0] if rest else DOC, 'the comment format doc')
