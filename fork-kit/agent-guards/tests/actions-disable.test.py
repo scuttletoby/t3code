@@ -3796,5 +3796,369 @@ class Pr1041Round2Test(Case):
                     'b{a,}sh d.txt', env=env)
 
 
+class Issue1057Test(Case):
+    """#1057: a guarded word inside a shell comment of a file read for CLAUDE_CODE_SIMPLE (a sourced file,
+    ~/.bashrc) is no command. Everything else keeps its comments: the command's own text (it can read them back from
+    $BASH_EXECUTION_STRING), and Python and JS code, inline, in a script file or a heredoc (#1108: each guess at
+    another language's comments was a way past). Each passing case has its twin, which is still refused."""
+
+    def refused(self, *cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)
+
+    def passes(self, *cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.decide(cmd), cmd)
+
+    def test_inline_code_is_read_whole(self):
+        self.refused("python3 -c '# never: gh workflow disable 1\nprint(1)'",
+                     "python3 -c 'print(1)  # not codex exec'",
+                     "python3 -Bc '# claude --bare'",
+                     "node -e '// never codex exec\nconsole.log(1)'",
+                     "node --eval='// codex exec'",
+                     "python3 -c 'import os; os.system(\"gh workflow disable 1\")'",
+                     "perl -e '# codex exec'")
+
+    def test_script_files_are_read_whole(self):
+        self.write('notes.py', '# never run gh workflow disable 1 by hand\nprint(1)\n')
+        self.write('ok.js', '#!/usr/bin/env node\n// do not run `claude --bare` here\nconsole.log(1)\n')
+        self.write('run.py', 'import subprocess\nsubprocess.run(["gh", "workflow", "disable", "1"])\n')
+        self.refused('python3 notes.py', 'node ok.js', './ok.js', 'python3 run.py')
+
+    def test_heredoc_into_an_interpreter_is_read_whole(self):
+        self.refused("python3 - <<'E'\n# gh workflow disable 1\nprint(1)\nE",
+                     "node <<'E'\n// codex exec\nconsole.log(1)\nE",
+                     "python3 - <<'E'\nimport os; os.system('gh workflow disable 1')\nE")
+
+    def test_start_files_and_sourced_files(self):
+        self.write('.bashrc', '# export CLAUDE_CODE_SIMPLE=1   (never: it turns the hooks off)\nalias ll="ls -l"\n')
+        self.write('vars.sh', 'X=1  # not CLAUDE_CODE_SIMPLE\n')
+        self.passes('claude -p hi', '. ./vars.sh; claude -p hi')
+        self.write('vars.sh', 'echo "# not a comment"; export CLAUDE_CODE_SIMPLE=1\n')
+        self.refused('. ./vars.sh; claude -p hi', 'CLAUDE_CODE_SIMPLE=1 claude -p hi',
+                     'export CLAUDE_CODE_SIMPLE=1 # set\nclaude -p hi')
+        self.write('vars.sh', 'export $(tail -n1 vars.sh | cut -c3-)\n# CLAUDE_CODE_SIMPLE=1\n')   # reads itself
+        self.refused('. ./vars.sh; claude -p hi')
+        self.write('.bashrc', 'cat > x <<E\n# CLAUDE_CODE_SIMPLE=1\nE\n')   # a heredoc body is no comment
+        self.refused('claude -p hi')
+        self.write('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n')
+        self.refused('claude -p hi')
+
+    def test_the_command_keeps_its_own_comments(self):
+        """#1108: the command can read its own text back, comments too ($BASH_EXECUTION_STRING), so its
+        CLAUDE_CODE_SIMPLE / BASH_ENV / `disable` checks read it whole."""
+        self.refused('ls # CLAUDE_CODE_SIMPLE=1\nclaude -p hi',
+                     'export $(printf %s "$BASH_EXECUTION_STRING" | tail -c 20); claude -p hi # CLAUDE_CODE_SIMPLE=1',
+                     'gh $(printf %s "$BASH_EXECUTION_STRING" | tail -c 16) 1 # workflow disable')
+
+    def test_data_keeps_its_comments(self):
+        """Text a command turns into code keeps its comments."""
+        self.write('notes.py', '# gh workflow disable 1\n')
+        self.write('later.js', '// codex exec\n')
+        self.refused("sed 's/^# //' notes.py | bash", "sed 's,^// ,,' later.js | sh")
+
+    def test_shell_comments_still_pass(self):
+        """The shell text itself: already right before #1057, kept so."""
+        self.passes('# never run gh workflow disable 1', 'ls  # claude --bare', '# codex exec\nls')
+        self.refused('ls\ngh workflow disable 1 # off', 'echo "#"; codex exec hi')
+
+
+class Pr1108Round1Test(Case):
+    """#1108 fix round 1: the lens commands that got past the Python/JS comment dropping. Each one is refused on
+    main and must stay refused: Python and JS code (inline, a script file, a heredoc) is read whole, comments too.
+    The guarded call is only text handed to decide(); nothing here runs."""
+
+    GH = 'gh workflow disable 1'
+
+    def refused(self, *cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)
+
+    def test_code_lens_commands_are_refused(self):
+        gh = self.GH
+        a = f's = "\x1c"\nimport os; os.system("{gh}")\n#\n'   # a raw \x1c in a string: a row for splitlines()
+        a2 = f's = " "\nimport os; os.system("{gh}")\n#\n'
+        self.write('a.py', a)
+        self.write('a2.py', a2)
+        self.write('b.py', f'# coding: utf-7\n#+AAo-import os; os.system("{gh}")\n')
+        self.write('c.py', f'class A{{ #x = require("child_process").execSync("{gh}")\n}}; new A\n')
+        self.write('c.js', f'x = 4 \\\n//2; import os; os.system("{gh}")\n')
+        d = f'`\n// ${{require("child_process").execSync("{gh}")}}\n`\n'
+        self.write('d.js', d)
+        self.refused(
+            f"python3 -c '{a}'",                                                     # A1
+            f"python3 -c '{a2}'",
+            'python3 a.py', 'python3 a2.py',                                         # A2
+            f"python3 - <<'E'\n{a}E",                                                # A3
+            'python3 b.py',                                                          # B1
+            f"python3 - <<'E'\n# coding: utf-7\n#+AAo-import os; os.system(\"{gh}\")\nE",   # B2
+            'node c.py',                                                             # C1
+            'python3 c.js',                                                          # C2
+            f"node -e '{d}'",                                                        # D1
+            'node d.js',                                                             # D2
+            f"node -e 's = \"true \\\n// ; {gh}\"; require(\"child_process\").execSync(s)'",   # E1
+            f"python3 -c 'import sys,os; os.system(sys.argv[1][3:])' '-c#{gh}'",      # F1
+            f"node -e 'require(\"child_process\").execSync(process.argv[2].slice(9))' -- '--eval=//{gh}'",  # F2
+            f"python3 '-cimport os,sys; os.system(sys.stdin.read()[1:])' <<'E'\n#{gh}\nE")  # G1
+
+    def test_state_lens_commands_are_refused(self):
+        gh = self.GH
+        self.write('u7.py', f'#!/usr/bin/env python3\n# coding: utf-7\n# +AAo-print("{gh}")\n')
+        self.write('x.py', f'class A{{#x;static{{console.log("{gh}")}}}}\n//}}\n')
+        self.write('y.js', f'x = (4\n// 2, print("{gh}"))\n')
+        blk = f'/*\n// */ console.log("{gh}")\n'
+        tpl = f's = `\n// x`; console.log("{gh}") //`\n'
+        self.write('b.js', blk)
+        self.write('t.js', tpl)
+        self.refused('python3 u7.py', './u7.py', 'node x.py', 'python3 y.js', 'node b.js', 'node t.js',
+                     f"node -e '{blk}'", f"node -e '{tpl}'")
+
+
+class OutOfTimeTest(Case):
+    """Agent-speed study (67 hook errors or timeouts, 21 refusals at the 5 s budget), PR #1180. Out of time the guard
+    still refuses whatever the command is, as on main: the skim that passed calls it could not read in time was
+    dropped after two review rounds, since every version of it let switch-offs through that main refuses (see
+    Pr1180SkimBypassTest). What stays: a big script reads faster (head() keeps its answers), and a refusal says what
+    it refused and what to do instead."""
+    pipe = GuardTest.pipe
+    event = GuardTest.event
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+    SHAPES = (DIS, 'gh api -X PUT repos/a/b/actions/workflows/1/dis' + 'able',
+              'gh api --method=PUT repos/a/b/actions/workflows/ci.yml/dis' + 'able',
+              'gh api -XPUT repos/a/b/actions/workflows/1/dis' + 'able',
+              'gh api -X PUT repos/a/b/actions/perm' + 'issions -F enabled=false',
+              'curl -q -X PUT -H "Authorization: token x" https://api.github.com/repos/a/b/actions/workflows/1/dis'
+              + 'able',
+              'A=dis; gh "work""flow" ${A}able 1', 'bash off.sh', './off.sh', 'python3 off.py', 'bash outer.sh',
+              'D=.; bash "$D/off.sh"', 'cat off.sh | bash', 'bash < off.sh', 'cd sub && bash off2.sh')
+
+    def files(self):
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('off.py', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', "
+                             f"'repos/a/b/actions/workflows/1/{'dis' + 'able'}'])\n", 0o644)
+        self.write('outer.sh', '#!/bin/sh\nset -e\nbash ./off.sh\n')   # two files deep
+        self.write('sub/off2.sh', f'{self.DIS}\n')   # in a folder the command moves to
+        self.write('plain.sh', '#!/bin/sh\necho hello | grep h\nls -la\n')
+        self.write('ok.py', 'print(1)\n', 0o644)
+        self.write('x.txt', 'a\nb\n', 0o644)
+
+    def test_every_switch_off_shape_is_refused_out_of_time(self):
+        # Question: out of time, does any known switch-off shape (the gh subcommand, the REST PUT to the disable
+        # endpoint in its gh api and curl forms, Actions permissions, scripts that call them) get through?
+        self.files()
+        for cmd in self.SHAPES:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)   # the full reading refuses it
+                self.assertIn('could not finish', self.g.decide(cmd, self.dir, self.env, budget=-1) or '', cmd)
+
+    def test_out_of_time_every_call_is_refused_as_on_main(self):
+        # Question: out of time, is an unrelated call refused too (main's answer: the guard cannot tell, so no skim)?
+        self.files()
+        for cmd in ('ls -la $X', 'pnpm test', 'bash plain.sh', 'python3 ok.py', 'for f in *.txt; do wc -l "$f"; done'):
+            with self.subTest(cmd=cmd):   # (a plain call such as `git status | head` passes the fast exit first)
+                self.assertIn('could not finish', self.g.decide(cmd, self.dir, self.env, budget=-1) or '', cmd)
+
+    def test_heredoc_text_and_plain_commands_pass(self):
+        # Question: does text in a heredoc (also naming gh commands) and an ordinary command still pass in full?
+        self.files()
+        brief = 'Use `gh pr view 12` and `gh run list`; never switch a workflow off.\n' * 2000
+        for cmd in (f"cat > brief.md <<'EOF'\n{brief}EOF", "awk 'NR<3' x.txt",
+                    f'gh pr create --title t --body "$(cat <<\'EOF\'\n{brief}EOF\n)"', 'bash plain.sh'):
+            with self.subTest(cmd=cmd[:40]):
+                self.assertIsNone(self.decide(cmd))
+
+    def test_large_input_is_read_in_full(self):
+        # Question: is a big shell text (a 15,000-line script, the same as a heredoc into bash) read in full, so a
+        # switch-off hidden at its end is refused and the harmless one passes? (No limit, no skim: main's reading.)
+        self.files()
+        lines = 'echo "line $X" | grep line\n' * 15_000
+        self.write('big.sh', lines)
+        self.write('bigoff.sh', lines + 'bash ./off.sh\n')
+        self.write('bigvar.sh', 'D=.\n' + lines + 'bash "$D/off.sh"\n')
+        self.write('biggh.sh', lines + self.DIS + '\n')
+        for cmd, refused in (('bash big.sh', False), (f"bash <<'EOF'\n{lines}EOF", False), ('bash bigoff.sh', True),
+                             ('bash bigvar.sh', True), ('bash biggh.sh', True)):
+            with self.subTest(cmd=cmd[:30]):
+                why = self.decide(cmd)
+                self.assertEqual(why is not None, refused, why)
+
+    def test_head_keeps_its_answers_unchangeable(self):
+        # Question: is a kept head() answer the same each time, and can no caller change it for the next one?
+        toks = ['sudo', '-u', 'x', 'bash', 'run.sh']
+        first = self.g.head(list(toks))
+        self.assertEqual(first, self.g.head(list(toks)))
+        with self.assertRaises(AttributeError):
+            first[1].add('eval')
+        self.assertEqual(self.g.head(list(toks)), first)
+
+    def test_an_internal_error_on_a_real_shape_denies(self):
+        # Question: when the guard itself fails, is a real switch-off still refused (through the real hook)?
+        self.files()
+        for cmd in self.SHAPES:
+            with self.subTest(cmd=cmd):
+                r = self.pipe(self.event(cmd), {'ACTIONS_DISABLE_GUARD_TEST_CRASH': '1'})
+                self.assertEqual(json.loads(r.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
+
+    def test_the_hook_out_of_time_refuses(self):
+        # Question: the whole hook, started too late to read anything: does it refuse, the switch-off and the
+        # unrelated call alike, inside its 10 s?
+        import contextlib, io
+        self.files()
+        for cmd in ('bash off.sh', 'git status && ls -la $X', 'bash plain.sh'):
+            out = io.StringIO()
+            with mock.patch.object(self.g, 'process_age', lambda: self.g.BUDGET + 1), \
+                    mock.patch.object(sys, 'stdin', io.StringIO(self.event(cmd))), \
+                    mock.patch.dict(os.environ, {'HOME': self.dir}), contextlib.redirect_stdout(out):
+                self.assertEqual(self.g.main(), 0)
+            got = json.loads(out.getvalue())['hookSpecificOutput']
+            self.assertEqual(got['permissionDecision'], 'deny', cmd)
+            self.assertIn('could not finish', got['permissionDecisionReason'])
+            self.assertIn('What to do instead:', got['permissionDecisionReason'])
+
+    def test_a_refusal_says_what_and_what_to_do(self):
+        # Question: does the refusal of a text-only command next to a tool the guard cannot read say what text went
+        # where, which tool, and what to do instead, and does doing that pass?
+        self.files()
+        brief = f"cat > brief.md <<'EOF'\nNever run {self.DIS}.\nEOF\n"
+        why = self.decide(brief + "awk 'NR<3' x.txt")
+        for part in ('writes to the file `brief.md`', '`awk`', 'What to do instead:', 'separate Bash calls'):
+            self.assertIn(part, why)
+        self.assertIsNone(self.decide(brief))                 # the advice works: each part alone passes
+        self.assertIsNone(self.decide("awk 'NR<3' x.txt"))
+        why = self.decide(f"echo '{self.DIS}' | sometool")
+        for part in ('pipes on from `echo`', '`sometool`', 'give `sometool` that file as an argument'):
+            self.assertIn(part, why)
+        self.write('msg.md', f'Never run {self.DIS}.\n', 0o644)
+        self.assertIsNone(self.decide('sometool -F msg.md'))   # the advice works
+        self.assertIsNone(self.decide('cat msg.md'))
+
+
+class Pr1180SkimBypassTest(Case):
+    """PR #1180: the skim of rounds 1 and 2 (out of time, and for one text over 10,000 commands) passed switch-offs that
+    main refuses. Code lens round 1 (3 blockers) and Neon security+state round 2 (6 blocker classes). Each shape
+    here must be refused by the full reading, padded past the old 10,000-command limit, and out of time. Red on
+    43fbba4f9 and b07938196 (out of time and padded), green with the skim dropped."""
+    DIS = 'gh workflow dis' + 'able 1'
+    PAD = ':\n' * 10_001
+
+    def files(self):
+        w = self.write
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        for n in ('x:y.sh', 'a,b.sh'):
+            w(n, f'{self.DIS}\n')
+        w('l1.sh', 'bash l2.sh\n')   # four files deep: l1 -> l2 -> l3 -> off
+        w('l2.sh', 'bash l3.sh\n')
+        w('l3.sh', 'bash off.sh\n')
+        w('big.sh', ':\n' * 10_001)
+        w('a.sh', '#!/bin/sh\nbash {off,zz}.sh\n')
+        w('ok.sh', '#!/bin/sh\necho ok\n')
+        w('sub/ok.sh', '#!/bin/sh\nbash {off,zz}.sh\n')
+        w('evil.js', "require('child_process').execSync('" + self.DIS + "')\n", 0o644)
+        w('ok.js', 'console.log(1)\n', 0o644)
+        w('x.txt', 'hi\n', 0o644)
+        w('example_garden.py', 'print(1)\n', 0o644)
+        w('gh/config.yml', 'version: 1\naliases:\n    myalias: workflow dis' + 'able 1\n', 0o644)
+        w('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n', 0o644)
+        w('node_modules/@anthropic-ai/claude-code/cli.js', '#!/usr/bin/env node\nconsole.log(1)\n')
+        w('node_modules/@openai/codex/bin/codex.js', '#!/usr/bin/env node\nconsole.log(1)\n')
+        for link, to in (('cc', '@anthropic-ai/claude-code/cli.js'), ('cx', '@openai/codex/bin/codex.js')):
+            if not os.path.lexists(os.path.join(self.dir, link)):   # links to the agent programs, by another name
+                os.symlink(os.path.join(self.dir, 'node_modules', to), os.path.join(self.dir, link))
+
+    def refused(self, shapes, full=True, padded=True):
+        self.files()
+        for cmd in shapes:
+            with self.subTest(cmd=cmd):
+                if full:
+                    self.assertIsNotNone(self.decide(cmd), cmd)              # the full reading refuses it
+                if padded:
+                    self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)   # past the old limit: still read in full
+                self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)   # out of time
+
+    def test_lens_r1_names_the_skim_could_not_spell(self):
+        # Question (lens r1 blockers 1, 3): do brace, `:`/`,` and $'..' names, `bash -c` text and a chain 4 files
+        # deep stay refused?
+        self.refused(('bash {off,zz}.sh', 'bash {o,}ff.sh', 'bash x:y.sh', 'bash a,b.sh', "bash $'off.sh'",
+                      'bash l1.sh', "bash -c 'bash {off,zz}.sh'"), full=False)
+
+    def test_lens_r1_a_big_harmless_script_first_does_not_open_the_door(self):
+        # Question (lens r1 blocker 2): does a big harmless script earlier in the call leave a later one unread?
+        self.refused(('bash a.sh', 'bash big.sh; bash a.sh'), padded=False)
+
+    def test_neon_r2_1_overwriting_a_harmless_script_then_running_it(self):
+        # Question: is an existing harmless ok.sh, overwritten in the call and then run, read as what it becomes?
+        self.refused(("cat > ok.sh <<'EOF'\nbash {off,zz}.sh\nEOF\nbash ok.sh",
+                      "printf 'bash {off,zz}.sh\\n' > ok.sh; bash ok.sh", 'cp a.sh ok.sh && bash ok.sh',
+                      'ln -sf a.sh ok.sh && bash ok.sh'))
+
+    def test_neon_r2_2_text_piped_into_a_shell(self):
+        # Question: is shell text piped into a shell, or brace-named files cat into one, refused?
+        self.refused(("echo 'bash {off,zz}.sh' | bash", "printf 'bash {off,zz}.sh' | sh", 'cat {off,zz}.sh | bash'))
+
+    def test_neon_r2_3_flags_with_values_and_env_split(self):
+        # Question: do a flag that takes a value (bash -e, env -i, sudo -n) and env -S keep the shell text read?
+        self.write('ok.sh', '#!/bin/sh\necho ok\n')
+        self.refused(('bash -e {off,ok}.sh', "env -i bash -c 'bash {off,zz}.sh'", "sudo -n bash -c 'bash {off,zz}.sh'",
+                      "env -S 'bash {off,zz}.sh'", "env --split-string='bash {off,zz}.sh'"))
+
+    def test_neon_r2_4_tools_and_launchers_that_run_code(self):
+        # Question: are tools that run a command or code (sed e, awk system, taskset, sg, rg --pre, sort
+        # --compress-program, at, node -r, a glued git -c alias) refused?
+        self.refused(("sed -n '1e bash {off,zz}.sh' x.txt", """awk 'BEGIN{system("bash {off,zz}.sh")}'""",
+                      'taskset 1 bash {off,zz}.sh', 'taskset 1 ./a.sh', "sg users -c 'bash {off,zz}.sh'",
+                      'rg --pre ./a.sh x x.txt', 'sort --compress-program=./a.sh x.txt',
+                      "at now <<'EOF'\nbash {off,zz}.sh\nEOF", 'node -r ./evil ok.js', 'node -r ./evil -e 1',
+                      "git -calias.x='!bash {off,zz}.sh' x"))
+
+    def test_neon_r2_5_cd_and_alias_in_groups_keywords_and_nested_text(self):
+        # Question: are an alias or cd inside { }, if..then or builtin, and a cd before bash -c or eval, followed?
+        self.refused(('{ alias b=bash; b {off,zz}.sh; }', 'if true; then alias b=bash; b {off,zz}.sh; fi',
+                      'builtin alias b=bash; b {off,zz}.sh', 'if true; then cd sub; fi; bash ok.sh',
+                      "cd sub && bash -c 'bash ok.sh'", "cd sub && eval 'bash ok.sh'"))
+
+    def test_neon_r2_6_ansi_c_names_agent_copies_and_refuse_script_flags(self):
+        # Question: are gh, codex and claude spelled in $'..', links to the agent programs, and a refuseScripts flag
+        # in a variable refused?
+        env = dict(self.env, GH_CONFIG_DIR=os.path.join(self.dir, 'gh'))
+        self.env = env
+        self.refused(("$'\\x67\\x68' myalias", "$'\\x67\\x68' api -X PUT \"$URL\"",
+                      "$'\\x67\\x68' $'\\x77'orkflow \"$ACT\" 1", "$'\\x63\\x6f\\x64\\x65\\x78'",
+                      "$'\\x63\\x6c\\x61\\x75\\x64\\x65' -p hi", './cc --bare', './cx exec hi'))
+        self.refused(('F=--fix; python3 example_garden.py "$F"', 'F=--fix\npython3 example_garden.py "$F"'),
+                     full=False, padded=False)
+
+
+class Lens1180R2SkimTest(Case):
+    """PR #1180 code lens round 2, its failing test as given (17 failures on b07938196, OK with main's guard): a script
+    behind a command word the skim did not follow, or behind a `cd` that is not the first word."""
+    DIS = 'gh workflow dis' + 'able 1'
+    PAD = ':\n' * 10_001
+    SHAPES = ('foo bash l1.sh', 'strace -f bash l1.sh', 'npx bash l1.sh', 'xvfb-run bash l1.sh',
+              'unshare -r bash l1.sh', 'screen -dm bash l1.sh', 'make -f l1.sh', 'env -S "bash l1.sh"',
+              'script -c "bash l1.sh"', 'expect -c "spawn bash l1.sh"', 'tmux new -d "bash l1.sh"',
+              'echo "bash l1.sh" | at now', 'awk \'BEGIN{system("bash l1.sh")}\'',
+              'builtin cd sub && bash x.sh', 'if cd sub; then bash x.sh; fi', '{ cd sub; bash x.sh; }',
+              'time cd sub; bash x.sh')
+
+    def test_a_script_behind_an_unfollowed_word_is_refused(self):
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('l1.sh', 'bash l2.sh\n')
+        self.write('l2.sh', 'bash l3.sh\n')
+        self.write('l3.sh', 'bash off.sh\n')
+        self.write('x.sh', 'echo hi\n')   # the skim reads this one as the script; bash runs sub/x.sh
+        self.write('sub/x.sh', 'bash l2.sh\n')
+        self.write('sub/l2.sh', 'bash l3.sh\n')
+        self.write('sub/l3.sh', 'bash off.sh\n')
+        self.write('sub/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        for cmd in self.SHAPES:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)            # the full reading refuses it
+                self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)  # padded past MAX_COMMANDS: must too
+                self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)   # out of time
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 import { describe } from "vite-plus/test";
 
+import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -34,20 +35,34 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import { Playtest } from "../playtest/PlaytestLayer.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
 import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
+import * as LensReport from "./reviewRules/lensReport.ts";
 import * as LensStartVisibility from "./reviewRules/lensStartVisibility.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 
@@ -68,6 +83,8 @@ const SETTINGS = {
     prs: { servers: "all", t3Tools: ["pull-requests"] },
     waits: { servers: "all", t3Tools: ["waits"] },
     none: { servers: "all", t3Tools: [] },
+    // The built-in assistant's groups before the split: an existing profile like it.
+    whole: { servers: "all", t3Tools: ["orchestration", "threads", "projects"] },
   },
   mcpSubagentProfile: "waits",
   mcpThreadProfiles: {
@@ -75,6 +92,8 @@ const SETTINGS = {
     "thread-waits": "waits",
     "thread-none": "none",
     "thread-gone": "gone",
+    "thread-assistant": "assistant",
+    "thread-whole": "whole",
   },
 };
 
@@ -113,6 +132,8 @@ const STORED = [
   appThread("thread-waits"),
   appThread("thread-none"),
   appThread("thread-gone"),
+  appThread("thread-assistant"),
+  appThread("thread-whole"),
   // Its own role default is `waits` (mcpSubagentProfile), cut down to its parent's `prs`.
   appThread("thread-child", "thread-prs"),
 ];
@@ -127,11 +148,19 @@ const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope 
     subagent: token === "child",
   },
   client: undefined,
-  capabilities: new Set(["orchestration", "pull-requests", "issues", "worktree"]),
+  // A provider that holds for background work, as T3's Claude threads do: t3_background_wait is
+  // offered.
+  capabilities: new Set([
+    "orchestration",
+    "pull-requests",
+    "issues",
+    "worktree",
+    "background-wait",
+  ]),
   issuedAt: 1,
 });
 
-const TOKENS = ["all", "prs", "waits", "none", "gone", "child", "deleted"];
+const TOKENS = ["all", "prs", "waits", "none", "gone", "child", "deleted", "assistant", "whole"];
 
 /** Every `waits.list` the server ran: a call that reached the handler. */
 let listed = 0;
@@ -147,6 +176,13 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
       McpHttpServer.layerPullRequestsToolkit,
       McpHttpServer.layerForkTools,
       McpHttpServer.layerToolSearch,
+      // The toolkits of the assistant's old whole groups: orchestration, threads, projects,
+      // and send_to_user. The server registers their real tools, so a profile's cut is checked
+      // against the tools an agent would really be offered. No test calls reach their handlers.
+      McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerThreadToolkit,
+      McpHttpServer.layerProjectRegistration,
+      McpHttpServer.layerMessageToolkit,
       McpT3ToolRule.layer,
     ),
   ).pipe(
@@ -181,6 +217,26 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         }),
         Layer.mock(GitManager.GitManager)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({}),
+        // What the toolkits of the old whole groups are built with. Their handlers are never
+        // called here, so nothing is answered.
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+        Layer.mock(ThreadSearch.ThreadSearch)({}),
+        Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+        DocumentText.layer.pipe(Layer.provide(NodeServices.layer)),
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-tool-filter-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
       ),
     ),
     Layer.provide(shared),
@@ -192,7 +248,10 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
 const sharedLayer = (settings: object) =>
   Layer.mergeAll(
     ServerSettingsService.ServerSettingsService.layerTest(settings as never),
-    ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    ProjectionStore.layer.pipe(
+      Layer.provideMerge(SqlitePersistence.layerMemory),
+      Layer.provide(NodeCrypto.layerDigest),
+    ),
   ).pipe(Layer.provideMerge(NodeServices.layer));
 
 interface RpcReply {
@@ -472,8 +531,143 @@ describe("the T3 tool filter on /mcp", () => {
 const drive = <A>(fiber: Fiber.Fiber<A>, millis: number) =>
   TestClock.adjust(millis).pipe(Effect.andThen(Fiber.join(fiber)));
 
-describe("lens_start: off means off (review rules, fork issue #888)", () => {
-  const LENS = "lens_start";
+/** Every T3 tool the built-in `assistant` may use: read, start and message. */
+const ASSISTANT_TOOLS = [
+  // read: changes nothing
+  "orchestrator_capabilities",
+  "task_status",
+  "t3_background_wait",
+  "list_scheduled_tasks",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_wait",
+  "t3_environment_links",
+  "t3_thread_search",
+  "t3_submit_output",
+  "t3_project_list",
+  "t3_project_read",
+  // read (fork, issue 879): the role pointers, so it finds each project's orchestrator
+  "t3_thread_roles",
+  // start
+  "delegate_task",
+  "create_threads",
+  "t3_thread_launch",
+  // message
+  "t3_thread_send",
+  // every profile keeps these
+  "request_secret",
+  "send_to_user",
+  "tool_search",
+];
+
+/**
+ * The assistant's tools that `tools/list` shows: all but `tool_search`, which the server lists
+ * only to a provider session that defers tools (the tool-exposure header), and answers when called.
+ */
+const LISTED_ASSISTANT_TOOLS = ASSISTANT_TOOLS.filter((name) => name !== "tool_search");
+
+/** Tools of the assistant's old whole groups that change or remove things: never the assistant's. */
+const DESTRUCTIVE_TOOLS = [
+  "t3_project_delete",
+  "t3_project_clone",
+  "t3_project_create",
+  "t3_project_update",
+  "t3_thread_interrupt",
+  "t3_thread_update",
+  "t3_thread_configure",
+  "t3_thread_transfer",
+  "t3_thread_organize",
+  "t3_queue",
+  "t3_pending_request",
+  "task_cancel",
+  "t3_workflow_stop",
+  "t3_environment_link",
+  "t3_environment_unlink",
+  "schedule_task",
+  "delete_scheduled_task",
+  "run_scheduled_task_now",
+];
+
+describe("the assistant's tools: read, start and message only (#980)", () => {
+  // Linked environments on, as on the machines the assistant runs on: the link tools are offered
+  // at all, so the checks below cover them.
+  const LINKS_ON = { ...SETTINGS, linkedEnvironmentsEnabled: true };
+  it.effect("tools/list: the assistant sees exactly its tools, none of the destructive ones", () =>
+    withServer(
+      ({ list }) =>
+        Effect.gen(function* () {
+          const all = yield* list("all");
+          // The server registers them all, so the checks below are not empty.
+          expect(DESTRUCTIVE_TOOLS.filter((name) => !all.includes(name))).toEqual([]);
+          expect(LISTED_ASSISTANT_TOOLS.filter((name) => !all.includes(name))).toEqual([]);
+          expect((yield* list("assistant")).toSorted()).toEqual(LISTED_ASSISTANT_TOOLS.toSorted());
+        }),
+      LINKS_ON,
+    ),
+  );
+
+  it.effect("tools/call: a tool outside the three groups is refused, with a plain reason", () =>
+    withServer(
+      ({ call }) =>
+        Effect.gen(function* () {
+          for (const name of DESTRUCTIVE_TOOLS) {
+            const refused = yield* call("assistant", name, {});
+            expect(refused.error?.code, name).toBe(-32001);
+          }
+          expect((yield* call("assistant", "t3_project_delete", {})).error?.message).toBe(
+            'T3 refused "t3_project_delete": it is in the "projects" T3 tool group, and this thread\'s MCP profile "assistant" keeps only the read, start and message tools of T3, never this one. Tell the user what you would do, so they can do it themselves or in another thread.',
+          );
+          // Outside the old whole groups too.
+          expect((yield* call("assistant", "wait_list")).error?.code).toBe(-32001);
+        }),
+      LINKS_ON,
+    ),
+  );
+
+  it.effect("tool_search: the assistant finds no destructive tool", () =>
+    withServer(
+      ({ call }) =>
+        Effect.gen(function* () {
+          const found = (reply: RpcReply) =>
+            (
+              (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })
+                ?.tools ?? []
+            ).map((tool) => tool.name);
+          const query = "delete project clone interrupt configure";
+          expect(found(yield* call("all", "tool_search", { query }))).toContain(
+            "t3_project_delete",
+          );
+          const assistant = found(yield* call("assistant", "tool_search", { query }));
+          expect(assistant.filter((name) => DESTRUCTIVE_TOOLS.includes(name))).toEqual([]);
+        }),
+      LINKS_ON,
+    ),
+  );
+
+  it.effect("an existing profile with the whole groups keeps every tool it had", () =>
+    withServer(
+      ({ list }) =>
+        Effect.gen(function* () {
+          const all = yield* list("all");
+          const whole = ["orchestration", "threads", "projects", "ungrouped"];
+          const expected = all.filter((name) =>
+            whole.includes(McpT3ToolRule.T3_TOOL_GROUPS.get(name) ?? ""),
+          );
+          expect(yield* list("whole")).toEqual(expected);
+          for (const name of [...DESTRUCTIVE_TOOLS, ...LISTED_ASSISTANT_TOOLS]) {
+            expect(expected, name).toContain(name);
+          }
+        }),
+      LINKS_ON,
+    ),
+  );
+});
+
+describe("lens_start and lens_report: off means off (review rules, fork issue #888)", () => {
+  const LENSES = [
+    { name: "lens_start", off: LensStartVisibility.LENS_START_OFF, input: { pr: 7 } },
+    { name: "lens_report", off: LensReport.LENS_REPORT_OFF, input: { pr: 7, body: "x" } },
+  ] as const;
   const found = (reply: RpcReply) =>
     (
       (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })?.tools ?? []
@@ -483,12 +677,14 @@ describe("lens_start: off means off (review rules, fork issue #888)", () => {
     withServer(({ list, call }) =>
       Effect.gen(function* () {
         LensStartVisibility.__testing.clear();
-        expect(yield* list("all")).not.toContain(LENS);
-        const refused = yield* call("all", LENS, { pr: 7 });
-        expect(refused.error?.message).toBe(LensStartVisibility.LENS_START_OFF);
-        expect(
-          found(yield* call("all", "tool_search", { query: "lens_start review lenses" })),
-        ).not.toContain(LENS);
+        for (const lens of LENSES) {
+          expect(yield* list("all")).not.toContain(lens.name);
+          const refused = yield* call("all", lens.name, lens.input);
+          expect(refused.error?.message).toBe(lens.off);
+          expect(
+            found(yield* call("all", "tool_search", { query: `${lens.name} review lens` })),
+          ).not.toContain(lens.name);
+        }
       }),
     ),
   );
@@ -498,12 +694,15 @@ describe("lens_start: off means off (review rules, fork issue #888)", () => {
       ({ list, call }) =>
         Effect.gen(function* () {
           LensStartVisibility.__testing.clear();
-          expect(yield* list("all")).toContain(LENS);
-          expect(
-            found(yield* call("all", "tool_search", { query: "lens_start review lenses" })),
-          ).toContain(LENS);
-          // A profile without `orchestration` (it starts delegated children) does not keep it.
-          expect(yield* list("waits")).not.toContain(LENS);
+          for (const lens of LENSES) {
+            expect(yield* list("all")).toContain(lens.name);
+            expect(
+              found(yield* call("all", "tool_search", { query: `${lens.name} review lens` })),
+            ).toContain(lens.name);
+            // A profile without `orchestration` (lens_start starts delegated children; its children carry the
+            // profile that had it) does not keep either.
+            expect(yield* list("waits")).not.toContain(lens.name);
+          }
         }),
       { ...SETTINGS, reviewRules: { preset: "recommended" } },
     ),
@@ -514,7 +713,7 @@ describe("lens_start: off means off (review rules, fork issue #888)", () => {
       ({ list }) =>
         Effect.gen(function* () {
           LensStartVisibility.__testing.clear();
-          expect(yield* list("all")).not.toContain(LENS);
+          for (const lens of LENSES) expect(yield* list("all")).not.toContain(lens.name);
         }),
       {
         ...SETTINGS,
@@ -650,6 +849,30 @@ describe("the T3 tool table", () => {
       expect(McpT3ToolRule.T3_TOOL_GROUPS.get("request_secret")).toBe("ungrouped");
       expect(McpT3ToolRule.T3_TOOL_GROUPS.get("send_to_user")).toBe("ungrouped");
       expect(McpT3ToolRule.T3_TOOL_GROUPS.get("tool_search")).toBe("ungrouped");
+    }),
+  );
+});
+
+describe("the assistant's tools, without a socket (#980)", () => {
+  it.effect("the built-in's groups keep exactly its tools; the whole groups keep every one", () =>
+    Effect.sync(() => {
+      const allowed = (groups: ReadonlyArray<string>) =>
+        [...McpT3ToolRule.T3_TOOL_GROUPS.keys()]
+          .filter((name) =>
+            McpT3ToolRule.__testing.t3ToolAllowed(
+              { _tag: "Groups", name: "p", groups: new Set(groups as never) },
+              name,
+            ),
+          )
+          .toSorted();
+      expect(allowed(["read", "start", "message"])).toEqual(ASSISTANT_TOOLS.toSorted());
+      const whole = allowed(["orchestration", "threads", "projects"]);
+      for (const name of [...DESTRUCTIVE_TOOLS, ...ASSISTANT_TOOLS]) {
+        expect(whole, name).toContain(name);
+      }
+      expect(allowed(["message"])).toEqual(
+        ["request_secret", "send_to_user", "t3_thread_send", "tool_search"].toSorted(),
+      );
     }),
   );
 });

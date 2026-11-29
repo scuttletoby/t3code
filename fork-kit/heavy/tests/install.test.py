@@ -5,7 +5,9 @@ No root, no systemd, no network.
 """
 # CI's checkout is shallow without tags, so the test that runs an older release's installer skips there (it runs locally):
 # fork-ci: may skip Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity
-import contextlib, importlib.machinery, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, unittest
+# fork-ci: may skip Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too
+import contextlib, importlib.machinery, importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 OLDER_RELEASE = 'ci/v22'   # a released installer from before the t3-capacity link (its uninstall is run below)
 
@@ -14,7 +16,7 @@ CAPACITY = os.path.join(os.path.dirname(os.path.dirname(KIT)), 'packages', 'shar
 SHA1, SHA2 = 'a' * 40, 'b' * 40
 OLD_WRAPPER = b'#!/bin/sh\nexec systemd-run --user --scope --quiet --slice=heavy.slice --collect -- "$@"\n'
 OLD_CAPACITY = b'#!/bin/sh\necho "available=9999MB swapfree=9999MB load=0/4cores"; echo OK\n'   # a host's own copy
-CAPACITY_LINK = '/usr/local/libexec/heavy/current/bin/t3-capacity'
+CAPACITY_LINK = '/usr/local/libexec/heavy/current/bin/t3-capacity'   # the form every installer from ci/v23 on knows
 
 
 def load(path=os.path.join(KIT, 'sbin', 'heavy-install')):
@@ -153,7 +155,7 @@ class Install(unittest.TestCase):
         r = subprocess.run([sys.executable, '-I', '-B', self.resolve('/usr/local/bin/t3-capacity'), '--help'],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('t3-capacity [--kind KIND] [MB]', r.stdout)
+        self.assertIn('t3-capacity [--kind KIND] [--long] [MB]', r.stdout)
         with open(self.path('/etc/heavy/installed.tsv')) as f:
             self.assertIn(f'/usr/local/bin/t3-capacity\tlink\t{CAPACITY_LINK}\n', f.read())
         self.assertEqual(self.run_main('self-check')[0], 0)
@@ -246,25 +248,16 @@ class Install(unittest.TestCase):
         self.run_old_capacity()
 
     def test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity(self):
-        repo = os.path.dirname(os.path.dirname(KIT))
-        r = subprocess.run(['git', '-C', repo, 'rev-parse', '--verify', '-q', OLDER_RELEASE + '^{commit}'],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
+        m_old, source = self.older_installer(OLDER_RELEASE)
+        if m_old is None:
             self.skipTest(f'{OLDER_RELEASE} is not in this checkout (a shallow clone without tags); '
                           f'test_kept_t3_capacity_is_outside_every_folder_an_uninstall_deletes covers its deletes')
-        older = os.path.join(self.root, 'older-release')
-        os.mkdir(older)
-        tree = subprocess.run(['git', '-C', repo, 'archive', OLDER_RELEASE, 'fork-kit', 'packages/shared/src/capacity'],
-                              capture_output=True, timeout=120, check=True).stdout
-        subprocess.run(['tar', '-x', '-C', older], input=tree, check=True, timeout=120)
-        m_old = load(os.path.join(older, 'fork-kit', 'heavy', 'sbin', 'heavy-install'))
-        m_old.PREFIX, m_old.ROOT_UID = self.root, os.geteuid()
         self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
         self.assertEqual(self.install('--replace-t3-capacity')[0], 0)
         # the rollback: the older installer installs its own release over this state, then uninstalls
-        code, _, err = self.run_main('install', '--source', os.path.join(older, 'fork-kit', 'heavy'), '--sha', SHA2,
-                                     m=m_old)
+        code, _, err = self.run_main('install', '--source', source, '--sha', SHA2, m=m_old)
         self.assertEqual(code, 0, err)
+        # the link names `current`: the older release's own t3-capacity runs, as its heavy does
         self.assertEqual(self.resolve('/usr/local/bin/t3-capacity'),
                          self.path(f'/usr/local/libexec/heavy/versions/{SHA2}/bin/t3-capacity'))
         code, _, err = self.run_main('uninstall', m=m_old)
@@ -272,6 +265,205 @@ class Install(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy')))
         self.assertFalse(os.path.exists(self.path('/etc/heavy')))
         self.assert_older_uninstall_left_the_kept_copy_then_restore()
+
+    def older_installer(self, release):
+        """The heavy-install of RELEASE (a ci/vN tag), loaded on the fake root, or None without the tag (CI)."""
+        repo = os.path.dirname(os.path.dirname(KIT))
+        r = subprocess.run(['git', '-C', repo, 'rev-parse', '--verify', '-q', release + '^{commit}'],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return None, None
+        older = os.path.join(self.root, 'older-' + release.replace('/', '-'))
+        os.mkdir(older)
+        paths = ['fork-kit']   # releases before heavy facts (ci/v20 and older) have no capacity rule folder
+        if subprocess.run(['git', '-C', repo, 'cat-file', '-e', release + ':packages/shared/src/capacity'],
+                          capture_output=True, timeout=60).returncode == 0:
+            paths.append('packages/shared/src/capacity')
+        tree = subprocess.run(['git', '-C', repo, 'archive', release, *paths],
+                              capture_output=True, timeout=120, check=True).stdout
+        subprocess.run(['tar', '-x', '-C', older], input=tree, check=True, timeout=120)
+        m_old = load(os.path.join(older, 'fork-kit', 'heavy', 'sbin', 'heavy-install'))
+        m_old.PREFIX, m_old.ROOT_UID = self.root, os.geteuid()
+        return m_old, os.path.join(older, 'fork-kit', 'heavy')
+
+    def run_kit_capacity(self):
+        """/usr/local/bin/t3-capacity resolves to a kit copy that is there and starts."""
+        real = self.resolve('/usr/local/bin/t3-capacity')
+        self.assertTrue(os.path.isfile(real), real)
+        r = subprocess.run([sys.executable, '-I', '-B', real, '--help'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # The usage line of every release that ships it: ci/v23 to ci/v33 print `[--kind KIND] [MB]`, #1150 (ci/v34
+        # on) added `[--long]`. The tag-only rollback test runs the older copies through here too.
+        self.assertRegex(r.stdout, r'\n  t3-capacity \[--kind KIND\] (\[--long\] )?\[MB\]\n')
+
+    def test_a_rollback_to_a_release_without_t3_capacity_is_mended_by_either_line(self):
+        # ci/v20 or older switches `current` to a release without bin/t3-capacity. The README says to run this
+        # release's uninstall first; without it the link points at a missing file until one of the two lines below.
+        # Here its switch is made by hand (CI has no tags; the real ci/v20 runs in the next test).
+        for mend in ('install', 'uninstall'):
+            with self.subTest(mend=mend):
+                shutil.rmtree(self.root)
+                os.makedirs(self.path('/usr/local/bin'))
+                self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
+                self.assertEqual(self.install('--replace-t3-capacity')[0], 0)
+                old_release = self.path(f'/usr/local/libexec/heavy/versions/{SHA2}')
+                os.makedirs(old_release + '/bin')
+                shutil.copy2(os.path.join(KIT, 'bin', 'heavy'), old_release + '/bin/heavy')
+                os.unlink(self.path('/usr/local/libexec/heavy/current'))
+                os.symlink(f'/usr/local/libexec/heavy/versions/{SHA2}', self.path('/usr/local/libexec/heavy/current'))
+                self.assertFalse(os.path.exists(self.resolve('/usr/local/bin/t3-capacity')))   # the documented gap
+                code, out, err = self.install() if mend == 'install' else self.run_main('uninstall')
+                self.assertEqual(code, 0, err)
+                if mend == 'install':                                 # rolling forward again: the usual line
+                    self.assertEqual(os.readlink(self.path('/usr/local/bin/t3-capacity')), CAPACITY_LINK)
+                    self.run_kit_capacity()
+                    self.assertEqual(self.run_main('self-check')[0], 0)
+                else:                                                 # the broken kit link: the host's copy back
+                    self.run_old_capacity()
+                    self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy-kept')))
+
+    def assert_release_in_use(self, sha):
+        """heavy and t3-capacity on PATH are both release SHA's, and t3-capacity starts."""
+        for cmd in ('heavy', 't3-capacity'):
+            self.assertEqual(self.resolve(f'/usr/local/bin/{cmd}'),
+                             self.path(f'/usr/local/libexec/heavy/versions/{sha}/bin/{cmd}'), cmd)
+        self.run_kit_capacity()
+
+    def test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too(self):
+        # #1095: ci/v23 is the first release that links t3-capacity, ci/v33 the last before #933. Each must see this
+        # release's link as its own: switch it with heavy, print no note or WARNING, take --replace-t3-capacity.
+        for release in ('ci/v23', 'ci/v33', 'ci/v20'):
+            with self.subTest(release=release):
+                shutil.rmtree(self.root)
+                os.makedirs(self.path('/usr/local/bin'))
+                m_old, source = self.older_installer(release)
+                if m_old is None:
+                    self.skipTest(f'{release} is not in this checkout (a shallow clone without tags); '
+                                  'test_a_rollback_to_a_release_without_t3_capacity_is_mended_by_either_line '
+                                  'covers ci/v20 by hand')
+                self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
+                self.assertEqual(self.install('--replace-t3-capacity')[0], 0)
+                if release == 'ci/v20':
+                    # no bin/t3-capacity there: the README's order is this release's uninstall first, which puts
+                    # the host's copy back; ci/v20 does not know t3-capacity and leaves it running
+                    self.assertEqual(self.run_main('uninstall')[0], 0)
+                    code, out, err = self.run_main('install', '--source', source, '--sha', SHA2, m=m_old)
+                    self.assertEqual(code, 0, err)
+                    self.run_old_capacity()
+                    self.assertEqual(self.install('--replace-t3-capacity')[0], 0)   # roll forward again
+                    self.assert_release_in_use(SHA1)
+                else:
+                    code, out, err = self.run_main('install', '--source', source, '--sha', SHA2, m=m_old)
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn('note:', out)
+                    self.assertNotIn('WARNING', out)
+                    self.assert_release_in_use(SHA2)
+                    code, out, err = self.run_main('install', '--source', source, '--sha', SHA2,
+                                                   '--replace-t3-capacity', m=m_old)
+                    self.assertEqual(code, 0, err)                    # runs again with the option: not refused
+                    self.assertEqual(self.run_main('self-check', m=m_old)[0], 0)
+                    code, out, err = self.install()                   # roll forward again
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn('note:', out)
+                    self.assert_release_in_use(SHA1)
+                    self.assertEqual(self.run_main('self-check')[0], 0)
+                code, out, err = self.run_main('uninstall')           # this release's uninstall: the old copy back
+                self.assertEqual(code, 0, err)
+                self.run_old_capacity()
+                self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy-kept')))
+
+    def test_uninstall_never_leaves_the_command_missing(self):
+        # #933 1: the kept copy replaces the kit's link in one rename; there is no step without a t3-capacity
+        self.write_old('/usr/local/bin/heavy', OLD_WRAPPER)
+        self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
+        self.assertEqual(self.install('--replace-t3-capacity')[0], 0)
+        missing = []
+        real_unlink, real_replace = os.unlink, os.replace
+
+        def watch(fn):
+            def call(*args, **kw):
+                out = fn(*args, **kw)
+                for path in ('/usr/local/bin/heavy', '/usr/local/bin/t3-capacity'):
+                    if not os.path.lexists(self.path(path)):
+                        missing.append(path)
+                return out
+            return call
+
+        with mock.patch.object(os, 'unlink', watch(real_unlink)), mock.patch.object(os, 'replace', watch(real_replace)):
+            code, out, err = self.run_main('uninstall')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(missing, [])
+        self.run_old_capacity()
+
+    def test_uninstall_stopped_before_its_rename_then_run_again(self):
+        # #933 1 and 2: a stop between the copy and its rename leaves the kit's link, which still runs
+        self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
+        self.assertEqual(self.install('--replace-t3-capacity')[0], 0)
+        real_replace = os.replace
+
+        def stop(src, dst, *a, **kw):
+            if dst == self.path('/usr/local/bin/t3-capacity'):
+                raise OSError('stopped before the rename (test)')
+            return real_replace(src, dst, *a, **kw)
+
+        with mock.patch.object(os, 'replace', stop), self.assertRaises(OSError):
+            self.run_main('uninstall')
+        self.assertEqual(os.readlink(self.path('/usr/local/bin/t3-capacity')), CAPACITY_LINK)
+        self.run_kit_capacity()
+        code, out, err = self.run_main('uninstall')
+        self.assertEqual(code, 0, err)
+        self.run_old_capacity()
+        self.assertEqual(sorted(os.listdir(self.path('/usr/local/bin'))), ['t3-capacity'])   # no .restore
+        self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy-kept')))
+        self.assertEqual(self.run_main('uninstall')[0], 0)            # again, on an empty prefix: fine
+        self.run_old_capacity()
+
+    def test_a_keep_stopped_before_its_rename_leaves_no_kept_folder_after_uninstall(self):
+        # #933 2: the copy into heavy-kept/ stopped before its rename; then the owner uninstalls
+        self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
+        real_replace = os.replace
+
+        def stop(src, dst, *a, **kw):
+            if src.endswith('.tmp') and '/heavy-kept/' in src:
+                raise OSError('stopped before the rename (test)')
+            return real_replace(src, dst, *a, **kw)
+
+        with mock.patch.object(os, 'replace', stop), self.assertRaises(OSError):
+            self.install('--replace-t3-capacity')
+        self.assertEqual([n.endswith('.tmp') for n in os.listdir(self.path('/usr/local/libexec/heavy-kept'))],
+                         [True])
+        self.run_old_capacity()
+        code, out, err = self.run_main('uninstall')
+        self.assertEqual(code, 0, err)
+        self.run_old_capacity()
+        self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy-kept')))
+
+    def test_a_link_swap_stopped_half_way_leaves_no_temporary_link(self):
+        # #933 2: a stop between the new link and its rename leaves `<path>.new-link`; then the line runs again, or
+        # the owner uninstalls
+        real_replace = os.replace
+
+        def stop(src, dst, *a, **kw):
+            if src.endswith('/t3-capacity.new-link'):
+                raise OSError('stopped before the rename (test)')
+            return real_replace(src, dst, *a, **kw)
+
+        for then in ('install', 'uninstall'):
+            with self.subTest(then=then):
+                shutil.rmtree(self.root)
+                os.makedirs(self.path('/usr/local/bin'))
+                with mock.patch.object(os, 'replace', stop), self.assertRaises(OSError):
+                    self.install()
+                self.assertTrue(os.path.islink(self.path('/usr/local/bin/t3-capacity.new-link')))
+                code, out, err = self.install() if then == 'install' else self.run_main('uninstall')
+                self.assertEqual(code, 0, err)
+                left = [n for n in os.listdir(self.path('/usr/local/bin')) if '.' in n]
+                self.assertEqual(left, [])
+        # one left beside a link that is right already (another run made the link after this one stopped)
+        self.assertEqual(self.install()[0], 0)
+        os.symlink('/nowhere', self.path('/usr/local/bin/t3-capacity.new-link'))
+        self.assertEqual(self.install()[0], 0)
+        self.assertFalse(os.path.lexists(self.path('/usr/local/bin/t3-capacity.new-link')))
 
     def test_t3_capacity_swap_fails_old_command_still_works_then_run_again(self):
         self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
@@ -469,6 +661,168 @@ class Install(unittest.TestCase):
         self.assertEqual(self.run_main('uninstall')[0], 0)
         self.assertFalse(os.path.exists(unit))
 
+    def write_meminfo(self, total_mb, swap_mb=1024, cgroup2=True):
+        os.makedirs(self.path('/proc'), exist_ok=True)
+        with open(self.path('/proc/meminfo'), 'w') as f:
+            f.write(f'MemTotal:       {total_mb * 1024} kB\nMemFree:          524288 kB\n'
+                    f'SwapTotal:      {swap_mb * 1024} kB\nSwapFree:       {swap_mb * 1024} kB\n')
+        os.makedirs(self.path('/sys/fs/cgroup'), exist_ok=True)
+        controllers = self.path('/sys/fs/cgroup/cgroup.controllers')
+        if cgroup2:
+            with open(controllers, 'w') as f:
+                f.write('cpu memory pids\n')
+        elif os.path.exists(controllers):
+            os.unlink(controllers)
+
+    def slice_text(self, name='heavy.slice'):
+        with open(self.path(f'/etc/systemd/user/{name}')) as f:
+            return f.read()
+
+    def write_foreign_unit(self):
+        os.makedirs(self.path('/etc/systemd/user'), exist_ok=True)
+        with open(self.path('/etc/systemd/user/heavy.slice'), 'w') as f:
+            f.write('[Slice]\nMemoryMax=1G\n')
+
+    # (MemTotal MB, swap MB, cgroup v2, MemoryMax, MemoryHigh) with today's capacity rule. MemoryMax = MemTotal less
+    # t3-capacity's margin and the agent floor (2 x 768 MB), rounded down to 64 MB; MemoryHigh 90 % of it, rounded
+    # down. The margin is 10 % (at least 1024 MB) with swap and piece caps, 150 % of that without either (rounded up).
+    AUTO_CASES = [(16384, 1024, True, 13184, 11840),    # 16384 - 1638 - 1536 = 13210
+                  (8192, 1024, True, 5632, 5056),       # 8192 - 1024 - 1536 = 5632
+                  (16384, 0, True, 12352, 11072),       # no swap: 16384 - 2458 - 1536 = 12390
+                  (8192, 0, True, 5120, 4608),          # no swap: 8192 - 1536 - 1536 = 5120
+                  (16384, 1024, False, 12352, 11072)]   # no piece caps (cgroup v1): the wide margin too
+
+    def test_memory_auto_works_out_the_caps_from_the_machine(self):
+        for total, swap, cgroup2, top, high in self.AUTO_CASES:
+            with self.subTest(total=total, swap=swap, cgroup2=cgroup2):
+                self.write_meminfo(total, swap, cgroup2)
+                code, out, err = self.install('--memory-auto', '--cpu-weight', '40')
+                self.assertEqual(code, 0, err)
+                text = self.slice_text()
+                for line in (self.m.AUTO_MARK, f'MemoryMax={top}M', f'MemoryHigh={high}M', 'CPUWeight=40'):
+                    self.assertIn(line + '\n', text)
+                self.assertIn(f'MemoryMax {top}M, MemoryHigh {high}M', out)
+                self.assertEqual(self.run_main('self-check')[0], 0)
+
+    def test_memory_auto_caps_follow_the_machine_on_the_next_run(self):
+        self.write_meminfo(16384)
+        self.assertEqual(self.install('--memory-auto', '--swap-max', '1G')[0], 0)
+        self.write_meminfo(8192)                                  # the machine was given less memory
+        code, out, err = self.install(sha=SHA2)                   # the upgrade line: no options
+        self.assertEqual(code, 0, err)
+        text = self.slice_text()
+        for line in (self.m.AUTO_MARK, 'MemoryMax=5632M', 'MemoryHigh=5056M', 'MemorySwapMax=1G'):
+            self.assertIn(line + '\n', text)
+        self.assertIn('daemon-reload', out)
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        self.write_meminfo(16384)                                 # and more again: 13210 MB rounds down to 13184
+        self.assertEqual(self.install(sha=SHA2)[0], 0)
+        self.assertIn('MemoryMax=13184M\n', self.slice_text())
+        for total in (16384, 16380):                              # the same, then a kernel's few MB less
+            with self.subTest(total=total):
+                self.write_meminfo(total)
+                before = self.snapshot()
+                code, out, err = self.install(sha=SHA2)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn('daemon-reload', out)
+                self.assertEqual(self.snapshot(), before)
+        code, _, err = self.install('--cpu-weight', '40', sha=SHA2)   # an extra alone keeps the caps automatic
+        self.assertEqual(code, 0, err)
+        self.assertIn('MemoryMax=13184M\n', self.slice_text())
+        self.assertIn('CPUWeight=40\n', self.slice_text())
+        self.assertNotIn('MemorySwapMax', self.slice_text())    # the extras given are the extras kept
+
+    def test_fixed_limits_turn_memory_auto_off(self):
+        self.write_meminfo(16384)
+        self.assertEqual(self.install('--memory-auto')[0], 0)
+        self.assertEqual(self.install('--memory-max', '6G')[0], 0)
+        self.write_meminfo(8192)
+        self.assertEqual(self.install(sha=SHA2)[0], 0)
+        text = self.slice_text()
+        self.assertIn('MemoryMax=6G\n', text)
+        self.assertNotIn('MemoryHigh', text)
+        self.assertNotIn(self.m.AUTO_MARK, text)
+
+    def test_a_switch_that_stops_half_way_keeps_the_new_way_on_the_next_run(self):
+        for step in ('slice-unit', 'config'):
+            with self.subTest(step=step, to='fixed'):
+                self.write_meminfo(16384)
+                self.assertEqual(self.install('--memory-auto')[0], 0)
+                self.install('--memory-max', '6G', stop_after=step)
+                self.write_meminfo(8192)
+                self.assertEqual(self.install(sha=SHA2)[0], 0)
+                self.assertEqual(self.slice_text().count('MemoryMax=6G\n'), 1)
+                self.assertNotIn(self.m.AUTO_MARK, self.slice_text())
+            with self.subTest(step=step, to='auto'):
+                self.write_meminfo(16384)
+                self.install('--memory-auto', stop_after=step)
+                self.write_meminfo(8192)
+                self.assertEqual(self.install(sha=SHA2)[0], 0)
+                self.assertIn('MemoryMax=5632M\n', self.slice_text())
+
+    def test_memory_auto_refusals_write_nothing(self):
+        cases = [(['--memory-auto', '--memory-max', '6G'], 16384, 'not both'),
+                 (['--memory-auto', '--memory-high', '5G'], 16384, 'not both'),
+                 (['--memory-auto'], None, 'MemTotal'),            # no /proc/meminfo
+                 (['--memory-auto'], 3072, 'give --memory-max')]   # too small for a capped slice of 1 GB
+        for extra, total, want in cases:
+            with self.subTest(extra=extra, total=total):
+                shutil.rmtree(self.path('/proc'), ignore_errors=True)
+                if total:
+                    self.write_meminfo(total)
+                code, _, err = self.install(*extra)
+                self.assertEqual(code, 1, err)
+                self.assertIn(want, err)
+                self.assertFalse(os.path.exists(self.path('/etc/heavy')))
+
+    def test_memory_auto_refuses_a_bad_capacity_rule(self):
+        self.write_meminfo(16384)
+        top = tempfile.mkdtemp(prefix='heavy-source-')
+        self.addCleanup(shutil.rmtree, top, ignore_errors=True)
+        src = os.path.join(top, 'fork-kit', 'heavy')
+        shutil.copytree(KIT, src)
+        shutil.copytree(os.path.join(os.path.dirname(KIT), 'common'), os.path.join(top, 'fork-kit', 'common'))
+        shutil.copytree(CAPACITY, os.path.join(src, 'capacity'))
+        with open(os.path.join(CAPACITY, 'capacity-rule.json')) as f:
+            rule = json.load(f)
+        for where, value in ((('margin', 'minMb'), True), (('margin', 'minMb'), 10.9), (('margin', 'minMb'), -5),
+                             (('floors', 'agent'), '2')):
+            with self.subTest(where=where, value=value):
+                bad = json.loads(json.dumps(rule))
+                bad[where[0]][where[1]] = value
+                with open(os.path.join(src, 'capacity', 'capacity-rule.json'), 'w') as f:
+                    json.dump(bad, f)
+                code, _, err = self.install('--memory-auto', source=src)
+                self.assertEqual(code, 1, err)
+                self.assertIn('the capacity rule cannot be used', err)
+                self.assertFalse(os.path.exists(self.path('/etc/heavy')))
+
+    def test_memory_auto_refuses_a_broken_line_in_its_unit(self):
+        self.write_meminfo(16384)
+        self.assertEqual(self.install('--memory-auto', '--cpu-weight', '40')[0], 0)
+        path = self.path('/etc/systemd/user/heavy.slice')
+        text = self.slice_text()
+        with open(path, 'w') as f:
+            f.write(text.replace('CPUWeight=40\n', 'CPUWeight=40 x\n'))
+        code, _, err = self.install(sha=SHA2)
+        self.assertEqual(code, 1, err)
+        self.assertIn('bad line', err)
+        self.assertEqual(self.install('--cpu-weight', '50', sha=SHA2)[0], 0)   # given again: fixed
+        self.assertIn('CPUWeight=50\n', self.slice_text())
+
+    def test_a_refused_run_leaves_nothing_that_overwrites_a_foreign_unit_later(self):
+        for first in (['--memory-auto'], ['--memory-max', '6G']):
+            with self.subTest(first=first):
+                self.write_meminfo(16384)
+                self.write_foreign_unit()
+                for sha in (SHA1, SHA2):                          # refused, and refused again
+                    code, _, err = self.install(*first, sha=sha)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn('was not written by this kit', err)
+                self.assertEqual(self.install(sha=SHA2)[0], 0)    # the plain upgrade line: uses it as it is
+                self.assertEqual(self.slice_text(), '[Slice]\nMemoryMax=1G\n')
+                self.assertNotIn('slice_unit', self.config())
+
     def test_a_slice_unit_someone_else_wrote_is_not_overwritten(self):
         os.makedirs(self.path('/etc/systemd/user'))
         with open(self.path('/etc/systemd/user/heavy.slice'), 'w') as f:
@@ -619,6 +973,38 @@ class Install(unittest.TestCase):
         self.m.ROOT_UID = os.geteuid() + 1
         self.assertEqual(self.install()[0], 1)
         self.assertEqual(self.run_main('uninstall')[0], 1)
+
+
+class Bootstrap(unittest.TestCase):
+    """bootstrap.sh hands each installer option to heavy-install. Run as a normal user it stops at "run this as root",
+    after reading its options, so these runs need no root and no network."""
+    BOOTSTRAP = os.path.join(KIT, 'bootstrap.sh')
+
+    def run_bootstrap(self, *args):
+        return subprocess.run(['sh', self.BOOTSTRAP, '--repo', 'o/fork', '--sha', SHA1, *args], capture_output=True,
+                              text=True, timeout=60)
+
+    @unittest.skipIf(os.geteuid() == 0, 'as root the bootstrap goes on to the network')
+    def test_every_installer_option_reaches_the_installer(self):
+        usage = subprocess.run([sys.executable, '-I', '-B', os.path.join(KIT, 'sbin', 'heavy-install'), 'install',
+                                '-h'], capture_output=True, text=True, timeout=60).stdout
+        opts = sorted(set(re.findall(r'\[(--[a-z][a-z0-9-]*)( [A-Z_]+)?\]', usage)))
+        self.assertIn(('--replace-t3-capacity', ''), opts)
+        for opt, value in opts:
+            with self.subTest(opt):
+                r = self.run_bootstrap(opt, *(['1'] if value else []))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('run this as root', r.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, 'as root the bootstrap goes on to the network')
+    def test_a_second_sha_or_source_is_refused(self):
+        for extra in (['--sha', SHA2], ['--sha=' + SHA2], ['--source', '/tmp/x'], ['--source=/tmp/x']):
+            with self.subTest(extra):
+                r = self.run_bootstrap('--replace-t3-capacity', *extra)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('after the installer options', r.stderr)
+        r = self.run_bootstrap('--bogus')
+        self.assertIn('unknown option --bogus', r.stderr)
 
 
 if __name__ == '__main__':

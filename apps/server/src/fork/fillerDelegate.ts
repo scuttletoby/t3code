@@ -28,10 +28,18 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
+/** One short message to the parent (the filler's idle alarm), sent as the wake is. */
+export const FILLER_NOTIFY_PATH = "/api/fork/delegate/notify";
+/** GET: each linked machine's status as T3 sees it (as t3_environment_links lists it), so the filler skips one
+ * that is offline instead of asking it every pass. */
+export const FILLER_LINKS_PATH = "/api/fork/delegate/links";
+/** The longest notify text; a longer one is cut. */
+export const NOTIFY_TEXT_MAX = 1500;
 
 /** One namespace per parent thread: the same request id gives the same task after a restart. */
 const fillerNamespace = (threadId: string) => `slot_filler:${threadId}`;
@@ -124,6 +132,15 @@ export const FillerStartInput = Schema.Struct({
 export type FillerStartInput = typeof FillerStartInput.Type;
 const decodeStart = Schema.decodeUnknownOption(Schema.fromJsonString(FillerStartInput));
 const encodeDelegate = Schema.encodeSync(OrchestratorMcpDelegateTaskInput);
+
+export const FillerNotifyInput = Schema.Struct({
+  parentThreadId: ThreadId,
+  /** One message per request id (and wake window): asking again with it never sends a second. */
+  requestId: RequestId,
+  text: Schema.String,
+});
+export type FillerNotifyInput = typeof FillerNotifyInput.Type;
+const decodeNotify = Schema.decodeUnknownOption(Schema.fromJsonString(FillerNotifyInput));
 
 export type StartAnswer =
   | { readonly type: "started"; readonly taskId: string; readonly childThreadId: string | null }
@@ -232,17 +249,63 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
   return yield* settle(answer);
 });
 
-/** One `delegate_task` answer, read from its tool result. */
-function startAnswerOf(result: McpSchema.CallToolResult): StartAnswer {
+/** One message to the parent, through the wake (queued after its run, once per request id, the slot gate's admission). */
+export type NotifyAnswer =
+  | { readonly type: "sent" }
+  | Extract<StartAnswer, { readonly type: "refused" }>;
+
+const notifyRefused = (code: string, message: string): NotifyAnswer => ({
+  type: "refused",
+  code,
+  message,
+});
+
+export const runFillerNotify = Effect.fn("FillerDelegate.notify")(function* (
+  world: FillerWorld,
+  input: FillerNotifyInput,
+): Effect.fn.Return<NotifyAnswer> {
+  const text = input.text.trim().slice(0, NOTIFY_TEXT_MAX);
+  if (text === "") return notifyRefused("bad_request", "text is empty; nothing sent");
+  const parent = yield* world.parent(input.parentThreadId);
+  if (parent === null) {
+    return notifyRefused(
+      "parent_missing",
+      `thread ${input.parentThreadId} is gone, deleted or archived; nothing sent`,
+    );
+  }
+  const sent = yield* world.wake(parent, input.requestId, text);
+  return sent === "sent"
+    ? ({ type: "sent" } as const)
+    : notifyRefused("slots_full", "no agent slot is free to give the parent a run; nothing sent");
+});
+
+const FailureJson = Schema.fromJsonString(
+  Schema.Struct({ code: Schema.String, message: Schema.optional(Schema.String) }),
+);
+const decodeFailureText = Schema.decodeUnknownOption(FailureJson);
+
+/**
+ * One `delegate_task` answer, read from its tool result. A refusal (its "return"-mode failure) carries no
+ * structuredContent: the MCP server writes the encoded OrchestratorMcpFailure as the text content, so its code is
+ * read from there. Without that, every refusal read as orchestration_error and an idle parent was never woken.
+ */
+export function startAnswerOf(result: McpSchema.CallToolResult): StartAnswer {
   const content = result.structuredContent as Record<string, unknown> | undefined;
   if (result.isError === true || content === undefined || typeof content.taskId !== "string") {
     const text = result.content
       .flatMap((part) => (part.type === "text" ? [part.text] : []))
       .join(" ");
-    return refused(
-      typeof content?.code === "string" ? content.code : "orchestration_error",
-      typeof content?.message === "string" ? content.message : text || "delegate_task refused",
-    );
+    if (typeof content?.code === "string") {
+      return refused(
+        content.code,
+        typeof content.message === "string" ? content.message : text || "delegate_task refused",
+      );
+    }
+    const failure = decodeFailureText(text);
+    if (Option.isSome(failure)) {
+      return refused(failure.value.code, failure.value.message ?? "delegate_task refused");
+    }
+    return refused("orchestration_error", text || "delegate_task refused");
   }
   return {
     type: "started",
@@ -354,6 +417,51 @@ const handleStart = Effect.fn("FillerDelegate.handleStart")(function* (
     state: "refused",
     code: answer.code,
     message: answer.message,
+  });
+});
+
+const handleNotify = Effect.fn("FillerDelegate.handleNotify")(function* (
+  auth: Auth,
+  world: FillerWorld,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const denied = yield* admitCaller(auth, request, AuthOrchestrationOperateScope);
+  if (denied !== null) return denied;
+  const body = yield* request.text.pipe(Effect.option);
+  const input = Option.flatMap(body, decodeNotify);
+  if (Option.isNone(input)) {
+    return json(400, {
+      state: "refused",
+      code: "bad_request",
+      message: "body must be { parentThreadId, requestId, text }",
+    });
+  }
+  const answer = yield* runFillerNotify(world, input.value);
+  if (answer.type === "sent") return json(200, { state: "sent" });
+  return json(answer.code === "parent_missing" ? 404 : answer.code === "bad_request" ? 400 : 409, {
+    state: "refused",
+    code: answer.code,
+    message: answer.message,
+  });
+});
+
+/** Each link's id, name and status only: never its addresses or access. A failed listing is a 503, so the caller
+ * keeps what it knew instead of reading every machine as offline. */
+const handleLinks = Effect.fn("FillerDelegate.handleLinks")(function* (
+  auth: Auth,
+  links: Pick<PeerLinks.PeerLinks["Service"], "list">,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const denied = yield* admitCaller(auth, request, AuthOrchestrationReadScope);
+  if (denied !== null) return denied;
+  const listed = yield* links.list.pipe(Effect.option);
+  if (Option.isNone(listed)) return HttpServerResponse.text("links unavailable", { status: 503 });
+  return json(200, {
+    links: listed.value.map((link) => ({
+      environmentId: link.environmentId,
+      label: link.label,
+      status: link.status,
+    })),
   });
 });
 
@@ -510,22 +618,25 @@ const makeWorld = (
   pause: Effect.sleep(Duration.seconds(2)),
 });
 
-/** The two routes, given the receipt store and the gate (tests give fakes). */
+/** The routes, given the receipt store and the gate (tests give fakes). */
 export const layerRoutes = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const threads = yield* ThreadManagement.ThreadManagementService;
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+    const links = yield* PeerLinks.PeerLinks;
     const world = makeWorld(threads, receipts, gate);
     return Layer.mergeAll(
       HttpRouter.add("POST", FILLER_DELEGATE_PATH, handleStart(auth, world)),
       HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
+      HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
+      HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
     );
   }),
 );
 
-/** The two routes in the server's routes (fork/forkLayers.ts). */
+/** The routes in the server's routes (fork/forkLayers.ts). */
 export const layer = layerRoutes.pipe(
   Layer.provide(
     // The server's one gate and receipt store: layers memoize by reference.

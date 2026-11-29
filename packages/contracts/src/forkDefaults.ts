@@ -82,6 +82,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "accountOrder",
+    default: [],
+    off: true,
+    reason:
+      "A delegated task stays on its account when that account is spent; none moves by order.",
+    decidedIn: "#881",
+  },
+  {
+    scope: "server",
     key: "waitFor",
     default: { enabled: false },
     fields: true,
@@ -173,6 +182,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "antigravityUsageLimits",
+    default: true,
+    off: false,
+    reason:
+      "On by default: a Google account Antigravity instance shows its limits from the CLI's own `/usage` report, which spends no model turn and calls no Google API. Read-only, and only as often and when the headless usage refresh may run. false turns it off.",
+    decidedIn: "#1149",
+  },
+  {
+    scope: "server",
     key: "mcpProfiles",
     default: {},
     off: true,
@@ -239,6 +257,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#925",
   },
   {
+    scope: "server",
+    key: "lanes",
+    default: { enabled: false },
+    fields: true,
+    off: true,
+    reason: "No lane can be switched on; the project's orchestrator works alone, as today.",
+    decidedIn: "#1156",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,
@@ -295,12 +322,37 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#134",
   },
   {
+    scope: "projectOverride",
+    key: "accountOrder",
+    default: undefined,
+    off: true,
+    reason: "A project without its own account order uses the server's.",
+    decidedIn: "#881",
+  },
+  {
     scope: "client",
     key: "calmSidebarEnabled",
     default: false,
     off: true,
     reason: "Each device shows upstream's thread list until its owner turns the calm view on.",
     decidedIn: "#139",
+  },
+  {
+    scope: "client",
+    key: "ownerQuestionsPage",
+    default: true,
+    off: false,
+    reason:
+      "On by default (the owner's decision): Issues opens Waiting on you, the open owner questions of every project, instead of upstream's Issues page. It changes which page the Issues entry opens, nothing else; turn it off in Settings > Fork for upstream's page.",
+    decidedIn: "#828",
+  },
+  {
+    scope: "client",
+    key: "workPanelEnabled",
+    default: false,
+    off: true,
+    reason: "Each device shows upstream's side panel until its owner turns the work panel on.",
+    decidedIn: "#1136",
   },
 ];
 
