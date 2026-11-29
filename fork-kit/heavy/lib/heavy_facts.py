@@ -1532,6 +1532,8 @@ TURN_QUIET_SECONDS = CACHE_SECONDS              # and never on the reading of a 
 PLACE_SECONDS = 90                              # a waiter that asked this recently is there for its turn
 KEEP_SECONDS = 1800                             # a waiter keeps its place this long after its last ask
 MAX_WAITING = 64                                # places in all; one more asker waits as before, without a place
+BOOT_ID = '/proc/sys/kernel/random/boot_id'     # with CLOCK_BOOTTIME: the hold's clock that never steps (lens 1301)
+STEP_MS = 1000                                  # the wall clock stepped (since the hold file was written) by this much
 CALLER_RE = re.compile(r'^[\x21-\x7e]{1,200}\Z')
 
 
@@ -1550,6 +1552,32 @@ def state_folder():
         return given_folder(os.path.dirname(os.path.abspath(os.environ['HEAVY_FACTS_CACHE'])))
     folder, why = cache_folder(f'{RUN_USER}/{os.getuid()}')
     return (folder, None) if folder else (None, why)
+
+
+def is_default_folder(folder):
+    """Whether an open folder is the one state_folder() uses without $HEAVY_FACTS_CACHE (the live hold file's), by its
+    device and inode, so another path to it (a link, $HEAVY_FACTS_CACHE in it) is the same folder."""
+    default, _ = cache_folder(f'{RUN_USER}/{os.getuid()}')
+    if default is None:
+        return False
+    try:
+        a, b = os.fstat(folder.fd), os.fstat(default.fd)
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    finally:
+        default.close()
+
+
+def boot_clock():
+    """(this boot's id, ms on CLOCK_BOOTTIME) or None when either cannot be read. CLOCK_BOOTTIME is one clock for
+    every process of the machine; it never steps (nor stops while the machine sleeps) and starts again at each boot,
+    which the id tells."""
+    try:
+        ms = int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000)
+        with open(BOOT_ID, 'rb') as f:
+            boot = f.read(64).decode('ascii').strip()
+    except (AttributeError, OSError, ValueError):
+        return None
+    return (boot, ms) if CALLER_RE.match(boot) else None
 
 
 def _hold_lock(folder):
@@ -1590,7 +1618,7 @@ def caller_id():
     return who if CALLER_RE.match(who) else 'h:' + hashlib.sha256(who.encode('utf-8', 'replace')).hexdigest()[:32]
 
 
-def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
+def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None, boot=None):
     """#861: hysteresis for a capacity check that flips between OK and NOT OK within seconds, so a "check, then
     start" never starts work just before the answer turns NOT OK again. A NOT OK for a question (kind and MB) holds
     HOLD_SECONDS: within that time the same question answers NOT OK, however the machine reads. The time starts at
@@ -1617,23 +1645,39 @@ def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
     HOLD_SECONDS, never for good. One that cannot even be looked at is ignored, with a note. A time in the future (a
     clock that went back) holds and starts again (a place's times and a turn's start again too); one that cannot
     start again (its folder cannot be written) does not hold, with a note, so no hold lasts past HOLD_SECONDS
-    (#981). No folder to keep it in: no hold, with a note (as before #861)."""
-    if now_ms is None:                          # tests: HEAVY_HOLD_NOW_MS fixes the hold's clock (#848: a slow CLI
-        fixed = test_env('HEAVY_HOLD_NOW_MS')   # call on a busy machine let a real-clock hold run out by itself)
-        now_ms = int(fixed) if fixed and fixed.isdigit() else int(time.time() * 1000)
+    (#981); another question's future time starts again now too (lens 1301: it was dropped). No folder to keep it
+    in: no hold, with a note (as before #861).
+
+    The clock: the wall clock (now_ms), and the boot clock beside it (boot: boot_clock()), kept in the file with the
+    wall time of its write. A wall clock that stepped since then (seen: 7.5 s back under load) moves every time in
+    the file by that step, so each keeps its real age: a step back no longer restarts a hold, a step forward no
+    longer ends one early. A file without it (an older kit's, a test's), of another boot or with no boot clock here:
+    the wall clock alone, as before. Given now_ms and no boot: that clock alone (tests)."""
     folder, why = state_folder() if folder is None else given_folder(folder)
     if folder is None:
         return verdict, None, f'no hold of a NOT OK ({why})'
+    clock_note = None
     try:                                        # the folder is opened once: the lock and the file are in the same one
+        if now_ms is None:                      # tests: HEAVY_HOLD_NOW_MS fixes the hold's clock (#848: a slow CLI
+            fixed = test_env('HEAVY_HOLD_NOW_MS')   # call on a busy machine let a real-clock hold run out by itself)
+            if fixed and fixed.isdecimal() and is_default_folder(folder):
+                # lens 1301: never in the live hold file, where a far clock skipped its own hold and dropped every
+                # other caller's NOT OK, place in line and turn; a test's own folder only
+                clock_note = 'HEAVY_HOLD_NOW_MS is ignored for the live hold file: the real clock'
+            elif fixed and fixed.isdecimal():
+                now_ms = int(fixed)
+        if now_ms is None:
+            boot = boot_clock()
+            now_ms = int(time.time() * 1000)
         lock, lock_note = _hold_lock(folder)
         try:
-            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms, lock is not None)
+            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms, lock is not None, boot)
         finally:
             if lock is not None:
                 os.close(lock)
     finally:
         folder.close()
-    return verdict, why, '; '.join(n for n in (lock_note, note) if n) or None
+    return verdict, why, '; '.join(n for n in (clock_note, lock_note, note) if n) or None
 
 
 def _ints(d):
@@ -1657,8 +1701,17 @@ def _hold_state(data):
     return data['busy'], data.get('turns', {}), waiting
 
 
-def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True):
+def _clock(data):
+    """The hold file's boot clock ({boot, wallMs, bootMs}), or None (none, or not one: the wall clock alone)."""
+    c = data.get('clock')
+    ok = isinstance(c, dict) and set(c) == {'boot', 'wallMs', 'bootMs'} and isinstance(c['boot'], str) \
+        and CALLER_RE.match(c['boot']) and type(c['wallMs']) is int and type(c['bootMs']) is int
+    return c if ok else None
+
+
+def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True, boot=None):
     busy, turns, waiting, broken, notes, path = {}, {}, {}, None, [], folder.at(HOLD_FILE)
+    clock = None
     try:
         fd = os.open(HOLD_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=folder.fd)
         try:
@@ -1669,6 +1722,7 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
         finally:
             os.close(fd)
         busy, turns, waiting = _hold_state(data)
+        clock = _clock(data)
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -1680,6 +1734,13 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
         else:
             busy = {question: broken}
     before = {'busy': dict(busy), 'turns': dict(turns), 'waiting': {q: dict(p) for q, p in waiting.items()}}
+    # the wall clock's step since the file was written (on this boot): every time in it moves by the same step
+    step = (now_ms - clock['wallMs']) - (boot[1] - clock['bootMs']) if boot and clock and clock['boot'] == boot[0] \
+        else 0
+    if abs(step) >= STEP_MS:
+        busy = {q: v + step for q, v in busy.items()}
+        turns = {q: v + step for q, v in turns.items()}
+        waiting = {q: {w: [s + step, t + step] for w, (s, t) in p.items()} for q, p in waiting.items()}
     at = busy.get(question)
     future = at is not None and at > now_ms
     held = verdict == 'free' and at is not None and (future or now_ms - at < HOLD_SECONDS * 1000)
@@ -1725,12 +1786,16 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
     if verdict != 'free' or future:             # a NOT OK read (or a future state): start again
         stamp = now_ms if read_ms is None or future else max(min(read_ms, now_ms), now_ms - CACHE_SECONDS * 1000)
         busy[question] = stamp if at is None or future else max(at, stamp)
-    keep = {k: v for k, v in busy.items() if 0 <= now_ms - v < HOLD_SECONDS * 1000}
+    # another question's time in the future (a step back with no boot clock to go by) starts again now, like the
+    # asked one's: dropped, it let that question in at once (lens 1301)
+    keep = {k: min(v, now_ms) for k, v in busy.items() if now_ms - v < HOLD_SECONDS * 1000}
     line = {q: p for q, p in line.items() if p}
     after = {'busy': keep, 'turns': turns, 'waiting': line}
     if after != before or broken is not None or future:     # a future one starts again on disk
         state = {'v': 1, 'busy': keep}
         state.update({k: after[k] for k in ('turns', 'waiting') if after[k]})
+        if boot:
+            state['clock'] = {'boot': boot[0], 'wallMs': now_ms, 'bootMs': boot[1]}
         try:
             write_cache(folder, HOLD_FILE, state)   # whole or not at all; old temporary files go too
         except OSError as e:
