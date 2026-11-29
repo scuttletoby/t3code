@@ -1,16 +1,18 @@
 """The fork's Android phone build (#879): every decision fork-mobile-android.yml makes, in one place.
 
-    plan        --event E --ref R --sha S          the build's numbers, as GITHUB_OUTPUT lines
+    plan        --event E --ref R --sha S [--main-tip T]   the build's numbers, as GITHUB_OUTPUT lines
     prepare     --android-dir D --app-name N       after `expo prebuild`: names the app, checks OTA is off
-    verify-apk  --badging F --application-id A --version-code N --label L
+    verify-apk  --badging F --xmltree F --application-id A --version-code N --version-name-suffix X --label L
     cert-sha256 --keystore K --alias A --pass-env V   the key's certificate SHA-256 (keytool)
     sign        --build-tools D --unsigned U --out O --alias A --pass-env V --expected-sha256 H
-                (--keystore K | --keystore-base64-env V)
+                (--keystore K | --keystore-base64-env V) --application-id A --version-code N
+                --version-name-suffix X --label L
 
 The fork's build installs next to the stock T3 Code app: its own application id (the stock id plus
 `.fork`), its own name, over-the-air updates off, and the fork's own signing key. A dispatch builds only
-main. `sign` aligns, signs and verifies: one signer, a v2 (or newer) signature, the pinned certificate;
-anything else is refused and leaves no signed file. A keystore given as base64 is written to a private
+the current tip of main. `sign` aligns, signs and verifies: one signer, a v2 (or newer) signature, the
+pinned certificate, and the APK's own merged manifest with updates off; anything else is refused and
+leaves no signed file. A keystore given as base64 is written to a private
 temporary folder and removed whatever happens. Standard library only.
 
     python3 -I .github/scripts/fork-android.py <command> ...
@@ -44,15 +46,23 @@ class Refused(Exception):
     pass
 
 
-def plan(event, ref, sha, now=None):
-    """The build's numbers. A dispatch builds main only; a pull request builds its head."""
+def plan(event, ref, sha, main_tip=None, now=None):
+    """The build's numbers. A dispatch builds the current tip of main only; a pull request builds its head.
+
+    `main_tip` is main's tip read when the plan runs, not when the run was made: "re-run all jobs" of an
+    old dispatch keeps the old commit but gets a new, higher version code, which phones would install as
+    an update over newer code. Two dispatches of the same tip build the same code, and the workflow runs
+    dispatches one at a time, so each plan is minutes after the last."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        raise Refused(f"commit {sha or '(none)'} is not a full commit SHA")
     if event == "workflow_dispatch":
         if ref != "refs/heads/main":
             raise Refused(f"a dispatch builds main only, not {ref or '(no ref)'}")
+        if sha != main_tip:
+            raise Refused(f"commit {sha} is not the tip of main ({main_tip or 'unknown'}): dispatch a new run "
+                          "on main instead of re-running an old one")
     elif event != "pull_request":
         raise Refused(f"event {event or '(none)'} does not build the phone app")
-    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
-        raise Refused(f"commit {sha or '(none)'} is not a full commit SHA")
     now = now or datetime.datetime.now(datetime.timezone.utc)
     minutes = int((now - EPOCH).total_seconds() // 60)
     if not 1 <= minutes <= MAX_VERSION_CODE:
@@ -80,17 +90,44 @@ def prepare(android_dir, app_name):
         raise Refused(f"{strings} has no single app_name string")
     escaped = app_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "\\'")
     strings.write_text(pattern.sub(lambda m: m.group(1) + escaped + m.group(3), text))
-    updates = {}
-    for meta in ET.parse(manifest).getroot().iter("meta-data"):
-        name = meta.get(ANDROID_NS + "name", "")
-        if name.startswith(UPDATES_PREFIX):
-            updates[name] = meta.get(ANDROID_NS + "value", "")
-    # With expo-updates in the app, its manifest entries are there and ENABLED must be false; a
-    # build with no entries at all has no updates module to turn off.
-    if updates and updates.get(UPDATES_PREFIX + "ENABLED") != "false":
-        raise Refused(f"{manifest}: {UPDATES_PREFIX}ENABLED is {updates.get(UPDATES_PREFIX + 'ENABLED')!r}, "
-                      "not 'false' (set T3CODE_MOBILE_UPDATES_ENABLED=0 for prebuild)")
-    return {"strings": str(strings), "updates_entries": len(updates)}
+    metas = [(m.get(ANDROID_NS + "name", ""), m.get(ANDROID_NS + "value", ""))
+             for m in ET.parse(manifest).getroot().iter("meta-data")]
+    # An early check only: the one that counts reads the built APK's merged manifest (verify_apk).
+    return {"strings": str(strings), "updates_entries": updates_off(metas, manifest)}
+
+
+def updates_off(metas, where):
+    """`metas` are a manifest's meta-data (name, value) pairs. expo-updates is in the app, so its ENABLED
+    entry must be there exactly once and be false; no entry means its config moved, not that it is off.
+    Returns how many updates entries there are."""
+    updates = [(n, v) for n, v in metas if n.startswith(UPDATES_PREFIX)]
+    enabled = [v for n, v in updates if n == UPDATES_PREFIX + "ENABLED"]
+    if enabled != ["false"]:
+        raise Refused(f"{where}: {UPDATES_PREFIX}ENABLED is {enabled or 'not set'}, not exactly ['false'] "
+                      "(set T3CODE_MOBILE_UPDATES_ENABLED=0 for prebuild)")
+    return len(updates)
+
+
+def xmltree_metas(text):
+    """The meta-data (name, value) pairs of `aapt2 dump xmltree --file AndroidManifest.xml` output. A value
+    is what aapt2 compiled: a boolean prints bare (false), a string quoted ("false"); a reference or any
+    other kind is kept as printed, so it never reads as false."""
+    metas, current = [], None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("E: "):
+            current = {} if line.split()[1] == "meta-data" else None
+            if current is not None:
+                metas.append(current)
+        elif line.startswith("A: ") and current is not None:
+            attr = re.match(r"A: http://schemas\.android\.com/apk/res/android:(name|value)\(0x[0-9a-f]+\)=(.*)$",
+                            line)
+            if attr:
+                value = re.sub(r' \(Raw: ".*"\)$', "", attr.group(2))
+                if len(value) >= 2 and value[0] == value[-1] == '"':
+                    value = value[1:-1]
+                current[attr.group(1)] = value
+    return [(m.get("name", ""), m.get("value")) for m in metas]
 
 
 def badging_fields(text):
@@ -104,19 +141,27 @@ def badging_fields(text):
     return fields
 
 
-def verify_apk(badging, application_id, version_code, label):
+def verify_apk(badging, xmltree, application_id, version_code, version_name_suffix, label):
+    """The APK (aapt2 badging and manifest xmltree) is the fork build: its id, code, `-fork.<sha7>` version
+    name, label, not debuggable, and over-the-air updates off in the manifest it was really built with."""
+    if not re.fullmatch(r"-fork\.[0-9a-f]{7}", version_name_suffix or ""):
+        raise Refused(f"version name suffix {version_name_suffix!r} is not -fork.<7 hex digits>")
     fields = badging_fields(badging)
     problems = []
     if fields.get("name") != application_id:
         problems.append(f"package {fields.get('name')!r}, not {application_id!r}")
     if fields.get("versionCode") != str(version_code):
         problems.append(f"version code {fields.get('versionCode')!r}, not {str(version_code)!r}")
+    name = fields.get("versionName") or ""
+    if not name.endswith(version_name_suffix) or name == version_name_suffix:
+        problems.append(f"version name {name!r} does not end with {version_name_suffix!r}")
     if fields["label"] != label:
         problems.append(f"label {fields['label']!r}, not {label!r}")
     if fields["debuggable"]:
         problems.append("the app is debuggable")
     if problems:
         raise Refused("the APK is not the fork build: " + "; ".join(problems))
+    fields["updates_entries"] = updates_off(xmltree_metas(xmltree), "the APK's AndroidManifest.xml")
     return fields
 
 
@@ -173,8 +218,8 @@ def newest_build_tools(android_home):
     return max(dirs, key=lambda p: [int(x) if x.isdigit() else -1 for x in re.split(r"[.-]", p.name)])
 
 
-def sign(build_tools, unsigned, out, alias, pass_env, expected_sha256, application_id, version_code, label,
-         keystore=None, keystore_base64_env=None):
+def sign(build_tools, unsigned, out, alias, pass_env, expected_sha256, application_id, version_code,
+         version_name_suffix, label, keystore=None, keystore_base64_env=None):
     """Aligns, signs and verifies `unsigned` into `out`. `out` exists only when every check passed."""
     tools = pathlib.Path(build_tools)
     expected = normal_sha256(expected_sha256)
@@ -206,8 +251,9 @@ def sign(build_tools, unsigned, out, alias, pass_env, expected_sha256, applicati
              "--ks-pass", f"env:{pass_env}", "--ks-key-alias", alias, "--out", str(signed), str(aligned)])
         verify_certs(run([str(tools / "apksigner"), "verify", "--print-certs", "--verbose", str(signed)]),
                      expected)
-        verify_apk(run([str(tools / "aapt2"), "dump", "badging", str(signed)]), application_id, version_code,
-                   label)
+        verify_apk(run([str(tools / "aapt2"), "dump", "badging", str(signed)]),
+                   run([str(tools / "aapt2"), "dump", "xmltree", "--file", "AndroidManifest.xml", str(signed)]),
+                   application_id, version_code, version_name_suffix, label)
         shutil.move(str(signed), str(out))
         return {"out": str(out), "sha256": hashlib.sha256(out.read_bytes()).hexdigest(), "certificate": expected}
     finally:
@@ -221,6 +267,7 @@ def main(argv=None):
     p.add_argument("--event", required=True)
     p.add_argument("--ref", default="")
     p.add_argument("--sha", required=True)
+    p.add_argument("--main-tip", default="", help="main's tip now (git ls-remote); a dispatch must build it")
     p = sub.add_parser("prepare")
     p.add_argument("--android-dir", required=True)
     p.add_argument("--app-name", required=True)
@@ -228,9 +275,11 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("--application-id", required=True)
         p.add_argument("--version-code", required=True)
+        p.add_argument("--version-name-suffix", required=True)
         p.add_argument("--label", required=True)
         if name == "verify-apk":
             p.add_argument("--badging", required=True)
+            p.add_argument("--xmltree", required=True)
     p.add_argument("--build-tools", required=True)
     p.add_argument("--unsigned", required=True)
     p.add_argument("--out", required=True)
@@ -248,23 +297,25 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
-            for key, value in plan(args.event, args.ref, args.sha).items():
+            for key, value in plan(args.event, args.ref, args.sha, main_tip=args.main_tip).items():
                 print(f"{key}={value}")
         elif args.command == "prepare":
             result = prepare(args.android_dir, args.app_name)
             print(f"named the app {args.app_name!r} in {result['strings']}; "
-                  f"{result['updates_entries']} updates entries, updates off")
+                  f"{result['updates_entries']} updates entries, ENABLED=false (the APK check reads the built one)")
         elif args.command == "verify-apk":
-            fields = verify_apk(pathlib.Path(args.badging).read_text(), args.application_id, args.version_code,
-                                args.label)
-            print(f"ok: {fields['name']} {fields.get('versionCode')} {fields.get('versionName')} {fields['label']!r}")
+            fields = verify_apk(pathlib.Path(args.badging).read_text(), pathlib.Path(args.xmltree).read_text(),
+                                args.application_id, args.version_code, args.version_name_suffix, args.label)
+            print(f"ok: {fields['name']} {fields.get('versionCode')} {fields.get('versionName')} {fields['label']!r}, "
+                  f"{fields['updates_entries']} updates entries, updates off")
         elif args.command == "cert-sha256":
             print(cert_sha256(args.keystore, args.alias, args.pass_env))
         elif args.command == "build-tools":
             print(newest_build_tools(args.android_home))
         else:
             result = sign(args.build_tools, args.unsigned, args.out, args.alias, args.pass_env, args.expected_sha256,
-                          args.application_id, args.version_code, args.label, keystore=args.keystore,
+                          args.application_id, args.version_code, args.version_name_suffix, args.label,
+                          keystore=args.keystore,
                           keystore_base64_env=args.keystore_base64_env)
             print(f"signed {result['out']}: sha256 {result['sha256']}, certificate {result['certificate']}")
     except Refused as error:

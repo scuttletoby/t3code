@@ -19,15 +19,42 @@ _spec.loader.exec_module(fa)
 SHA = "0123456789abcdef0123456789abcdef01234567"
 CERT = "ab" * 32
 NOW = datetime.datetime(2026, 11, 29, 12, 30, tzinfo=datetime.timezone.utc)
+SUFFIX = "-fork.0123456"
 
 
-def badging(name=fa.APPLICATION_ID, code="475710", label=fa.APP_NAME, debuggable=False):
-    return (f"package: name='{name}' versionCode='{code}' versionName='2.4.0-fork.0123456' "
+def badging(name=fa.APPLICATION_ID, code="475710", label=fa.APP_NAME, debuggable=False,
+            version_name="2.4.0" + SUFFIX):
+    return (f"package: name='{name}' versionCode='{code}' versionName='{version_name}' "
             "platformBuildVersionName='15' compileSdkVersion='35'\n"
             "sdkVersion:'24'\n"
             f"application-label:'{label}'\n"
             + ("application-debuggable\n" if debuggable else "")
             + "native-code: 'arm64-v8a'\n")
+
+
+A = "http://schemas.android.com/apk/res/android:"
+
+
+def xmltree(*metas, boolean=True):
+    """`aapt2 dump xmltree --file AndroidManifest.xml` of an APK: meta-data as (name, value) pairs. aapt2
+    compiles android:value="false" to a boolean (printed bare); a string value is printed quoted."""
+    lines = ["N: android=http://schemas.android.com/apk/res/android (line=2)",
+             "  E: manifest (line=2)",
+             f'    A: {A}versionCode(0x0101021b)=475710',
+             f'    A: {A}versionName(0x0101021c)="2.4.0{SUFFIX}" (Raw: "2.4.0{SUFFIX}")',
+             '    A: package="com.t3tools.t3code.fork" (Raw: "com.t3tools.t3code.fork")',
+             "      E: application (line=20)",
+             f'        A: {A}name(0x01010003)=".MainApplication" (Raw: ".MainApplication")']
+    for name, value in metas:
+        printed = value if boolean and value in ("true", "false") else f'"{value}"'
+        lines += ["        E: meta-data (line=30)",
+                  f'          A: {A}name(0x01010003)="{name}" (Raw: "{name}")',
+                  f'          A: {A}value(0x01010024)={printed} (Raw: "{value}")']
+    return "\n".join(lines) + "\n"
+
+
+UPDATES_OFF = xmltree(("expo.modules.updates.EXPO_UPDATE_URL", "https://u.expo.dev/x"),
+                      ("expo.modules.updates.ENABLED", "false"))
 
 
 def certs(sha=CERT, signers=1, v2="true", v3="true", verifies=True):
@@ -46,7 +73,7 @@ def certs(sha=CERT, signers=1, v2="true", v3="true", verifies=True):
 
 class Plan(unittest.TestCase):
     def test_a_dispatch_on_main_builds_the_fork_id_with_minutes_since_2026(self):
-        out = fa.plan("workflow_dispatch", "refs/heads/main", SHA, now=NOW)
+        out = fa.plan("workflow_dispatch", "refs/heads/main", SHA, main_tip=SHA, now=NOW)
         minutes = int((NOW - fa.EPOCH).total_seconds() // 60)
         self.assertEqual(out, {"application_id": "com.t3tools.t3code.fork", "app_name": "T3 Code Fork",
                                "version_code": str(minutes), "version_name_suffix": "-fork.0123456", "sha": SHA})
@@ -59,7 +86,7 @@ class Plan(unittest.TestCase):
     def test_a_dispatch_on_another_branch_or_tag_is_refused(self):
         for ref in ("refs/heads/feature", "refs/tags/main", "main", ""):
             with self.subTest(ref=ref), self.assertRaisesRegex(fa.Refused, "main only"):
-                fa.plan("workflow_dispatch", ref, SHA, now=NOW)
+                fa.plan("workflow_dispatch", ref, SHA, main_tip=SHA, now=NOW)
 
     def test_other_events_and_short_shas_are_refused(self):
         with self.assertRaisesRegex(fa.Refused, "does not build"):
@@ -67,9 +94,23 @@ class Plan(unittest.TestCase):
         with self.assertRaisesRegex(fa.Refused, "full commit"):
             fa.plan("pull_request", "", SHA[:7], now=NOW)
 
-    def test_a_clock_before_2026_is_refused(self):
+    def test_a_dispatch_of_a_commit_that_is_not_the_tip_of_main_is_refused(self):
+        # "Re-run all jobs" of an old dispatch: its old commit with a new, higher code would install as an
+        # update over newer code.
+        for tip in ("f" * 40, "", None):
+            with self.subTest(tip=tip), self.assertRaisesRegex(fa.Refused, "tip of main"):
+                fa.plan("workflow_dispatch", "refs/heads/main", SHA, main_tip=tip, now=NOW)
+        # A pull request builds its own head, wherever main is.
+        self.assertEqual(fa.plan("pull_request", "", SHA, main_tip="f" * 40, now=NOW)["sha"], SHA)
+
+    def test_a_clock_before_2026_or_past_the_largest_code_is_refused(self):
         with self.assertRaisesRegex(fa.Refused, "outside"):
             fa.plan("pull_request", "", SHA, now=fa.EPOCH)
+        last = fa.EPOCH + datetime.timedelta(minutes=fa.MAX_VERSION_CODE)
+        self.assertEqual(fa.plan("pull_request", "", SHA, now=last)["version_code"], str(fa.MAX_VERSION_CODE))
+        self.assertEqual(fa.MAX_VERSION_CODE, 2_100_000_000)  # Android's largest version code
+        with self.assertRaisesRegex(fa.Refused, "outside"):
+            fa.plan("pull_request", "", SHA, now=last + datetime.timedelta(minutes=1))
 
     def test_the_cli_prints_output_lines(self):
         r = subprocess.run([sys.executable, "-I", str(SCRIPT), "plan", "--event", "pull_request", "--sha", SHA],
@@ -81,6 +122,13 @@ class Plan(unittest.TestCase):
                             "--ref", "refs/heads/x", "--sha", SHA], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("::error::fork-android: a dispatch builds main only", r.stderr)
+        base = [sys.executable, "-I", str(SCRIPT), "plan", "--event", "workflow_dispatch", "--ref", "refs/heads/main",
+                "--sha", SHA]
+        r = subprocess.run(base + ["--main-tip", "f" * 40], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("not the tip of main", r.stderr)
+        r = subprocess.run(base + ["--main-tip", SHA], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 MANIFEST = """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -129,8 +177,10 @@ class Prepare(unittest.TestCase):
             with self.subTest(meta=meta), self.assertRaisesRegex(fa.Refused, "ENABLED"):
                 fa.prepare(self.project(meta), "T3 Code Fork")
 
-    def test_no_updates_module_needs_nothing_turned_off(self):
-        self.assertEqual(fa.prepare(self.project(""), "T3 Code Fork")["updates_entries"], 0)
+    def test_no_updates_entries_is_refused(self):
+        # expo-updates is in the app: no entries means its config moved, not that updates are off.
+        with self.assertRaisesRegex(fa.Refused, "ENABLED"):
+            fa.prepare(self.project(""), "T3 Code Fork")
 
     def test_a_missing_project_or_app_name_is_refused(self):
         with self.assertRaisesRegex(fa.Refused, "prebuild first"):
@@ -145,18 +195,53 @@ class Prepare(unittest.TestCase):
 
 
 class VerifyApk(unittest.TestCase):
+    def check(self, text=None, tree=UPDATES_OFF, suffix=SUFFIX):
+        return fa.verify_apk(badging() if text is None else text, tree, fa.APPLICATION_ID, "475710", suffix,
+                             fa.APP_NAME)
+
     def test_the_fork_build_passes(self):
-        self.assertEqual(fa.verify_apk(badging(), fa.APPLICATION_ID, "475710", fa.APP_NAME)["name"], fa.APPLICATION_ID)
+        self.assertEqual(self.check()["name"], fa.APPLICATION_ID)
+        # aapt2 may also keep the value as a string: still off.
+        self.check(tree=xmltree(("expo.modules.updates.ENABLED", "false"), boolean=False))
 
     def test_the_stock_id_a_wrong_code_a_wrong_label_or_debuggable_is_refused(self):
         for text, reason in ((badging(name=fa.STOCK_APPLICATION_ID), "package"), (badging(code="1"), "version code"),
                              (badging(label="T3 Code"), "label"), (badging(debuggable=True), "debuggable")):
             with self.subTest(reason=reason), self.assertRaisesRegex(fa.Refused, reason):
-                fa.verify_apk(text, fa.APPLICATION_ID, "475710", fa.APP_NAME)
+                self.check(text)
+
+    def test_a_version_name_without_the_commit_suffix_is_refused(self):
+        # The init script's versionNameSuffix: the version name says which fork commit it is.
+        for name in ("2.4.0", "2.4.0-fork.fffffff", "2.4.0-fork.0123456-x", ""):
+            with self.subTest(name=name), self.assertRaisesRegex(fa.Refused, "version name"):
+                self.check(badging(version_name=name))
+        for suffix in ("", "-fork.012345", "fork.0123456"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(fa.Refused, "suffix"):
+                self.check(suffix=suffix)
+
+    def test_updates_on_in_the_built_apk_is_refused(self):
+        # What counts is the merged manifest in the APK: a src/release manifest or a later Gradle step
+        # can turn updates back on after `prepare` read the generated one.
+        trees = {"on": xmltree(("expo.modules.updates.EXPO_UPDATE_URL", "https://u.expo.dev/x"),
+                               ("expo.modules.updates.ENABLED", "true")),
+                 "on as a string": xmltree(("expo.modules.updates.ENABLED", "true"), boolean=False),
+                 "not set": xmltree(("expo.modules.updates.EXPO_UPDATE_URL", "https://u.expo.dev/x")),
+                 "no updates entries": xmltree(),
+                 "a resource reference": xmltree() + "        E: meta-data (line=31)\n"
+                 f'          A: {A}name(0x01010003)="expo.modules.updates.ENABLED" (Raw: "expo.modules.updates.ENABLED")\n'
+                 f"          A: {A}value(0x01010024)=@0x7f050001\n",
+                 "set twice": xmltree(("expo.modules.updates.ENABLED", "false"), ("expo.modules.updates.ENABLED", "true")),
+                 "empty dump": ""}
+        for case, tree in trees.items():
+            with self.subTest(case=case), self.assertRaisesRegex(fa.Refused, "ENABLED"):
+                self.check(tree=tree)
+
+    def test_meta_data_outside_updates_is_ignored(self):
+        self.check(tree=xmltree(("com.google.android.geo.API_KEY", "x"), ("expo.modules.updates.ENABLED", "false")))
 
     def test_no_package_line_is_refused(self):
         with self.assertRaisesRegex(fa.Refused, "no package line"):
-            fa.verify_apk("ERROR: dump failed\n", fa.APPLICATION_ID, "1", fa.APP_NAME)
+            self.check("ERROR: dump failed\n")
 
 
 class VerifyCerts(unittest.TestCase):
@@ -195,7 +280,7 @@ elif entry["tool"] == "apksigner" and args[0] == "sign":
 elif entry["tool"] == "apksigner":
     sys.stdout.write(os.environ["FAKE_CERTS"])
 elif entry["tool"] == "aapt2":
-    sys.stdout.write(os.environ["FAKE_BADGING"])
+    sys.stdout.write(os.environ["FAKE_BADGING" if args[1] == "badging" else "FAKE_XMLTREE"])
 sys.exit(int(os.environ.get("FAKE_EXIT_" + entry["tool"].upper(), "0")))
 """
 
@@ -216,7 +301,7 @@ class Sign(unittest.TestCase):
         self.out = self.root / "out/fork.apk"
         self.out.parent.mkdir()
         self.log = self.root / "log.jsonl"
-        self.env = {"FAKE_LOG": str(self.log), "FAKE_CERTS": certs(), "FAKE_BADGING": badging(),
+        self.env = {"FAKE_LOG": str(self.log), "FAKE_CERTS": certs(), "FAKE_BADGING": badging(), "FAKE_XMLTREE": UPDATES_OFF,
                     "KS_PASS": "secret-pass", "KS_B64": "a2V5IGJ5dGVz"}  # "key bytes"
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
@@ -225,7 +310,7 @@ class Sign(unittest.TestCase):
     def sign(self, **overrides):
         kwargs = dict(build_tools=self.tools, unsigned=self.unsigned, out=self.out, alias="t3-fork", pass_env="KS_PASS",
                       expected_sha256=CERT, application_id=fa.APPLICATION_ID, version_code="475710",
-                      label=fa.APP_NAME, keystore_base64_env="KS_B64")
+                      version_name_suffix=SUFFIX, label=fa.APP_NAME, keystore_base64_env="KS_B64")
         kwargs.update(overrides)
         return fa.sign(**kwargs)
 
@@ -242,8 +327,12 @@ class Sign(unittest.TestCase):
         self.assertEqual(result["certificate"], CERT)
         calls = self.calls()
         self.assertEqual([(c["tool"], c["args"][0]) for c in calls],
-                         [("zipalign", "-P"), ("apksigner", "sign"), ("apksigner", "verify"), ("aapt2", "dump")])
+                         [("zipalign", "-P"), ("apksigner", "sign"), ("apksigner", "verify"), ("aapt2", "dump"),
+                          ("aapt2", "dump")])
         self.assertEqual(calls[0]["args"][:4], ["-P", "16", "-f", "4"])
+        signed = calls[2]["args"][-1]
+        self.assertEqual([c["args"] for c in calls[3:]], [["dump", "badging", signed],
+                                                          ["dump", "xmltree", "--file", "AndroidManifest.xml", signed]])
         sign = calls[1]
         self.assertEqual((sign["ks_mode"], sign["ks_bytes"], sign["password_set"]), ("0o600", "key bytes", True))
         self.assertIn("env:KS_PASS", sign["args"])
@@ -257,6 +346,12 @@ class Sign(unittest.TestCase):
             self.sign()
         self.assertFalse(self.out.exists())
         self.assertEqual(set(self.temp_sign_dirs()), before)
+
+    def test_updates_on_in_the_signed_apk_leaves_no_signed_file(self):
+        os.environ["FAKE_XMLTREE"] = xmltree(("expo.modules.updates.ENABLED", "true"))
+        with self.assertRaisesRegex(fa.Refused, "ENABLED"):
+            self.sign()
+        self.assertFalse(self.out.exists())
 
     def test_an_old_signed_file_from_an_earlier_run_is_removed_first(self):
         self.out.write_bytes(b"old")
@@ -328,10 +423,22 @@ class WorkflowShape(unittest.TestCase):
         self.assertEqual(set(on["pull_request"]["paths"]),
                          {".github/workflows/fork-mobile-android.yml", ".github/scripts/fork-android.*"})
 
-    def test_the_token_only_reads(self):
-        self.assertEqual(self.wf["permissions"], {"contents": "read"})
-        # A job may only narrow it (outside_pr: none at all).
-        self.assertEqual({n: j["permissions"] for n, j in self.jobs.items() if "permissions" in j}, {"outside_pr": {}})
+    def test_no_token_but_a_read_one_for_the_build(self):
+        # Plain-git checkouts and the artifact actions need no token; the key-holding jobs get none.
+        self.assertEqual(self.wf["permissions"], {})
+        self.assertEqual({n: j["permissions"] for n, j in self.jobs.items() if "permissions" in j},
+                         {"outside_pr": {}, "build": {"contents": "read"}})
+
+    def test_dispatches_run_one_at_a_time_and_pull_requests_cancel_older_runs(self):
+        self.assertEqual(self.wf["concurrency"], {
+            "group": "fork-mobile-android-${{ github.event.pull_request.number || 'dispatch' }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"})
+
+    def test_the_plan_reads_mains_tip_when_it_runs(self):
+        step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "plan")
+        self.assertIn('main_tip="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"', step["run"])
+        self.assertIn('--main-tip "$main_tip"', step["run"])
+        self.assertTrue(step["run"].startswith("set -euo pipefail\n"))
 
     def test_secrets_and_variables_only_in_the_sign_step(self):
         for name, job in self.jobs.items():
@@ -370,6 +477,29 @@ class WorkflowShape(unittest.TestCase):
                 self.assertNotRegex(run, package_code, f"{name}: {step['name']}")
                 for script in re.findall(r"\.github/scripts/[\w.-]+", run):
                     self.assertEqual(script, ".github/scripts/fork-android.py", name)
+
+    def test_every_apk_check_reads_the_built_manifest_and_the_version_name(self):
+        build = next(s for s in self.jobs["build"]["steps"] if s.get("name") == "Check the APK")["run"]
+        self.assertIn('dump xmltree --file AndroidManifest.xml "$apk" > "$RUNNER_TEMP/manifest.txt"', build)
+        self.assertIn('--xmltree "$RUNNER_TEMP/manifest.txt"', build)
+        self.assertIn('--version-name-suffix "$FORK_ANDROID_VERSION_NAME_SUFFIX"', build)
+        for name in ("sign", "sign_check"):
+            step = next(s for s in self.jobs[name]["steps"] if "fork-android.py sign " in s.get("run", ""))
+            self.assertEqual(step["env"]["VERSION_NAME_SUFFIX"], "${{ needs.plan.outputs.version_name_suffix }}")
+            self.assertIn('--version-name-suffix "$VERSION_NAME_SUFFIX"', step["run"], name)
+
+    def test_the_init_script_sets_the_fork_id_code_and_suffix_and_builds_release_unsigned(self):
+        text = INIT.read_text()
+        assigned = dict(re.findall(r"^\s*android\.defaultConfig\.(\w+) = (\w+)$", text, re.M))
+        self.assertEqual(assigned, {"applicationId": "forkApplicationId", "versionCode": "forkVersionCode",
+                                    "versionNameSuffix": "forkVersionNameSuffix"})
+        self.assertRegex(text, r"(?m)^\s*android\.buildTypes\.getByName\('release'\)\.signingConfig = null$")
+        settings = dict(re.findall(r"^def (\w+) = (?:Integer\.parseInt\()?forkSetting\('(\w+)'\)", text, re.M))
+        self.assertEqual(settings, {"forkApplicationId": "FORK_ANDROID_APPLICATION_ID",
+                                    "forkVersionCode": "FORK_ANDROID_VERSION_CODE",
+                                    "forkVersionNameSuffix": "FORK_ANDROID_VERSION_NAME_SUFFIX"})
+        # After the generated build.gradle, so these values win.
+        self.assertIn("project.androidComponents.finalizeDsl { android ->", text)
 
     def test_the_build_job_uses_the_init_script_and_sets_what_it_reads(self):
         build = self.jobs["build"]

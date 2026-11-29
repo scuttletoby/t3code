@@ -29,6 +29,11 @@ branch is refused). Or:
 gh workflow run fork-mobile-android.yml -R scuttletoby/t3code --ref main
 ```
 
+A dispatch builds only the current tip of `main`, read when the run plans, and dispatches run one at a
+time. So "Re-run all jobs" on an older run is refused once `main` has moved on: it would build old code
+with a new, higher version code, which phones would take as an update. Dispatch a new run instead.
+"Re-run failed jobs" is fine: it keeps that run's plan and version code.
+
 The signed APK and its SHA-256 are kept on the run for 30 days, as the artifact
 `t3code-fork-android-<version code>`. To install it, download it on the phone (or `adb install` it) and
 allow installs from that source once. Attaching it to a fork release is the next part of #879.
@@ -41,8 +46,10 @@ made for that run only, which is thrown away: it tests the signing path, and kee
 The build job runs the app's and its dependencies' build code and gets no secrets. A second job,
 the sign job, gets the key: it checks out only `.github/scripts`, downloads the unsigned APK, aligns
 it, signs it, and checks that it has exactly one signer, a v2 or newer signature, the pinned
-certificate, the fork's application id, the run's version code and the fork's name, and is not
-debuggable. Anything else is refused, and no signed file is kept. The key is written to a private
+certificate, the fork's application id, the run's version code, a version name ending in
+`-fork.<commit>` and the fork's name, is not debuggable, and has over-the-air updates off
+(`expo.modules.updates.ENABLED` is `false`) in the manifest the APK was really built with, read from
+the APK itself. Anything else is refused, and no signed file is kept. The key is written to a private
 temporary folder for the signing only and removed afterwards.
 
 The key lives in the repository Environment **`fork-android-release`**, which only `main` can use:
@@ -55,25 +62,27 @@ The key lives in the repository Environment **`fork-android-release`**, which on
 
 ## One-time set-up (the owner)
 
-Once, on a machine with a JDK (`keytool`) and `gh` signed in as a repository admin. Keep the keystore
+Once, on a machine with a JDK (`keytool`) and `gh` signed in as a repository admin. The commands
+work in bash or zsh, on Linux or macOS. Keep the keystore
 file and its password somewhere safe (a password manager): Android installs an update only when it is
 signed with the same key, so a lost key means uninstalling the fork app (and its data) to install a
 build signed with a new one.
 
 ```sh
 umask 077
-read -rsp "New keystore password: " FORK_ANDROID_KEYSTORE_PASSWORD; echo
+printf 'New keystore password: '; stty -echo; read -r FORK_ANDROID_KEYSTORE_PASSWORD; stty echo; echo
 export FORK_ANDROID_KEYSTORE_PASSWORD
+sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; }
 keytool -genkeypair -keystore t3-fork-android.p12 -storetype PKCS12 \
   -storepass:env FORK_ANDROID_KEYSTORE_PASSWORD -alias t3-fork \
   -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=T3 Code Fork"
 cert_sha256="$(keytool -exportcert -keystore t3-fork-android.p12 -storetype PKCS12 \
-  -storepass:env FORK_ANDROID_KEYSTORE_PASSWORD -alias t3-fork | sha256sum | cut -d' ' -f1)"
+  -storepass:env FORK_ANDROID_KEYSTORE_PASSWORD -alias t3-fork | sha256 | cut -d' ' -f1)"
 gh api -X PUT repos/scuttletoby/t3code/environments/fork-android-release \
   --input - <<<'{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
 gh api -X POST repos/scuttletoby/t3code/environments/fork-android-release/deployment-branch-policies \
   -f name=main -f type=branch
-base64 -w0 t3-fork-android.p12 | gh secret set FORK_ANDROID_KEYSTORE_BASE64 \
+base64 < t3-fork-android.p12 | tr -d '\n' | gh secret set FORK_ANDROID_KEYSTORE_BASE64 \
   -R scuttletoby/t3code --env fork-android-release
 printf '%s' "$FORK_ANDROID_KEYSTORE_PASSWORD" | gh secret set FORK_ANDROID_KEYSTORE_PASSWORD \
   -R scuttletoby/t3code --env fork-android-release
@@ -82,6 +91,17 @@ unset FORK_ANDROID_KEYSTORE_PASSWORD
 ```
 
 Then move `t3-fork-android.p12` to where the password is kept, and run the workflow once.
+
+**Optional: approve each signing.** The owner can also add themselves as a required reviewer of the
+Environment. Then every sign job waits until they approve it on the run page, which also stops a
+re-run they did not mean:
+
+```sh
+gh api -X PUT repos/scuttletoby/t3code/environments/fork-android-release --input - <<EOF
+{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},
+ "reviewers":[{"type":"User","id":$(gh api user --jq .id)}]}
+EOF
+```
 
 **Changing the key** (only if it is lost or leaked): make a new one with the same commands; phones
 must uninstall the fork app before they can install a build signed with it.

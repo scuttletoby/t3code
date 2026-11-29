@@ -3,8 +3,9 @@ name: Fork phone build (Android)
 # the stock T3 Code app: its own application id (com.t3tools.t3code.fork), its own name, over-the-air
 # updates off, signed with the fork's own key. Steps and limits: docs/fork/phone-build.md.
 #
-# A dispatch (main only) builds, signs with the key in the Environment fork-android-release and keeps
-# the signed APK on the run; without the key it is refused, never signed with a shared debug key. A pull
+# A dispatch (the current tip of main only) builds, signs with the key in the Environment
+# fork-android-release and keeps the signed APK on the run; without the key it is refused, never signed
+# with a shared debug key. A pull
 # request that changes this workflow or its scripts builds the same way and signs with a key made for
 # that run only (sign_check), so the signing path is tested and nothing it makes can be installed as
 # the fork's app. The build job runs the package's code with no secrets; only the sign job sees the
@@ -18,11 +19,13 @@ on:
       - .github/workflows/fork-mobile-android.yml
       - .github/scripts/fork-android.*
 
-permissions:
-  contents: read
+# No token by default: every checkout is plain git over the public URL and the artifact actions use the
+# runner's own token. Only the build job (no secrets) reads, for its setup actions.
+permissions: {}
 
+# Dispatches run one at a time, so no two plan in the same minute (the same version code).
 concurrency:
-  group: fork-mobile-android-${{ github.event.pull_request.number || github.run_id }}
+  group: fork-mobile-android-${{ github.event.pull_request.number || 'dispatch' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -75,6 +78,7 @@ jobs:
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
           git checkout -q --detach FETCH_HEAD
 
+      # main's tip is read now, not taken from the run: a re-run of an old dispatch is refused.
       - name: Plan the build
         id: plan
         shell: bash
@@ -84,7 +88,9 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/fork-android.py plan --event "$EVENT" --ref "$BUILD_REF" --sha "$SHA" | tee -a "$GITHUB_OUTPUT"
+          main_tip="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          python3 -I .github/scripts/fork-android.py plan --event "$EVENT" --ref "$BUILD_REF" --sha "$SHA" \
+            --main-tip "$main_tip" | tee -a "$GITHUB_OUTPUT"
 
   build:
     name: Build the APK
@@ -92,6 +98,8 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
     env:
       NODE_OPTIONS: --max-old-space-size=8192
       # app.config.ts reads these at prebuild and again when Gradle bundles the app's config.
@@ -145,7 +153,7 @@ jobs:
         working-directory: apps/mobile
         run: vp exec expo prebuild --clean --platform android --no-install
 
-      - name: Name the app and check updates are off
+      - name: Name the app and check the generated manifest has updates off
         shell: bash
         run: python3 -I .github/scripts/fork-android.py prepare --android-dir apps/mobile/android --app-name "$FORK_ANDROID_APP_NAME"
 
@@ -161,9 +169,11 @@ jobs:
           apk=apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
           tools="$(python3 -I .github/scripts/fork-android.py build-tools)"
           "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$RUNNER_TEMP/manifest.txt"
           python3 -I .github/scripts/fork-android.py verify-apk --badging "$RUNNER_TEMP/badging.txt" \
+            --xmltree "$RUNNER_TEMP/manifest.txt" \
             --application-id "$FORK_ANDROID_APPLICATION_ID" --version-code "$FORK_ANDROID_VERSION_CODE" \
-            --label "$FORK_ANDROID_APP_NAME"
+            --version-name-suffix "$FORK_ANDROID_VERSION_NAME_SUFFIX" --label "$FORK_ANDROID_APP_NAME"
 
       - name: Keep the unsigned APK for signing
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -220,6 +230,7 @@ jobs:
           CERT_SHA256: ${{ vars.FORK_ANDROID_CERT_SHA256 }}
           APPLICATION_ID: ${{ needs.plan.outputs.application_id }}
           VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+          VERSION_NAME_SUFFIX: ${{ needs.plan.outputs.version_name_suffix }}
           APP_NAME: ${{ needs.plan.outputs.app_name }}
         run: |
           set -euo pipefail
@@ -236,7 +247,8 @@ jobs:
             --unsigned "$RUNNER_TEMP/unsigned/app-release-unsigned.apk" --out "$out" \
             --keystore-base64-env FORK_ANDROID_KEYSTORE_BASE64 --pass-env FORK_ANDROID_KEYSTORE_PASSWORD \
             --alias t3-fork --expected-sha256 "$CERT_SHA256" \
-            --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" --label "$APP_NAME"
+            --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
+            --version-name-suffix "$VERSION_NAME_SUFFIX" --label "$APP_NAME"
           (cd "$RUNNER_TEMP/signed" && sha256sum "t3code-fork-$VERSION_CODE.apk" > "t3code-fork-$VERSION_CODE.apk.sha256")
           {
             echo "### Fork phone build $VERSION_CODE"
@@ -295,6 +307,7 @@ jobs:
         env:
           APPLICATION_ID: ${{ needs.plan.outputs.application_id }}
           VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+          VERSION_NAME_SUFFIX: ${{ needs.plan.outputs.version_name_suffix }}
           APP_NAME: ${{ needs.plan.outputs.app_name }}
         run: |
           set -euo pipefail
@@ -310,4 +323,5 @@ jobs:
             --unsigned "$RUNNER_TEMP/unsigned/app-release-unsigned.apk" --out "$RUNNER_TEMP/check-signed.apk" \
             --keystore "$key" --pass-env CHECK_KEY_PASSWORD \
             --alias t3-fork --expected-sha256 "$expected" \
-            --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" --label "$APP_NAME"
+            --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
+            --version-name-suffix "$VERSION_NAME_SUFFIX" --label "$APP_NAME"
