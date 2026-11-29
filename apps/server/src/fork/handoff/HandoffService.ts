@@ -5,6 +5,7 @@
  * `dispatchHandoff`, which drops or cancels a late one.
  */
 import {
+  accountThreadRuleOf,
   CommandId,
   MessageId,
   type OrchestrationV2Run,
@@ -267,6 +268,7 @@ export const make = Effect.gen(function* () {
         providers: yield* providerRegistry.getProviders,
         stateOf: (id) => states.get(id) ?? AccountOrder.accountStateOf(undefined),
         blocked,
+        rule: accountThreadRuleOf(current.accountThreadRules, thread.id),
       });
     },
     (effect, _current, thread) =>
