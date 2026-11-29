@@ -16,6 +16,12 @@ Exit codes (the unit's status): 0 done; 1 something failed (a step could not rea
 written or trimmed, the report failed); 2 refused (run mode with an old timer on, or the plan refused); 3 compare
 mode only: everything worked and the compare found paths only fork-cleaner would delete ("new only", each a bug until
 explained). A 1 hides a 3: a real failure is never shown as "new only". The last line says the same in words.
+
+Any exit but 0, a machine file it cannot use included, also goes through the machine's alert channel
+(fork-kit/common/alert.py, event `daily-failed`) with that last line (`alerting`): a timer that fails every day is
+never only in the journal. So does a crash (a bug: an exception), which then goes on as before (a traceback, exit 1).
+An alert that cannot be sent is one more line and changes no exit code: the run failed already, so the unit stays
+failed. `fork-cleaner plan` checks first that this user can use the channel (`channel_problems`).
 """
 import errno, os, re, subprocess, tempfile, time
 
@@ -29,6 +35,61 @@ OFF_ACTIVE = ('inactive', 'failed')
 DATED = re.compile(r'^(?:plan|run|compare)-(\d{4}-\d\d-\d\d)(?:\.\d+)?\.txt$')
 REPORT_FILE = 'report.log'
 NEW_ONLY = comparing.NEW_ONLY           # exit code 3
+KIT, EVENT = 'cleaner', 'daily-failed'  # the alert channel's FORK_KIT_ALERT_KIT and FORK_KIT_ALERT_EVENT
+
+
+def channel_alert(text, run=subprocess.run):
+    """Send `text` through the machine file's alert channel: (sent, why). Never raises."""
+    try:
+        import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
+        from . import config
+        section = channel.read(config.MACHINE_FILE, config.MACHINE_OWNER)
+        if section is None:
+            return False, 'no alert channel in the machine file (journal only)'
+        done = run(section['command'], input=text, capture_output=True, text=True,
+                   env=channel.environment(KIT, EVENT), timeout=section['timeoutSeconds'])
+        return (True, '') if done.returncode == 0 else (False, f'the alert command exited {done.returncode}')
+    except Exception as ex:     # noqa: BLE001 - an alert that cannot be sent is a line, never another failure
+        return False, f'{type(ex).__name__}: {ex}'
+
+
+def channel_problems(read=None, problems=None):
+    """Why this user cannot use the machine file's alert channel, as lines; [] when it can or there is none (no
+    channel is journal only, which `daily` says). Never raises."""
+    try:
+        import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
+        from . import config
+        section = (read or channel.read)(config.MACHINE_FILE or None, config.MACHINE_OWNER)
+        return [] if section is None else (problems or channel.user_problems)(section)
+    except Exception as ex:     # noqa: BLE001 - a broken section or an old install is a problem to name
+        return [f'{type(ex).__name__}: {ex}']
+
+
+def alerting(job, say=print, send=channel_alert):
+    """Runs job(say), the whole daily command, and returns its exit code. Any code but 0 also goes to the alert
+    channel, with the last line the job said. A crash alerts too and is raised again: the alert never changes how
+    the run ends."""
+    lines = []
+
+    def tell(text):
+        lines.append(text)
+        say(text)
+
+    def alert(text):
+        try:
+            sent, why = send(text)
+        except Exception as ex:     # noqa: BLE001 - never hides the run's own result
+            sent, why = False, f'{type(ex).__name__}: {ex}'
+        if not sent:
+            say(f'fork-cleaner daily: alert not sent: {why}')
+    try:
+        code = job(tell)
+    except Exception as ex:
+        alert(f'fork-cleaner daily crashed: {type(ex).__name__}: {ex}')
+        raise
+    if code != 0:
+        alert(f'fork-cleaner daily exit {code}: {lines[-1] if lines else "it said nothing"}')
+    return code
 
 
 def _ask(run, systemctl, scope, *question):

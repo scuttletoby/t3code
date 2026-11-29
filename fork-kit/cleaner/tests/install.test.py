@@ -130,6 +130,39 @@ class Install(fx.FakeHost):
         os.symlink(self.path('/elsewhere'), self.path(UNITS[1]))
         self.assertEqual(self.install('--timer')[0], 1)
 
+    def test_a_timer_whose_user_cannot_use_the_alert_channel_is_refused(self):
+        """update-policy runs as root and may keep the channel's secret root-only (mode 600). The cleaner's timer runs
+        as a user, who could never send its alert: install says so and changes nothing."""
+        import machine_file
+        machine = self.path(machine_file.default_path())
+        os.makedirs(os.path.dirname(machine), exist_ok=True)
+        os.makedirs(self.path('/usr/local/bin'), exist_ok=True)
+        os.makedirs(self.path('/etc/notify'))
+        for path, mode in (('/usr/local/bin/notify', 0o755), ('/etc/notify/key', 0o600)):
+            with open(self.path(path), 'w') as f:
+                f.write('#!/bin/sh\n')
+            os.chmod(self.path(path), mode)
+        with open(machine, 'w') as f:
+            json.dump({'version': 1, 'alert': {'command': ['/usr/local/bin/notify'],
+                                               'readsFiles': ['/etc/notify/key']}}, f)
+        os.chmod(machine, 0o644)
+        code, _, err = self.install('--timer')
+        self.assertEqual(code, 1, err)
+        self.assertIn('/etc/notify/key: only root can read it', err)
+        self.assertIn('owned by that user, mode 600', err)
+        self.assertFalse(os.path.exists(self.path('/usr/local/libexec/fork-cleaner')))     # nothing changed
+        self.assertEqual(self.install()[0], 0)                       # without the timer nothing alerts
+        self.assertEqual(self.install('--timer')[0], 1)              # runs again: still refused
+        os.chmod(self.path('/etc/notify/key'), 0o640)                # a group of the kit's users can read it
+        code, _, err = self.install('--timer')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.units(), [True, True])
+        with open(machine, 'w') as f:
+            json.dump({'version': 1, 'alert': {'command': 'notify'}}, f)
+        code, _, err = self.install()                                # the timer kept: the channel checked again
+        self.assertEqual(code, 1)
+        self.assertIn("the machine file's alert channel:", err)
+
     def test_a_unit_someone_writes_during_the_install_is_refused_and_kept(self):
         """The units are checked again right before they are written: one written while the installer ran (after
         its first check) is not overwritten."""
@@ -208,6 +241,9 @@ MUTATIONS = {
     'installer: a copy without kit_install.py refuses cleanly': (
         'installer', 'except ImportError as e:', 'except ArithmeticError as e:',
         'test_an_update_through_the_installer_from_before_kit_install'),
+    'timer: refused while its user cannot use the alert channel': (
+        'installer', "        if timer:\n            self.check_alert_channel()\n", '',
+        'test_a_timer_whose_user_cannot_use_the_alert_channel_is_refused'),
     'timer: kept by a run without the option': (
         'installer', "bool(self.read_config().get('timer'))", 'False',
         'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
