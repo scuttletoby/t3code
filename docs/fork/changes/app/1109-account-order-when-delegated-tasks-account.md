@@ -2,4 +2,4 @@
 - Why: Delegated work leaves a spent account without the agent picking one.
 - Setting: `server.accountOrder`, `projectOverride.accountOrder`
 - Default: off (empty order)
-- PR: [#1109](https://github.com/scuttletoby/t3code/pull/1109), [#1231](https://github.com/scuttletoby/t3code/pull/1231), [#1257](https://github.com/scuttletoby/t3code/pull/1257)
+- PR: [#1109](https://github.com/scuttletoby/t3code/pull/1109), [#1231](https://github.com/scuttletoby/t3code/pull/1231), [#1257](https://github.com/scuttletoby/t3code/pull/1257), [#1329](https://github.com/scuttletoby/t3code/pull/1329)
