@@ -896,7 +896,11 @@ class Config(gf.Temp):
                     {'checks': [], 'model': {'endpoint': 'ftp://x', 'model': 'm'}},
                     {'checks': [], 'model': {'endpoint': 'http://127.0.0.1:1/v1'}},
                     {'checks': [], 'repo': 'not a repo'},
-                    {'checks': [], 'name': 'Upper Case'}):
+                    {'checks': [], 'name': 'Upper Case'},
+                    {'checks': [], 'reportLabels': 'type:ops'},
+                    {'checks': [], 'reportLabels': ['type:ops', 'Type:Ops']},
+                    {'checks': [], 'reportLabels': [' type:ops']},
+                    {'checks': [], 'reportLabels': ['']}):
             with self.subTest(bad=bad):
                 self.write_machine(self.project(**bad))
                 code, out = self.run_cli('run')
@@ -904,6 +908,17 @@ class Config(gf.Temp):
                 self.assertEqual(self.gh.calls, [])
         self.write_machine(self.project([]), self.project([]))
         self.assertEqual(self.run_cli('run')[0], 2)                     # the same name twice
+
+    def test_the_report_issue_is_opened_with_the_project_labels(self):
+        """The labels come from the project's config (reportLabels), none are built in; a later run keeps them."""
+        demo = self.finding_script('demo', GOOD)
+        self.write_machine(self.project([{'path': demo}], reportLabels=['type:ops', 'area:process']))
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertEqual([x['name'] for x in self.gh.issues[1]['labels']], ['type:ops', 'area:process'])
+        self.write_machine(self.project([{'path': demo}]))
+        self.assertEqual(self.run_cli('run', '--force')[0], 0)
+        self.assertEqual([x['name'] for x in self.gh.issues[1]['labels']], ['type:ops', 'area:process'])
 
     def test_check_lists_projects_without_running_anything(self):
         self.write_machine(self.project([{'name': 'worktrees', 'fix': True},
