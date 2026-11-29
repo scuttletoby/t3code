@@ -203,8 +203,9 @@ export function ownerQuestionCandidates(
 
 /**
  * The questions still waiting, by the action's rule (rule-cases.json): a decision from someone who
- * may decide takes one off unless a person put the label back after it; a read with no
- * `authorAssociation` is judged by the words alone. `checking` counts the ones not read yet.
+ * may decide takes one off unless a person put the label back after it. GitHub's issue read gives
+ * each decision comment its `authorAssociation`; a tracker that does not say is judged by the words
+ * alone. `checking` counts the ones not read yet.
  */
 export function waitingOnYou(
   candidates: ReadonlyArray<EnvironmentIssueEntry>,
