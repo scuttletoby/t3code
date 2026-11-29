@@ -2,4 +2,4 @@
 - Why: the owner wants the fork's assistant on the phone too, next to the stock app.
 - Setting: none
 - Default: when run by hand
-- PR: [#879](https://github.com/scuttletoby/t3code/issues/879), [#1339](https://github.com/scuttletoby/t3code/pull/1339)
+- PR: [#879](https://github.com/scuttletoby/t3code/issues/879), [#1339](https://github.com/scuttletoby/t3code/pull/1339), [#1370](https://github.com/scuttletoby/t3code/pull/1370)
