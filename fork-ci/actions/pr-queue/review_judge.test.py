@@ -481,8 +481,10 @@ class SharedVectors(unittest.TestCase):
     def test_the_unicode_table_is_this_pythons(self):   # T3 refuses text whose code points its Unicode assigns otherwise
         """Is py_unicode the table of the Unicode the gate pins (lens.PY_UNICODE), as far as this Python can tell? On a
         Python of that Unicode, every code point; on a newer one, each code point the table lists is assigned here (a
-        Unicode never unassigns one); on an older one, each code point assigned here is listed. The vectors' expected
-        reads use the table, never this Python's own Unicode, so they hold on any Python."""
+        Unicode never unassigns one); on an older one, each code point assigned here is listed. So another Unicode
+        checks one direction only: a newer Python cannot catch a table missing a code point, an older one cannot catch
+        an extra one. Only a Python of the pinned Unicode (CI's) catches both. The vectors' expected reads use the table,
+        never this Python's own Unicode, so they hold on any Python."""
         import unicodedata
         u = VECTORS['py_unicode']
         self.assertEqual(u['version'], lens.PY_UNICODE,
@@ -638,10 +640,13 @@ NOT_GATE = ('.github/fork-ci-tests.txt',)
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
 # report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
 # other kits run machines and agents (placement-facts: example scripts a machine runs for its facts; slot-filler:
-# starts queued agent tasks into free slots), and the merge gate reads none of them.
+# starts queued agent tasks into free slots; labels: makes the issue labels and sets them from links and claims, the
+# conveyor's two by name only; claude-settings: merges one config's keys into each user's Claude Code settings.json),
+# and the merge gate reads none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'claude-login', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heavy',
-              'homelab', 'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk',
+              'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents', 'placement-facts',
+              'schedule-kick', 'slot-filler', 'update-policy')
 
 
 class ForkConfig(unittest.TestCase):
