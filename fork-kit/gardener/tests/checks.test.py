@@ -1048,7 +1048,9 @@ class Reservations(Check):
         for name, body, why in (
                 ('crash', 'import sys; sys.exit(3)', 'exited with 3'),
                 ('wrapper', 'print("OK: free=1MB need=1MB available=1MB swapfree=0MB disk=off")', 'gave no listing'),
-                ('other', 'print(\'{"v": 2, "entries": []}\')', 'gave no listing'),
+                # a whole listing but for its version: only the version test can refuse it
+                ('other', 'print(\'{"v": 2, "at": "2026-11-28T12:00:00+00:00", "entries": []}\')',
+                 'not a reservations/1 listing'),
                 ('state', 'print(\'{"v": 1, "at": "2026-11-28T12:00:00+00:00", "entries": [{"state": "odd"}]}\')',
                  "state 'odd'")):
             with self.subTest(name=name):
