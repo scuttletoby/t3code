@@ -50,3 +50,7 @@ docs/fork/changes/
 # The secret scan's settings; the `secrets` job runs on every pull request.
 .gitleaks.toml
 .gitleaksignore
+
+# The fork's own issues config (its labels section): the owner-questions action and the labels kit read it; the
+# `kit_tests` job tests it.
+.t3code/issues.json

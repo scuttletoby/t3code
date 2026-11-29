@@ -1,0 +1,81 @@
+{
+  "labels": [
+    { "name": "type:bug", "color": "d73a4a", "description": "Something is broken" },
+    { "name": "type:feature", "color": "a2eeef", "description": "New behaviour or capability" },
+    {
+      "name": "type:tech-debt",
+      "color": "fbca04",
+      "description": "Known shortcut or follow-up to pay back later"
+    },
+    {
+      "name": "type:ops",
+      "color": "5f6b7a",
+      "description": "Servers, CI, deploys, infrastructure"
+    },
+    { "name": "type:test", "color": "0e8a16", "description": "Tests, bots, verification" },
+    { "name": "type:docs", "color": "0075ca", "description": "Documentation" },
+    {
+      "name": "type:refactor",
+      "color": "c5def5",
+      "description": "Restructure without behaviour change"
+    },
+    {
+      "name": "size:small",
+      "color": "c2e0c6",
+      "description": "One place, about an hour, no design question"
+    },
+    {
+      "name": "size:medium",
+      "color": "fbca04",
+      "description": "Contained, several files or tests"
+    },
+    {
+      "name": "size:big",
+      "color": "d93f0b",
+      "description": "Multi-part feature, design, research or audit (usually has sub-issues)"
+    },
+    {
+      "name": "prio:high",
+      "color": "b60205",
+      "description": "Do soon; blocks people or other work"
+    },
+    { "name": "prio:medium", "color": "d93f0b", "description": "Normal" },
+    { "name": "prio:low", "color": "fef2c0", "description": "When convenient" },
+    {
+      "name": "status:needs-owner-decision",
+      "color": "e99695",
+      "description": "Waits on the owner's answer"
+    },
+    {
+      "name": "status:blocked",
+      "color": "000000",
+      "description": "Waits on another issue or an outside fix"
+    },
+    {
+      "name": "status:in-progress",
+      "color": "0e8a16",
+      "description": "An agent or person is working on it"
+    },
+    {
+      "name": "status:needs-labels",
+      "color": "fbca04",
+      "description": "Missing a required label (set by the label check)"
+    },
+    {
+      "name": "fork:merge-ready",
+      "color": "0E8A16",
+      "description": "Merge conveyor: lenses done, merge when green (PRs)"
+    },
+    {
+      "name": "fork:merge-blocked",
+      "color": "B60205",
+      "description": "Merge conveyor: did not merge, needs a look (PRs)"
+    }
+  ],
+  "groups": {
+    "type": { "prefixes": ["type:"], "max": 1 },
+    "size": { "prefixes": ["size:"], "max": 1 },
+    "prio": { "prefixes": ["prio:"], "max": 1 },
+    "status": { "prefixes": ["status:"] }
+  }
+}
