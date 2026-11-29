@@ -1478,7 +1478,7 @@ def state_folder():
 def _hold_lock(folder):
     """The hold's own lock (#861 round 1: two callers' read-modify-write of the hold file must not lose a NOT OK):
     (fd or None, a note or None). Waits HOLD_LOCK_SECONDS at most, never blocking in flock; without it the hold goes
-    on unlocked, with a note (a hold is never a reason not to answer)."""
+    on unlocked, with a note (a hold is never a reason not to answer), but gives no turn."""
     path = folder.at(HOLD_LOCK)
     try:
         fd = os.open(HOLD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder.fd)
@@ -1527,7 +1527,9 @@ def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
     keeps it). A held question still lets one waiter in, at most once per TURN_SECONDS: the first in line of those
     that asked in the last PLACE_SECONDS (an absent one blocks nobody), once it has waited HOLD_SECONDS itself, on a
     reading that is free now and at least TURN_QUIET_SECONDS after the last NOT OK (never the dip's own reading or
-    the one beside it). The turn is written before it is given: one that cannot be written is not given. A caller
+    the one beside it: both the ask and, when read_ms is known, the reading come that long after it, as a cached
+    reading can be older than the ask). The turn is written before it is given: one that cannot be written is not
+    given, and none is given without the hold lock (two callers could both take one). A caller
     without a place (who None, or a line full at MAX_WAITING) is held as before. A question not held is OK for
     everyone, as before.
 
@@ -1546,7 +1548,7 @@ def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
     try:                                        # the folder is opened once: the lock and the file are in the same one
         lock, lock_note = _hold_lock(folder)
         try:
-            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms)
+            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms, lock is not None)
         finally:
             if lock is not None:
                 os.close(lock)
@@ -1576,7 +1578,7 @@ def _hold_state(data):
     return data['busy'], data.get('turns', {}), waiting
 
 
-def _hold(question, verdict, now_ms, folder, who=None, read_ms=None):
+def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True):
     busy, turns, waiting, broken, notes, path = {}, {}, {}, None, [], folder.at(HOLD_FILE)
     try:
         fd = os.open(HOLD_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=folder.fd)
@@ -1622,9 +1624,17 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None):
         there = sorted((p[0], w) for w, p in mine.items() if now_ms - p[1] < PLACE_SECONDS * 1000)
         place = next((i for i, (_, w) in enumerate(there, 1) if w == who), None)
         last = turns.get(question)
-        if (place == 1 and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future
-                and now_ms - at >= TURN_QUIET_SECONDS * 1000
-                and (last is None or now_ms - last >= TURN_SECONDS * 1000)):
+        # quiet: the free reading itself, not only the ask, comes TURN_QUIET_SECONDS after the last NOT OK (a cached
+        # reading can be up to CACHE_SECONDS older than the ask, so one made right beside the dip gives no turn)
+        quiet = now_ms - at >= TURN_QUIET_SECONDS * 1000 and (
+            read_ms is None or min(read_ms, now_ms) - at >= TURN_QUIET_SECONDS * 1000)
+        due = (place == 1 and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future and quiet
+               and (last is None or now_ms - last >= TURN_SECONDS * 1000))
+        if due and not locked:
+            # without the lock another caller may read the same turns and take a turn too: none now (it asks again)
+            why = (f'held: NOT OK {max(0, now_ms - at) // 1000} s ago for this question, and this caller\'s turn '
+                   'needs the hold lock, which it did not get (ask again)')
+        elif due:
             turn = (now_ms - mine.pop(who)[0], len(there))
             turns[question] = now_ms
         else:

@@ -1955,6 +1955,41 @@ class T3Capacity(Case):
         hf.hold('k:2', 'busy', t, folder, read_ms=t - 3_600_000)                 # a reading far older than the cache
         self.assertEqual(hf.hold('k:2', 'free', t + 14_999, folder)[0], 'busy', 'never earlier than the cache keeps')
 
+    def test_no_turn_on_a_cached_free_reading_made_beside_the_dip(self):
+        # lens 1239: the quiet time is from the reading, not only the ask (a cached reading can be 5 s older)
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        self.assertEqual(hf.hold('k:1', 'busy', t, folder, who='a', read_ms=t)[0], 'busy')
+        dip = t + 20_000
+        self.assertEqual(hf.hold('k:1', 'busy', dip, folder, who='b', read_ms=dip)[0], 'busy')
+        verdict, why, note = hf.hold('k:1', 'free', dip + 5_200, folder, who='a', read_ms=dip + 500)
+        self.assertEqual(verdict, 'busy', f'a free reading 0.5 s after the NOT OK gives no turn: {note}')
+        self.assertIn('place 1 of 2 in line', why)
+        verdict, why, note = hf.hold('k:1', 'free', dip + 5_200, folder, who='a', read_ms=dip + 5_000)
+        self.assertEqual((verdict, why), ('free', None), 'a reading 5 s after it does')
+        self.assertIn("this caller's turn", note)
+
+    def test_no_turn_without_the_hold_lock(self):
+        # lens 1239: unlocked, two callers could both read the turns and both take one in the same 20 s
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        hf.hold('k:1', 'busy', t, folder, who='a')
+        hf.hold('k:1', 'busy', t + 15_000, folder, who='b')
+        fd = os.open(os.path.join(folder, hf.HOLD_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with mock.patch.object(hf, 'HOLD_LOCK_SECONDS', 0.05):
+            verdict, why, note = hf.hold('k:1', 'free', t + 21_000, folder, who='a')
+        self.assertEqual(verdict, 'busy', 'its turn is due, but not without the lock')
+        self.assertIn('needs the hold lock', why)
+        self.assertIn('held without it', note)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        verdict, why, note = hf.hold('k:1', 'free', t + 21_500, folder, who='a')
+        self.assertEqual((verdict, why), ('free', None), 'asked again with the lock: its turn, as it kept its place')
+        self.assertIn("this caller's turn", note)
+
     def test_a_caller_working_in_its_own_reservation_is_not_held_by_a_not_ok_outside_it(self):
         self.assertEqual(hf.question(None, 3072), ':3072', 'the key of a caller outside every reservation is as before')
         self.assertEqual(hf.question('job-build', None, ['kotoba', 'kotoba']), 'job-build::own=kotoba')
@@ -2606,15 +2641,22 @@ class RedCheck(Case):
 
     def test_without_the_turn_the_flapping_check_starves_its_askers_again(self):
         # the starvation before the line of waiters: the hold alone lets nobody in
-        mod = self.broken("        if (place == 1 and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future\n",
-                          "        if (False and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future\n")
+        mod = self.broken("        due = (place == 1 and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future and quiet\n",
+                          "        due = (False and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future and quiet\n")
         name = 'test_many_askers_at_a_flapping_check_each_get_a_turn_in_order'
         self.assertGreater(self.failing(T3Capacity, name, mod), 0)
         self.assertEqual(self.failing(T3Capacity, name, hf), 0)
-        for line, instead in (("                and now_ms - at >= TURN_QUIET_SECONDS * 1000\n", "\n"),
-                              ("                and (last is None or now_ms - last >= TURN_SECONDS * 1000)):\n", "):\n")):
+        for line, instead, name in (
+                ("        quiet = now_ms - at >= TURN_QUIET_SECONDS * 1000 and (\n", "        quiet = True and (\n",
+                 'test_a_turn_keeps_the_hold_s_safety'),
+                ("            read_ms is None or min(read_ms, now_ms) - at >= TURN_QUIET_SECONDS * 1000)\n",
+                 "            True)\n", 'test_no_turn_on_a_cached_free_reading_made_beside_the_dip'),
+                ("               and (last is None or now_ms - last >= TURN_SECONDS * 1000))\n", "               )\n",
+                 'test_a_turn_keeps_the_hold_s_safety'),
+                ("        if due and not locked:\n", "        if False:\n", 'test_no_turn_without_the_hold_lock')):
             mod = self.broken(line, instead)
-            self.assertGreater(self.failing(T3Capacity, 'test_a_turn_keeps_the_hold_s_safety', mod), 0, line)
+            self.assertGreater(self.failing(T3Capacity, name, mod), 0, line)
+            self.assertEqual(self.failing(T3Capacity, name, hf), 0, name)
 
     def test_without_the_in_use_or_own_user_rule_the_hold_tests_fail(self):
         for line, name in (("            continue                                # not in use\n",

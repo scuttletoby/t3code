@@ -689,16 +689,21 @@ Two thin callers come with it:
   good (VM106 11-28: `t3-capacity 3072` NOT OK for 10-20+ minutes with ~7 GB available), and the first to ask
   after 20 s without one got in, not the one waiting longest. Each caller that is held or told NOT OK now keeps a
   place in that question's line, named by its cgroup (one agent's commands all run in its `t3code-*.scope`, so an
-  agent has one place however often it asks; a place is kept 30 minutes after its last ask). A held question still
+  agent has one place however often it asks; a place is kept 30 minutes after its last ask). Callers that share
+  one cgroup (commands not run in their own `t3code-*.scope`, such as those of one shared service unit) share one
+  place: one turn ends the wait of all of them, so none starves, but their order among themselves is not kept. A
+  held question still
   lets one waiter in, at most once per 20 s: the first in line of those that asked in the last 90 s (one that is
   away blocks nobody and keeps its place), once it has waited 20 s itself, on a reading that is free now and at
-  least 5 s after the last NOT OK (never the dip's reading or the one next to it). Its OK says why in a note
+  least 5 s after the last NOT OK (never the dip's reading or the one next to it: the ask and the reading both,
+  since a cached reading can be 5 s older than the ask). Its OK says why in a note
   (`held, but this caller's turn: ...`) and is its one turn: asked again, it is at the back. A held caller's
   reason names its place (`place 2 of 5 in line, waited 40 s`). A turn that cannot be written is not given, a
   caller without a cgroup to name it or past a full line (64 places) is held as before, and a question that is not
   held is OK for everyone, as before. heavy's own check before a job holds the same way (Capacity first, above). It is kept
   in `t3-capacity-hold.json` in heavy facts' cache folder, read and written under `t3-capacity-hold.lock` (two NOT
-  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note); one that
+  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note, and no
+  turn, so two callers never both take one: the one whose turn it is asks again); one that
   cannot be read (broken, another owner's, a link, open to others) holds 20 s from when it last changed and is
   written again, and when it cannot be written either (a folder it may not write) it holds no longer than that; a
   time in the future (the clock went back) holds and starts again, and where it cannot start again (nothing can be
