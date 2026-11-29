@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, unittest
 
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
@@ -121,7 +121,20 @@ class FakeWorld:
             raise RuntimeError('gh: could not connect')
         if args[0] == 'pr':
             p = self.prs[int(args[2])]
-            return {'state': p['state'], 'headRefOid': p['headRefOid']}
+            return {'state': p['state'], 'headRefOid': p['headRefOid'], 'isDraft': p.get('draft', False),
+                    'labels': [{'name': x} for x in p.get('labels', [])]}
+        if args[:2] == ['api', '-X']:
+            return {}
+        m = re.match(r'^repos/[^/]+/[^/]+/pulls/(\d+)$', args[1]) if len(args) > 1 else None
+        if m:
+            if int(m.group(1)) not in self.prs:
+                raise RuntimeError('gh: HTTP 404')
+            p = self.prs[int(m.group(1))]
+            return {'state': 'open' if p['state'] == 'OPEN' else 'closed', 'merged': p['state'] == 'MERGED',
+                    'draft': p.get('draft', False),
+                    'head': {'sha': p['headRefOid'], 'repo': {'full_name': p.get('headRepo', 'example/app')}},
+                    'base': {'repo': {'full_name': 'example/app'}},
+                    'labels': [{'name': x} for x in p.get('labels', [])]}
         for n, p in self.prs.items():
             if f'/commits/{p["headRefOid"]}/' in args[1]:
                 return p.get('checks', [])
@@ -1348,7 +1361,13 @@ class IdleAlarm(Base):
 
 
 H7 = HEAD[:7]
-LENS1 = {'type': 'lens', 'round': 1, 'last': False, 'weight': 'normal', 'lenses': ['code']}
+LENS1 = {'type': 'lens', 'round': 1, 'last': False, 'weight': 'normal', 'lenses': ['code'],
+         'pairs': [{'lens': 'code', 'reviewer': None}]}
+
+
+def critical(lenses, tags=('opus', 'neon'), round_=1):
+    return {'type': 'lens', 'round': round_, 'last': False, 'weight': 'critical', 'lenses': list(lenses),
+            'pairs': [{'lens': lens, 'reviewer': tag} for lens in lenses for tag in tags]}
 
 
 def row(n, step, head=HEAD):
@@ -1365,6 +1384,8 @@ class Autostep(Base):
         self.wrules = self.write('rules/writer-rules.md', 'Writer rules.\n')
         self.cfg['autostep'] = {'enabled': True, 'writerRules': self.wrules}
         self.cancelled = os.path.join(self.tmp, 'cancelled')
+        # GitHub as the rows say: an item checks its pull request again when it starts, a label right before it
+        self.w.prs = {n: green() for n in range(7, 11)}
 
     def at(self, minutes):
         self.w.now = lambda: NOW + datetime.timedelta(minutes=minutes)
@@ -1401,7 +1422,10 @@ class Autostep(Base):
     def test_a_green_head_without_a_lens_queues_one_opus_medium_lens(self):
         self.w.api.steps = [row(7, LENS1)]
         self.assertEqual(self.run_filler(), 0)
-        self.assertEqual(self.w.api.steps_calls, [{'repository': 'example/app'}])
+        self.assertEqual(self.w.api.steps_calls, [{
+            'repository': 'example/app', 'configPath': '.github/fork-pr-queue.json',
+            'labels': {'ready': 'fork:merge-ready', 'blocked': 'fork:merge-blocked', 'skip': ['do-not-touch']},
+            'reviewers': {'critical': ['opus', 'neon'], 'normal': ['opus'], 'light': ['opus']}}])
         iid = f'auto-7-{H7}-lens-r1-code-opus'
         self.assertEqual(self.ids(), [iid])
         it = self.record(iid)
@@ -1414,7 +1438,7 @@ class Autostep(Base):
         self.assertIn('Lens rules.', b)   # inlined: a child on another machine cannot read this file
 
     def test_a_critical_change_gets_opus_high_and_neon_high_on_every_lens(self):
-        self.w.api.steps = [row(7, dict(LENS1, weight='critical', lenses=['state', 'code']))]
+        self.w.api.steps = [row(7, critical(['state', 'code']))]
         self.run_filler()
         self.assertEqual(self.ids(), sorted(f'auto-7-{H7}-lens-r1-{lens}-{tag}' for lens in ('state', 'code')
                                             for tag in ('opus', 'neon')))
@@ -1440,25 +1464,30 @@ class Autostep(Base):
         self.assertEqual([c for c in self.w.gh_calls if c[1].endswith('/logs')],
                          [['api', 'repos/example/app/actions/jobs/99/logs']])
 
-    def test_lens_findings_queue_a_fix_round_and_round_two_says_it_is_the_last(self):
+    def test_lens_findings_queue_a_fix_round_that_promises_no_label(self):
         findings = [{'lens': 'code', 'kind': 'major', 'line': 'the state file is read half-written',
-                     'url': 'https://github.com/example/app/pull/7#c1'}]
-        self.w.api.steps = [row(7, {'type': 'fixRound', 'round': 2, 'last': True, 'findings': findings})]
+                     'url': 'https://github.com/example/app/pull/7#c1', 'reviewer': 'neon'}]
+        self.w.api.steps = [row(7, {'type': 'fixRound', 'round': 1, 'last': False, 'findings': findings})]
         self.run_filler()
-        iid = f'auto-7-{H7}-fixround-r2'
+        iid = f'auto-7-{H7}-fixround-r1'
         self.assertEqual(self.ids(), [iid])
         b = self.brief(iid)
-        self.assertIn('code major: the state file is read half-written', b)
-        self.assertIn('last lens round', b)
+        self.assertIn('code (neon) major: the state file is read half-written', b)
+        self.assertNotIn('is labelled ready, with no further lens round', b)
 
     def test_a_conflicting_or_blocked_pull_request_queues_a_rebase_writer(self):
-        self.w.api.steps = [row(7, {'type': 'rebase', 'why': 'conflicts with its base'}),
+        self.w.api.steps = [row(7, {'type': 'rebase', 'why': 'conflicts with its base', 'conflicting': True}),
                             row(8, {'type': 'rebase', 'why': 'labelled fork:merge-blocked'}, head=HEAD2)]
         self.run_filler()
-        self.assertEqual(self.ids(), [f'auto-7-{H7}-rebase', f'auto-8-{HEAD2[:7]}-rebase'])
-        self.assertIn('conflicts with its base', self.brief(f'auto-7-{H7}-rebase'))
+        # catch-up-rebase's id (#1268): one rebase writer per pull request and head, whoever queues it
+        self.assertEqual(self.ids(), [f'rebase-7-{H7}', f'rebase-8-{HEAD2[:7]}'])
+        b = self.brief(f'rebase-7-{H7}')
+        self.assertIn('conflicts with its base', b)
+        self.assertIn('merge-tree --write-tree --merge-base=', b)   # the replay, never a plain merge
+        self.assertIn('fork-follow/pre-', b)
 
     def test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once(self):
+        self.w.prs[7] = green()
         self.w.api.steps = [row(7, {'type': 'label', 'why': 'lens round 1 clean on this head'})]
         self.run_filler()
         self.assertEqual(self.label_calls(), [['api', '-X', 'POST', 'repos/example/app/issues/7/labels', '-f',
@@ -1470,14 +1499,16 @@ class Autostep(Base):
         self.assertEqual(len(self.label_calls()), 1)
 
     def test_a_label_that_fails_is_tried_again_next_sweep(self):
+        self.w.prs[7] = green()
         self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'})]
         self.w.gh_down = True
         self.run_filler()
-        self.assertTrue(any('could not label' in x for x in self.log_lines()))
+        self.assertTrue(any('GitHub could not be read' in x for x in self.log_lines()))
+        self.assertEqual(self.label_calls(), [])   # GitHub not read again: no label on an unknown state
         self.w.gh_down = False
         self.at(10)
         self.run_filler()
-        self.assertEqual(len(self.label_calls()), 2)
+        self.assertEqual(len(self.label_calls()), 1)
 
     def test_skips_and_waits_queue_nothing_and_are_logged_once(self):
         self.w.api.steps = [row(7, {'type': 'skip', 'why': 'draft'}),
@@ -1492,8 +1523,11 @@ class Autostep(Base):
         self.cfg['autostep'].update(repository='acme/other', configPath='.github/q.json',
                                     labels={'ready': 'r', 'blocked': 'b', 'skip': ['hands-off']})
         self.run_filler()
-        self.assertEqual(self.w.api.steps_calls, [{'repository': 'acme/other', 'configPath': '.github/q.json',
-                                                   'labels': {'ready': 'r', 'blocked': 'b', 'skip': ['hands-off']}}])
+        self.assertEqual(self.w.api.steps_calls[0]['repository'], 'acme/other')
+        self.assertEqual(self.w.api.steps_calls[0]['configPath'], '.github/q.json')
+        # do-not-touch always stays: a config adds hands-off labels, never drops it
+        self.assertEqual(self.w.api.steps_calls[0]['labels'],
+                         {'ready': 'r', 'blocked': 'b', 'skip': ['do-not-touch', 'hands-off']})
 
     # --- once per pull request and head ---
     def test_never_twice_for_the_same_pull_request_and_head(self):
@@ -1544,7 +1578,7 @@ class Autostep(Base):
         self.assertIn(f'7@{HEAD}:lens:r1', self.autostate()['done'])   # written down again
 
     def test_a_run_stopped_half_way_queues_only_what_is_missing(self):
-        self.w.api.steps = [row(7, dict(LENS1, weight='critical'))]
+        self.w.api.steps = [row(7, critical(['code']))]
         first = f'auto-7-{H7}-lens-r1-code-opus'
         self.item(first, kind='lens', autostep={'pr': 7, 'head': HEAD, 'key': f'7@{HEAD}:lens:r1'})
         self.run_filler()
@@ -1580,7 +1614,7 @@ class Autostep(Base):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.item('lens-7-code-r1', kind='lens', title='#7 lens code r1')     # queued by hand
         self.w.api.live = [{'taskId': 'task-h', 'status': 'running', 'live': True, 'title': '#9 fix by hand'}]
-        self.w.api.steps = [row(7, LENS1), row(8, LENS1), row(9, {'type': 'rebase', 'why': 'x'})]
+        self.w.api.steps = [row(7, LENS1), row(8, LENS1), row(9, {'type': 'rebase', 'why': 'x', 'conflicting': True})]
         self.run_filler()
         self.assertEqual(self.ids(), [f'auto-8-{H7}-lens-r1-code-opus', 'lens-7-code-r1'])
         self.assertTrue(any('autostep #7: lens' in x and 'lens-7-code-r1' in x for x in self.log_lines()))
@@ -1616,11 +1650,153 @@ class Autostep(Base):
 
     def test_a_missing_rules_file_queues_nothing_and_says_so(self):
         os.remove(self.wrules)
-        self.w.api.steps = [row(7, {'type': 'rebase', 'why': 'x'})]
+        self.w.api.steps = [row(7, {'type': 'rebase', 'why': 'x', 'conflicting': True})]
         self.run_filler()
         self.assertEqual(self.ids(), [])
         self.assertTrue(any('writer rules file' in x for x in self.log_lines()))
         self.assertEqual(self.autostate()['done'], {})
+
+    # --- fix round 1 (security and merge-path lenses): each of these labelled, queued or started what it must not
+    def label_row(self, n=7, head=HEAD):
+        return row(n, {'type': 'label', 'why': 'lens round 1 clean on this head'}, head=head)
+
+    def test_the_label_reads_the_pull_request_again_and_stops_on_any_change(self):
+        cases = {
+            'a moved head': dict(green(HEAD2)),
+            'a draft': dict(green(), draft=True),
+            'do-not-touch': dict(green(), labels=['do-not-touch']),
+            'blocked': dict(green(), labels=['fork:merge-blocked']),
+            'a red check': dict(green(), checks=[{'id': 3, 'status': 'completed', 'conclusion': 'failure'}]),
+            'another repository': dict(green(), headRepo='someone/fork'),
+            'closed': dict(green(), state='CLOSED'),
+        }
+        for name, now in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                self.w.prs[7] = now
+                self.w.api.steps = [self.label_row()]
+                self.run_filler()
+                self.assertEqual(self.label_calls(), [], name)
+                self.assertTrue(any('not labelled fork:merge-ready' in x for x in self.log_lines()), name)
+
+    def test_a_lens_round_that_is_not_a_small_number_never_reaches_a_path(self):
+        for bad in ('../../../escape', '1/../../x', 0, 100, True, None, 1.5):
+            with self.subTest(round=bad):
+                self.setUp()
+                self.w.api.steps = [row(7, dict(LENS1, round=bad)), row(8, {'type': 'fixRound', 'round': bad,
+                                                                            'findings': []}),
+                                    row(9, LENS1)]   # a bad row never stops the others
+                self.run_filler()
+                self.assertEqual(self.ids(), [f'auto-9-{H7}-lens-r1-code-opus'])
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, 'escape')))
+                self.assertTrue(any('cannot read' in x and 'round' in x for x in self.log_lines()))
+
+    def test_a_lens_row_without_a_round_does_not_stop_the_sweep(self):
+        self.w.api.steps = [row(7, {k: v for k, v in LENS1.items() if k != 'round'}), row(8, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-8-{H7}-lens-r1-code-opus'])
+
+    def test_an_unknown_weight_is_refused_never_read_as_normal(self):
+        self.w.api.steps = [row(7, dict(LENS1, weight='heavy'))]
+        self.run_filler()
+        self.assertEqual(self.ids(), [])
+
+    def test_a_config_cannot_give_critical_code_one_reviewer(self):
+        self.cfg['autostep']['reviewers'] = {'critical': [{'tag': 'opus', 'model': 'claude-opus-5-5'}]}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.w.api.steps_calls, [])
+        self.assertTrue(any('critical' in x and 'two reviewers' in x for x in self.log_lines()))
+
+    def test_hand_work_holds_by_every_pull_request_number_it_names(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item('w-fix-7-ci', title='Fix the CI')                           # by its id
+        self.item('hand-8', title='#862 follow-up for PR 8')                  # not the first number
+        self.item('hand-9', title='lenses #900/#9 batch', kind='lens')        # a later #n
+        self.write('queue/lens-watch/10.json', json.dumps({'pr': 10, 'lenses': [{'lens': 'code'}]}))
+        fail = {'type': 'fix', 'failing': []}
+        self.w.api.steps = [row(7, fail), row(8, fail), row(9, LENS1), row(10, LENS1)]
+        self.run_filler()
+        self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [])
+
+    def test_a_catch_up_rebase_writer_holds_the_autostep_rebase_and_the_reverse(self):
+        rebase = {'type': 'rebase', 'why': 'conflicts with its base', 'conflicting': True}
+        # catch-up-rebase queued and ran its writer for this head already (#1268): no second writer
+        self.item(f'rebase-7-{H7}', title='Rebase #7 onto main', pr=7, folder=os.path.join(self.q, 'started'))
+        self.w.api.steps = [row(7, rebase)]
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'rebase-7-{H7}'])
+        self.assertEqual(len(self.w.api.starts), 0)
+        # autostep's own rebase item carries catch-up's id, title and `pr`: catch-up finds it the same way
+        self.w.api.steps = [row(8, rebase)]
+        self.at(10)
+        self.run_filler()
+        it = self.record(f'rebase-8-{H7}')
+        self.assertEqual((it['title'], it['pr']), ('Rebase #8 onto its base', 8))
+
+    def test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()                  # queued, no room yet
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-fix'])
+        self.cfg['machines']['local']['maxAgents'] = 3
+        for now in (green(HEAD2), dict(green(), state='CLOSED'), dict(green(), draft=True),
+                    dict(green(), labels=['do-not-touch'])):
+            with self.subTest(now=now):
+                self.w.prs[7] = now
+                self.at(1)                 # a minute later: no sweep, a fill
+                self.run_filler()
+                self.assertEqual(self.w.api.starts, [])
+
+    def test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops(self):
+        self.w.api.steps = [row(7, critical(['code'], tags=('neon',)))]
+        neon = f'auto-7-{H7}-lens-r1-code-neon'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [neon])
+        self.w.api.live = []               # the Neon run failed or was dropped: no report on the head
+        for minute in (10, 20):            # seen settled, then a whole sweep later still asked: once more
+            self.at(minute)
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [neon, neon + '-again'])
+        self.w.api.live = []
+        for minute in (30, 40, 50):
+            self.at(minute)
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [neon, neon + '-again'])   # never a third, never a label
+        self.assertEqual(self.label_calls(), [])
+        self.assertTrue(any('ran twice on this head' in x for x in self.log_lines()))
+
+    def test_unlabel_and_unblock_take_the_label_off(self):
+        self.w.api.steps = [row(7, {'type': 'unlabel', 'why': 'its own change moved'}),
+                            row(8, {'type': 'unblock', 'why': 'a newer head merges'})]
+        self.run_filler()
+        deletes = [c for c in self.w.gh_calls if c[:3] == ['api', '-X', 'DELETE']]
+        self.assertEqual(deletes, [['api', '-X', 'DELETE', 'repos/example/app/issues/7/labels/fork%3Amerge-ready'],
+                                   ['api', '-X', 'DELETE', 'repos/example/app/issues/8/labels/fork%3Amerge-blocked']])
+
+    def test_a_running_child_of_a_moved_head_is_called_stale(self):
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.w.api.steps = [row(7, {'type': 'wait', 'why': 'ci pending'}, head=HEAD2)]
+        self.at(10)
+        self.run_filler()
+        self.assertTrue(any(f'auto-7-{H7}-fix still runs' in x and 'stale' in x for x in self.log_lines()))
+
+    def test_a_lens_brief_names_the_header_with_the_reviewer_tag(self):
+        self.w.api.steps = [row(7, critical(['code']))]
+        self.run_filler()
+        self.assertIn(f'lens: code · reviewer: neon · read at: {HEAD}', self.brief(f'auto-7-{H7}-lens-r1-code-neon'))
+
+    def test_a_fix_round_brief_lists_at_most_forty_findings(self):
+        findings = [{'lens': 'code', 'kind': 'major', 'line': f'finding {i}', 'url': None} for i in range(100)]
+        self.w.api.steps = [row(7, {'type': 'fixRound', 'round': 1, 'findings': findings})]
+        self.run_filler()
+        b = self.brief(f'auto-7-{H7}-fixround-r1')
+        self.assertIn('finding 39', b)
+        self.assertNotIn('finding 40\n', b)
+        self.assertIn('and 60 more', b)
 
 
 def read(path):
@@ -1630,7 +1806,7 @@ def read(path):
 
 MUTATIONS = {
     'autostep: a step is done once per pull request and head': (
-        "            if key in st['done']:\n                continue", "            if False:\n                continue",
+        "            if t != 'lens' and key in st['done']:\n                continue", "            if False:\n                continue",
         'Autostep.test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once'),
     'autostep: only the missing items of a step are queued': (
         "missing = [(it, brief) for it, brief in items if not self.item_exists(it['id'])]", "missing = list(items)",
@@ -1647,9 +1823,25 @@ MUTATIONS = {
     'autostep: a newer state file is left alone': (
         "if v != AUTOSTEP_VERSION:", "if False:", 'Autostep.test_a_newer_state_file_is_neither_swept_nor_written'),
     'autostep: reviewers by weight': (
-        "reviewers = a['reviewers'].get(step.get('weight')) or a['reviewers']['normal']",
-        "reviewers = a['reviewers']['normal']",
+        "        for w in (weight,) + tuple(x for x in WEIGHTS if x != weight):",
+        "        for w in ('normal',) + WEIGHTS:",
         'Autostep.test_a_critical_change_gets_opus_high_and_neon_high_on_every_lens'),
+    'autostep: the label reads GitHub again first': (
+        "                why = self.label_problem(a, n, head)\n", "                why = None\n",
+        'Autostep.test_the_label_reads_the_pull_request_again_and_stops_on_any_change'),
+    'autostep: a round is a small whole number': (
+        "    if t in ('lens', 'fixRound') and not small_int(step.get('round'), ROUND_MAX):",
+        "    if False:", 'Autostep.test_a_lens_round_that_is_not_a_small_number_never_reaches_a_path'),
+    'autostep: a reviewer is asked once more, then it stops': (
+        "        if second in ('none', 'queued', 'running'):\n            return again, None",
+        "        if True:\n            return again, None",
+        'Autostep.test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops'),
+    'autostep: an item checks its pull request when it starts': (
+        "            why = self.still_wanted(mark)\n", "            why = None\n",
+        'Autostep.test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep'),
+    'autostep: hand work holds by every number it names': (
+        "            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))",
+        "            pass", 'Autostep.test_hand_work_holds_by_every_pull_request_number_it_names'),
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
         'SlotCounting.test_live_children_count_per_machine_and_settled_ones_do_not'),

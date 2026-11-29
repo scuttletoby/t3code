@@ -88,27 +88,40 @@ request, then one detail request for the green heads; an answer is kept two minu
 with the merge gate's own rules (docs/fork/README.md, "Pull request steps route"). The filler acts on each step
 once per pull request and head:
 
-| Step            | When                                                                                     | What the filler queues                                                                                                                                                      |
-| --------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lens`          | green, and this round's lenses have not reported on this head                            | one `lens` item per lens and reviewer: `reviewers.<weight>` (normal and light: Opus medium; critical, i.e. data loss, deploy, security, approvals: Opus high and Neon high) |
-| `fix`           | red after the re-run grace                                                               | one writer with the failed runs and the error lines of up to 3 job logs                                                                                                     |
-| `fixRound`      | a lens reported a blocker or major on this head                                          | one writer with the findings; round 2 says it is the last                                                                                                                   |
-| `label`         | the lenses are clean (minors only) on a green, mergeable head, or round 2's fix is green | no item: it adds the ready label (`fork:merge-ready`)                                                                                                                       |
-| `rebase`        | conflicting, or labelled `fork:merge-blocked`                                            | one writer to merge the base in (never force)                                                                                                                               |
-| `skip` / `wait` | closed, draft, `do-not-touch`, labelled ready, CI running, ...                           | nothing (logged once)                                                                                                                                                       |
+Anything unknown, missing or unreadable means "do nothing and say so", never the label.
 
-Item ids are `auto-<pr>-<head7>-<step>[-r<round>][-<lens>-<reviewer>]`, with `"autostep": {"pr", "head", "key"}`.
-Each brief (`<queueDir>/briefs/<id>.md`) inlines the rules file (`writerRules` for writers, `lensRules` for
-lenses), so a child on another machine gets the whole text. The items have no `readyWhen`: the step was judged
-from the head that minute.
+| Step            | When                                                                                      | What the filler does                                                                                                                                                               |
+| --------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lens`          | green, and some lens report this head needs is missing (T3 names each `{lens, reviewer}`) | one `lens` item per missing pair: a named reviewer, or the weight's `reviewers.<weight>` (normal and light: Opus medium; critical: Opus high and Neon high, two reviewers or more) |
+| `fix`           | red after the re-run grace                                                                | one writer with the failed runs and the error lines of up to 3 job logs                                                                                                            |
+| `fixRound`      | a lens reported a blocker or major on this head, before the last round                    | one writer with the findings (at most 40 listed)                                                                                                                                   |
+| `label`         | every required report is clean (minors only) on this green, mergeable head                | reads the pull request again right before: open, not a draft, same head, from this repository, no hands-off or blocked label, `ciCheck` green; then adds `fork:merge-ready`        |
+| `unlabel`       | labelled ready, but the head has no clean round on its own change                         | takes `fork:merge-ready` off                                                                                                                                                       |
+| `unblock`       | labelled `fork:merge-blocked`, and a newer head merges                                    | takes `fork:merge-blocked` off (the pull request goes on to CI and lenses)                                                                                                         |
+| `rebase`        | conflicting, or labelled `fork:merge-blocked`                                             | one writer `rebase-<pr>-<head7>` (catch-up-rebase's id, #1268) that replays the pull request's own changes onto its base and records a merge (never force, never a plain merge)    |
+| `skip` / `wait` | closed, draft, `do-not-touch`, another repository, past the round cap, CI running, ...    | nothing (logged once)                                                                                                                                                              |
 
-- **Work by hand still goes first:** a pull request with other work in flight (a queue item, a start without a
-  clear answer, or a live child naming it: `readyWhen.pr`, or the first `#<n>` of its title) waits; so does a
-  later step of the same head while an earlier one runs (the label waits for the second reviewer).
+Item ids are `auto-<pr>-<head7>-<step>[-r<round>][-<lens>-<reviewer>]` (and `rebase-<pr>-<head7>`), with
+`"autostep": {"pr", "head", "key"}`. Every value in an id or a file name is checked first (a round is a whole
+number from 1 to 99, a lens or reviewer a tag); a row the filler cannot read is skipped and logged, and the others
+go on. Each brief (`<queueDir>/briefs/<id>.md`) inlines the rules file (`writerRules` for writers, `lensRules` for
+lenses), so a child on another machine gets the whole text; a lens brief names the exact header line, with the
+reviewer's tag. The items have no `readyWhen`, but each checks its pull request again when it starts: one that
+moved, closed, became a draft or got a hands-off label since the sweep does not start (the next sweep cancels it).
+
+- **Work by hand still goes first:** a pull request with other work in flight waits: a queue or backlog item, a
+  start without a clear answer, or a live child naming it by its `pr`/`prs`, `readyWhen` (not `pr-merged`) or
+  `autostep` field, any `#<n>`, `PR <n>` or `pull/<n>` in its title, or a number segment of its id (`w-fix-<n>`,
+  `rebase-<n>-<head7>`); a `lens-watch` file holds that pull request's lens steps. A later step of the same head
+  waits while an earlier one runs.
+- **A reviewer that never reports:** a lens item whose child finished, failed or was dropped, and whose pair T3
+  still asks for a whole sweep later, is queued once more as `<id>-again`; after that the filler stops for that
+  pair and says so (a person looks). The label never comes on a head that lacks a required report.
 - **Cancelled:** a queued (not yet starting) autostep item moves to `cancelledDir` (default `cancelled/` next to
-  the queue) when its pull request's head moved, or it was closed, made a draft or labelled `do-not-touch`. Its
-  step is then forgotten, so it is queued again if it is wanted later. A sweep cut short (`cut`: more than four
-  pages of open pull requests) cancels nothing for the pull requests it did not reach.
+  the queue; another mount works too) when its pull request's head moved, or it was closed, made a draft or
+  labelled hands-off. Its step is then forgotten, so it is queued again if it is wanted later. A sweep cut short
+  (`cut`) cancels nothing for the pull requests it did not reach. A child already running for a moved head is not
+  stopped: the log says once that its result is stale.
 
 ```json
 "autostep": {
@@ -130,9 +143,12 @@ from the head that minute.
 }
 ```
 
-`configPath`, `rerunGraceMinutes` and `labels` go to T3 as they are (T3 has the defaults shown). A reviewer or
-`writer` may name `account`, `model`, `effort` and `machines` like a queue item; `reviewers.<weight>` replaces
-that weight's list. The done steps are in `stateDir/autostep.json`.
+`configPath` (default `.github/fork-pr-queue.json`), `labels` and each weight's reviewer tags always go to T3,
+and `rerunGraceMinutes` when set. `labels.skip` adds to `do-not-touch`, never drops it. A reviewer or `writer` may
+name `account`, `model`, `effort` and `machines` like a queue item; `reviewers.<weight>` replaces that weight's
+list. The done steps, and when each lens item was first seen settled, are in `stateDir/autostep.json` (written
+after each pull request, so a run stopped half-way keeps what it did; a label added but not written down is seen
+on GitHub next sweep, and a lost or broken file starts again empty without queueing twice).
 
 ## Backlog
 
