@@ -5,7 +5,8 @@ person runs it, on stand-in settings files in a temporary folder (no real settin
 
 The state question: a second run changes nothing (no write, no backup); a file that is missing, empty, not JSON
 or changed while the tool runs; other keys and other skillOverrides entries kept; a run stopped before the
-rename leaves the old file whole (the tool writes a temp file and renames it).
+rename leaves the old file whole (the tool writes a temp file and renames it); a write error (full disk, locked
+file) is an error for that file only; run as root for another user, the file keeps that user's owner.
 """
 import io, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from importlib.machinery import SourceFileLoader
@@ -196,6 +197,95 @@ class Apply(Case):
         code, _, _ = self.run_tool('apply', files=[bad, self.settings])
         self.assertEqual(code, 2)
         self.assertEqual(self.read_json(self.settings), WANTED)
+
+    def test_write_error_is_refused_and_the_others_go_on(self):
+        # a full disk, a read-only folder or a locked Windows file: an OSError from the write path is an error for
+        # that file (exit 2, old file whole, no temp file left), not a traceback that stops the other files
+        other = self.path('other.json')
+        self.write_json(self.settings, {'a': 1})
+        self.write_json(other, {'b': 1})
+        for name, target in (('replace', cs.os), ('mkstemp', cs.tempfile)):
+            real = getattr(target, name)
+            seen = []
+
+            def locked(*args, real=real, seen=seen, **kwargs):
+                if not seen:
+                    seen.append(1)
+                    raise PermissionError(13, 'Permission denied')
+                return real(*args, **kwargs)
+
+            setattr(target, name, locked)
+            try:
+                code, _, err = self.run_tool('apply', files=[self.settings, other])
+            finally:
+                setattr(target, name, real)
+            self.assertEqual(code, 2, name)
+            self.assertIn('Permission denied', err)
+            self.assertEqual(self.read_json(self.settings), {'a': 1}, name)
+            self.assertEqual(self.read_json(other)['b'], 1)
+            self.assertTrue(self.read_json(other)['disableClaudeAiConnectors'], name)
+            self.assertEqual([n for n in os.listdir(self.dir) if n.endswith('.tmp')], [], name)
+            self.write_json(other, {'b': 1})
+
+    def test_failed_backup_is_not_left_half_written(self):
+        self.write_json(self.settings, {'a': 1})
+        real_fsync = cs.os.fsync
+
+        def full(_fd):
+            raise OSError(28, 'No space left on device')
+
+        cs.os.fsync = full
+        self.addCleanup(setattr, cs.os, 'fsync', real_fsync)
+        code, _, err = self.run_tool('apply')
+        cs.os.fsync = real_fsync
+        self.assertEqual(code, 2)
+        self.assertIn('No space left', err)
+        self.assertEqual(self.backups(), [])
+        self.assertEqual(self.read_json(self.settings), {'a': 1})
+
+    def test_owner_is_kept_when_run_as_root(self):
+        # run as root for another user (sudo, a fleet script): the new file and the backup keep the user's owner,
+        # or that user's Claude Code could no longer read a 0600 settings file
+        if os.name != 'posix':
+            return  # no owners to keep: chown is posix only
+        self.write_json(self.settings, {'a': 1})
+        os.chmod(self.settings, 0o600)
+        if os.geteuid() == 0:
+            os.chown(self.dir, 65534, 65534)
+            os.chown(self.settings, 65534, 65534)
+            self.assertEqual(self.run_tool('apply')[0], 0)
+            for name in [self.settings] + [self.path(b) for b in self.backups()]:
+                st = os.stat(name)
+                self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)), (65534, 65534, 0o600), name)
+            os.unlink(self.settings)  # a new file is given the folder's owner
+            self.assertEqual(self.run_tool('apply')[0], 0)
+            self.assertEqual((os.stat(self.settings).st_uid, os.stat(self.settings).st_gid), (65534, 65534))
+            return
+        st = os.stat(self.settings)
+        chowned = []
+        real_geteuid, real_chown = cs.os.geteuid, cs.os.chown
+        cs.os.geteuid = lambda: 0
+        cs.os.chown = lambda path, uid, gid: chowned.append((os.path.basename(path), uid, gid))
+        self.addCleanup(setattr, cs.os, 'geteuid', real_geteuid)
+        self.addCleanup(setattr, cs.os, 'chown', real_chown)
+        self.assertEqual(self.run_tool('apply')[0], 0)
+        self.assertEqual(sorted(n for n, *_ in chowned if '.bak-' in n), self.backups())
+        self.assertEqual(len([n for n, *_ in chowned if n.endswith('.claude-settings.tmp')]), 1)
+        self.assertEqual({(uid, gid) for _, uid, gid in chowned}, {(st.st_uid, st.st_gid)})
+
+    def test_other_users_file_is_refused_when_not_root(self):
+        # not root and not the owner (a group-writable file): the rename would hand the file to this user
+        if os.name != 'posix':
+            return
+        self.write_json(self.settings, {'a': 1})
+        real_geteuid = cs.os.geteuid
+        cs.os.geteuid = lambda: os.stat(self.settings).st_uid + 1
+        self.addCleanup(setattr, cs.os, 'geteuid', real_geteuid)
+        code, _, err = self.run_tool('apply')
+        self.assertEqual(code, 2)
+        self.assertIn('another user', err)
+        self.assertEqual(self.read_json(self.settings), {'a': 1})
+        self.assertEqual(self.backups(), [])
 
     def test_missing_folder_is_refused(self):
         code, _, err = self.run_tool('apply', files=[self.path('nope/settings.json')])

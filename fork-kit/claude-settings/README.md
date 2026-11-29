@@ -42,11 +42,18 @@ which is what keeps machines in step. Nothing is removed. A key the config does 
 - **Backup first**: before a change it copies the file to `settings.json.bak-claude-settings-<UTC time>` (same
   mode). Undo = copy that back.
 - **Whole file or old file**: the new text goes to a temp file in the same folder, which is renamed over the old one.
-  A run stopped before the rename leaves the old file whole; rerun it. If the file changed while the tool ran (Claude
-  Code or a person wrote it), nothing is written: exit 2, run again.
+  A run stopped before the rename leaves the old file whole; rerun it (a run killed outright can leave a
+  `.settings.json.*.claude-settings.tmp` beside it, safe to delete). If the file changed while the tool ran (Claude
+  Code or a person wrote it), nothing is written: exit 2, run again. That check is made just before the rename, so
+  a write landing in the instant between the two is very likely, not surely, caught.
+- **A write error is an error for that file**: a full disk, a read-only folder or a locked Windows file gives exit 2
+  with the old file whole, and the other `--file`s are still done.
+- **Same owner**: run as root for another user (`sudo`, a fleet script), the new file and the backup keep that
+  user's owner and group (a new file gets the folder's). Run as neither root nor the file's owner, it refuses.
 - **Refuses** a file that is not a JSON object (exit 2, file left as it is) and a missing folder (Claude Code not set
   up for that user). A missing or empty file is created with only the config's keys, mode 0600.
-- **A link stays a link**: a `settings.json` that is a symlink is written through to the file it points to.
+- **A link stays a link**: a `settings.json` that is a symlink is written through to the file it points to. A hard
+  link is not kept: the rename gives `settings.json` a new file, and the other name keeps the old text.
 - **Prints keys, never values**: settings files can hold `env` values (tokens). The output names only the key paths
   the config sets (`set skillOverrides.claude-approvals`, `not in step: disableClaudeAiConnectors`).
 - The file is written back as 2-space JSON: the first change may reformat it (the backup keeps the original).
