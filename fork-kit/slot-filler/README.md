@@ -88,7 +88,8 @@ request, then one detail request for the green heads; an answer is kept two minu
 with the merge gate's own rules (docs/fork/README.md, "Pull request steps route"). The filler acts on each step
 once per pull request and head:
 
-Anything unknown, missing or unreadable means "do nothing and say so", never the label.
+Anything unknown, missing or unreadable means "do nothing and say so", never the label. An answer whose
+`contract` is not 2 (a T3 older than #1270's fix round) is refused whole: no step is acted on.
 
 | Step            | When                                                                                      | What the filler does                                                                                                                                                               |
 | --------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

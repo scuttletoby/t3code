@@ -53,6 +53,7 @@ class FakeApi:
         self.steps_answer = None    # an answer given instead of the rows (a refusal)
         self.steps_down = False     # the route answers 502 (GitHub down there)
         self.steps_cut = False
+        self.steps_contract = 2
 
     def children(self, parent):
         if self.down:
@@ -94,7 +95,8 @@ class FakeApi:
             raise sf.ApiError('POST /api/fork/pr-steps: HTTP 502')
         if self.steps_answer is not None:
             return self.steps_answer
-        return {'state': 'ok', 'sweptAt': '2026-11-21T12:00:00Z', 'cut': self.steps_cut, 'steps': list(self.steps)}
+        return {'state': 'ok', 'contract': self.steps_contract, 'sweptAt': '2026-11-21T12:00:00Z',
+                'cut': self.steps_cut, 'steps': list(self.steps)}
 
     def notify(self, parent, request_id, text):
         if self.down or self.notify_refuse == 'gone':
@@ -1767,6 +1769,18 @@ class Autostep(Base):
         self.assertEqual(self.started_ids(), [neon, neon + '-again'])   # never a third, never a label
         self.assertEqual(self.label_calls(), [])
         self.assertTrue(any('ran twice on this head' in x for x in self.log_lines()))
+
+    def test_an_answer_of_another_contract_is_refused_whole(self):
+        self.w.prs[7] = green()
+        for contract in (None, 1, 3):
+            with self.subTest(contract=contract):
+                self.w.api.steps_contract = contract
+                self.w.api.steps = [self.label_row(), row(8, {'type': 'fix', 'failing': []})]
+                self.write('state/autostep.json', '')
+                self.run_filler()
+                self.assertEqual(self.label_calls(), [])
+                self.assertEqual(self.ids(), [])
+        self.assertTrue(any('contract' in x for x in self.log_lines()))
 
     def test_unlabel_and_unblock_take_the_label_off(self):
         self.w.api.steps = [row(7, {'type': 'unlabel', 'why': 'its own change moved'}),

@@ -76,6 +76,9 @@ DEFAULT_SKIP_LABELS = ('do-not-touch',)
 DEFAULT_LABELS = {'ready': 'fork:merge-ready', 'blocked': 'fork:merge-blocked'}
 DEFAULT_QUEUE_CONFIG = '.github/fork-pr-queue.json'
 FINDINGS_MAX = 40
+# The steps route's answer contract this filler reads (pairs, unlabel, unblock, per-reviewer lenses): an answer with
+# another is refused whole, since an older judge labelled heads this one never would.
+STEPS_CONTRACT = 2
 # The review rules' reviewers: one Opus at medium for normal code; Opus high and Neon high, two model families, for
 # critical code (data loss, deploy, security, approvals). A config's autostep.reviewers replaces a weight's list.
 DEFAULT_REVIEWERS = {
@@ -689,6 +692,10 @@ class Filler:
             got = ans if isinstance(ans, dict) else {}
             self.note('autostep', f'autostep: the steps route refused: {got.get("code", "no steps")}: '
                       f'{str(got.get("message"))[:200]}')
+            return
+        if ans.get('contract') != STEPS_CONTRACT:
+            self.note('autostep', f'autostep: the steps route answers contract {str(ans.get("contract"))[:20]}, this '
+                      f'filler reads {STEPS_CONTRACT}: no steps (update T3 or the filler)')
             return
         rows = []
         for row in ans['steps']:
