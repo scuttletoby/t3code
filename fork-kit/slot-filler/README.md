@@ -353,13 +353,18 @@ checkout:
   every machine when it names none, has this false. When it names no machines, it runs only where this is true.
 - `inlineBrief` (default: true when the machine has an `environmentId`): the brief's text goes in the task
   text, since another machine cannot read this machine's files (at most 100,000 characters, else refused). An
-  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute or `~/` path that
-  is a file here under one of them, such as a rules file it says to read) is refused on that machine ("names files
+  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute, `~/`, `$HOME/` or
+  `${HOME}/` path, a shell-quoted `"$HOME"/x` too, that is a file here under one of them as written or with its links
+  resolved, such as a rules file it says to read; a path is also tried with up to 8 next words after a space, so
+  `$HOME/my notes.md` is found) is refused on that machine ("names files
   only this machine has"), and the item goes to the next allowed machine: put that file's text in the brief
   instead. Files every machine has (`/usr/bin/env`, `/bin/sh`), paths that are not files here (a folder to clone
-  into) and URLs are fine. This check is for a new start only: a start asked again from a left-over in-flight
-  marker is never refused for its brief or a missing preamble (its first try may have made the task; the same
-  request id finds it), and still goes only to the marker's machine. A machine where an item's brief is refused
+  into) and URLs are fine. The in-flight marker keeps the task text a new start checked (`prompt`), and a start
+  asked again from a left-over marker sends that text unchanged, without reading the brief or preamble again (its
+  first try may have made the task; the same request id finds it), and still goes only to the marker's machine. So
+  an edited brief, or an item queued again with the same id, cannot skip the checks, and a retry is never longer
+  than its first try. A marker from before the text was kept is checked as a new start (refused: it stays, with a
+  note, and is asked again only there each run). A machine where an item's brief is refused
   does not count that item as waiting work for the idle alarm.
 - `inlinePreamble` (`{kind or "default": file}`): a file of this machine whose text goes before an inlined brief
   of that kind, e.g. the rules for a lens on a linked machine (no `t3-capacity` there, where to clone). A missing
@@ -392,6 +397,7 @@ checkout:
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
+  Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
@@ -417,6 +423,10 @@ checkout:
   The log names the case: `parent idle` (the orchestrator thread had no run to start it under; the machine was not
   asked) or `machine unreachable` (the linked machine did not answer). A machine T3 already lists as offline is
   not asked at all ([Offline machines](#offline-machines)).
+- **`bad_request` on a retry:** the server checks the body before it looks the request id up, so a left-over
+  marker's retry refused `bad_request` may still have a task from its first try. The marker stays (with
+  `stopped`), pinned to that machine, and is not asked again: the log says to check that machine's children and
+  then delete the marker. A new start refused `bad_request` drops its marker as before.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
@@ -460,7 +470,7 @@ checkout:
   names; drop `machines` from them to let them run anywhere. A config without `accounts`, `kinds`,
   `inlinePreamble` or `serverOnlyPaths` works as before, except that an inlined brief naming a file under the home,
   queue or state folder is refused on a linked machine (it could not read it there). An in-flight marker left by
-  an older filler is asked again as before, whatever its brief names.
+  an older filler (no `prompt`) is checked as a new start before it is asked again.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
 - **Parent thread gone:** the run stops, logs it and starts nothing.
