@@ -15,6 +15,10 @@ Each run (one at a time: a flock; a second run exits at once):
  3. renders lens items: a lens-watch file names a PR and its lenses; once the PR's CI check is green on its head,
     one lens item per lens and head is queued (at most maxRounds heads per lens); counts the live children of
     the parent per machine (GET /api/fork/delegate), plus each start still without a clear answer;
+    with `autostep` on, every few minutes it also asks T3 for each open pull request's next step (POST
+    /api/fork/pr-steps: lenses, a fix, fix-round or rebase writer, the ready label on, or a label off) and queues it
+    once per pull request and head, unless other work for that pull request is in flight; the ready label goes on
+    only after the pull request is read again from GitHub, and anything unknown means nothing is done;
  4. starts the ready items, highest priority first, on the first allowed machine with room: the machine's caps
     (agents, writers), its capacity command, and the account's usage meter (skipped at >= maxUsedPercent or when
     older than maxAgeMinutes, as usage-guard does). An item (or the defaults) may name an ordered list of accounts:
@@ -45,7 +49,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, fcntl, json, os, re, subprocess, sys, time, urllib.error, urllib.request
+import argparse, datetime, errno, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 KINDS = ('writer', 'lens', 'other')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
@@ -54,13 +58,20 @@ DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
                 'Read {brief} fully and do what it says. It is your whole brief.')
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
                'machine that queued this task).\n\n{preamble}{text}')
-# An absolute or ~/ path in an inlined brief: when it is a file on this machine, the other machine cannot read it.
-PATH_RE = re.compile(r'(?<![\w.~/:-])(~?/[\w.@+-]+(?:/[\w.@+-]+)+)')
+# A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
+# or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
+# $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
+PATH_RE = re.compile(r'(?<![\w.~/:$}-])((?:~|\$HOME|\$\{HOME\})(?:/[\w.@+-]+)+|/[\w.@+-]+(?:/[\w.@+-]+)+)')
+QUOTED_HOME_RE = re.compile(r'(["\'])(\$HOME|\$\{HOME\})\1(?=/)')
+PATH_MORE_RE = re.compile(r' +[\w.@+-]+(?:/[\w.@+-]+)*')
+PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 IDLE_PASSES = 3
 IDLE_EVERY_S = 15 * 60
 NOTIFY_MAX = 1500
+TMP_RE = re.compile(r'\.json\.tmp-\d+$')   # the name write_json gives a JSON file it has not renamed yet
+TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is from a stopped write: removed
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
 KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
@@ -129,10 +140,60 @@ def title_names_pr(title, n):
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
                       'The lens rules follow; follow them fully. With this line they are your whole brief.\n\n'
                       '---- lens rules ----\n{text}')
+# autostep (fork issue #862): the next step of each open pull request, from T3's /api/fork/pr-steps
+AUTOSTEP_VERSION = 1
+AUTOSTEP_EVERY_MIN = 5
+AUTOSTEP_KEEP_DAYS = 30
+STEP_TYPES = ('skip', 'wait', 'lens', 'fix', 'fixRound', 'label', 'unlabel', 'unblock', 'rebase')
+WEIGHTS = ('critical', 'normal', 'light')
+ROUND_MAX = 99
+# Always hands-off, whatever a config's autostep.labels.skip says (it adds to these, never drops one).
+DEFAULT_SKIP_LABELS = ('do-not-touch',)
+DEFAULT_LABELS = {'ready': 'fork:merge-ready', 'blocked': 'fork:merge-blocked'}
+DEFAULT_QUEUE_CONFIG = '.github/fork-pr-queue.json'
+FINDINGS_MAX = 40
+# The steps route's answer contract this filler reads (pairs, unlabel, unblock, per-reviewer lenses): an answer with
+# another is refused whole, since an older judge labelled heads this one never would.
+STEPS_CONTRACT = 2
+# The review rules' reviewers: one Opus at medium for normal code; Opus high and Neon high, two model families, for
+# critical code (data loss, deploy, security, approvals). A config's autostep.reviewers replaces a weight's list.
+DEFAULT_REVIEWERS = {
+    'normal': [{'tag': 'opus', 'model': 'claude-opus-5-5', 'effort': 'medium'}],
+    'light': [{'tag': 'opus', 'model': 'claude-opus-5-5', 'effort': 'medium'}],
+    'critical': [{'tag': 'opus', 'model': 'claude-opus-5-5', 'effort': 'high'},
+                 {'tag': 'neon', 'account': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}],
+}
+REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+HEAD_RE = re.compile(r'^[0-9a-f]{40}$')
+TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,30}$')
+# Every pull request a title names: `#n`, `PR n`, `PR #n`, `pull/n`; and an id's number segments (`w-fix-1270`).
+PR_REF_RE = re.compile(r'(?:#|\bPR\s*#?|/pull/)(\d+)\b', re.I)
+ID_NUM_RE = re.compile(r'(?:^|-)(\d+)(?=-|$)')
+HANDS_OFF_RE = re.compile(r'^(merged|closed|draft|labelled |its head is in another repository)')
+JOB_RE = re.compile(r'/job/(\d+)')
+LOG_LINE_RE = re.compile(r'error|fail|\u2717', re.I)
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+LOG_JOBS_MAX = 3
+LOG_LINES_MAX = 60
 
 
 def expand(p):
     return os.path.expanduser(os.path.expandvars(p)) if isinstance(p, str) else p
+
+
+def path_candidates(text):
+    """Each PATH_RE path in `text` (a quoted "$HOME"/x read as $HOME/x), then that path with each next word after a
+    space added, one at a time (a file name with spaces)."""
+    text = QUOTED_HOME_RE.sub(r'\2', text)
+    for m in PATH_RE.finditer(text):
+        p, end = m.group(1), m.end()
+        yield p
+        for _ in range(PATH_SPACES):
+            more = PATH_MORE_RE.match(text, end)
+            if not more:
+                break
+            p, end = p + more.group(0), more.end()
+            yield p
 
 
 def utc_now():
@@ -177,6 +238,49 @@ def parse_time(v):
     return t if t.tzinfo else None
 
 
+def step_key(n, head, step):
+    """The key a step is done once under (the server's stepKey): None for a skip or a wait."""
+    t = step['type']
+    if t in ('skip', 'wait'):
+        return None
+    return f'{n}@{head}:{t}:r{step.get("round")}' if t in ('lens', 'fixRound') else f'{n}@{head}:{t}'
+
+
+def small_int(v, top):
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= top
+
+
+def row_problem(row):
+    """None when a steps row is one the filler can act on, else what is wrong with it. Every value that goes into an
+    item id, a file name or a brief is checked here first."""
+    if not isinstance(row, dict) or not isinstance(row.get('step'), dict):
+        return 'no step'
+    n, head, step = row.get('number'), row.get('head'), row['step']
+    if not small_int(n, 10 ** 9) or not isinstance(head, str) or not HEAD_RE.match(head):
+        return 'number or head'
+    t = step.get('type')
+    if t not in STEP_TYPES:
+        return f'step type {str(t)[:40]}'
+    if t in ('lens', 'fixRound') and not small_int(step.get('round'), ROUND_MAX):
+        return f'round {str(step.get("round"))[:20]} is not a whole number from 1 to {ROUND_MAX}'
+    if t == 'lens':
+        if step.get('weight') not in WEIGHTS:
+            return f'weight {str(step.get("weight"))[:40]}'
+        lenses, pairs = step.get('lenses'), step.get('pairs')
+        if not isinstance(lenses, list) or not all(isinstance(x, str) and TAG_RE.match(x) for x in lenses):
+            return 'lens names'
+        if not isinstance(pairs, list) or not all(
+                isinstance(x, dict) and x.get('lens') in lenses
+                and (x.get('reviewer') is None or (isinstance(x['reviewer'], str) and TAG_RE.match(x['reviewer'])))
+                for x in pairs):
+            return 'lens pairs (a steps route older than this filler names none)'
+    if t == 'fixRound' and not isinstance(step.get('findings'), list):
+        return 'findings'
+    if t == 'fix' and not isinstance(step.get('failing'), list):
+        return 'failing runs'
+    return None
+
+
 def read_json(path):
     with open(path) as f:
         return json.load(f)
@@ -184,6 +288,14 @@ def read_json(path):
 
 class ConfigError(Exception):
     pass
+
+
+def whole_mb(v):
+    """A number of MB as an int, or None when it is not a whole number: 3072 and 3072.0 are 3072; a string, true, a
+    fraction, Infinity, NaN, null or a list are not. One reader for an item's capacityMb and a rule's free values."""
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
 def account_list(a):
@@ -227,6 +339,18 @@ def load_config(path):
                 run_as(amap, a)
             except ValueError as e:
                 raise ConfigError(f'config {path}: "machines.{name}.accounts" has a cycle: {e}') from None
+        cap = m.get('capacity')
+        for kind, rule in (cap.items() if isinstance(cap, dict) else ()):
+            free = rule.get('free') if isinstance(rule, dict) else None
+            if free is None:
+                continue
+            where = f'machines.{name}.capacity.{kind}.free'
+            if not isinstance(free, dict):
+                raise ConfigError(f'config {path}: "{where}" must be an object ({{"availableMb": N, "swapfreeMb": N}})')
+            for k in ('availableMb', 'swapfreeMb'):
+                if k in free and (whole_mb(free[k]) is None or free[k] < 0):
+                    raise ConfigError(f'config {path}: "{where}.{k}" must be a whole number of MB, 0 or more '
+                                      f'(not {json.dumps(free[k])})')
         kinds = m.get('kinds')
         if kinds is not None and not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
             raise ConfigError(f'config {path}: "machines.{name}.kinds" must list kinds from {", ".join(KINDS)}')
@@ -240,6 +364,11 @@ def load_config(path):
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
+    for x in sp or []:
+        if not os.path.isabs(expand(x)):
+            # compared with absolute paths, a relative one would never match
+            raise ConfigError(f'config {path}: "serverOnlyPaths" entry "{x}" is not an absolute path (start it with / '
+                              'or ~/)')
     return c
 
 
@@ -324,6 +453,11 @@ class Api:
     def start(self, body):
         return self._call('POST', '/api/fork/delegate', body)[1]
 
+    def pr_steps(self, body):
+        """Each open pull request's next step (POST /api/fork/pr-steps): {'state': 'ok', 'steps': [...]} or a
+        refusal; a GitHub failure (502) raises ApiError."""
+        return self._call('POST', '/api/fork/pr-steps', body)[1]
+
     def links(self):
         """{environmentId: 'reachable' | 'unreachable' | 'expired'}, as T3 lists its links (t3_environment_links)."""
         status, data = self._call('GET', '/api/fork/delegate/links')
@@ -346,6 +480,14 @@ def gh_json(cfg, args):
     return json.loads(r.stdout or 'null')
 
 
+def gh_text(cfg, args):
+    cmd = list(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh']) + args
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip()[:200] or f'gh exit {r.returncode}')
+    return r.stdout
+
+
 def run_cmd(args):
     try:
         r = subprocess.run(args, capture_output=True, text=True, timeout=60)
@@ -360,6 +502,7 @@ class World:
         self.api = Api(cfg)
         self.now = utc_now
         self.gh = lambda args: gh_json(cfg, args)
+        self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
 
 
@@ -379,6 +522,7 @@ class Filler:
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
         self.notes_path = os.path.join(self.state, 'notes.json')
+        self.autostep_path = os.path.join(self.state, 'autostep.json')
         try:
             self.notes = read_json(self.notes_path)
             if not isinstance(self.notes, dict):
@@ -386,6 +530,7 @@ class Filler:
         except (OSError, ValueError):
             self.notes = {}
         self.notes_seen = set()
+        self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
@@ -394,7 +539,9 @@ class Filler:
         # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
         sp = cfg.get('serverOnlyPaths')
         sp = ['~', self.q, self.state] if sp is None else sp
-        self.server_only = [x for x in dict.fromkeys(os.path.normpath(expand(x)) for x in sp) if x != '/']
+        # each folder as written and with its links resolved (a path is compared both ways too)
+        self.server_only = [x for x in dict.fromkeys(f(expand(x)) for x in sp for f in (os.path.normpath,
+                                                                                        os.path.realpath)) if x != '/']
 
     # --- log -------------------------------------------------------------------------------------------------
     def log(self, line):
@@ -484,6 +631,13 @@ class Filler:
                               'other machines')
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
+        raw = it.get('capacityMb')
+        mb = whole_mb(raw)                # 3072.0 is 3072
+        if raw is not None and not (mb is not None and mb > 0):
+            return None, ('"capacityMb" must be a whole number of MB above 0 (the memory this item needs, asked '
+                          'of each machine\'s capacity rule in place of its kind\'s number)')
+        if mb is not None:
+            it['capacityMb'] = mb
         if backlog:
             rep = it.get('repeat')
             if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or rep < 0):
@@ -498,8 +652,12 @@ class Filler:
             repo = self.cfg.get('repo')
             if not repo:
                 raise RuntimeError('config has no "repo" for PR checks')
-            d = self.w.gh(['pr', 'view', str(n), '-R', repo, '--json', 'state,headRefOid'])
-            self.pr_cache[n] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None}
+            d = self.w.gh(['pr', 'view', str(n), '-R', repo, '--json', 'state,headRefOid,isDraft,labels'])
+            labels = d.get('labels') if isinstance(d.get('labels'), list) else None
+            self.pr_cache[n] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None,
+                                'draft': d.get('isDraft'),
+                                'labels': None if labels is None else [x.get('name') for x in labels
+                                                                       if isinstance(x, dict)]}
         return self.pr_cache[n]
 
     def ci_green(self, n):
@@ -524,6 +682,11 @@ class Filler:
 
     def ready(self, it):
         """None when ready, else why not."""
+        mark = it.get('autostep')
+        if isinstance(mark, dict) and isinstance(mark.get('pr'), int):
+            why = self.still_wanted(mark)
+            if why:
+                return why
         rw = it['readyWhen']
         if rw['type'] == 'none':
             return None
@@ -544,6 +707,30 @@ class Filler:
             return None if self.ci_green(n) else f'PR #{n} {self.cfg.get("ciCheck", "fork-ci-result")} not green on {str(p["head"])[:7]}'
         except Exception as e:  # noqa: BLE001 - GitHub down: wait, log it
             return f'PR #{n} unreadable ({str(e)[:120]})'
+
+    def still_wanted(self, mark):
+        """None when an autostep item's pull request is still open, not a draft, hands-off or moved from the item's
+        head, read now (the sweep that queued it can be minutes old); else why it does not start (the next sweep
+        cancels it)."""
+        n = mark['pr']
+        try:
+            p = self.pr(n)
+        except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state
+            return f'PR #{n} unreadable ({str(e)[:120]})'
+        if p['state'] != 'OPEN':
+            return f'PR #{n} is {str(p["state"]).lower()}'
+        if p['head'] != mark.get('head'):
+            return f'PR #{n} moved from {str(mark.get("head"))[:7]} to {str(p["head"])[:7]}'
+        if p.get('draft') is not False:
+            return f'PR #{n} is a draft (or GitHub did not say)'
+        if p.get('labels') is None:
+            return f'PR #{n}: GitHub gave no labels'
+        a, _ = self.autostep_cfg()
+        skip = (a or {}).get('labels', {}).get('skip') or list(DEFAULT_SKIP_LABELS)
+        hands = [x for x in skip if x in p['labels']]
+        if hands:
+            return f'PR #{n} is labelled {hands[0]}'
+        return None
 
     # --- lens items ------------------------------------------------------------------------------------------
     def render_lenses(self):
@@ -865,6 +1052,536 @@ class Filler:
         if stuck != old or known != old_known:
             write_json(self.fix_red_path(), {'stuck': stuck, 'queued': known})
 
+    # --- autostep: each pull request's next step, from its state (fork issue #862) --------------------------
+    def autostep_cfg(self):
+        """(the autostep config with its defaults, None) or (None, why it is refused); (None, None) when off."""
+        a = self.cfg.get('autostep')
+        if not isinstance(a, dict) or not a.get('enabled'):
+            return None, None
+        a = dict(a)
+        a.setdefault('repository', self.cfg.get('repo'))
+        if not isinstance(a['repository'], str) or not REPO_RE.match(a['repository']):
+            return None, '"autostep.repository" (or "repo") must be owner/name'
+        every = a.setdefault('everyMinutes', AUTOSTEP_EVERY_MIN)
+        if isinstance(every, bool) or not isinstance(every, (int, float)) or every < 1:
+            return None, '"autostep.everyMinutes" must be a number, 1 or more'
+        reviewers = dict(DEFAULT_REVIEWERS)
+        given = a.get('reviewers') or {}
+        if not isinstance(given, dict) or any(w not in WEIGHTS for w in given):
+            return None, f'"autostep.reviewers" must name only the weights {", ".join(WEIGHTS)}'
+        reviewers.update(given)
+        for weight, rs in reviewers.items():
+            if not isinstance(rs, list) or not rs or not all(
+                    isinstance(r, dict) and isinstance(r.get('tag'), str) and TAG_RE.match(r['tag']) for r in rs) \
+                    or len({r['tag'].lower() for r in rs}) != len(rs):
+                return None, (f'"autostep.reviewers.{weight}" must list reviewers like {{"tag": "opus", "model": '
+                              '"...", "effort": "..."}} (tags: letters and digits, each once)')
+        if len(reviewers['critical']) < 2:
+            return None, '"autostep.reviewers.critical" must list two reviewers or more (critical code needs both)'
+        a['reviewers'] = reviewers
+        labels = a.get('labels') if a.get('labels') is not None else {}
+        if not isinstance(labels, dict) or not all(isinstance(labels.get(k, ''), str) for k in ('ready', 'blocked')) \
+                or not isinstance(labels.get('skip', []), list) \
+                or not all(isinstance(x, str) and x for x in labels.get('skip', [])):
+            return None, '"autostep.labels" must be {"ready": "...", "blocked": "...", "skip": ["..."]}'
+        a['labels'] = {'ready': labels.get('ready') or DEFAULT_LABELS['ready'],
+                       'blocked': labels.get('blocked') or DEFAULT_LABELS['blocked'],
+                       'skip': list(dict.fromkeys(list(DEFAULT_SKIP_LABELS) + list(labels.get('skip') or [])))}
+        a.setdefault('configPath', DEFAULT_QUEUE_CONFIG)
+        for k in ('writerRules', 'lensRules'):
+            a[k] = expand(a.get(k) or (self.cfg.get('lensRules') if k == 'lensRules' else None))
+        a.setdefault('cancelledDir', os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'cancelled'))
+        a['cancelledDir'] = expand(a['cancelledDir'])
+        return a, None
+
+    def read_autostep(self):
+        """The done steps {version, lastSweepAt, done: {step key: when}}; None when the file is newer than this filler
+        (it is then neither swept nor written). Missing, empty or broken: a fresh one (the queue, started/ and in-flight
+        files still keep a step from being queued twice)."""
+        fresh = {'version': AUTOSTEP_VERSION, 'lastSweepAt': None, 'done': {}}
+        try:
+            st = read_json(self.autostep_path)
+        except FileNotFoundError:
+            return fresh
+        except (OSError, ValueError) as e:
+            self.note('autostep/state', f'autostep: {self.autostep_path} unreadable ({e}); started again empty')
+            return fresh
+        if not isinstance(st, dict) or not isinstance(st.get('done', {}), dict):
+            self.note('autostep/state', f'autostep: {self.autostep_path} is not a state object; started again empty')
+            return fresh
+        v = st.get('version', AUTOSTEP_VERSION)
+        if v != AUTOSTEP_VERSION:
+            self.note('autostep/state', f'autostep: {self.autostep_path} is version {v}, this filler knows '
+                      f'{AUTOSTEP_VERSION}: no steps, the file is kept as it is')
+            return None
+        st.setdefault('done', {})
+        return st
+
+    def autostep(self, children):
+        """Once per due sweep: ask T3 for each open pull request's next step (POST /api/fork/pr-steps, one GitHub
+        sweep), and queue it once per pull request and head: lens items, a fix, fix-round or rebase writer, or the
+        ready label. A pull request with other work in flight (a queue item, start or live child naming it) waits."""
+        a, why = self.autostep_cfg()
+        if why:
+            self.note('autostep/config', f'autostep: off, the config is refused: {why}')
+        if a is None:
+            return
+        now = self.w.now()
+        st = self.read_autostep()
+        last = parse_time((st or {}).get('lastSweepAt'))
+        if st is None or (last is not None and last <= now
+                          and (now - last).total_seconds() < a['everyMinutes'] * 60):
+            # not due: its notes stand until the next sweep
+            self.notes_seen.update(k for k in self.notes if k.startswith('autostep'))
+            return
+        cutoff = now - datetime.timedelta(days=AUTOSTEP_KEEP_DAYS)
+        st['done'] = {k: t for k, t in st['done'].items() if (parse_time(t) or cutoff) > cutoff}
+        settled = st.get('settled') if isinstance(st.get('settled'), dict) else {}
+        st['settled'] = {k: t for k, t in settled.items() if (parse_time(t) or cutoff) > cutoff}
+        st['lastSweepAt'] = iso(now)   # before the call: a sweep that fails waits its turn too
+        write_json(self.autostep_path, st)
+        body = {'repository': a['repository'], 'configPath': a['configPath'], 'labels': a['labels'],
+                'reviewers': {w: [r['tag'] for r in a['reviewers'][w]] for w in WEIGHTS}}
+        if 'rerunGraceMinutes' in a:
+            body['rerunGraceMinutes'] = a['rerunGraceMinutes']
+        try:
+            ans = self.w.api.pr_steps(body)
+        except ApiError as e:
+            self.note('autostep', f'autostep: no sweep this time ({e})')
+            return
+        if not isinstance(ans, dict) or ans.get('state') != 'ok' or not isinstance(ans.get('steps'), list):
+            got = ans if isinstance(ans, dict) else {}
+            self.note('autostep', f'autostep: the steps route refused: {got.get("code", "no steps")}: '
+                      f'{str(got.get("message"))[:200]}')
+            return
+        if ans.get('contract') != STEPS_CONTRACT:
+            self.note('autostep', f'autostep: the steps route answers contract {str(ans.get("contract"))[:20]}, this '
+                      f'filler reads {STEPS_CONTRACT}: no steps (update T3 or the filler)')
+            return
+        rows = []
+        for row in ans['steps']:
+            why = row_problem(row)
+            if why:
+                self.note('autostep/row', f'autostep: skipped a row the filler cannot read ({why}): {str(row)[:200]}')
+                continue
+            rows.append((row['number'], row['head'], row['step'], row))
+        self.cancel_stale(a, st, {n: (head, step) for n, head, step, _ in rows}, bool(ans.get('cut')))
+        busy = self.busy_prs(children)
+        for n, head, step, row in rows:
+            key = step_key(n, head, step)
+            t = step['type']
+            if key is None:
+                self.note(f'autostep/{n}', f'autostep #{n}: {t} on {head[:7]}: {str(step.get("why"))[:200]}')
+                continue
+            if t in ('unlabel', 'unblock'):
+                self.take_label(a, n, head, step)   # asked again until it is off: taking a label off twice is harmless
+                continue
+            if t != 'lens' and key in st['done']:
+                continue
+            items, why = self.step_items(a, n, head, step, row, key, st, now)
+            if why:
+                self.note(f'autostep/{n}', f'autostep #{n}: cannot {t} {head[:7]}: {why}')
+                continue
+            ids = {it['id'] for it, _ in items}
+            missing = [(it, brief) for it, brief in items if not self.item_exists(it['id'])]
+            if items and not missing:
+                st['done'][key] = iso(now)   # all queued by a run that stopped before it wrote this down
+                continue
+            # lens-watch files hold only lens steps: they render that pull request's lenses themselves
+            others = sorted({b for b in busy.get(n, ()) if b not in ids
+                             and (t == 'lens' or not b.startswith('lens-watch/'))})
+            if others:
+                self.note(f'autostep/{n}', f'autostep #{n}: {t} {head[:7]} waits: {", ".join(others[:3])} '
+                          'still in flight for it')
+                continue
+            if t == 'label':
+                label = a['labels']['ready']
+                why = self.label_problem(a, n, head)
+                if why == 'already labelled':
+                    st['done'][key] = iso(now)
+                    continue
+                if why:
+                    self.note(f'autostep/{n}', f'autostep #{n}: not labelled {label} on {head[:7]}: {why}')
+                    continue
+                try:
+                    self.w.gh(['api', '-X', 'POST', f'repos/{a["repository"]}/issues/{n}/labels',
+                               '-f', f'labels[]={label}'])
+                except Exception as e:  # noqa: BLE001 - GitHub down: the next sweep asks again
+                    self.note(f'autostep/{n}', f'autostep #{n}: could not label {label} ({str(e)[:160]})')
+                    continue
+                self.log(f'autostep #{n}: labelled {label} on {head[:7]}: {str(step.get("why"))[:160]}')
+            else:
+                try:
+                    texts = [self.brief_text(a, brief) for _, brief in missing]
+                except BriefTooLong as e:
+                    self.note(f'autostep/{n}', f'autostep #{n}: cannot {t} {head[:7]}: {e}')
+                    continue
+                for (it, _), text in zip(missing, texts):
+                    path = os.path.join(self.q, 'briefs', it['id'] + '.md')
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path + '.tmp', 'w') as f:
+                        f.write(text)
+                    os.replace(path + '.tmp', path)
+                    it['brief'] = path
+                    write_json(os.path.join(self.q, it['id'] + '.json'), it)
+                self.log(f'autostep #{n}: queued {", ".join(it["id"] for it, _ in missing)} '
+                         f'({t} on {head[:7]})')
+            st['done'][key] = iso(now)
+            write_json(self.autostep_path, st)   # after each pull request: a stop half-way keeps what was done
+        write_json(self.autostep_path, st)
+
+    def label_problem(self, a, n, head):
+        """None when the pull request may get the ready label now: read again from GitHub right before the label
+        (the steps can be minutes old). Else why not; `already labelled` when it has it."""
+        repo = a['repository']
+        try:
+            pr = self.w.gh(['api', f'repos/{repo}/pulls/{n}'])
+        except Exception as e:  # noqa: BLE001 - unknown: no label
+            return f'GitHub could not be read ({str(e)[:120]})'
+        if not isinstance(pr, dict):
+            return 'GitHub gave no pull request'
+        if pr.get('state') != 'open' or pr.get('merged'):
+            return f'it is {pr.get("state")}'
+        if pr.get('draft') is not False:
+            return 'it is a draft (or GitHub did not say)'
+        h, b = pr.get('head') or {}, pr.get('base') or {}
+        if h.get('sha') != head:
+            return f'its head moved to {str(h.get("sha"))[:7]}'
+        repo_of = lambda side: (side.get('repo') or {}).get('full_name') if isinstance(side.get('repo'), dict) else None
+        if not repo_of(h) or repo_of(h) != repo_of(b):
+            return 'its head is not in this repository (or GitHub did not say)'
+        if not isinstance(pr.get('labels'), list):
+            return 'GitHub gave no labels'
+        names = [x.get('name') for x in pr['labels'] if isinstance(x, dict)]
+        hands = [x for x in a['labels']['skip'] + [a['labels']['blocked']] if x in names]
+        if hands:
+            return f'labelled {hands[0]}'
+        if a['labels']['ready'] in names:
+            return 'already labelled'
+        name = self.cfg.get('ciCheck', 'fork-ci-result')
+        try:
+            runs = self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={name}&filter=latest'
+                              '&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+        except Exception as e:  # noqa: BLE001
+            return f'its checks could not be read ({str(e)[:120]})'
+        newest = max(runs, key=lambda r: r.get('id') or 0) if isinstance(runs, list) and runs else None
+        if not (isinstance(newest, dict) and newest.get('status') == 'completed'
+                and newest.get('conclusion') == 'success'):
+            return f'{name} is not green on {head[:7]} now'
+        return None
+
+    def take_label(self, a, n, head, step):
+        """The `unlabel` and `unblock` steps: the ready or blocked label comes off (a 404 says it is off already)."""
+        name = a['labels']['ready' if step['type'] == 'unlabel' else 'blocked']
+        path = f'repos/{a["repository"]}/issues/{n}/labels/{urllib.request.quote(name, safe="")}'
+        try:
+            self.w.gh(['api', '-X', 'DELETE', path])
+        except Exception as e:  # noqa: BLE001 - asked again next sweep
+            if 'HTTP 404' not in str(e) and 'Label does not exist' not in str(e):
+                self.note(f'autostep/{n}', f'autostep #{n}: could not take {name} off ({str(e)[:160]})')
+                return
+        self.log(f'autostep #{n}: took {name} off {head[:7]}: {str(step.get("why"))[:200]}')
+
+    def item_exists(self, iid):
+        return any(os.path.exists(os.path.join(d, iid + '.json'))
+                   for d in (self.q, self.started_dir, self.inflight_dir))
+
+    def busy_prs(self, children):
+        """{pr: names of the work in flight for it}: queue and backlog items, starts without a clear answer, live
+        children (a live child the filler started is named by its item id) and lens-watch files. An item names a
+        pull request by its `pr`/`prs`, readyWhen or autostep field, every `#n`/`PR n`/`pull/n` in its title, and
+        every number segment of its id (`w-fix-1270`, `rebase-1270-<head7>`): one dedupe by number, whoever queued
+        it (catch-up-rebase names its items the same way)."""
+        out = {}
+
+        def add(ns, name):
+            for n in ns:
+                if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                    out.setdefault(n, set()).add(name)
+
+        def prs_of(it, iid=None):
+            got = set()
+            if not isinstance(it, dict):
+                return got
+            rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
+            if isinstance(rw.get('pr'), int):
+                got.add(rw['pr'])
+            if isinstance(it.get('autostep'), dict) and isinstance(it['autostep'].get('pr'), int):
+                got.add(it['autostep']['pr'])
+            if isinstance(it.get('pr'), int):
+                got.add(it['pr'])
+            if isinstance(it.get('prs'), list):
+                got.update(x for x in it['prs'] if isinstance(x, int))
+            got.update(int(m) for m in PR_REF_RE.findall(str(it.get('title') or '')))
+            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
+            if rw.get('type') == 'pr-merged':
+                got.discard(rw.get('pr'))   # it waits for that pull request to merge: it never holds its steps
+            return got
+
+        for d in (self.q, self.backlog_dir):
+            for path in self.queue_files(d):
+                try:
+                    iid = os.path.basename(path)[:-5]
+                    add(prs_of(read_json(path), iid), iid)
+                except (OSError, ValueError, AttributeError):
+                    pass
+        for path in self.queue_files(self.inflight_dir):
+            try:
+                it = read_json(path)['item']
+                add(prs_of(it), it.get('id'))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        for path in self.queue_files(os.path.join(self.q, 'lens-watch')):
+            try:
+                add(prs_of(read_json(path)), 'lens-watch/' + os.path.basename(path))
+            except (OSError, ValueError, AttributeError):
+                pass
+        recs = self.started_records()
+        for c in children:
+            if c.get('taskId') not in self.live_tasks:
+                continue
+            rec = recs.get(c.get('taskId'))
+            if rec:
+                add(prs_of(rec), rec.get('id'))
+            else:
+                add(prs_of({'title': c.get('title')}), f'"{str(c.get("title"))[:60]}"')
+        return out
+
+    def cancel_stale(self, a, st, now_steps, cut):
+        """Moves queued autostep items to the cancelled folder when their head is no longer the pull request's head,
+        or the pull request is closed, a draft or labelled hands-off (or gone from a whole sweep). Items of earlier
+        steps of the same head stay: they are still that head's work (a second reviewer, say). Never an item whose
+        start is under way."""
+        for path in self.queue_files():
+            try:
+                it = read_json(path)
+                mark = it['autostep']
+                n, head, key = mark['pr'], mark['head'], mark['key']
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            iid = os.path.basename(path)[:-5]
+            if os.path.exists(os.path.join(self.inflight_dir, iid + '.json')):
+                continue
+            now = now_steps.get(n)
+            if now is None:
+                if cut:
+                    continue
+                why = f'#{n} is no longer an open pull request'
+            elif now[0] != head:
+                why = f'#{n} moved from {head[:7]} to {now[0][:7]}'
+            elif now[1]['type'] == 'skip' and HANDS_OFF_RE.match(str(now[1].get('why'))):
+                why = f'#{n} is {now[1]["why"]}'
+            else:
+                continue
+            os.makedirs(a['cancelledDir'], exist_ok=True)
+            target = os.path.join(a['cancelledDir'], iid + '.json')
+            try:
+                try:
+                    os.replace(path, target)
+                except OSError as e:
+                    if e.errno != errno.EXDEV:
+                        raise
+                    shutil.copy2(path, target)   # another mount: copy, then the queue file goes
+                    os.remove(path)
+            except OSError as e:
+                self.note(f'autostep/cancel/{iid}', f'autostep: could not cancel {iid} ({e.strerror})')
+                continue
+            st['done'].pop(key, None)   # wanted again later (the label taken off, say): queued again
+            self.log(f'autostep: cancelled {iid}: {why}')
+        # A child already running for a head that moved (or a pull request now closed) is not stopped here: its
+        # result is stale, and the log says so once (a person or the orchestrator stops it).
+        for rec in self.started_records().values():
+            mark = rec.get('autostep') if isinstance(rec, dict) else None
+            if not isinstance(mark, dict) or rec.get('taskId') not in self.live_tasks:
+                continue
+            now = now_steps.get(mark.get('pr'))
+            if now is None and cut:
+                continue
+            if now is None or now[0] != mark.get('head'):
+                where = 'no longer open' if now is None else f'now at {now[0][:7]}'
+                self.note(f'autostep/stale/{rec.get("id")}',
+                          f'autostep: {rec.get("id")} still runs on #{mark.get("pr")} {str(mark.get("head"))[:7]}, '
+                          f'which is {where}: its result is stale')
+
+    def reviewer(self, a, weight, tag):
+        """A reviewer's config by tag: the weight's own first, else any weight's (an earlier finding of a reviewer
+        this weight does not list is asked of that reviewer)."""
+        for w in (weight,) + tuple(x for x in WEIGHTS if x != weight):
+            for r in a['reviewers'][w]:
+                if r['tag'].lower() == tag.lower():
+                    return r
+        return None
+
+    def lens_attempt(self, a, base, st, now):
+        """(item id, None) of a lens report this head still needs, or (None, why stop). The first try is `base`. One
+        that settled (its child finished, failed or was dropped) and is still asked for a whole sweep later is tried
+        once more as `<base>-again`; after that the filler stops and says so (a person looks), never labels."""
+        settled = st.setdefault('settled', {})
+
+        def state(iid):
+            if any(os.path.exists(os.path.join(d, iid + '.json')) for d in (self.q, self.inflight_dir)):
+                return 'queued'
+            path = os.path.join(self.started_dir, iid + '.json')
+            if not os.path.exists(path):
+                return 'none'
+            try:
+                task = read_json(path).get('taskId')
+            except (OSError, ValueError, AttributeError):
+                task = None
+            if task is None or task in self.live_tasks:
+                return 'running'
+            first = parse_time(settled.get(iid))
+            if first is None:
+                settled[iid] = iso(now)
+                return 'running'   # seen settled now: its report may not be on GitHub yet
+            return 'settled' if (now - first).total_seconds() >= a['everyMinutes'] * 60 else 'running'
+
+        again = base + '-again'
+        first, second = state(base), state(again)
+        if first in ('none', 'queued', 'running') and second == 'none':
+            return base, None
+        if second in ('none', 'queued', 'running'):
+            return again, None
+        return None, 'its reviewer ran twice on this head and no report counts yet: stopped, a person looks'
+
+    def step_items(self, a, n, head, step, row, key, st, now):
+        """([(queue item without its brief path, brief parts)], None) or (None, why not)."""
+        h7, t = head[:7], step['type']
+        mark = {'pr': n, 'head': head, 'key': key}
+        prio = a.get('priority') or {}
+        if t == 'label':
+            return [], None
+        if t == 'lens':
+            if not a['lensRules'] or not os.path.isfile(a['lensRules']):
+                return None, 'the lens rules file (autostep.lensRules or lensRules) is missing'
+            weight = step['weight']
+            if weight not in a['reviewers']:
+                return None, f'the weight {weight} has no reviewers'
+            if not step['pairs']:
+                return None, 'the step names no lens'
+            out, seen = [], set()
+            for pair in step['pairs']:
+                lens = pair['lens']
+                if pair['reviewer'] is None:
+                    rs = a['reviewers'][weight]
+                else:
+                    r = self.reviewer(a, weight, pair['reviewer'])
+                    if r is None:
+                        return None, f'no reviewer "{pair["reviewer"]}" in autostep.reviewers'
+                    rs = [r]
+                for r in rs:
+                    base = f'auto-{n}-{h7}-lens-r{step["round"]}-{lens}-{r["tag"]}'
+                    if base in seen:
+                        continue
+                    seen.add(base)
+                    iid, why = self.lens_attempt(a, base, st, now)
+                    if why:
+                        return None, f'lens {lens} ({r["tag"]}): {why}'
+                    if not ID_RE.match(iid):
+                        return None, f'an item id the filler cannot use ({iid[:60]})'
+                    it = {'id': iid, 'kind': 'lens', 'role': 'review',
+                          'title': f'#{n} auto lens {lens} r{step["round"]} {r["tag"]} {h7}',
+                          'priority': prio.get('lens', 0), 'readyWhen': {'type': 'none'}, 'autostep': mark}
+                    for k in ('account', 'model', 'effort', 'machines'):
+                        if r.get(k) is not None:
+                            it[k] = r[k]
+                    out.append((it, ('lens', n, head, step, row, lens, r)))
+            return out, None
+        if not a['writerRules'] or not os.path.isfile(a['writerRules']):
+            return None, 'the writer rules file (autostep.writerRules) is missing'
+        if t == 'rebase':
+            # catch-up-rebase's id and title (#1268): one rebase writer per pull request and head, whoever queues it
+            iid, title = f'rebase-{n}-{h7}', f'Rebase #{n} onto its base'
+        else:
+            sid = f'fixround-r{step["round"]}' if t == 'fixRound' else 'fix'
+            iid, title = f'auto-{n}-{h7}-{sid}', f'#{n} auto {sid} {h7}'
+        if not ID_RE.match(iid):
+            return None, f'an item id the filler cannot use ({iid[:60]})'
+        it = {'id': iid, 'kind': 'writer', 'title': title, 'pr': n,
+              'priority': prio.get(t, 0), 'readyWhen': {'type': 'none'}, 'autostep': mark}
+        for k in ('account', 'model', 'effort', 'machines'):
+            if (a.get('writer') or {}).get(k) is not None:
+                it[k] = a['writer'][k]
+        return [(it, ('writer', n, head, step, row))], None
+
+    def brief_text(self, a, parts):
+        """The whole brief: the rules inlined (a child on another machine cannot read this one's files), then the
+        task this step gives."""
+        what, n, head, step, row = parts[:5]
+        pr = f'PR #{n} ({row.get("url", "")}, "{str(row.get("title", ""))[:120]}") at head {head}'
+        if what == 'lens':
+            lens, r = parts[5], parts[6]
+            last = ', the last round' if step.get('last') else ''
+            with open(a['lensRules']) as f:
+                rules = f.read()
+            return (f'{pr}: lens {lens}, round {step["round"]}{last} ({step.get("weight")} change; you are reviewer '
+                    f'"{r["tag"]}"). Read the pull request at exactly this head.\n'
+                    'Post your report as a NEW comment whose first line is exactly\n'
+                    f'    lens: {lens} · reviewer: {r["tag"]} · read at: {head}\n'
+                    'then your `blocker:` and `major:` lines (`blocker: none` and `major: none` when there are none). '
+                    'The reviewer tag is how your report is told from the other reviewers\' (critical code needs each '
+                    'of them).\n'
+                    'Queued once for this head by the slot filler (autostep, from the pull request\'s state).\n\n'
+                    f'----- lens rules -----\n{rules}')
+        with open(a['writerRules']) as f:
+            rules = f.read()
+        t = step['type']
+        if t == 'fix':
+            task = (f'TASK: {pr} is red. Make its required checks green at the root (no reruns, no skips, no weakened '
+                    'asserts; a flake gets its cause fixed), push, then stop. The failed runs:\n')
+            for run in (step.get('failing') or [])[:20]:
+                task += f'- {run.get("name")}: {run.get("url")}\n'
+            for run in (step.get('failing') or [])[:LOG_JOBS_MAX]:
+                task += self.job_log(a, run)
+        elif t == 'fixRound':
+            task = (f'TASK: {pr}: lens round {step.get("round")} found these. Fix each blocker and major at the root '
+                    '(a test that fails without the fix), push, then stop. The next lens round reads the fixed head; '
+                    'nothing is labelled ready before every required reviewer reports it clean.\n')
+            found = step.get('findings') or []
+            for f_ in found[:FINDINGS_MAX]:
+                who = f' ({f_.get("reviewer")})' if f_.get('reviewer') else ''
+                task += (f'- {f_.get("lens")}{who} {f_.get("kind")}: {str(f_.get("line"))[:400]} '
+                         f'({f_.get("url")})\n')
+            if len(found) > FINDINGS_MAX:
+                task += f'- and {len(found) - FINDINGS_MAX} more: read every lens report on the pull request\n'
+        else:
+            task = (f'TASK: {pr} cannot merge as it is: {step.get("why")}. Bring it onto its base branch by replaying '
+                    'its own changes (as catch-up-rebase does), never by force, a rebase of published history or a '
+                    'plain merge (after a fork-follow catch-up a plain merge shows the old series\' files as '
+                    'conflicts too). Find its branch and base with `gh pr view '
+                    f'{n} --json headRefName,baseRefName`, then:\n\n'
+                    f'    git fetch origin && git switch <branch> && git reset --hard {head}\n'
+                    '    B=$(git merge-base origin/<base> HEAD)   # its fork point (see below)\n'
+                    '    T=$(git -c attr.tree=origin/<base> merge-tree --write-tree --merge-base="$B" origin/<base> '
+                    'HEAD | head -1)\n'
+                    '    git merge --no-ff --no-commit -s ours origin/<base> && git read-tree -u --reset "$T"\n'
+                    '    # resolve the conflict markers, git add the files, then git commit (a merge of origin/<base>:\n'
+                    '    # parents the head and origin/<base>, the tree origin/<base> plus only its own changes)\n\n'
+                    'If the base was rewritten (a fork-follow catch-up), its fork point is the candidate that leaves '
+                    'the fewest commits of its own (`git rev-list --count <candidate>..HEAD`): its merge base with '
+                    'origin/<base>, or with a `fork-follow/pre-*` tag. Keep both sides\' intent in each conflict, run '
+                    'the affected tests, push (a plain fast-forward), post "## Rebase" on the pull request saying '
+                    'what conflicted and how you resolved it, then stop.\n')
+        tail = '\nQueued once for this head by the slot filler (autostep, from the pull request\'s state).\n'
+        room = MAX_INLINE - len(rules) - len(tail) - 200
+        if room < 2000:
+            raise BriefTooLong(f'the writer rules leave no room for the task ({len(rules)} characters)')
+        if len(task) > room:
+            task = task[:room] + '\n[cut here: the brief was too long; read the rest on the pull request]\n'
+        return f'{rules}\n-----\n{task}{tail}'
+
+    def job_log(self, a, run):
+        """The error lines of a failed run's job log (one GitHub request), or why there are none."""
+        m = JOB_RE.search(str(run.get('url') or ''))
+        if not m:
+            return f'\n{run.get("name")}: no job log (not an Actions job)\n'
+        try:
+            text = self.w.gh_text(['api', f'repos/{a["repository"]}/actions/jobs/{m.group(1)}/logs'])
+        except Exception as e:  # noqa: BLE001 - the writer reads it then
+            return f'\n{run.get("name")}: the log was unreadable ({str(e)[:160]}); read it yourself\n'
+        lines = [ANSI_RE.sub('', x)[:300] for x in text.splitlines() if LOG_LINE_RE.search(x)][:LOG_LINES_MAX]
+        return f'\n{run.get("name")} (job {m.group(1)}), its error lines:\n' + '\n'.join(lines) + '\n'
+
     # --- slots -----------------------------------------------------------------------------------------------
     def worktree_ok(self, name):
         """Whether T3 can give a child its own worktree there: off by default on a linked machine."""
@@ -961,14 +1678,47 @@ class Filler:
             return f'{name} has no writer slot ({c["writers"]}/{m.get("maxWriters")} writers)'
         return None
 
-    def capacity(self, name, kind):
-        """None when the machine's capacity check for this kind passes, else why not."""
+    def capacity(self, name, kind, mb=None):
+        """None when the machine's capacity check for this kind passes, else why not. `mb` (an item's capacityMb)
+        asks the same rule for that many MB when it is more than the rule's own number, never less: it replaces the
+        command's last argument when the rule says that argument is its MB number (a `t3-capacity` command, or
+        `"mbArg": true`; `t3-capacity 1536` becomes `t3-capacity 3072`) and the `free` rule's availableMb. A rule
+        with neither never passes for it: nothing there says how much it would ask for."""
         cap = (self.cfg['machines'][name].get('capacity') or {})
         rule = cap.get(kind, cap.get('default'))
         if not rule:
             return None
-        rc, out = self.w.run(list(rule['command']))
-        free = rule.get('free')
+        command, free = [str(a) for a in rule['command']], rule.get('free') or {}
+        if free:
+            # read as an item's capacityMb is (1024.0 is 1024). A value that is not a whole number is not guessed at:
+            # the check is not run and the item waits (the config loader refuses such a value too).
+            bad = None if isinstance(free, dict) else ('free', free)
+            for k in ('availableMb', 'swapfreeMb') if bad is None else ():
+                n = whole_mb(free.get(k, 0))
+                if n is None:
+                    bad = (f'free.{k}', free[k])
+                    break
+                free = dict(free, **{k: n})
+            if bad:
+                why = f'{name} capacity unreadable ({bad[0]} {json.dumps(bad[1])} is not a whole number of MB)'
+                return f'waiting for {mb} MB on {name}: {why}' if mb is not None else why
+        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'
+        swapped = mb_arg and len(command) > 1 and re.fullmatch(r'[0-9]+', command[-1]) is not None
+        asked = []
+        if mb is not None and swapped:
+            command[-1] = str(max(mb, int(command[-1])))
+            asked.append(int(command[-1]))
+        if mb is not None and free:
+            free['availableMb'] = max(mb, free['availableMb'])
+            asked.append(free['availableMb'])
+        if mb is not None and not swapped and not free:
+            return (f'waiting for {mb} MB on {name}: its capacity rule ({" ".join(command)}) does not end in an MB '
+                    'number to replace (a t3-capacity command, or "mbArg": true)')
+        why = self.capacity_check(name, command, free)
+        return f'waiting for {max(asked)} MB on {name}: {why}' if why and mb is not None else why
+
+    def capacity_check(self, name, command, free):
+        rc, out = self.w.run(command)
         if free:
             line = next((l for l in (out or '').splitlines() if 'available=' in l), '')
             vals = dict(re.findall(r'(\w+)=(\d+)MB', line))
@@ -976,9 +1726,9 @@ class Filler:
                 ok = (int(vals['available']) >= int(free.get('availableMb', 0))
                       and int(vals['swapfree']) >= int(free.get('swapfreeMb', 0)))
             except (KeyError, ValueError):
-                return f'{name} capacity unreadable ({" ".join(rule["command"])})'
+                return f'{name} capacity unreadable ({" ".join(command)})'
             return None if ok else f'{name} low on memory ({line.strip()[:80]})'
-        return None if rc == 0 else f'{name} capacity NOT OK ({" ".join(rule["command"])})'
+        return None if rc == 0 else f'{name} capacity NOT OK ({" ".join(command)})'
 
     # --- usage -----------------------------------------------------------------------------------------------
     def usage_cfg(self):
@@ -1080,15 +1830,18 @@ class Filler:
             target['projectId'] = self.cfg['machines'][name]['projectId']
         return target
 
-    def body(self, it, name, request_id, parent, lookup=False, retry=False):
-        """The POST body. `retry`: asked again from a left-over marker, whose first try may have made the task: the
-        server finds it by the request id, so the brief is not checked again (a refusal would leave it unrecorded)."""
+    def body(self, it, name, request_id, parent, lookup=False, prompt=None):
+        """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
+        have made the task), sent again unchanged: the brief and preamble are not read again, so an edited brief
+        never rides a marker past the checks, and the text is never longer than the first try's."""
         if lookup:
             # only asks what this id started; the task text is not used
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': self.target(it, name)}}
         m = self.cfg['machines'][name]
-        if m.get('inlineBrief', bool(m.get('environmentId'))):
+        if prompt is not None:
+            pass
+        elif m.get('inlineBrief', bool(m.get('environmentId'))):
             # another machine cannot read this machine's files: the brief goes in the task text
             with open(it['brief']) as f:
                 text = f.read(MAX_INLINE + 1)
@@ -1096,15 +1849,11 @@ class Filler:
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
-                try:
-                    with open(pre) as f:
-                        preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
-                except OSError:
-                    if not retry:
-                        raise
+                with open(pre) as f:
+                    preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
             if len(preamble) + len(text) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = [] if retry else self.local_files(preamble + text)
+            local = self.local_files(preamble + text)
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
@@ -1123,12 +1872,14 @@ class Filler:
                 'task': task}
 
     def local_files(self, text):
-        """The absolute (or ~/) paths in `text` that are files in this machine's own folders, in order."""
+        """The paths in `text` (PATH_RE) that are files in this machine's own folders, in order: as written or with
+        its links resolved (a link elsewhere to a home file is a home file)."""
         out = []
-        for p in PATH_RE.findall(text):
+        for p in path_candidates(text):
             p = p.rstrip('.,;:')
-            full = os.path.normpath(expand(p))
-            if p not in out and self.server_only_path(full) and os.path.isfile(full):
+            full = expand(p)
+            if p not in out and os.path.isfile(full) and any(
+                    self.server_only_path(f(full)) for f in (os.path.normpath, os.path.realpath)):
                 out.append(p)
         return out
 
@@ -1261,13 +2012,18 @@ class Filler:
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != self.cfg['parentThreadId']
         key = f'start/{it["id"]}/{machine}'
+        # A retry resends the text its first try checked. A new start, or a marker from before the text was kept,
+        # is checked in full (a left-over marker stays when that fails: what it asked may have started).
+        kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None
         try:
-            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, retry=retry)
+            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept)
         except (OSError, BriefTooLong) as e:
-            # a left-over marker stays: what it asked may have started, so the item asks only there again
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
-        if not os.path.exists(mk):
+        if not look_only and kept is None:
+            intent['prompt'] = body['task']['task']
+            write_json(mk, intent)
+        elif not retry:
             write_json(mk, intent)
         ans = self.w.api.start(body)
         if ans.get('state') == 'started' and ans.get('taskId'):
@@ -1288,6 +2044,13 @@ class Filler:
                       f'parent {parent} (request {rid}: {code}); it is looked up there each run and never started '
                       f'again; check that thread\'s children, then delete {mk} to start it under {current}')
             return 'unknown'
+        if retry and code == 'bad_request':
+            # The server checks the body before it looks the request id up, so the first try's task may exist:
+            # the marker stays, pinned to that machine, and is not asked again until someone looks.
+            intent['stopped'] = {'code': code, 'message': msg, 'at': iso(self.w.now())}
+            write_json(mk, intent)
+            self.note(f'inflight/{it["id"]}', self.stopped_line(it['id'], intent, mk))
+            return 'unknown'
         if code in DEFINITE:
             # A clear refusal: nothing started under this id (the server looks a started one up first).
             os.remove(mk)
@@ -1299,6 +2062,16 @@ class Filler:
         self.note(key, f'no clear answer for {it["id"]} on {machine}: {code}: {msg}; it may have started there: '
                   f'asking again there with request {rid}, no other machine meanwhile; {then}')
         return 'unknown'
+
+    def stopped_line(self, iid, intent, mk, daily=False):
+        st = intent['stopped']
+        day = self.w.now().date().isoformat()
+        still = (f' (still stopped since {st.get("at")}, as of {day})'
+                 if daily and str(st.get('at') or '')[:10] != day else '')
+        return (f'stopped asking for {iid} on {intent["machine"]}{still}: its retry was refused {st.get("code")}: '
+                f'{str(st.get("message"))[:200]}; the server checks that before it looks request '
+                f'{intent["requestId"]} up, so its first try may have started it: check that machine\'s children, '
+                f'then delete {mk} (the item then starts again with the same request id)')
 
     def finish(self, intent, ans):
         it = intent['item']
@@ -1336,25 +2109,54 @@ class Filler:
         except FileNotFoundError:
             pass
 
-    def pinned(self):
-        """Left-over starts still without a clear answer: {item id: machine}."""
+    def pinned(self, stopped=None):
+        """Left-over starts still without a clear answer: {item id: machine}. stopped=False leaves out the stopped
+        ones, stopped=True gives only those (as {item id: (machine, its stopped record, marker path)})."""
         out = {}
-        if os.path.isdir(self.inflight_dir):
-            for n in os.listdir(self.inflight_dir):
-                try:
-                    out[n[:-5]] = read_json(os.path.join(self.inflight_dir, n))['machine']
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
+        for path in self.markers():
+            try:
+                intent = read_json(path)
+                machine = intent['machine']
+                st = intent.get('stopped')
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            iid = os.path.basename(path)[:-5]
+            if stopped is None:
+                out[iid] = machine
+            elif stopped is isinstance(st, dict):
+                out[iid] = (machine, st, path) if stopped else machine
         return out
+
+    def markers(self):
+        """The intent markers: inflight/<id>.json only. A write a stop cut short leaves <id>.json.tmp-<pid>
+        (whole JSON, never renamed, no start asked yet): never a marker, removed by clean_tmp once old."""
+        return self.queue_files(self.inflight_dir)
+
+    def clean_tmp(self):
+        try:
+            names = os.listdir(self.inflight_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        for n in sorted(names):
+            path = os.path.join(self.inflight_dir, n)
+            try:
+                # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
+                # pr-1.json.tmp-7.json (ends in .json) is never one.
+                if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
+                    os.remove(path)
+                    self.log(f'removed a half-written marker {n} (a write a stop cut short)')
+            except OSError:
+                pass
 
     def recover(self):
         """Markers a stopped run (or an unclear answer) left: ask again on the same machine with the same request id
         and parent (the server never starts it twice). True when there were any."""
-        if not os.path.isdir(self.inflight_dir):
+        self.clean_tmp()
+        paths = self.markers()
+        if not paths:
             return False
-        names = sorted(n for n in os.listdir(self.inflight_dir) if n.endswith('.json'))
-        for n in names:
-            path = os.path.join(self.inflight_dir, n)
+        for path in paths:
+            n = os.path.basename(path)
             try:
                 intent = read_json(path)
                 iid = intent['item']['id']
@@ -1380,6 +2182,9 @@ class Filler:
                 self.log(f'dropped the intent for {iid}: its {"backlog" if intent.get("from") else "queue"} file is '
                          'gone (if it had started, T3 shows it)')
                 continue
+            if isinstance(intent.get('stopped'), dict):
+                self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path, daily=True))
+                continue        # kept, pinned to its machine, until someone looks: logged again once a day
             if machine in self.offline:
                 continue        # kept for when it is back: the read_offline line says why
             if (intent.get('parentThreadId') or self.cfg['parentThreadId']) == self.cfg['parentThreadId']:
@@ -1392,7 +2197,7 @@ class Filler:
                           'after a stop')
             if self.start(intent['item'], machine) == 'parent_missing':
                 raise ApiError('the parent thread is gone; nothing more starts')
-        return bool(names)
+        return bool(paths)
 
     def collect_queue(self):
         """The queue's items that may start: [(item, mtime, note key, source path, keep)]."""
@@ -1507,6 +2312,10 @@ class Filler:
         for it, _, key, src, keep in items:
             if machines <= full | set(self.offline):
                 break
+            if it['id'] in self.stopped:
+                m, _, p = self.stopped[it['id']]
+                self.note(key, f'waiting {it["id"]}: its start on {m} is stopped until someone deletes {p}')
+                continue      # never starts by itself: it is no work waiting for an idle machine
             if it['id'] in pinned:
                 self.note(key, f'waiting {it["id"]}: its start on {pinned[it["id"]]} has no clear answer yet; asked '
                           'again only there')
@@ -1541,7 +2350,7 @@ class Filler:
                     reasons.append(backoff)
                     backed = backed or self.hold_on(it, name, self.last_code(it['id'], name))
                     continue
-                r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'])
+                r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'], it.get('capacityMb'))
                 account = skipped = None
                 if not r:
                     account, skipped = self.pick_account(name, it)
@@ -1623,6 +2432,21 @@ class Filler:
             why.append(r)
         return '; '.join(why) or f'no account runs on {name} (its "accounts" map)'
 
+    def stopped_text(self, room=NOTIFY_MAX):
+        """The stopped markers, for the idle alarm: each waits for a person and is never asked again. At most `room`
+        chars: each one named is whole, the rest are counted."""
+        st = sorted(self.pinned(stopped=True).items())
+        if not st:
+            return ''
+        head = f' {len(st)} stopped (a person looks): '
+        parts = [f'{i} on {m}, retry refused {s.get("code")}; delete {p}' for i, (m, s, p) in st]
+        for k in range(len(parts), -1, -1):
+            rest = len(parts) - k
+            text = head + '; '.join(parts[:k]) + (f' and {rest} more (slot-filler status lists them all)'
+                                                   if rest else '') + '.'
+            if len(text) <= room or k == 0:
+                return text
+
     def read_idle(self):
         try:
             st = read_json(self.idle_path)
@@ -1664,11 +2488,24 @@ class Filler:
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
             waits = [f'{f} {why}' for f, machines, why in self.waiting_repeats
                      if not machines or set(machines) & set(ripe)]
-            empty = ('; nothing else ready for those machines (repeats waiting: ' + '; '.join(waits) + ')'
-                     if waits else '; queue+backlog empty for those machines')
-            text = ('[slot filler] slots idle: ' + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}'
-                                                             for n in ripe)
-                    + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')[:NOTIFY_MAX]
+            # What a person acts on first, the stopped markers next (cut whole), the waiting repeats last (cut).
+            # Room is kept for the first repeat, so "below" is said only when one is shown whole.
+
+            def alarm(empty, keep=0):
+                text = ('[slot filler] slots idle: '
+                        + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}' for n in ripe)
+                        + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
+                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)
+            first = f' Repeats waiting: {waits[0]}.' if waits else ''
+            text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits
+                         else '; queue+backlog empty for those machines', len(first))
+            if waits and len(text) + len(first) <= NOTIFY_MAX:
+                text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]
+            elif waits:
+                one = len(waits) == 1
+                text = alarm(f'; nothing else ready for those machines ({len(waits)} repeating '
+                             f'{"item waits" if one else "items wait"}, cut here: the slot filler log names '
+                             f'{"it" if one else "them"})')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
             rid = f'idle-alarm:{int(now.timestamp())}'
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one
@@ -1701,9 +2538,16 @@ class Filler:
         # Slots are counted from T3's live children (never from started/ files, which only give a child's kind).
         self.live_tasks = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)}
         self.queue_fix_red(children)   # a red PR that items wait on gets a writer, before the queue is read
+        try:
+            self.autostep(children)    # queues each pull request's next step, to start in this same run
+        except Exception as e:  # noqa: BLE001 - a bug or a full disk there never stops the filling
+            self.note('autostep/error', f'autostep: stopped this sweep: {type(e).__name__}: {str(e)[:200]}')
         counts = self.count(children)
         pinned = self.pinned()
-        for name in pinned.values():   # an unclear start may hold a slot there that T3 does not show yet
+        self.stopped = self.pinned(stopped=True)
+        # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
+        # has answered it, so a task its first try made is a live child in T3 and is counted there.
+        for name in self.pinned(stopped=False).values():
             counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
         queue = self.collect_queue()
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
@@ -1778,9 +2622,12 @@ def status(cfg, world=None, out=None):
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
-    inflight = sorted(f.pinned().items())
+    inflight = sorted(f.pinned(stopped=False).items())
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)
+    for iid, (m, s, p) in sorted(f.pinned(stopped=True).items()):
+        print(f'stopped: {iid} on {m}: its retry was refused {s.get("code")}: {str(s.get("message"))[:200]}; '
+              f'check {m}\'s children, then delete {p} (it then starts again with the same request id)', file=out)
     _, passes, every = f.alarm_cfg()
     st = f.read_idle()
     idle = st.get('machines') if isinstance(st.get('machines'), dict) else {}

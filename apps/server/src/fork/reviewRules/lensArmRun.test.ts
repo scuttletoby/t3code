@@ -4,9 +4,17 @@
 import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
 import { effectiveReviewRules } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
 
 import { LensArmRecordError, type PostedOverride } from "./lensArmOverrides.ts";
+import {
+  READING_PAUSE,
+  type HeadCheckRun,
+  type RerunAnswer,
+  type WorkflowRunRead,
+} from "./lensArmRerun.ts";
 import {
   drivenByAnotherAgent,
   requiredCheckNames,
@@ -75,6 +83,42 @@ interface Fake {
   hidden: string[];
   posted: string[];
   merged: Array<{ pr: number; head: string; method: string }>;
+  /** The head check's runs on each head. */
+  runs: Map<string, HeadCheckRun[]>;
+  runsReadFails: boolean;
+  /** The head after the runs are read (a push lands before the re-run). */
+  headAfterRunsRead: string | null;
+  /**
+   * Each workflow run of the head check's runs; one not set is first read as its own workflow, completed, with every
+   * job of the check in it as its latest attempt. A re-run queues the job again in a new attempt.
+   */
+  workflowRuns: Map<number, WorkflowRunRead>;
+  /** What GitHub says to a job re-run (a job not here: rerunAnswer). */
+  rerunAnswer: RerunAnswer;
+  rerunAnswers: Map<number, RerunAnswer | "timeout">;
+  /** Seconds the arm itself takes (its gh calls), on the test clock. */
+  armSeconds: number;
+  /** Whether the arm's lock is held now, and what ran while it was. */
+  locked: boolean;
+  inLock: string[];
+  /** The jobs T3 asked GitHub to re-run. */
+  reruns: number[];
+  /** Each pause while a run still reads: what happens to the runs meanwhile. */
+  onPause: () => void;
+  pauses: number;
+  /** Seconds each gh read of the re-run step takes, on the test clock. */
+  readSeconds: number;
+  /** The re-run step's gh reads, in order. */
+  reads: string[];
+  /** Workflow runs whose latest jobs cannot be read (a gh timeout, or more than 100 jobs). */
+  jobsReadFails: Set<number>;
+  /**
+   * A workflow run GitHub lists once the step has read the first latest jobs: a newer one (with no job yet, or one
+   * that already ended), or a new attempt of a run listed before.
+   */
+  startsMidPlan: [number, WorkflowRunRead] | null;
+  /** What happens on GitHub right after T3's re-run of a job (a newer run of another workflow starts, say). */
+  onRerun: (job: number) => void;
 }
 
 let clock = 0;
@@ -120,7 +164,45 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
     hidden: [],
     posted: [],
     merged: [],
+    runs: new Map(),
+    runsReadFails: false,
+    headAfterRunsRead: null,
+    workflowRuns: new Map(),
+    rerunAnswer: { type: "rerun" },
+    rerunAnswers: new Map(),
+    armSeconds: 0,
+    locked: false,
+    inLock: [],
+    reruns: [],
+    onPause: () => {},
+    pauses: 0,
+    readSeconds: 0,
+    reads: [],
+    jobsReadFails: new Set(),
+    startsMidPlan: null,
+    onRerun: () => {},
     ...over,
+  };
+  const read = (what: string) =>
+    Effect.gen(function* () {
+      f.reads.push(what);
+      yield* TestClock.adjust(`${f.readSeconds} seconds`);
+    });
+  const workflowRunOf = (id: number) => {
+    const known = f.workflowRuns.get(id) ?? {
+      workflow: id,
+      status: "completed",
+      jobs: [...f.runs.values()]
+        .flat()
+        .filter((run) => run.workflowRun === id && run.job !== null)
+        .map((run) => run.job!),
+    };
+    f.workflowRuns.set(id, known);
+    return known;
+  };
+  const startMidPlan = () => {
+    if (f.startsMidPlan !== null) f.workflowRuns.set(...f.startsMidPlan);
+    f.startsMidPlan = null;
   };
   const world: LensArmWorld = {
     rules: RULES,
@@ -182,10 +264,94 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
       add: (posted) => Effect.sync(() => void f.stored.push(posted)),
     },
     autoMerge: (args) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        yield* TestClock.adjust(`${f.armSeconds} seconds`);
+        if (f.locked) f.inLock.push("autoMerge");
         f.merged.push(args);
         return f.merge;
       }),
+    exclusive: (effect) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => void (f.locked = true)),
+        () => effect,
+        () => Effect.sync(() => void (f.locked = false)),
+      ),
+    headCheckRuns: (sha, name) =>
+      Effect.gen(function* () {
+        yield* read("checkRuns");
+        if (f.runsReadFails) return yield* new LensReadError({ message: "gh timed out" });
+        assert.strictEqual(name, "head_check");
+        const runs = [...(f.runs.get(sha) ?? [])];
+        if (f.headAfterRunsRead !== null) f.head = f.headAfterRunsRead;
+        return runs;
+      }),
+    workflowRunsOn: (sha) =>
+      Effect.gen(function* () {
+        yield* read("workflowRuns");
+        if (f.locked) f.inLock.push("workflowRunsOn");
+        for (const one of f.runs.get(sha) ?? []) {
+          if (one.workflowRun !== null) workflowRunOf(one.workflowRun);
+        }
+        return [...f.workflowRuns].map(([id, { workflow, status, attempt }]) => ({
+          id,
+          workflow,
+          status,
+          attempt: attempt ?? 1,
+        }));
+      }),
+    latestJobs: (id) =>
+      Effect.gen(function* () {
+        yield* read(`jobs:${id}`);
+        if (f.jobsReadFails.has(id)) return yield* new LensReadError({ message: "gh timed out" });
+        const jobs = workflowRunOf(id).jobs ?? [];
+        startMidPlan();
+        return jobs;
+      }),
+    pullHead: () =>
+      Effect.gen(function* () {
+        yield* read("pullHead");
+        if (f.readFails) return yield* new LensReadError({ message: "gh timed out" });
+        return f.head;
+      }),
+    rerunJob: (job) =>
+      Effect.gen(function* () {
+        if (f.locked) f.inLock.push("rerunJob");
+        f.reruns.push(job);
+        const answer = f.rerunAnswers.get(job) ?? f.rerunAnswer;
+        if (answer === "timeout") return yield* new LensReadError({ message: "gh timed out" });
+        if (answer.type === "rerun") {
+          // GitHub queues the job again in a new attempt of the same workflow run: a newer run of the check.
+          for (const runs of f.runs.values()) {
+            const old = runs.find((run) => run.job === job);
+            if (old !== undefined) {
+              runs.push({
+                ...old,
+                id: old.id + 1000,
+                job: job + 1000,
+                status: "queued",
+                conclusion: null,
+              });
+              const read = f.workflowRuns.get(old.workflowRun!);
+              if (read !== undefined) {
+                f.workflowRuns.set(old.workflowRun!, {
+                  ...read,
+                  status: "queued",
+                  attempt: (read.attempt ?? 1) + 1,
+                  jobs: (read.jobs ?? []).map((id) => (id === job ? job + 1000 : id)),
+                });
+              }
+            }
+          }
+        }
+        f.onRerun(job);
+        return answer;
+      }),
+    pause: Effect.gen(function* () {
+      if (f.locked) f.inLock.push("pause");
+      yield* TestClock.adjust(READING_PAUSE);
+      f.pauses += 1;
+      f.onPause();
+    }),
   };
   return { fake: f, world };
 }
@@ -656,6 +822,617 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
       );
       assert.strictEqual(result.code, "off");
       assert.deepStrictEqual(f.merged, []);
+    }),
+  );
+});
+
+/** A run of the head check made by a job of workflow run `workflowRun`. */
+const run = (
+  id: number,
+  workflowRun: number,
+  status: string,
+  conclusion: string | null,
+  app = "github-actions",
+): HeadCheckRun => ({
+  id,
+  status,
+  conclusion,
+  app,
+  suite: workflowRun * 10,
+  workflowRun: app === "github-actions" ? workflowRun : null,
+  job: app === "github-actions" ? id : null,
+  url: `https://github.com/owner/repo/actions/runs/${workflowRun}/job/${id}`,
+  startedAt: "2026-11-28T10:00:00Z",
+});
+
+describe("lens_arm re-runs the head check's red runs once armed (review rules T5 part 3)", () => {
+  it.effect("after the override: two red runs on the head, one per workflow, are both re-run", () =>
+    Effect.gen(function* () {
+      // Each read the posts before T3's override: "not the change read".
+      const { fake: f, world } = fake({
+        posts: [lens("code", B)],
+        runs: new Map([
+          [A, [run(11, 1, "completed", "failure"), run(21, 2, "completed", "failure")]],
+        ]),
+      });
+      const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, [11, 21]);
+      assert.deepStrictEqual(result.headChecks?.rerun, [
+        "https://github.com/owner/repo/actions/runs/1/job/11",
+        "https://github.com/owner/repo/actions/runs/2/job/21",
+      ]);
+      assert.include(result.next, "T3 re-ran 2 red runs of head_check on this head");
+      assert.strictEqual(f.posted.length, 1);
+    }),
+  );
+
+  it.effect("a head every lens read: a red run from before the last lens is re-run too", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, [11]);
+      assert.include(result.next, "T3 re-ran a red run of head_check on this head");
+    }),
+  );
+
+  it.effect(
+    "a run that started before the override is waited for, then re-run when it ends red",
+    () =>
+      Effect.gen(function* () {
+        const reading = run(11, 1, "in_progress", null);
+        const { fake: f, world } = fake({
+          posts: [lens("code", B)],
+          runs: new Map([[A, [reading]]]),
+        });
+        f.onPause = () => {
+          if (f.pauses === 2)
+            f.runs.set(A, [{ ...reading, status: "completed", conclusion: "failure" }]);
+        };
+        const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.strictEqual(f.pauses, 2);
+        assert.deepStrictEqual(f.reruns, [11]);
+      }),
+  );
+
+  it.effect("a run still reading after the waits: not re-run, the answer says to call again", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(11, 1, "in_progress", null)]]]),
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      // The waits end within the call's time bound (35 s from its start, 10 s each): under the tool's timeout.
+      assert.strictEqual(f.pauses, 3);
+      assert.isAtMost(yield* Clock.currentTimeMillis, 35_000);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.include(
+        result.next,
+        "The head_check run at https://github.com/owner/repo/actions/runs/1/job/11 is still running",
+      );
+      assert.include(result.next, "call lens_arm again");
+    }),
+  );
+
+  it.effect("asked twice: the second call re-runs nothing the first one queued again", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", B)],
+        runs: new Map([
+          [A, [run(11, 1, "completed", "failure"), run(21, 2, "completed", "failure")]],
+        ]),
+      });
+      const first = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(first.state, "armed", first.next);
+      const again = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(again.state, "armed", again.next);
+      assert.deepStrictEqual(f.reruns, [11, 21]);
+      assert.deepStrictEqual(again.headChecks?.rerun, []);
+      assert.strictEqual(f.posted.length, 1);
+    }),
+  );
+
+  it.effect("a push lands before the re-run: no run of the old head is re-run", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+        headAfterRunsRead: B,
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.include(result.next, `head is ${B.slice(0, 7)} now, not ${A.slice(0, 7)}`);
+    }),
+  );
+
+  it.effect("a red run of another head is never re-run; a green head needs nothing", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([
+          [B, [run(11, 1, "completed", "failure")]],
+          [A, [run(21, 2, "completed", "success")]],
+        ]),
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.deepStrictEqual(result.headChecks, { rerun: [], notes: [] });
+    }),
+  );
+
+  it.effect("a gate App's red run is left with a note: that App judges the head again", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(31, 3, "completed", "failure", "review-gate")]]]),
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.include(result.next, "made by review-gate, not by GitHub Actions, so T3 does not");
+    }),
+  );
+
+  it.effect("an Actions run with no job link: a note that says so, not a contradiction", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([
+          [A, [{ ...run(31, 3, "completed", "failure"), workflowRun: null, job: null }]],
+        ]),
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.include(result.next, "is red and has no Actions job link, so T3 cannot re-run it");
+      assert.notInclude(result.next, "made by github-actions");
+    }),
+  );
+
+  it.effect("one workflow: run 1 cancelled, run 2 passed on the head: nothing re-run", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([
+          [A, [run(11, 1, "completed", "cancelled"), run(21, 2, "completed", "success")]],
+        ]),
+        workflowRuns: new Map([
+          [1, { workflow: 100, status: "completed", jobs: [11] }],
+          [2, { workflow: 100, status: "completed", jobs: [21] }],
+        ]),
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.deepStrictEqual(result.headChecks, { rerun: [], notes: [] });
+    }),
+  );
+
+  it.effect(
+    "a red job whose workflow run still runs, or that GitHub refuses as running: call again after it ends",
+    () =>
+      Effect.gen(function* () {
+        const running = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "in_progress", jobs: [11, 12] }]]),
+        });
+        const first = yield* runLensArm(running.world, { pr: 7 });
+        assert.strictEqual(first.state, "armed", first.next);
+        assert.deepStrictEqual(running.fake.reruns, []);
+        assert.include(first.next, "call lens_arm again after workflow run 1 ends");
+        const refused = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          rerunAnswer: { type: "refused", reason: "HTTP 403: This workflow is already running" },
+        });
+        const second = yield* runLensArm(refused.world, { pr: 7 });
+        assert.deepStrictEqual(refused.fake.reruns, [11]);
+        assert.include(second.next, "call lens_arm again after workflow run 1 ends");
+      }),
+  );
+
+  it.effect(
+    "a re-run that times out half-way keeps the runs re-run before it and the other notes",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([
+            [
+              A,
+              [
+                run(11, 1, "completed", "failure"),
+                run(21, 2, "completed", "failure"),
+                run(31, 3, "completed", "failure", "review-gate"),
+              ],
+            ],
+          ]),
+          rerunAnswers: new Map([[21, "timeout"]]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11, 21]);
+        assert.deepStrictEqual(result.headChecks?.rerun, [
+          "https://github.com/owner/repo/actions/runs/1/job/11",
+        ]);
+        assert.include(result.next, "made by review-gate");
+        assert.include(
+          result.next,
+          "GitHub did not re-run https://github.com/owner/repo/actions/runs/2/job/21 (gh timed out)",
+        );
+      }),
+  );
+
+  it.effect("the arm holds the lock; the re-run step's waits and re-runs do not", () =>
+    Effect.gen(function* () {
+      const reading = run(11, 1, "in_progress", null);
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [reading]]]),
+      });
+      f.onPause = () => f.runs.set(A, [{ ...reading, status: "completed", conclusion: "failure" }]);
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.deepStrictEqual(f.reruns, [11]);
+      assert.deepStrictEqual(f.inLock, ["autoMerge"]);
+    }),
+  );
+
+  it.effect("an arm that took most of the tool's time: no wait or re-run starts, call again", () =>
+    Effect.gen(function* () {
+      const slow = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(11, 1, "in_progress", null)]]]),
+        armSeconds: 30,
+      });
+      const first = yield* runLensArm(slow.world, { pr: 7 });
+      assert.strictEqual(first.state, "armed", first.next);
+      assert.strictEqual(slow.fake.pauses, 0);
+      assert.include(first.next, "is still running; if it ends red, call lens_arm again");
+      const slower = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(21, 2, "completed", "failure")]]]),
+        armSeconds: 40,
+      });
+      const second = yield* runLensArm(slower.world, { pr: 7 });
+      assert.strictEqual(second.state, "armed", second.next);
+      assert.deepStrictEqual(slower.fake.reruns, []);
+      // Not even the first read of the runs starts past the budget.
+      assert.deepStrictEqual(slower.fake.reads, []);
+      assert.include(
+        second.next,
+        "so this call answers within a client's tool timeout: call lens_arm again",
+      );
+    }),
+  );
+
+  it.effect(
+    "a newer run of the workflow starts mid-plan, with no job yet: the older red run is not re-run",
+    () =>
+      Effect.gen(function* () {
+        // It starts after the check runs and the head's workflow runs were read, before the POST (a retarget's
+        // `edited` run, say): with cancel-in-progress a re-run of the old one would cancel it.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "completed", jobs: [11] }]]),
+          startsMidPlan: [2, { workflow: 100, status: "queued", jobs: [] }],
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(result.next, "Workflow run 2 of the same workflow started on this head");
+        // Read again right before the POST.
+        assert.strictEqual(f.reads.at(-1), "workflowRuns");
+      }),
+  );
+
+  it.effect(
+    "a newer run waits in a concurrency group, with no job yet: the older red run is not re-run",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 100, status: "pending", jobs: [] }],
+          ]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(
+          result.next,
+          "but workflow run 2 (pending) of the same workflow has no head_check",
+        );
+      }),
+  );
+
+  it.effect(
+    "a newer run that ended with no head_check run (cancelled while queued): the older red run is re-run",
+    () =>
+      Effect.gen(function* () {
+        // Cancelled while it waited in a concurrency group, or a startup failure: it never judges the head.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 100, status: "completed", jobs: [] }],
+          ]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11]);
+        assert.deepStrictEqual(result.headChecks?.notes, []);
+        // One that starts and ends between the two list reads: its check runs were never read, so it still counts.
+        const late = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "completed", jobs: [11] }]]),
+          startsMidPlan: [2, { workflow: 100, status: "completed", jobs: [] }],
+        });
+        const second = yield* runLensArm(late.world, { pr: 7 });
+        assert.deepStrictEqual(late.fake.reruns, []);
+        assert.include(
+          second.next,
+          "Workflow run 2 of the same workflow started and ended on this head while T3 planned",
+        );
+        assert.include(second.next, "call lens_arm again now");
+        assert.notInclude(second.next, "once it ends");
+        // The next call reads it: it made no head_check run, so the older red run is re-run then.
+        const third = yield* runLensArm(late.world, { pr: 7 });
+        assert.strictEqual(third.state, "armed", third.next);
+        assert.deepStrictEqual(late.fake.reruns, [11]);
+      }),
+  );
+
+  it.effect(
+    "a newer run that had ended with no head_check run is re-run by hand mid-plan: the older red run is left",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 100, status: "completed", jobs: [] }],
+          ]),
+          startsMidPlan: [2, { workflow: 100, status: "queued", jobs: [], attempt: 2 }],
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(
+          result.next,
+          "Workflow run 2 of the same workflow had ended with no head_check run, but runs again now",
+        );
+        assert.notInclude(result.next, "started on this head");
+        assert.include(result.next, "call lens_arm again once it ends");
+      }),
+  );
+
+  it.effect(
+    "the check runs were read before a new attempt that already shows in the first list: nothing is re-run",
+    () =>
+      Effect.gen(function* () {
+        // Attempt 2 started and ended after the check-runs read: its job 12 is not among the runs T3 read.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [12], attempt: 2 }],
+          ]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(
+          result.next,
+          "The latest jobs of workflow run 1 (attempt 2) hold none of the head_check runs T3 read",
+        );
+        assert.include(result.next, "call lens_arm again");
+      }),
+  );
+
+  it.effect(
+    "a new attempt of the run starts and ends between the two list reads: its red job is not re-run twice",
+    () =>
+      Effect.gen(function* () {
+        // A re-run by hand, or another lens_arm call: the jobs read on the first list name the old attempt.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "completed", jobs: [11] }]]),
+          startsMidPlan: [1, { workflow: 100, status: "completed", jobs: [12], attempt: 2 }],
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(result.next, "Workflow run 1 ran again (attempt 2) while T3 planned");
+      }),
+  );
+
+  it.effect(
+    "the run list is read again before each POST: a newer run that starts during the first is caught",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([
+            [A, [run(11, 1, "completed", "failure"), run(21, 2, "completed", "failure")]],
+          ]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 200, status: "completed", jobs: [21] }],
+          ]),
+        });
+        f.onRerun = (job) => {
+          if (job === 11) f.workflowRuns.set(3, { workflow: 200, status: "queued", jobs: [] });
+        };
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11]);
+        assert.include(result.next, "Workflow run 3 of the same workflow started on this head");
+        assert.deepStrictEqual(f.reads.slice(-3), ["pullHead", "workflowRuns", "workflowRuns"]);
+      }),
+  );
+
+  it.effect(
+    "a head with 20 runs of one workflow: one list read, and its newest red run is re-run in time",
+    () =>
+      Effect.gen(function* () {
+        const runs = Array.from({ length: 20 }, (_, i) =>
+          run(10 * (i + 1) + 1, i + 1, "completed", i === 19 ? "failure" : "success"),
+        );
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, runs]]),
+          workflowRuns: new Map(
+            runs.map((one) => [
+              one.workflowRun!,
+              { workflow: 100, status: "completed", jobs: [one.job!] },
+            ]),
+          ),
+          armSeconds: 10,
+          readSeconds: 2,
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [201]);
+        assert.deepStrictEqual(f.reads, [
+          "checkRuns",
+          "workflowRuns",
+          "jobs:20",
+          "pullHead",
+          "workflowRuns",
+        ]);
+        assert.deepStrictEqual(result.headChecks?.notes, []);
+      }),
+  );
+
+  it.effect("no run red, or no run at all: only the check runs are read, and no note", () =>
+    Effect.gen(function* () {
+      const green = fake({
+        posts: [lens("code", A)],
+        runs: new Map([
+          [
+            A,
+            Array.from({ length: 20 }, (_, i) =>
+              run(10 * (i + 1) + 1, i + 1, "completed", "success"),
+            ),
+          ],
+        ]),
+        armSeconds: 10,
+        readSeconds: 2,
+      });
+      const first = yield* runLensArm(green.world, { pr: 7 });
+      assert.strictEqual(first.state, "armed", first.next);
+      assert.deepStrictEqual(green.fake.reads, ["checkRuns"]);
+      assert.deepStrictEqual(first.headChecks, { rerun: [], notes: [] });
+      const empty = fake({ posts: [lens("code", A)] });
+      const second = yield* runLensArm(empty.world, { pr: 7 });
+      assert.strictEqual(second.state, "armed", second.next);
+      assert.deepStrictEqual(empty.fake.reads, ["checkRuns"]);
+      assert.deepStrictEqual(second.headChecks, { rerun: [], notes: [] });
+    }),
+  );
+
+  it.effect(
+    "one workflow run's latest jobs cannot be read: the other workflows' red runs are still re-run",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([
+            [
+              A,
+              [
+                run(11, 1, "completed", "failure"),
+                run(21, 2, "completed", "failure"),
+                run(31, 3, "completed", "failure"),
+              ],
+            ],
+          ]),
+          jobsReadFails: new Set([2]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11, 31]);
+        assert.include(
+          result.next,
+          "T3 could not read the latest jobs of workflow run 2 (gh timed out), so it re-ran no head_check " +
+            "run of it",
+        );
+      }),
+  );
+
+  it.effect("stopped half-way by the budget: nothing re-run, and the next call re-runs both", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", B)],
+        runs: new Map([
+          [A, [run(11, 1, "completed", "failure"), run(21, 2, "completed", "failure")]],
+        ]),
+        armSeconds: 10,
+        readSeconds: 8,
+      });
+      const first = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(first.state, "armed", first.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.include(first.next, 'call lens_arm again, or re-run it (Actions, "Re-run jobs")');
+      // Each read starts before the call is 35 s old.
+      assert.isAtMost(f.reads.length, 4);
+      f.armSeconds = 0;
+      f.readSeconds = 1;
+      const again = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(again.state, "armed", again.next);
+      assert.deepStrictEqual(f.reruns, [11, 21]);
+      assert.strictEqual(f.posted.length, 1);
+    }),
+  );
+
+  it.effect(
+    "GitHub refuses a re-run, or the runs cannot be read: still armed, the answer says what to do",
+    () =>
+      Effect.gen(function* () {
+        const refused = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          rerunAnswer: { type: "refused", reason: "HTTP 403: This workflow is already running" },
+        });
+        const first = yield* runLensArm(refused.world, { pr: 7 });
+        assert.strictEqual(first.state, "armed", first.next);
+        assert.include(first.next, "GitHub did not re-run");
+        assert.include(first.next, "already running");
+        const unread = fake({ posts: [lens("code", A)], runsReadFails: true });
+        const second = yield* runLensArm(unread.world, { pr: 7 });
+        assert.strictEqual(second.state, "armed", second.next);
+        assert.include(second.next, "could not read or re-run the head_check runs");
+      }),
+  );
+
+  it.effect("not armed: no run is read or re-run", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+        merge: { type: "refused", reason: "auto-merge is not allowed for this repository" },
+      });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "failed");
+      assert.strictEqual(result.headChecks, null);
+      assert.deepStrictEqual(f.reruns, []);
     }),
   );
 });

@@ -585,6 +585,23 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
+- **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
+  server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
+  still has) is a scope heavy made in this user's heavy slice, the scope itself: the same test heavy uses for a
+  nested run (one rule in two copies, checked to agree), so heavy's own start check is never given a job's room. A
+  cgroup below the scope gets nothing (a `heavy` started there is not nested and runs its own check). For an ask of
+  the job group (MB alone, or a `job-*` kind: work it starts there is part of that job) its own job is neither a
+  live piece nor owed, so what the job still holds (its cost less its use) counts toward the ask: a job admitted
+  with 2048 MB that asks for 3072 needs about 1024 MB more, not 5120. An MB-alone ask up to what it still holds is
+  free while that room is still there, and one past it needs only the difference. A `job-*` kind asks the rule, its
+  job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
+  free budget (never past the severe line), as one from outside may while no job runs. The object adds `ownJob`
+  (`scope`, `heldMb`; `heldMb` null when the machine could not be read) and a note; t3-capacity's 20 s hold keys it
+  on that scope. Not for an agent kind (a new agent never runs in the job's scope), not for a scope the readings do
+  not count (ended, another tool's cgroup), not from readings of an older kit (no scopes in its cache: as before).
+  Two processes in one scope each see the same held room, as two callers outside see the same free room: the check
+  is not a booking. A job that starts two servers starts them one after another (each asks once its first one is
+  running), or asks once for the sum.
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
 - **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
   through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
@@ -661,9 +678,20 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `heavy.capacity.holds` names such cgroups; one that uses more than `inUseFromMb` (anon + shmem + swap) keeps its
   budget (its `memory.max`, or `budgetMb` when it has none) less the RAM it uses (anon + shmem: `memory.max` limits
   RAM only, so swap is left out), as a reservation named by its `label`, for every user except its own (`users`).
-  Not there: nothing runs in it. There without a memory controller (no `memory.stat`): its whole `budgetMb` is held,
+  Not there (its folder does not exist: `ENOENT` or `ENOTDIR`): nothing runs in it. Its folder cannot be looked at
+  (any other error, such as `EACCES` on a folder above it): there but unreadable, its whole `budgetMb` is held, with
+  a note. There without a memory controller (no `memory.stat`): its whole `budgetMb` is held,
   with a note. Its use cannot be read: the whole budget is held, with a note. A reservation file named like a hold
   (`<label>.conf`) gives a note; both hold.
+- **Holds of a user manager's slice (#949):** a hold may also name a slice in a user's own systemd manager,
+  `user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice` (a "CI light" slice for small tooling steps; nested
+  slices such as `.../ci.slice/ci-light.slice` too), with the same `inUseFromMb` / `budgetMb` rule: while it is
+  busy every other caller keeps room for what it can still grow to. Not there (or its user manager is not; only
+  `ENOENT` or `ENOTDIR`): idle. There but unreadable (a folder above it or in it that cannot be entered or listed,
+  as its user can `chmod` the folders below its manager; no memory controller; a `memory.stat` that cannot be read; a
+  read error): it fails closed and holds its whole budget, with a note, as an unreadable hold outside `user.slice`
+  does. One that is, holds or is in heavy's slice or T3's agent slices (`app.slice`, `app-t3code*`, a
+  `t3code-*.scope`) holds nothing, with a note: those are counted in the ledger already.
 - **Cache:** `/run/user/<uid>/heavy-facts-v<version>-<hash>.json`, one file per kit version and settings (slice,
   queue, reservations folder, user, holds), so two callers of one user with other settings, or an old and a new
   kit, never share one and each one's hold-down steps down on its own (or one file, `$HEAVY_FACTS_CACHE`), 0600,
@@ -736,7 +764,11 @@ Two thin callers come with it:
   too, so no turn comes from the future); no cache folder: no hold, with a note. The line is kept in the same file
   (`turns` and `waiting` beside `busy`, still version 1: an older kit reads its hold from it and drops the line,
   which then starts again); a line that cannot be read (broken, too long) is a file that cannot be read: it holds
-  and gives no turn.
+  and gives no turn. Its times are wall-clock times, and beside them it keeps the boot clock (`clock`: this boot's
+  id, `CLOCK_BOOTTIME` and the wall time of the write), so a wall clock that stepped since then (seen: 7.5 s back
+  under load) moves every time in the file by that step: a step back no longer drops another question's NOT OK,
+  and a step forward no longer ends holds early. Without it (an older kit's file, another boot's, no boot clock
+  here) the wall clock alone counts, and any question's time in the future starts again now.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
   its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
@@ -797,8 +829,8 @@ for one and not for the other. A machine with the kit from before the swap trend
   UTF-8 text holds nothing and is a note. Two `t3-capacity` runs at once only read reserve.d (nothing writes
   there), so they read the same reservations.
 - **Machine file** missing, or without `heavy` or `capacity`: no holds. Broken (not JSON, an unknown key, a wrong
-  value, a `user.slice` cgroup, a label twice, a cgroup in or the same as another hold's, more than 8 holds,
-  writable by others): `heavy facts` gives no answer, so
+  value, a `user.slice` cgroup that is not a user manager's slice, a label twice, a cgroup in or the same as another
+  hold's, more than 8 holds, writable by others): `heavy facts` gives no answer, so
   `t3-capacity` says `NOT OK` naming the key. A changed file is read again at once (the cache key holds it).
 
 ### Settings: the machine file's `heavy.disk`
@@ -831,10 +863,33 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 | Key in a hold | Default  | What                                                                             |
 | ------------- | -------- | -------------------------------------------------------------------------------- |
 | `label`       | required | the name in `reservations:` (lower-case letters, digits, `_ . -`; at most 40)    |
-| `cgroup`      | required | its folder below the cgroup root; never below `user.slice` (counted already)     |
+| `cgroup`      | required | its folder below the cgroup root; below `user.slice` only a user manager's slice |
 | `inUseFromMb` | 1024     | held only while it uses more than this                                           |
 | `budgetMb`    | 6144     | its budget when its `memory.max` is `max`, cannot be read or is not there        |
 | `users`       | `[]`     | user name patterns (`fnmatch`) whose own budget it is: never held back from them |
+
+A slice in a user's systemd manager (#949), here a "CI light" slice of user 1000 that its own steps may use:
+
+```json
+"holds": [
+  {
+    "label": "ci-light",
+    "cgroup": "user.slice/user-1000.slice/user@1000.service/ci-light.slice",
+    "inUseFromMb": 64,
+    "budgetMb": 2048
+  }
+]
+```
+
+Give the slice a `MemoryMax=` (its `memory.max` is the budget; `budgetMb` only when it has none) and a small
+`inUseFromMb`, so a light step counts as busy as soon as it runs. Never heavy's slice or T3's agent slices, and
+never a slice that holds heavy's slice (heavy's slice `ci-heavy.slice` is inside `ci.slice`, so a hold of `ci.slice`
+holds nothing): those are counted already, and such a hold holds nothing, not even the other work in it, with a
+note. Pick a slice beside heavy's slice instead.
+
+A user manager's hold needs every kit copy on the machine at this version or later: an older copy refuses any
+`user.slice` hold, so its `heavy facts` gives no answer and its `t3-capacity` says `NOT OK` (fails closed, so it is
+safe, but those callers stop starting work until they are updated).
 
 At most 8 holds, none in another's cgroup (it would hold the same room twice). The sweep and the queue accept the
 `capacity` key and leave it to `heavy facts`.
@@ -1036,7 +1091,7 @@ case, and its reader against every `capacity-readings.json` case, of `packages/s
 TypeScript tests read); each number of the rule, changed by +1 and changed by -1, turns a vector red. `python3 -I -B fork-kit/heavy/tests/facts.test.py`: `heavy facts`, `t3-capacity` and
 `agent-slots` on a fake `/proc` and `/sys` (`HEAVY_FACTS_ROOT`), a temporary queue, home and cache, and fake slow
 or failing `heavy` scripts. The test-only settings (`HEAVY_FACTS_ROOT`, `T3_CAPACITY_HEAVY`, `AGENT_SLOTS_HEAVY`,
-`AGENT_SLOTS_ALIVE`, and heavy's `HEAVY_CHECK_HEAVY`: the `heavy facts` its capacity check asks) are read only while `HEAVY_TESTING=1` is set too, so one that leaks into a real caller's
+`AGENT_SLOTS_ALIVE`, `HEAVY_HOLD_CALLER`, `HEAVY_HOLD_NOW_MS`: the hold's clock, never for the live hold file in the default cache folder, and heavy's `HEAVY_CHECK_HEAVY`: the `heavy facts` its capacity check asks) are read only while `HEAVY_TESTING=1` is set too, so one that leaks into a real caller's
 environment changes nothing. Its red checks take out of a copy of `lib/heavy_facts.py` the agent-scope count,
 unknown kinds as jobs and the folder's trailing `/`, and show the test for each then fails.
 

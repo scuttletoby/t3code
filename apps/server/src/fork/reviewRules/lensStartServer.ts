@@ -39,6 +39,12 @@ import {
   type LensArmRequest,
   type LensArmWorld,
 } from "./lensArmRun.ts";
+import {
+  parseHeadCheckRuns,
+  parseLatestJobs,
+  parseWorkflowRuns,
+  READING_PAUSE,
+} from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -153,6 +159,8 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
     );
 
 const GH_TIMEOUT = Duration.seconds(60);
+/** lens_arm's re-run step: its gh calls end soon, so the call answers within a client's tool timeout. */
+const RERUN_GH_TIMEOUT = Duration.seconds(15);
 const MAX_PAGES = 20;
 const POST_FIELDS =
   "id body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
@@ -213,13 +221,19 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const children = yield* LensChildren.make(config.stateDir);
   const postedOverrides = yield* LensArmOverrides.make(config.stateDir);
 
-  const run = (cwd: string, command: string, args: ReadonlyArray<string>, stdin?: string) =>
+  const run = (
+    cwd: string,
+    command: string,
+    args: ReadonlyArray<string>,
+    stdin?: string,
+    timeout: Duration.Duration = GH_TIMEOUT,
+  ) =>
     runner
       .run({
         command,
         args,
         cwd,
-        timeout: GH_TIMEOUT,
+        timeout,
         timeoutBehavior: "timedOutResult",
         ...(stdin === undefined ? {} : { stdin }),
       })
@@ -233,8 +247,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     cwd: string,
     args: ReadonlyArray<string>,
     stdin?: string,
+    timeout?: Duration.Duration,
   ) {
-    const out = yield* run(cwd, "gh", args, stdin);
+    const out = yield* run(cwd, "gh", args, stdin, timeout);
     if (out.timedOut) return yield* new LensReadError({ message: "gh timed out" });
     return out;
   });
@@ -243,8 +258,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     cwd: string,
     args: ReadonlyArray<string>,
     stdin?: string,
+    timeout?: Duration.Duration,
   ) {
-    const out = yield* gh(cwd, args, stdin);
+    const out = yield* gh(cwd, args, stdin, timeout);
     if (out.code !== 0) {
       return yield* new LensReadError({
         message: `gh ${args[0] ?? ""} failed: ${out.stderr.trim().slice(0, 300)}`,
@@ -847,14 +863,91 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
               reason: out.stderr.trim().slice(0, 300) || `gh exited ${out.code}`,
             } as const);
       }),
-    };
-    return yield* reportLock.withPermits(1)(
-      runLensArm(armWorld, {
-        pr: args.pr,
-        ...(args.head === undefined ? {} : { head: args.head }),
-        ...(args.why === undefined ? {} : { why: args.why }),
+      headCheckRuns: Effect.fn("LensStartServer.headCheckRuns")(function* (
+        sha: string,
+        name: string,
+      ) {
+        const answer = yield* ghJson(
+          world.cwd,
+          [
+            "api",
+            `repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&filter=all&per_page=100`,
+          ],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const runs = parseHeadCheckRuns(answer, name);
+        if (runs === null) {
+          return yield* new LensReadError({
+            message: `GitHub's list of the ${name} runs on ${sha.slice(0, 7)} was not one whole page`,
+          });
+        }
+        return runs;
       }),
-    );
+      workflowRunsOn: Effect.fn("LensStartServer.workflowRunsOn")(function* (sha: string) {
+        const answer = yield* ghJson(
+          world.cwd,
+          ["api", `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const runs = parseWorkflowRuns(answer);
+        if (runs === null) {
+          return yield* new LensReadError({
+            message: `GitHub's list of the workflow runs on ${sha.slice(0, 7)} was not one whole page`,
+          });
+        }
+        return runs;
+      }),
+      latestJobs: Effect.fn("LensStartServer.latestJobs")(function* (id: number) {
+        const answer = yield* ghJson(
+          world.cwd,
+          ["api", `repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const jobs = parseLatestJobs(answer);
+        if (jobs === null) {
+          return yield* new LensReadError({
+            message: `GitHub's latest jobs of workflow run ${id} were not one whole page`,
+          });
+        }
+        return jobs;
+      }),
+      // The head only, one REST call with the step's timeout (readPull pages every post at GH_TIMEOUT).
+      pullHead: Effect.fn("LensStartServer.pullHead")(function* (number: number) {
+        const answer = yield* ghJson(
+          world.cwd,
+          ["api", `repos/${repo}/pulls/${number}`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const head = isRecord(answer) && isRecord(answer.head) ? answer.head.sha : null;
+        return typeof head === "string" ? head : null;
+      }),
+      rerunJob: Effect.fn("LensStartServer.rerunJob")(function* (job: number) {
+        const out = yield* gh(
+          world.cwd,
+          ["api", "--method", "POST", `repos/${repo}/actions/jobs/${job}/rerun`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        return out.code === 0
+          ? ({ type: "rerun" } as const)
+          : ({
+              type: "refused",
+              reason: out.stderr.trim().slice(0, 300) || `gh exited ${out.code}`,
+            } as const);
+      }),
+      pause: Effect.sleep(READING_PAUSE),
+      // The arm one at a time with lens_report's posts; the re-run step's waits after it hold no lock.
+      exclusive: reportLock.withPermits(1),
+    };
+    return yield* runLensArm(armWorld, {
+      pr: args.pr,
+      ...(args.head === undefined ? {} : { head: args.head }),
+      ...(args.why === undefined ? {} : { why: args.why }),
+    });
   });
 
   return {
