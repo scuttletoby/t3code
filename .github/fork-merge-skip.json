@@ -1,0 +1,22 @@
+{
+  "_doc": [
+    "Fork only: when the merge conveyor may merge a green pull request without testing it again on the newest main.",
+    "Read by .github/scripts/fork-merge-skip.cjs, which the conveyor runs from main's tip before each",
+    "single-PR merge. mode: log = only log what the rule would do and still rerun (the only mode today); the skip is",
+    "turned on later, after the slot filler's automatic next step and 50 logged row 4 cases whose rerun was green.",
+    "max_merges_old: the most merges main may have moved since the main commit the green run tested (Fork tests'",
+    "  `tested main` notice) for a skip. max_files: a pull request changing more files than this always reruns.",
+    "A change on either side (the pull request, or main since the tested commit) to any of these always reruns, by",
+    "  rules that fail safe rather than a list to keep in step: everything under .github/; every file in the",
+    "  repository's root but Markdown; the change detector's never-fork-owned list (fork-owned-paths.cjs NEVER:",
+    "  package, lock and workspace files, tsconfig, vite and vitest config); the review rules' critical paths",
+    "  (.github/fork-pr-queue.json, weight critical: fork-ci/, fork-kit/gh-apps/, fork-kit/review/, ...); and every",
+    "  repository path a workflow or action names (a new script a workflow runs counts the day it is added).",
+    "always_rerun: the few other paths, in .github/fork-owned-paths.txt's syntax (folder/, a * within one name; no",
+    "  !exception: nothing takes a file out). Rust crates and the repository scripts the CI runs through package.json."
+  ],
+  "mode": "log",
+  "max_merges_old": 2,
+  "max_files": 100,
+  "always_rerun": ["native/*/Cargo.toml", "native/*/Cargo.lock", "scripts/"]
+}
