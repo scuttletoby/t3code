@@ -495,15 +495,23 @@ caller's `required-lenses` input. It posts one at a time with lens_report.
 Once armed, lens_arm re-runs the config's `head_check` where it is red on that head: a run that
 read the posts before T3's override or the last lens stays red until it runs again, and a comment
 does not run a head check that is a job of the project's own CI. It reads every run of that check
-on the head (`GET commits/<head>/check-runs`), and takes the newest of each workflow run, so a head
-that two workflows check gets both re-run, never only the newest. A run still reading the posts is
-waited for (six more reads, 10 s apart) and re-run if it ends red; one still running after that is
-named in the answer ("call lens_arm again"). Each red one that is a GitHub Actions job is re-run
-(`POST actions/jobs/<id>/rerun`), only after the pull request is read again and its head is still
-the armed one. A red run another App made (the gate App) is named and left: the gate judges the
-head again on a comment, review or dispatch. A run queued again by an earlier call is not re-run
-twice, and nothing here changes the armed answer: a read or re-run that fails is a note in it. Not
-yet: waiting for the other checks (GitHub's auto-merge waits for them).
+on the head (`GET commits/<head>/check-runs`) and each one's workflow run (`GET actions/runs/<id>`
+and its `jobs?filter=latest`). Only the newest workflow run of each workflow counts, and in it the
+jobs of its latest attempt, each by its own job id: a head that two workflows check gets both
+re-run, but an older run of one workflow is never re-run (it would judge an old base and config
+again), even when it is red and the newer one passed. A run still reading the posts is waited for
+(10 s apart) and re-run if it ends red; one still running after that is named in the answer ("call
+lens_arm again"). Each red one that is a GitHub Actions job is re-run (`POST
+actions/jobs/<id>/rerun`), only after the pull request is read again and its head is still the
+armed one. GitHub re-runs no job while its workflow run still runs other jobs: such a run is named
+with "call lens_arm again after workflow run <id> ends". A red run another App made (the gate App)
+is named and left: the gate judges the head again on a comment, review or dispatch. A run queued
+again by an earlier call is not re-run twice, and nothing here changes the armed answer: a read or
+re-run that fails is a note in it, next to the runs re-run before it. Only the arm itself holds the
+lock it shares with lens_report; the re-run step after it holds none. The step starts no wait or gh
+call (15 s timeout each) once the call is 35 s old, so the call answers within a client's tool
+timeout, with a "call lens_arm again" note for what it left. Not yet: waiting for the other checks
+(GitHub's auto-merge waits for them).
 
 ### Slot filler route (`/api/fork/delegate`)
 

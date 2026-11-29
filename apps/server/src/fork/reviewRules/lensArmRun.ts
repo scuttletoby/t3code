@@ -10,11 +10,14 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
 import { planLensArm, type LensArmCode, type LensArmPlan, type MergeMethod } from "./lensArm.ts";
 import type { LensArmRecordError, PostedOverrides } from "./lensArmOverrides.ts";
 import {
+  ARM_CALL_BUDGET,
   headChecksSentence,
   rerunRedHeadChecks,
   type HeadCheckWorld,
@@ -82,6 +85,11 @@ export interface LensArmWorld extends HeadCheckWorld {
     readonly head: string;
     readonly method: MergeMethod;
   }) => Effect.Effect<AutoMergeAnswer, LensReadError>;
+  /**
+   * Runs the arm itself (every read, post and merge up to `armed`) one call at a time with lens_report's posts; the
+   * re-run step after it holds nothing, so its waits never hold up a lens_report. Absent: as is.
+   */
+  readonly exclusive?: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
 }
 
 export interface LensArmRequest {
@@ -436,6 +444,7 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
   world: LensArmWorld,
   request: LensArmRequest,
 ) {
+  const startedAt = yield* Clock.currentTimeMillis;
   const result = (
     state: LensArmResult["state"],
     rest: Partial<LensArmResult> & { readonly next: string },
@@ -474,7 +483,10 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
     });
   }
   const repo = world.repo;
-  return yield* Effect.gen(function* () {
+  /** Set once armed: the config's head check, whose red runs on the armed head are re-run after the arm. */
+  const armedWith: { check: string | null } = { check: null };
+  const exclusive = world.exclusive ?? (<A, E, R>(effect: Effect.Effect<A, E, R>) => effect);
+  const arm = Effect.gen(function* () {
     const poster = yield* world.poster;
     const read = yield* readArm(world, request.pr);
     const readHead = read.pull?.head.toLowerCase() ?? null;
@@ -721,25 +733,17 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
           "Call lens_arm again once that is fixed: an override already posted is not posted twice.",
       });
     }
-    // A head check that read the posts before the override or the last lens stays red until it runs again.
-    const headChecks = yield* rerunRedHeadChecks(world, {
-      pr: request.pr,
-      head: plan.head,
-      check: config.headCheck,
-    });
+    armedWith.check = config.headCheck;
     return result("armed", {
       head: plan.head,
       override,
       mergeMethod: plan.mergeMethod,
       round: plan.round,
       notes: plan.notes,
-      headChecks,
       next:
         `Auto-merge (${plan.mergeMethod}) is on for #${request.pr}, armed at ${short(plan.head)}: GitHub merges ` +
         `it when the required checks pass. A later push leaves auto-merge on; the required ${config.headCheck} ` +
-        "holds that head until its lenses read it." +
-        headChecksSentence(headChecks, config.headCheck) +
-        " Wait on the pull request, not on this call.",
+        "holds that head until its lenses read it.",
     });
   }).pipe(
     Effect.catchTags({
@@ -753,4 +757,22 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
         ),
     }),
   );
+  const armed = yield* exclusive(arm);
+  const armedCheck = armedWith.check;
+  if (armed.state !== "armed" || armed.head === null || armedCheck === null) return armed;
+  // A head check that read the posts before the override or the last lens stays red until it runs again.
+  const headChecks = yield* rerunRedHeadChecks(world, {
+    pr: request.pr,
+    head: armed.head,
+    check: armedCheck,
+    deadline: startedAt + Duration.toMillis(ARM_CALL_BUDGET),
+  });
+  return {
+    ...armed,
+    headChecks,
+    next:
+      armed.next +
+      headChecksSentence(headChecks, armedCheck) +
+      " Wait on the pull request, not on this call.",
+  } satisfies LensArmResult;
 });

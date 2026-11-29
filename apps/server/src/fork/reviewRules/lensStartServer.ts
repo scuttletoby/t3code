@@ -39,7 +39,7 @@ import {
   type LensArmRequest,
   type LensArmWorld,
 } from "./lensArmRun.ts";
-import { parseHeadCheckRuns } from "./lensArmRerun.ts";
+import { parseHeadCheckRuns, parseWorkflowRun, READING_PAUSE } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -154,8 +154,8 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
     );
 
 const GH_TIMEOUT = Duration.seconds(60);
-/** lens_arm: between two reads of a head check run that still reads the posts (lensArmRerun.ts). */
-const READING_PAUSE = Duration.seconds(10);
+/** lens_arm's re-run step: its gh calls end soon, so the call answers within a client's tool timeout. */
+const RERUN_GH_TIMEOUT = Duration.seconds(15);
 const MAX_PAGES = 20;
 const POST_FIELDS =
   "id body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
@@ -216,13 +216,19 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const children = yield* LensChildren.make(config.stateDir);
   const postedOverrides = yield* LensArmOverrides.make(config.stateDir);
 
-  const run = (cwd: string, command: string, args: ReadonlyArray<string>, stdin?: string) =>
+  const run = (
+    cwd: string,
+    command: string,
+    args: ReadonlyArray<string>,
+    stdin?: string,
+    timeout: Duration.Duration = GH_TIMEOUT,
+  ) =>
     runner
       .run({
         command,
         args,
         cwd,
-        timeout: GH_TIMEOUT,
+        timeout,
         timeoutBehavior: "timedOutResult",
         ...(stdin === undefined ? {} : { stdin }),
       })
@@ -236,8 +242,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     cwd: string,
     args: ReadonlyArray<string>,
     stdin?: string,
+    timeout?: Duration.Duration,
   ) {
-    const out = yield* run(cwd, "gh", args, stdin);
+    const out = yield* run(cwd, "gh", args, stdin, timeout);
     if (out.timedOut) return yield* new LensReadError({ message: "gh timed out" });
     return out;
   });
@@ -246,8 +253,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     cwd: string,
     args: ReadonlyArray<string>,
     stdin?: string,
+    timeout?: Duration.Duration,
   ) {
-    const out = yield* gh(cwd, args, stdin);
+    const out = yield* gh(cwd, args, stdin, timeout);
     if (out.code !== 0) {
       return yield* new LensReadError({
         message: `gh ${args[0] ?? ""} failed: ${out.stderr.trim().slice(0, 300)}`,
@@ -854,10 +862,15 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         sha: string,
         name: string,
       ) {
-        const answer = yield* ghJson(world.cwd, [
-          "api",
-          `repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&filter=all&per_page=100`,
-        ]);
+        const answer = yield* ghJson(
+          world.cwd,
+          [
+            "api",
+            `repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&filter=all&per_page=100`,
+          ],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
         const runs = parseHeadCheckRuns(answer, name);
         if (runs === null) {
           return yield* new LensReadError({
@@ -866,13 +879,34 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         }
         return runs;
       }),
+      workflowRun: Effect.fn("LensStartServer.workflowRun")(function* (id: number) {
+        const run = yield* ghJson(
+          world.cwd,
+          ["api", `repos/${repo}/actions/runs/${id}`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const jobs = yield* ghJson(
+          world.cwd,
+          ["api", `repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const read = parseWorkflowRun(run, jobs);
+        if (read === null) {
+          return yield* new LensReadError({
+            message: `GitHub's workflow run ${id}, or its latest jobs, was not one whole answer`,
+          });
+        }
+        return read;
+      }),
       rerunJob: Effect.fn("LensStartServer.rerunJob")(function* (job: number) {
-        const out = yield* gh(world.cwd, [
-          "api",
-          "--method",
-          "POST",
-          `repos/${repo}/actions/jobs/${job}/rerun`,
-        ]);
+        const out = yield* gh(
+          world.cwd,
+          ["api", "--method", "POST", `repos/${repo}/actions/jobs/${job}/rerun`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
         return out.code === 0
           ? ({ type: "rerun" } as const)
           : ({
@@ -881,14 +915,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
             } as const);
       }),
       pause: Effect.sleep(READING_PAUSE),
+      // The arm one at a time with lens_report's posts; the re-run step's waits after it hold no lock.
+      exclusive: reportLock.withPermits(1),
     };
-    return yield* reportLock.withPermits(1)(
-      runLensArm(armWorld, {
-        pr: args.pr,
-        ...(args.head === undefined ? {} : { head: args.head }),
-        ...(args.why === undefined ? {} : { why: args.why }),
-      }),
-    );
+    return yield* runLensArm(armWorld, {
+      pr: args.pr,
+      ...(args.head === undefined ? {} : { head: args.head }),
+      ...(args.why === undefined ? {} : { why: args.why }),
+    });
   });
 
   return {
