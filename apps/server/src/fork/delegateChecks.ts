@@ -311,7 +311,7 @@ const NO_HOLD: DelegateHold = { started: () => Effect.void, release: Effect.void
  */
 /**
  * The account order that applies to a project's delegated tasks: the project's own when it has one
- * (an empty one too: nothing moves there), else the server's. Undefined only when neither names one
+ * (an empty one too: nothing moves there; null is unset), else the server's. Undefined only when neither names one
  * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
  * any account with room, as before there was an order. Read by the order and the pacing gate.
  */
@@ -320,7 +320,7 @@ export const orderThatApplies = (
   projectId: ProjectId,
 ): ReadonlyArray<ProviderInstanceId> | undefined => {
   const own = settings.projectSettingsOverrides[projectId]?.accountOrder;
-  if (own !== undefined) return own;
+  if (own !== undefined && own !== null) return own;
   return settings.accountOrder.length === 0 ? undefined : settings.accountOrder;
 };
 

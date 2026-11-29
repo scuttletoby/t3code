@@ -654,7 +654,7 @@ describe("fork delegation checks: the account order that applies (#881)", () => 
     accountOrder: ReadonlyArray<ProviderInstanceId>,
     projectSettingsOverrides: Record<
       string,
-      { readonly accountOrder?: ReadonlyArray<ProviderInstanceId> }
+      { readonly accountOrder?: ReadonlyArray<ProviderInstanceId> | null }
     > = {},
   ) =>
     DelegateChecks.orderThatApplies({ accountOrder, projectSettingsOverrides } as never, PROJECT);
@@ -683,5 +683,13 @@ describe("fork delegation checks: the account order that applies (#881)", () => 
   it("a project's empty order applies as empty, also over a server with none", () => {
     assert.deepStrictEqual(read([MAIN], { [PROJECT]: { accountOrder: [] } }), []);
     assert.deepStrictEqual(read([], { [PROJECT]: { accountOrder: [] } }), []);
+  });
+
+  it("a project's null order is unset: the server's applies", () => {
+    assert.deepStrictEqual(read([MAIN, SECOND], { [PROJECT]: { accountOrder: null } }), [
+      MAIN,
+      SECOND,
+    ]);
+    assert.isUndefined(read([], { [PROJECT]: { accountOrder: null } }));
   });
 });
