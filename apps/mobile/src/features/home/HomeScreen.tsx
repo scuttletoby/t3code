@@ -110,6 +110,7 @@ import {
 } from "../layout/workspace/WorkspaceTabsContext";
 import { ThreadListFilters } from "./ThreadListFilters";
 import { deriveHomeEmptyState } from "./home-empty-state";
+import { useForkCalmHome } from "../../fork/calmSidebar/useForkCalmHome"; // Fork (calm sidebar)
 
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
@@ -406,6 +407,8 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleWorkingShelf,
   } = useThreadListV2ShelfPreferences();
   const now = useThreadListNow(props.threads);
+  // Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).
+  const forkCalm = useForkCalmHome(props, v2ScopedProjectGroup, selectedThreadKey, now);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const rowPermissionsByEnvironmentId = useAtomValue(threadRowPermissionsAtom);
   const {
@@ -807,6 +810,7 @@ export function HomeScreen(props: HomeScreenProps) {
                 keyExtractor={v2KeyExtractor}
                 getItemType={(item) => item.type}
                 itemsAreEqual={threadListV2ListItemsAreEqual}
+                {...forkCalm.listProps(threadListV2Items, renderV2Item)}
                 estimatedItemSize={ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT}
                 drawDistance={THREAD_LIST_V2_DRAW_DISTANCE}
                 recycleItems
