@@ -141,9 +141,19 @@ function freshFacts(result: FactsResult, now: number): McpProfileFacts | null {
     : null;
 }
 
+/** Failed results a menu read has shown, so a later read that finds one cached asks again. */
+const shownFailures = new WeakSet<FactsResult>();
+
+/** The menu reads' query for `threadIds` of `environmentId` (one cache entry per key). */
+export const mcpProfileMenuFactsQuery = (
+  environmentId: EnvironmentId,
+  threadIds: ReadonlyArray<string>,
+) => forkMcpProfileMenuFactsAtom(factsTarget(environmentId, threadIds));
+
 /**
  * One read of the facts, for a menu that is built once as it opens: the server's fresh answer, or
- * unknown when it has not answered within `timeoutMs` (whatever is cached) or cannot answer.
+ * unknown when it has not answered within `timeoutMs` (whatever is cached) or cannot answer. A
+ * failure an earlier open showed is asked again, never shown twice from the cache.
  */
 export function readMcpProfileFacts(
   environmentId: EnvironmentId,
@@ -152,7 +162,7 @@ export function readMcpProfileFacts(
 ): Promise<McpProfileFacts> {
   const early = factsBeforeAsking({ environmentId, threadIds });
   if (early !== null) return Promise.resolve(early);
-  const query = forkMcpProfileMenuFactsAtom(factsTarget(environmentId, threadIds));
+  const query = mcpProfileMenuFactsQuery(environmentId, threadIds);
   return new Promise((resolve) => {
     let done = false;
     let unsubscribe: (() => void) | undefined;
@@ -164,15 +174,26 @@ export function readMcpProfileFacts(
       resolve(facts);
     };
     const timer = setTimeout(() => finish({ _tag: "Unknown", message: LATE_MESSAGE }), timeoutMs);
+    // A failure an earlier open showed is still cached: this open asks again, so it, or the next
+    // open if the call outlasts this one, gets a new answer rather than that failure.
+    let askAgain = false;
     unsubscribe = appAtomRegistry.subscribe(
       query,
       (result) => {
+        if (AsyncResult.isFailure(result) && shownFailures.has(result)) {
+          askAgain = true;
+          return;
+        }
         const facts = freshFacts(result, Date.now());
-        if (facts !== null) finish(facts);
+        if (facts === null) return;
+        if (AsyncResult.isFailure(result)) shownFailures.add(result);
+        finish(facts);
       },
       { immediate: true },
     );
     if (done) unsubscribe();
+    // After subscribing, so this read hears the answer even when it comes at once.
+    else if (askAgain) appAtomRegistry.refresh(query);
   });
 }
 
