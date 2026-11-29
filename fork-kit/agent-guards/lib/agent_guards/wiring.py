@@ -15,9 +15,9 @@ first checks that the hook file is there, so a missing hook fails the way its ki
   bg-guard, agent-slots, work on the machine.
   facts-hook, poll-loop-guard,
   read-size-guard,
-  batch-nudge
+  batch-nudge, rule-guard
 
-actions-disable-guard, capacity-pipe-guard and memory-index-guard run on every Bash call, so their entries start
+actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and rule-guard run on every Bash call, so their entries start
 the hook through agent-guards-fast (FAST) when that file is there: it passes what the hook surely passes and runs the
 hook file on the same event for everything else, from bytecode the installer wrote (agent_guards.fast). Without it
 the entry runs the hook file as before. Python starts with -S (no site: the hooks use the standard library only).
@@ -41,10 +41,11 @@ DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard')
+         'leak-guard', 'rule-guard')
 CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
-FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard')   # run on every Bash call
+FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard',
+              'rule-guard')   # run on every Bash call
 WHAT_IS_LOST = {
     'actions-disable-guard': 'every Bash and Monitor command is refused until it is back',
     'capacity-pipe-guard': 'hook skipped, commands are NOT checked',
@@ -56,6 +57,7 @@ WHAT_IS_LOST = {
     'read-size-guard': 'hook skipped, Read sizes are NOT checked',
     'batch-nudge': 'hook skipped, no batching hint',
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
+    'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
@@ -66,6 +68,7 @@ ENTRIES = (
     ('PreToolUse', 'Read', [('read-size-guard', 5)]),
     ('PreToolUse', 'Bash|Monitor', [('leak-guard', 10)]),
     ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
+    ('PreToolUse', 'Bash|Monitor', [('rule-guard', 10)]),
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),

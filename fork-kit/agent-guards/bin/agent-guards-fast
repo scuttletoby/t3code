@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -IBS
 """agent-guards-fast HOOK_FILE: the fast path of the kit's per-call hooks (lib/agent_guards/fast.py).
 
-Run by the settings entries of actions-disable-guard, capacity-pipe-guard and memory-index-guard (`agent-guards
-hooks`): it passes a call the hook surely passes, and runs the hook file on the same event for everything else.
+Run by the settings entries of actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and
+rule-guard (`agent-guards hooks`): it passes a call the hook surely passes, and runs the hook file on the same
+event for everything else.
 Without its lib part it runs the hook file as before. Part of fork-kit/agent-guards (README.md there).
 """
 import os, sys
