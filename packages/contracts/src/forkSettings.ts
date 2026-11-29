@@ -84,6 +84,7 @@ export * from "./placement.ts";
 export * from "./playtest.ts";
 export * from "./reviewRules.ts";
 export * from "./stopFinishedChildren.ts";
+export * from "./forkAssistantSender.ts";
 export * from "./forkLanes.ts";
 export * from "./threadRoles.ts";
 export * from "./usagePacing.ts";
