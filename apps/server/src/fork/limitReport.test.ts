@@ -249,6 +249,7 @@ describe("planLimitReport", () => {
     const store = new Map<string, LimitReportRecord>();
     const apply = (next: LimitStop) => {
       const plan = planLimitReport({ stop: next, records: [...store.values()], nowMs });
+      if (plan.kind === "report") for (const ended of plan.ended) store.set(ended.id, ended);
       if (plan.kind !== "deliver") store.set(plan.record.id, plan.record);
       return plan.kind === "quiet" ? `quiet:${plan.changed}` : plan.kind;
     };
@@ -268,6 +269,33 @@ describe("planLimitReport", () => {
       [apply(a), apply(b), apply(c), apply(b), apply(a)],
       ["report", "report", "quiet:true", "quiet:false", "quiet:false"],
     );
+  });
+
+  it("ends an older no-reset hold at a known reset told after it", () => {
+    // One parent and account; the caller stores each plan's records by id; now is the stop time.
+    const store = new Map<string, LimitReportRecord>();
+    const apply = (next: LimitStop) => {
+      const plan = planLimitReport({
+        stop: next,
+        records: [...store.values()],
+        nowMs: Date.parse(next.stoppedAt),
+      });
+      if (plan.kind === "report") for (const ended of plan.ended) store.set(ended.id, ended);
+      if (plan.kind !== "deliver") store.set(plan.record.id, plan.record);
+      return plan.kind;
+    };
+    const a = stop({ id: "node:a", failure: { class: "usage_limit", resetAt: null } });
+    const b = stop({
+      id: "node:b",
+      failure: { class: "usage_limit", resetAt: "2026-11-29T10:30:00.000Z" },
+      stoppedAt: "2026-11-29T10:01:00.000Z",
+    });
+    const d = stop({
+      id: "node:d",
+      failure: { class: "usage_limit", resetAt: null },
+      stoppedAt: "2026-11-29T10:40:00.000Z",
+    });
+    assert.deepEqual([apply(a), apply(b), apply(d)], ["report", "report", "report"]);
   });
 
   it("uses a valid reset time when the stop time does not parse", () => {

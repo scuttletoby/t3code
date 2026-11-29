@@ -64,8 +64,17 @@ export interface LimitReportRecord {
 export type LimitReportPlan =
   /** Not a usage-limit stop: delivered as upstream delivers it. */
   | { readonly kind: "deliver" }
-  /** The first stop on this account in this window: the parent gets `text`, the record is kept. */
-  | { readonly kind: "report"; readonly record: LimitReportRecord; readonly text: string }
+  /**
+   * The first stop on this account in this window: the parent gets `text`, the record is kept.
+   * `ended` are older no-reset holds cut to end at the reset now told; the caller writes them too,
+   * so once that window ends the next stop reports.
+   */
+  | {
+      readonly kind: "report";
+      readonly record: LimitReportRecord;
+      readonly text: string;
+      readonly ended: ReadonlyArray<LimitReportRecord>;
+    }
   /**
    * Told already in this window: no wake for the parent. `record` lists the task; it is the
    * unchanged record when the stop was seen before (a replay), so nothing new needs writing.
@@ -183,5 +192,12 @@ export function planLimitReport(input: {
     reportedTaskId: stop.task.id,
     quietTaskIds: [],
   };
-  return { kind: "report", record, text: limitReportText(record, stop.task) };
+  // A known reset told now is the window the parent reads: an older hold past it ends there.
+  const ended =
+    reset === null
+      ? []
+      : open
+          .filter((hold) => !hold.resetKnown && (millis(hold.quietUntil) ?? 0) > reset)
+          .map((hold) => ({ ...hold, quietUntil }));
+  return { kind: "report", record, text: limitReportText(record, stop.task), ended };
 }
