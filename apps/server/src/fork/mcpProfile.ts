@@ -85,6 +85,8 @@ export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   lens_start: { toolkit: "waits", group: "orchestration" },
   // Fork (review rules): lens_start's children call it; they carry the profile of the thread that had lens_start.
   lens_report: { toolkit: "waits", group: "orchestration" },
+  // Fork (assistant): it reads threads (the role pointers), so it goes with the thread tools.
+  t3_thread_roles: { toolkit: "waits", group: "threads" },
 };
 
 /**
@@ -108,6 +110,7 @@ export const MCP_T3_NARROW_GROUP_TOOLS: Readonly<
     ],
     thread: ["t3_thread_search", "t3_submit_output"],
     project: ["t3_project_list", "t3_project_read"],
+    waits: ["t3_thread_roles"],
   },
   start: {
     orchestrator: ["delegate_task", "create_threads"],
