@@ -169,13 +169,14 @@ def slice_path(name):
     return '/'.join('-'.join(parts[:i + 1]) + '.slice' for i in range(len(parts)))
 
 
-def agent_scopes(manager):
+def agent_scopes(manager, errors=None):
     """(T3's agent scope folders, the outermost app-t3code slice folder or None, notes) under the user manager's
     cgroup. Every scope right below an `app-t3code*` slice is an agent, whatever its name (an escaped label, `\x2d`,
     too); a `t3code-*.scope` anywhere else below the manager (T3 run under a slice of another name) counts as one too,
-    with a note, so a scope outside the usual place is never left out (#800)."""
+    with a note, so a scope outside the usual place is never left out (#800). errors (a list): every folder it
+    cannot list is added to it (os.walk skips one without a word)."""
     scopes, box, notes = [], None, []
-    for dirpath, dirs, _files in os.walk(ROOT + manager):
+    for dirpath, dirs, _files in os.walk(ROOT + manager, onerror=None if errors is None else errors.append):
         rel = dirpath[len(ROOT):]
         name = os.path.basename(rel)
         parent = os.path.basename(os.path.dirname(rel))
@@ -683,9 +684,20 @@ def _hold_cgroup(value):
     parts = value.split('/')
     if len(parts) > 16 or any(p in ('.', '..') or not CG_PART_RE.match(p) for p in parts):
         return 'must be a folder below the cgroup root, like "ci.slice/ci-runners.slice"'
-    if parts[0] == 'user.slice':
-        return 'is below user.slice, whose heavy jobs and agents are counted already (it would count them twice)'
+    if parts[0] == 'user.slice' and not user_manager_slice(value):
+        return 'is below user.slice, whose heavy jobs and agents are counted already (it would count them twice); ' \
+            'only a slice of a user manager, like "user.slice/user-1000.slice/user@1000.service/ci-light.slice"'
     return None
+
+
+def user_manager_slice(cgroup):
+    """#949: (uid, the manager's folder below the cgroup root) when cgroup is a slice in a user's systemd manager,
+    user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice (its nested slices too), else None."""
+    parts = cgroup.split('/')
+    m = USER_RE.match(parts[1]) if len(parts) >= 4 and parts[0] == 'user.slice' else None
+    if not m or parts[2] != f'user@{m.group(1)}.service' or not all(p.endswith('.slice') for p in parts[3:]):
+        return None
+    return int(m.group(1)), '/'.join(parts[:3])
 
 
 def _users(value):
@@ -793,25 +805,91 @@ def user_name():
         return str(os.getuid())
 
 
-def held_cgroups(host, holds, user):
-    """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) that is in use keeps
-    its budget less what it uses, as a reservation, for every user but its own (`users`). ([reservation], notes)"""
+def counted_already(cgroup, heavy_rel):
+    """#949: (why a user manager's slice is a piece of the ledger already (heavy's slice of that user, or T3's
+    agents' slices and scopes: in it, around it or it), else None; the OSError of a folder in it that cannot be
+    listed, else None). Such a hold is not held (it would count twice); one that cannot be listed whole is held
+    (fails closed: what is in the part it cannot see is not known)."""
+    _uid, manager = user_manager_slice(cgroup)
+    folder, box = f'{rd.CGROUP}/{cgroup}', f'{rd.CGROUP}/{manager}{heavy_rel}'
+    if heavy_rel and ((folder + '/').startswith(box + '/') or (box + '/').startswith(folder + '/')):
+        return 'it is, holds or is in heavy\'s slice, whose jobs are counted already: not held', None
+    errors = []
+    scopes, agent_box, _notes = agent_scopes(folder, errors)
+    if errors:
+        return None, errors[0]
+    if scopes or agent_box or any(p.startswith('app-t3code') for p in cgroup.split('/')):
+        return 'it is, holds or is in T3\'s agent slices, whose agents are counted already: not held', None
+    return None, None
+
+
+def cgroup_there(folder):
+    """#949: a cgroup folder (below ROOT) is True (there), False (not there: ENOENT or ENOTDIR, or not a folder) or
+    the OSError of looking at it (EACCES, say: a folder above it closed by its user). os.path.isdir is False on every
+    error, so a closed folder would read as not there (fails open)."""
+    try:
+        st = os.stat(ROOT + folder)
+    except OSError as e:
+        return False if e.errno in (errno.ENOENT, errno.ENOTDIR) else e
+    return stat.S_ISDIR(st.st_mode)
+
+
+def whole_budget(h, why):
+    """A hold that is there but cannot be read: its whole budgetMb, and the note that says why (fails closed)."""
+    return ({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0},
+            f'hold {h["label"]}: {why}: holds its whole budget {h["budgetMb"]} MB')
+
+
+def held_cgroups(host, holds, user, heavy_rel=None):
+    """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) or a slice of a user
+    manager (#949: a "CI light" slice) that is in use keeps its budget less what it uses, as a reservation, for every
+    user but its own (`users`). One that is not there holds nothing; one that is there but cannot be read holds its
+    whole budget, with a note (fails closed, a user manager's slice too). Only ENOENT and ENOTDIR are "not there"
+    (cgroup_there): a folder that cannot be looked at (EACCES on a folder above it, say) is there but unreadable.
+    A user manager's slice that heavy or T3 counts already (counted_already; heavy_rel: heavy's slice below each
+    manager) holds nothing, with a note; one with a folder in it that cannot be listed holds its whole budget.
+    ([reservation], notes)"""
     out, notes = [], []
+
+    def hold_whole(h, why):
+        r, note = whole_budget(h, why)
+        out.append(r)
+        notes.append(note)
     for h in holds:
         if any(fnmatch.fnmatchcase(user, g) for g in h['users']):
             continue                                # the caller's own budget is not held back from it
         folder = f'{rd.CGROUP}/{h["cgroup"]}'
-        if not os.path.isdir(ROOT + folder):
+        there = cgroup_there(folder)
+        if there is False:
             continue                                # not there: nothing runs in it
-        use = rd.read_piece_demand(host, 'v2', cg(folder))
+        if there is not True:
+            hold_whole(h, f'its folder cannot be read ({there.strerror or there})')
+            continue
+        if user_manager_slice(h['cgroup']) is not None:
+            why, err = counted_already(h['cgroup'], heavy_rel)
+            if why:
+                notes.append(f'hold {h["label"]}: {why}')
+                continue
+            if err:
+                hold_whole(h, f'a folder in it cannot be listed ({err.strerror or err})')
+                continue
+            try:
+                use = rd.read_piece_demand(host, 'v2', cg(folder))
+            except OSError as e:
+                hold_whole(h, f'it cannot be read ({e.strerror or e})')
+                continue
+        else:
+            use = rd.read_piece_demand(host, 'v2', cg(folder))
         if use.get('gone'):
-            if not os.path.isdir(ROOT + folder):
+            there = cgroup_there(folder)
+            if there is False:
                 continue                            # ended between the two looks: nothing runs in it
+            if there is not True:
+                hold_whole(h, f'its folder cannot be read ({there.strerror or there})')
+                continue
             # There, but no memory.stat: the memory controller is off for it (its parent's cgroup.subtree_control),
             # so its use and limit cannot be known: it holds its whole budgetMb.
-            notes.append(f'hold {h["label"]}: no memory controller (no memory.stat): holds its whole budget '
-                         f'{h["budgetMb"]} MB')
-            out.append({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0})
+            hold_whole(h, 'no memory controller (no memory.stat)')
             continue
         if use['demandMb'] is None:
             notes.append(f'hold {h["label"]}: its memory.stat cannot be read: holds its whole budget')
@@ -1103,7 +1181,7 @@ def read_machine(rule, where, carry, now):
     # #923, #945: a piece working in a reservation's folder owes its debt once, not there too, and never in two
     count_in_reservations(res, owners, {i: debt(rule, learned, pieces[i], m['totalMb']) for i in set(owners.values())})
     notes += release_idle(res, now.timestamp())
-    held, more = held_cgroups(host, where['holds'], where['user'])
+    held, more = held_cgroups(host, where['holds'], where['user'], heavy_rel)
     notes += [f'reservation {n}.conf has the name of a machine-file hold: both hold; rename the file'
               for n in sorted({r['name'] for r in res} & {h['label'] for h in where['holds']})]
     res += held
