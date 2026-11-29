@@ -353,7 +353,8 @@ def send_report(cfg, project, state, folder, gh_factory):
         say(f'{name}: the saved report part is gone ({type(e).__name__}); the next day\'s run writes the issue')
         return 1
     try:
-        number, how = report.publish(gh_factory(cfg['gh']), project['reportRepo'], name, part, state.issue())
+        number, how = report.publish(gh_factory(cfg['gh']), project['reportRepo'], name, part, state.issue(),
+                                     project['reportLabels'])
     except report.GitHubError as e:
         tries += 1
         state.save(reportTries=tries, reportPending=tries < MAX_REPORT_TRIES)

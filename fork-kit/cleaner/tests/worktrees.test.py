@@ -88,6 +88,22 @@ class Worktrees(Case):
         self.merged[0]['headRefName'] = 'some-other-branch'
         self.assertKept(self.planned(), tree, 'no merged PR')
 
+    def test_a_branch_with_no_commits_of_its_own_keeps_it(self):
+        """Gardener #1265: a worktree only made (or rebased onto main) holds no work of a pull request, even when a
+        merged one has its name and its tip; the gardener calls it unused, so the cleaner keeps it too."""
+        clone = self.clone('base')
+        tree = self.worktree(clone, 'fix-2')
+        self.pr(tree, 8)
+        self.assertKept(self.planned(), tree, 'no commits of its own')
+        self.commit(clone, 'later.txt')
+        self.git(tree, 'rebase', '-q', 'main')
+        self.merged[0]['headRefOid'] = self.head(tree)
+        self.assertKept(self.planned(), tree, 'no commits of its own')
+        self.commit(tree)                                       # a commit of its own: the pull request decides
+        self.push(tree)
+        self.merged[0]['headRefOid'] = self.head(tree)
+        self.assertDeletes(self.planned(), tree)
+
     def test_merged_less_than_a_day_ago_keeps_it(self):
         young, old = self.finished('young', number=1, hours=23), self.finished('old', number=2, hours=25)
         plan = self.planned()
@@ -1087,6 +1103,8 @@ MUTATIONS = {
     'orphaned worktree': ('rules', "gone = orphaned_worktree(path) if kind == 'worktree' else None", 'gone = None',
                           Worktrees, 'test_a_worktree_whose_main_repository_is_gone_is_kept_as_orphaned'),
     'no merged PR': ('rules', 'if not ended:', 'if False:', Worktrees, 'test_no_merged_pull_request_keeps_it'),
+    'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default_branch(path)) is False:',
+                              'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
                                "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    if not ended",
                                Worktrees, 'test_a_pull_request_closed_without_a_merge_finishes_it_too'),

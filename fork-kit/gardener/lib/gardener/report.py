@@ -266,8 +266,15 @@ class GitHub:
         found = self.call('GET', f'search/issues?q={quote(q)}&per_page=10') or {}
         return found.get('items') or []
 
-    def create(self, repo, title, body):
-        return self.call('POST', f'repos/{repo}/issues', {'title': title, 'body': body})
+    def create(self, repo, title, body, labels=()):
+        fields = {'title': title, 'body': body}
+        if labels:
+            fields['labels'] = list(labels)
+        return self.call('POST', f'repos/{repo}/issues', fields)
+
+    def add_labels(self, repo, number, labels):
+        """Adds labels to an issue; the labels it has stay."""
+        return self.call('POST', f'repos/{repo}/issues/{number}/labels', {'labels': list(labels)})
 
     def edit(self, repo, number, body):
         return self.call('PATCH', f'repos/{repo}/issues/{number}', {'body': body})
@@ -278,9 +285,17 @@ def _ours(issue, name):
             and marker(name) in (issue.get('body') or ''))
 
 
-def publish(gh, repo, name, part, known_number=None):
+def missing_labels(issue, labels):
+    """The labels (in their order) the issue does not have yet; GitHub compares label names in any case."""
+    have = {(x.get('name') or '').lower() for x in (issue.get('labels') or []) if isinstance(x, dict)}
+    return [x for x in labels if x.lower() not in have]
+
+
+def publish(gh, repo, name, part, known_number=None, labels=()):
     """Write the report part to the project's report issue; returns (issue number, 'created' or 'updated').
-    Raises GitHubError."""
+    `labels` (the project's reportLabels) are set when the issue is opened and added on an update when one is
+    missing (removed by hand, or a label new in the config); labels a person added stay. Raises GitHubError: the
+    body is written first, so a failed label call is tried again with the next try (the edit writes the same body)."""
     issue = None
     if known_number:
         try:
@@ -296,9 +311,12 @@ def publish(gh, repo, name, part, known_number=None):
                 issue = min(mine, key=lambda i: i['number'])  # the oldest open one, always the same
                 break
     if issue is None:
-        made = gh.create(repo, f'Gardener report: {name}', part)
+        made = gh.create(repo, f'Gardener report: {name}', part, labels)
         return made['number'], 'created'
     gh.edit(repo, issue['number'], body_with(issue.get('body') or '', name, part))
+    missing = missing_labels(issue, labels)
+    if missing:
+        gh.add_labels(repo, issue['number'], missing)
     return issue['number'], 'updated'
 
 
