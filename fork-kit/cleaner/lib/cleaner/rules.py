@@ -944,12 +944,23 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     if based:
         return Refusal('base branch', f'pull requests merge into {branch}: {numbers(based)}')
     # The rule the gardener reads too (fork-kit/common/branch_work.py): a branch that never got a commit of its own
-    # (a worktree only made, or rebased onto the base) is no pull request's work, whatever has its name.
+    # (a worktree only made, or rebased onto the base) is no pull request's work, whatever has its name; one whose
+    # tip is the head of a merged or closed pull request of this repository is that pull request's work, but only
+    # outside the base: a worktree made from main whose tip such a head happens to be is still no work. Outside means
+    # git says "not in" for each of origin's and the local base branch that exists; no base branch, or no answer, keeps.
     upstream = git(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
     subjects = git(path, 'reflog', 'show', '--format=%gs', f'refs/heads/{branch}').splitlines()
-    if branch_work.own_commits(subjects, upstream, default) is False:
-        return Refusal('no commits of its own', f'{branch} was only made (or rebased) here: nothing of it is in a pull '
-                       'request')
+    bases = [ref for ref in (f'refs/remotes/origin/{default}', f'refs/heads/{default}')
+             if git_code(path, 'rev-parse', '-q', '--verify', f'{ref}^{{commit}}') == 0]
+    outside = bool(bases) and all(git_code(path, 'merge-base', '--is-ancestor', head, ref) == 1 for ref in bases)
+    heads = {row['headRefOid'] for word in ('merged', 'closed') for row in prs[word]
+             if not row['isCrossRepository']} if outside else set()
+    if branch_work.own_commits(subjects, upstream, default, head, heads) is False:
+        doubt = branch_work.no_work_doubt(subjects, default)
+        if doubt:
+            return Refusal('reflog cannot tell', f'{branch}: no commit of its own in its reflog, but {doubt}')
+        return Refusal('no commits of its own', f'{branch} was only made, rebased or moved here, and its tip is in '
+                       f'{default} or no merged or closed pull request\'s head')
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.
