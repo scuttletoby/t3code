@@ -586,6 +586,10 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
+- **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
+  through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
+  free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
+  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/README.md, `server.agentSlots`, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
@@ -863,7 +867,8 @@ sha=$(git ls-remote https://github.com/FORK_OWNER/FORK refs/heads/ci-release | c
 
 It prints the sha, the hash of the download and every installed path. Add `--slice NAME`, `--grace SECONDS`, or
 `--memory-high 5G --memory-max 6G --swap-max 1G --cpu-weight 40` to have it write the slice unit (then each user
-runs `systemctl --user daemon-reload`). Add `--sweep-timer` to install the leftover sweep's user units (each user
+runs `systemctl --user daemon-reload`). Or add `--memory-auto` instead of `--memory-high`/`--memory-max` to have
+the installer work both out from the machine (below). Add `--sweep-timer` to install the leftover sweep's user units (each user
 then runs `systemctl --user daemon-reload && systemctl --user enable --now heavy-sweep.timer`; `--no-sweep-timer`
 removes them again). Upgrade: the same line again. Remove:
 `/usr/local/sbin/heavy-install uninstall` (puts an old plain `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity`
@@ -881,15 +886,56 @@ that path and to run `heavy-install` (or check that the path is the link to
 (`heavy-install self-check` then says `changed since install`), and one written beside it and renamed over it puts
 a plain copy back (`heavy --self-check` says the link differs and warns about the copy).
 
+## Memory caps from the machine (`--memory-auto`)
+
+With `--memory-auto` the installer writes the slice's caps from this machine's memory, not from numbers someone
+picked, so a fresh install needs no sizes:
+
+- **MemoryMax** = `MemTotal` (`/proc/meminfo`) less the margin t3-capacity keeps free on this machine and less the
+  start cost of the agents the capacity rule always lets run (`floors.agent` agents of the `writers.kind` kind), so a
+  build in the slice can never take the memory those need. The margin is the kit's own (`lib/capacity_rule.py`
+  `_margin`, with the rule loaded and checked by its `shipped_rule`): `margin.minMb`, or `margin.totalPercent` of the
+  total when that is more, widened to `noSwapOrNoCapsPercent` of that (rounded up) when the machine has no swap, its
+  swap cannot be read, or it has no cgroup v2 (heavy's users run under their own manager, so cgroup v2 gives them the
+  piece caps). No number is copied here; a rule the kit's loader refuses (a bool, a fraction, a negative number) is
+  refused with nothing written.
+- **MemoryHigh** = 90 % of MemoryMax (as the fleet launcher's job units), so the kernel slows a build before it is
+  killed.
+- **Rounded down to 64 MB**, both, so a `MemTotal` that moves a few MB (a kernel upgrade) leaves the unit as it is.
+- Examples with today's rule: 16 GB with swap gets `MemoryMax=13184M` (16384 less a 1638 MB margin and 2 x 768 MB of
+  agents is 13210) and `MemoryHigh=11840M`; 8 GB with swap `5632M` and `5056M`; 16 GB without swap `12352M` (margin
+  2458 MB) and `11072M`; 8 GB without swap `5120M` and `4608M`.
+- **Too small:** under 1024 MB left for the slice (today: under 3584 MB of memory with swap, 4096 MB without) is
+  refused, with nothing written: give `--memory-max` there. No `MemTotal` in `/proc/meminfo` is refused the same
+  way. A machine that is given less memory later and drops under that refuses every install, upgrades too, until
+  fixed caps are given.
+- **Follows the machine:** the unit says its caps are automatic (its second line, `# memory caps: auto ...`), and
+  every later run (the same upgrade line, without options) works them out again from the memory the machine has
+  then: a machine given more or less memory gets new caps on its next install, which says `daemon-reload` when the
+  unit changed. Nothing changes when the memory is the same. The unit, not the config, holds the setting, and it is
+  written before the config, so a run that stops between the two keeps the new way (automatic or fixed).
+- `--swap-max` and `--cpu-weight` can be given with it; later runs keep them (read back from the unit), and a run
+  that gives either replaces both (the ones given are the ones kept). `--memory-high` or `--memory-max` turn the
+  automatic caps off again (the given numbers stay until changed); the two ways together are refused.
+- **A unit someone else wrote** at the slice's path is refused before anything is written, whatever the config says,
+  so a refused run never leaves a config that lets a later run overwrite it.
+- **Rollback:** an installer from before `--memory-auto` leaves the unit as last written; rolling forward works the
+  caps out again.
+- **Not seen:** a container's memory limit. t3-capacity counts the smaller of `MemTotal` and the container's cgroup
+  limit; this reads `MemTotal` only, so inside a container with a lower limit give `--memory-max` instead.
+
 ## Runs again, stops half-way, old or empty state
 
 - **Runs again:** every step checks what is there and only fixes what differs; a second run changes nothing.
-- **Stops half-way:** the steps run in this order: check, folders, copy, self-test, config, slice unit, switch,
+- **Stops half-way:** the steps run in this order: check, folders, copy, self-test, slice unit, config, switch,
   links, sweep units, record. A version folder is copied to a temporary name and renamed; a half-copied or changed
   one is made again. The old `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity` keep working until the links
   step, which copies each to its kept folder before its link replaces it in one rename. The sweep's units are
   written only after that, so a timer never runs before the release it needs is in use. Running the same line again
-  finishes the job.
+  finishes the job, and removes a temporary link (`<path>.new-link`) a stopped run left. Uninstall puts each kept
+  copy back over the kit's link in one rename (never a moment without the command), then removes what a stopped run
+  left: a `.restore` copy, a `.new-link`, a half-kept `heavy-kept/*.tmp`, and `heavy-kept/` once it is empty or its
+  copy is back.
 - **Rollback:** the timer's service runs `/usr/local/libexec/heavy/current/lib/heavy_sweep.py` (the sweep of the
   release in use, never an older `heavy` without the `sweep` verb), and only when that file exists. Before going
   back to a release without the sweep, run the newer installer with `--no-sweep-timer`; if you did not, the
@@ -902,14 +948,18 @@ a plain copy back (`heavy --self-check` says the link differs and warns about th
 - **Rollback past the memory queue:** remove the `queue` key from the machine file's `heavy` section first. A
   release from before the queue does not know it: its sweep refuses the whole machine file and says which key. That
   release cannot be changed from here, so the order is the guard: key out, then the older release.
-- **Rollback past the `t3-capacity` link:** an older installer leaves `/usr/local/bin/t3-capacity` as it is, a link
-  to `current/bin/t3-capacity`; every release since `heavy facts` has that file. Before going back further, run
-  `heavy-install uninstall` (it puts the old copy back). The old copy is kept in `/usr/local/libexec/heavy-kept/`,
-  outside `/usr/local/libexec/heavy` and `/etc/heavy`, because an older installer's uninstall deletes those two
-  folders whole (and puts the newest file of `replaced/` back as `heavy`). That older uninstall does not know the
-  `t3-capacity` link, so it leaves it broken (every `t3-capacity N && …` gate then fails): run this release's
-  `sbin/heavy-install uninstall` from its source folder, as root, which removes the broken link and puts the kept
-  copy back, or install again.
+- **Rollback past the `t3-capacity` link:** the link names `current/bin/t3-capacity`, the form every installer from
+  ci/v23 on knows as its own, so a rollback to any of them switches `t3-capacity` together with `heavy`, with no note
+  (#1095). The trade-off is a rollback to ci/v20 or older, which has no `bin/t3-capacity`: its install switches
+  `current` and the link then points at a missing file (every `t3-capacity N && …` gate fails). So before installing
+  ci/v20 or older, run this release's `heavy-install uninstall` first: it puts the host's old copy back (from
+  `/usr/local/libexec/heavy-kept/`) or, where there was none, removes the link, and the older release then leaves
+  `/usr/local/bin/t3-capacity` alone. If the older install ran first, either line mends it: this release's install
+  (rolling forward) or its uninstall. The old copy is kept in `/usr/local/libexec/heavy-kept/`, outside
+  `/usr/local/libexec/heavy` and `/etc/heavy`, because an older installer's uninstall deletes those two folders whole
+  (and puts the newest file of `replaced/` back as `heavy`). An uninstall from ci/v22 or older does not know the
+  `t3-capacity` link, so it leaves it broken: run this release's `sbin/heavy-install uninstall` from its source folder, as root,
+  which removes the broken link and puts the kept copy back, or install again.
 - **Old state:** a plain-file `/usr/local/bin/heavy` (the one-line wrapper from before) is kept and put back by
   uninstall; a plain `/usr/local/bin/t3-capacity` (a host's own copy) is left alone, or with `--replace-t3-capacity`
   kept and put back by uninstall. A link at `t3-capacity` that points elsewhere is left alone (refused with
