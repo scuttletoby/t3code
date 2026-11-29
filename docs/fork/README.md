@@ -62,6 +62,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                    | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
 | [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":false}`                     | no  | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)     |
+| [`server.antigravityUsageLimits`](#serverantigravityusagelimits)             | `true`                                  | no  | [#1149](https://github.com/scuttletoby/t3code/issues/1149) |
 | [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                             | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
@@ -468,6 +469,9 @@ browser request (one with `Origin`) gets a plain `404`.
   to 1,500 characters. The slot filler's idle alarm uses it. It answers `200` `{state: "sent"}`, or
   `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
   parent a run) or `400` (a bad body or no text).
+- `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
+  each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
+  addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 
 ### `server.modelPolicy`
 
@@ -1007,6 +1011,22 @@ thread, setting or install. Never more often than the provider status refresh.
 
 Switch off in `settings.json`: `"headlessUsageRefreshInterval": 0`.
 
+### `server.antigravityUsageLimits`
+
+Shows a Google account Antigravity instance's plan limits, read from the CLI's own `/usage` report
+(CLI 1.5.18 or later; it normally spends no model turn, and T3 calls no Google API). On by default. Each run
+reads that instance's own sign-in through a copy in a throwaway home folder, so it never reads or
+writes the real `~/.gemini` or the instance's own sign-in file; a sign-in to another account hides
+the old reading at once. A business account whose sign-in lives in the system keyring (no file of
+its own) is not read, as that keyring is shared with other accounts. Runs at most every 10 minutes, and
+only while [`headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) is on and the host
+may do background work (not locked, on battery or in low power, as the background activity
+settings say); a refresh of the provider or a turn that hits a usage limit asks again after a
+minute. A CLI that answers `/usage` with a model turn is not asked again until its version changes,
+also after a restart. API key and Vertex instances are not affected.
+
+Switch off in `settings.json`: `"antigravityUsageLimits": false`.
+
 ### `server.mcpProfiles`
 
 Named MCP profiles. A profile says which outside MCP servers (`servers`) and which groups of T3's
@@ -1479,7 +1499,8 @@ setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
 that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
-([assistant.md](assistant.md)).
+([assistant.md](assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
+marked as in Settings ([assistant.md](assistant.md#finding-the-orchestrators)); it changes nothing.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
@@ -1489,7 +1510,9 @@ connection without the right to change settings. A role the thread holds shows c
 be picked again). An archived thread can be given a role from its menu, but the role is paused (no
 role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
-sub-agent, or in another project), with Remove for each.
+sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
+The sidebar, this list and the assistant's `t3_thread_roles` read one rule
+(`packages/contracts/src/threadRoles.ts`).
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
