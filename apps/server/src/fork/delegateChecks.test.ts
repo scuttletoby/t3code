@@ -659,3 +659,52 @@ describe("fork delegation checks: the copied folder model merge", () => {
     );
   });
 });
+
+describe("fork delegation checks: the account order that applies (#881)", () => {
+  const PROJECT = ProjectId.make("project:a");
+  const MAIN = ProviderInstanceId.make("claude_main");
+  const SECOND = ProviderInstanceId.make("claude_second");
+  const THIRD = ProviderInstanceId.make("claude_third");
+  const read = (
+    accountOrder: ReadonlyArray<ProviderInstanceId>,
+    projectSettingsOverrides: Record<
+      string,
+      { readonly accountOrder?: ReadonlyArray<ProviderInstanceId> | null }
+    > = {},
+  ) =>
+    DelegateChecks.orderThatApplies({ accountOrder, projectSettingsOverrides } as never, PROJECT);
+
+  it("no order anywhere (the default): none applies", () => {
+    assert.isUndefined(read([]));
+    assert.isUndefined(read([], { [PROJECT]: {} }));
+    assert.isUndefined(
+      DelegateChecks.orderThatApplies(
+        { accountOrder: DEFAULT_SERVER_SETTINGS.accountOrder, projectSettingsOverrides: {} },
+        PROJECT,
+      ),
+    );
+  });
+
+  it("the server's order, unless the project has its own", () => {
+    assert.deepStrictEqual(read([MAIN, SECOND]), [MAIN, SECOND]);
+    assert.deepStrictEqual(read([MAIN, SECOND], { [PROJECT]: {} }), [MAIN, SECOND]);
+    assert.deepStrictEqual(read([MAIN, SECOND], { "project:b": { accountOrder: [THIRD] } }), [
+      MAIN,
+      SECOND,
+    ]);
+    assert.deepStrictEqual(read([MAIN], { [PROJECT]: { accountOrder: [THIRD] } }), [THIRD]);
+  });
+
+  it("a project's empty order applies as empty, also over a server with none", () => {
+    assert.deepStrictEqual(read([MAIN], { [PROJECT]: { accountOrder: [] } }), []);
+    assert.deepStrictEqual(read([], { [PROJECT]: { accountOrder: [] } }), []);
+  });
+
+  it("a project's null order is unset: the server's applies", () => {
+    assert.deepStrictEqual(read([MAIN, SECOND], { [PROJECT]: { accountOrder: null } }), [
+      MAIN,
+      SECOND,
+    ]);
+    assert.isUndefined(read([], { [PROJECT]: { accountOrder: null } }));
+  });
+});
