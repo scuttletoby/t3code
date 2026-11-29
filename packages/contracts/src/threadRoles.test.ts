@@ -180,13 +180,15 @@ describe("whether a role pointer's thread holds the role now", () => {
       "child",
     );
     // Moved before archived: an archived thread in another project is moved.
-    expect(threadRoleProblem(thread({ projectId: "project-api", archivedAt: WHEN }), "project-web")).toBe(
-      "moved",
-    );
+    expect(
+      threadRoleProblem(thread({ projectId: "project-api", archivedAt: WHEN }), "project-web"),
+    ).toBe("moved");
     expect(threadRoleProblem(thread({ archivedAt: WHEN }), "project-web")).toBe("archived");
     expect(threadRoleProblem(thread(), "project-web")).toBeNull();
     // A shell from an older server may lack the optional fields: it holds the role.
-    expect(threadRoleProblem({ projectId: "project-web", lineage: topLevel }, "project-web")).toBeNull();
+    expect(
+      threadRoleProblem({ projectId: "project-web", lineage: topLevel }, "project-web"),
+    ).toBeNull();
     // The assistant has no project, so any project fits.
     expect(threadRoleProblem(thread({ projectId: "project-api" }), null)).toBeNull();
   });

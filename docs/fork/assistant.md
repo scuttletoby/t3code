@@ -132,8 +132,9 @@ orchestrator in the file's order. Each row has the role, the project id and titl
 assistant), the thread id and title, and `problem`: `null` when the thread holds the role now,
 else why it does not, with the marks of **Settings → Fork → Calm sidebar**: `missing` (no such
 thread here), `deleted`, `archived` (paused until it is unarchived), `child` (a sub-agent, side chat
-or delegated task) or `moved` (an orchestrator's thread now in another project). A missing project
-has no title. So the assistant reads the roles, then messages an orchestrator with `t3_thread_send`
+or delegated task) or `moved` (an orchestrator's thread now in another project); the same rule
+the Settings list reads. A missing or deleted thread has no title. A missing project has no title,
+and an orchestrator whose thread still sits under that project id still holds the role. So the assistant reads the roles, then messages an orchestrator with `t3_thread_send`
 instead of guessing from thread titles. It cannot set or change a role: only you do, in a thread's
 menu (**Role**) or in Settings.
 

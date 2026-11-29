@@ -1,9 +1,8 @@
 /**
  * Fork (assistant, issue 879 item 3): `t3_thread_roles`, the role pointers as the assistant reads
- * them. The question: does each pointer say whether its thread holds the role now, by the rule the
- * Settings list reads (its marks and order: packages/contracts/src/threadRoles.test.ts), with the
- * project and thread titles, and does the call read the person's `threadRoles` without changing
- * anything?
+ * them. Does each pointer say whether its thread holds the role now (the shared rule, tested in
+ * contracts threadRoles.test.ts), with the project and thread titles, and does the call read the
+ * person's `threadRoles` without changing anything?
  */
 import { expect, it } from "@effect/vitest";
 import {
@@ -22,11 +21,7 @@ import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as Settings from "../serverSettings.ts";
-import {
-  threadRolePointers,
-  threadRoleRows,
-  threadRolesCall,
-} from "./threadRolesTool.ts";
+import { threadRolePointers, threadRoleRows, threadRolesCall } from "./threadRolesTool.ts";
 
 const WHEN = DateTime.makeUnsafe("2026-11-28T00:00:00.000Z");
 const WEB = ProjectId.make("project:web");

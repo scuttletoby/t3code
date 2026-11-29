@@ -97,11 +97,9 @@ export interface ThreadRoleSubject {
 }
 
 /**
- * The one rule for whether `thread` holds the role its pointer gives (`projectId`: the project an
- * orchestrator pointer is for; `null` for the assistant), read by the calm sidebar, its Settings
- * list and the assistant's `t3_thread_roles`. Checked in this order, so each pointer gets one mark:
- * no thread, deleted, a sub-agent, side chat or delegated task, in another project, archived
- * (archive only pauses a role). `null`: the thread holds the role.
+ * Whether `thread` holds the role its pointer gives (`projectId`: an orchestrator's project, `null`
+ * for the assistant): the one rule of the calm sidebar, its Settings list and `t3_thread_roles`.
+ * One mark per pointer, checked in this order; archive only pauses a role. `null`: it holds it.
  */
 export function threadRoleProblem(
   thread: ThreadRoleSubject | null | undefined,
