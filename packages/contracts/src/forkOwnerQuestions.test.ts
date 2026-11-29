@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -12,6 +13,7 @@ import {
   ownerQuestionTitleForms,
   type OwnerQuestionRule,
 } from "./forkOwnerQuestions.ts";
+import { IssueComment } from "./issue.ts";
 // The cases the fork-ci action's copy of the rule runs too (owner_questions.test.py).
 import RULE_CASES_SOURCE from "../../../fork-ci/actions/owner-questions/rule-cases.json?raw";
 
@@ -232,5 +234,36 @@ describe("the cases shared with the owner-questions action", () => {
         entry["//"],
       ).toBe(entry.expect);
     }
+  });
+});
+
+const decodeComment = Schema.decodeUnknownSync(IssueComment);
+const encodeComment = Schema.encodeSync(IssueComment);
+const decodeEncodedComment = Schema.decodeSync(IssueComment);
+
+// The page reads a comment through upstream's issue schema; a field it does not name is dropped.
+describe("IssueComment's author association", () => {
+  const base = {
+    id: "IC_1",
+    author: null,
+    body: "Owner decision: yes.",
+    createdAt: "2026-11-20T10:00:00.000Z",
+    url: null,
+  };
+  const roundTrip = (comment: unknown) =>
+    decodeEncodedComment(encodeComment(decodeComment(comment)));
+
+  it("keeps who wrote the comment, and the null of an unread one", () => {
+    expect(roundTrip({ ...base, authorAssociation: "NONE" }).authorAssociation).toBe("NONE");
+    expect(roundTrip({ ...base, authorAssociation: null }).authorAssociation).toBeNull();
+  });
+
+  it("leaves it out for a tracker that does not say", () => {
+    expect(roundTrip(base)).not.toHaveProperty("authorAssociation");
+  });
+
+  it("decides by it once it is there", () => {
+    const comment = roundTrip({ ...base, authorAssociation: "NONE" });
+    expect(isOwnerDecisionComment(comment, DEFAULT_OWNER_QUESTION_RULE)).toBe(false);
   });
 });
