@@ -70,6 +70,8 @@ AGE_RE = re.compile(r'is \d+ min old')
 IDLE_PASSES = 3
 IDLE_EVERY_S = 15 * 60
 NOTIFY_MAX = 1500
+TMP_RE = re.compile(r'\.json\.tmp-\d+$')   # the name write_json gives a JSON file it has not renamed yet
+TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is from a stopped write: removed
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
 KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
@@ -2111,29 +2113,50 @@ class Filler:
         """Left-over starts still without a clear answer: {item id: machine}. stopped=False leaves out the stopped
         ones, stopped=True gives only those (as {item id: (machine, its stopped record, marker path)})."""
         out = {}
-        if os.path.isdir(self.inflight_dir):
-            for n in os.listdir(self.inflight_dir):
-                path = os.path.join(self.inflight_dir, n)
-                try:
-                    intent = read_json(path)
-                    machine = intent['machine']
-                    st = intent.get('stopped')
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    continue
-                if stopped is None:
-                    out[n[:-5]] = machine
-                elif stopped is isinstance(st, dict):
-                    out[n[:-5]] = (machine, st, path) if stopped else machine
+        for path in self.markers():
+            try:
+                intent = read_json(path)
+                machine = intent['machine']
+                st = intent.get('stopped')
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            iid = os.path.basename(path)[:-5]
+            if stopped is None:
+                out[iid] = machine
+            elif stopped is isinstance(st, dict):
+                out[iid] = (machine, st, path) if stopped else machine
         return out
+
+    def markers(self):
+        """The intent markers: inflight/<id>.json only. A write a stop cut short leaves <id>.json.tmp-<pid>
+        (whole JSON, never renamed, no start asked yet): never a marker, removed by clean_tmp once old."""
+        return self.queue_files(self.inflight_dir)
+
+    def clean_tmp(self):
+        try:
+            names = os.listdir(self.inflight_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        for n in sorted(names):
+            path = os.path.join(self.inflight_dir, n)
+            try:
+                # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
+                # pr-1.json.tmp-7.json (ends in .json) is never one.
+                if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
+                    os.remove(path)
+                    self.log(f'removed a half-written marker {n} (a write a stop cut short)')
+            except OSError:
+                pass
 
     def recover(self):
         """Markers a stopped run (or an unclear answer) left: ask again on the same machine with the same request id
         and parent (the server never starts it twice). True when there were any."""
-        if not os.path.isdir(self.inflight_dir):
+        self.clean_tmp()
+        paths = self.markers()
+        if not paths:
             return False
-        names = sorted(n for n in os.listdir(self.inflight_dir) if n.endswith('.json'))
-        for n in names:
-            path = os.path.join(self.inflight_dir, n)
+        for path in paths:
+            n = os.path.basename(path)
             try:
                 intent = read_json(path)
                 iid = intent['item']['id']
@@ -2174,7 +2197,7 @@ class Filler:
                           'after a stop')
             if self.start(intent['item'], machine) == 'parent_missing':
                 raise ApiError('the parent thread is gone; nothing more starts')
-        return bool(names)
+        return bool(paths)
 
     def collect_queue(self):
         """The queue's items that may start: [(item, mtime, note key, source path, keep)]."""
@@ -2409,11 +2432,20 @@ class Filler:
             why.append(r)
         return '; '.join(why) or f'no account runs on {name} (its "accounts" map)'
 
-    def stopped_text(self):
-        """The stopped markers, for the idle alarm: each waits for a person and is never asked again."""
+    def stopped_text(self, room=NOTIFY_MAX):
+        """The stopped markers, for the idle alarm: each waits for a person and is never asked again. At most `room`
+        chars: each one named is whole, the rest are counted."""
         st = sorted(self.pinned(stopped=True).items())
-        return (' stopped (a person looks): ' + '; '.join(
-            f'{i} on {m}, retry refused {s.get("code")}; delete {p}' for i, (m, s, p) in st) + '.') if st else ''
+        if not st:
+            return ''
+        head = f' {len(st)} stopped (a person looks): '
+        parts = [f'{i} on {m}, retry refused {s.get("code")}; delete {p}' for i, (m, s, p) in st]
+        for k in range(len(parts), -1, -1):
+            rest = len(parts) - k
+            text = head + '; '.join(parts[:k]) + (f' and {rest} more (slot-filler status lists them all)'
+                                                   if rest else '') + '.'
+            if len(text) <= room or k == 0:
+                return text
 
     def read_idle(self):
         try:
@@ -2456,12 +2488,24 @@ class Filler:
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
             waits = [f'{f} {why}' for f, machines, why in self.waiting_repeats
                      if not machines or set(machines) & set(ripe)]
-            empty = ('; nothing else ready for those machines (repeats waiting: ' + '; '.join(waits) + ')'
-                     if waits else '; queue+backlog empty for those machines')
-            text = ('[slot filler] slots idle: ' + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}'
-                                                             for n in ripe)
-                    + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.'
-                    + self.stopped_text())[:NOTIFY_MAX]
+            # What a person acts on first, the stopped markers next (cut whole), the waiting repeats last (cut).
+            # Room is kept for the first repeat, so "below" is said only when one is shown whole.
+
+            def alarm(empty, keep=0):
+                text = ('[slot filler] slots idle: '
+                        + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}' for n in ripe)
+                        + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
+                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)
+            first = f' Repeats waiting: {waits[0]}.' if waits else ''
+            text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits
+                         else '; queue+backlog empty for those machines', len(first))
+            if waits and len(text) + len(first) <= NOTIFY_MAX:
+                text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]
+            elif waits:
+                one = len(waits) == 1
+                text = alarm(f'; nothing else ready for those machines ({len(waits)} repeating '
+                             f'{"item waits" if one else "items wait"}, cut here: the slot filler log names '
+                             f'{"it" if one else "them"})')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
             rid = f'idle-alarm:{int(now.timestamp())}'
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one
