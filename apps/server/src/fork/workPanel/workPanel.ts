@@ -4,6 +4,7 @@
  * server without it answers no lines (unknown in the panel). Built in forkLayers.ts.
  */
 import {
+  type ForkHostKit,
   type ForkMachineCapacity,
   type ForkWorkPanelAnswer,
   type ForkWorkPanelInput,
@@ -115,6 +116,18 @@ export const makeRead = (
     } satisfies ForkWorkPanelAnswer;
   });
 
+/**
+ * The capacity with the slot gate's host kit line (dynamic slots D8): whether the kit is here, is
+ * asked, and its last answer. Both reads together, so the line is as fresh as the bars.
+ */
+export const withHostKit = (
+  readCapacity: Effect.Effect<ForkMachineCapacity>,
+  hostKit: Effect.Effect<ForkHostKit>,
+): Effect.Effect<ForkMachineCapacity> =>
+  Effect.zipWith(readCapacity, hostKit, (capacity, kit) => ({ ...capacity, hostKit: kit }), {
+    concurrent: true,
+  });
+
 const firstLine = (text: string) => text.trim().split("\n")[0]?.trim().slice(0, 160) ?? "";
 
 /** Reads `gh api -i` output: the status line, the headers, a blank line, the body. */
@@ -181,13 +194,16 @@ export const layer = Layer.effect(
     const gate = yield* SlotGate.SlotGate;
     const settings = yield* ServerSettings.ServerSettingsService;
     const host = yield* Effect.serviceOption(HostResources.HostResources);
-    const readCapacity = EnvironmentFacts.readWithSlotLimit.pipe(
-      Effect.provideService(SlotGate.SlotGate, gate),
-      Effect.provideService(ServerSettings.ServerSettingsService, settings),
-      Option.isSome(host)
-        ? Effect.provideService(HostResources.HostResources, host.value)
-        : (effect) => effect,
-      Effect.map(({ facts, slotLimit }) => capacityFromFacts(facts, slotLimit)),
+    const readCapacity = withHostKit(
+      EnvironmentFacts.readWithSlotLimit.pipe(
+        Effect.provideService(SlotGate.SlotGate, gate),
+        Effect.provideService(ServerSettings.ServerSettingsService, settings),
+        Option.isSome(host)
+          ? Effect.provideService(HostResources.HostResources, host.value)
+          : (effect) => effect,
+        Effect.map(({ facts, slotLimit }) => capacityFromFacts(facts, slotLimit)),
+      ),
+      gate.kitStatus,
     );
     const readFamily = (threadId: ThreadId) =>
       threads.readShellSnapshot({ familyOf: threadId }).pipe(
