@@ -1732,7 +1732,9 @@ settings file, so the switch is kept per device in the fork's own key-value stor
 `false` is off: a phone that never set it, a value that could not be read or any other value reads
 as on. Every other thread, and this thread with the switch off, is upstream's feed. A role pointer to
 a missing, archived or child thread counts as no role (client-runtime's rule), and when the role
-moves, the look moves with it. Two upstream files hold the seam lines (pinned in
+moves, the look moves with it. A change (the switch flipped, or the role moved onto or off the open
+thread) shows when the thread is opened again: rows already drawn keep the look they had, and while
+you scroll an open thread new rows can show the new look beside old ones. Two upstream files hold the seam lines (pinned in
 `.github/fork-seams.json`): eight in `ThreadFeed.tsx` and `<ForkAssistantLookSection />` on the
 Appearance page.
 

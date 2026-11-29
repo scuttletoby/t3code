@@ -25,6 +25,28 @@ export function writeAssistantChatView(value: boolean): string {
   return value ? "true" : "false";
 }
 
+/**
+ * A lazy require's failure. Only a module that cannot be found (vitest: Node's `require` cannot
+ * load a `.ts` file) falls back quietly; any other failure (a real init error in the app) is
+ * reported, then falls back too, so the feed never breaks for a style feature.
+ */
+export function isModuleNotFound(cause: unknown): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    (cause as { readonly code?: unknown }).code === "MODULE_NOT_FOUND"
+  );
+}
+
+export function loadOrFallback<T>(load: () => T, fallback: T, report: (cause: unknown) => void): T {
+  try {
+    return load();
+  } catch (cause) {
+    if (!isModuleNotFound(cause)) report(cause);
+    return fallback;
+  }
+}
+
 /** The face (as on the web: 30 wide, 10 from the bubble) and the bubble's padding. */
 export const FACE_SIZE = 30;
 export const FACE_GAP = 10;

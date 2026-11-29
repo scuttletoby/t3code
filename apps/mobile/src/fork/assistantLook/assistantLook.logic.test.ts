@@ -18,6 +18,8 @@ import type { ThreadFeedRow } from "../../features/threads/pending-thread-feed";
 import {
   ASSISTANT_CHAT_VIEW_KEY,
   bubbleContentWidth,
+  isModuleNotFound,
+  loadOrFallback,
   OFF_LOOK,
   ON_LOOK,
   readAssistantChatView,
@@ -278,5 +280,59 @@ describe("which thread is the assistant", () => {
     registry.set(shells, new Map());
     expect(read(threadId)).toBe(false);
     expect(registry.get(isAssistant("not a key"))).toBe(false);
+  });
+});
+
+describe("loading the look's wiring", () => {
+  const notFound = Object.assign(new Error("Cannot find module './assistantLookDeviceStore'"), {
+    code: "MODULE_NOT_FOUND",
+  });
+
+  it("uses what loads, and reports nothing", () => {
+    const reported: unknown[] = [];
+    expect(
+      loadOrFallback(
+        () => "wired",
+        "upstream",
+        (cause) => reported.push(cause),
+      ),
+    ).toBe("wired");
+    expect(reported).toEqual([]);
+  });
+
+  it("falls back quietly when a module is not found", () => {
+    const reported: unknown[] = [];
+    const got = loadOrFallback<string>(
+      () => {
+        throw notFound;
+      },
+      "upstream",
+      (cause) => reported.push(cause),
+    );
+    expect(got).toBe("upstream");
+    expect(reported).toEqual([]);
+  });
+
+  it("reports any other failure, then falls back", () => {
+    const initFailure = new TypeError("Cannot read properties of undefined (reading 'make')");
+    const reported: unknown[] = [];
+    const got = loadOrFallback<string>(
+      () => {
+        throw initFailure;
+      },
+      "upstream",
+      (cause) => reported.push(cause),
+    );
+    expect(got).toBe("upstream");
+    expect(reported).toEqual([initFailure]);
+  });
+
+  it("counts only the MODULE_NOT_FOUND code as not found", () => {
+    expect(isModuleNotFound(notFound)).toBe(true);
+    expect(isModuleNotFound(new Error("Cannot find module './x'"))).toBe(false);
+    expect(isModuleNotFound({ code: "ERR_MODULE_NOT_FOUND_ELSEWHERE" })).toBe(false);
+    expect(isModuleNotFound("MODULE_NOT_FOUND")).toBe(false);
+    expect(isModuleNotFound(null)).toBe(false);
+    expect(isModuleNotFound(undefined)).toBe(false);
   });
 });

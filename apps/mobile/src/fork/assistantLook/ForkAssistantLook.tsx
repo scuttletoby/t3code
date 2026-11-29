@@ -10,7 +10,14 @@ import { Atom } from "effect/reactivity";
 import { useSyncExternalStore } from "react";
 import { View } from "react-native";
 
-import { FACE_GAP, FACE_SIZE, type Look, OFF_LOOK, ON_LOOK } from "./assistantLook.logic";
+import {
+  FACE_GAP,
+  FACE_SIZE,
+  type Look,
+  loadOrFallback,
+  OFF_LOOK,
+  ON_LOOK,
+} from "./assistantLook.logic";
 import type { AssistantLookStore } from "./assistantLookStore";
 
 export { type Look, rowProps, sentAsReply } from "./assistantLook.logic";
@@ -29,21 +36,22 @@ let wiring: Wiring | undefined;
 
 /**
  * Loaded on the first look, not on import: upstream's tests load ThreadFeed without expo-sqlite
- * or the connection catalog. Metro resolves the requires; where they fail (vitest), upstream's look.
+ * or the connection catalog. Metro resolves the requires; where a module is not found (vitest),
+ * upstream's look quietly; any other failure is logged as an error, then upstream's look.
  */
 function loadWiring(): Wiring {
   if (wiring !== undefined) return wiring;
-  try {
-    wiring = {
+  wiring = loadOrFallback<Wiring>(
+    () => ({
       store: (require("./assistantLookDeviceStore") as typeof import("./assistantLookDeviceStore"))
         .assistantLookDeviceStore,
       isAssistantThreadAtom: (require("./threadRolesAtom") as typeof import("./threadRolesAtom"))
         .isAssistantThreadAtom,
-    };
-  } catch (cause) {
-    console.warn("[fork assistant-look] could not load; showing upstream's look", { cause });
-    wiring = UPSTREAM_LOOK;
-  }
+    }),
+    UPSTREAM_LOOK,
+    (cause) =>
+      console.error("[fork assistant-look] could not load; showing upstream's look", { cause }),
+  );
   return wiring;
 }
 
