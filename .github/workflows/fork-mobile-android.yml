@@ -1,0 +1,327 @@
+name: Fork phone build (Android)
+# Fork only (#879): builds the fork's Android app (apps/mobile) as a release APK that installs next to
+# the stock T3 Code app: its own application id (com.t3tools.t3code.fork), its own name, over-the-air
+# updates off, signed with the fork's own key. Steps and limits: docs/fork/phone-build.md.
+#
+# A dispatch (the current tip of main only) builds, signs with the key in the Environment
+# fork-android-release and keeps the signed APK on the run; without the key it is refused, never signed
+# with a shared debug key. A pull
+# request that changes this workflow or its scripts builds the same way and signs with a key made for
+# that run only (sign_check), so the signing path is tested and nothing it makes can be installed as
+# the fork's app. The build job runs the package's code with no secrets; only the sign job sees the
+# key, and it runs no package code (only fork-android.py, Android's build tools and pinned actions).
+# The numbers and every check are in .github/scripts/fork-android.py; fork-android.test.py tests it
+# and this workflow's shape.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/fork-mobile-android.yml
+      - .github/scripts/fork-android.*
+
+# No token by default: every checkout is plain git over the public URL and the artifact actions use the
+# runner's own token. Only the build job (no secrets) reads, for its setup actions.
+permissions: {}
+
+# Dispatches run one at a time, so no two plan in the same minute (the same version code).
+concurrency:
+  group: fork-mobile-android-${{ github.event.pull_request.number || 'dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  outside_pr:
+    name: Outside pull request
+    if: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1
+
+  plan:
+    name: Plan
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      application_id: ${{ steps.plan.outputs.application_id }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      version_name_suffix: ${{ steps.plan.outputs.version_name_suffix }}
+      app_name: ${{ steps.plan.outputs.app_name }}
+    steps:
+      # The shared plain-git checkout (fork-contracts.test.py): the repository is public, so no token.
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          HISTORY: tip
+          SPARSE: "/.github/scripts/"
+        run: |
+          set -euo pipefail
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
+          git checkout -q --detach FETCH_HEAD
+
+      # main's tip is read now, not taken from the run: a re-run of an old dispatch is refused.
+      - name: Plan the build
+        id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BUILD_REF: ${{ github.ref }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          main_tip="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          python3 -I .github/scripts/fork-android.py plan --event "$EVENT" --ref "$BUILD_REF" --sha "$SHA" \
+            --main-tip "$main_tip" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Build the APK
+    needs: plan
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
+      # app.config.ts reads these at prebuild and again when Gradle bundles the app's config.
+      APP_VARIANT: production
+      T3CODE_MOBILE_UPDATES_ENABLED: "0"
+      EXPO_NO_GIT_STATUS: "1"
+      FORK_ANDROID_APPLICATION_ID: ${{ needs.plan.outputs.application_id }}
+      FORK_ANDROID_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+      FORK_ANDROID_VERSION_NAME_SUFFIX: ${{ needs.plan.outputs.version_name_suffix }}
+      FORK_ANDROID_APP_NAME: ${{ needs.plan.outputs.app_name }}
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ needs.plan.outputs.sha }}
+          HISTORY: tip
+          SPARSE: "/* !/.repos/"
+        run: |
+          set -euo pipefail
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
+          git checkout -q --detach FETCH_HEAD
+
+      # No node_modules cache: what this job builds is signed, so it installs from the lockfile.
+      - name: Setup dependencies
+        uses: ./.github/actions/fork-setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/mobile... --filter=@t3tools/scripts...
+          cache-node-modules: "false"
+
+      - name: Setup Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Generate the Android project
+        shell: bash
+        working-directory: apps/mobile
+        run: vp exec expo prebuild --clean --platform android --no-install
+
+      - name: Name the app and check the generated manifest has updates off
+        shell: bash
+        run: python3 -I .github/scripts/fork-android.py prepare --android-dir apps/mobile/android --app-name "$FORK_ANDROID_APP_NAME"
+
+      - name: Build the release APK (unsigned)
+        shell: bash
+        working-directory: apps/mobile/android
+        run: ./gradlew --no-daemon --init-script "$GITHUB_WORKSPACE/.github/scripts/fork-android.init.gradle" :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+
+      - name: Check the APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          tools="$(python3 -I .github/scripts/fork-android.py build-tools)"
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$RUNNER_TEMP/manifest.txt"
+          python3 -I .github/scripts/fork-android.py verify-apk --badging "$RUNNER_TEMP/badging.txt" \
+            --xmltree "$RUNNER_TEMP/manifest.txt" \
+            --application-id "$FORK_ANDROID_APPLICATION_ID" --version-code "$FORK_ANDROID_VERSION_CODE" \
+            --version-name-suffix="$FORK_ANDROID_VERSION_NAME_SUFFIX" --label "$FORK_ANDROID_APP_NAME"
+
+      - name: Keep the unsigned APK for signing
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-android-unsigned
+          path: apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  sign:
+    name: Sign with the fork's key
+    needs: [plan, build]
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Its secrets reach only runs on main (the Environment's branch rule, docs/fork/phone-build.md).
+    environment: fork-android-release
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ needs.plan.outputs.sha }}
+          HISTORY: tip
+          SPARSE: "/.github/scripts/"
+        run: |
+          set -euo pipefail
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Download the unsigned APK
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-android-unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Sign and verify
+        shell: bash
+        env:
+          FORK_ANDROID_KEYSTORE_BASE64: ${{ secrets.FORK_ANDROID_KEYSTORE_BASE64 }}
+          FORK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FORK_ANDROID_KEYSTORE_PASSWORD }}
+          CERT_SHA256: ${{ vars.FORK_ANDROID_CERT_SHA256 }}
+          APPLICATION_ID: ${{ needs.plan.outputs.application_id }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+          VERSION_NAME_SUFFIX: ${{ needs.plan.outputs.version_name_suffix }}
+          APP_NAME: ${{ needs.plan.outputs.app_name }}
+        run: |
+          set -euo pipefail
+          for name in FORK_ANDROID_KEYSTORE_BASE64 FORK_ANDROID_KEYSTORE_PASSWORD CERT_SHA256; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::$name is not set in the Environment fork-android-release: nothing is signed (docs/fork/phone-build.md)."
+              exit 1
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/signed"
+          out="$RUNNER_TEMP/signed/t3code-fork-$VERSION_CODE.apk"
+          tools="$(python3 -I .github/scripts/fork-android.py build-tools)"
+          python3 -I .github/scripts/fork-android.py sign --build-tools "$tools" \
+            --unsigned "$RUNNER_TEMP/unsigned/app-release-unsigned.apk" --out "$out" \
+            --keystore-base64-env FORK_ANDROID_KEYSTORE_BASE64 --pass-env FORK_ANDROID_KEYSTORE_PASSWORD \
+            --alias t3-fork --expected-sha256 "$CERT_SHA256" \
+            --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
+            --version-name-suffix="$VERSION_NAME_SUFFIX" --label "$APP_NAME"
+          (cd "$RUNNER_TEMP/signed" && sha256sum "t3code-fork-$VERSION_CODE.apk" > "t3code-fork-$VERSION_CODE.apk.sha256")
+          {
+            echo "### Fork phone build $VERSION_CODE"
+            echo "\`$APPLICATION_ID\`, signed by certificate \`$CERT_SHA256\`; SHA-256 \`$(cut -d' ' -f1 "$out.sha256")\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the signed APK on the run
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: t3code-fork-android-${{ needs.plan.outputs.version_code }}
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 30
+
+  sign_check:
+    name: Check signing (a key for this run only)
+    needs: [plan, build]
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ needs.plan.outputs.sha }}
+          HISTORY: tip
+          SPARSE: "/.github/scripts/"
+        run: |
+          set -euo pipefail
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Download the unsigned APK
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-android-unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      # The same sign command as the sign job, with a key made here and thrown away with the runner;
+      # the signed APK is not kept.
+      - name: Sign and verify with a key for this run
+        shell: bash
+        env:
+          APPLICATION_ID: ${{ needs.plan.outputs.application_id }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+          VERSION_NAME_SUFFIX: ${{ needs.plan.outputs.version_name_suffix }}
+          APP_NAME: ${{ needs.plan.outputs.app_name }}
+        run: |
+          set -euo pipefail
+          CHECK_KEY_PASSWORD="$(openssl rand -hex 24)"
+          export CHECK_KEY_PASSWORD
+          echo "::add-mask::$CHECK_KEY_PASSWORD"
+          key="$RUNNER_TEMP/check.p12"
+          keytool -genkeypair -keystore "$key" -storetype PKCS12 -storepass:env CHECK_KEY_PASSWORD \
+            -alias t3-fork -keyalg RSA -keysize 4096 -validity 2 -dname "CN=fork sign check" -noprompt
+          expected="$(python3 -I .github/scripts/fork-android.py cert-sha256 --keystore "$key" --alias t3-fork --pass-env CHECK_KEY_PASSWORD)"
+          tools="$(python3 -I .github/scripts/fork-android.py build-tools)"
+          python3 -I .github/scripts/fork-android.py sign --build-tools "$tools" \
+            --unsigned "$RUNNER_TEMP/unsigned/app-release-unsigned.apk" --out "$RUNNER_TEMP/check-signed.apk" \
+            --keystore "$key" --pass-env CHECK_KEY_PASSWORD \
+            --alias t3-fork --expected-sha256 "$expected" \
+            --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
+            --version-name-suffix="$VERSION_NAME_SUFFIX" --label "$APP_NAME"

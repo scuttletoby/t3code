@@ -1,0 +1,30 @@
+// Fork only (#879): the fork's phone build, as a Gradle init script so no upstream file changes.
+// fork-mobile-android.yml passes it to `gradlew :app:assembleRelease --init-script <this>` in the
+// project `expo prebuild` generated. It gives the app module the fork's application id (so it installs
+// next to the stock app), the build's version code and a version name suffix, and builds the release
+// unsigned: the template signs release builds with the shared debug key, and the fork signs with its
+// own key in a job of its own (fork-android.py sign). Without its three settings it refuses to build.
+
+def forkSetting = { String name ->
+    def value = System.getenv(name)
+    if (value == null || value.trim().isEmpty()) {
+        throw new GradleException("fork-android.init.gradle: ${name} is not set")
+    }
+    value.trim()
+}
+def forkApplicationId = forkSetting('FORK_ANDROID_APPLICATION_ID')
+def forkVersionCode = Integer.parseInt(forkSetting('FORK_ANDROID_VERSION_CODE'))
+def forkVersionNameSuffix = forkSetting('FORK_ANDROID_VERSION_NAME_SUFFIX')
+
+gradle.allprojects { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        project.androidComponents.finalizeDsl { android ->
+            android.defaultConfig.applicationId = forkApplicationId
+            android.defaultConfig.versionCode = forkVersionCode
+            android.defaultConfig.versionNameSuffix = forkVersionNameSuffix
+            android.buildTypes.getByName('release').signingConfig = null
+            project.logger.lifecycle("fork-android: ${project.path} builds ${forkApplicationId} " +
+                "${forkVersionCode}${forkVersionNameSuffix}, release unsigned")
+        }
+    }
+}
