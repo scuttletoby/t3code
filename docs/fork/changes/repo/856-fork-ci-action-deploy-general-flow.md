@@ -1,0 +1,5 @@
+- Change: fork-ci action **deploy**: the general deploy flow (build, migrate, install, smoke test, tag) from a project's adapter commands; a failed migrate, install or smoke test always rolls back, a run killed half-way is rolled back by the next run (or `recover`) first, after it stops whatever that run's step left running (its session, and any process with the step's id), and a failed rollback blocks new deploys until it passes.
+- Why: deploy and release with rollback was written for one project only; any project now gives just its adapters.
+- Setting: none
+- Default: when a project adds it
+- PR: [#856](https://github.com/scuttletoby/t3code/issues/856)
