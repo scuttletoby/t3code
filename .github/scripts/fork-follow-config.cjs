@@ -76,15 +76,19 @@ function check(text) {
   return { lines };
 }
 
-let text = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => (text += chunk));
-process.stdin.on("end", () => {
-  const result = check(text);
-  if (result.problem) {
-    process.stderr.write(`${result.problem}\n`);
-    process.exitCode = 1;
-    return;
-  }
-  for (const line of result.lines) process.stdout.write(`${line}\n`);
-});
+module.exports = { check };
+
+if (require.main === module) {
+  let text = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => (text += chunk));
+  process.stdin.on("end", () => {
+    const result = check(text);
+    if (result.problem) {
+      process.stderr.write(`${result.problem}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    for (const line of result.lines) process.stdout.write(`${line}\n`);
+  });
+}
