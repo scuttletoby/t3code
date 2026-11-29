@@ -1622,6 +1622,7 @@ class FindingsAndRoundsBare(FindingsAndRounds):
 # --- the fork's own config: .github/fork-pr-queue.json in enforce (#82, #99, #100; no override author, #78) ---------
 FORK_ROOT = os.path.join(HERE, '..', '..', '..')
 FORK_CONFIG_PATH = '.github/fork-pr-queue.json'
+OWNER_LOGIN = 'scuttletoby'   # the repo owner: the fork's override author (#1287)
 with open(os.path.join(FORK_ROOT, FORK_CONFIG_PATH), encoding='utf-8') as _f:
     FORK_RAW = json.load(_f)
 
@@ -1664,14 +1665,24 @@ class ForkConfigRules(unittest.TestCase):
     def said(self, name, sha, *lines):
         return FindingsAndRounds.said(self, name, sha, *lines)
 
-    def override(self, sha):   # from the owner's login, which agents post from too (#78)
-        return self.p.post(f"{FORK_RAW['override']['prefix']} {sha}: read it myself")
+    def override(self, sha, login='owner', what='read it myself'):   # an owner-association login that is not listed
+        return self.p.post(f"{FORK_RAW['override']['prefix']} {sha}: {what}", login=login)
 
     def test_it_is_in_enforce(self):
         self.assertEqual(FORK_RAW['review']['mode'], 'enforce')
-        # #78: no person posts from a login of their own yet. Written out, empty: releases ci/v20 and older do not know
-        # the key and refuse the config (fail closed), where they would judge no finding and no round (fail open).
-        self.assertEqual(FORK_RAW['review']['override_authors'], [])
+        # #1287: the repo owner's login decides an override. Labels and lens comments come from it already (#78: agents
+        # post as it), so listing it adds no trust; it lets the gate take the policy's own override step.
+        self.assertEqual(FORK_RAW['review']['override_authors'], [OWNER_LOGIN])
+
+    def fixed(self, base, *changed):
+        """(read, head): a head that changes `changed` on the base, and a fix commit on it that changes them again."""
+        tree = {FORK_CONFIG_PATH: json.dumps(FORK_RAW, indent=2) + '\n', **fork_prompts(), **self.FILES}
+        read = self.w.commit({**tree, **{p: lines(30, ['x'], 3) for p in changed}}, [base])
+        return read, self.w.commit({**tree, **{p: lines(30, ['y'], 3) for p in changed}}, [read])
+
+    def by(self, name, sha, reviewer, *found):
+        return self.p.post(f'{LENS}: {name} · reviewer: {reviewer} · read at: {sha}\n'
+                           + '\n'.join(found or ('blocker: none', 'major: none')))
 
     def test_a_workflow_or_gate_change_needs_the_extra_review(self):   # #82
         for changed in ('.github/workflows/ci.yml', 'fork-ci/actions/x.py', 'docs/fork/gate-trust.md'):
@@ -1718,18 +1729,76 @@ class ForkConfigRules(unittest.TestCase):
         self.assertEqual(code, 1, out)   # the gate lenses alone never read app code
         self.assertIn('required lens without a read: code', out)
 
-    def test_an_app_change_that_adds_a_seam_needs_the_gate_lenses_and_the_code_lens(self):   # #968 item 1
-        base, head = self.pair('apps/server/src/x.ts', '.github/fork-seams.json')
-        code, out = self.check(base, head, [self.said('code', head)])
-        self.assertEqual(code, 1, out)   # the seam guard's list is a gate setting: one code lens is not enough
-        self.assertIn('required lens without a read: merge-path, state', out)
-        code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
-        self.assertEqual(code, 1, out)   # the gate lenses alone never read app code
+    # --- the merge dry run's holds (#1287), as fixtures: a seam-list change takes the code lens (the review policy) ---
+    def test_a_seam_list_only_change_needs_the_code_lens(self):   # #1304, #1253
+        base, head = self.pair('.github/fork-seams.json')
+        code, out = self.check(base, head, [self.override(head, OWNER_LOGIN, 'a one-line list change')])   # #1304
+        self.assertEqual(code, 1, out)   # an override covers a lens's read; it is no lens
         self.assertIn('required lens without a read: code', out)
+        self.assertIn('the path rules decide: normal, lenses code (', out)
+        two = [self.by('merge-path', head, 'one'), self.by('merge-path', head, 'two (second lens)')]   # #1253
+        code, out = self.check(base, head, two)
+        self.assertEqual(code, 1, out)   # another lens than the rule names, however many reviewers read it
+        self.assertIn('required lens without a read: code', out)
+        code, out = self.check(base, head, [self.said('code', head)])
+        self.assertEqual(code, 0, out)
+
+    def test_an_app_change_with_seam_lines_needs_the_code_lens(self):   # #1296
+        base, head = self.pair('apps/server/src/x.ts', '.github/fork-seams.json')
+        code, out = self.check(base, head, [self.by('code', head, 'one'), self.by('security', head, 'two')])
+        self.assertEqual(code, 0, out)   # the author's extra lens (security) is read too, never required
+        self.assertIn('the path rules decide: normal, lenses code (', out)
+        code, out = self.check(base, head, [self.by('security', head, 'two')])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: code', out)
+
+    def test_a_code_read_and_an_override_after_the_fix_pass_seam_lines(self):   # #1252
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts', '.github/fork-seams.json')
+        code, out = self.check(base, head, [self.said('code', read)])
+        self.assertEqual(code, 1, out)   # the fix is unread
+        code, out = self.check(base, head, [self.said('code', read),
+                                            self.override(head, OWNER_LOGIN, 'read the fix commit in full')])
+        self.assertEqual(code, 0, out)
+
+    def test_seam_lines_with_a_gate_file_still_need_both_gate_lenses(self):   # not weaker (#82)
+        base, head = self.pair('fork-ci/actions/x.py', '.github/fork-seams.json')
+        code, out = self.check(base, head, [self.by('merge-path', head, 'one'), self.by('merge-path', head, 'two'),
+                                            self.said('code', head)])
+        self.assertEqual(code, 1, out)   # two reports of one lens are one lens
+        self.assertIn('required lens without a read: state', out)
+        code, out = self.check(base, head, [self.said('code', head)])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: merge-path, state', out)
         code, out = self.check(base, head, [self.said(x, head) for x in ('merge-path', 'state', 'code')])
         self.assertEqual(code, 0, out)
 
-    def test_a_blocker_or_major_fails_and_the_owners_login_does_not_clear_it(self):   # #99, #78
+    def test_the_owners_override_after_a_last_round_fix_clears_its_major(self):   # #1287, #99
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts')
+        major = [self.said('code', read), self.said('code r2', head, 'major: two writers race')]   # round 2 of 2
+        code, out = self.check(base, head, major)
+        self.assertEqual(code, 1, out)
+        self.assertIn('this is round 2 of 2: no more rounds; a person decides', out)
+        self.assertIn(f'by {OWNER_LOGIN}, newer than every lens comment', out)
+        code, out = self.check(base, head, major + [self.override(head, OWNER_LOGIN, 'read the round 2 fix')])
+        self.assertEqual(code, 0, out)
+
+    def test_an_override_clears_nothing_when_it_is_older_for_another_head_or_by_another_login(self):
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts')
+        first = self.said('code', read)
+        before = self.override(head, OWNER_LOGIN)
+        major = self.said('code r2', head, 'major: two writers race')
+        for case, posts in (('older than the report', [first, before, major]),
+                            ('for the read head, not this one', [first, major, self.override(read, OWNER_LOGIN)]),
+                            ('by a login that is not listed', [first, major, self.override(head)])):
+            with self.subTest(case):
+                code, out = self.check(base, head, posts)
+                self.assertEqual(code, 1, out)
+                self.assertIn('lens code reported a major that no later round cleared', out)
+
+    def test_a_blocker_or_major_fails_and_an_unlisted_login_does_not_clear_it(self):   # #99, #78
         base, head = self.pair()
         self.assertEqual(self.check(base, head, [self.said('code', head)])[0], 0)
         for line in ('major: two writers race', 'blocker: data lost on restart'):
@@ -1755,9 +1824,11 @@ class ForkConfigRules(unittest.TestCase):
         code, out = self.check(base, head, three)
         self.assertEqual(code, 1, out)
         self.assertIn('review round 3 is past the cap of 2 rounds (issue #100)', out)
-        code, out = self.check(base, head, three + [self.override(head)])   # no override author: no person decides
+        code, out = self.check(base, head, three + [self.override(head)])   # a login that is not listed
         self.assertEqual(code, 1, out)
-        self.assertIn('no one is listed in review.override_authors yet, so no override is accepted', out)
+        self.assertIn(f'by {OWNER_LOGIN}, newer than every lens comment', out)
+        code, out = self.check(base, head, three + [self.override(head, OWNER_LOGIN)])   # the owner decides
+        self.assertEqual(code, 0, out)
 
     def test_shadow_only_reports_what_enforce_refuses(self):   # the rollback: the same config in shadow
         base, head = self.pair('.github/workflows/ci.yml', mode='shadow')

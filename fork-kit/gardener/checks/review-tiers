@@ -498,7 +498,7 @@ def verdict_rules(f, lenses, rules, config_path):
     if not f['pathsComplete']:   # the paths past the first page may ask for more: the heaviest count
         weight, need = 'critical', max(need, rules.min_lenses.critical)
     have = set(lenses)
-    missing = [name for name in j.lenses if lens.lens_key(name) not in have]
+    missing = review_judge.unread_lenses(j.lenses, have)   # the gate's own count: each named lens, once
     out = [f'lens {some(missing)}'] if missing else []
     if len(have) < need:
         out.append(f'{need} lens(es), found {len(have)}')

@@ -126,6 +126,17 @@ def parse_name_status(text):
     return out
 
 
+def unread_lenses(required, read_keys):
+    """The required lens names (as written, in order, each lens once) that no read names: the gate's lens count
+    (head_check.verdict), which the gardener's review-tiers check imports, never copies. read_keys are lens keys
+    (lens.Review.lens_reads). Each required lens needs a read of its own name: two reads of one lens, by two
+    reviewers or in two rounds, are one lens, never a second one the rules name (issue #1287)."""
+    have, out = set(read_keys), {}
+    for name in required:
+        out.setdefault(lens.lens_key(name), name)
+    return [name for key, name in out.items() if key not in have]
+
+
 def protected_paths(review, config_path):
     """The exact paths that always count as critical: the config file and every lens prompt file. The config path is
     written as git names a changed file (one leading ./ aside): git also reads `././x` or `a//b`, but no changed path is

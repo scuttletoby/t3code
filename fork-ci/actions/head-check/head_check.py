@@ -213,7 +213,7 @@ def verdict(pr, review, checkout, required=None, pass_drafts=False, rules_name_l
         return True, 'a draft: checked again when it is marked ready for review', []
     reads = review.lens_reads(pr)
     reviewed, read, why = review.reviewed_head(pr)
-    missing = [name for key, name in required.items() if key not in reads]
+    missing = review_judge.unread_lenses(required.values(), reads)
     # comments that look like a lens report but carry no lens marker and hold no open finding: no report, so they pass;
     # named in a WARN row, never silent. Those that hold an open finding block: NO_HEADER entries of reads (held).
     notes = [(f'{lens.NOT_LENS} ({where})', WARN, why) for where, why in review.not_lens_reports(pr)]

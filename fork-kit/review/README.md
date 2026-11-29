@@ -60,8 +60,8 @@ pull request is held and the held line names the file to pass.
   request's worktree.
 - It judges with the gate's own code: `head_check.decide` in bare mode on the base tip and the head, fetched by sha.
   In `enforce` the path rules name the lenses of the head's weight, and every one must have read this head (or an
-  override must vouch for it). A critical change with one of its two lenses, or a seam-list-only change with only the
-  code lens, is held.
+  override must vouch for it). A critical change with one of its two lenses, or with one lens read twice (two
+  reviewers of merge-path are one lens, `review_judge.unread_lenses`), is held.
 - Fail closed: it merges only after a pass. It holds (exit 1, and says why) when:
   - a required lens has not read the head, or a finding or round is open;
   - the config at the base tip is missing, has no `review` block or is refused;
