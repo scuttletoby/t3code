@@ -3,8 +3,10 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   parseHeadCheckRuns,
-  parseWorkflowRun,
+  parseLatestJobs,
+  parseWorkflowRuns,
   planHeadCheckReruns,
+  workflowRunsToRead,
   type HeadCheckRun,
   type WorkflowRunRead,
 } from "./lensArmRerun.ts";
@@ -73,23 +75,39 @@ const workflowRuns = (
     reads.map(([id, workflow, jobs, status = "completed"]) => [id, { workflow, status, jobs }]),
   );
 
-describe("a workflow run of the head check's runs", () => {
-  it("reads its workflow, status and latest jobs; another shape or a part page is none", () => {
+describe("the workflow runs on a head", () => {
+  it("reads each one's id, workflow, status and attempt from one list; another shape or a part page is none", () => {
     assert.deepStrictEqual(
-      parseWorkflowRun(
-        { id: 1, workflow_id: 100, status: "in_progress" },
-        { total_count: 2, jobs: [{ id: 11 }, { id: 12 }] },
-      ),
-      { workflow: 100, status: "in_progress", jobs: [11, 12] },
+      parseWorkflowRuns({
+        total_count: 2,
+        workflow_runs: [
+          { id: 1, workflow_id: 100, status: "completed", run_attempt: 2 },
+          { id: 2, workflow_id: 100, status: "pending" },
+        ],
+      }),
+      [
+        { id: 1, workflow: 100, status: "completed", attempt: 2 },
+        { id: 2, workflow: 100, status: "pending", attempt: null },
+      ],
     );
-    assert.isNull(parseWorkflowRun({ message: "Not Found" }, { total_count: 0, jobs: [] }));
-    assert.isNull(parseWorkflowRun({ workflow_id: 100, status: "completed" }, { jobs: "x" }));
+    assert.deepStrictEqual(parseWorkflowRuns({ total_count: 0, workflow_runs: [] }), []);
+    assert.isNull(parseWorkflowRuns({ message: "Not Found" }));
+    assert.isNull(parseWorkflowRuns({ workflow_runs: [{ id: 1, status: "completed" }] }));
     assert.isNull(
-      parseWorkflowRun(
-        { workflow_id: 100, status: "completed" },
-        { total_count: 101, jobs: [{ id: 11 }] },
-      ),
+      parseWorkflowRuns({
+        total_count: 101,
+        workflow_runs: [{ id: 1, workflow_id: 100, status: "completed" }],
+      }),
     );
+  });
+
+  it("reads a workflow run's latest jobs; another shape or a part page is none", () => {
+    assert.deepStrictEqual(
+      parseLatestJobs({ total_count: 2, jobs: [{ id: 11 }, { id: 12 }] }),
+      [11, 12],
+    );
+    assert.isNull(parseLatestJobs({ jobs: "x" }));
+    assert.isNull(parseLatestJobs({ total_count: 101, jobs: [{ id: 11 }] }));
   });
 });
 
@@ -215,5 +233,70 @@ describe("which runs are re-run", () => {
       plan.blocked.map((run) => run.job),
       [11],
     );
+  });
+
+  it("a newer run of a red run's workflow with no run of the check yet: the older one is left, named", () => {
+    const plan = planHeadCheckReruns(
+      runsOf(actions(11, 1, "completed", "failure")),
+      workflowRuns([1, 100, [11]], [2, 100, [], "pending"]),
+    );
+    assert.deepStrictEqual(plan.rerun, []);
+    assert.deepStrictEqual(
+      plan.unseen.map(({ workflowRun, status, older }) => [workflowRun, status, older.id]),
+      [[2, "pending", 11]],
+    );
+  });
+
+  it("a newer run that ended with no run of the check: it never judges the head, the older red one is re-run", () => {
+    // Cancelled while queued, or a startup failure; one whose check runs T3 has not read (late) still counts.
+    const runs = runsOf(actions(11, 1, "completed", "failure"));
+    const ended = workflowRuns([1, 100, [11]], [2, 100, []]);
+    const plan = planHeadCheckReruns(runs, ended);
+    assert.deepStrictEqual(
+      plan.rerun.map((run) => run.job),
+      [11],
+    );
+    assert.deepStrictEqual(plan.unseen, []);
+    assert.deepStrictEqual(workflowRunsToRead(runs, ended), [1]);
+    const late = new Map([...ended, [2, { ...ended.get(2)!, late: true }]]);
+    assert.deepStrictEqual(planHeadCheckReruns(runs, late).rerun, []);
+  });
+
+  it("a newer run of a workflow with nothing red in it, or of another workflow: no note", () => {
+    const plan = planHeadCheckReruns(
+      runsOf(actions(11, 1, "completed", "success"), actions(21, 2, "completed", "failure")),
+      workflowRuns([1, 100, [11]], [2, 200, [21]], [3, 100, [], "queued"], [4, 300, []]),
+    );
+    assert.deepStrictEqual(plan.unseen, []);
+    assert.deepStrictEqual(
+      plan.rerun.map((run) => run.job),
+      [21],
+    );
+  });
+
+  it("latest jobs are read only for each workflow's newest run, completed, with a red run", () => {
+    const runs = runsOf(
+      actions(11, 1, "completed", "failure"),
+      actions(21, 2, "completed", "failure"),
+      actions(31, 3, "completed", "success"),
+      actions(41, 4, "completed", "failure"),
+      actions(51, 5, "completed", "failure"),
+    );
+    assert.deepStrictEqual(
+      workflowRunsToRead(
+        runs,
+        // 1 and 2 are one workflow; 3 passed; 4 still runs; 5 is newer than a run of 600 not yet reporting.
+        workflowRuns(
+          [1, 100, []],
+          [2, 100, []],
+          [3, 300, []],
+          [4, 400, [], "in_progress"],
+          [5, 600, []],
+          [6, 600, [], "queued"],
+        ),
+      ),
+      [2],
+    );
+    assert.deepStrictEqual(workflowRunsToRead(runsOf(), new Map()), []);
   });
 });
