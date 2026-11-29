@@ -36,6 +36,7 @@ import * as LensChildren from "./lensStartChildren.ts";
 import {
   delegateInputOf,
   LensReadError,
+  afterCiReport,
   lensStartNamespace,
   runLensStart,
   type CheckoutState,
@@ -101,6 +102,9 @@ const encodeCommentBody = (value: { readonly body: string }) =>
       () => new LensReadError({ message: "the report could not be written as JSON" }),
     ),
   );
+/** The most waits lens_start remembers telling the owner of; the oldest go first. */
+const MAX_TOLD_OWNER = 500;
+
 /** How long the after-CI start waits for the thread's run (the wake starts it): 20 tries, 2 s apart. */
 const PARENT_RUN_TRIES = 20;
 
@@ -197,6 +201,21 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
   const children = yield* LensChildren.make(config.stateDir);
+  /**
+   * The waits the owner was told of (lens_start's `tellOwnerOnce`), the newest kept. Held in memory: after a restart
+   * the owner hears of a wait that still holds once more.
+   */
+  const toldOwner = new Set<string>();
+  const tellOwnerOnce = (key: string) =>
+    Effect.sync(() => {
+      if (toldOwner.has(key)) return false;
+      toldOwner.add(key);
+      if (toldOwner.size > MAX_TOLD_OWNER) {
+        const oldest = toldOwner.values().next().value;
+        if (oldest !== undefined) toldOwner.delete(oldest);
+      }
+      return true;
+    });
 
   const run = (cwd: string, command: string, args: ReadonlyArray<string>, stdin?: string) =>
     runner
@@ -501,6 +520,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       children,
       childRunning,
       start: args.start,
+      tellOwnerOnce,
       ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
       parentThreadId: args.threadId,
       now: Clock.currentTimeMillis.pipe(
@@ -595,8 +615,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           start: startForWait(wait),
         });
         const result = yield* runLensStart(world, { pr: wait.spec.number, head: wait.spec.head });
-        if (result.refused.length === 0) return null;
-        return `lens_start for #${wait.spec.number} at ${wait.spec.head.slice(0, 7)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${result.refused.join("; ")}`;
+        return afterCiReport(wait.spec.number, wait.spec.head, result);
       },
       Effect.catchCause((cause) =>
         Effect.succeed(
