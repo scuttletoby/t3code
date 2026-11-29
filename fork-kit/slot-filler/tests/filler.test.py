@@ -2463,6 +2463,124 @@ class AnyMachine(Base):
         self.assertEqual(len([l for l in self.log_lines() if 'stopped asking for w1 on north' in l]), 1)
         self.assertFalse(any('fix or remove the queue item' in l for l in self.log_lines()))
 
+    def stop_w1(self, made_task=False, minutes=1):
+        """w1's first try on north is lost (made_task: it made the task and only the answer was lost), then its
+        retry is refused bad_request: the marker is `stopped`."""
+        self.item('w1', machines=['north'])
+        if made_task:
+            self.w.api.crash_after_start = True
+            with self.assertRaises(Crash):
+                self.run_filler()
+        else:
+            self.lose_post_once()
+            self.run_filler()
+        self.w.api.refuse_next = [('bad_request', 'task: Expected a string')]
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=minutes)
+        self.run_filler()
+        with open(os.path.join(self.state, 'inflight', 'w1.json')) as f:
+            self.assertEqual(json.load(f)['stopped']['code'], 'bad_request')
+        return os.path.join(self.state, 'inflight', 'w1.json')
+
+    def test_a_stopped_marker_holds_no_slot(self):
+        # The code lens's repro: north takes 1, w1's first POST is lost, its retry is refused (stopped), and T3 has
+        # no task for it. The server has answered, so a task the first try made would show in T3 as a live child.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.stop_w1()
+        self.item('w2', machines=['north'])
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2'])
+        self.assertEqual(self.inflight(), ['w1.json'])           # still kept for a person, never asked again
+        self.assertFalse(any('north full' in l for l in self.log_lines()))
+
+    def test_a_stopped_marker_whose_task_shows_in_t3_is_counted_once(self):
+        # The first try made the task (its answer was lost): T3 counts it as a live child on north, the marker not.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=2, maxWriters=2)
+        self.stop_w1(made_task=True)
+        self.item('w2', machines=['north'], mtime=1000)
+        self.item('w3', machines=['north'], mtime=1001)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2'])
+        self.assertTrue(any('waiting w3: no machine has room (north full (2/2 agents))' in l
+                            for l in self.log_lines()), self.log_lines())
+
+    def test_status_shows_a_stopped_marker_with_its_reason_and_file(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        mk = self.stop_w1()
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        text = out.getvalue()
+        self.assertIn('in flight: none', text)
+        self.assertIn(f'stopped: w1 on north: its retry was refused bad_request: task: Expected a string; check '
+                      f'north\'s children, then delete {mk}', text)
+
+    def test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        for m in (2, 3, 4):                                       # north idle: its one slot is free
+            self.w.now = lambda m=m: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        text = self.w.api.notified[0][2]
+        self.assertIn('slots idle: north 1/1 agents', text)
+        self.assertIn(f'stopped (a person looks): w1 on north, retry refused bad_request; delete {mk}', text)
+        lines = lambda: [l for l in self.log_lines() if 'stopped asking for w1 on north' in l]
+        self.assertEqual(len(lines()), 1)
+        for m in (60, 600):                                       # the same day: no new line
+            self.w.now = lambda m=m: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(lines()), 1)
+        self.w.now = lambda: NOW + datetime.timedelta(days=1, minutes=1)
+        self.run_filler()
+        self.assertEqual(len(lines()), 2)                         # once a day while it stays
+        self.assertIn('still stopped since 2026-11-21T12:01:00Z', lines()[-1])
+
+    def test_stopped_marker_state(self):
+        # A marker written before `stopped` existed (an unclear start) still holds its slot; one deleted by hand
+        # starts the item again with the same request id, and a task the first try made is found, not doubled.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=2, maxWriters=2)   # room beside the first try's task
+        mk = self.stop_w1(made_task=True)
+        with open(mk) as f:
+            rid = json.load(f)['requestId']
+        os.remove(mk)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started('w1')['requestId'], rid)
+        self.assertEqual(self.inflight(), [])
+        # an old unclear marker (no `stopped`, or a `stopped` that is not a record) still holds its slot
+        for c in self.w.api.live:
+            c['status'], c['live'] = 'completed', False
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.w.api.refuse['env-north'] = ('orchestration_error', 'north did not answer at https://north:3773.')
+        for n, stopped in enumerate((None, True, 'bad_request')):
+            with self.subTest(stopped=stopped):
+                iid = f'o{n}'
+                self.item(iid, machines=['north'])
+                self.w.now = lambda n=n: NOW + datetime.timedelta(minutes=10 + 3 * n)
+                self.run_filler()
+                path = os.path.join(self.state, 'inflight', iid + '.json')
+                if stopped is not None:
+                    with open(path) as f:
+                        intent = json.load(f)
+                    intent['stopped'] = stopped
+                    with open(path, 'w') as f:
+                        json.dump(intent, f)
+                self.item('x' + iid, machines=['north'])
+                self.w.now = lambda n=n: NOW + datetime.timedelta(minutes=11 + 3 * n)
+                self.run_filler()
+                self.assertTrue(any(f'waiting x{iid}: no machine has room (north full (1/1 agents))' in l
+                                    for l in self.log_lines()), self.log_lines()[-5:])
+                os.remove(path)
+                os.remove(os.path.join(self.q, iid + '.json'))
+                os.remove(os.path.join(self.q, 'x' + iid + '.json'))
+
     def test_an_old_marker_without_its_prompt_is_checked_as_a_new_start(self):
         self.write('notes.md', 'notes\n')
         self.cfg['machines']['local']['maxAgents'] = 0
@@ -3107,6 +3225,26 @@ MUTATIONS = {
         "            if isinstance(intent.get('stopped'), dict):\n",
         '            if False:\n',
         'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
+    'a stopped marker holds no slot': (
+        "        for name in self.pinned(stopped=False).values():\n",
+        "        for name in self.pinned().values():\n",
+        'AnyMachine.test_a_stopped_marker_holds_no_slot'),
+    'status shows a stopped marker as stopped': (
+        "    inflight = sorted(f.pinned(stopped=False).items())\n",
+        "    inflight = sorted(f.pinned().items())\n",
+        'AnyMachine.test_status_shows_a_stopped_marker_with_its_reason_and_file'),
+    'the idle alarm names stopped markers': (
+        "                    + self.stopped_text())[:NOTIFY_MAX]\n",
+        ")[:NOTIFY_MAX]\n",
+        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+    'a stopped marker is logged again each day': (
+        "if daily and str(st.get('at') or '')[:10] != day else '')",
+        "if False else '')",
+        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+    'a stopped item is no work for an idle machine': (
+        "            if it['id'] in self.stopped:\n",
+        "            if False:\n",
+        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
     'every form of a home path is a path': (
         "((?:~|\\$HOME|\\$\\{HOME\\})(?:/[\\w.@+-]+)+|", "((?:~)(?:/[\\w.@+-]+){2,}|",
         'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
