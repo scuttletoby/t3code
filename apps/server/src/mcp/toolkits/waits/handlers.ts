@@ -9,6 +9,7 @@ import { assertTargetWithinLimits, type Caller, unavailable } from "../../thread
 import { lensArmCall } from "../../../fork/reviewRules/lensArmTool.ts";
 import { lensReportCall } from "../../../fork/reviewRules/lensReportTool.ts";
 import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
+import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
 import { callingThread as threadOfCaller } from "./callingThread.ts";
 import { playtestCall } from "./playtest.ts";
 import { listTasks } from "./taskList.ts";
@@ -95,6 +96,7 @@ const handlers = {
   playtest: McpToolAccess.actsAsCaller((input) => playtestCall(input)),
   lens_start: McpToolAccess.actsAsCaller((input) => lensStartCall(input)),
   lens_report: McpToolAccess.actsAsCaller((input) => lensReportCall(input)),
+  t3_thread_roles: McpToolAccess.reads(() => threadRolesCall()),
   lens_arm: McpToolAccess.actsAsCaller((input) => lensArmCall(input)),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 

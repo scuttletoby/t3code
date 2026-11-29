@@ -31,6 +31,9 @@ import {
   LensReportToolInput,
   LensReportToolResult,
 } from "../../../fork/reviewRules/lensReportTool.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
 import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
@@ -173,6 +176,30 @@ const LensReportTool = Tool.make("lens_report", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (assistant, issue 879): the role pointers, so the assistant finds each orchestrator. In the
+// threads group and the narrow read group (fork/mcpProfile.ts), so the assistant keeps it.
+const ThreadRolesTool = Tool.make("t3_thread_roles", {
+  description:
+    "List the threads that hold a role on this server: the assistant and each project's orchestrator. A row with a problem holds no role now.",
+  // No `parameters`: Tool.EmptyParams serializes to `type: "object"`; an empty Schema.Struct({})
+  // does not, and clients then reject the whole server (worktree/tools.ts).
+  success: ThreadRolesToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ProjectService.ProjectService,
+    ServerSettings.ServerSettingsService,
+  ],
+})
+  .annotate(Tool.Title, "List role threads")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (review rules T5, issue 888): arm a PR head only if the gate would pass it; T3 posts its override once and
 // pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
 const LensArmTool = Tool.make("lens_arm", {
@@ -201,5 +228,6 @@ export const WaitsToolkit = Toolkit.make(
   PlaytestTool,
   LensStartTool,
   LensReportTool,
+  ThreadRolesTool,
   LensArmTool,
 );
