@@ -428,15 +428,23 @@ wrong call, not a checkout, or the capacity check could not answer (any exit but
 no --kind gives) when nothing had failed; 3: the capacity check said NOT OK and nothing had failed (fmt, lint and
 the fork checks ran, no test did: run it again later).
 --push: the step before every push (docs/fork/agent-rules.md), the cheap checks CI would otherwise fail: it fetches
-REF first when it is a remote branch (origin/main), then checks the committed changes only (what the push sends):
-vp fmt --check (it writes nothing), vp lint and the fork checks; no tests. Exit 1: CI would be red, do not push."""
+REF first when it is a remote branch (origin/main; a failed fetch fails), then checks the committed changes only
+(what the push sends): vp fmt --check (it writes nothing), vp lint and the fork checks; no tests. A checked file with
+uncommitted changes fails (fmt and lint read the working tree). For a stacked pull request, --base its base branch.
+Exit 1: CI would be red, do not push."""
 
 # The fork checks fork-checks.yml runs on every pull request (37 of 40 "Fork checks" reds were one of these): every
 # step of REF's workflow whose run: line is `node .github/scripts/fork-NAME[-check].cjs WORDS` (the workflow is the
 # one list; `node --test` is not such a line), named NAME. Each runs from REF's script with the words of its step:
 # "$NAME" words come from CI's names for the default branch, the base and the head, or from the workflow's own env
-# lines (UPSTREAM_FILES).
-FORK_CHECK_STEP = re.compile(r'^\s+run: node \.github/scripts/(fork-([\w.-]+?)(?:-check)?\.cjs)((?: .*)?)$', re.M)
+# lines (UPSTREAM_FILES). Fails closed: any other line naming such a script (a `run: |` block, a quoted run:, a
+# second command on the line) means the checks cannot run as CI does, so none is skipped unseen.
+# Limits: env lines are read across the whole file, first one wins (no step sets a name another step sets
+# differently today); a step's if: is not read (a step CI skips would still run here: a false red, never a false
+# green).
+FORK_CHECK_STEP = re.compile(r'^\s+(?:- )?run: node \.github/scripts/(fork-([\w.-]+?)(?:-check)?\.cjs)((?: .*)?)$')
+FORK_CHECK_SCRIPT = re.compile(r'\.github/scripts/fork-[\w.-]+\.cjs')
+SHELL_SYNTAX = re.compile(r'[;&|<>`()]|[$][(]')
 FORK_CHECKS_WORKFLOW = '.github/workflows/fork-checks.yml'
 FORK_SCRIPTS = '.github/scripts/'
 LOCAL_REQUIRE = re.compile(r'require\(\s*["\']\./([^"\']+)["\']\s*\)')
@@ -457,8 +465,16 @@ def fork_check_commands(top, ref, values, tmp):
     env = dict(values)
     for m in re.finditer(r'^\s+([A-Z_]+): (?![$][{])(.+?)\s*$', wf, re.M):
         env.setdefault(m[1], m[2])
-    cmds = []
-    steps = FORK_CHECK_STEP.findall(wf)
+    cmds, steps = [], []
+    for n, line in enumerate(wf.splitlines(), 1):
+        named = [m for m in FORK_CHECK_SCRIPT.findall(line) if not m.endswith('.test.cjs')]
+        if not named or line.lstrip().startswith('#'):
+            continue
+        m = FORK_CHECK_STEP.match(line)
+        if not m or len(named) > 1 or SHELL_SYNTAX.search(m[3]):
+            return None, (f'{FORK_CHECKS_WORKFLOW} in {ref}, line {n}: {named[0]} is not in a one-line '
+                          f'`run: node {named[0]} WORDS` step: the fork checks cannot run as CI does')
+        steps.append(m.groups())
     if not steps:
         return None, f'{FORK_CHECKS_WORKFLOW} in {ref} runs no node {FORK_SCRIPTS}fork-*.cjs check: none can run as CI does'
     for script, name, rest in steps:
@@ -586,19 +602,24 @@ def test_commands(tests):
     return ([['vp', 'test', 'run', *vitest]] if vitest else []) + cmds
 
 
-def fetch_base(prog, top, base):
+def fetch_base(prog, top, base, push=False):
     """The default base, and --push's: fetched when it names a remote's branch (origin/main), so the merge-base, the
-    fork checks' default branch and their scripts are the remote's now, as CI's are; a fetch that fails is a note
-    (the last fetch is used)."""
+    fork checks' default branch and their scripts are the remote's now, as CI's are. A fetch that fails is a note
+    (the last fetch is used), or under --push a failure (returned False): a stale base is what the fetch is for."""
     code, remotes, _ = _run([GIT, '-C', top, 'remote'], timeout=10)
     remote, _, branch = base.partition('/')
     if code != 0 or not branch or remote not in remotes.split():
-        return
+        return True
     code, _, err = _run([GIT, '-C', top, 'fetch', '-q', '--no-tags', remote,
                          f'+refs/heads/{branch}:refs/remotes/{remote}/{branch}'], timeout=120)
     if code != 0:
-        _say(prog, f'note: cannot fetch {base} ({(err.strip().splitlines() or [f"exit {code}"])[-1][:200]}): '
-                   'it is as last fetched')
+        why = (err.strip().splitlines() or [f'exit {code}'])[-1][:200]
+        if push:
+            _say(prog, f'cannot fetch {base} ({why}): the checks run against it as last fetched, which CI would not',
+                 err=True)
+            return False
+        _say(prog, f'note: cannot fetch {base} ({why}): it is as last fetched')
+    return True
 
 
 def precheck(argv):
@@ -631,8 +652,7 @@ def precheck(argv):
         code, head, _ = _run([GIT, '-C', top, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], timeout=10)
         base = head.strip() if code == 0 and head.strip() else 'origin/main'
         fetch = True
-    if fetch or push:
-        fetch_base(prog, top, base)
+    fetched = fetch_base(prog, top, base, push) if fetch or push else True
     code, when, _ = _run([GIT, '-C', top, 'log', '-1', '--format=%h, committed %cr', base, '--'], timeout=10)
     if code == 0 and when.strip():
         _say(prog, f'base {base}: {when.strip()}')
@@ -645,7 +665,18 @@ def precheck(argv):
         return 0
     _say(prog, f'{len(files)} changed file(s) against {base}')
     paths = [f if not f.startswith('-') else f'./{f}' for f in files]
-    failed = []
+    failed, differ = ([] if fetched else [f'base fetch ({base})']), []
+    if push:     # fmt and lint read the files on disk: a checked file that differs from HEAD is not what is pushed
+        code, out, err = _run([GIT, '-C', top, 'diff', '--name-only', '-z', 'HEAD', '--', *paths], timeout=60)
+        differ = [f for f in out.split('\0') if f] if code == 0 else None
+        if differ is None:
+            _say(prog, f'cannot compare the checked files with HEAD: {err.strip()[:200]}', err=True)
+            failed.append('uncommitted changes (unknown)')
+        elif differ:
+            _say(prog, f'{len(differ)} checked file(s) differ from the commit ({", ".join(differ[:5])}'
+                       f'{", ..." if len(differ) > 5 else ""}): fmt and lint read the working tree, the push sends '
+                       'the commit; commit or undo them, then run again', err=True)
+            failed.append(f'uncommitted changes to {len(differ)} checked file(s)')
     fmt = ['vp', 'fmt', '--check'] if push else ['vp', 'fmt']
     for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', ['vp', 'lint'])):
         _say(prog, ' '.join(step))
@@ -653,9 +684,8 @@ def precheck(argv):
         if code != 0:
             failed.append(f'{label} (exit {code})')
     code, dirty, _ = _run([GIT, '-C', top, 'status', '--porcelain', '--untracked-files=no'], timeout=60)
-    if push and code == 0 and dirty.strip():
-        _say(prog, 'note: uncommitted changes are not in the push; fmt and lint read the working tree, '
-                   'the fork checks read the commits')
+    if push and not differ and code == 0 and dirty.strip():
+        _say(prog, 'note: uncommitted changes to other files are not in the push and not checked')
     if fork_on:
         _say(prog, 'fork checks (fork-checks.yml\'s node steps; commits to HEAD)')
         if not push and code == 0 and dirty.strip():
