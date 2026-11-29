@@ -61,7 +61,11 @@ agent session's folder is also stopped by anything whose inode time is after the
 (`changed after the last check`, half deleted): ext4 hands a freed inode number to the next new file at once, so
 the inode number alone does not show a file made during the delete. A file with several hard links is let
 through (deleting one name changes the others' inode time). A worktree is checked the same way just before
-`git worktree remove` runs.
+`git worktree remove` runs. In every rule's delete (temp, clones, agent-scratch, the folder pack-backups removes),
+a folder of this user's that its owner may not write (`dr-x------`, as a test or a module cache leaves) gets its
+owner's write bit, through the descriptor just checked and never through a name, so the names in it can be
+removed; without it the delete stopped half-way. A folder of another owner is never changed. When a delete stops
+half-way, the folders it already touched keep the new mode.
 
 It refuses to run as root (exit 2): `~` would then be root's home, and the must-keep paths would miss the
 user's own agent folders.
@@ -343,18 +347,23 @@ HEAD, or a remote branch its upstream names that is gone from GitHub; a finished
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `not a clone`                   | a symbolic link, a worktree, a folder without a `.git` folder, a file                                                                                                                                                         |
 | `used under N h ago`            | a git file (`HEAD`, `index`, `FETCH_HEAD`, `objects/`, ...) changed within `finishedHours`: a clone, fetch or commit may be running; or the clone was used within `usedHours` (`finishedHours` when finished)                 |
-| `agent workspace`               | a live T3 thread or project names it, or a folder in it, as its workspace (read from T3's databases)                                                                                                                          |
+| `agent workspace`               | a live T3 thread or project names it, or a folder in it, as its workspace (read from T3's databases; both sides matched as stored and with links resolved)                                                                    |
+| `objects borrowed`              | another clone directly in a clones root borrows its objects (`objects/info/alternates`: `git clone --reference` or `--shared`)                                                                                                |
 | `no remote`                     | no `origin`, or an origin that is no GitHub repository (the URL is not printed)                                                                                                                                               |
 | `worktrees hang off it`         | git lists a worktree of it whose folder is there, or a locked one                                                                                                                                                             |
 | `no commit`                     | HEAD has no commit                                                                                                                                                                                                            |
 | `uncommitted or untracked`, ... | the checks of a full clone in [`worktrees`](#worktrees): ignored files that are no build output, stash entries, refs of its own, an unfinished git operation, commits or tags GitHub does not have, an origin on this machine |
 | `in use`, `KEEP file`, ...      | every refusal of the list above; a process with its cwd or an open file inside is `in use`                                                                                                                                    |
-| `could not read`                | git, GitHub or T3's database gave no full answer                                                                                                                                                                              |
+| `could not read`                | git, GitHub or T3's database gave no full answer, or an alternates file of a clone in a root cannot be read                                                                                                                   |
 
 `regenerable` (per root) frees ignored build folders on top of `node_modules`, `__pycache__` and `.pytest_cache`.
 T3's databases (`~/.t3*/userdata/state*.sqlite`) are always read, read-only; `workspaces` adds more of them. A
-database that cannot be read keeps every clone (`could not read`), and a clone two roots would both see is refused
-when the machine file is read. The working files go first and `.git` last, each only as the last check saw it. A
+thread's folder is `worktreePath` in `orchestration_v2_projection_threads.payload_json` (the current T3) or
+`projection_threads.worktree_path` (an older one); a project's is `projection_projects.workspace_root`. Archived and
+deleted rows do not count. A database that cannot be read, has a row whose JSON cannot be read, or has neither
+thread table (an empty file, a layout this code does not know) keeps every clone (`could not read`). A clone two
+roots would both see is refused when the machine file is read. Only clones directly in a clones root are asked
+whether they borrow another's objects: a clone elsewhere that borrows from one in a root is not seen. The working files go first and `.git` last, each only as the last check saw it. A
 clone that GitHub cannot answer for is never finished: only the long wait (`usedHours`) and the commit checks,
 against what `git ls-remote` says, can take it, and when that fails too it is kept.
 
@@ -793,7 +802,8 @@ the rename)`. The report has a class
 
 An update tool leaves a whole copy of what it replaced in `backups.folder` each time (`<prefix><stamp>`, the
 prefixes `t3-copy-` and `t3-switch-` by default, `backups.prefixes`). For each prefix the newest `backups.keep`
-(2, at least 1) stay as they are; each older folder is packed into `<name>.tar.zst` beside it (mode 0600: backups
+(2, at least 1) folders stay as they are (only folders count: when the newest backups exist only as archives, the
+newest folders still stay); each older folder is packed into `<name>.tar.zst` beside it (mode 0600: backups
 hold secrets), the archive is read back whole and compared file by file with the folder, and only then is the folder
 removed. An archive is never deleted, its own or one already there: what to do with old archives is the owner's
 call. Names that are not `<prefix><stamp>`, files beside the folders and other tools' part files are never touched,
@@ -805,8 +815,13 @@ and nothing of a backup's contents is ever printed.
 - Killed while packing: the hidden part file (`.<name>.tar.zst.<hex>.cleaner-part`) stays; the next run removes it
   and packs again. Killed after the archive got its name, or while removing the folder: the next run reads the
   archive back against what is left and removes the rest only when every file left is in it with the same bytes.
-- An archive beside a folder that differs from it, or one that cannot be read as tar, keeps both and is named in
-  the plan (exit 1).
+- An archive already beside its folder (made by an earlier run or by hand) is trusted only once it has not changed
+  for an hour (at the plan and again just before the read-back) and has been synced to the disk; it must not change
+  while it is read back.
+- An archive beside a folder that differs from it, lacks a file of it, lists a name twice (a restore brings back the
+  last copy), holds a name outside the folder, or cannot be read as tar keeps both and is named in the plan (exit 1).
+  An archive the run has just written must match the folder exactly; one already there may hold names the folder
+  no longer has (an earlier run removed part of the folder).
 
 ## The machine file
 
@@ -948,7 +963,8 @@ A 1 always wins over a 3: exit 3 never hides a real failure.
 Each whole run writes `outDir/last.json` (whole, by a rename): when, the mode, the exit code, the last line and the
 lines naming what it could not read. A run that ends 1 or 2 also sends an alert through the machine file's `alert`
 command (fork-kit/common, the channel the other kits use), once per exit code in 20 hours, and says in the journal
-and the status file when it could not. The gardener's `cleaner-daily` check reads the status file, so a failed or
+and the status file when it could not. A run that crashes (an uncaught error) still writes the status (exit 1, the
+error's class in the last line) and sends the alert, and then ends with the error in the journal. The gardener's `cleaner-daily` check reads the status file, so a failed or
 missing run is in the gardener's issue also on a machine with no `alert` command. An orphaned worktree in a repository's folder
 (`orphaned worktree` above) is kept and is no failure; in the temp folder the `tmp` rule takes it by age.
 
@@ -1040,7 +1056,7 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
   commit on GitHub; no origin or a non-GitHub one keeps it (`no remote`); a link, an empty folder or a folder without
   `.git` is `not a clone` and never read further.
 - **pack-backups, it runs again:** the newest stay, each packed one is an archive now, and an archive is never
-  looked at again; the count of backups per prefix is of folders and archives together.
+  looked at again; `keep` counts the folders of each prefix only.
 - **tmp, an orphaned worktree stopped half-way:** as any temp entry: `half deleted`, judged no more.
 - **tmp, the drive or repository of a worktree comes back:** a worktree whose git folder may be elsewhere is
   `unknown parent` and kept; once the drive is mounted again or `git worktree repair` ran, the next run judges it

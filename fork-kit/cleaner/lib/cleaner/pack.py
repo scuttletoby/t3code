@@ -1,6 +1,6 @@
 """The `pack-backups` rule: the folders an update tool leaves as backups (`backups.folder`, names that start with
 one of `backups.prefixes` and then a time stamp such as 20261128T013355Z) are kept as they are for the newest
-`backups.keep` of each prefix; each older one is packed into `<name>.tar.zst` beside it, and the folder goes only
+`backups.keep` folders of each prefix (archives do not count); each older one is packed into `<name>.tar.zst` beside it, and the folder goes only
 after that archive has been read back whole and holds every file of the folder with the same bytes.
 
 It deletes no content and never deletes an archive, its own or one already there: what to do with old archives is
@@ -10,7 +10,8 @@ the owner's call. At every moment the folder or a checked archive is there, neve
   next run removes it and packs again;
 - killed after the archive got its name, or half-way through removing the folder: both are there; the next run
   reads the archive back against what is left of the folder and removes the rest only when every file left is in
-  it with the same bytes. An archive beside a folder that holds anything else (made by somebody else, or the folder
+  it with the same bytes. An archive already there must have been quiet for QUIET_HOURS, is synced to the disk
+  before it is read back, and must list each name once and nothing outside the folder. An archive beside a folder that holds anything else (made by somebody else, or the folder
   changed since) keeps both, and the plan names it;
 - a folder that changed in the last QUIET_HOURS, is in use, holds a KEEP file, a git folder, a mount or another
   owner's file is kept as it is (guard.examine), and a disk without room for the archive plus
@@ -18,7 +19,7 @@ the owner's call. At every moment the folder or a checked archive is there, neve
 
 Names that are not `<prefix><stamp>...`, files beside the folders and part files of other tools are never touched.
 """
-import hashlib, os, re, secrets, stat, subprocess, tarfile, tempfile, threading
+import hashlib, os, re, secrets, stat, subprocess, tarfile, tempfile, threading, time
 
 from . import guard
 from .compress import ZSTD, deadline, free_bytes, zstd
@@ -74,13 +75,33 @@ def pack_answer(cfg, facts, path, archived):
     if age < QUIET_HOURS * 3600:
         return Refusal(f'changed under {QUIET_HOURS} h ago', f'something in it changed {int(max(age, 0) // 60)} min ago '
                                                               '(it may still be being written)'), look
-    if not archived:
+    if archived:
+        refusal = _archive_quiet(path + SUFFIX, facts.now)
+        if refusal is not None:
+            return refusal, look
+    else:
         free = _free(os.path.dirname(path))
         if free is None:
             return Refusal('could not read', f'the free room on the disk of {os.path.dirname(path)}'), look
         if free < _needed(cfg, look.size):
             return Refusal('disk too full', f'{_human(free)} free, packing needs {_human(_needed(cfg, look.size))}'), look
     return None, look
+
+
+def _archive_quiet(archive, now, st=None):
+    """A Refusal when the archive already there changed in the last QUIET_HOURS (somebody may still be writing it),
+    or is no file of its own."""
+    try:
+        st = st or os.lstat(archive)
+    except OSError as ex:
+        return Refusal('could not read', f'{os.path.basename(archive)}: {ex.strerror}')
+    if not stat.S_ISREG(st.st_mode):
+        return Refusal('not a candidate', f'{os.path.basename(archive)} is no file: the folder stays')
+    age = now - guard.changed(st)
+    if age < QUIET_HOURS * 3600:
+        return Refusal(f'changed under {QUIET_HOURS} h ago', f'{os.path.basename(archive)} changed '
+                       f'{int(max(age, 0) // 60)} min ago (it may still be being written): the folder stays')
+    return None
 
 
 def _human(n):
@@ -104,6 +125,13 @@ def _backups(cfg, names):
             entry[3 if archive else 2] = True
         found[prefix] = sorted((tuple(entry) for entry in bases.values()), key=lambda e: (e[0], e[1]), reverse=True)
     return found
+
+
+def _folders(backups):
+    """(index, backup) of the backups that are folders by name, newest first: `keep` counts these only, so the
+    newest folders stay as they are even when newer backups exist only as archives. An archive alone is never
+    deleted and is not counted."""
+    return enumerate(backup for backup in backups if backup[2])
 
 
 def plan_pack(cfg, facts, plan, measure):
@@ -140,9 +168,7 @@ def plan_pack(cfg, facts, plan, measure):
             plan.items.append(Item('part', path, RULE, 'an archive an earlier run stopped writing (its folder is still '
                                                        'there or it is packed again)', look.size, look))
     for prefix, backups in _backups(cfg, names).items():
-        for index, (_, base, is_folder, archived) in enumerate(backups):
-            if not is_folder:
-                continue                # an archive alone: never deleted
+        for index, (_, base, is_folder, archived) in _folders(backups):
             path = os.path.join(folder, base)
             try:
                 if not stat.S_ISDIR(os.lstat(path).st_mode):
@@ -186,10 +212,10 @@ def recheck(cfg, facts, item):
     except OSError as ex:
         return Refusal('could not read', f'{folder}: {ex.strerror}')
     for prefix, backups in _backups(cfg, names).items():
-        for index, (_, base, is_folder, archived) in enumerate(backups):
+        for index, (_, base, is_folder, archived) in _folders(backups):
             if base != name:
                 continue
-            if not is_folder or index < cfg.backup_keep:
+            if index < cfg.backup_keep:
                 return Refusal('not a candidate', f'no longer an older backup folder of {prefix}')
             refusal, look = pack_answer(cfg, facts, item.path, archived)
             item.look, item.archived, item.ctx = look, archived, cfg
@@ -327,11 +353,14 @@ def _file_sha(parent_dir, name, st):
         os.close(fd)
 
 
-def verify(archive_fd, path, look, size):
+def verify(archive_fd, path, look, size, exact=True):
     """Reads the whole archive back (zstd checks its own checksum on the way) and compares it with the folder as it
     is now: every folder, link and file in the folder must be in the archive with the same kind, link target, size
-    and sha256. Extra members do not matter (the folder may be half removed by an earlier run). Raises Untouched
-    when anything differs or cannot be read. Pages are dropped from the cache first: the bytes come from the disk."""
+    and sha256. Each name must be in it once (a tar with a name twice restores the last copy) and nothing outside
+    the folder. `exact` (an archive this run just wrote): nothing else either. Not exact (an archive already there):
+    more names in the folder do not matter, since an earlier run may have removed part of the folder. Raises
+    Untouched when anything differs or cannot be read. Pages are dropped from the cache first: the bytes come from
+    the disk."""
     parent_dir = os.path.dirname(path)
     try:
         tree = _tree(path, look)
@@ -341,14 +370,25 @@ def verify(archive_fd, path, look, size):
     os.lseek(archive_fd, 0, os.SEEK_SET)
     pipe = _Pipe([[zstd(), '-q', '-d', '-c']], archive_fd, deadline(size), 'reading the archive back')
     left = dict(tree)
+    top = os.path.basename(path)
+    names = set()
     try:
         try:
             with tarfile.open(fileobj=pipe.out, mode='r|') as tar:
                 for member in tar:
                     name = member.name.rstrip('/')
                     name = name[2:] if name.startswith('./') else name
+                    if name in names:
+                        raise Untouched(f'{name} is in the archive more than once (a restore brings back the last '
+                                        'copy): both stay (compare them by hand)')
+                    names.add(name)
+                    if name != top and not name.startswith(top + '/'):
+                        raise Untouched(f'the archive holds {name}, which is not in {top}: both stay')
                     want = left.pop(name, None)
                     if want is None:
+                        if exact:
+                            raise Untouched(f'the archive holds {name}, which is not in the folder (it changed while '
+                                            'packing): the folder stays')
                         continue
                     kind, st = want
                     if kind == 'dir':
@@ -427,8 +467,18 @@ def pack(item):
             ast = os.fstat(fd)
             if not stat.S_ISREG(ast.st_mode):
                 raise Untouched(f'{target} is no file: the folder stays')
+            if made is None:
+                # An archive somebody else made: it must be quiet, and its pages on the disk before it is read
+                # back (dropping the cache keeps dirty pages), so a crash after the folder goes cannot cut it short.
+                refusal = _archive_quiet(target, time.time(), ast)
+                if refusal is not None:
+                    raise Untouched(f'{refusal.code}: {refusal.detail}')
+                os.fsync(fd)
             item.look.checked = clock()     # a file changed after this stops the removal (rules._clear)
-            verify(fd, path, item.look, item.size)
+            verify(fd, path, item.look, item.size, exact=made is not None)
+            now = os.fstat(fd)
+            if (now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (ast.st_size, ast.st_mtime_ns, ast.st_ctime_ns):
+                raise Untouched(f'{target} changed while it was read back: the folder stays')
         except BaseException:
             if made is not None:
                 os.unlink(made, dir_fd=parent)

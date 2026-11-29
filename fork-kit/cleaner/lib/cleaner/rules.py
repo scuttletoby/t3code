@@ -785,8 +785,10 @@ def clock():
 def writable(fd, st):
     """Gives an open folder of this user's that its owner may not write (a test's or a build's read-only folder,
     `dr-x------`) its owner's write bit, so the names in it can be removed: without it the delete stopped half way
-    (EACCES) and the folder stayed "half deleted" for good. Only the folder the descriptor holds (never through a
-    name, so never through a link), only this user's own, and only after its identity was checked."""
+    (EACCES) and the folder stayed "half deleted" for good. It runs in every rule's delete (_clear, remove_tree:
+    tmp, clones, agent-scratch, pack), inside a tree the guard already judged. Only the folder the descriptor holds
+    (never through a name, so never through a link), only this user's own, and only after its identity was
+    checked. A delete that stops half way leaves the folders it touched with the new mode."""
     if st.st_uid == os.geteuid() and not st.st_mode & stat.S_IWUSR:
         os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
 
@@ -1429,8 +1431,9 @@ def delete_branch(item):
 
 # --- clones: loose clones in a folder such as ~/work ----------------------------------------------------------------
 # A clone of any GitHub repository directly in a `clones` root goes when nothing in it is only here (the checks the
-# worktrees rule makes of a clone: only_here), no live T3 thread or project names it as its workspace, and either its
-# branch is finished (a pull request of it merged or closed with HEAD in it, or the remote branch it tracks is gone)
+# worktrees rule makes of a clone: only_here), no live T3 thread or project names it as its workspace, no other clone
+# of a root borrows its objects (objects/info/alternates), and either its branch is finished (a pull request of it
+# merged or closed with HEAD in it, or the remote branch it tracks is gone)
 # and nothing changed in it for finishedHours, or nothing changed in it for usedHours. guard.examine still has the
 # last word (a process in it, a KEEP file, a mount, another owner, another git folder inside).
 CLONES = 'clones'
@@ -1456,15 +1459,60 @@ def git_fresh(path):
 
 
 def workspace_refusal(facts, path):
-    """A Refusal when a live T3 thread or project names this clone, or a folder in it, as its workspace."""
+    """A Refusal when a live T3 thread or project names this clone, or a folder in it, as its workspace. Both sides
+    are matched as stored and with their links resolved (a workspace stored through a link to the root counts)."""
     try:
         spaces = facts.workspaces()
     except Unreadable as ex:
         return Refusal('could not read', f'the workspaces of the T3 threads ({ex})')
+    forms = {space: space for space in spaces}
+    forms.update({os.path.realpath(space): space for space in spaces if os.path.realpath(space) not in forms})
     for form in dict.fromkeys((path, os.path.realpath(path))):
-        named = sorted(space for space in spaces if space == form or space.startswith(form + '/'))
+        named = sorted(stored for space, stored in forms.items() if space == form or space.startswith(form + '/'))
         if named:
             return Refusal('agent workspace', f'a live T3 thread or project works in {named[0]}')
+    return None
+
+
+def borrowed_from(cfg):
+    """{the object folder another clone borrows, with its links resolved: [the borrowing clones]}, read from
+    objects/info/alternates (git clone --reference or --shared) of every clone directly in a clones root. Raises
+    Unreadable when an alternates file there cannot be read: which clone it borrows from is then not known."""
+    out = {}
+    for croot in cfg.clone_roots:
+        try:
+            names = sorted(os.listdir(croot.root))
+        except OSError:
+            continue                # the root itself is reported by plan_clones
+        for name in names:
+            path = os.path.join(croot.root, name)
+            objects = os.path.join(path, '.git', 'objects')
+            alternates = os.path.join(objects, 'info', 'alternates')
+            if os.path.islink(path) or not os.path.lexists(alternates):
+                continue
+            try:
+                with open(alternates, encoding='utf-8', errors='surrogateescape') as f:
+                    lines = f.read().splitlines()
+            except OSError as ex:
+                raise Unreadable(f'{alternates}: {ex.strerror}') from None
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith('#'):
+                    out.setdefault(os.path.realpath(os.path.join(objects, line)), []).append(path)
+    return out
+
+
+def borrow_refusal(cfg, path):
+    """A Refusal when another clone of a root borrows this clone's objects (it would break if this one went)."""
+    try:
+        borrowed = borrowed_from(cfg)
+    except Unreadable as ex:
+        return Refusal('could not read', f'the alternates of the clones ({ex})')
+    mine = os.path.realpath(os.path.join(path, '.git', 'objects'))
+    users = sorted(user for objects, users in borrowed.items() if objects == mine or objects.startswith(mine + '/')
+                   for user in users if os.path.realpath(user) != os.path.realpath(path))
+    if users:
+        return Refusal('objects borrowed', f'{len(users)} clone(s) borrow its objects: {some([os.path.basename(u) for u in users])}')
     return None
 
 
@@ -1513,7 +1561,7 @@ def clone_answer(cfg, facts, croot, path):
     if age < cfg.clone_finished_hours * 3600:
         return Refusal(f'used under {cfg.clone_finished_hours} h ago', f'{what} changed {int(max(age, 0) // 60)} min ago '
                        '(a clone, fetch or commit may be running)'), '', None
-    refusal = workspace_refusal(facts, path)
+    refusal = workspace_refusal(facts, path) or borrow_refusal(cfg, path)
     if refusal is not None:
         return refusal, '', None
     try:

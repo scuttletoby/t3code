@@ -1124,12 +1124,42 @@ def read_transcripts(globs):
 # The folders T3 runs agents in, by table and column; a row deleted or archived (columns of those names) is not one.
 WORKSPACE_COLUMNS = (('projection_threads', 'worktree_path'), ('projection_projects', 'workspace_root'),
                      ('orchestration_v2_thread_launch_workflows', 'worktree_path'))
+# The same kept as a key of a JSON column: the current T3 keeps a thread's folder as worktreePath in
+# orchestration_v2_projection_threads.payload_json (projection_threads above is the table an older T3 wrote).
+WORKSPACE_PAYLOADS = (('orchestration_v2_projection_threads', 'payload_json', 'worktreePath'),)
+# The tables (with the column named above) that hold a thread's folder. A database with none of them (an empty file,
+# a layout this code does not know) cannot say which folder a live thread works in: it counts as unreadable.
+THREAD_TABLES = ('projection_threads', 'orchestration_v2_projection_threads')
+
+
+def _workspace_rows(db):
+    """(table, folder) of each live row of the tables above."""
+    found = set()
+    for table, column, key in (*((t, c, None) for t, c in WORKSPACE_COLUMNS), *WORKSPACE_PAYLOADS):
+        columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+        if column not in columns:
+            continue
+        found.add(table)
+        live = ' AND '.join(f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in columns)
+        query = f'SELECT {column} FROM {table} WHERE {column} IS NOT NULL' + (f' AND {live}' if live else '')
+        for (value,) in db.execute(query):
+            if key is not None:
+                try:
+                    value = json.loads(value)
+                except (TypeError, ValueError):
+                    raise Unreadable(f'{table}.{column}: a row is no JSON') from None
+                value = value.get(key) if isinstance(value, dict) else None
+            if isinstance(value, str) and value.startswith('/'):
+                yield value
+    if not found.intersection(THREAD_TABLES):
+        raise Unreadable(f'none of the thread tables T3 keeps ({", ".join(THREAD_TABLES)})')
 
 
 def read_workspaces(globs):
-    """The folders T3's databases name as a thread's, a project's or a thread launch's workspace (normalised), read
-    only (sqlite mode=ro). Raises Unreadable when a database a pattern matches cannot be read: a clone some agent
-    may work in is then kept. A pattern that matches nothing is no T3 on this machine: nothing to read."""
+    """The folders T3's databases name as a thread's, a project's or a thread launch's workspace, read only (sqlite
+    mode=ro), normalised. Raises Unreadable when a database a pattern matches
+    cannot be read or holds no thread table: a clone some agent may work in is then kept. A pattern that matches
+    nothing is no T3 on this machine: nothing to read."""
     import glob, sqlite3
     out = set()
     for pattern in globs:
@@ -1137,17 +1167,13 @@ def read_workspaces(globs):
             try:
                 db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=30)
                 try:
-                    for table, column in WORKSPACE_COLUMNS:
-                        columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
-                        if column not in columns:
-                            continue
-                        live = ' AND '.join(f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in columns)
-                        query = f'SELECT {column} FROM {table} WHERE {column} IS NOT NULL' + (f' AND {live}' if live else '')
-                        out.update(os.path.normpath(row[0]) for row in db.execute(query)
-                                   if isinstance(row[0], str) and row[0].startswith('/'))
+                    for space in _workspace_rows(db):
+                        out.add(os.path.normpath(space))
                 finally:
                     db.close()
             except sqlite3.Error as ex:
+                raise Unreadable(f'{path}: {ex}') from None
+            except Unreadable as ex:
                 raise Unreadable(f'{path}: {ex}') from None
     return out
 

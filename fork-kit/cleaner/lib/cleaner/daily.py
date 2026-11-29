@@ -213,7 +213,20 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
         lines.append(line)
         say(line)
 
-    final = _daily(cfg, tell, facts, run, systemctl, report, at, today)
+    crash = None
+    try:
+        final = _daily(cfg, tell, facts, run, systemctl, report, at, today)
+    except Exception as ex:         # a bug: the status says "failed" now (not "late" 30 h later); then the journal
+        crash, final = ex, 1
+        tell(f'fork-cleaner daily: crashed ({type(ex).__name__}): see journalctl --user -u fork-cleaner')
+    final = _finish(cfg, say, run, alert, at, lines, final)
+    if crash is not None:
+        raise crash                 # its traceback goes to the journal, and the unit fails
+    return final
+
+
+def _finish(cfg, say, run, alert, at, lines, final):
+    """Writes the status file of a whole run and sends the alert of one that ended 1 or 2."""
     status = {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': final,
               'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
     before = read_status(cfg)

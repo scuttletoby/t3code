@@ -74,13 +74,17 @@ class Case(fx.Case):
                         out[os.path.relpath(path, top)] = ('file', f.read())
         return out
 
-    def tar_by_hand(self, folder, archive=None):
-        """An archive of the folder as somebody else made it (GNU tar and zstd, the usual way)."""
+    def tar_by_hand(self, folder, archive=None, hours=48, also=(), tar=None):
+        """An archive of the folder as somebody else made it (GNU tar and zstd, the usual way), last changed `hours`
+        ago; `also`: more names of the backups folder in it; `tar`: these tar bytes instead."""
         archive = archive or self.archive_of(folder)
-        tar = subprocess.run(['/usr/bin/tar', '--create', '--file=-', '--hard-dereference', '-C', self.backups,
-                              os.path.basename(folder)], check=True, capture_output=True).stdout
+        if tar is None:
+            tar = subprocess.run(['/usr/bin/tar', '--create', '--file=-', '--hard-dereference', '-C', self.backups,
+                                  os.path.basename(folder), *also], check=True, capture_output=True).stdout
         with open(archive, 'wb') as f:
             f.write(subprocess.run(['zstd', '-q', '-c'], input=tar, check=True, capture_output=True).stdout)
+        when = self.now - hours * fx.HOUR
+        os.utime(archive, (when, when))
         return archive
 
     def swap_after_the_last_check(self, path, swap):
@@ -144,7 +148,7 @@ class Pack(Case):
         self.assertEqual([x for x in plan.items + plan.kept if x.rule == 'pack-backups'], [])
 
     def test_archives_and_other_names_are_never_touched(self):
-        """Archives of any age stay (the owner decides), and count toward the newest; names that are no backup of a
+        """Archives of any age stay (the owner decides), and do not count toward the newest; names that are no backup of a
         listed prefix, and another tool's part file beside the newest folder, are left alone and do not shift the
         count of the newest."""
         old = self.backup(STAMPS[0])
@@ -212,6 +216,7 @@ class Pack(Case):
         self.file(os.path.join(grown, 'userdata', 'new.txt'))
         with open(self.archive_of(broken), 'wb') as f:
             f.write(b'\x28\xb5\x2f\xfd' + b'not zstd at all' * 10)
+        os.utime(self.archive_of(broken), (self.now - 2 * fx.DAY,) * 2)
         for path in (changed, grown, broken):
             self.age(path, 2)
         before = {path: os.stat(self.archive_of(path)).st_size for path in (changed, grown, broken)}
@@ -227,6 +232,100 @@ class Pack(Case):
             self.assertTrue(os.path.isdir(path), path)
             self.assertEqual(os.stat(self.archive_of(path)).st_size, size)
         self.assertNotIn('not printed', '\n'.join(lines))
+
+    def test_the_newest_folders_stay_when_the_newest_backups_are_archives(self):
+        """`keep` counts folders only: when the newest backups of a prefix are archives already (packed by hand), the
+        newest `keep` folders still stay as they are, and only older folders are packed."""
+        for stamp in STAMPS[2:]:
+            packed = self.backup(stamp)
+            self.tar_by_hand(packed)
+            shutil.rmtree(packed)
+        newest, second = self.backup(STAMPS[1]), self.backup(STAMPS[0])
+        older = self.backup('20261031T010000Z')
+        plan = self.planned()
+        self.assertKept(plan, newest, 'newest 2 kept as they are', 'number 1 from the newest')
+        self.assertKept(plan, second, 'newest 2 kept as they are', 'number 2 from the newest')
+        self.assertDeletes(plan, older)
+
+    def test_an_archive_already_there_is_quiet_and_synced_before_it_is_trusted(self):
+        """An archive somebody else made beside its folder: one changed in the last QUIET_HOURS may still be being
+        written, and keeps the folder (at the plan and again just before the read-back); an older one is synced to
+        the disk first (its pages may still be only in memory), then read back, and only then does the folder go."""
+        fresh, older, touched = self.backup(STAMPS[0]), self.backup(STAMPS[1]), self.backup('20261031T010000Z')
+        self.backup(STAMPS[2])
+        self.backup(STAMPS[3])
+        self.tar_by_hand(fresh, hours=0.5)
+        self.tar_by_hand(older)
+        self.tar_by_hand(touched)
+        cfg = self.pack_cfg()
+        plan = self.plan(cfg)
+        self.assertKept(plan, fresh, 'changed under 1 h ago', 'tar.zst')
+        self.assertDeletes(plan, older)
+        synced, real_fsync, real_verify = set(), os.fsync, self.c.pack.verify
+
+        def fsync(fd):
+            synced.add(os.fstat(fd).st_ino)
+            return real_fsync(fd)
+
+        def verify(fd, *args, **kwargs):
+            self.assertIn(os.fstat(fd).st_ino, synced, 'read back before it was synced')
+            return real_verify(fd, *args, **kwargs)
+
+        def touch(path):
+            os.utime(self.archive_of(path))             # written again after the last check
+        with mock.patch.object(self.c.pack.os, 'fsync', fsync), mock.patch.object(self.c.pack, 'verify', verify), \
+                self.swap_after_the_last_check(touched, touch):
+            code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 1, lines)
+        failed = [line for line in lines if line.startswith('FAILED ')]
+        self.assertEqual(len(failed), 1, lines)
+        self.assertIn(os.path.basename(touched), failed[0])
+        self.assertIn('changed under 1 h ago', failed[0])
+        self.assertFalse(os.path.lexists(older))
+        self.assertTrue(os.path.isdir(fresh))
+        self.assertTrue(os.path.isdir(touched))
+
+    def test_an_archive_with_a_name_twice_or_one_the_folder_lacks_keeps_both(self):
+        """The read-back must find each name once and nothing outside the folder: an archive that lists a name twice
+        (tar -r: the first copy right, a second other one, which a restore brings back) or holds a name beside the
+        folder keeps the folder. An archive this run wrote must match the folder exactly."""
+        twice, beside, gone = self.backup(STAMPS[0]), self.backup(STAMPS[1]), self.backup('20261031T010000Z')
+        self.backup(STAMPS[2])
+        self.backup(STAMPS[3])
+        name = os.path.basename(twice)
+        tar = subprocess.run(['/usr/bin/tar', '--create', '--file=-', '--hard-dereference', '-C', self.backups, name],
+                             check=True, capture_output=True).stdout
+        other = self.mkdir('other')
+        self.file(os.path.join(other, name, 'userdata', 'logs', 'server.log'), 'another log\n')
+        tar_path = self.path('twice.tar')
+        with open(tar_path, 'wb') as f:
+            f.write(tar)
+        subprocess.run(['/usr/bin/tar', '--append', f'--file={tar_path}', '-C', other,
+                        f'{name}/userdata/logs/server.log'], check=True)
+        with open(tar_path, 'rb') as f:
+            self.tar_by_hand(twice, tar=f.read())
+        self.file(os.path.join(self.backups, 'stray.txt'), 'beside the backups', days=2)
+        self.tar_by_hand(beside, also=['stray.txt'])
+        real = self.c.pack._write_part
+
+        def write_then_lose_a_file(cfg, parent, folder, base, part, size):
+            real(cfg, parent, folder, base, part, size)
+            if base == os.path.basename(gone):
+                os.unlink(os.path.join(gone, 'userdata', 'state.sqlite'))
+        cfg = self.pack_cfg()
+        with mock.patch.object(self.c.pack, '_write_part', write_then_lose_a_file):
+            code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 1, lines)
+        failed = sorted(line for line in lines if line.startswith('FAILED '))
+        self.assertEqual(len(failed), 3, lines)
+        self.assertTrue(any(name in line and 'more than once' in line for line in failed), failed)
+        self.assertTrue(any(os.path.basename(beside) in line and 'stray.txt' in line for line in failed), failed)
+        self.assertTrue(any(os.path.basename(gone) in line and 'state.sqlite' in line and 'not in the folder' in line
+                            for line in failed), failed)
+        for path in (twice, beside, gone):
+            self.assertTrue(os.path.isdir(path), path)
+        self.assertFalse(os.path.lexists(self.archive_of(gone)))
+        self.assertEqual([n for n in os.listdir(self.backups) if n.endswith('.cleaner-part')], [])
 
     def test_a_folder_changed_in_the_last_hour_is_kept(self):
         young = self.backup(STAMPS[0], hours=0.5)
@@ -291,7 +390,7 @@ MUTATIONS = {
                             'test_the_newest_two_stay_and_older_ones_are_packed_read_back_and_removed'),
     'pack: the newest stay': ('pack', 'if index < cfg.backup_keep:\n                plan.kept', 'if False:\n                plan.kept',
                               Pack, 'test_the_newest_two_stay_and_older_ones_are_packed_read_back_and_removed'),
-    'pack: read back first': ('pack', 'verify(fd, path, item.look, item.size)', 'pass', Pack,
+    'pack: read back first': ('pack', 'verify(fd, path, item.look, item.size, exact=made is not None)', 'pass', Pack,
                               'test_an_archive_that_differs_from_its_folder_keeps_both'),
     'pack: every folder entry in the archive': ('pack', 'if left:\n        missing', 'if False:\n        missing', Pack,
                                                 'test_an_archive_that_differs_from_its_folder_keeps_both'),
@@ -301,7 +400,27 @@ MUTATIONS = {
                                        "if False:\n                continue", Pack, 'test_archives_and_other_names_are_never_touched'),
     'pack: a part file left behind': ('pack', 'found = PART_NAME.match(name)\n        if found is None:\n            continue',
                                       'continue', Pack, 'test_a_part_file_an_earlier_run_left_is_removed_and_the_folder_packed_again'),
-    'pack: quiet for an hour': ('pack', 'if age < QUIET_HOURS * 3600:', 'if False:', Pack, 'test_a_folder_changed_in_the_last_hour_is_kept'),
+    'pack: quiet for an hour': ('pack', "if age < QUIET_HOURS * 3600:\n        return Refusal(f'changed under {QUIET_HOURS} h ago', f'something",
+                                "if False:\n        return Refusal(f'changed under {QUIET_HOURS} h ago', f'something", Pack,
+                                'test_a_folder_changed_in_the_last_hour_is_kept'),
+    'pack: an archive already there is quiet': ('pack', "if age < QUIET_HOURS * 3600:\n        return Refusal(f'changed under {QUIET_HOURS} h ago', f'{os",
+                                                 "if False:\n        return Refusal(f'changed under {QUIET_HOURS} h ago', f'{os", Pack,
+                                                 'test_an_archive_already_there_is_quiet_and_synced_before_it_is_trusted'),
+    'pack: quiet again before the read-back': ('pack', "if refusal is not None:\n                    raise Untouched(f'{refusal.code}",
+                                               "if False:\n                    raise Untouched(f'{refusal.code}", Pack,
+                                               'test_an_archive_already_there_is_quiet_and_synced_before_it_is_trusted'),
+    'pack: synced before the read-back': ('pack', '                os.fsync(fd)\n            item.look.checked',
+                                          '                pass\n            item.look.checked', Pack,
+                                          'test_an_archive_already_there_is_quiet_and_synced_before_it_is_trusted'),
+    'pack: each name once': ('pack', 'if name in names:', 'if False:', Pack,
+                             'test_an_archive_with_a_name_twice_or_one_the_folder_lacks_keeps_both'),
+    'pack: nothing beside the folder': ('pack', "if name != top and not name.startswith(top + '/'):", 'if False:', Pack,
+                                        'test_an_archive_with_a_name_twice_or_one_the_folder_lacks_keeps_both'),
+    'pack: what this run wrote, exactly': ('pack', 'if exact:\n                            raise', 'if False:\n                            raise',
+                                           Pack, 'test_an_archive_with_a_name_twice_or_one_the_folder_lacks_keeps_both'),
+    'pack: keep counts folders': ('pack', 'return enumerate(backup for backup in backups if backup[2])',
+                                  'return ((i, b) for i, b in enumerate(backups) if b[2])', Pack,
+                                  'test_the_newest_folders_stay_when_the_newest_backups_are_archives'),
     'pack: the guard has the last word': ('pack', "look = guard.examine(cfg, facts, path, 'pack')\n    if look.refusal is not None:\n        return look.refusal, look",
                                           "look = guard.examine(cfg, facts, path, 'pack')", Pack, 'test_in_use_or_marked_is_kept'),
     'pack: room before it starts': ('pack', 'if free < _needed(cfg, look.size):', 'if False:', Pack,

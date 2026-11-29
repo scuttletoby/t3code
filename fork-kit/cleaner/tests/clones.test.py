@@ -8,7 +8,7 @@ rows the test writes. RedCheck breaks each refusal in a copy of the code and sho
 
   python3 -I -B fork-kit/cleaner/tests/clones.test.py
 """
-import os, sqlite3, sys, unittest
+import json, os, sqlite3, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -254,6 +254,94 @@ class Clones(Case):
         db.close()
         self.assertDeletes(self.planned(), clone)
 
+    def t3_database(self, *statements, rows=()):
+        """T3's state database in the fake home, made of `statements`, with `rows` as (statement, values)."""
+        db_path = self.path('home', '.t3', 'userdata', 'state.sqlite')
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        db = sqlite3.connect(db_path)
+        for statement in statements:
+            db.execute(statement)
+        for statement, values in rows:
+            db.execute(statement, values)
+        db.commit()
+        db.close()
+        return db_path
+
+    def test_the_current_t3_thread_table_names_the_workspaces(self):
+        """The current T3 keeps a thread's folder as worktreePath in orchestration_v2_projection_threads.payload_json:
+        a live thread there keeps the clone, an archived or deleted one does not."""
+        clone, other = self.loose(), self.loose('other')
+        table = ('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, archived_at TEXT, '
+                 'deleted_at TEXT, payload_json TEXT NOT NULL)')
+        add = 'INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)'
+        db_path = self.t3_database(table, rows=[
+            (add, ('t1', None, None, json.dumps({'worktreePath': os.path.join(clone, 'apps'), 'title': 'x'}))),
+            (add, ('t2', None, '2026-11-01', json.dumps({'worktreePath': other}))),
+            (add, ('t3', '2026-11-01', None, json.dumps({'worktreePath': other}))),
+            (add, ('t4', None, None, json.dumps({'worktreePath': None}))),
+        ])
+        plan = self.planned()
+        self.assertKept(plan, clone, 'agent workspace', os.path.join(clone, 'apps'))
+        self.assertDeletes(plan, other)
+        db = sqlite3.connect(db_path)
+        db.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-11-02'")
+        db.commit()
+        db.close()
+        self.assertDeletes(self.planned(), clone)
+
+    def test_a_t3_database_without_thread_tables_or_unreadable_keeps_every_clone(self):
+        """A database the pattern matches that has none of the thread tables T3 is known to keep (an empty file,
+        another layout), or that cannot be read, cannot say which folder a live thread works in: every clone stays."""
+        clone = self.loose()
+        for case, make in (
+                ('empty file', lambda: open(self.path('home', '.t3', 'userdata', 'state.sqlite'), 'w').close()),
+                ('no thread table', lambda: self.t3_database('CREATE TABLE projection_projects (workspace_root TEXT)')),
+                ('another layout', lambda: self.t3_database('CREATE TABLE orchestration_v2_projection_threads (id TEXT)')),
+                ('not a database', lambda: self.file(self.path('home', '.t3', 'userdata', 'state.sqlite'), 'x' * 4096)),
+                ('broken payload', lambda: self.t3_database(
+                    'CREATE TABLE orchestration_v2_projection_threads (payload_json TEXT)',
+                    rows=[('INSERT INTO orchestration_v2_projection_threads VALUES (?)', ('{not json',))]))):
+            with self.subTest(case=case):
+                os.makedirs(self.path('home', '.t3', 'userdata'), exist_ok=True)
+                for name in os.listdir(self.path('home', '.t3', 'userdata')):
+                    os.unlink(self.path('home', '.t3', 'userdata', name))
+                make()
+                self.assertKept(self.planned(), clone, 'could not read', 'state.sqlite')
+        # The old table alone is still a thread table: an old T3 that names no clone lets it go.
+        os.unlink(self.path('home', '.t3', 'userdata', 'state.sqlite'))
+        self.t3_database('CREATE TABLE projection_threads (worktree_path TEXT, deleted_at TEXT, archived_at TEXT)')
+        self.assertDeletes(self.planned(), clone)
+
+    def test_a_workspace_stored_through_a_link_keeps_it(self):
+        """T3 stored the folder through a symbolic link to the root: both sides are matched after links resolve."""
+        clone = self.loose()
+        link = self.path('work-link')
+        os.symlink(self.work, link)
+        stored = os.path.join(link, os.path.basename(clone), 'apps')
+        self.assertKept(self.planned(workspaces=lambda: {stored}), clone, 'agent workspace')
+
+    def test_a_clone_another_clone_borrows_objects_from_is_kept(self):
+        """`git clone --reference` (objects/info/alternates) in another clone of a root borrows this clone's objects:
+        this one stays while the borrower is there; the borrower itself may go."""
+        source = self.loose('source')
+        borrower = os.path.join(self.work, 'borrower')
+        self.git(self.dir, 'clone', '-q', '--reference', source, f'https://github.com/{fx.REPO}.git', borrower)
+        self.git(borrower, 'checkout', '-q', 'source-work')
+        self.idle(borrower)
+        plan = self.planned()
+        self.assertKept(plan, source, 'objects borrowed', 'borrower')
+        self.assertDeletes(plan, borrower)
+        unreadable = os.path.join(borrower, '.git', 'objects', 'info', 'alternates')
+        os.chmod(unreadable, 0)
+        self.addCleanup(lambda: os.path.exists(unreadable) and os.chmod(unreadable, 0o644))
+        if not os.access(unreadable, os.R_OK):
+            self.assertKept(self.planned(), source, 'could not read', 'alternates')
+        os.chmod(unreadable, 0o644)
+        self.git(borrower, 'repack', '-a', '-d', '-q')
+        os.unlink(unreadable)
+        self.idle(borrower)
+        self.assertDeletes(self.planned(), source)
+
     def test_github_down_keeps_a_finished_clone_until_the_long_wait(self):
         clone = self.loose(hours=3)
         self.pr(clone, 7)
@@ -308,6 +396,20 @@ MUTATIONS = {
                                       'return None', Clones, 'test_an_agent_workspace_keeps_it'),
     'clones: T3 databases by default': ('config', '(*WORKSPACE_GLOBS, *clones', '((), *clones', Clones,
                                         'test_t3s_own_databases_name_the_workspaces'),
+    'clones: the current T3 thread table': ('facts', "WORKSPACE_PAYLOADS = (('orchestration_v2_projection_threads', 'payload_json', 'worktreePath'),)",
+                                            'WORKSPACE_PAYLOADS = ()', Clones, 'test_the_current_t3_thread_table_names_the_workspaces'),
+    'clones: no thread table is unreadable': ('facts', 'if not found.intersection(THREAD_TABLES):', 'if False:', Clones,
+                                              'test_a_t3_database_without_thread_tables_or_unreadable_keeps_every_clone'),
+    'clones: a thread row that is no JSON': ('facts', "raise Unreadable(f'{table}.{column}: a row is no JSON') from None", 'value = None',
+                                             Clones, 'test_a_t3_database_without_thread_tables_or_unreadable_keeps_every_clone'),
+    'clones: stored workspaces with links resolved': ('rules', "forms.update({os.path.realpath(space): space for space in spaces "
+                                                      "if os.path.realpath(space) not in forms})", 'pass', Clones,
+                                                      'test_a_workspace_stored_through_a_link_keeps_it'),
+    'clones: objects another clone borrows': ('rules', "if users:\n        return Refusal('objects borrowed'",
+                                              "if False:\n        return Refusal('objects borrowed'", Clones,
+                                              'test_a_clone_another_clone_borrows_objects_from_is_kept'),
+    'clones: alternates unreadable': ('rules', "return Refusal('could not read', f'the alternates of the clones ({ex})')",
+                                      'borrowed = {}', Clones, 'test_a_clone_another_clone_borrows_objects_from_is_kept'),
     'clones: a GitHub origin': ('rules', "if found is None:\n            return Refusal('no remote'",
                                 "if found is None:\n            found = re.match('(.*)', url)\n        if False:\n            return Refusal('no remote'",
                                 Clones, 'test_no_remote_or_no_github_remote_keeps_it'),

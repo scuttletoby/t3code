@@ -316,6 +316,22 @@ class Daily(Case):
         self.assertEqual(self.daily(cfg, at=self.now + 3 * 86400)[0], 2)
         self.assertEqual(len(self.alerts), 3)
 
+    def test_a_crash_writes_a_failed_status_and_alerts(self):
+        """An uncaught error in the run still writes the status file (exit 1, the error's class) and sends the
+        alert, then goes on to the journal: the gardener sees "failed" at once, not "late" 30 h later."""
+        cfg = self.daily_cfg('compare')
+
+        def facts(cfg):
+            raise RuntimeError('a bug in a rule')
+        with self.assertRaises(RuntimeError):
+            self.c.daily.daily(cfg, [].append, facts=facts, systemctl=self.systemctl, now=lambda: self.now,
+                               free=lambda path: 1000, alert=lambda text, run: (self.alerts.append(text) or True, 'sent'))
+        status = self.status()
+        self.assertEqual((status['exit'], status['mode'], status['alert']), (1, 'compare', 'sent'))
+        self.assertIn('RuntimeError', status['summary'])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('ended with exit 1', self.alerts[0])
+
     def test_the_alert_goes_through_the_machine_file_channel(self):
         """The alert channel of fork-kit/common/alert.py: its command gets the text on stdin and the kit and event
         in its environment. Without a channel the status says so (the gardener's cleaner-daily check reads it)."""
@@ -552,6 +568,8 @@ MUTATIONS = {
                                    'test_a_failed_run_alerts_once_a_day_and_its_status_says_why'),
     'daily: the same failure once a day': ('daily', "and at - _seconds(before['alertedAt']) < ALERT_EVERY)",
                                            'and False)', Daily, 'test_a_failed_run_alerts_once_a_day_and_its_status_says_why'),
+    'daily: a crash writes a failed status': ('daily', "    except Exception as ex:         # a bug", "    except ImportError as ex:         # a bug",
+                                              Daily, 'test_a_crash_writes_a_failed_status_and_alerts'),
     'daily: once a day unless the disk is low': ('daily', "if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):",
                                                  "if cfg.daily_mode != 'run':", Daily,
                                                  'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
