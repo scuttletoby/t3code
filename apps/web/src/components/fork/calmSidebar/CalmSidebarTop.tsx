@@ -5,21 +5,18 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import type { ReactNode } from "react";
 
 import { Badge } from "../../ui/badge";
 import { CollapsibleSectionHeader } from "../../ui/collapsible-section-header";
-import { calmGroupText, type CalmSidebarView } from "./calmSidebar.logic";
+import {
+  calmGroupText,
+  calmListRows,
+  type CalmRowSection,
+  type CalmSidebarView,
+} from "./calmSidebar.logic";
 
-/** The list section a role row is drawn as: its own state, so its row actions stay right. */
-export type CalmRowSection = "pinned" | "active" | "snoozed" | "settled";
-
-function calmRowSection(thread: EnvironmentThreadShell, now: string): CalmRowSection {
-  if (thread.settledOverride === "settled") return "settled";
-  if (effectiveSnoozed(thread, { now })) return "snoozed";
-  return thread.pinnedAt != null ? "pinned" : "active";
-}
+export type { CalmRowSection } from "./calmSidebar.logic";
 
 function RoleHeading(props: { readonly children: ReactNode }) {
   return (
@@ -52,18 +49,18 @@ export function CalmSidebarTop(props: {
       </li>
     );
   }
-  const now = view.now;
-  const assistants = view.roleRows.filter((row) => row.role === "assistant");
-  const orchestrators = view.roleRows.filter((row) => row.role === "orchestrator");
+  const rows = calmListRows(view);
+  const assistants = rows.filter((row) => row.role === "assistant");
+  const orchestrators = rows.filter((row) => row.role === "orchestrator");
   const group = calmGroupText(view);
   return (
     <>
       {assistants.length > 0 ? <RoleHeading>Assistant</RoleHeading> : null}
-      {assistants.map((row) => props.render(row.thread, calmRowSection(row.thread, now)))}
+      {assistants.map((row) => props.render(row.thread, row.section))}
       {orchestrators.length > 0 ? (
         <RoleHeading>{orchestrators.length === 1 ? "Orchestrator" : "Orchestrators"}</RoleHeading>
       ) : null}
-      {orchestrators.map((row) => props.render(row.thread, calmRowSection(row.thread, now)))}
+      {orchestrators.map((row) => props.render(row.thread, row.section))}
       <li
         role="presentation"
         data-thread-selection-safe
