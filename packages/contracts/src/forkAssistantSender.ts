@@ -1,7 +1,7 @@
 /**
- * Fork: a message from this machine's `threadRoles.assistant` thread says the user's assistant sent
- * it. The id is held per process (the note is made in a pure function with three callers); the
- * server keeps it current (apps/server/src/fork/assistantSenderRole.ts). `null`: upstream's note.
+ * Fork: a message from the thread holding `threadRoles.assistant` says the user's assistant sent it.
+ * The server sets the id per process (apps/server/src/fork/assistantSenderRole.ts); `null`: upstream's
+ * note. Made when rendered, so a handoff labels old messages by today's role (docs/fork/README.md).
  */
 import type { ThreadId } from "./baseSchemas.ts";
 import type { OrchestrationV2Actor, OrchestrationV2LinkedSender } from "./orchestrationV2.ts";
