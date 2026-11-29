@@ -244,6 +244,9 @@ describe("bounded binary previews", () => {
         file={file}
       />,
     );
+    // Fork: a cold browser loads the lazy image view first, which can outlast waitFor's 1 s.
+    const failed = () => expect(screen.container.textContent).toContain("Unable to load image.");
+    await vi.waitFor(failed, 10_000);
     await vi.waitFor(() =>
       expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
         "The attachment is unavailable.",
@@ -490,6 +493,9 @@ it("refreshes authorization and retries a failed streamed attachment", async () 
     await act(() =>
       screen.container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click(),
     );
+    // Fork: the retry boots a fresh large-text worker, which can outlast waitFor's 1 s too.
+    const recovered = () => expect(screen.container.textContent).toContain("recovered text");
+    await vi.waitFor(recovered, 10_000);
     await vi.waitFor(() => expect(screen.container.textContent).toContain("recovered text"));
     await expect.element(screen.getByRole("button", { name: "Copy contents" })).toBeVisible();
     expect(refresh).toHaveBeenCalledTimes(3);
