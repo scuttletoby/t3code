@@ -1095,6 +1095,93 @@ class Holds(Case):
         self.assertEqual(held, {'ci-slice': (6144, 2000)})
         self.assertFalse([n for n in d['notes'] if 'memory.max' in n], d['notes'])
 
+    # #949: a slice in a user's own systemd manager (a "CI light" slice for small tooling steps)
+    LIGHT = f'user.slice/user-{UID}.slice/user@{UID}.service/ci-light.slice'
+
+    def light(self, anon_mb, limit=str(2048 * MB)):
+        self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')
+        if limit is not None:
+            self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.max', f'{limit}\n')
+
+    def test_a_user_manager_slice_in_use_holds_its_budget_less_its_use(self):
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        self.light(500)                             # busy: every caller keeps what it can still grow to
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (2048, 500)}), d['notes'])
+        self.assertEqual(d['memory']['holdMb'], 2048 - 500)
+        self.light(10)                              # idle (at most inUseFromMb): holds nothing
+        code, d, held = self.held()
+        self.assertEqual((held, d['memory']['holdMb']), ({}, 0))
+        self.light(500, 'max')                      # no limit of its own: the hold's budgetMb
+        self.assertEqual(self.held()[2], {'ci-light': (6144, 500)})
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64, 'users': [hf.user_name()]})
+        self.assertEqual(self.held()[2], {}, 'its own users are not held back, as with every hold')
+
+    def test_a_nested_user_manager_slice_is_accepted(self):
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
+
+    def test_a_missing_or_unreadable_user_manager_slice_is_idle(self):
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        code, d, held = self.held()                 # the slice is not there
+        self.assertEqual((code, held), (0, {}), d['notes'])
+        other = 'user.slice/user-4242.slice/user@4242.service/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': other, 'inUseFromMb': 64})
+        os.unlink(self.m.cache)                     # other settings start "elevated" (#945): a first call here
+        code, d, held = self.held()                 # its user manager is not there either
+        self.assertEqual((code, held), (0, {}), d['notes'])
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        os.unlink(self.m.cache)
+        os.makedirs(f'{self.m.root}/sys/fs/cgroup/{self.LIGHT}')    # there, no memory.stat (no memory controller)
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {}), 'a user manager slice it cannot read is idle')
+        self.assertTrue(any(n.startswith('hold ci-light: no memory controller') and 'idle' in n
+                            for n in d['notes']), d['notes'])
+        self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', 'anon 1')     # cut short: its use is not known
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {}))
+        self.assertTrue(any('memory.stat cannot be read' in n and 'idle' in n for n in d['notes']), d['notes'])
+        self.light(500)
+        hold = dict(label='ci-light', cgroup=self.LIGHT, inUseFromMb=64, budgetMb=6144, users=[])
+        with mock.patch.object(hf, 'ROOT', self.m.root), \
+                mock.patch.object(hf.rd, 'read_piece_demand', side_effect=PermissionError(13, 'denied')):
+            held, notes = hf.held_cgroups(hf.rd.RealHost(self.m.root), [hold], 'someone')
+        self.assertEqual(held, [], 'an unreadable slice never crashes the answer')
+        self.assertTrue(any('cannot be read' in n and 'idle' in n for n in notes), notes)
+
+    def test_a_user_manager_slice_that_is_counted_already_is_not_held(self):
+        # heavy's own slice and T3's agent slices are pieces of the ledger: holding them too would count them twice
+        manager = f'user.slice/user-{UID}.slice/user@{UID}.service'
+        self.m.write(f'{MANAGER}/heavy.slice/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.m.agent('a', 3000)
+        for cgroup in (manager + '/heavy.slice', manager + '/heavy.slice/x.slice', manager + '/app.slice',
+                       manager + '/app.slice/app-t3code.slice', manager + '/app.slice/app-t3code.slice/z.slice'):
+            with self.subTest(cgroup=cgroup):
+                self.holds({'label': 'x', 'cgroup': cgroup})
+                self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+                code, d, held = self.held()
+                self.assertEqual(held, {}, d['notes'])
+                self.assertTrue(any(n.startswith('hold x: ') and 'counted already' in n for n in d['notes']))
+        self.m.write(f'{MANAGER}/other.slice/t3code-x-1.scope/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.m.write(f'{MANAGER}/other.slice/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.holds({'label': 'x', 'cgroup': manager + '/other.slice'})
+        code, d, held = self.held()
+        self.assertEqual(held, {}, 'it holds an agent scope: counted already')
+        self.assertTrue(any(n.startswith('hold x: ') and 'counted already' in n for n in d['notes']), d['notes'])
+
+    def test_a_user_manager_cgroup_that_is_not_a_slice_of_it_is_refused(self):
+        for cgroup in ('user.slice/x', f'user.slice/user-{UID}.slice', f'user.slice/user-{UID}.slice/session-1.scope',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service',
+                       f'user.slice/user-{UID}.slice/user@{UID + 1}.service/ci-light.slice',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service/x.service',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service/ci-light.slice/x.scope'):
+            with self.subTest(cgroup=cgroup):
+                self.holds({'label': 'x', 'cgroup': cgroup})
+                self.assertEqual(self.facts('--fresh'), (1, None))
+
     def test_at_most_8_holds(self):
         many = [{'label': f'r{i}', 'cgroup': f'r{i}.slice'} for i in range(9)]   # 9 distinct labels and cgroups
         self.holds(*many[:8])

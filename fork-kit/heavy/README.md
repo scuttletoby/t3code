@@ -681,6 +681,14 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   Not there: nothing runs in it. There without a memory controller (no `memory.stat`): its whole `budgetMb` is held,
   with a note. Its use cannot be read: the whole budget is held, with a note. A reservation file named like a hold
   (`<label>.conf`) gives a note; both hold.
+- **Holds of a user manager's slice (#949):** a hold may also name a slice in a user's own systemd manager,
+  `user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice` (a "CI light" slice for small tooling steps; nested
+  slices such as `.../ci.slice/ci-light.slice` too), with the same `inUseFromMb` / `budgetMb` rule: while it is
+  busy every other caller keeps room for what it can still grow to. Not there (or its user manager is not): idle.
+  There but unreadable (no memory controller, a `memory.stat` that cannot be read): idle too, with a note (the
+  slice's own `MemoryMax` and earlyoom bound it, so it never holds every caller back). One that is, holds or is in
+  heavy's slice or T3's agent slices (`app.slice`, `app-t3code*`, a `t3code-*.scope`) holds nothing, with a note:
+  those are counted in the ledger already.
 - **Cache:** `/run/user/<uid>/heavy-facts-v<version>-<hash>.json`, one file per kit version and settings (slice,
   queue, reservations folder, user, holds), so two callers of one user with other settings, or an old and a new
   kit, never share one and each one's hold-down steps down on its own (or one file, `$HEAVY_FACTS_CACHE`), 0600,
@@ -818,8 +826,8 @@ for one and not for the other. A machine with the kit from before the swap trend
   UTF-8 text holds nothing and is a note. Two `t3-capacity` runs at once only read reserve.d (nothing writes
   there), so they read the same reservations.
 - **Machine file** missing, or without `heavy` or `capacity`: no holds. Broken (not JSON, an unknown key, a wrong
-  value, a `user.slice` cgroup, a label twice, a cgroup in or the same as another hold's, more than 8 holds,
-  writable by others): `heavy facts` gives no answer, so
+  value, a `user.slice` cgroup that is not a user manager's slice, a label twice, a cgroup in or the same as another
+  hold's, more than 8 holds, writable by others): `heavy facts` gives no answer, so
   `t3-capacity` says `NOT OK` naming the key. A changed file is read again at once (the cache key holds it).
 
 ### Settings: the machine file's `heavy.disk`
@@ -852,10 +860,27 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 | Key in a hold | Default  | What                                                                             |
 | ------------- | -------- | -------------------------------------------------------------------------------- |
 | `label`       | required | the name in `reservations:` (lower-case letters, digits, `_ . -`; at most 40)    |
-| `cgroup`      | required | its folder below the cgroup root; never below `user.slice` (counted already)     |
+| `cgroup`      | required | its folder below the cgroup root; below `user.slice` only a user manager's slice |
 | `inUseFromMb` | 1024     | held only while it uses more than this                                           |
 | `budgetMb`    | 6144     | its budget when its `memory.max` is `max`, cannot be read or is not there        |
 | `users`       | `[]`     | user name patterns (`fnmatch`) whose own budget it is: never held back from them |
+
+A slice in a user's systemd manager (#949), here a "CI light" slice of user 1000 that its own steps may use:
+
+```json
+"holds": [
+  {
+    "label": "ci-light",
+    "cgroup": "user.slice/user-1000.slice/user@1000.service/ci-light.slice",
+    "inUseFromMb": 64,
+    "budgetMb": 2048
+  }
+]
+```
+
+Give the slice a `MemoryMax=` (its `memory.max` is the budget; `budgetMb` only when it has none) and a small
+`inUseFromMb`, so a light step counts as busy as soon as it runs. Never heavy's slice or T3's agent slices (counted
+already: such a hold holds nothing, with a note).
 
 At most 8 holds, none in another's cgroup (it would hold the same room twice). The sweep and the queue accept the
 `capacity` key and leave it to `heavy facts`.
