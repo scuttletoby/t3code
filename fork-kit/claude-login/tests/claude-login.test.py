@@ -879,7 +879,7 @@ class RealTmux(unittest.TestCase):
         lines = [f'{what}: exit {code}', 'output:', out.rstrip() or '(none)']
         sock = os.path.join(self.tmp, f'tmux-{os.getuid()}', 'claude-login')
         lines.append(f'socket {sock}: {"there" if os.path.exists(sock) else "missing"}')
-        r = self.tmux('list-sessions', '-F', '#{session_name} created=#{session_created} pid=#{pid} '
+        r = self.tmux('list-sessions', '-F', '#{session_name} created=#{session_created} server=#{pid} pane=#{pane_pid} '
                       'dead=#{pane_dead} status=#{pane_dead_status}')
         lines.append(f'list-sessions: exit {r.returncode}')
         lines += [f'  {line}' for line in (r.stdout + r.stderr).splitlines()]
