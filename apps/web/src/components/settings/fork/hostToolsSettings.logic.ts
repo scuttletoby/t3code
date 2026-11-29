@@ -30,7 +30,7 @@ export interface HostToolsComputerRow {
   /** Listed among this machine's links; an entry for a computer no longer linked is not. */
   readonly linked: boolean;
   readonly pick: HostToolsComputerPick;
-  /** The stored `offUntil` time, when the pick is `offUntil`. */
+  /** The stored `offUntil` time, when the pick is `offUntil` (a time ahead; one passed picks `on`). */
   readonly until: string | null;
   /** What a call would find now, in words. */
   readonly state: string;
@@ -70,10 +70,11 @@ function computerState(
   }
   if (availability === "off") return { pick: "off", until: null, state: "Off" };
   const until = availability.offUntil;
-  // As `hostToolsAccess` reads it: from the `offUntil` time on, the computer is on again.
+  // As `hostToolsAccess` reads it: from the `offUntil` time on, the computer is on again, so the
+  // picker shows On (the entry stays as written until the next change to this computer).
   return Date.parse(until) > now
     ? { pick: "offUntil", until, state: `Off until ${formatTime(until)}` }
-    : { pick: "offUntil", until, state: `On again since ${formatTime(until)}` };
+    : { pick: "on", until: null, state: `On again since ${formatTime(until)}` };
 }
 
 /**
@@ -145,9 +146,13 @@ export function hostToolsWithComputer(
   availability: HostToolsComputerAvailability | null,
 ): HostToolsSettingsPatch {
   const next = patchOf(settings);
-  const computers: Record<string, HostToolsComputerAvailability> = { ...next.computers };
-  delete computers[environmentId];
-  if (availability !== null && availability !== "on") computers[environmentId] = availability;
+  // Built from entries, never by assignment: an id such as `__proto__` is then its own entry.
+  const others = Object.entries(next.computers).filter(([id]) => id !== environmentId);
+  const computers = Object.fromEntries(
+    availability !== null && availability !== "on"
+      ? [...others, [environmentId, availability]]
+      : others,
+  );
   return { ...next, computers: computers as HostToolsSettingsPatch["computers"] };
 }
 

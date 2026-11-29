@@ -44,7 +44,7 @@ describe("hostToolsComputerRows", () => {
     ]);
   });
 
-  it("an off-until time ahead reads as off, one passed as on again, as hostToolsAccess reads them", () => {
+  it("an off-until time ahead reads as off, one passed as on again (the picker too), as hostToolsAccess reads them", () => {
     const settings = read({
       computers: {
         pc: { offUntil: "2026-11-30T08:00:00Z" },
@@ -55,7 +55,7 @@ describe("hostToolsComputerRows", () => {
     const rows = hostToolsComputerRows(settings, LINKS, NOW, time);
     expect(rows.map((row) => [row.pick, row.until, row.state])).toEqual([
       ["offUntil", "2026-11-30T08:00:00Z", "Off until T(2026-11-30T08:00:00Z)"],
-      ["offUntil", "2026-11-29T11:00:00Z", "On again since T(2026-11-29T11:00:00Z)"],
+      ["on", null, "On again since T(2026-11-29T11:00:00Z)"],
     ]);
     expect(hostToolsAccess(settings, { environmentId: "pc", projectId: "p", now: NOW }).ok).toBe(
       false,
@@ -123,6 +123,19 @@ describe("the whole value a change saves", () => {
       projects: ["a", "b"],
     });
     expect(hostToolsWithComputer(settings, "pc", null).computers).toEqual({});
+  });
+
+  it("a computer whose id is an Object name (constructor, __proto__) saves and clears as its own entry", () => {
+    for (const id of ["constructor", "__proto__", "toString"]) {
+      const off = hostToolsWithComputer(read({}), id, "off");
+      expect(Object.keys(off.computers)).toEqual([id]);
+      expect(Object.getOwnPropertyDescriptor(off.computers, id)?.value).toBe("off");
+      const stored = read(JSON.parse(`{"computers":{"${id}":"off"},"projects":[]}`));
+      expect(Object.keys(hostToolsWithComputer(stored, id, "on").computers)).toEqual([]);
+      expect(Object.keys(hostToolsWithComputer(stored, "pc", "off").computers).toSorted()).toEqual(
+        [id, "pc"].toSorted(),
+      );
+    }
   });
 
   it("allowing a project adds it once, at the end; refusing one keeps the others' order", () => {

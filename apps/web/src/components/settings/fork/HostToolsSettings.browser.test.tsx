@@ -9,11 +9,14 @@ import { userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { render } from "../../../../test/render";
 
+type Links = Array<{ environmentId: string; label: string }> | "loading" | { error: string };
+
 const state = vi.hoisted(() => ({
   settings: {} as ServerSettings,
   targets: 1,
-  links: [] as Array<{ environmentId: string; label: string }>,
+  links: [] as Links,
   update: vi.fn((_patch: unknown) => {}),
+  refresh: vi.fn(() => {}),
 }));
 
 function scope() {
@@ -65,12 +68,17 @@ vi.mock(import("../../../state/session"), async (original) => ({
 }));
 vi.mock(import("../../../state/query"), async (original) => ({
   ...(await original()),
-  useEnvironmentQuery: (() => ({
-    data: { links: state.links },
-    error: null,
-    isPending: false,
-    refresh: () => {},
-  })) as never,
+  useEnvironmentQuery: (() =>
+    state.links === "loading"
+      ? { data: null, error: null, isPending: true, refresh: state.refresh }
+      : "error" in state.links
+        ? { data: null, error: state.links.error, isPending: false, refresh: state.refresh }
+        : {
+            data: { links: state.links },
+            error: null,
+            isPending: false,
+            refresh: state.refresh,
+          }) as never,
 }));
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
@@ -85,14 +93,12 @@ import { HostToolsSettings } from "./HostToolsSettings";
 
 const decode = Schema.decodeUnknownSync(ServerSettings);
 
-function setup(
-  hostTools: unknown,
-  changes: { targets?: number; links?: Array<{ environmentId: string; label: string }> } = {},
-) {
+function setup(hostTools: unknown, changes: { targets?: number; links?: Links } = {}) {
   state.settings = decode(hostTools === undefined ? {} : { hostTools });
   state.targets = changes.targets ?? 1;
   state.links = changes.links ?? [{ environmentId: "pc", label: "Desk PC" }];
   state.update.mockReset();
+  state.refresh.mockReset();
 }
 
 describe("HostToolsSettings", () => {
@@ -188,6 +194,93 @@ describe("HostToolsSettings", () => {
         .not.toBeInTheDocument();
       await userEvent.click(screen.getByRole("button", { name: "Reset host tools to default" }));
       expect(state.update).toHaveBeenCalledWith({ hostTools: { computers: {}, projects: [] } });
+    }
+  });
+
+  it("while the linked computers load, shows no computer row, so no Remove of a stored entry", async () => {
+    setup({ computers: { pc: "off" }, projects: [] }, { links: "loading" });
+    {
+      await using screen = await render(<HostToolsSettings />);
+      await expect.element(screen.getByText("Loading linked computers…")).toBeInTheDocument();
+      await expect
+        .element(screen.getByRole("list", { name: "Linked computers" }))
+        .not.toBeInTheDocument();
+      await expect.element(screen.getByText(/no longer linked/)).not.toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: "Remove" })).not.toBeInTheDocument();
+      expect(state.update).not.toHaveBeenCalled();
+    }
+  });
+
+  it("when the linked computers fail to load, shows the error and Retry and no computer row", async () => {
+    setup({ computers: { pc: "off" }, projects: [] }, { links: { error: "Machine offline." } });
+    {
+      await using screen = await render(<HostToolsSettings />);
+      await expect
+        .element(screen.getByRole("alert"))
+        .toMatchTextContent("Could not load this machine's linked computers: Machine offline.");
+      await expect
+        .element(screen.getByRole("list", { name: "Linked computers" }))
+        .not.toBeInTheDocument();
+      await expect.element(screen.getByRole("button", { name: "Remove" })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(state.refresh).toHaveBeenCalledTimes(1);
+      expect(state.update).not.toHaveBeenCalled();
+    }
+  });
+
+  it("an Off until time that has passed shows On in the picker, with when it came back on", async () => {
+    setup({ computers: { pc: { offUntil: "2020-01-01T08:00:00Z" } }, projects: [] });
+    {
+      await using screen = await render(<HostToolsSettings />);
+      await expect.element(screen.getByText(/^On again since /)).toBeInTheDocument();
+      await expect
+        .element(screen.getByRole("combobox", { name: "Host tools on Desk PC" }))
+        .toMatchTextContent(/^\s*On\s*$/);
+      await expect
+        .element(screen.getByLabelText("Host tools on Desk PC: off until"))
+        .not.toBeInTheDocument();
+    }
+  });
+
+  it("a listed project id this machine does not know stays listed, and switching it off removes it", async () => {
+    setup({ computers: {}, projects: ["project-gone", "project-game"] });
+    {
+      await using screen = await render(<HostToolsSettings />);
+      await expect
+        .element(screen.getByText(/not a project here; kept as written/))
+        .toBeInTheDocument();
+      const gone = screen.getByRole("switch", { name: "project-gone may use host tools" });
+      await expect.element(gone).toBeChecked();
+      await userEvent.click(gone);
+      expect(state.update).toHaveBeenCalledWith({
+        hostTools: { computers: {}, projects: ["project-game"] },
+      });
+    }
+  });
+
+  it("a computer whose id is an Object name such as constructor reads and saves as its own entry", async () => {
+    setup(undefined, { links: [{ environmentId: "constructor", label: "Odd PC" }] });
+    {
+      await using screen = await render(<HostToolsSettings />);
+      const picker = screen.getByRole("combobox", { name: "Host tools on Odd PC" });
+      await expect.element(picker).toMatchTextContent(/^\s*On\s*$/);
+      await userEvent.click(picker);
+      await userEvent.click(page.getByRole("option", { name: "Off", exact: true }));
+      expect(state.update).toHaveBeenLastCalledWith({
+        hostTools: { computers: { constructor: "off" }, projects: [] },
+      });
+    }
+    setup(
+      { computers: { constructor: "off" }, projects: [] },
+      { links: [{ environmentId: "constructor", label: "Odd PC" }] },
+    );
+    {
+      await using again = await render(<HostToolsSettings />);
+      const picker = again.getByRole("combobox", { name: "Host tools on Odd PC" });
+      await expect.element(picker).toMatchTextContent(/^\s*Off\s*$/);
+      await userEvent.click(picker);
+      await userEvent.click(page.getByRole("option", { name: "On", exact: true }));
+      expect(state.update).toHaveBeenLastCalledWith({ hostTools: { computers: {}, projects: [] } });
     }
   });
 

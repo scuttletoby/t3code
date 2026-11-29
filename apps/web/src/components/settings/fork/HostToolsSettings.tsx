@@ -130,11 +130,15 @@ function ComputersRow({
   );
   // The minute tick is UTC without its zone (`2026-11-29T19:27`).
   const now = Date.parse(`${useNowMinute()}:00Z`);
-  const rows = hostToolsComputerRows(shown, links.data?.links ?? [], now, formatTime);
-  const empty = links.error
-    ? `Could not load this machine's linked computers: ${links.error}`
-    : links.data === null
-      ? "Loading linked computers…"
+  // Rows only from a loaded list: while it loads or after it failed, every stored entry would read as
+  // "no longer linked" and offer Remove, which switches a still-linked computer back on.
+  const loaded = links.error === null ? (links.data?.links ?? null) : null;
+  const rows = loaded === null ? [] : hostToolsComputerRows(shown, loaded, now, formatTime);
+  const empty =
+    loaded === null
+      ? links.error === null
+        ? "Loading linked computers…"
+        : null
       : rows.length === 0
         ? "No linked computer. Link one under Linked environments."
         : null;
@@ -144,6 +148,16 @@ function ComputersRow({
       lockPaths={LOCK}
       description="Per linked computer: On, Off, or Off until a time, from which it is on again. A computer with no switch set is on."
     >
+      {links.error !== null ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 pb-2 text-xs">
+          <span className="text-destructive-foreground">
+            Could not load this machine&apos;s linked computers: {links.error}
+          </span>
+          <Button size="xs" variant="outline" onClick={() => links.refresh()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
       {empty !== null ? (
         <p className="pb-2 text-xs text-muted-foreground" role="status">
           {empty}
@@ -178,13 +192,13 @@ function ComputerItem({
 }) {
   // A picked "Off until…" saves only once a time is set; until then the field shows.
   const [picking, setPicking] = useState(false);
-  const [draft, setDraft] = useState(
-    row.until === null ? hostToolsLocalInputValue(new Date(now + 3_600_000).toISOString()) : "",
-  );
+  // Null until typed in: the field then shows the stored time ahead, else an hour from now (also for
+  // a row whose time passed while it was shown). Once typed in, it shows what was typed, even empty.
+  const [draft, setDraft] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const pick: HostToolsComputerPick = picking ? "offUntil" : row.pick;
   const fieldValue =
-    draft !== "" || row.until === null ? draft : hostToolsLocalInputValue(row.until);
+    draft ?? hostToolsLocalInputValue(row.until ?? new Date(now + 3_600_000).toISOString());
   const option = HOST_TOOLS_COMPUTER_PICKS.find((candidate) => candidate.value === pick);
   const label = `Host tools on ${row.label}`;
   return (
@@ -250,7 +264,7 @@ function ComputerItem({
                 return;
               }
               setPicking(false);
-              setDraft("");
+              setDraft(null);
               onSave({ offUntil: result.offUntil });
             }}
           >
