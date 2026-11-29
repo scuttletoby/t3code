@@ -44,6 +44,7 @@ import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
 import * as ModelPolicyCheck from "../../../fork/modelPolicyCheck.ts"; // Fork: model policy
 import { launchGate } from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots, linked pacing
+import * as PlacedWorktree from "../../../fork/placedWorktree.ts"; // Fork: placement P7
 import {
   providerOptionDescriptors,
   refuseAgentModePick,
@@ -432,6 +433,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 startFromOrigin: projectSettings.newWorktreesStartFromOrigin,
               }
             : requestedStrategy;
+        yield* PlacedWorktree.fetchPinnedBase({ projectId, strategy, input, replaying }); // Fork: placement P7
         // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
         if (!replaying && strategy?.type === "worktree")
           yield* ThreadLaunch.ThreadLaunchService.pipe(
