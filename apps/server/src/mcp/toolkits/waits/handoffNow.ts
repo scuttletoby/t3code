@@ -47,7 +47,7 @@ const skipText = (reason: HandoffSkipReason): string => {
 };
 
 /** What happens, for the agent. */
-export function handoffNowResult(answer: HandoffRequestAnswer): HandoffNowToolResult {
+function handoffNowResult(answer: HandoffRequestAnswer): HandoffNowToolResult {
   switch (answer.kind) {
     case "queued":
       return {
