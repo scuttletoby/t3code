@@ -1328,7 +1328,7 @@ class ItemCapacity(Base):
     def setUp(self):
         super().setUp()
         self.cfg['machines']['north']['maxAgents'] = 0
-        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['cap', '1536']}
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['cap', '1536'], 'mbArg': True}
 
     def test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes(self):
         self.w.capacity[('cap', '3072')] = (1, 'available=2000MB swapfree=900MB\nNOT OK\n')
@@ -1377,6 +1377,58 @@ class ItemCapacity(Base):
         self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=1100MB\nNOT OK\n')
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l0', 'l1'])
+
+    def test_a_smaller_capacity_mb_never_lowers_the_rule_number(self):
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap',)] = (1, 'available=600MB swapfree=1100MB\nNOT OK\n')
+        self.item('w1', capacityMb=256)
+        self.item('l1', kind='lens', capacityMb=512)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])                   # the rule's 1536 and 1024 are the floor
+        self.assertIn(['cap', '1536'], self.w.ran)
+        self.assertNotIn(['cap', '256'], self.w.ran)
+        lines = self.log_lines()
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 1536 MB on local: local capacity NOT OK (cap 1536)'
+                            in l for l in lines))
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 1024 MB on local: local low on memory' in l
+                            for l in lines))
+        self.w.capacity[('cap', '1536')] = (0, 'OK\n')
+        self.w.capacity[('cap',)] = (1, 'available=1100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'w1'])
+
+    def test_a_trailing_number_is_replaced_only_when_the_rule_says_it_is_mb(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['memcheck', '--timeout', '30']}
+        self.item('w1', capacityMb=3072, priority=1)
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertEqual(self.w.ran, [['memcheck', '--timeout', '30']])   # for w0 only, and never --timeout 3072
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 3072 MB on local: its capacity rule (memcheck '
+                            '--timeout 30) does not end in an MB number to replace' in l for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_a_t3_capacity_rule_needs_no_change_and_mb_arg_false_turns_it_off(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['/usr/local/bin/t3-capacity', '1536']}
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.ran, [['/usr/local/bin/t3-capacity', '3072']])
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['t3-capacity', '1536'], 'mbArg': False}
+        self.item('w2', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertTrue(any('waiting w2:' in l and 'does not end in an MB number to replace' in l
+                            for l in self.log_lines()))
+
+    def test_a_command_that_is_only_a_number_is_not_replaced(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['1536'], 'mbArg': True}
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.ran, [])                          # the program itself is never swapped
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting w1:' in l and 'does not end in an MB number to replace' in l
+                            for l in self.log_lines()))
 
     def test_a_rule_with_no_number_to_replace_never_passes_for_it(self):
         self.cfg['machines']['local']['capacity']['writer'] = {'command': ['sh', '-c', 'cap 1536']}
@@ -3021,11 +3073,34 @@ class FixRed(Base):
 
 MUTATIONS = {
     'an item asks for its own capacityMb': (
-        "            command[-1] = str(mb)\n", "            pass\n",
+        "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
         'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),
+    'a smaller capacityMb never lowers the rule number': (
+        "            command[-1] = str(max(mb, int(command[-1])))\n", "            command[-1] = str(mb)\n",
+        'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
     'a free rule takes the item capacityMb': (
-        "            free['availableMb'] = mb\n", "            pass\n",
+        "            free['availableMb'] = max(mb, int(free.get('availableMb', 0)))\n", "            pass\n",
         'ItemCapacity.test_a_free_rule_takes_the_number_as_its_available_mb'),
+    'a smaller capacityMb never lowers the free rule availableMb': (
+        "            free['availableMb'] = max(mb, int(free.get('availableMb', 0)))\n",
+        "            free['availableMb'] = mb\n",
+        'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
+    'a trailing number is replaced only when the rule says it is MB': (
+        "        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'\n",
+        "        mb_arg = True\n",
+        'ItemCapacity.test_a_trailing_number_is_replaced_only_when_the_rule_says_it_is_mb'),
+    'a t3-capacity rule says its trailing number is MB': (
+        "        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'\n",
+        "        mb_arg = rule.get('mbArg') is True\n",
+        'ItemCapacity.test_a_t3_capacity_rule_needs_no_change_and_mb_arg_false_turns_it_off'),
+    'a command that is only a number is not replaced': (
+        "        swapped = mb_arg and len(command) > 1 and re.fullmatch",
+        "        swapped = mb_arg and re.fullmatch",
+        'ItemCapacity.test_a_command_that_is_only_a_number_is_not_replaced'),
+    'capacityMb 2048.0 is the whole number 2048': (
+        "            mb = int(mb)                  # 3072.0 is 3072; Infinity and NaN are not whole numbers\n",
+        "            pass\n",
+        'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
     'no number to replace fails closed': (
         "        if mb is not None and not swapped and not free:\n", "        if False:\n",
         'ItemCapacity.test_a_rule_with_no_number_to_replace_never_passes_for_it'),

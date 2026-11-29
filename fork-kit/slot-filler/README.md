@@ -80,11 +80,13 @@ without printing it).
 - `capacityMb` (optional, a whole number above 0): the memory this item needs, when it is more than its kind's rule
   asks for (a writer that runs a browser test or Gradle: 3072 where writers are checked at 1536). On each machine the
   filler asks that machine's capacity rule for the item's kind (`capacity.<kind>`, Config) with this number in
-  place of the kind's: the command's last argument is replaced when it is a whole number (`["t3-capacity", "1536"]`
-  is run as `t3-capacity 3072`), and a `free` rule's `availableMb` becomes this number (`swapfreeMb` stays). Until
+  place of the kind's when it is larger, never a smaller one (an item at 256 is still checked at the rule's 1536):
+  the command's last argument is replaced when the rule says it is the MB number (a `t3-capacity` command, or
+  `"mbArg": true`; `["t3-capacity", "1536"]` is run as `t3-capacity 3072`), and a `free` rule's `availableMb`
+  becomes this number (`swapfreeMb` stays). Until
   that passes the item stays queued, and the log says so once ("waiting `<id>`: no machine has room (waiting for
   3072 MB on `<machine>`: ...)"), so the child never starts on the smaller check only to wait inside for memory. A rule
-  with neither (its command ends in something else, and no `free`) never passes for such an item ("its capacity
+  with neither (no MB last argument, and no `free`) never passes for such an item ("its capacity
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
@@ -394,7 +396,9 @@ checkout:
   takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
   `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used). End the
-  command in the kind's MB number (`["t3-capacity", "1536"]`) so an item's `capacityMb` can take its place (Queue).
+  command in the kind's MB number (`["t3-capacity", "1536"]`) so an item's larger `capacityMb` can take its place
+  (Queue). A `t3-capacity` command's last argument is taken as MB; for another command set `"mbArg": true` (and
+  `"mbArg": false` turns it off). Any other trailing number (`--timeout 30`) is never replaced.
 - `usage`: `maxUsedPercent` (95), `maxAgeMinutes` (90), `cacheDir` (`~/.t3/caches`), `remoteAccounts`
   `{environmentId: {account: meterName}}`, read from `guardConfig` when given. A machine is skipped for an
   account whose meter (`<cacheDir>/<meter>.json` `usageLimits`) has a window at or above `maxUsedPercent`, or was
@@ -470,6 +474,8 @@ checkout:
   answer logs nothing new. Once the start is asked, the item's start goes on as any other (a retry from a
   left-over marker is not checked again). Old queue and backlog items have no `capacityMb` and old configs need no
   change: both are checked exactly as before; a rule that does not end in a number only matters to items that set it.
+  One edge, once, during the update: a marker left by an older filler for an item with `capacityMb` was checked at
+  the kind's smaller number, and its retry goes on without the larger check.
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.

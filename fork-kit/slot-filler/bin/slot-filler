@@ -1658,24 +1658,29 @@ class Filler:
 
     def capacity(self, name, kind, mb=None):
         """None when the machine's capacity check for this kind passes, else why not. `mb` (an item's capacityMb)
-        asks the same rule for that many MB in place of the kind's number: it replaces the command's last argument
-        when that is a whole number (`t3-capacity 1536` becomes `t3-capacity 3072`) and the `free` rule's
-        availableMb. A rule with neither never passes for it: nothing there says how much it would ask for."""
+        asks the same rule for that many MB when it is more than the rule's own number, never less: it replaces the
+        command's last argument when the rule says that argument is its MB number (a `t3-capacity` command, or
+        `"mbArg": true`; `t3-capacity 1536` becomes `t3-capacity 3072`) and the `free` rule's availableMb. A rule
+        with neither never passes for it: nothing there says how much it would ask for."""
         cap = (self.cfg['machines'][name].get('capacity') or {})
         rule = cap.get(kind, cap.get('default'))
         if not rule:
             return None
         command, free = [str(a) for a in rule['command']], dict(rule.get('free') or {})
-        swapped = len(command) > 1 and re.fullmatch(r'[0-9]+', command[-1]) is not None
+        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'
+        swapped = mb_arg and len(command) > 1 and re.fullmatch(r'[0-9]+', command[-1]) is not None
+        asked = []
         if mb is not None and swapped:
-            command[-1] = str(mb)
-        if mb is not None and free:
-            free['availableMb'] = mb
+            command[-1] = str(max(mb, int(command[-1])))
+            asked.append(int(command[-1]))
+        if mb is not None and free and str(free.get('availableMb', 0)).isdigit():   # else unreadable: fails closed
+            free['availableMb'] = max(mb, int(free.get('availableMb', 0)))
+            asked.append(free['availableMb'])
         if mb is not None and not swapped and not free:
             return (f'waiting for {mb} MB on {name}: its capacity rule ({" ".join(command)}) does not end in an MB '
-                    'number to replace')
+                    'number to replace (a t3-capacity command, or "mbArg": true)')
         why = self.capacity_check(name, command, free)
-        return f'waiting for {mb} MB on {name}: {why}' if why and mb is not None else why
+        return f'waiting for {max(asked)} MB on {name}: {why}' if why and mb is not None else why
 
     def capacity_check(self, name, command, free):
         rc, out = self.w.run(command)
