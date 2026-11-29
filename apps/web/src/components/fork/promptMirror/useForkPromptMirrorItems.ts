@@ -2,14 +2,16 @@
  * Fork (prompt mirror): what a parent thread's open delegated tasks wait on, as read-only banners
  * (`GET /api/fork/prompt-mirror`), joined into both ChatView banner lists. Read on each thread
  * change and polled, since a child's prompt need not change the parent's shell. Primary only.
+ * A question or approval upstream already shows answerable in this parent is left to it.
  */
 import type { MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
 import { useEffect, useState } from "react";
 
-import { useQuietThreadShell } from "../../../state/entities";
+import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entities";
+import { useConnectedEnvironmentIds } from "../../../state/environments";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 import type { PromptMirrorRead } from "./promptMirrorApi";
-import { isNotKnown, promptMirrorItems } from "./promptMirrorItems";
+import { entriesNotShownHere, isNotKnown, promptMirrorItems } from "./promptMirrorItems";
 
 /**
  * While cards of open prompts show: they go once their prompt is answered, which the parent's shell
@@ -65,6 +67,9 @@ export function useForkPromptMirrorItems(
   const environmentId = threadRef?.environmentId ?? null;
   const threadId = threadRef?.threadId ?? null;
   const shell = useQuietThreadShell(threadRef);
+  // Upstream's children asking this parent, on every environment this app is connected to.
+  const shownHere = useChildThreadInputs(threadRef);
+  const connected = useConnectedEnvironmentIds();
   // The thread's change marker: a turn end, a request, a wake from a waiting task.
   const changed = shell?.updatedAt ?? null;
   const [read, setRead] = useState<{
@@ -98,5 +103,7 @@ export function useForkPromptMirrorItems(
     };
   }, [key, environmentId, threadId, changed]);
 
-  return entries.length === 0 ? NONE : promptMirrorItems(entries);
+  const kept =
+    environmentId === null ? entries : entriesNotShownHere(entries, environmentId, shownHere);
+  return kept.length === 0 ? NONE : promptMirrorItems(kept, new Set(connected));
 }

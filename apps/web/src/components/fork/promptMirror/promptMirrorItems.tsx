@@ -1,10 +1,16 @@
 /**
- * Fork (prompt mirror): the prompt mirror's cards as composer banners in the parent thread. Read
- * only: each prompt is answered in its task's own thread, on the machine that asked. A card shows
- * the task, the machine, the kind and its label (an approval's kind, a card's label), never a value.
+ * Fork (prompt mirror): the mirror's read-only cards as composer banners in the parent thread, never
+ * a value. A question or approval that upstream already shows answerable here (a task on a machine
+ * this app is connected to) is left to upstream's card; the mirror covers the rest.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { MirrorEntry, MirrorKind, MirrorUnknownReason } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  MirrorEntry,
+  MirrorKind,
+  MirrorUnknownReason,
+  ThreadId,
+} from "@t3tools/contracts";
 import { CircleHelpIcon, KeyRoundIcon, ShieldQuestionIcon } from "lucide-react";
 
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
@@ -40,7 +46,50 @@ const entryKey = (entry: MirrorEntry): string =>
 export const isNotKnown = (entry: MirrorEntry): boolean =>
   entry.status === "unknown" || entry.kind === null;
 
-function entryItem(entry: MirrorEntry): ComposerBannerStackItem {
+/** A thread as upstream's child cards name it: its environment and its id. */
+export interface ShownChild {
+  readonly environmentId: EnvironmentId;
+  readonly id: ThreadId;
+}
+
+const childKey = (environmentId: string, threadId: string): string =>
+  `${environmentId}\u0000${threadId}`;
+
+/**
+ * The cards upstream does not already show: an open question or approval of a task whose thread is
+ * among upstream's children asking this parent (`shown`, read from this app's own connections) is
+ * answered on upstream's card, so the mirror drops its read-only copy. Secrets, pairing codes and
+ * cards that are not known always stay: upstream shows none of them in the parent.
+ */
+export function entriesNotShownHere(
+  entries: ReadonlyArray<MirrorEntry>,
+  parentEnvironmentId: EnvironmentId,
+  shown: ReadonlyArray<ShownChild>,
+): ReadonlyArray<MirrorEntry> {
+  if (shown.length === 0) return entries;
+  const keys = new Set(shown.map((child) => childKey(child.environmentId, child.id)));
+  const kept = entries.filter(
+    (entry) =>
+      isNotKnown(entry) ||
+      (entry.kind !== "question" && entry.kind !== "approval") ||
+      !keys.has(childKey(entry.machine?.environmentId ?? parentEnvironmentId, entry.childThreadId)),
+  );
+  return kept.length === entries.length ? entries : kept;
+}
+
+/** Where a question or approval is answered, as the card's description. */
+function answerWhere(entry: MirrorEntry, connected: ReadonlySet<EnvironmentId>): string {
+  if (entry.machine === null || connected.has(entry.machine.environmentId)) {
+    return "Answer it in the task's own thread on that machine.";
+  }
+  const machine = entry.machine.label;
+  return `This app is not connected to ${machine}, so it is answered there, in the task's own thread. Connect ${machine} to this app to answer it here.`;
+}
+
+function entryItem(
+  entry: MirrorEntry,
+  connected: ReadonlySet<EnvironmentId>,
+): ComposerBannerStackItem {
   const id = `fork-prompt-mirror:${entryKey(entry)}`;
   // `isNotKnown`, written out so `entry.kind` narrows below.
   if (entry.status === "unknown" || entry.kind === null) {
@@ -61,15 +110,21 @@ function entryItem(entry: MirrorEntry): ComposerBannerStackItem {
     title: `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`,
     description: secret
       ? "Only you can answer it, in the task's own thread on that machine. Never paste the value in chat."
-      : "Answer it in the task's own thread on that machine.",
+      : answerWhere(entry, connected),
   };
 }
 
-/** The banners for a parent's cards, oldest first as the server lists them; none for no cards. */
+/**
+ * The banners for a parent's cards, oldest first as the server lists them; none for no cards.
+ * `connected`: the environments this app is connected to now, where it could answer a prompt.
+ */
 export function promptMirrorItems(
   entries: ReadonlyArray<MirrorEntry>,
+  connected: ReadonlySet<EnvironmentId>,
 ): ReadonlyArray<ComposerBannerStackItem> {
-  const shown = entries.slice(0, PROMPT_MIRROR_CARDS_SHOWN).map(entryItem);
+  const shown = entries
+    .slice(0, PROMPT_MIRROR_CARDS_SHOWN)
+    .map((entry) => entryItem(entry, connected));
   const rest = entries.slice(PROMPT_MIRROR_CARDS_SHOWN);
   if (rest.length === 0) return shown;
   return [
