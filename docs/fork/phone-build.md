@@ -47,11 +47,11 @@ temporary folder for the signing only and removed afterwards.
 
 The key lives in the repository Environment **`fork-android-release`**, which only `main` can use:
 
-| Name                             | Kind     | What                                                             |
-| -------------------------------- | -------- | ---------------------------------------------------------------- |
-| `FORK_ANDROID_KEYSTORE_BASE64`   | secret   | the PKCS12 keystore, base64; its key's alias is `t3-fork`        |
-| `FORK_ANDROID_KEYSTORE_PASSWORD` | secret   | the keystore's password (also the key's)                         |
-| `FORK_ANDROID_CERT_SHA256`       | variable | the key's certificate SHA-256; a different key is refused        |
+| Name                             | Kind     | What                                                      |
+| -------------------------------- | -------- | --------------------------------------------------------- |
+| `FORK_ANDROID_KEYSTORE_BASE64`   | secret   | the PKCS12 keystore, base64; its key's alias is `t3-fork` |
+| `FORK_ANDROID_KEYSTORE_PASSWORD` | secret   | the keystore's password (also the key's)                  |
+| `FORK_ANDROID_CERT_SHA256`       | variable | the key's certificate SHA-256; a different key is refused |
 
 ## One-time set-up (the owner)
 
