@@ -215,6 +215,7 @@ jobs:
           ref: ${{ inputs.head && github.sha || inputs.ref }}
           sparse-checkout: |
             /package.json
+            /.github/scripts/fork-git-retry.sh
           sparse-checkout-cone-mode: false
 
       - name: Resolve the commit to test
@@ -241,7 +242,9 @@ jobs:
                 echo "::error::head run on $BRANCH: ${#prs[@]} open pull requests from this repository have it as their head; a head run tests one pull request's merge commit, so it fails"
                 exit 1
               fi
-              if ! git fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
+              # Again after a connection error only (fork-git-retry.sh): a missing merge ref fails at once.
+              . .github/scripts/fork-git-retry.sh
+              if ! git_retry fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
                 echo "::error::head run: pull request #${prs[0]} has no merge commit (a conflict?), so nothing a pull request run would test exists; fix the branch and push"
                 exit 1
               fi
