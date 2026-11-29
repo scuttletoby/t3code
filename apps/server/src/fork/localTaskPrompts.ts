@@ -76,7 +76,10 @@ export const readChildRecords = (
  * The run an older task with no run marked owns: the one its spawn started, else the thread's
  * first (upstream's `delegatedTaskRun` in OrchestratorMcpService.ts, which has no export).
  */
-const originalRun = (task: TaskRef, child: ChildRecords): RunId | undefined => {
+const originalRun = (
+  task: TaskRef,
+  child: Pick<ChildRecords, "runs" | "contextTransfers">,
+): RunId | undefined => {
   const spawn = child.contextTransfers.find(
     (transfer) =>
       transfer.type === "subagent_spawn" &&
@@ -89,15 +92,14 @@ const originalRun = (task: TaskRef, child: ChildRecords): RunId | undefined => {
 
 export type TaskRef = Pick<OrchestrationV2Subagent, "id" | "threadId" | "childThreadId">;
 
-/**
- * The prompts of `task` in its thread here, by upstream's `pendingTaskApproval` rule: of its runs
- * that have not ended (a run marked with the task or, for an older task with none marked, only
- * its original run).
- */
-export const localPromptsOf = (task: TaskRef, child: ChildRecords): LocalTaskPrompts => {
+/** The task's runs here that have not ended: marked with the task, or an older task's original run. */
+export const openTaskRuns = (
+  task: TaskRef,
+  child: Pick<ChildRecords, "runs" | "contextTransfers">,
+): ReadonlySet<RunId> => {
   const marked = child.runs.some((run) => run.delegatedTaskId === task.id);
   const legacyRun = marked ? undefined : originalRun(task, child);
-  const taskRuns = new Set(
+  return new Set(
     child.runs
       .filter(
         (run) =>
@@ -107,6 +109,15 @@ export const localPromptsOf = (task: TaskRef, child: ChildRecords): LocalTaskPro
       )
       .map((run) => run.id),
   );
+};
+
+/**
+ * The prompts of `task` in its thread here, by upstream's `pendingTaskApproval` rule: of its runs
+ * that have not ended (a run marked with the task or, for an older task with none marked, only
+ * its original run).
+ */
+export const localPromptsOf = (task: TaskRef, child: ChildRecords): LocalTaskPrompts => {
+  const taskRuns = openTaskRuns(task, child);
   const runOf = (nodeId: NodeId) => child.nodes.find((node) => node.id === nodeId)?.runId ?? null;
   const live = child.runtimeRequests.flatMap((request) => {
     const runId = runOf(request.nodeId);
