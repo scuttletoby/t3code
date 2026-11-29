@@ -293,7 +293,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerLaunchThreads,
         layerReceipts,
         layerOrchestrator,
-        ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
         NodeServices.layer,
         IdAllocator.layer,
         options.getLaunchSettings === undefined
@@ -1404,7 +1404,7 @@ it.effect("keeps a preparation held when the server stops, and the next server p
         Layer.mergeAll(
           CommandReceiptStore.layer,
           IdAllocator.layer,
-          ProjectionStore.layer,
+          ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
           NodeServices.layer,
         ),
       ),
