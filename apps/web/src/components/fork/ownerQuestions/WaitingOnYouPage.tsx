@@ -38,6 +38,7 @@ import { issueEnvironment, useIssueList } from "~/state/issues";
 
 import { needsYou, needsYouCountText, needsYouMachines } from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
+import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
@@ -128,6 +129,7 @@ export function WaitingOnYouPage() {
     needsYouMachines(environments, enabledEnvironmentIds(catalog)),
     (environmentId) => providersByEnvironment.get(environmentId),
   );
+  const pairing = usePairingWaits();
 
   const targets = ownerQuestionTargets(
     environments
@@ -198,7 +200,7 @@ export function WaitingOnYouPage() {
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {onMachines.signedOut.length > 0
+            {onMachines.signedOut.length > 0 || pairing.count > 0
               ? "No owner question is waiting"
               : "Nothing is waiting on you"}
           </EmptyTitle>
@@ -302,6 +304,7 @@ export function WaitingOnYouPage() {
               </p>
             ))}
             <NeedsYouOnMachines view={onMachines} />
+            <NeedsYouPairing view={pairing} />
             {body}
           </WorkspacePageContainer>
         </div>

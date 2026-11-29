@@ -2351,6 +2351,14 @@ Issues entry opens, nothing else; upstream's page files stay as they are (one se
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
 
+The page also lists, under **Pairing that needs you** (#808 row 7, part 3), the pairing steps that
+wait on you: a saved machine where this device waits for approval (with where to approve it and the
+code, as the connection status gives them), and a machine link that expired or ends within 5 days
+(the same rule as Settings → Connections: link it again with a new pairing code from the linked
+machine). Each row has a **Connections** button. The links come from each connected machine's link
+list, asked once when the page opens; a link that is only unreachable or failing is not listed, since
+no pairing step fixes it, and a machine whose list could not be read is named. No server change.
+
 ### `client.workPanelEnabled`
 
 Turns on the work panel on this device
