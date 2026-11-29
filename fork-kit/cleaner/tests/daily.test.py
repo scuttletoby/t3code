@@ -70,6 +70,7 @@ class Case(fx.Case):
         super().setUp()
         self.systemctl, self.units = self.stub('systemctl', STUB_SYSTEMCTL, {})
         self.old, self.old_state = self.stub('old', STUB_OLD, {'lines': []})
+        self.alerts = []
 
     def set_units(self, units):
         with open(self.units, 'w') as f:
@@ -92,14 +93,20 @@ class Case(fx.Case):
     def source(self, name='old-retention', pattern=OLD_PATTERN):
         return {'name': name, 'command': [self.old, 'plan'], 'pattern': pattern}
 
-    def daily(self, cfg, at=None):
+    def daily(self, cfg, at=None, free=1000, alert=None, hourly=False):
+        """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads. Alerts go to
+        self.alerts unless `alert` is given."""
         lines = []
         report = lambda cfg, say, out=None: self.c.report.report(          # noqa: E731
             cfg, say, docker=lambda: {}, host='host-1', mounts=lambda: {'/'}, out=out,
             disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30))
         code = self.c.daily.daily(cfg, lines.append, facts=self.facts, systemctl=self.systemctl, report=report,
-                                  now=lambda: at or self.now)
+                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly,
+                                  alert=alert or (lambda text, run: (self.alerts.append(text) or True, 'sent')))
         return code, lines
+
+    def status(self):
+        return json.loads(self.out('last.json'))
 
     def out(self, name):
         return read(self.path('state', 'daily', name))
@@ -161,7 +168,9 @@ class Daily(Case):
                 self.assertIn('cannot tell whether' if 'fail' in units else 'while an old timer is on', lines[0])
                 self.assertIn(why, lines[0])
                 self.assertTrue(os.path.isdir(job))
-                self.assertFalse(os.path.lexists(self.path('state', 'daily')))   # nothing written either
+                # nothing written either, but the status the gardener reads (and the alert)
+                self.assertEqual(os.listdir(self.path('state', 'daily')), ['last.json'])
+                self.assertEqual(self.status()['exit'], 2)
                 self.assertFalse(os.path.lexists(cfg.log_file))
 
     def test_run_mode_deletes_once_the_old_timers_are_off(self):
@@ -244,6 +253,90 @@ class Daily(Case):
         self.assertEqual(read(run), before)
         self.assertTrue(os.path.isfile(self.path('state', 'daily', f'run-{self.today()}.3.txt')))
 
+    def test_later_the_same_day_it_runs_again_only_on_a_low_disk(self):
+        """The timer starts it every hour: the first start of the day runs whole; a later one deletes again only
+        while the disk has less than lowFreeGB free, and never in compare mode."""
+        first = self.old_dir('job-1')
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        self.assertEqual(cfg.low_free_gb, 50)                               # twice t3-capacity's floor of 25 GB
+        self.assertEqual(self.daily(cfg, hourly=True)[0], 0)
+        self.assertFalse(os.path.exists(first))
+        second = self.old_dir('job-2')
+        code, lines = self.daily(cfg, free=50, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(second))                              # not low: once a day is enough
+        self.assertIn('is not under 50 GB (lowFreeGB): nothing to do', lines[-1])
+        self.assertFalse(os.path.exists(self.path('state', 'daily', f'run-{self.today()}.2.txt')))
+        code, lines = self.daily(cfg, free=49, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.exists(second))                            # low: it runs again
+        self.assertIn('49 GB free', lines[0])
+        # The next day starts whole whatever the disk.
+        third = self.old_dir('job-3')
+        self.assertEqual(self.daily(cfg, at=self.now + 86400, free=1000, hourly=True)[0], 0)
+        self.assertFalse(os.path.exists(third))
+        # Compare mode deletes nothing, so a second start the same day does nothing, low disk or not.
+        compare = self.daily_cfg(timers=['old-retention.timer'])
+        code, lines = self.daily(compare, at=self.now + 86400, free=1, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertIn('compare mode deletes nothing', lines[-1])
+        self.assertFalse(os.path.exists(self.path('state', 'daily', f'plan-{self.today()}.txt')))
+        # By hand (no --hourly) it always runs whole.
+        fourth = self.old_dir('job-4')
+        self.assertEqual(self.daily(cfg, at=self.now + 86400, free=1000)[0], 0)
+        self.assertFalse(os.path.exists(fourth))
+
+    def test_a_failed_run_alerts_once_a_day_and_its_status_says_why(self):
+        self.old_dir('job-1')
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        code, lines = self.daily(cfg)
+        self.assertEqual(code, 2, lines)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('ended with exit 2', self.alerts[0])
+        self.assertIn('refuses to delete while an old timer is on: old-retention.timer', self.alerts[0])
+        status = self.status()
+        self.assertEqual((status['exit'], status['mode'], status['alert']), (2, 'run', 'sent'))
+        self.assertIn('old-retention.timer', status['summary'])
+        # The refusal wrote no run file, so the next hour runs whole again: the same failure is not sent again.
+        code, lines = self.daily(cfg, at=self.now + 3600)
+        self.assertEqual(code, 2, lines)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.status()['alertedAt'], status['alertedAt'])
+        # A day later it is sent again; once the run works the status says so and nothing is sent.
+        self.assertEqual(self.daily(cfg, at=self.now + 86400)[0], 2)
+        self.assertEqual(len(self.alerts), 2)
+        self.set_units(OFF)
+        self.assertEqual(self.daily(cfg, at=self.now + 86400 + 3600)[0], 0)
+        self.assertEqual((self.status()['exit'], len(self.alerts)), (0, 2))
+        # A status file from an older version or broken is read as none: never a crash, never a lost alert.
+        self.file(self.path('state', 'daily', 'last.json'), '{"version": 0, "exit": 2')
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        self.assertEqual(self.daily(cfg, at=self.now + 3 * 86400)[0], 2)
+        self.assertEqual(len(self.alerts), 3)
+
+    def test_the_alert_goes_through_the_machine_file_channel(self):
+        """The alert channel of fork-kit/common/alert.py: its command gets the text on stdin and the kit and event
+        in its environment. Without a channel the status says so (the gardener's cleaner-daily check reads it)."""
+        got = self.path('alert-got')
+        command = self.path('bin-alert')
+        self.file(command, f'#!/bin/sh\n{{ echo "$FORK_KIT_ALERT_KIT $FORK_KIT_ALERT_EVENT"; cat; }} > {got}\n')
+        os.chmod(command, 0o755)
+        path = self.path('machine.json')
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        for section, day in (({'command': [command]}, 0), (None, 1)):
+            with open(path, 'w') as f:
+                json.dump({'version': 1, **({'alert': section} if section else {})}, f)
+            with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
+                    mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
+                code, lines = self.daily(cfg, at=self.now + day * 86400, alert=self.c.daily.channel_alert, hourly=True)
+            self.assertEqual(code, 2, lines)
+        self.assertTrue(read(got).startswith('cleaner daily-failed\nfork-cleaner daily on '))
+        self.assertIn('no alert channel', self.status()['alert'])
+        self.assertNotIn('alertedAt', self.status())
+
     def test_new_only_is_exit_3_and_a_failure_hides_it(self):
         new = self.old_dir('job-1')
         cfg = self.daily_cfg(sources=[self.source()])
@@ -259,7 +352,9 @@ class Daily(Case):
         finally:
             os.chmod(out, 0o700)
         self.assertEqual(code, 1, lines)
-        self.assertTrue(lines[-1].endswith('exit 1: something failed'), lines)
+        self.assertEqual([line for line in lines if line.endswith('exit 1: something failed')][:1], [lines[-3]], lines)
+        self.assertEqual(lines[-2:], ['fork-cleaner daily: alert: sent',
+                                      f'fork-cleaner daily: could not write its status file in {out} (Permission denied)'])
         self.set_old([], code=1)                                            # an old tool fails: incomplete, not new only
         code, lines = self.daily(cfg)
         self.assertEqual(code, 1, lines)
@@ -383,7 +478,8 @@ class Command(Case):
         # The example turns every rule on (#491), so each rule's keys are shown working together.
         on = {'worktrees': bool(cfg.repos) and all(r.merged_branches for r in cfg.repos), 'docker': cfg.docker_enabled,
               'tmp': bool(cfg.tmp_patterns), 'agent-scratch': cfg.scratch_enabled,
-              'compress-cold': bool(cfg.cold_folders), 'dedupe': bool(cfg.dedupe_folders)}
+              'compress-cold': bool(cfg.cold_folders), 'dedupe': bool(cfg.dedupe_folders),
+              'clones': bool(cfg.clone_roots), 'pack-backups': bool(cfg.backup_folder)}
         self.assertEqual(set(on), set(self.c.rules.RULES), 'a new rule: add it to the example machine file and here')
         self.assertEqual([rule for rule, yes in on.items() if not yes], [])
 
@@ -406,6 +502,8 @@ class Command(Case):
             self.assertEqual(self.c.engine.main(['compare'], say=lines.append), 3)       # job-1: new only
             self.assertIn('new only (a bug until explained): 1', lines)
             self.assertEqual(self.c.engine.main(['daily', 'now'], say=lines.append), 2)
+            self.assertEqual(self.c.engine.main(['daily', '--hourly'], say=lines.append), 3)   # the timer's start
+            self.assertEqual(json.loads(self.out('last.json'))['exit'], 3)
         missing = self.path('no-machine.json')
         with mock.patch.object(self.c.config, 'MACHINE_FILE', missing):
             for command in (['daily'], ['compare']):
@@ -450,6 +548,15 @@ MUTATIONS = {
     'daily: the out folder is not the home or above it': ('config', '        if _holds(self.daily_dir, self.home):',
                                                           '        if False:', Daily,
                                                           'test_the_out_folder_is_never_a_must_keep_path_a_root_or_the_home'),
+    'daily: a failed run alerts': ('daily', '    if final in (1, 2):\n        again', '    if False:\n        again', Daily,
+                                   'test_a_failed_run_alerts_once_a_day_and_its_status_says_why'),
+    'daily: the same failure once a day': ('daily', "and at - _seconds(before['alertedAt']) < ALERT_EVERY)",
+                                           'and False)', Daily, 'test_a_failed_run_alerts_once_a_day_and_its_status_says_why'),
+    'daily: once a day unless the disk is low': ('daily', "if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):",
+                                                 "if cfg.daily_mode != 'run':", Daily,
+                                                 'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
+    'daily: a low disk runs again': ('daily', '(left is not None and left >= cfg.low_free_gb)', 'True', Daily,
+                                     'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
     'compare: new only has its own code': ('compare', 'else NEW_ONLY if new_only else 0', 'else 0', Compare,
                                            'test_new_only_is_a_bug_until_explained'),
     'compare: a failed source is incomplete': ('compare', 'if done.returncode != 0:', 'if False:', Compare,

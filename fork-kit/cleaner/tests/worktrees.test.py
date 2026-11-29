@@ -568,10 +568,10 @@ class MergedBranches(Case):
     def base(self):
         return self.path('trees', 'base') if os.path.isdir(self.path('trees', 'base')) else self.clone('base')
 
-    def merged_branch(self, name='work/a', number=7, hours=48, then=None):
-        """A branch of trees/base, pushed, whose pull request merged `hours` ago; its worktree (outside the root) was
-        removed, as a run removes it. `then(tree)` runs before that."""
-        clone = self.base()
+    def merged_branch(self, name='work/a', number=7, hours=48, then=None, clone=None):
+        """A branch of trees/base (or `clone`), pushed, whose pull request merged `hours` ago; its worktree (outside
+        the root) was removed, as a run removes it. `then(tree)` runs before that."""
+        clone = clone or self.base()
         tree = self.worktree(clone, name.replace('/', '-'), name, into=self.mkdir('elsewhere'))
         self.commit(tree)
         self.push(tree)
@@ -624,6 +624,45 @@ class MergedBranches(Case):
                 self.branch_cfg(bad.get('branches', ('work/*',)), bad['on'])
         with self.assertRaises(machine_file.MachineFileError):
             self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'mergedBranches': True}]})
+
+    def test_branch_clones_outside_the_root_lose_merged_branches_and_stay(self):
+        """branchClones: the main clone the worktrees hang off is not in the root; its merged branches go on the
+        same checks (what `skyrpg prune-worktrees` did for work/* branches), and the clone itself is never judged."""
+        main = self.clone('main-clone', into=self.mkdir('projects'))
+        self.merged_branch(clone=main)
+        self.git(main, 'branch', 'work/open')
+        self.pr(main, 8, state='open', branch='work/open', oid=self.head(main))
+        cfg = self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'branches': ['work/*'],
+                                             'mergedBranches': True, 'branchClones': [main]}]})
+        plan = self.plan(cfg)
+        self.assertEqual(self.branch_items(plan), [(main, 'work/a')])
+        self.assertKept(plan, self.label(main, 'work/open'), 'open PR')
+        self.assertEqual([x for x in plan.items + plan.kept if x.path == main], [])     # the folder is no candidate
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.branches(main), ['main', 'work/open'])
+        self.assertTrue(os.path.isfile(os.path.join(main, 'README.md')))
+        code, lines = self.run_cleaner(cfg)                         # runs again: nothing left to do
+        self.assertEqual((code, [line for line in lines if line.startswith('deleted ')]), (0, []))
+        # Without the key no branch of it is looked at.
+        self.merged_branch('work/b', 9, clone=main)
+        self.assertEqual(self.branch_items(self.plan(self.branch_cfg())), [])
+        # Gone, not a clone, another repository's, or reached through a link: said, and nothing deleted.
+        link = os.path.join(self.mkdir('links'), 'main')
+        os.symlink(main, link)
+        other = self.clone('other', repo='someone/other', into=self.mkdir('projects2'))
+        for path, code in ((self.path('nothing'), 'not a candidate'), (self.mkdir('plain'), 'not a candidate'),
+                           (other, 'not a candidate'), (link, 'symbolic link')):
+            with self.subTest(path=path):
+                cfg = self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'branches': ['work/*'],
+                                                     'mergedBranches': True, 'branchClones': [path]}]})
+                plan = self.plan(cfg)
+                self.assertEqual(self.branch_items(plan), [])
+                self.assertEqual({k.code for k in plan.kept if k.path.startswith('branch')}, {code})
+        self.assertIn('work/b', self.branches(main))
+        with self.assertRaises(machine_file.MachineFileError):      # the key needs mergedBranches
+            self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'branches': ['work/*'],
+                                           'branchClones': [main]}]})
 
     def test_a_branch_checked_out_in_a_worktree_goes_in_a_later_run_than_it(self):
         tree = self.finished('fix-1')
@@ -1186,6 +1225,13 @@ MUTATIONS = {
     'GitHub: a cut-off list': ('facts', "if state == 'open' and len(rows) >= PR_LIMIT:", 'if False:', GitHub, 'test_a_list_that_may_be_cut_off_means_keep'),
     'branch: off without the key': ('rules', "if kind == 'clone' and repo.merged_branches and refusal is not None:",
                                     "if kind == 'clone' and refusal is not None:", MergedBranches, 'test_without_the_key_no_branch_is_looked_at'),
+    'branch: branchClones are judged': ('rules', '        for clone in repo.branch_clones:', '        for clone in ():',
+                                        MergedBranches, 'test_branch_clones_outside_the_root_lose_merged_branches_and_stay'),
+    'branch: the last check knows branchClones': ('rules', ' or item.path in repo.branch_clones)', ')', MergedBranches,
+                                                  'test_branch_clones_outside_the_root_lose_merged_branches_and_stay'),
+    'branch: branchClones needs mergedBranches': ('config', "if repo['branchClones'] and not repo['mergedBranches']:",
+                                                  'if False:', MergedBranches,
+                                                  'test_branch_clones_outside_the_root_lose_merged_branches_and_stay'),
     'branch: the key needs patterns': ('config', "if repo['mergedBranches'] and not repo['branches']:", 'if False:', MergedBranches,
                                        'test_without_the_key_no_branch_is_looked_at'),
     'branch: only listed ones': ('rules', 'if matches(name, repo.branches) and (only is None or name == only)}',

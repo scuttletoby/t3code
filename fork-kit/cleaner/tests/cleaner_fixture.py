@@ -12,7 +12,7 @@ from unittest import mock
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMON = os.path.join(os.path.dirname(KIT), 'common')
 LIB = os.path.join(KIT, 'lib', 'cleaner')
-MODULES = ('config', 'facts', 'guard', 'compress', 'dedupe', 'rules', 'engine', 'report', 'compare', 'daily')
+MODULES = ('config', 'facts', 'guard', 'compress', 'dedupe', 'pack', 'rules', 'engine', 'report', 'compare', 'daily')
 if COMMON not in sys.path:
     sys.path.insert(0, COMMON)
 
@@ -187,6 +187,13 @@ class Case(unittest.TestCase):
                                            'HOME': self.home})
         env.start()
         self.addCleanup(env.stop)
+        # A command (engine.main) reads the machine file with the user's home folder from the password database; in a
+        # test that is the fake home, so no test reads the real one (the report walks the whole home on a low disk).
+        if self.c is not None:
+            fake = types.SimpleNamespace(getpwuid=lambda uid: types.SimpleNamespace(pw_dir=self.home))
+            home = mock.patch.object(self.c.config, 'pwd', fake)
+            home.start()
+            self.addCleanup(home.stop)
         for name in [n for n in os.environ if n.startswith('GIT_') and n not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM')]:
             del os.environ[name]
         self.section = {'logFile': self.path('state', 'cleaner.log'), 'daily': {'outDir': self.path('state', 'daily')}}

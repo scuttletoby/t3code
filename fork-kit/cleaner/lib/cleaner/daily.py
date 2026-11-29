@@ -17,7 +17,7 @@ written or trimmed, the report failed); 2 refused (run mode with an old timer on
 mode only: everything worked and the compare found paths only fork-cleaner would delete ("new only", each a bug until
 explained). A 1 hides a 3: a real failure is never shown as "new only". The last line says the same in words.
 """
-import errno, os, re, subprocess, tempfile, time
+import calendar, errno, json, os, re, socket, subprocess, tempfile, time
 
 from . import compare as comparing, engine, report as reporting
 from .facts import Facts, Unreadable
@@ -28,6 +28,12 @@ OFF_ENABLED = ('disabled', 'masked', 'masked-runtime')
 OFF_ACTIVE = ('inactive', 'failed')
 DATED = re.compile(r'^(?:plan|run|compare)-(\d{4}-\d\d-\d\d)(?:\.\d+)?\.txt$')
 REPORT_FILE = 'report.log'
+# The last whole run, for the gardener's cleaner-daily check (fork-kit/gardener/checks/cleaner-daily): when, its
+# exit code, its last line and what it could not read. Replaced whole by each whole run; never trimmed.
+STATUS_FILE = 'last.json'
+STATUS_VERSION = 1
+ALERT_EVENT = 'daily-failed'
+ALERT_EVERY = 20 * 3600     # the same exit code again is sent once in this many seconds (the hourly low-disk runs)
 NEW_ONLY = comparing.NEW_ONLY           # exit code 3
 
 
@@ -115,8 +121,136 @@ def trim(cfg, at):
     return failed
 
 
-def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, report=reporting.report, now=time.time):
-    """Returns the exit code (the module's text): 0 done, 1 failed, 2 refused, 3 compare found "new only"."""
+def ran_today(cfg, today):
+    """The plan or run file of `today` already in outDir (the day's full run happened), or None."""
+    try:
+        names = sorted(os.listdir(cfg.daily_dir))
+    except FileNotFoundError:
+        return None
+    for name in names:
+        found = DATED.match(name)
+        if found and found.group(1) == today and not name.startswith('compare-'):
+            return os.path.join(cfg.daily_dir, name)
+    return None
+
+
+def free_gb(path):
+    """GB this user may still write on the filesystem of `path` (statvfs f_bavail, as t3-capacity reads it)."""
+    vfs = os.statvfs(path)
+    return vfs.f_bavail * vfs.f_frsize / 1024 ** 3
+
+
+def read_status(cfg):
+    """The last run's status file (STATUS_FILE), or {} when there is none or it cannot be read as one."""
+    try:
+        with open(os.path.join(cfg.daily_dir, STATUS_FILE), encoding='utf-8') as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return status if isinstance(status, dict) and status.get('version') == STATUS_VERSION else {}
+
+
+def write_status(cfg, status):
+    """Writes the status file whole (a new file renamed over the old one): a reader never sees half of one."""
+    fd, new = tempfile.mkstemp(dir=cfg.daily_dir, prefix='.' + STATUS_FILE + '.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(status, f, indent=1, sort_keys=True)
+            f.write('\n')
+        os.replace(new, os.path.join(cfg.daily_dir, STATUS_FILE))
+    except BaseException:
+        try:
+            os.unlink(new)
+        except OSError:
+            pass
+        raise
+
+
+def channel_alert(text, run=subprocess.run):
+    """Sends `text` through the machine file's alert channel (fork-kit/common/alert.py). (sent, why); never raises:
+    an alert that cannot be sent is said in the journal and the status file, where the gardener's cleaner-daily
+    check reads it."""
+    try:
+        import alert as alert_channel                   # fork-kit/common/alert.py, copied beside the kit
+        from . import config
+        path = config.MACHINE_FILE or None
+        section = alert_channel.read(path, config.MACHINE_OWNER)
+        if section is None:
+            return False, 'no alert channel in the machine file (the gardener\'s cleaner-daily check reports it)'
+        done = run(section['command'], input=text, capture_output=True, text=True,
+                   env=alert_channel.environment('cleaner', ALERT_EVENT), timeout=section['timeoutSeconds'])
+        return (True, 'sent') if done.returncode == 0 else (False, f'alert command exit {done.returncode}')
+    except Exception as ex:     # noqa: BLE001 - an alert that cannot be sent is said, never fatal
+        return False, f'alert not sent: {type(ex).__name__}: {ex}'
+
+
+def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
+          alert=channel_alert, free=free_gb, hourly=False):
+    """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
+    "new only". `hourly` (the timer starts it every hour): the first start of a UTC day runs whole; a later one the
+    same day only in run mode and with less than lowFreeGB free (else it says so and does nothing). By hand it
+    always runs whole. A whole run writes the status file; one that ends 1 or 2 also sends an alert (ALERT_EVERY)."""
+    at = now()
+    today = time.strftime('%Y-%m-%d', time.gmtime(at))
+    done_today = ran_today(cfg, today) if hourly else None
+    if done_today is not None:
+        try:
+            left = free(cfg.low_free_path)
+        except OSError as ex:
+            left, why = None, f'cannot read the free space of {cfg.low_free_path} ({ex.strerror}): runs again'
+        else:
+            why = f'{left:.0f} GB free on {cfg.low_free_path}, under {cfg.low_free_gb} GB (lowFreeGB): runs again'
+        if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):
+            say(f'fork-cleaner daily: ran today already ({done_today}); '
+                + ('compare mode deletes nothing, so it does not run again' if cfg.daily_mode != 'run' else
+                   f'{left:.0f} GB free on {cfg.low_free_path} is not under {cfg.low_free_gb} GB (lowFreeGB)')
+                + ': nothing to do')
+            return 0
+        say(f'fork-cleaner daily: ran today already ({done_today}); {why}')
+    lines = []
+
+    def tell(line):
+        lines.append(line)
+        say(line)
+
+    final = _daily(cfg, tell, facts, run, systemctl, report, at, today)
+    status = {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': final,
+              'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
+    before = read_status(cfg)
+    if final in (1, 2):
+        again = (before.get('exit') == final and before.get('alertedAt')
+                 and at - _seconds(before['alertedAt']) < ALERT_EVERY)
+        if again:
+            status['alertedAt'], status['alert'] = before['alertedAt'], 'sent before; not again within the hour limit'
+        else:
+            text = (f'fork-cleaner daily on {socket.gethostname()} ended with exit {final}.\n' + '\n'.join(lines[-30:])
+                    + '\nMore: journalctl --user -u fork-cleaner; fork-cleaner plan\n')
+            sent, why = alert(text, run)
+            status['alert'] = why
+            if sent:
+                status['alertedAt'] = _stamp(at)
+            say(f'fork-cleaner daily: alert: {why}')
+    try:
+        os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
+        write_status(cfg, status)
+    except OSError as ex:
+        say(f'fork-cleaner daily: could not write its status file in {cfg.daily_dir} ({ex.strerror})')
+        final = 1 if final in (0, NEW_ONLY) else final
+    return final
+
+
+def _stamp(seconds):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
+
+
+def _seconds(stamp):
+    try:
+        return float(calendar.timegm(time.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ')))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _daily(cfg, say, facts, run, systemctl, report, at, today):
     mode = cfg.daily_mode
     if mode == 'run':
         try:
@@ -134,8 +268,6 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
     except OSError as ex:
         say(f'fork-cleaner daily: cannot make {cfg.daily_dir} ({ex.strerror}): nothing done')
         return 1
-    at = now()
-    today = time.strftime('%Y-%m-%d', time.gmtime(at))
     if mode == 'compare' and cfg.old_timers:
         try:
             on = old_timers_on(cfg, run, systemctl)
@@ -160,6 +292,8 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
         for line in lines[-3:]:
             say(line)
         return 2
+    for line in comparing.unread(lines):     # what made the step's exit code 1, path by path (engine.py)
+        say(f'fork-cleaner daily ({step}): {line[len("exit 1: "):]}' if line.startswith('exit 1: ') else line)
 
     code = report(cfg, say, out=os.path.join(cfg.daily_dir, REPORT_FILE))
     codes.append(code)

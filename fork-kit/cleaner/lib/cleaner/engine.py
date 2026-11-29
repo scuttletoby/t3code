@@ -17,7 +17,7 @@ import machine_file
 from . import config, rules
 from .facts import Facts, Unreadable, Untouched
 
-USAGE = ('usage: fork-cleaner plan | run | report [--out FILE] [--no-mark] | compare | daily   '
+USAGE = ('usage: fork-cleaner plan | run | report [--out FILE] [--no-mark] | compare | daily [--hourly]   '
          '(fork-cleaner --help says more)')
 HELP = '''fork-cleaner plan     print what a run would delete and what it keeps; changes nothing
 fork-cleaner run      delete it, one log line per delete
@@ -27,10 +27,13 @@ fork-cleaner report   one line: GB per class on this host, and what runs freed s
 fork-cleaner compare  what plan would delete next to what the old tools' dry runs would (cleaner.daily.compare)
 fork-cleaner daily    what the timer runs: plan, report and compare (cleaner.daily.mode "compare", the default),
                       or run and report ("run", refused while a timer in cleaner.daily.oldTimers is on or unknown)
+                      --hourly (the timer, every hour): the first start of a day runs whole, a later one only in
+                      run mode with less than cleaner.daily.lowFreeGB free; a run ending 1 or 2 sends an alert
 
-What may go is decided by four rules (worktrees, docker, tmp, agent-scratch) and the "cleaner" section of the machine
-file; two more delete no content: compress-cold replaces cold files in the folders it names by a checked zstd copy,
-and dedupe turns files with the same bytes in the folders it names into hard links of one of them.
+What may go is decided by five rules (worktrees, clones, docker, tmp, agent-scratch) and the "cleaner" section of the
+machine file; three more delete no content: compress-cold replaces cold files in the folders it names by a checked
+zstd copy, dedupe turns files with the same bytes in the folders it names into hard links of one of them, and
+pack-backups packs all but the newest backups into a checked .tar.zst each.
 What must stay is decided by the code and cannot be turned off. Exit code: 0 done, 1 something could not be read or
 deleted (it was kept), 2 wrong command or no usable machine file (nothing was done), 3 (compare and daily only)
 every step worked and the compare found paths only fork-cleaner would delete.'''
@@ -38,6 +41,10 @@ NEW = os.O_CREAT | os.O_NOFOLLOW        # the lock and the log are made when mis
 STAMP = re.compile(rb'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')   # how every line of the cleaner's log starts
 HALF = ('an earlier run stopped while deleting it, so it may be partly gone; nothing judges it again until you '
         'remove it by hand, move it away, or (to have it judged again) delete its line from {journal}')
+
+
+UNREAD = ('could not read', 'half deleted')     # kept codes that make the exit code 1: named again at the end
+UNREAD_NAMED = 20
 
 
 class Busy(Exception):
@@ -212,14 +219,14 @@ def write_journal(cfg, entries):
 def half_deleted(cfg, entries, facts=None):
     """(kept, left, finish): a Kept for each path a delete started on that is still there, the journal lines still
     true, and the items to finish. A volume, or a path that is gone, has nothing left to name. An agent session's
-    scratch folder is judged again (rules.finish_scratch): when every check passes for what is left, the run
-    finishes the delete; otherwise it is kept as half deleted, with the reason."""
+    scratch folder and a temp entry are judged again (rules.finish): when every check passes for what is left, the
+    run finishes the delete; otherwise it is kept as half deleted, with the reason."""
     kept, left, finish = [], [], []
     for entry in entries:
         if entry['kind'] == 'volume' or not os.path.lexists(entry['path']):
             continue
         left.append(entry)
-        again = rules.finish_scratch(cfg, facts, entry) if facts is not None and entry['rule'] == rules.SCRATCH else None
+        again = rules.finish(cfg, facts, entry) if facts is not None else None
         if isinstance(again, rules.Item):
             finish.append(again)
             continue
@@ -386,9 +393,18 @@ def _execute(cfg, facts, really, say, log):
         + (f', {"linked" if really else "would link"} {len(linked)} ({sized(linked)}{" freed" if really else ""})' if linked else '')
         + f', kept {kept}' + (f', failed {failed}' if really else ''))
 
-    unread = unread_journal or any(k.code in ('could not read', 'half deleted') for k in plan.kept)
-    unread = unread or any(item.refusal.code == 'could not read' for item in refused)
-    return 1 if unread or failed else 0
+    unread = [k for k in plan.kept if k.code in UNREAD]
+    unread += [rules.Kept(item.label, item.rule, item.refusal.code, item.refusal.detail) for item in refused
+               if item.refusal.code == 'could not read']
+    # The exit code is 1 for these: each one is named here once more, at the end, so a reader of a long plan (or
+    # of `fork-cleaner compare`, or the daily alert) does not have to find them among every kept line.
+    if unread:
+        say(f'exit 1: {count(len(unread), "path")} could not be read or {"is" if len(unread) == 1 else "are"} half deleted:')
+        for kept in sorted(unread, key=lambda k: (k.rule, k.path))[:UNREAD_NAMED]:
+            say(one_line(f'  {kept.path} ({kept.rule}: {kept.code}{": " + kept.detail if kept.detail else ""})'))
+        if len(unread) > UNREAD_NAMED:
+            say(f'  ... and {len(unread) - UNREAD_NAMED} more (their kept lines above)')
+    return 1 if unread_journal or unread or failed else 0
 
 
 def execute(cfg, facts, really, say=print):
@@ -435,6 +451,9 @@ def main(argv, say=print):
             else:
                 say(USAGE)
                 return 2
+    hourly = command == 'daily' and options == ['--hourly']
+    if hourly:
+        options = []
     if command not in ('plan', 'run', 'report', 'compare', 'daily') or options:
         say(USAGE)
         return 2
@@ -455,5 +474,5 @@ def main(argv, say=print):
         return compare.compare(cfg, Facts(cfg), say)
     if command == 'daily':
         from . import daily
-        return daily.daily(cfg, say)
+        return daily.daily(cfg, say, hourly=hourly)
     return execute(cfg, Facts(cfg), command == 'run', say)

@@ -210,6 +210,8 @@
     "agentScratch": { "enabled": true, "days": 3 },
     "compressCold": { "folders": [{ "path": "~/.codex/sessions", "days": 30 }] },
     "dedupe": { "folders": [{ "path": "~/mirrors", "days": 30 }], "writtenInPlace": [] },
+    "clones": { "roots": [{ "root": "~/work", "regenerable": ["node_modules"] }], "usedHours": 24 },
+    "backups": { "folder": "~/backups/app-updates", "keep": 2 },
     "report": { "warnFreeGB": 60 },
     "daily": {
       "mode": "compare",

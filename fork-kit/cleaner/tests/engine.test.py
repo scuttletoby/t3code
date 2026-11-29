@@ -788,19 +788,22 @@ class Config(Case):
         self.assertEqual(self.main('--help')[0], 0)
 
     def test_every_key_says_whether_it_can_loosen_a_refusal(self):
-        """A key may pick what a rule looks at, raise a floor, or keep more; the one key that frees more (regenerable)
-        takes plain names only (worktrees.test.py). A new key fails here until it is placed and argued for."""
+        """A key may pick what a rule looks at, raise a floor, or keep more; the keys that free more (regenerable of a
+        repo or a clones root, layered) take plain names only (worktrees.test.py, clones.test.py). A new key fails here until it is placed and argued for."""
         cf = self.c.config
         keys = set(cf.SPEC) | {f'worktrees.{k}' for k in cf.WORKTREES_SPEC} | {f'repos.{k}' for k in cf.REPO_SPEC} \
             | {f'docker.{k}' for k in cf.DOCKER_SPEC} | {f'tmp.{k}' for k in cf.TMP_SPEC} \
             | {f'daily.{k}' for k in cf.DAILY_SPEC} | {f'compare.{k}' for k in cf.COMPARE_SPEC} \
             | {f'compressCold.{k}' for k in cf.COMPRESS_SPEC} | {f'folders.{k}' for k in cf.FOLDER_SPEC} \
             | {f'agentScratch.{k}' for k in cf.SCRATCH_SPEC} | {f'keepFirst.{k}' for k in cf.KEEP_FIRST_SPEC} \
-            | {f'dedupe.{k}' for k in cf.DEDUPE_SPEC} | {f'report.{k}' for k in cf.REPORT_SPEC}
+            | {f'dedupe.{k}' for k in cf.DEDUPE_SPEC} | {f'report.{k}' for k in cf.REPORT_SPEC} \
+            | {f'clones.{k}' for k in cf.CLONES_SPEC} | {f'roots.{k}' for k in cf.CLONE_ROOT_SPEC} \
+            | {f'backups.{k}' for k in cf.BACKUPS_SPEC}
         self.assertEqual(set(cf.KEY_KINDS), keys)
         self.assertLessEqual(set(cf.KEY_KINDS.values()), {'own file', 'floor', 'keeps more', 'picks', 'loosens', 'compare only',
                                                           'report only'})
-        self.assertEqual([k for k, v in cf.KEY_KINDS.items() if v == 'loosens'], ['repos.regenerable', 'folders.layered'])
+        self.assertEqual([k for k, v in cf.KEY_KINDS.items() if v == 'loosens'],
+                         ['repos.regenerable', 'folders.layered', 'roots.regenerable'])
 
     def test_the_launcher_runs(self):
         exe = os.path.join(fx.KIT, 'bin', 'fork-cleaner')
