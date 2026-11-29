@@ -361,27 +361,40 @@ the machine's half. While it is on, the T3 tool `lens_start` (below) reads it; w
 tool is not listed, refused if called and not found by `tool_search`.
 
 `preset` is `off` (nothing is listed, changed or checked) or `recommended`, which fills in the
-fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach`
-lens on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
+fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach` lens
+on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
-and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens, `weightRunners` per weight); a field written out while `preset` is `off` does nothing. A
-fork update may change the preset's values; write the fields out to keep them fixed. Efforts an
-agent may not use are the model policy's, not this setting's.
+and reports of at most 60000 characters, with no second reviewer. A field written out wins over the
+preset's (`lensRunners` per lens, `weightRunners` and `secondReviewers` per weight); a field written
+out while `preset` is `off` does nothing. A fork update may change the preset's values; write the
+fields out to keep them fixed. Efforts an agent may not use are the model policy's, not this
+setting's.
 
-Fields: `runner` and each `lensRunners` and `weightRunners` entry are `{driver, model, effort}` (a
-driver kind, not a provider instance), and a lens name is not a built-in object key such as
-`constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight the repo's
-config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A lens runs
-on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its change's
-`weightRunners` entry, else `runner`; the preset sets no weight runner, so without the field every
-lens keeps `runner`. To run normal changes at `medium` and every lens of a critical change at
-`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`. An
-unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
-`stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
-rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
-`configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
+Fields: `runner` and each `lensRunners`, `weightRunners` and `secondReviewers` entry are `{driver,
+model, effort}` (a driver kind, not a provider instance), and a lens name is not a built-in object
+key such as `constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight
+the repo's config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A
+lens runs on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its
+change's `weightRunners` entry, else `runner`; the preset sets no weight runner, so without the
+field every lens keeps `runner`. To run normal changes at `medium` and every lens of a critical
+change at `high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort":
+"high"}}`. `secondReviewers` (also by weight) adds a second reviewer, for example from another model
+family: with `secondReviewers: {"critical": {"driver": "codex", …}}`, `lens_start` also starts the
+lens `second-review` (the config's prompt of that name, else a built-in one) on that runner, with
+the other lenses of a critical change, and alone when they already read the head. The gate does not
+require it, but once it has posted, the gate reads it as any other lens: it must read each new head,
+and in enforce its open blocker or major holds the head, so `lens_start` starts it again on a new
+head even after its weight's entry is gone (then on the lens's usual runner). The model policy
+checks its runner as any lens's. T3 requires it where the gate does not: while a change's weight
+names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
+head with no blocker and no major, so a second reviewer still running, crashed or refused (no
+runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
+of the head newer than its newest comment decides without it. A weight without an entry starts no
+second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
+never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
+kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
+`free`; `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
 from 1000 to 65000.
 
 Only the person can change it; agents cannot. A save must name `preset` (it replaces the stored
@@ -469,6 +482,9 @@ browser request (one with `Origin`) gets a plain `404`.
   to 1,500 characters. The slot filler's idle alarm uses it. It answers `200` `{state: "sent"}`, or
   `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
   parent a run) or `400` (a bad body or no text).
+- `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
+  each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
+  addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 
 ### `server.modelPolicy`
 
@@ -995,6 +1011,23 @@ margin, not 150 % of it), so it never keeps the gate "elevated" for good; while 
 pressure seen, such a reading keeps the 150 % bar. A reading of the 30-second timer that fails or
 crashes is logged and the timer goes on. Settings that cannot be read give the fixed 10 too (with a
 warning), never no limit.
+
+**The host kit (#882 D8).** On Linux with the host kit installed (`fork-kit/heavy`: its release in use
+has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last, for a start the
+rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
+counts what the server does not see (heavy's jobs and their reservations, other users' work and
+reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
+start, the starts before it that show no run yet and the held slots, at their learned costs). The
+kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
+kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
+covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+that gives no answer (a timeout, a broken answer, a path some other user could change, which is
+never run) leaves the gate's own rule to decide, with one warning in the log until it answers
+again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
+never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
+5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
 switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
@@ -1496,7 +1529,8 @@ setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
 that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
-([assistant.md](assistant.md)).
+([assistant.md](assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
+marked as in Settings ([assistant.md](assistant.md#finding-the-orchestrators)); it changes nothing.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
@@ -1506,7 +1540,9 @@ connection without the right to change settings. A role the thread holds shows c
 be picked again). An archived thread can be given a role from its menu, but the role is paused (no
 role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
-sub-agent, or in another project), with Remove for each.
+sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
+The sidebar, this list and the assistant's `t3_thread_roles` read one rule
+(`packages/contracts/src/threadRoles.ts`).
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
