@@ -515,21 +515,18 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
 
 /** The MCP call scope of the parent thread: the filler's calls act as that thread's own. */
 const parentScope = (parent: FillerParent) =>
-  Effect.map(
-    Clock.currentTimeMillis,
-    (issuedAt): McpInvocationContext.McpInvocationScope => ({
-      environmentId: (environmentId ?? "local") as EnvironmentId,
-      requestNamespace: fillerNamespace(parent.threadId),
-      thread: {
-        threadId: parent.threadId,
-        providerSessionId: fillerNamespace(parent.threadId),
-        providerInstanceId: parent.providerInstanceId,
-      },
-      client: undefined,
-      capabilities: new Set(["orchestration"]),
-      issuedAt,
-    }),
-  );
+  Effect.map(Clock.currentTimeMillis, (issuedAt): McpInvocationContext.McpInvocationScope => ({
+    environmentId: (environmentId ?? "local") as EnvironmentId,
+    requestNamespace: fillerNamespace(parent.threadId),
+    thread: {
+      threadId: parent.threadId,
+      providerSessionId: fillerNamespace(parent.threadId),
+      providerInstanceId: parent.providerInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt,
+  }));
 
 export interface MachineMemory {
   readonly environmentId: string;
@@ -722,33 +719,33 @@ const makeWorld = (
 type MemoryReader = (parent: FillerParent, environment: string) => Effect.Effect<MachineMemory>;
 
 /** A linked machine's memory through this server's own `t3_environment_read`, which forwards over the link. */
-const readMemory: MemoryReader = (parent, environment) =>
-  Effect.gen(function* () {
-    const mcp = server;
-    if (mcp === undefined) {
-      return { environmentId: environment, error: "this server's MCP tools are not ready yet" };
-    }
-    const scope = yield* parentScope(parent);
-    return yield* mcp
-      .callTool({ name: "t3_environment_read", arguments: { environmentId: environment } })
-      .pipe(
-        Effect.map((result) => memoryOf(environment, result)),
-        Effect.timeoutOption(MEMORY_READ_TIMEOUT),
-        Effect.map(
-          Option.getOrElse(
-            (): MachineMemory => ({
-              environmentId: environment,
-              error: `no answer in ${Duration.format(MEMORY_READ_TIMEOUT)}`,
-            }),
-          ),
-        ),
-        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-        Effect.provideService(McpSchema.McpServerClient, serverClient),
-        Effect.catchCause(() =>
-          Effect.succeed<MachineMemory>({ environmentId: environment, error: "the read failed" }),
-        ),
-      );
-  });
+const readMemory: MemoryReader = Effect.fn("readMemory")(function* (
+  parent: FillerParent,
+  environment: string,
+) {
+  const mcp = server;
+  if (mcp === undefined) {
+    return { environmentId: environment, error: "this server's MCP tools are not ready yet" };
+  }
+  const scope = yield* parentScope(parent);
+  return yield* mcp
+    .callTool({ name: "t3_environment_read", arguments: { environmentId: environment } })
+    .pipe(
+      Effect.map((result) => memoryOf(environment, result)),
+      Effect.timeoutOption(MEMORY_READ_TIMEOUT),
+      Effect.map(
+        Option.getOrElse((): MachineMemory => ({
+          environmentId: environment,
+          error: `no answer in ${Duration.format(MEMORY_READ_TIMEOUT)}`,
+        })),
+      ),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideService(McpSchema.McpServerClient, serverClient),
+      Effect.catchCause(() =>
+        Effect.succeed<MachineMemory>({ environmentId: environment, error: "the read failed" }),
+      ),
+    );
+});
 
 /** The routes, given the receipt store and the gate (tests give fakes). */
 export const layerRoutes = Layer.unwrap(

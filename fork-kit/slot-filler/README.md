@@ -581,8 +581,7 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
 
 `available - pending - cost - floor >= 0`
 
-- `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default
-  322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
+- `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
   (one constant in the code) until the learned per-kind costs (#882 D5) are read.
 - `pending`: the cost of each start of the last `memory.settleSeconds` (default 120) on that machine whose task
   has not ended (its started record or in-flight marker), so a start counts before its own memory shows in the
