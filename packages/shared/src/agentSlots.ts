@@ -302,8 +302,10 @@ export type SlotDecision =
        * not running yet, so `wait_list` does not show them.
        */
       readonly inLine?: number | undefined;
-      /** The capacity rule's reason (`capacity`): `budget`, `elevated`, `ceiling`, ... */
+      /** The capacity rule's reason (`capacity`): `budget`, `elevated`, `ceiling`, `kit`, ... */
       readonly capacity?: string | undefined;
+      /** The host kit's own words (`capacity: "kit"`: its `heavy facts` answered busy, dynamic slots D8). */
+      readonly detail?: string | undefined;
     };
 
 export interface SlotDecisionInput {
@@ -424,18 +426,30 @@ export function slotRefusalReason(
     : decision.rule === "account"
       ? `${slotRunningText(decision, ` on account ${decision.instanceId}`)}, and the limit is ${decision.max}`
       : decision.rule === "capacity"
-        ? capacityRefusalReason(decision.capacity, decision.used, decision.max, "this machine")
+        ? capacityRefusalReason(
+            decision.capacity,
+            decision.used,
+            decision.max,
+            "this machine",
+            decision.detail,
+          )
         : `only ${decision.used} MB of memory is free, and a new agent needs at least ${decision.max} MB`;
 }
 
-/** The capacity rule's refusal, in one clause; `where`: "this machine", or "there". */
+/**
+ * The capacity rule's refusal, in one clause; `where`: "this machine", or "there". `detail`: the
+ * host kit's reason (`kit`).
+ */
 export function capacityRefusalReason(
   reason: string | undefined,
   used: number,
   max: number,
   where: string,
+  detail?: string,
 ): string {
   switch (reason) {
+    case "kit":
+      return `the host kit's capacity check on ${where} answers busy (${detail ?? "no reason given"})`;
     case "budget":
       return `only ${used} MB of memory is free for new work on ${where}, and this agent needs ${max} MB`;
     case "ceiling":

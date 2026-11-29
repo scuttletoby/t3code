@@ -8,6 +8,9 @@ import datetime, importlib.machinery, importlib.util, json, os, shutil, subproce
 
 COMMON = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 READER = os.path.join(COMMON, 'free_contract.py')
+# The shared cases live with the other shared contract files, so the server's TypeScript reader runs them too
+FIXTURES = os.path.join(os.path.dirname(os.path.dirname(COMMON)), 'packages', 'shared', 'src', 'capacity',
+                        'free-fixtures.json')
 
 
 def load():
@@ -27,7 +30,7 @@ def now_text(delta=0):
 
 class Fixtures(unittest.TestCase):
     def test_every_shared_case(self):
-        with open(os.path.join(COMMON, 'free-fixtures.json'), encoding='utf-8') as f:
+        with open(FIXTURES, encoding='utf-8') as f:
             data = json.load(f)
         now = fc.parse_at(data['now'])
         self.assertGreater(len(data['cases']), 20)
