@@ -40,6 +40,8 @@ import {
   modelPolicyRowLine,
   modelPolicyStartsFromStartRows,
   modelPolicyTextRows,
+  MODEL_POLICY_CLAUDE_MIN_VERSION,
+  oldClaudeUnderModelPolicy,
   personModelPickMarks,
   staleModelPolicyRows,
   unknownModelPolicyDrivers,
@@ -285,6 +287,7 @@ export function ModelPolicySettings() {
   );
   const staleRows = new Set(staleModelPolicyRows(shown.allow, providers));
   const marks = personModelPickMarks(shown, picks, providers, target?.environmentId);
+  const oldClaude = oldClaudeUnderModelPolicy(shown, providers);
   const byDriver = new Map<string, Array<ModelPolicy["allow"][number]>>();
   for (const row of shown.allow)
     byDriver.set(row.driver, [...(byDriver.get(row.driver) ?? []), row]);
@@ -342,6 +345,18 @@ export function ModelPolicySettings() {
               Changing the mode, resetting, or saving the allowed models replaces it.
             </UnreadableWarning>
           </div>
+        ) : null}
+        {oldClaude.length > 0 ? (
+          <ul role="alert" className="grid gap-1 pb-2 text-xs text-destructive-foreground">
+            {oldClaude.map((instance) => (
+              <li key={instance.key}>
+                {instance.name} runs Claude Code {instance.version}, older than{" "}
+                {MODEL_POLICY_CLAUDE_MIN_VERSION}. While the policy is on (Advise too), every new
+                Claude query there fails: that version refuses the check&apos;s hook. Update Claude
+                Code there, or turn the policy off.
+              </li>
+            ))}
+          </ul>
         ) : null}
       </ForkRow>
       <ForkRow
