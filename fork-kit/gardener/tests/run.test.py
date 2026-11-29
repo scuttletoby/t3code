@@ -6,7 +6,7 @@ GitHub is a fake (gardener_fixture.FakeGitHub). No root, no network.
 
   python3 -I -B fork-kit/gardener/tests/run.test.py
 """
-import json, os, subprocess, sys, time, unittest
+import json, os, re, shutil, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -594,6 +594,201 @@ class Window(gf.Temp):
         self.assertEqual(self.gh.writes(), ['create'])
 
 
+class Pull(gf.Temp):
+    """"pull": true brings the root up to date before the checks, fast-forward only; a root it cannot pull is one
+    warning and the checks still run. Local git repositories only (a bare origin in the temporary folder)."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+                                         'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+                                         'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'})
+        p.start()
+        self.addCleanup(p.stop)
+        self.origin = os.path.join(self.tmp, 'origin.git')
+        self.other = os.path.join(self.tmp, 'other')
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', self.origin], check=True)
+        subprocess.run(['git', 'clone', '-q', self.origin, self.other], check=True, capture_output=True)
+        self.commit(self.other, 'first.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        os.rmdir(self.root)
+        subprocess.run(['git', 'clone', '-q', self.origin, self.root], check=True, capture_output=True)
+        # what the checks see: one finding per file in the root, so a test reads which commits they ran on
+        self.check = self.script('files', '''
+            import json, os, sys
+            sys.stdin.read()
+            for n in sorted(os.listdir('.')):
+                if n.endswith('.txt'):
+                    print(json.dumps({'id': 'demo.file', 'severity': 'info', 'where': n, 'text': 'seen'}))
+        ''')
+        self.write_machine(self.project([{'path': self.check, 'publicText': True}], pull=True))
+
+    def git(self, repo, *args):
+        return subprocess.run(['git', '-C', repo, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, repo, name):
+        with open(os.path.join(repo, name), 'w') as f:
+            f.write(name)
+        self.git(repo, 'add', name)
+        self.git(repo, 'commit', '-q', '-m', name)
+        return self.git(repo, 'rev-parse', 'HEAD')
+
+    def seen(self):
+        with open(os.path.join(self.state_dir, 'example', 'report.md')) as f:
+            return sorted(set(re.findall(r'demo\.file: seen \| (\w+\.txt)', f.read())))
+
+    def test_the_checks_read_the_root_after_a_pull_and_a_second_pull_is_a_no_op(self):
+        new = self.commit(self.other, 'second.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), new)
+        self.assertEqual(self.seen(), ['first.txt', 'second.txt'])
+        self.assertNotIn(cli.NOT_PULLED, self.gh.issues[1]['body'])
+        code, out = self.run_cli('run', '--force')                      # the same day again: nothing new to pull
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), new)
+        self.assertNotIn('could not be pulled', out)
+        self.assertEqual(len(self.gh.issues), 1)                         # updated in place, not a second issue
+
+    def test_local_commits_are_kept_and_named_never_merged(self):
+        self.git(self.root, 'config', 'pull.rebase', 'false')            # a plain pull would merge
+        local = self.commit(self.root, 'local.txt')
+        self.commit(self.other, 'second.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('the root could not be pulled', out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), local)  # no merge commit, nothing lost
+        self.assertEqual(self.seen(), ['first.txt', 'local.txt'])          # the checks ran on the root as it was
+        body = self.gh.issues[1]['body']
+        self.assertIn(f'{cli.NOT_PULLED}: the project root could not be pulled', body)
+        self.assertNotIn(self.root, body)                                # what git said stays local
+
+    def test_a_dry_run_never_pulls(self):
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.commit(self.other, 'second.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        code, out = self.run_cli('run', '--dry-run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('dry run: the root is not pulled', out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+
+    def test_no_upstream_a_missing_git_or_a_hanging_git_is_one_warning(self):
+        plain = os.path.join(self.tmp, 'plain')
+        subprocess.run(['git', 'init', '-q', '-b', 'main', plain], check=True)
+        self.commit(plain, 'only.txt')
+        self.write_machine(self.project([{'path': self.check, 'publicText': True}], root=plain, pull=True))
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('the root could not be pulled', out)
+        self.assertEqual(self.seen(), ['only.txt'])
+        bin_dir = os.path.join(self.tmp, 'bin')
+        os.makedirs(bin_dir)
+        with mock.patch.dict(os.environ, {'PATH': bin_dir}):           # no git at all
+            code, out = self.run_cli('run', '--force')
+        self.assertEqual(code, 0, out)
+        self.assertIn('git could not start (FileNotFoundError)', out)
+        with open(os.path.join(bin_dir, 'git'), 'w') as f:               # a git that hangs, with a child of its own
+            # 10 s, not longer: the red check's copy without the kill waits all of it
+            # `git status` answers clean at once, so it is the pull that hangs
+            f.write(f'#!/bin/sh\n[ "$1" = status ] && exit 0\n{shutil.which("sleep")} 10 &\nexec {shutil.which("sleep")} 10\n')
+        os.chmod(os.path.join(bin_dir, 'git'), 0o755)
+        start = time.monotonic()
+        with mock.patch.dict(os.environ, {'PATH': bin_dir}), mock.patch.object(cli, 'PULL_TIMEOUT', 1):
+            code, out = self.run_cli('run', '--force')
+        self.assertLess(time.monotonic() - start, 8, 'the hanging pull and its child were not stopped')
+        self.assertEqual(code, 0, out)
+        self.assertIn('git pull ran past 1 s and was stopped', out)
+        self.assertEqual(self.state()['doneDay'], '2026-11-23')
+
+    def edit(self, name, text='edited'):
+        with open(os.path.join(self.root, name), 'w') as f:
+            f.write(text)
+
+    def stashes(self):
+        return self.git(self.root, 'stash', 'list')
+
+    def test_a_dirty_root_is_never_changed_even_with_auto_stash_in_its_config(self):
+        self.git(self.root, 'config', 'merge.autoStash', 'true')        # the user's git would stash and re-apply
+        self.git(self.root, 'config', 'rebase.autoStash', 'true')
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.edit('first.txt')                                           # clashes with the incoming commit
+        self.edit('other.txt', 'untracked')                              # untracked: never counts (below)
+        with open(os.path.join(self.other, 'first.txt'), 'w') as f:
+            f.write('upstream')
+        self.git(self.other, 'commit', '-q', '-am', 'change first')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('the root could not be pulled: the root has uncommitted changes (1 file)', out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain', '--untracked-files=no'), 'M first.txt')
+        self.assertEqual(self.stashes(), '')
+        self.assertIn(f'{cli.NOT_PULLED}: the project root could not be pulled', self.gh.issues[1]['body'])
+
+    def test_the_pull_itself_never_stashes_even_if_the_root_changes_after_the_status_check(self):
+        for key in ('merge.autoStash', 'rebase.autoStash'):
+            self.git(self.root, 'config', key, 'true')
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.edit('first.txt')
+        with open(os.path.join(self.other, 'first.txt'), 'w') as f:
+            f.write('upstream')
+        self.git(self.other, 'commit', '-q', '-am', 'change first')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        with mock.patch.object(cli, '_dirty', return_value=''):         # an edit made between the two git calls
+            code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('the root could not be pulled', out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain', '--untracked-files=no'), 'M first.txt')
+        self.assertEqual(self.stashes(), '')
+        with open(os.path.join(self.root, 'first.txt')) as f:
+            self.assertEqual(f.read(), 'edited')
+
+    def test_a_dirty_root_whose_edits_do_not_touch_the_new_commit_is_not_moved_under_them(self):
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.edit('first.txt')
+        self.commit(self.other, 'second.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('the root has uncommitted changes (1 file)', out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        self.assertEqual(self.seen(), ['first.txt'])                     # the checks read the root as it was
+        self.git(self.root, 'checkout', '--', 'first.txt')               # clean again: the next run pulls
+        self.edit('scratch.txt', 'untracked')                            # an untracked file alone is not dirty
+        code, out = self.run_cli('run', '--force')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('could not be pulled', out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), self.git(self.other, 'rev-parse', 'HEAD'))
+
+    def test_a_missing_or_empty_root_is_named_as_such(self):
+        gone = os.path.join(self.tmp, 'gone')
+        self.write_machine(self.project([{'path': self.check, 'publicText': True}], root=gone, pull=True))
+        code, out = self.run_cli('run')
+        self.assertNotIn('git could not start', out)
+        self.assertIn(f'the root could not be pulled: the root {gone} is not a folder', out)
+        os.makedirs(gone)                                                # a folder, but not a git checkout
+        code, out = self.run_cli('run', '--force')
+        self.assertEqual(code, 0, out)
+        self.assertIn('the root could not be pulled: fatal: not a git repository', out)
+
+    def test_pull_needs_a_root_and_is_off_by_default(self):
+        self.write_machine(self.project([], root='', pull=True))
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 2, out)
+        self.assertIn('pull: needs "root"', out)
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.commit(self.other, 'second.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        self.write_machine(self.project([{'path': self.check, 'publicText': True}]))
+        self.assertEqual(self.run_cli('run')[0], 0)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        self.write_machine(self.project([], pull='yes'))
+        self.assertEqual(self.run_cli('run')[0], 2)
+
+
 class Config(gf.Temp):
 
     def test_a_missing_machine_file_or_section_is_refused(self):
@@ -767,6 +962,31 @@ MUTATIONS = {
     'the day of a window past midnight is its start': (
         'cli', "    day = (lt - datetime.timedelta(minutes=pos)).date().isoformat()", "    day = lt.date().isoformat()",
         'Window.test_a_window_past_midnight_is_one_day_and_runs_once'),
+    'pull is fast-forward only': (
+        'cli', "'pull', '--ff-only', '--no-rebase'", "'pull', '--no-rebase'",
+        'Pull.test_local_commits_are_kept_and_named_never_merged'),
+    'a dirty root is not pulled': (
+        'cli', '        if dirty:\n            return _not_pulled(dirty)\n', '',
+        'Pull.test_a_dirty_root_whose_edits_do_not_touch_the_new_commit_is_not_moved_under_them'),
+    'the pull never stashes, whatever the git config': (
+        'cli', "'-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false',\n             'pull', '--ff-only', '--no-rebase', '--no-autostash',",
+        "\n             'pull', '--ff-only', '--no-rebase',",
+        'Pull.test_the_pull_itself_never_stashes_even_if_the_root_changes_after_the_status_check'),
+    'a missing root is named': (
+        'cli', "    if not os.path.isdir(root):", '    if False:',
+        'Pull.test_a_missing_or_empty_root_is_named_as_such'),
+    'a dry run never pulls': (
+        'cli', "        if project['pull'] and args.dry_run:", '        if False:',
+        'Pull.test_a_dry_run_never_pulls'),
+    'a hanging pull is stopped with its children': (
+        'cli', '        runner._kill(proc)\n', '        proc.wait()\n',
+        'Pull.test_no_upstream_a_missing_git_or_a_hanging_git_is_one_warning'),
+    'a failed pull is one finding': (
+        'cli', '                findings.append(stale)', '                pass',
+        'Pull.test_local_commits_are_kept_and_named_never_merged'),
+    'pull needs a root': (
+        'config', "    if p['pull'] and not p['root']:", '    if False:',
+        'Pull.test_pull_needs_a_root_and_is_off_by_default'),
     'a held lock skips': (
         'cli', '        if held is None:\n            say', '        if False:\n            say',
         'State.test_a_held_lock_skips_the_project'),
