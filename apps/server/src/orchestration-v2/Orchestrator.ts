@@ -10686,10 +10686,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.remoteChild?.environmentId === command.remoteChild.environmentId &&
         task.remoteChild.threadId === command.remoteChild.threadId,
     );
+    // prettier-ignore
     if (
       parentRun === undefined ||
       (followsUp
         ? parentRun.id !== followUpOwnerRun(parentProjection.runs)?.id
+        : (yield* backgroundSubagentOutlivesRun(parentRun)) ? false // Fork: under the settled run, as a local task
         : !isActiveRun(parentRun)) ||
       parentRun.rootNodeId === null
     ) {
