@@ -1,6 +1,7 @@
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
+import { isAssistantSender, withAssistantNote } from "./forkAssistantSender.ts"; // Fork
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -745,6 +746,7 @@ export function withMessageSenderNote(
             ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
             : undefined;
   if (note === undefined || LEADING_COMMAND.test(text)) return text;
+  if (isAssistantSender(message)) return withAssistantNote(message, text); // Fork: assistant
   return text === "" ? note : `${note}\n\n${text}`;
 }
 

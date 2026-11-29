@@ -18,6 +18,7 @@ import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
+import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -61,8 +62,8 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 /**
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff service (beside upstream's idle compaction worker), run records, result
- * reminder, finished children's session stop, the `threadRoles` save check's thread lookup, the
- * facts read's `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
+ * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
+ * `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -76,6 +77,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
   ThreadRoleTargets.layer,
+  // A message the threadRoles.assistant thread sent says the user's assistant sent it.
+  AssistantSenderRole.layer,
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
