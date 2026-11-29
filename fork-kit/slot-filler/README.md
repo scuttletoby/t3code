@@ -85,14 +85,23 @@ it") and queues one `lens` item pinned to that head, with role `review`. A new h
 
 - `repeat`: minutes. A repeating item stays in the folder and runs again: each run gets the id `<id>.r<n>`
   (its record `started/<id>.r<n>.json`), and a new run starts only when the last one is no longer live in T3 and
-  `repeat` minutes have passed since it started. Without `repeat` the item is a one-off: it moves to
+  `repeat` minutes have passed since it started. A last run started under another parent (before a handover) is
+  looked up under that parent; when that thread is gone or archived, its runs count as ended. Only the newest 5
+  run records per item are kept in `started/`. Without `repeat` the item is a one-off: it moves to
   `started/<id>.json` like a queue item.
 - `expires`: an ISO UTC time; after it the item is not started (logged once, kept: delete it).
 
 Queue items always go first: the backlog only fills the slots that are still free after every ready queue item
-that fits was started. Within the backlog the order is the queue's (priority, then age). The same machine,
+that fits was started. A ready queue item that a machine backs off for (after a refusal: 1 to 15 minutes) keeps
+one slot there from the backlog meanwhile ("keeping a slot on X for Y"), but only after a refusal that clears on
+its own (`parent_not_active`, `provider_unavailable`, `thread_not_sendable`, `request_rejected`) or an unclear
+answer. One refused for a reason about the item itself (`model_unavailable`, `capability_denied`,
+`invalid_request`, ...) keeps none ("not keeping a slot on X for Y", logged once): fix or remove it. One refused
+for an account's usage (`usage_pacing_hold`, in this run or an earlier one) keeps none either. Within the backlog the order is the queue's (priority, then age). The same machine,
 account, usage and capacity rules apply, with the same request ids, markers and atomic move. A backlog item with
-the same id as a queue item is refused. Lens items never come from the backlog.
+the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
+like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the
+backlog.
 
 ## Idle alarm
 
@@ -101,7 +110,9 @@ A machine is idle on a run when it has a free agent slot, its capacity check pas
 ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or
 other slots are free). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message
 through `POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents
-(`<free>/<max>` writers) free since T; ...; queue+backlog empty for those machines." It sends again at most every
+(`<free>/<max>` writers) free since T; ...; queue+backlog empty for those machines." When a repeating backlog item
+only waits for its gap or its last run, the message names it instead ("nothing else ready for those machines
+(repeats waiting: backlog/<id>.json repeats every N min, next after T)"). It sends again at most every
 `idleAlarm.everyMinutes` (15) while that lasts, and logs every alarm, delivered or not ("idle alarm NOT
 delivered (...)": a T3 without the notify route, or no slot to wake the parent). A busy run, or full slots,
 restarts the count. `"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`.
@@ -246,6 +257,8 @@ checkout:
 - **Empty, broken or incomplete queue file:** refused with the reason, logged once, and kept.
 - **Missing queue folder, empty queue:** nothing to do. A missing backlog folder (an old config without
   `backlogDir`) is an empty backlog; the filler never makes it.
+- **A start in flight whose item expires or clashes:** its request file (and so its backoff) stays while its marker
+  does, so it is asked again after the backoff, not every minute.
 - **Backlog item killed half-way:** its marker records where it came from (`from`, and `keep` for a repeating
   item). The next run asks again with the same request id and only finishes the move, so a one-off never starts
   twice; a repeating item's run id `<id>.r<n>` is fixed until that run's record is written.
