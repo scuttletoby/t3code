@@ -15,7 +15,7 @@ import json, os, shutil, signal, subprocess, tempfile
 from . import config, facts, wiring
 
 SESSION = 'agent-guards-check-'
-READ_ONLY = ('agent-slots', 'facts-hook')   # hooks that write nothing: run with the caller's HOME
+READ_ONLY = ('agent-slots', 'facts-hook', 'leak-guard')   # hooks that write nothing: run with the caller's HOME
 # (poll-loop-guard, read-size-guard and batch-nudge write nothing either; they run with HOME in the temporary folder)
 
 
@@ -119,6 +119,7 @@ def cases(tmp, sid):
          'passed', None),
     ]
     out += speed_cases(tmp, sid, bash)
+    out += leak_cases(bash)
     fc = config.load('facts')[0]       # read only: the machine's own tables and record repos, if any; the hook
     projects = facts.projects_for(fc, tmp)   # runs with this process's HOME (READ_ONLY), so "~/" means the same
     text = facts.session_text(facts.places(fc, tmp, projects=projects), projects, fc['indexLines'],
@@ -150,6 +151,15 @@ def speed_cases(tmp, sid, bash):
         out.append(('poll-loop-guard', 'PreToolUse', 'a sleep loop on CI', bash(loop), 'refused', None))
     out.append(('poll-loop-guard', 'PreToolUse', 'the same in the background',
                 dict(bash(loop), tool_input={'command': loop, 'run_in_background': True}), 'passed', None))
+    tasks = os.path.join(tmp, f'claude-{os.getuid()}', 'agent-guards-check', sid, 'tasks')
+    os.makedirs(tasks)      # the guard wants the folder there now; run() names tmp as its CLAUDE_CODE_TMPDIR
+    own = os.path.join(tasks, 'job.output')   # its background job's output
+    out.append(('poll-loop-guard', 'PreToolUse', 'a wait on its own background job',
+                bash(f'until [ -s {own} ]; do sleep {poll["maxSleepSeconds"] + 1}; done'), 'passed', None))
+    kill = 'pkill -f agent-guards-self-check'
+    if poll['enabled'] and not problem:
+        out.append(('poll-loop-guard', 'PreToolUse', 'a pkill -f that kills its own shell',
+                    dict(bash(kill), tool_input={'command': kill, 'run_in_background': True}), 'refused', None))
     size, problem = config.load('readSize')
     big = os.path.join(tmp, 'big.txt')
     with open(big, 'w') as f:
@@ -188,6 +198,34 @@ def _fake_claude(tmp):
     return fake, {'claude': busy, 'idle': hook + 'exit $r'}
 
 
+def leak_cases(bash):
+    """leak-guard: a post that holds nothing passes; one that holds the first plain pattern of the machine's own
+    pattern file is refused. The label names its line number only, never the pattern."""
+    import re
+    from agent_guards import leak
+    settings = config.load('leakGuard')[0]
+    pats = leak.load(settings['patternsFile'])
+    # a repo the guard checks: the first of leakGuard.repos with its globs filled in (none: every repo is checked)
+    first = next((r for r in settings.get('repos') or []
+                  if isinstance(r, str) and re.fullmatch(r'[\w.*?\[\]-]+/[\w.*?\[\]-]+', r)), 'example/example')
+    repo = re.sub(r'\[[!^]?([^]])[^]]*\]|[*?]', lambda m: m.group(1) or 'x', first)
+    out = [('leak-guard', 'PreToolUse', 'a comment with nothing personal',
+            bash(f"gh issue comment 1 -R {repo} --body 'agent-guards check'"),
+            'refused' if pats.problem else 'passed', None)]
+    text = None
+    try:
+        with open(pats.path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        n = next((n for n, _ in pats.rows if not lines[n - 1].strip().startswith('re:')), None)
+        text = n and lines[n - 1].strip()
+    except (OSError, ValueError):
+        n = None
+    if text and "'" not in text:
+        out.append(('leak-guard', 'PreToolUse', f'a comment that holds pattern line {n}',
+                    bash(f"gh issue comment 1 -R {repo} --body 'x {text} x'"), 'refused', None))
+    return out
+
+
 def run(settings, source, say=print):
     """Run every case against the hooks in `settings` (a settings object read from `source`). 0: all as wanted."""
     tmp = tempfile.mkdtemp(prefix='agent-guards-check-')
@@ -208,6 +246,8 @@ def run(settings, source, say=print):
                     say(f'MISSING {hook} ({event}{", " + tool if tool else ""}): not wired in {source}')
                 continue
             env = dict(os.environ, HOME=home) if hook not in READ_ONLY else dict(os.environ)
+            if hook == 'poll-loop-guard':   # its own-job case waits on a task file under tmp (speed_cases)
+                env['CLAUDE_CODE_TMPDIR'] = tmp
             if how:
                 env.update(AG_EVENT=json.dumps(ev), AG_HOOK=cmd)
                 r = _run(cmd, ev, tmp, env=env, argv=[fake, '-c', scripts[how]])

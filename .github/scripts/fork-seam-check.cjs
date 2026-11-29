@@ -25,11 +25,125 @@ const GENERATED = new Map([
   ],
 ]);
 
-function git(args) {
+function git(args, options = {}) {
   return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
     encoding: "utf8",
     maxBuffer: 512 * 1024 * 1024,
+    ...options,
   });
+}
+
+// One run's reads (withReads; none outside, so an in-process caller never meets a stale tree):
+// each commit's tree from one `git ls-tree -r` (null when git cannot list it: its reads take the
+// one-file path, which fails as before), and blob texts by id, many per `git cat-file --batch`.
+let reads;
+
+function treeAt(rev) {
+  if (!reads.trees.has(rev)) {
+    let tree = null;
+    try {
+      // Its stderr is kept: the one-file read below says the failure, once.
+      const out = git(["ls-tree", "-r", "-z", "--full-tree", rev], { stdio: "pipe" });
+      tree = new Map();
+      for (const record of out.split("\0")) {
+        if (record === "") continue;
+        const match = record.match(/^\d+ (\w+) ([0-9a-f]+)\t(.+)$/s);
+        // A record it cannot read would hide a path: the whole listing counts as failed.
+        if (!match) throw new Error(`unreadable ls-tree record in ${rev}`);
+        tree.set(match[3], { type: match[1], id: match[2] });
+      }
+    } catch {
+      tree = null;
+    }
+    reads.trees.set(rev, tree);
+  }
+  return reads.trees.get(rev);
+}
+
+/** Every path `rev` has (blobs and submodules, as `git ls-tree -r --name-only` lists them). */
+function pathsAt(rev) {
+  const tree = reads ? treeAt(rev) : null;
+  if (tree) return [...tree.keys()];
+  return git(["ls-tree", "-r", "-z", "--name-only", rev]).split("\0").filter(Boolean);
+}
+
+/**
+ * In a partial clone (CI fetches blob:none), the blobs known to be here: the index's, which the
+ * checkout fetched. Any other blob a batch asked for would be fetched one by one, also the ones no
+ * check reads, so those are read alone, only when asked for, as before. Undefined: every blob is here.
+ * A sparse checkout's skip-worktree blobs are in the index but not fetched: speed only; CI is not sparse.
+ */
+function localBlobs() {
+  if (reads.local === undefined) {
+    let partial = false;
+    try {
+      const promisors = git(
+        ["config", "--get-regexp", "^(remote\\..*\\.promisor|extensions\\.partialclone)$"],
+        { stdio: "pipe" },
+      );
+      partial = promisors.split("\n").some((line) => line !== "" && !/ false$/i.test(line));
+    } catch {
+      partial = false; // Exit 1: no such key, so no promisor remote.
+    }
+    reads.local = null;
+    if (partial) {
+      reads.local = new Set();
+      try {
+        for (const record of git(["ls-files", "-s", "-z"], { stdio: "pipe" }).split("\0")) {
+          const match = record.match(/^\d+ ([0-9a-f]+) /);
+          if (match) reads.local.add(match[1]);
+        }
+      } catch {
+        // No index (a bare repository): every blob is read alone.
+      }
+    }
+  }
+  return reads.local ?? undefined;
+}
+
+/**
+ * Reads the blobs of `files` at each of `revs` in one `git cat-file --batch`, for textAt. Reads
+ * only what is not read yet; a blob the batch does not return is read alone when asked for.
+ */
+function prefetchTexts(revs, files) {
+  if (!reads) return;
+  const ids = new Set();
+  for (const rev of revs) {
+    const tree = treeAt(rev);
+    if (!tree) continue;
+    for (const file of files) {
+      const entry = tree.get(file);
+      if (entry?.type === "blob" && !reads.blobs.has(entry.id)) ids.add(entry.id);
+    }
+  }
+  const local = ids.size === 0 ? undefined : localBlobs();
+  if (local) for (const id of ids) if (!local.has(id)) ids.delete(id);
+  if (ids.size === 0) return;
+  const wanted = [...ids];
+  let out;
+  try {
+    out = execFileSync("git", ["cat-file", "--batch"], {
+      input: `${wanted.join("\n")}\n`,
+      maxBuffer: 512 * 1024 * 1024,
+      stdio: "pipe",
+    });
+  } catch {
+    return;
+  }
+  // Each answer: "<id> <type> <size>\n<size bytes>\n", or "<id> missing\n" (and the like).
+  let at = 0;
+  for (const id of wanted) {
+    const eol = out.indexOf(10, at);
+    if (eol < 0) return;
+    const header = out.toString("latin1", at, eol).split(" ");
+    at = eol + 1;
+    if (header[0] !== id) return; // Out of step: the rest are read alone.
+    if (header.length !== 3) continue;
+    const size = Number(header[2]);
+    if (!Number.isSafeInteger(size) || at + size >= out.length || out[at + size] !== 10) return;
+    if (header[1] === "blob") reads.blobs.set(id, out.toString("utf8", at, at + size));
+    at += size + 1;
+  }
 }
 
 /**
@@ -48,6 +162,8 @@ function commitDay(rev) {
 
 /** The tree entry for `file` in `rev` ({ type, id }), or undefined. Reads trees only. */
 function entryAt(rev, file) {
+  const tree = reads ? treeAt(rev) : null;
+  if (tree) return tree.get(file);
   const record = git(["ls-tree", "-z", "--full-tree", rev, "--", file]).split("\0")[0];
   const match = record.match(/^\d+ (\w+) ([0-9a-f]+)\t(.+)$/s);
   return match && match[3] === file ? { type: match[1], id: match[2] } : undefined;
@@ -61,7 +177,10 @@ function textAt(rev, file) {
   const entry = entryAt(rev, file);
   if (entry?.type === "commit") return `Subproject commit ${entry.id}\n`;
   if (entry?.type !== "blob") return undefined;
-  return git(["cat-file", "blob", entry.id]);
+  if (reads?.blobs.has(entry.id)) return reads.blobs.get(entry.id);
+  const text = git(["cat-file", "blob", entry.id]);
+  reads?.blobs.set(entry.id, text);
+  return text;
 }
 
 /** Counts of each non-blank line, trimmed. */
@@ -1545,7 +1664,22 @@ function parseArgs(argv) {
   };
 }
 
+/** Runs `body` with one run's reads (treeAt, the blob cache); main runs the whole check in it. */
+function withReads(body) {
+  const outer = reads;
+  reads = { trees: new Map(), blobs: new Map(), local: undefined };
+  try {
+    return body();
+  } finally {
+    reads = outer;
+  }
+}
+
 function main(argv) {
+  return withReads(() => check(argv));
+}
+
+function check(argv) {
   const parsed = parseArgs(argv);
   if (!parsed) {
     console.error(
@@ -1580,6 +1714,18 @@ function main(argv) {
   const changed = git(["diff", "--no-renames", "--name-only", "-z", mergeBase, head])
     .split("\0")
     .filter(Boolean);
+  // The files the checks below read at these commits, in one batch (anything else reads alone).
+  prefetchTexts(
+    [configRef, mergeBase, head],
+    [
+      CONFIG,
+      REMOVED,
+      ...Object.keys(config.files),
+      ...Object.keys(config.pending),
+      ...Object.keys(config.lost),
+      ...changed,
+    ],
+  );
   const isForkFile = forkFileTest(config.forkFiles);
   const ownList = textAt(head, CONFIG);
   const editsList = !upstream && ownList !== textAt(mergeBase, CONFIG);
@@ -1737,6 +1883,7 @@ function main(argv) {
       } else {
         const name = found.rev.slice(0, 12);
         const atUpstream = (file) => textAt(found.rev, file);
+        prefetchTexts([found.rev, head], [...toCount, ...lostToCount]);
         countedCeilings.push(
           ...findListedNotFork(toCount, ownFiles, {
             atUpstream,
@@ -1761,7 +1908,7 @@ function main(argv) {
           }),
           ...(edits.forkFiles
             ? findOwnHiddenFiles(
-                git(["ls-tree", "-r", "-z", "--name-only", found.rev]).split("\0").filter(Boolean),
+                pathsAt(found.rev),
                 ownConfig.forkFiles,
                 baseList?.forkFiles,
                 atHead,
@@ -1802,14 +1949,7 @@ function main(argv) {
     }),
     ...lost.reasons,
     ...unlisted.reasons,
-    ...(upstream
-      ? findHiddenUpstreamFiles(
-          git(["ls-tree", "-r", "-z", "--name-only", mergeBase]).split("\0").filter(Boolean),
-          isForkFile,
-          atHead,
-          lowered,
-        )
-      : []),
+    ...(upstream ? findHiddenUpstreamFiles(pathsAt(mergeBase), isForkFile, atHead, lowered) : []),
   ];
   const expired = upstream ? findExpiredAnnouncements(config.files, commitDay(head)) : [];
   // A change that edits its list and something else keeps main's in-date announcements.
@@ -1954,13 +2094,16 @@ module.exports = {
   ownListProblem,
   parseConfig,
   parseRemoved,
+  prefetchTexts,
   promotedFiles,
   restorableLost,
   sameLines,
+  textAt,
   UPSTREAM_FILE,
   UPSTREAM_REF,
   upstreamBase,
   upstreamNamedAt,
+  withReads,
 };
 
 if (require.main === module) {

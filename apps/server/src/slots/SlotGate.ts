@@ -1,7 +1,8 @@
 /**
  * Fork: the agent slot gate on `delegate_task` and every route that starts an agent. `fixed` reads
  * only the settings; `observe` runs the capacity rule beside it; `enforce` (default) lets it decide.
- * Memory only; held slots come from the wait store (`attachReservations`).
+ * Memory only; held slots come from the wait store (`attachReservations`), and the agent costs
+ * learned from finished runs from `agent-peaks.json` (`AgentPeaksFile`, dynamic slots D5).
  */
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -44,10 +45,13 @@ import {
   enforceCosts,
   enforceDecision,
   enforceStep,
+  learnedAgentMb,
+  recordAgentPeak,
   runningKind,
   slotRuleObservation,
   unreadFixed,
   WRITER_KIND,
+  type AgentPeaks,
   type EnforceState,
   type EnforceTier,
 } from "@t3tools/shared/slotObserve";
@@ -61,6 +65,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
@@ -68,10 +73,14 @@ import * as Semaphore from "effect/Semaphore";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
+import * as AgentPeaksFile from "./AgentPeaksFile.ts";
+import * as KitFacts from "./KitFacts.ts";
 import { makeSlotObserver } from "./SlotObserver.ts";
 
 /** `enforce`: how often the gate reads the machine between asks. */
 const ENFORCE_SAMPLE_INTERVAL = Duration.seconds(30);
+/** How long a stop waits for the learned agent costs to reach the disk (a hung disk: no longer). */
+const PEAKS_SAVE_ON_STOP_TIMEOUT = Duration.seconds(2);
 
 /**
  * Settings that cannot be read: the gate keeps the fixed limit of agents on this machine (the
@@ -197,6 +206,13 @@ const LINE_STALE = Duration.seconds(30);
  * seldom (a pull request watch: every 2 min) or that died so leaves no slot idle for long.
  */
 export const LINE_HOLD = Duration.seconds(15);
+/**
+ * After the host kit gives no answer (dynamic slots D8), the gate does not ask it again for this
+ * long: the gate's own rule decides alone meanwhile. A kit that hangs would otherwise cost every
+ * start its full timeout, one after another under the gate's lock (heavy's own NOT OK hold works
+ * the same way). The window starts when the failed ask ends.
+ */
+export const KIT_RETRY_AFTER = Duration.seconds(30);
 
 export interface SlotAcquireInput {
   readonly callerThreadId: ThreadId | null;
@@ -665,6 +681,104 @@ const make = Effect.gen(function* () {
   };
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
+  /** The highest memory demand read of each of those children while it runs (MB, by thread). */
+  const runPeaks = new Map<string, number>();
+  /**
+   * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
+   * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
+   * over `layerOver` without it keeps them in memory only), so a restart goes on from them.
+   */
+  const peaksFile = yield* Effect.serviceOption(AgentPeaksFile.AgentPeaksFile);
+  let agentPeaks: AgentPeaks = Option.isSome(peaksFile)
+    ? yield* peaksFile.value.load(CAPACITY_RULE)
+    : {};
+  /**
+   * The host kit (dynamic slots D8; the server's `layer` has it, a test gate over `layerOver` only when it
+   * gives one): in `enforce`, a start the gate's own rule lets through also needs the kit's free.
+   */
+  const kit = Option.getOrUndefined(yield* Effect.serviceOption(KitFacts.KitFacts));
+  /** The kit gave no answer at its last ask (warned once until it answers again). */
+  let kitUnavailable = false;
+  /** While the kit gives no answer: not asked again before this time (`KIT_RETRY_AFTER`). */
+  let kitRetryAtMs = 0;
+
+  /**
+   * A decision only wakes the writer, a fiber of its own that writes the newest peaks (the whole
+   * history) one write at a time, so a slow or hung disk never delays an admission. A stop writes
+   * what is still new within `PEAKS_SAVE_ON_STOP_TIMEOUT`; a crash leaves the file runs behind.
+   */
+  const wakeWriter = yield* Queue.sliding<void>(1);
+  if (Option.isSome(peaksFile)) {
+    const file = peaksFile.value;
+    const writing = yield* Semaphore.make(1);
+    /** The peaks on disk (or read from it): the newest are written only when they differ. */
+    let written = agentPeaks;
+    const writeNewest = Effect.suspend(() => {
+      const peaks = agentPeaks;
+      return peaks === written
+        ? Effect.void
+        : file.save(peaks).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                written = peaks;
+              }),
+            ),
+          );
+    }).pipe(writing.withPermits(1));
+    yield* Queue.take(wakeWriter).pipe(
+      Effect.andThen(writeNewest),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+    // Added after the writer, so it runs first at a stop: the writer's write ends, then this one.
+    yield* Effect.addFinalizer(() =>
+      writeNewest.pipe(
+        Effect.timeout(PEAKS_SAVE_ON_STOP_TIMEOUT),
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            "agent slots: the newest learned agent costs could not be kept on disk before the stop",
+            { cause },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** A child the gate started is no longer running or starting: its run's peak teaches its kind. */
+  const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
+    const peakMb = runPeaks.get(threadId);
+    runPeaks.delete(threadId);
+    if (peakMb === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
+    const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
+    agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
+    if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
+    const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
+    if (afterMb !== beforeMb) {
+      yield* Effect.logInfo("agent slots: an agent kind's cost learned from its last runs", {
+        kind,
+        peakMb,
+        runs: agentPeaks[kind]?.length ?? 0,
+        beforeMb,
+        afterMb,
+      });
+    }
+  });
+
+  /**
+   * Started children neither named by a start entry nor shown running (`visible`) have ended: each
+   * run's peak teaches its kind. After every decision's and every 30 s sample's reading, so an end is
+   * seen within a sample (a child resumed before a decision would merge two runs). Under the semaphore.
+   */
+  const endFinishedRuns = Effect.fn("SlotGate.endFinishedRuns")(function* (
+    visible: ReadonlySet<string>,
+  ) {
+    const named = new Set((yield* Ref.get(entries)).flatMap((entry) => entry.childThreadId ?? []));
+    for (const [threadId, kind] of kinds) {
+      if (named.has(threadId) || visible.has(threadId)) continue;
+      kinds.delete(threadId);
+      yield* runEnded(threadId, kind);
+    }
+  });
 
   /**
    * One reading of the machine, the running agents' memory and the OOM counters (within
@@ -675,7 +789,13 @@ const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     const read = yield* observer.enforceRead(threadIds, Object.keys(ruleState.fallback.agentKills));
-    if (read !== null) tier = read.tier;
+    if (read !== null) {
+      tier = read.tier;
+      for (const [threadId, demandMb] of read.demand) {
+        if (demandMb === null || !kinds.has(threadId)) continue;
+        runPeaks.set(threadId, Math.max(runPeaks.get(threadId) ?? 0, demandMb));
+      }
+    }
     const step = enforceStep(CAPACITY_RULE, ruleState, {
       facts: read?.facts ?? null,
       oomKills: read === null ? "unreadable" : read.oomKills,
@@ -723,13 +843,11 @@ const make = Effect.gen(function* () {
       read.running.map((agent) => agent.threadId),
       nowMs,
     );
-    const named = new Set((yield* Ref.get(entries)).flatMap((entry) => entry.childThreadId ?? []));
-    for (const threadId of kinds.keys()) {
-      if (!named.has(threadId) && !read.visible.has(threadId)) kinds.delete(threadId);
-    }
+    yield* endFinishedRuns(read.visible);
     const state = ruleState;
+    const peaks = agentPeaks;
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises);
+    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises, peaks);
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
@@ -753,6 +871,7 @@ const make = Effect.gen(function* () {
           settledBefore: step.settledBefore,
           strictBefore: step.strictBefore,
           nowMs,
+          peaks,
         });
         const counted = running.length + starting.length;
         if (record) {
@@ -1053,6 +1172,65 @@ const make = Effect.gen(function* () {
   /** A decision and the caller's held slots it used up (typed whole, for `observeBeside`). */
   const asDecided = (outcome: SlotAcquire, used: ReadonlyArray<string>) => ({ outcome, used });
 
+  /** A kind's learned cost (MB); a kind the rule does not know costs a writer's. */
+  const costMb = (kind: string | undefined) =>
+    learnedAgentMb(
+      CAPACITY_RULE,
+      agentPeaks,
+      kind !== undefined && CAPACITY_RULE.kinds[kind] !== undefined ? kind : WRITER_KIND,
+    );
+
+  /**
+   * The kit's refusal of a start the gate's own rule allowed, or null. It cannot see this gate's
+   * starts that show no run yet nor its held slots, so one piece of this kind declares their cost
+   * too (`--mb`). A kit that gives no answer: null (the gate's own rule decided), warned once, and
+   * not asked again for `KIT_RETRY_AFTER`.
+   */
+  const kitRefusal = Effect.fn("SlotGate.kitRefusal")(function* (
+    kitFacts: KitFacts.KitFacts["Service"],
+    input: SlotAcquireInput,
+    starting: ReadonlyArray<StartingEntry>,
+    held: number,
+    batch: number,
+  ) {
+    const kind =
+      input.kind !== undefined && CAPACITY_RULE.kinds[input.kind] !== undefined
+        ? input.kind
+        : WRITER_KIND;
+    const mb =
+      costMb(input.kind) +
+      batch * costMb(undefined) +
+      starting.reduce((sum, entry) => sum + costMb(entry.kind), 0) +
+      held * costMb(undefined);
+    if (kitUnavailable && (yield* Clock.currentTimeMillis) < kitRetryAtMs) return null;
+    const answer = yield* kitFacts.ask({ kind, mb });
+    if (answer.type === "unavailable") {
+      kitRetryAtMs = (yield* Clock.currentTimeMillis) + Duration.toMillis(KIT_RETRY_AFTER);
+      if (!kitUnavailable) {
+        kitUnavailable = true;
+        yield* Effect.logWarning(
+          "agent slots: the host kit's heavy facts gives no answer; the gate's own rule decides until it does",
+          { reason: answer.reason },
+        );
+      }
+      return null;
+    }
+    if (kitUnavailable) {
+      kitUnavailable = false;
+      yield* Effect.logInfo("agent slots: the host kit's heavy facts answers again");
+    }
+    if (answer.type !== "busy") return null;
+    return {
+      type: "refuse",
+      rule: "capacity",
+      used: mb,
+      max: mb,
+      instanceId: input.targetInstanceId,
+      capacity: "kit",
+      detail: answer.reason,
+    } satisfies Extract<SlotDecision, { readonly type: "refuse" }>;
+  });
+
   /**
    * The decision, under the semaphore, and the caller's held slot it used up (if any). The
    * caller's own held slots never count against it; they are not a pass past a limit either.
@@ -1208,6 +1386,17 @@ const make = Effect.gen(function* () {
         const next = decisionWith(instanceId, starting, undefined, ruledBoth.modelled);
         if (next.type === "refuse") return asDecided(full(next, index + 1), []);
         starting.push({ token: -2 - index, instanceId, atMs: nowMs });
+      }
+      // The host kit last, on a start the gate's own rule lets through (`enforce` only).
+      if (kit !== undefined && limits.enforce === true) {
+        const refused = yield* kitRefusal(
+          kit,
+          input,
+          [...kept, ...wakes, ...ahead],
+          others.length,
+          alsoNeeds.length,
+        );
+        if (refused !== null) return asDecided(full(refused, 0), []);
       }
       const token = yield* Ref.getAndUpdate(nextToken, (value) => value + 1);
       // A message into an idle thread names that thread at once, so no other caller counts its
@@ -1502,6 +1691,8 @@ const make = Effect.gen(function* () {
     const running = yield* readRunning;
     const nowMs = yield* Clock.currentTimeMillis;
     yield* readAndStep(running?.running.map((agent) => agent.threadId) ?? [], nowMs);
+    // A count read that failed shows no runs: none is taken for ended on it.
+    if (running !== undefined) yield* endFinishedRuns(running.visible);
   }).pipe(
     semaphore.withPermits(1),
     // A failure or a crash (a defect) of one reading only waits for the next: the timer never ends.
@@ -1603,11 +1794,18 @@ const make = Effect.gen(function* () {
   });
 });
 
-/** The gate over a given read of the running agents (tests give their own). */
+/**
+ * The gate over a given read of the running agents (tests give their own). With no
+ * `AgentPeaksFile` to read, the learned agent costs are memory only.
+ */
 export const layerOver = Layer.effect(SlotGate, make);
 
 /**
- * The server's gate, reading the running agents through `ActiveRunShells`. One constant, so
- * runtimeLayer.ts and server.ts share one gate (layers memoize by reference).
+ * The server's gate, reading the running agents through `ActiveRunShells` and keeping the learned
+ * agent costs in the state folder (`AgentPeaksFile`, a requirement here so a server wired without
+ * it is a type error, not a gate that forgets on every restart). One constant, so runtimeLayer.ts
+ * and server.ts share one gate (layers memoize by reference).
  */
-export const layer = layerOver.pipe(Layer.provide(ActiveRunShells.layer));
+export const layer = layerOver.pipe(
+  Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer, KitFacts.layer)),
+);

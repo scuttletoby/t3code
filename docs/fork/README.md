@@ -44,43 +44,48 @@ The defaults, "off" and "decided in" below come from one table in the code,
 (`packages/shared/src/forkDocs.test.ts`) fails when this table and that one differ, or a setting has
 no section below. "Off" means the default leaves the machine as upstream's would be.
 
-| Setting                                                                      | Default                                 | Off | Decided in                                               |
-| ---------------------------------------------------------------------------- | --------------------------------------- | --- | -------------------------------------------------------- |
-| [`server.automaticUpdates`](#serverautomaticupdates)                         | `false`                                 | yes | [#41](https://github.com/scuttletoby/t3code/issues/41)   |
-| [`server.automaticUpdatesQuietCommand`](#serverautomaticupdatesquietcommand) | `""`                                    | yes | [#5](https://github.com/scuttletoby/t3code/issues/5)     |
-| [`server.activityProbe`](#serveractivityprobe)                               | `false`                                 | yes | [#509](https://github.com/scuttletoby/t3code/issues/509) |
-| [`server.usagePacing`](#serverusagepacing)                                   | `{}`                                    | yes | [#52](https://github.com/scuttletoby/t3code/issues/52)   |
-| [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)   |
-| [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)   |
-| [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)   |
-| [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)   |
-| [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260) |
-| [`server.reviewRules`](#serverreviewrules)                                   | `{"preset":"off"}`                      | yes | [#291](https://github.com/scuttletoby/t3code/issues/291) |
-| [`server.modelPolicy`](#servermodelpolicy)                                   | `{"mode":"off","allow":[]}`             | yes | [#268](https://github.com/scuttletoby/t3code/issues/268) |
-| [`server.placement`](#serverplacement)                                       | `{"mode":"off"}`                        | yes | [#134](https://github.com/scuttletoby/t3code/issues/134) |
-| [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                    | yes | [#134](https://github.com/scuttletoby/t3code/issues/134) |
-| [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":false}`                     | no  | [#84](https://github.com/scuttletoby/t3code/issues/84)   |
-| [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)   |
-| [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145) |
-| [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145) |
-| [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                             | yes | [#145](https://github.com/scuttletoby/t3code/issues/145) |
-| [`server.mcpThreadProfiles`](#servermcpthreadprofiles)                       | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145) |
-| [`server.mcpCarriedProfiles`](#servermcpcarriedprofiles)                     | `"apply"`                               | yes | [#640](https://github.com/scuttletoby/t3code/issues/640) |
-| [`server.handoff`](#serverhandoff)                                           | `{"mode":"off"}`                        | yes | [#215](https://github.com/scuttletoby/t3code/issues/215) |
-| [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138) |
-| [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879) |
-| [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925) |
-| [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)   |
-| [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260) |
-| [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291) |
-| [`projectOverride.mcpProfile`](#projectoverridemcpprofile)                   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145) |
-| [`projectOverride.mcpSubagentProfile`](#projectoverridemcpsubagentprofile)   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145) |
-| [`projectOverride.handoff`](#projectoverridehandoff)                         | not set                                 | yes | [#215](https://github.com/scuttletoby/t3code/issues/215) |
-| [`projectOverride.placementNeeds`](#projectoverrideplacementneeds)           | not set                                 | yes | [#134](https://github.com/scuttletoby/t3code/issues/134) |
-| [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139) |
-| [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828) |
+| Setting                                                                      | Default                                 | Off | Decided in                                                 |
+| ---------------------------------------------------------------------------- | --------------------------------------- | --- | ---------------------------------------------------------- |
+| [`server.automaticUpdates`](#serverautomaticupdates)                         | `false`                                 | yes | [#41](https://github.com/scuttletoby/t3code/issues/41)     |
+| [`server.automaticUpdatesQuietCommand`](#serverautomaticupdatesquietcommand) | `""`                                    | yes | [#5](https://github.com/scuttletoby/t3code/issues/5)       |
+| [`server.activityProbe`](#serveractivityprobe)                               | `false`                                 | yes | [#509](https://github.com/scuttletoby/t3code/issues/509)   |
+| [`server.usagePacing`](#serverusagepacing)                                   | `{}`                                    | yes | [#52](https://github.com/scuttletoby/t3code/issues/52)     |
+| [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
+| [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
+| [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
+| [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
+| [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
+| [`server.reviewRules`](#serverreviewrules)                                   | `{"preset":"off"}`                      | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
+| [`server.modelPolicy`](#servermodelpolicy)                                   | `{"mode":"off","allow":[]}`             | yes | [#268](https://github.com/scuttletoby/t3code/issues/268)   |
+| [`server.placement`](#serverplacement)                                       | `{"mode":"off"}`                        | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                    | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":false}`                     | no  | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
+| [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)     |
+| [`server.antigravityUsageLimits`](#serverantigravityusagelimits)             | `true`                                  | no  | [#1149](https://github.com/scuttletoby/t3code/issues/1149) |
+| [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                             | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpThreadProfiles`](#servermcpthreadprofiles)                       | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpCarriedProfiles`](#servermcpcarriedprofiles)                     | `"apply"`                               | yes | [#640](https://github.com/scuttletoby/t3code/issues/640)   |
+| [`server.handoff`](#serverhandoff)                                           | `{"mode":"off"}`                        | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
+| [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
+| [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
+| [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
+| [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
+| [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
+| [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
+| [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
+| [`projectOverride.mcpProfile`](#projectoverridemcpprofile)                   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`projectOverride.mcpSubagentProfile`](#projectoverridemcpsubagentprofile)   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`projectOverride.handoff`](#projectoverridehandoff)                         | not set                                 | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
+| [`projectOverride.placementNeeds`](#projectoverrideplacementneeds)           | not set                                 | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`projectOverride.accountOrder`](#projectoverrideaccountorder)               | not set                                 | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
+| [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
+| [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
 
-For `waitFor`, `agentSlots`, `playtest` and `stopFinishedChildren` only the `enabled` switch is pinned, and for `handoff`
+For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch is pinned, and for `handoff`
 and `placement` only `mode`; their other fields are tuning that does nothing while the switch is off.
 
 ## Each setting
@@ -207,6 +212,32 @@ listed is held instead. Empty: no effort is ever lowered.
 Set: **Settings → Fork**, section Plan usage pacing, under Advanced, "Lower effort when ahead of pace" (pairs like `high=medium`; a level no
 model on the server offers is refused), or in `settings.json`: `"usagePacingLowerEffort": { "high": "medium" }`.
 
+### `server.accountOrder`
+
+The accounts a delegated task moves through when its own is at its limit, first to last. When a
+task the agent named no instance for would start on an account that is spent (a window whose usage
+is current is at or over 100 minus its `usagePacing` reserve, as the pacer releases it over the
+window's last 12 hours), it starts on the first account in the order that has room and can run the
+same model, options and runtime mode, and the reply says so in one line. Empty: nothing moves.
+
+- Only accounts of the same provider, never another instance of the same login (it shares the
+  limits), and never one the project turned off.
+- An account whose usage is not current (stale past the refresher's bound, its reset time passed
+  with no reading since, never read) takes no work. An account marked `noLimits` counts as having
+  room, so an API key listed last is a deliberate last stop.
+- With no account in the order able to take it, the task starts as asked, with a note naming each
+  account and why. Holding it is the pacing gate's call (`usagePacingGate`), which runs after the
+  order on wherever the order left the task.
+- An instance the agent named itself is never moved.
+- A project may have its own order, which replaces this one for its tasks
+  ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
+- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
+  account order yet, neither a project's nor the server's.
+
+Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
+`"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
+work moves to it), a value that is not a list reads as empty; a save with either is refused.
+
 ### `server.waitFor`
 
 Waits: an agent calls `wait_for` to wait for a pull request (checks done or merged), a file (there or
@@ -286,9 +317,9 @@ T3 runs the project's adapter, four kinds of step only the person sets: `claim` 
 `renew` keeps the claim alive, `push` (one or more named steps) sends a round to the target, and
 `release` puts the target back. Each step is a program given by its absolute path with fixed
 arguments, run without a shell; T3 passes the session's facts as environment variables. An agent
-starts, pushes, checks and ends its thread's session with the `playtest` tool (its own tool group, `playtest`); the
-thread controls come in a later pull request. The steps' contract and the tool are in
-[playtest.md](playtest.md).
+starts, pushes, checks and ends its thread's session with the `playtest` tool (its own tool group, `playtest`). While
+a session is on, its thread shows a **Playtest** chip above the composer with an **End** button, so the person can
+end it without asking the agent. The steps' contract, the tool and the chip are in [playtest.md](playtest.md).
 
 In the app: **Settings → Fork**, section Playtest sessions: the switch (it stays off until all four steps are
 set), the steps as JSON under **Edit steps** (checked as a save is), and the limits under Advanced.
@@ -330,20 +361,40 @@ the machine's half. While it is on, the T3 tool `lens_start` (below) reads it; w
 tool is not listed, refused if called and not found by `tool_search`.
 
 `preset` is `off` (nothing is listed, changed or checked) or `recommended`, which fills in the
-fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach`
-lens on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
+fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach` lens
+on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
-and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens); a field written out while `preset` is `off` does nothing. A fork update may change the
-preset's values; write the fields out to keep them fixed. Efforts an agent may not use are the model
-policy's, not this setting's.
+and reports of at most 60000 characters, with no second reviewer. A field written out wins over the
+preset's (`lensRunners` per lens, `weightRunners` and `secondReviewers` per weight); a field written
+out while `preset` is `off` does nothing. A fork update may change the preset's values; write the
+fields out to keep them fixed. Efforts an agent may not use are the model policy's, not this
+setting's.
 
-Fields: `runner` and each `lensRunners` entry are `{driver, model, effort}` (a driver kind, not a
-provider instance), and a lens name is not a built-in object key such as `constructor`;
-`stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
-rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
-`configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
+Fields: `runner` and each `lensRunners`, `weightRunners` and `secondReviewers` entry are `{driver,
+model, effort}` (a driver kind, not a provider instance), and a lens name is not a built-in object
+key such as `constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight
+the repo's config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A
+lens runs on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its
+change's `weightRunners` entry, else `runner`; the preset sets no weight runner, so without the
+field every lens keeps `runner`. To run normal changes at `medium` and every lens of a critical
+change at `high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort":
+"high"}}`. `secondReviewers` (also by weight) adds a second reviewer, for example from another model
+family: with `secondReviewers: {"critical": {"driver": "codex", …}}`, `lens_start` also starts the
+lens `second-review` (the config's prompt of that name, else a built-in one) on that runner, with
+the other lenses of a critical change, and alone when they already read the head. The gate does not
+require it, but once it has posted, the gate reads it as any other lens: it must read each new head,
+and in enforce its open blocker or major holds the head, so `lens_start` starts it again on a new
+head even after its weight's entry is gone (then on the lens's usual runner). The model policy
+checks its runner as any lens's. T3 requires it where the gate does not: while a change's weight
+names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
+head with no blocker and no major, so a second reviewer still running, crashed or refused (no
+runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
+of the head newer than its newest comment decides without it. A weight without an entry starts no
+second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
+never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
+kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
+`free`; `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
 from 1000 to 65000.
 
 Only the person can change it; agents cannot. A save must name `preset` (it replaces the stored
@@ -425,6 +476,15 @@ browser request (one with `Origin`) gets a plain `404`.
 - `GET /api/fork/delegate?parentThreadId=...` (`orchestration:read`) answers `{children,
   parentSettled}`: the parent's children (`taskId, title, status, live, environmentId, childThreadId,
   providerInstanceId, model`) and whether it was settled by hand.
+- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` (`orchestration:operate`) sends the
+  parent one message the way the wake is sent: queued after its active run, through the slot gate, once per
+  parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
+  to 1,500 characters. The slot filler's idle alarm uses it. It answers `200` `{state: "sent"}`, or
+  `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
+  parent a run) or `400` (a bad body or no text).
+- `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
+  each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
+  addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 
 ### `server.modelPolicy`
 
@@ -441,7 +501,10 @@ policy too (the link names the agent's thread; a call the owner's client sends t
 so each machine refuses an agent's pick outside its own rows, whatever the sending machine's policy
 says. An agent is
 a caller whose session is bound to a thread; the owner's client has none, and anything that reaches
-the server without such a session counts as a person, so the model guard hook is the backstop.
+the server without such a session counts as a person. Every other thread command an agent's call
+dispatches with a model, and a thread fork (on its source thread's model), is checked by the
+server's backstop (#876 M4; which part checks each route, and the way back:
+[model-policy.md](model-policy.md)).
 Claude's own Agent tool (Task in older Claude Code) is checked too, as each call is made (#128): T3
 gives every Claude session it opens one PreToolUse hook that reads the policy on each call. The call
 must name a model and, for a row with `efforts`, its `effort`. The Agent tool names only aliases
@@ -587,10 +650,13 @@ saves them; they are not the setting's default, so a file without rows keeps mea
 ### `server.placement`
 
 What this machine has, and how it places delegated work on linked machines. This machine's facts
-read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; the placing rows add
-the rest. Fields, each with its default:
+read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `advise` is read too
+(below); `enforce`, which moves the work, comes with a later placement row. Fields, each with its
+default:
 
-- `mode`: `off` (an agent picks a machine as upstream's do), `advise` or `enforce`.
+- `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
+  says where the child would run; nothing is moved) or `enforce` (not built yet: it reads as
+  `advise`, and the reply says so).
 - `labels`: `[]`. What this machine has, as free words (`"gpu"`, `"ci-runner"`, `"owner-logins"`):
   each is one word of at most 64 characters, at most 64 labels. They are stored trimmed and
   lower-cased (`"GPU"` is `"gpu"`), a repeat dropped. There is no Unicode normalisation: `café`
@@ -632,6 +698,21 @@ save of `placement` on this build drops it. Only a person changes it: no agent t
 managed policy can lock it as a whole value (not one field inside it, as for `modelPolicy`).
 "Person-only" means no T3 tool takes it; an agent with a shell can still edit the settings file or
 call the settings RPC, as for `modelPolicy`.
+
+`advise` (placement row P6, `apps/server/src/fork/placementAdvice.ts`): each new `delegate_task`
+(not a retry) reads this machine's facts and, when Linked environments is on here and the call came
+over MCP, each unexpired linked machine's facts, its checkouts of this project's repository and its
+providers, each linked read within 8 seconds (a facts read there may take 6, for its slot gate's
+status read) and all in parallel, beside this machine's own read. The placement rules then pick a
+machine, and the reply's note says which one a worktree child would run on, why, the order, and
+each machine left out with the rule it fails, named by its link's label. A machine whose read ran
+out of time is marked slow or unreachable, not only "did not answer". Only a worktree child is
+placed; the note says that a shared child (no isolation) stays here, since the check is not told
+the task's isolation yet (the row that moves work passes it). The pick is logged too. Nothing is
+moved: the task runs where it would without placement. The advice never fails or holds the task: a slow lookup here (the link
+store, this project's repository key: 2 seconds each) drops only its own part, so the advice still
+comes; a read that fails, or advice that takes longer than 13 seconds in all, gives a note that
+says so instead.
 
 Threat notes for the rows that act on it (P4 and later). `placement` (and `factsCommand` with it)
 is a guard against mistakes, not against an agent that sets out to get around it: an agent with a
@@ -930,6 +1011,23 @@ margin, not 150 % of it), so it never keeps the gate "elevated" for good; while 
 pressure seen, such a reading keeps the 150 % bar. A reading of the 30-second timer that fails or
 crashes is logged and the timer goes on. Settings that cannot be read give the fixed 10 too (with a
 warning), never no limit.
+
+**The host kit (#882 D8).** On Linux with the host kit installed (`fork-kit/heavy`: its release in use
+has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last, for a start the
+rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
+counts what the server does not see (heavy's jobs and their reservations, other users' work and
+reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
+start, the starts before it that show no run yet and the held slots, at their learned costs). The
+kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
+kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
+covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+that gives no answer (a timeout, a broken answer, a path some other user could change, which is
+never run) leaves the gate's own rule to decide, with one warning in the log until it answers
+again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
+never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
+5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
 switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
@@ -942,6 +1040,22 @@ How often the server reads usage limits while no app is open, in milliseconds. O
 thread, setting or install. Never more often than the provider status refresh.
 
 Switch off in `settings.json`: `"headlessUsageRefreshInterval": 0`.
+
+### `server.antigravityUsageLimits`
+
+Shows a Google account Antigravity instance's plan limits, read from the CLI's own `/usage` report
+(CLI 1.5.18 or later; it normally spends no model turn, and T3 calls no Google API). On by default. Each run
+reads that instance's own sign-in through a copy in a throwaway home folder, so it never reads or
+writes the real `~/.gemini` or the instance's own sign-in file; a sign-in to another account hides
+the old reading at once. A business account whose sign-in lives in the system keyring (no file of
+its own) is not read, as that keyring is shared with other accounts. Runs at most every 10 minutes, and
+only while [`headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) is on and the host
+may do background work (not locked, on battery or in low power, as the background activity
+settings say); a refresh of the provider or a turn that hits a usage limit asks again after a
+minute. A CLI that answers `/usage` with a model turn is not asked again until its version changes,
+also after a restart. API key and Vertex instances are not affected.
+
+Switch off in `settings.json`: `"antigravityUsageLimits": false`.
 
 ### `server.mcpProfiles`
 
@@ -1276,6 +1390,40 @@ The profile a delegated child gets when nobody picked one for it. `inherit` (the
 its parent's profile. A child never gets more than its parent, also a task delegated from another
 machine (see `server.mcpProfiles`).
 
+#### A narrower profile picked by the starter (`delegate_task` `narrowMcpProfile`)
+
+A thread that delegates may name a profile for its sub-agent (`narrowMcpProfile` on `delegate_task`,
+[#875](https://github.com/scuttletoby/t3code/issues/875) PR 6, owner decision
+[#102](https://github.com/scuttletoby/t3code/issues/102)) to give it fewer tools, never more. It is
+checked last before the child is made: a name with no profile (or one this version cannot read) is
+refused `invalid_request`, and a profile that keeps anything the sub-agent would not get without it
+(this setting, cut to the parent's) is refused `capability_denied`, naming what it keeps. Nothing
+starts on a refusal. A pick that passes is recorded for the child's thread in
+`starter-mcp-profiles.json` in the server's state folder last before the child is made (after the
+agent slot gate, so a `slots_full` refusal writes nothing), and a call that stops before its child
+is made removes it again. Every read of the child's profile (its turns, its T3 tools, its own
+sub-agents and its tasks on other machines) cuts the pick to what the child would get without it,
+so a later change in Settings can never make it wider. The person's pick for the child
+(`mcpThreadProfiles`) still wins over it. Calls with the same `clientRequestId` agree on one pick:
+while one is starting the child, another that names a different pick (or none, against a pick) is
+refused; once the child is made, a retry keeps the first pick, and one that names a different pick
+is refused. A retry that names none drops a pick a stopped server left for a child it never made.
+A child counts as made when the thread store has it or its command has a receipt; when neither
+can be read, the call is refused and the record left as it is (a record only narrows). A task sent
+to another machine carries the pick, checked within the parent's profile, instead of the parent's.
+Per `clientRequestId` the first pick sent there stands, recorded once every check there passed: a
+retry (or a call at the same time) that names another is refused, and one that names none sends the
+first again.
+
+A pick whose profile is later deleted or broken refuses the child's turn; it never falls back to the
+wider default. While the file cannot be read (or a server has no state folder to read it from),
+every `delegate_task` child (and its own sub-agents) is refused its turn, and a new pick is refused; deleting the file gives each sub-agent the profile
+it would get without its starter's pick (never more than its parent's). Records stay after their
+thread is gone (a few dozen bytes each). A server downgraded to a version from before this ignores
+the file, so a running child with a pick gets the profile it would get without it, which is still
+never more than its parent's. The thread menu in the app shows a child's profile without the pick
+for now.
+
 ### `server.mcpThreadProfiles`
 
 The person's pick of profile per thread, by thread id. A pick wins over every default. At most 500
@@ -1345,7 +1493,9 @@ Only the person can change it; agents cannot. `mode` is `off` (the default: upst
 settings apply as they are), `handoff` (upstream's idle compaction then skips the thread, so
 only the handoff acts on it), or `compact` (the same as `off`, so one thread can opt out
 of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
-500). `source` says who writes the handoff: `none` (the default: T3's state and the recent
+500). `roles` (not set by default) is the mode of a thread that holds a role in
+[`server.threadRoles`](#serverthreadroles): the assistant, or its own project's orchestrator. It wins
+over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff: `none` (the default: T3's state and the recent
 conversation only), `agent` (the old session, in one turn; `instructions` replaces the built-in
 text) or `command` (a program given as `command`, run without a shell in the project folder; it
 must only read and be safe to run twice; its output is the handoff). Settings saved before `none`
@@ -1361,7 +1511,7 @@ program `env` finds on the `PATH`, and runners such as `make` or `npm` are refus
 against mistakes, not attacks: [handoff.md](handoff.md) lists what it does not catch. A command
 already stored is not checked again. The command gets a short list of the server's environment.
 
-In the app: **Settings → Fork**, section Handoff instead of compaction: the mode, each thread's own mode (added by thread
+In the app: **Settings → Fork**, section Handoff instead of compaction: the mode, the role threads' mode, each thread's own mode (added by thread
 id, shown with its title where this client knows the thread), and under Advanced the sizes, who
 writes the handoff (with its command) and the instructions. `modelSelection` has no row yet; a save
 there keeps it as stored.
@@ -1376,8 +1526,23 @@ Which threads hold a role, for the calm sidebar: the `assistant` thread (or `nul
 `orchestrators` one thread per project (project id to thread id). A role is a pointer in the
 settings, not a tag on the thread, so a project has at most one orchestrator and the roles are a
 setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/138)). The default,
-no roles, changes nothing. This setting alone shows nothing: the calm sidebar
-(`client.calmSidebarEnabled`) reads it.
+no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
+that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
+The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
+([assistant.md](assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
+marked as in Settings ([assistant.md](assistant.md#finding-the-orchestrators)); it changes nothing.
+
+**Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
+project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
+thread does, and Remove role, which clears every pointer to that thread. A pick saves one pointer;
+the menu has no Role for a sub-agent, side chat, delegated task or deleted thread, nor on a
+connection without the right to change settings. A role the thread holds shows checked (and cannot
+be picked again). An archived thread can be given a role from its menu, but the role is paused (no
+role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
+of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
+sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
+The sidebar, this list and the assistant's `t3_thread_roles` read one rule
+(`packages/contracts/src/threadRoles.ts`).
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
@@ -1441,6 +1606,77 @@ process as any resumed thread does.
 Switch on: **Settings → Fork**, section Stop finished sub-agents, or in `settings.json`:
 `"stopFinishedChildren": { "enabled": true, "graceSeconds": 60 }`. Anything but `"enabled": true`
 reads as off, and a bad `graceSeconds` as 60; a save with a bad value is refused.
+
+### `server.lanes`
+
+Lanes under a project's orchestrator
+([#1156](https://github.com/scuttletoby/t3code/issues/1156)): the orchestrator stays the one thread
+the person talks to, and each lane (a long-lived child thread) owns one kind of work, such as the
+pull request queue, with its own workers. So far: the settings, and the lane store below. No tool
+starts a lane yet (part 3), so no lane runs.
+
+- `enabled` (off): no lane can be switched on, whatever is defined.
+- `definitions`: changes to the lanes that exist. The built-in lanes `pr-queue` (owns `pr`) and
+  `issues` (owns `issue`) exist without a word here. An entry by name adds a lane or replaces a
+  built-in one whole; `false` removes a built-in lane. The orchestrator only switches a defined lane
+  on and off; it cannot make one. A name is lower-case words joined by `-` (`pr-queue`), at most 40
+  characters. Each lane has a `description` (what it does, the start of its thread's brief), `owns`
+  (the kinds of item it may claim, `pr` and/or `issue`: at least one, each once) and `driver`
+  (`agent`, the default and for now the only one).
+
+Only the person can change it. A save changes `enabled` and each lane on its own: a definition sets
+it, `false` removes a built-in lane, and `null` drops the entry (a built-in lane is back as built),
+so two saves for different lanes keep both. A save with a bad name or definition, or `false` for a
+lane that is not built in, is refused. The file is read leniently: a value that is not an object, or
+a `definitions` that is not an object, reads as the built-in lanes; anything but `"enabled": true`
+as off; and a bad name or definition (another driver included) drops alone. A record that names a
+lane no longer defined keeps the name; whatever acts on it treats the lane as unknown.
+
+An item a lane claims is written `pr:<owner>/<repo>#<n>` or `issue:<owner>/<repo>#<n>`, owner and
+repository in lower case (GitHub ignores case, so one item has one reference); `.` and `..` are
+never an owner or repository.
+
+**The lane store** (part 2) keeps each project's lanes in `<stateDir>/lanes/<projectId>.json`,
+written whole and atomically after each change, one change at a time, so it survives a restart:
+
+- **Registry:** each lane that ran, `running` or `stopped`, and the thread that acts for it now
+  with its **generation**. A start or a replacement (a new thread for a lane whose thread died or
+  was switched out) takes the next generation; a number is never used twice, so a replaced thread
+  can no longer act for the lane: its steps are refused. Repeating a start or a replacement that
+  already happened changes nothing, so a step half-done can be run again.
+- **Claims:** one owner per item (`pr:owner/repo#12`, `issue:owner/repo#3`; owner and repository
+  in any case are one item, kept lower-case), and only an item of a kind the lane `owns`. A second
+  lane's claim is refused while the first lane runs. The claims of a lane whose thread died stay
+  its own and move to its next thread. A claim of a lane stopped, no longer defined, or no longer
+  owning that kind of item is stale: the next claim on the item takes it. Stopping a lane releases
+  its claims.
+- **Outbox:** escalations for the main orchestrator, kept until delivered and keyed by lane and
+  trimmed id: the same lane's id twice is kept once while it waits (once delivered, the id is free
+  again), and at 200 waiting a new one is refused (never dropped).
+- **Notes:** short reports for the board; each lane keeps its last 50.
+
+While `enabled` is off every step is refused and no lane file is read or written: claims on disk
+wait unchanged until lanes are on again. A lane file that exists but cannot be read (not JSON,
+another version, a broken entry) counts as unknown, not empty: every step for that project is
+refused and the file is kept until it reads again. A file that cannot be written (disk,
+permissions) refuses the step as `store-unwritable` and changes nothing. No step writes a file a
+later read would refuse: text that could not be read back (empty, over 2000 characters, an item
+that is not one) is refused, and every new state is checked before it is written. Lane and item
+names are looked up as the file's own keys only, so a name like `constructor` finds nothing. Run
+records name the lane a run worked for (a lane's thread, or one of its workers) in `lane`; for a
+stopped lane, only runs that ended by its stop.
+
+```json
+{
+  "lanes": {
+    "enabled": true,
+    "definitions": {
+      "issues": false,
+      "ops": { "description": "Keeps the machines and CI healthy.", "owns": ["issue"] }
+    }
+  }
+}
+```
 
 ### `projectOverride.waitChecks`
 
@@ -1510,13 +1746,44 @@ server's needs, never none), and its text is kept. A project save that leaves th
 client) keeps the stored value, and one that sends back the kept text unchanged keeps it too (other
 text is refused); only `null` clears it, as for `playtest`.
 
+### `projectOverride.accountOrder`
+
+A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
+server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
+that project's tasks never move by order, even when the server has one. The order only decides
+moves by order: with `usagePacingGate` on, the pacing gate runs after it, reads no order, and can
+still move a task to another account of the same provider that has room. Remote handoffs and
+`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
+not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
+either is refused. A project save that leaves this key out (an older client) keeps the stored
+value; only `null` clears it, as for `playtest`.
+
+Set: the project's screen in **Settings → Fork**, section Account order. Its reset gives the project
+the server's order again.
+
 ### `client.calmSidebarEnabled`
 
 Turns on the calm sidebar on this device: the threads in `server.threadRoles` go to the top, and the
 other top-level threads fold into one closed group with a count of those waiting for you
 ([#139](https://github.com/scuttletoby/t3code/issues/139)). Off (the default): upstream's sidebar.
 It is a client setting, so each device chooses: calm on a phone, the full list on a desktop. A
-client settings file without it reads as off.
+client settings file without it reads as off. Switch it in **Settings → Fork → Calm sidebar**.
+
+On the web, with it on:
+
+- The role threads come first, under the heading Assistant, then Orchestrator(s), drawn as ordinary
+  rows (their menu, settle and pin work as anywhere). A settled or snoozed role thread stays on top.
+  An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
+- **Other threads (N)** folds every other thread the list would show open (pinned, active,
+  working). Its heading counts them and, when any waits for you (an approval, a question, a
+  sub-agent's request or a guest message), shows "W waiting". A usage-limit stop is not counted: it
+  clears without you. Whether the group is open is kept per device; it starts closed. The open
+  thread is never folded away. Snoozed and settled threads stay in their own sections, which are
+  already folded.
+- No thread holds a role: the list stays as it is, with a hint at the top on how to make one.
+- While a search runs, the calm view steps aside, so the search finds every thread.
+- The project filter applies first: role rows outside it are not shown.
 
 ### `client.ownerQuestionsPage`
 
@@ -1526,6 +1793,49 @@ connected server, instead of upstream's Issues page. Off: upstream's page. It ch
 Issues entry opens, nothing else; upstream's page files stay as they are (one seam in
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
+
+### `client.workPanelEnabled`
+
+Turns on the work panel on this device
+([#1136](https://github.com/scuttletoby/t3code/issues/1136)): in a thread's side panel, right
+after its sub-agents, a CI part. It has one queue line per repository (workflow runs queued and
+running, and the oldest queued run's age and link; a re-run is dated by its own start), then each
+pull request linked to the thread or a thread under it: queued, running, failed and passed runs on
+its head (its watched commit, else the runs GitHub ties to it or its branch in its own repository),
+the oldest queued wait and a link to the run. These numbers come from one shared read per server
+(`fork.workPanel`, `apps/server/src/fork/workPanel`), kept only in memory. The server asks GitHub
+(with its `gh` login) at most once a minute in all, for every viewer and every repository, counted
+from each call's start; a viewer who leaves mid-call does not free the minute. The minute goes to
+the read that has waited longest among every repository any viewer asked for in the last five
+minutes, so two panels on different repositories share it. A call that takes over 45 seconds counts
+as no answer. Each repository is read three ways in turn: its latest 100 runs, and every queued and
+every running run, which also finds a re-run of an older run (GitHub's `queued` list leaves out a
+re-run that is `waiting` for an approval, `requested` or `pending`; outside the latest page, those
+are missed). So one panel's three repositories (those of the thread and its
+sub-agents with the most pull requests) are each read fully every nine minutes; with more
+repositories in view at once, a line goes unknown for part of each cycle. It waits for the budget's
+reset when less than a fifth of the rate limit is left or GitHub refuses a read for it, and 2, 4, 8
+and then 15 minutes when GitHub does not answer. Counts older than 10 minutes are not shown. A pull
+request the read has no runs for falls back to what the pull request watch saw (failed and passed
+checks, and whether checks are pending), then to its last sync. A part with no answer says unknown
+and why, never 0: also a machine that answered before and then fails, or whose last answer arrived
+more than three minutes ago; the ages count on from when the answer arrived. Only github.com
+repositories are read.
+
+Above the CI part, the capacity bar: one bar for the fleet's agent sessions in use of those allowed
+(each machine's slot gate, as placement reads it on `t3_environment_read`), split per machine on
+hover or under **Per machine**, and the memory free of the total (the host sampler). Every machine
+the device knows is asked with the same `fork.workPanel` read, without a thread (the thread's CI is
+a separate read, so neither waits on the other). A machine that is not connected, does not answer
+(also after an earlier answer), answers more than three minutes late, or runs a version without the
+capacity read is grey and unknown, with why. Agents above a lowered limit read against the gate's
+own limit. CI runners: busy is the running runs of this thread's repositories (the queue lines),
+and free is always unknown, since GitHub does not report the hosted runners' cap and the fleet
+starts a runner per job (#13). Under it, each provider account (by its label, no e-mail): session
+and weekly room left (the tightest window of each), from the provider status T3 already reads. A
+window it does not report, a window whose reset has passed since it was read, and limits read more
+than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
+file without it reads as off.
 
 ### A setting the fork removed
 
@@ -1558,6 +1868,9 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   reason, the slot gate's first; the counts stay. With `agentSlots` off it is `true`, with a
   reason and no counts: the machine sets no limit and does not count its agents. With no
   `factsCommand` set, only the slots decide.
+- `usage` (fork issue 1146): this machine's provider accounts for the fleet's Usage tab, below.
+  Left out on a server without a provider registry or usage hubs. Placement never reads it: a
+  `usage` it cannot decode never refuses a machine.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a
@@ -1591,6 +1904,42 @@ rule passes, ranked last; a linked machine without them is not. Its weight still
 or an unknown word keeps it out), and so does upstream's 5 % free-memory limit when memory was
 measured. With agent slots on, its gate checks again at launch; with them off, nothing checks,
 as in upstream's own launch on this machine.
+
+## Usage across linked machines
+
+Fork issue 1146. While the server the app is connected to has a linked machine (Linked
+environments in Settings → Labs, and at least one link), the Usage tab's limits start with
+**Across linked machines**: every provider account of that server and of every linked machine,
+once each. Without a linked machine nothing is added and the tab is upstream's.
+
+- **Read where they live.** Each machine reports its own accounts in its `t3_environment_read`
+  answer (`usage`, above): its providers with limits (as its own Limits show them) and the
+  accounts of its usage hubs. The server the app is connected to asks each linked machine for that
+  read over the existing link, the read placement makes: no new tool, credential or token. Sources
+  are one list in `apps/server/src/fork/fleetUsage/usageSnapshot.ts`; a new kind of usage (such as
+  the Antigravity usage command) joins it as one more entry.
+- **Once each, without the id.** An account is matched across machines by a hash of its stable id
+  (the provider's e-mail or credential fingerprint, with the workspace, as upstream's Limits key
+  it); no e-mail, fingerprint or instance id leaves the machine. It is named as the provider shows
+  it (the instance's name and the plan). A machine that reports the login without its workspace
+  (Codex reads it only with its limits) counts as the same account when that login has one known
+  workspace, as upstream's Limits match it; with two it is shown per machine (also from a machine
+  on an older version, which sends no hash without the workspace). An account with no
+  stable id is shown per machine, never merged. The hash is not salted (every machine must compute the same one), so it hides the id
+  from a casual reader, not from someone who already guesses the e-mail.
+- **Fresh or unknown.** The shown reading is the freshest one from a machine that answered now; its
+  age counts on that machine's own clock, so machines with different clocks are not mixed. A
+  reading older than 30 minutes, an account the provider gives no limits for, and an account only
+  on a machine that did not answer are grey "unknown" with why, never 0 or 100. A machine that
+  does not answer within 10 seconds, or whose version does not report usage, is unknown with why;
+  its accounts from its last answer stay listed, unknown. When the server the app is connected to
+  stops answering, the tab keeps its last answer but ages it on the app's own clock, which ticks
+  every minute: past 30 minutes an account is unknown, never its old numbers, and from a missed
+  refresh on the machine lines say how long they have not been refreshed. A machine relinked while a round runs is
+  unknown until the next round (at most a minute).
+- **Cost.** Nothing runs while nobody looks. One round asks every linked machine at once and serves
+  every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the
+  last answers live in memory until the server stops.
 
 ## Install the fork today
 
@@ -1652,6 +2001,8 @@ switch.
   summary.
 - [delegate-prepare.md](delegate-prepare.md): set up a checkout (merge, install, baseline tests)
   by script before a delegated agent starts.
+- [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
+  check an agent cannot turn off, and the way back.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.
 - [`fork-ci/README.md`](../../fork-ci/README.md) and [`fork-kit/README.md`](../../fork-kit/README.md):
   CI actions and host kits.

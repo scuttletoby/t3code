@@ -144,6 +144,8 @@ for label, change, base in [
     ("a change to fork-tests.yml", {".github/workflows/fork-tests.yml": "x\n"}, None),
     ("a change to another fork workflow", {".github/workflows/fork-pr-queue.yml": "x\n"}, None),
     ("a change to a composite action", {".github/actions/setup-ci-deps/action.yml": "x\n"}, None),
+    ("a change to the fork's copy of a composite action", {".github/actions/fork-setup-ci-deps/action.yml": "x\n"}, None),
+    ("a change to the copy's key script", {".github/actions/fork-setup-ci-deps/node-modules-key.cjs": "x\n"}, None),
     ("a change to upstream's detector", {".github/scripts/ci-changes.cjs": "x\n"}, None),
     ("a file an app job reads (fork-test-shards.cjs)", {".github/scripts/fork-test-shards.cjs": "x\n"}, None),
     ("the runner routing (fork-fleet.py)", {".github/scripts/fork-fleet.py": "x\n"}, None),
@@ -229,11 +231,13 @@ with tempfile.TemporaryDirectory(prefix="fork-owned-paths-") as tmp:
 REAL = owned([
     "fork-ci/actions/pr-queue/pr_queue.py", "fork-kit/heavy/heavy", ".github/scripts/fork-fleet-walls.py",
     ".github/scripts/fork-fleet-walls/linux", ".github/scripts/fork_workflow_expr.py", ".github/fork-ci-tests.txt",
-    ".gitleaks.toml", "FORK_CHANGES.md",
+    ".gitleaks.toml", "FORK_CHANGES.md", "docs/fork/changes/app/1-a-change.md",
     # never
     ".github/fork-owned-paths.txt", ".github/scripts/fork-owned-paths.cjs", ".github/workflows/fork-tests.yml",
     ".github/workflows/fork-checks.yml", ".github/actions/ci-changes/action.yml", ".github/scripts/ci-changes.cjs",
     ".github/scripts/fork-fleet.py", ".github/scripts/fork-test-shards.cjs", ".github/scripts/fork-vitest-gc-check.cjs",
+    ".github/fork-test-seconds.json",
+    ".github/scripts/fork-server-shards.cjs", ".github/fork-server-test-seconds.json",
     ".github/fork-fleet.json", "fork-ci/package.json", "fork-kit/x/tsconfig.json", "package.json", "apps/web/src/a.ts",
     "docs/fork/README.md", "scripts/release-smoke.ts", "fork-ci", "fork-cix/a",
     "fork-ci/actions/pr-queue/review.vectors.json", "fork-ci/actions/pr-queue/testdata/lens-corpus.jsonl",
@@ -241,7 +245,7 @@ REAL = owned([
 want_owned = {p for p in REAL if p.startswith(("fork-ci/actions", "fork-kit/heavy")) and "/review.vectors" not in p
               and "/testdata/lens-corpus" not in p or p in {
     ".github/scripts/fork-fleet-walls.py", ".github/scripts/fork-fleet-walls/linux", ".github/scripts/fork_workflow_expr.py",
-    ".github/fork-ci-tests.txt", ".gitleaks.toml", "FORK_CHANGES.md"}}
+    ".github/fork-ci-tests.txt", ".gitleaks.toml", "FORK_CHANGES.md", "docs/fork/changes/app/1-a-change.md"}}
 check("list: the fork's own folders and scripts are fork-owned; the rest, and every NEVER path, are not",
       {p for p, v in REAL.items() if v} == want_owned, json.dumps({p: v for p, v in REAL.items() if v != (p in want_owned)}))
 check("list: NEVER wins over a line that owns everything under .github/",
@@ -404,7 +408,7 @@ check("workflow: a partly fork-owned server change runs Build, Test and Test Ser
       "Release Smoke and the macOS lint", ran_narrow == ["build", "test", "test_server"], ", ".join(ran_narrow))
 web_only = {**NARROW_SERVER, "test_web": "true", "test_server": "false", "test_packages": "@t3tools/scripts"}
 ran_web = sorted(j for j in app_jobs if job_if(j, web_only))
-check("workflow: a change the server does not depend on skips all eight Test Server shards at the job level",
+check("workflow: a change the server does not depend on skips every Test Server shard at the job level",
       "test_server" not in ran_web and "test_web" in ran_web, ", ".join(ran_web))
 ran_blank = [j for j in app_jobs if not job_if(j, {})]
 check("workflow: with no gate outputs at all (a broken `changes`), every app job's if: still runs it",

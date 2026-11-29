@@ -522,6 +522,7 @@ print(json.dumps({'missing': missing, 'failed': failed}))
 # kit -> (how its installer checks its files, the installer as the bootstrap runs it, the --source the bootstrap
 # passes: the kit's folder or the release's top folder)
 KITS = {"agent-guards": ("kit_install", "sbin/agent-guards-install", "kit"),
+        "claude-login": ("kit_install", "sbin/claude-login-install", "kit"),
         "cleaner": ("kit_install", "sbin/fork-cleaner-install", "kit"),
         "gardener": ("kit_install", "sbin/gardener-install", "kit"),
         "golive": ("kit_install", "sbin/t3-golive-install", "kit"),
@@ -534,7 +535,10 @@ KITS = {"agent-guards": ("kit_install", "sbin/agent-guards-install", "kit"),
         "pc-agents": ("own", "sbin/pc-agents", "top")}
 # fork-kit folders that install nothing on a host
 NO_INSTALLER = {"common": "the code and the bootstrap the kits share", "review": "a skill an agent reads",
+                "claude-settings": "one command a person runs from a checkout",
+                "homelab": "used from a checkout until its installer is added (#857)",
                 "placement-facts": "example scripts a person copies",
+                "labels": "a label tool run from a checkout or by a fork-ci action",
                 "slot-filler": "one script and a timer a person sets up from its README"}
 # What each kind of failure asks for
 CAUSES = {"path": "add the path(s) to .github/fork-ci-release.json paths",
