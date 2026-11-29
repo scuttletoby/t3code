@@ -1150,6 +1150,8 @@ jobs:
           # A fleet runner has no sudo: its host must have the packages already.
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             if pkg-config --exists libsecret-1 && command -v xvfb-run >/dev/null; then
+              # The log first: the wait step prints it once the status is there.
+              echo "This fleet runner's host has libsecret-1-dev, pkg-config and xvfb already." > "$RUNNER_TEMP/apt.log"
               echo 0 > "$RUNNER_TEMP/apt-status"
             else
               echo "This fleet runner's host lacks some of: libsecret-1-dev pkg-config xvfb (.github/fork-fleet.md)" > "$RUNNER_TEMP/apt.log"
@@ -1354,6 +1356,8 @@ jobs:
           # A fleet runner has no sudo: its host must have the packages already.
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             if pkg-config --exists libsecret-1; then
+              # The log first: the wait step prints it once the status is there.
+              echo "This fleet runner's host has libsecret-1-dev and pkg-config already." > "$RUNNER_TEMP/apt.log"
               echo 0 > "$RUNNER_TEMP/apt-status"
             else
               echo "This fleet runner's host lacks some of: libsecret-1-dev pkg-config (.github/fork-fleet.md)" > "$RUNNER_TEMP/apt.log"
