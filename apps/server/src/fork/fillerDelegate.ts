@@ -38,7 +38,7 @@ export const FILLER_NOTIFY_PATH = "/api/fork/delegate/notify";
 /** GET: each linked machine's status as T3 sees it (as t3_environment_links lists it), so the filler skips one
  * that is offline instead of asking it every pass. */
 export const FILLER_LINKS_PATH = "/api/fork/delegate/links";
-/** GET: each named linked machine's memory now, read over its link, for placing by memory (#882). */
+/** GET: each named linked machine's memory now, read over its link, for placing by memory. */
 export const FILLER_MEMORY_PATH = "/api/fork/delegate/memory";
 /** One machine's read; past it that machine answers an error and the filler skips it for that run. */
 const MEMORY_READ_TIMEOUT = Duration.seconds(3);
