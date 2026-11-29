@@ -49,7 +49,7 @@ def xmltree(*metas, boolean=True):
         printed = value if boolean and value in ("true", "false") else f'"{value}"'
         lines += ["        E: meta-data (line=30)",
                   f'          A: {A}name(0x01010003)="{name}" (Raw: "{name}")',
-                  f'          A: {A}value(0x01010024)={printed} (Raw: "{value}")']
+                  f'          A: {A}value(0x01010024)={printed}' + ("" if printed == value else f' (Raw: "{value}")')]
     return "\n".join(lines) + "\n"
 
 
@@ -57,17 +57,23 @@ UPDATES_OFF = xmltree(("expo.modules.updates.EXPO_UPDATE_URL", "https://u.expo.d
                       ("expo.modules.updates.ENABLED", "false"))
 
 
-def certs(sha=CERT, signers=1, v2="true", v3="true", verifies=True):
+def certs(sha=CERT, signers=1, v2="true", v3="true", verifies=True, old=False):
+    """`apksigner verify --print-certs --verbose`: as build-tools 37 prints it ("V3.0 Signer: ..."), or
+    with `old` as earlier build-tools did ("Signer #1 ...")."""
     lines = (["Verifies"] if verifies else []) + [
         "Verified using v1 scheme (JAR signing): false",
         f"Verified using v2 scheme (APK Signature Scheme v2): {v2}",
         f"Verified using v3 scheme (APK Signature Scheme v3): {v3}",
+        "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
         "Verified using v4 scheme (APK Signature Scheme v4): false",
+        "Verified for SourceStamp: false",
         f"Number of signers: {signers}",
     ]
     for i in range(1, signers + 1):
-        lines += [f"Signer #{i} certificate DN: CN=fork", f"Signer #{i} certificate SHA-256 digest: {sha}",
-                  f"Signer #{i} certificate SHA-1 digest: {'cd' * 20}"]
+        who = f"Signer #{i}" if old else "V3.0 Signer:"
+        lines += [f"{who} certificate DN: CN=fork", f"{who} certificate SHA-256 digest: {sha}",
+                  f"{who} certificate SHA-1 digest: {'cd' * 20}", f"{who} key algorithm: RSA",
+                  f"{who} public key SHA-256 digest: {'ef' * 32}"]
     return "\n".join(lines) + "\n"
 
 
@@ -266,6 +272,17 @@ class VerifyCerts(unittest.TestCase):
         spelled = ":".join(CERT.upper()[i:i + 2] for i in range(0, 64, 2))
         self.assertEqual(fa.verify_certs(certs(), spelled), CERT)
         self.assertEqual(fa.verify_certs(certs(v2="false"), CERT), CERT)  # v3 alone is newer than v2
+        self.assertEqual(fa.verify_certs(certs(old=True), CERT), CERT)  # build-tools before 37
+
+    def test_every_printed_signer_certificate_must_be_the_pinned_one(self):
+        other = certs().replace("Number of signers: 1\n", "Number of signers: 1\n"
+                                f"V3.1 Signer: certificate SHA-256 digest: {'cd' * 32}\n")
+        with self.assertRaisesRegex(fa.Refused, "not the fork's"):
+            fa.verify_certs(other, CERT)
+        # The public key's digest is not the certificate's.
+        no_cert = "\n".join(l for l in certs().splitlines() if "certificate SHA-256" not in l) + "\n"
+        with self.assertRaisesRegex(fa.Refused, "no signer certificate"):
+            fa.verify_certs(no_cert, "ef" * 32)
 
     def test_refusals(self):
         for text, reason in ((certs(sha="cd" * 32), "not the fork's"), (certs(signers=2), "not exactly one"),

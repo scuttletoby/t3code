@@ -184,11 +184,15 @@ def verify_certs(text, expected):
     signers = re.search(r"^Number of signers: (\d+)$", text, re.M)
     if not signers or signers.group(1) != "1":
         raise Refused(f"{signers.group(1) if signers else 'no'} signers, not exactly one")
-    found = re.findall(r"^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F:]+)$", text, re.M)
-    if len(found) != 1:
-        raise Refused("no single certificate SHA-256 for the signer")
-    if normal_sha256(found[0]) != expected:
-        raise Refused(f"signed with certificate {normal_sha256(found[0])}, not the fork's {expected}")
+    # apksigner 37 prints the signer per scheme ("V3.0 Signer: certificate SHA-256 digest: ..."); older
+    # ones print "Signer #1 certificate SHA-256 digest: ...". Every signer certificate printed must be
+    # the pinned one.
+    found = {normal_sha256(d) for d in re.findall(
+        r"^(?:V[0-9.]+ )?Signer(?: #\d+)?:? certificate SHA-256 digest: ([0-9a-fA-F:]+)$", text, re.M)}
+    if not found:
+        raise Refused("apksigner printed no signer certificate SHA-256")
+    if found != {expected}:
+        raise Refused(f"signed with certificate {', '.join(sorted(found))}, not the fork's {expected}")
     return expected
 
 
