@@ -36,8 +36,13 @@ const machineName = (entry: MirrorEntry): string =>
 const entryKey = (entry: MirrorEntry): string =>
   `${entry.taskId}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
 
+/** A task whose prompts could not be read: it may be waiting on nothing. */
+export const isNotKnown = (entry: MirrorEntry): boolean =>
+  entry.status === "unknown" || entry.kind === null;
+
 function entryItem(entry: MirrorEntry): ComposerBannerStackItem {
   const id = `fork-prompt-mirror:${entryKey(entry)}`;
+  // `isNotKnown`, written out so `entry.kind` narrows below.
   if (entry.status === "unknown" || entry.kind === null) {
     return {
       id,
@@ -65,16 +70,29 @@ export function promptMirrorItems(
   entries: ReadonlyArray<MirrorEntry>,
 ): ReadonlyArray<ComposerBannerStackItem> {
   const shown = entries.slice(0, PROMPT_MIRROR_CARDS_SHOWN).map(entryItem);
-  const more = entries.length - shown.length;
-  if (more <= 0) return shown;
+  const rest = entries.slice(PROMPT_MIRROR_CARDS_SHOWN);
+  if (rest.length === 0) return shown;
   return [
     ...shown,
     {
       id: "fork-prompt-mirror:more",
       variant: "warning",
       icon: <CircleHelpIcon />,
-      title: `${more} more ${more === 1 ? "prompt waits" : "prompts wait"} in delegated tasks`,
+      title: moreTitle(
+        rest.filter((entry) => !isNotKnown(entry)).length,
+        rest.filter(isNotKnown).length,
+      ),
       description: "Each is answered in its task's own thread.",
     },
   ];
+}
+
+/** The count card's text: prompts known to wait, and tasks whose prompts are not known, apart. */
+function moreTitle(waiting: number, notKnown: number): string {
+  const prompts = `${waiting} more ${waiting === 1 ? "prompt waits" : "prompts wait"} in delegated tasks`;
+  const tasks = `${notKnown} more ${notKnown === 1 ? "task" : "tasks"} may be waiting (not known)`;
+  if (notKnown === 0) return prompts;
+  if (waiting === 0)
+    return `${notKnown} more delegated ${notKnown === 1 ? "task" : "tasks"} may be waiting (not known)`;
+  return `${prompts}, and ${tasks}`;
 }
