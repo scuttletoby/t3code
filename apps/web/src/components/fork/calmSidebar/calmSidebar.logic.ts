@@ -15,6 +15,8 @@ import {
 } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId } from "@t3tools/contracts";
 
+import { resolveSidebarThreadSection } from "../../Sidebar.logic";
+
 export const calmThreadKey = (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
   scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
 
@@ -63,6 +65,41 @@ export function calmSidebarView(input: {
     waitingCount: folded.filter(isWaitingOnPerson).length,
     now,
   };
+}
+
+/** The list section a role row is drawn as: its own state, so its row actions stay right. */
+export type CalmRowSection = "pinned" | "active" | "snoozed" | "settled";
+
+/** A role row as the sidebar draws it and its list holds it. */
+export interface CalmListRow {
+  readonly thread: EnvironmentThreadShell;
+  readonly role: "assistant" | "orchestrator";
+  readonly section: CalmRowSection;
+}
+
+/** Upstream's own rule (`resolveSidebarThreadSection`): snoozed first, then settled, then pinned. */
+function calmRowSection(thread: EnvironmentThreadShell, now: string): CalmRowSection {
+  const section = resolveSidebarThreadSection({
+    snoozed: effectiveSnoozed(thread, { now }),
+    settled: thread.settledOverride === "settled",
+    pinned: thread.pinnedAt != null,
+  });
+  // Upstream's "working" is a shelf of active rows; role rows have no shelf.
+  return section === "working" ? "active" : section;
+}
+
+/** The role rows in the order they are drawn: the assistant, then the orchestrators. */
+export function calmListRows(view: CalmSidebarView): ReadonlyArray<CalmListRow> {
+  if (view.kind !== "calm") return [];
+  const rows = view.roleRows.map((row) => ({
+    thread: row.thread,
+    role: row.role,
+    section: calmRowSection(row.thread, view.now),
+  }));
+  return [
+    ...rows.filter((row) => row.role === "assistant"),
+    ...rows.filter((row) => row.role === "orchestrator"),
+  ];
 }
 
 /**
