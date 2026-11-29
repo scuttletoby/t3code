@@ -15,7 +15,7 @@ never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
 import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import pwd, re, sys, tempfile, time, types, unittest
+import math, pwd, re, sys, tempfile, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -105,9 +105,9 @@ class Machine:
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
 
-    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None):
+    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None):
         seq = seq or len(os.listdir(os.path.join(self.queue, 'heavy.slice'))) + 1
-        scope = f'run-j{seq}.scope'
+        scope = scope or f'run-j{seq}.scope'
         path = os.path.join(self.queue, 'heavy.slice', f't-{seq}-{os.getpid()}.json')
         with open(path, 'w') as f:
             f.write(raw if raw is not None else json.dumps(
@@ -2913,6 +2913,30 @@ class OneRule(unittest.TestCase):
                              (True, True))
 
 
+class OneScopeRule(unittest.TestCase):
+    """#1334: one rule, "this cgroup is a scope heavy made", in two copies: bin/heavy heavy_scope_of (a nested run,
+    which runs no start check) and lib/heavy_facts.py heavy_scope_of (its own job's credit). They agree on every
+    shape a cgroup can have, so a start check is never credited with a job's room."""
+
+    def test_the_two_copies_of_the_scope_rule_agree(self):
+        heavy = load_module('heavy_bin', HEAVY)
+        box = '/user.slice/user-1000.slice/user@1000.service/heavy.slice'
+        seen = set()
+        for cgroup in (f'{box}/heavy-sh-0a1b2c3d.scope', f'{box}/heavy-keep-srv-0a1b2c3d.scope',
+                       f'{box}/heavy-sh-0a1b2c3d.scope/sub', f'{box}/heavy-sh-0a1b2c3d.scope/sub/x.scope',
+                       f'{box}/heavy-sh-0a1b2c3d.scope/heavy-sh-1.scope', f'{box}/run-j2.scope', f'{box}',
+                       f'{box}/sub.slice/heavy-sh-0a1b2c3d.scope', f'{box}/heavy-x', '/heavy-sh-0a1b2c3d.scope',
+                       '', None):
+            for slice_cg in (box, '', None):
+                with self.subTest(cgroup=cgroup, slice_cg=slice_cg):
+                    answers = (heavy.heavy_scope_of(cgroup, slice_cg), hf.heavy_scope_of(cgroup, slice_cg))
+                    self.assertEqual(answers[0], answers[1], 'heavy, facts')
+                    seen.add((cgroup, slice_cg, answers[0]))
+        self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope', box, 'heavy-sh-0a1b2c3d.scope'), seen)
+        self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope/sub', box, None), seen, 'below a scope: not it')
+        self.assertIn((f'{box}/run-j2.scope', box, None), seen, 'a scope heavy did not make')
+
+
 class RedCheck(Case):
     """Each fix line taken out of a copy of lib/heavy_facts.py makes its test fail."""
 
@@ -3107,6 +3131,195 @@ class RedCheck(Case):
             with self.subTest(line=line):
                 self.assertGreater(self.failing(T3Capacity, name, self.broken(line, instead)), 0, line)
                 self.assertEqual(self.failing(T3Capacity, name, hf), 0, name)
+
+
+class OwnJob(Case):
+    """A caller inside its own heavy job's scope (a command heavy admitted, asking t3-capacity for more): that job is
+    neither a live piece nor owed in the answer for a job-group ask, so what it still holds counts toward the ask."""
+
+    BOX = MANAGER[len('/sys/fs/cgroup'):] + '/heavy.slice'
+    J = 'heavy-sh-0a1b2c3d.scope'                   # a scope heavy made (unit_name)
+
+    def job(self, mb, demand_mb, n=0):
+        self.m.job('build', mb, demand_mb=demand_mb, scope=self.J if n == 0 else f'heavy-sh-{n:08x}.scope')
+
+    def inside(self, scope, deeper=''):
+        self.m.write('/proc/self/cgroup', f'0::{self.BOX}/{scope}{deeper}\n')
+
+    def outside(self):
+        self.m.write('/proc/self/cgroup', '0::/user.slice/user-1.slice/session-1.scope\n')
+
+    def test_its_own_job_is_not_owed_and_what_it_still_holds_counts_toward_the_ask(self):
+        self.job(2048, 500)                          # admitted with 2048 MB
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        held = d0['memory']['owedMb']
+        self.assertGreater(held, 0, d0)
+        self.assertNotIn('ownJob', d0)
+        self.inside(self.J)
+        d = self.facts('--mb', '0')[1]                                    # the same cached readings: per caller
+        self.assertEqual(d['ownJob'], {'scope': self.J, 'heldMb': held}, d)
+        self.assertEqual(d['memory']['owedMb'], 0, d)
+        self.assertEqual(d['memory']['freeMb'], d0['memory']['freeMb'] + held, d)
+        self.assertTrue(any(n.startswith(f'own heavy job {self.J}:') for n in d['notes']), d['notes'])
+        # the ask a job of 2048 MB makes for 3072 MB more of its own needs 3072 MB, not 3072 + its 2048
+        tight = d0['memory']['freeMb'] + held
+        self.assertEqual(self.facts('--mb', str(tight))[0], hf.EXIT_FREE, 'inside: its held MB count toward it')
+        self.outside()
+        self.assertEqual(self.facts('--mb', str(tight))[0], hf.EXIT_BUSY, 'outside: as before')
+
+    def test_an_ask_up_to_what_it_still_holds_is_ok_while_the_reservation_holds(self):
+        self.job(4096, 96)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        held = d0['memory']['owedMb']
+        # the machine has room for the job's reservation and not one MB more for anyone else
+        avail = d0['memory']['availableMb'] - d0['memory']['freeMb']
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, avail))
+        self.assertEqual(self.facts('--mb', '1', '--fresh')[0], hf.EXIT_BUSY)
+        self.inside(self.J)
+        self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'inside: up to what it holds')
+        self.assertEqual(self.facts('--mb', str(held + 1))[0], hf.EXIT_BUSY, 'one MB more is new room')
+
+    def test_a_job_that_used_its_whole_reservation_gets_no_credit(self):
+        self.job(2048, 3000)                         # past its reservation: owes nothing
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        self.inside(self.J)
+        d = self.facts('--mb', '0')[1]
+        self.assertEqual(d['ownJob'], {'scope': self.J, 'heldMb': 0})
+        self.assertEqual(d['memory']['freeMb'], d0['memory']['freeMb'])
+
+    def test_a_cgroup_below_its_scope_gets_no_credit(self):
+        # heavy does not run nested from a cgroup below a scope (in_heavy_scope), so a heavy started there runs its
+        # own start check, a `heavy facts --fresh` child in the same cgroup: it must never be given the job's room
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        for deeper in ('/sub', '/sub/deeper', '/x.scope'):
+            with self.subTest(deeper=deeper):
+                self.inside(self.J, deeper)
+                d = self.facts('--mb', '0')[1]
+                self.assertNotIn('ownJob', d)
+                self.assertEqual(d['memory'], d0['memory'])
+
+    def test_heavy_start_check_is_never_credited(self):
+        # one rule decides both: a caller heavy facts credits is exactly one heavy runs nested (no start check)
+        heavy = load_module('heavy_bin', HEAVY)
+        self.job(2048, 500)
+        for deeper in ('', '/sub', '/sub/deeper'):
+            with self.subTest(deeper=deeper), mock.patch.object(heavy, 'own_cgroup',
+                                                                 lambda: f'{self.BOX}/{self.J}{deeper}'):
+                self.inside(self.J, deeper)
+                credited = 'ownJob' in self.facts('--mb', '0', '--fresh')[1]
+                self.assertEqual(credited, heavy.in_heavy_scope(self.BOX), 'credited exactly when nested')
+                self.assertEqual(credited, deeper == '')
+
+    def test_a_job_floor_ask_from_inside_the_only_job_may_pass_the_free_budget(self):
+        # README: with --kind job-* the rule's job floor counts live jobs without the caller's own, so from inside
+        # the only running job a job-* ask may start above the free budget (never past the severe line), as one from
+        # outside may while no job runs; an MB-alone ask only ever gets what the job still holds
+        self.m.write('/sys/devices/system/cpu/online', '0-63\n')
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        mem = d0['memory']
+        over = mem['freeMb'] + mem['owedMb'] + 1                 # past the free budget even with the job's held room
+        severe = mem['availableMb'] - math.ceil(mem['marginMb'] * RULE['pressure']['severe'][
+            'availableBelowMarginPercent'] / 100)
+        self.assertLessEqual(over, severe, d0)                  # the floor still keeps it above the severe line
+        self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_BUSY, 'outside: budget')
+        self.inside(self.J)
+        self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_FREE, 'inside: floor')
+        self.assertEqual(self.facts('--mb', str(over))[0], hf.EXIT_BUSY, 'MB alone: only what it holds')
+        self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(severe + 1))[0], hf.EXIT_BUSY,
+                         'never past the severe line')
+
+    def test_own_job_is_said_even_when_what_it_holds_is_not_known(self):
+        # the rule could not read the machine (owedMb None): the piece is still left out, so ownJob says so
+        self.job(2048, 500)
+        self.inside(self.J)
+        real = hf.cr.decision
+
+        def no_owed(rule, facts, *a, **k):
+            d = real(rule, facts, *a, **k)
+            mine = any(isinstance(p, dict) and p.get('scope') == self.J for p in facts.get('pieces') or ())
+            return dict(d, owedMb=None) if mine else d
+        with mock.patch.object(hf.cr, 'decision', no_owed):
+            d = self.facts('--mb', '0', '--fresh')[1]
+        self.assertEqual(d['ownJob'], {'scope': self.J, 'heldMb': None}, d)
+        self.assertTrue(any(n.startswith(f'own heavy job {self.J}:') and 'not known' in n for n in d['notes']), d)
+
+    def test_a_plain_or_kept_scope_without_a_ticket_is_its_own_job_too(self):
+        self.m.write(f'{MANAGER}/heavy.slice/heavy-keep-srv-0a1b2c3d.scope/memory.stat', f'anon {100 * MB}\nshmem 0\n')
+        self.inside('heavy-keep-srv-0a1b2c3d.scope')
+        d = self.facts('--mb', '0', '--fresh')[1]
+        self.assertEqual(d['ownJob'], {'scope': 'heavy-keep-srv-0a1b2c3d.scope',
+                                       'heldMb': self.cost(RULE['unknownKinds']['job']) - 100})
+        self.assertEqual(d['memory']['owedMb'], 0)
+
+    def test_an_agent_ask_from_inside_still_counts_the_job(self):
+        # a new agent never runs in the job's scope: the job holds its room against it as against anyone
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--kind', WRITER, '--fresh')[1]
+        self.inside(self.J)
+        d = self.facts('--kind', WRITER)[1]
+        self.assertNotIn('ownJob', d)
+        self.assertEqual((d['memory']['owedMb'], d['fits'][WRITER]), (d0['memory']['owedMb'], d0['fits'][WRITER]))
+
+    def test_its_own_job_is_not_a_live_piece_for_the_job_ceiling_either(self):
+        ceiling = RULE['ceilings']['job']
+        self.m.write('/sys/devices/system/cpu/online', '0-63\n')        # the cores never stop the next job here
+        for n in range(ceiling):
+            self.job(64, 64, n)
+        self.outside()
+        d0 = self.facts('--kind', 'job-build', '--fresh')[1]
+        self.assertIn('ceiling', d0.get('reason', ''), d0)
+        self.inside(self.J)
+        d = self.facts('--kind', 'job-build')[1]
+        self.assertNotIn('ceiling', d.get('reason', ''), d)
+        self.assertEqual(d['fits']['job-build'], d0['fits']['job-build'] + 1)
+
+    def test_a_scope_that_is_not_counted_gets_nothing_and_changes_nothing(self):
+        # ended (the cached reading has no piece for it), the slice itself, a slice below it, another user's slice
+        # of the same name, a cgroup that is no scope, a scope heavy did not make (a `heavy` started there is no
+        # nested run, so its own start check must not be given that scope's room), or no /proc/self/cgroup: the
+        # answer is the outside one
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        self.m.job('build', 2048, demand_mb=500)                          # run-j2.scope: no scope heavy made
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        for line in (f'0::{self.BOX}/heavy-sh-99999999.scope', f'0::{self.BOX}', f'0::{self.BOX}/sub.slice/{self.J}',
+                     f'0::/user.slice/user-1.slice/user@1.service/heavy.slice/{self.J}', f'0::{self.BOX}/x',
+                     f'0::{self.BOX}/run-j2.scope'):
+            with self.subTest(line=line):
+                self.m.write('/proc/self/cgroup', line + '\n')
+                d = self.facts('--mb', '0')[1]
+                self.assertNotIn('ownJob', d)
+                self.assertEqual(d['memory'], d0['memory'])
+        os.unlink(self.m.root + '/proc/self/cgroup')
+        self.assertNotIn('ownJob', self.facts('--mb', '0')[1])
+
+    def test_readings_of_an_older_kit_without_scopes_give_no_credit(self):
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        with open(self.m.cache) as f:
+            cache = json.load(f)
+        for p in cache['facts']['pieces']:
+            p.pop('scope', None)
+        with open(self.m.cache, 'w') as f:
+            json.dump(cache, f)
+        self.inside(self.J)
+        d = self.facts('--mb', '0')[1]
+        self.assertNotIn('ownJob', d)
+        self.assertEqual(d['memory']['owedMb'], d0['memory']['owedMb'])
+
+    def test_the_hold_key_of_a_caller_inside_its_job_is_its_own(self):
+        self.assertEqual(hf.question(None, 3072, own_job=self.J), f':3072:job={self.J}')
+        self.assertEqual(hf.question(None, 3072, own_job=None), ':3072')
 
 
 if __name__ == '__main__':
