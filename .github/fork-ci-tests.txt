@@ -44,9 +44,11 @@
 # is a note; one that was present and then deleted fails.
 .github/scripts/fork-ci-tests.test.cjs ~24s
 .github/scripts/fork-ci-cache-keys.test.cjs
+.github/scripts/fork-merge-skip.test.cjs
 .github/scripts/fork-checks-ran.test.py unittest
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
+.github/scripts/fork-ci-tested-main.test.py unittest
 .github/scripts/fork-contracts.test.py ~91s ok lines
 .github/scripts/fork-fleet-desk-agent.test.py ~23s unittest
 .github/scripts/fork-fleet-desk-key.test.py ~10s unittest
@@ -189,6 +191,7 @@ fork-kit/pc-agents/tests/update.test.py ~66s unittest
 fork-kit/placement-facts/tests/scripts.test.py unittest
 fork-kit/review/tests/comments.test.py unittest
 fork-kit/review/tests/eval.test.py unittest
+fork-kit/review/tests/merge.test.py ~60s unittest
 fork-kit/review/tests/packet.test.py unittest
 fork-kit/review/tests/plan.test.py unittest
 fork-kit/schedule-kick/tests/cron.test.py unittest
