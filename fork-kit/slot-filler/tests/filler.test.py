@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
 
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
@@ -50,6 +50,8 @@ class FakeApi:
         self.notify_refuse = None   # None: sent; 'gone': this T3 has no notify route; else a refusal code
         self.others = {}        # another parent's children (an old parent after a handover)
         self.gone = set()       # parents that are gone or archived (404 parent_missing)
+        self.link_status = {}   # environmentId -> 'unreachable' | 'expired' (others: reachable); None: no route
+        self.links_asked = 0
 
     def children(self, parent):
         if self.down:
@@ -88,6 +90,12 @@ class FakeApi:
             raise Crash()
         return {'state': 'started', 'taskId': self.by_request[rid], 'childThreadId': 'thread-' + self.by_request[rid]}
 
+
+    def links(self):
+        self.links_asked += 1
+        if self.down or self.link_status is None:
+            raise sf.ApiError('GET /api/fork/delegate/links: HTTP 404')
+        return dict({'env-north': 'reachable'}, **self.link_status)
 
     def notify(self, parent, request_id, text):
         if self.down or self.notify_refuse == 'gone':
@@ -838,6 +846,33 @@ class StopsHalfWay(Base):
                          ['env-north', 'env-north', None])
         self.assertEqual(self.started_ids(), ['w1'])
 
+    def test_an_idle_parent_wrapped_by_an_older_server_is_a_clear_refusal_named_parent_idle(self):
+        # 11-28: an older server sent parent_not_active wrapped in orchestration_error, so the item stayed pinned
+        # as "it may have started there" and the log read like a machine fault.
+        self.cfg['machines']['north']['maxAgents'] = 2
+        inner = json.dumps({'_tag': 'OrchestratorMcpFailure', 'code': 'parent_not_active',
+                            'message': 'Delegated tasks require an active run owned by this MCP provider session.'})
+        self.w.api.refuse_next = [('orchestration_error', inner)]
+        self.item('w1', kind='other', machines=['north', 'local'])
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])        # nothing pinned
+        self.assertTrue(any('refused w1 on north: parent_not_active: parent idle' in l for l in self.log_lines()),
+                        self.log_lines())
+        self.assertFalse(any('no clear answer' in l or 'unreachable' in l for l in self.log_lines()))
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts],
+                         ['env-north', None])                                        # moved on to local
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_machine_that_did_not_answer_is_named_unreachable(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 2
+        self.w.api.refuse_next = [('orchestration_error', 'rift WSL did not answer at https://rift:3773.')]
+        self.item('w1')
+        self.run_filler()
+        self.assertTrue(any('no clear answer for w1 on north: orchestration_error: machine unreachable: rift WSL '
+                            'did not answer' in l for l in self.log_lines()), self.log_lines())
+        self.assertFalse(any('parent idle' in l for l in self.log_lines()))
+
     def test_a_settled_parent_stops_before_a_left_over_start_is_asked(self):
         self.item('w1')
         real = self.w.api.start
@@ -942,6 +977,102 @@ class StopsHalfWay(Base):
         finally:
             os.close(fd)
         self.assertEqual(self.w.api.starts, [])
+
+
+class OfflineMachines(Base):
+    """A machine T3 already lists as unreachable, parked by hand, or gone from the config: nothing is asked
+    there, its in-flight starts wait for it (never started elsewhere), and the log says so once each way."""
+
+    def to_north(self):
+        return [b for b in self.w.api.starts if b['task']['target'].get('environmentId') == 'env-north']
+
+    def pin_to_north(self, iid='w1'):
+        """A start on north with no clear answer (it stopped answering): the marker pins it there."""
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.w.api.refuse_next = [('orchestration_error', 'north did not answer at https://north:3773.')]
+        self.item(iid, kind='other', machines=['north', 'local'])
+        self.run_filler()
+        self.assertEqual(len(self.to_north()), 1)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, 'inflight'))), [iid + '.json'])
+        self.cfg['machines']['local']['maxAgents'] = 3
+
+    def offline_lines(self):
+        return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
+
+    def test_an_unreachable_machine_is_not_asked_and_logged_once_each_way(self):
+        self.pin_to_north()
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.item('w2', kind='other', machines=['north'])
+        for minutes in (2, 5, 20, 60):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.to_north()), 1)                             # never asked again meanwhile
+        self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)   # the marker stays
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts], ['env-north'])
+        self.assertEqual(self.started_ids(), [])                              # w1 never started elsewhere
+        self.assertEqual(len(self.offline_lines()), 1, self.offline_lines())
+        self.assertIn('north offline: unreachable', self.offline_lines()[0])
+        # Back: the left-over start is looked up there by its request id, which resolves it; then w2 starts.
+        rid = json.load(open(os.path.join(self.state, 'inflight', 'w1.json')))['requestId']
+        self.w.api.by_request[rid] = 'remote-task'
+        self.w.api.link_status = {}
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=90)
+        self.meter('claude-north', 40, age_min=-85)                         # a fresh reading by then
+        self.run_filler()
+        self.assertEqual(self.to_north()[1]['requestId'], rid)
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertEqual(json.load(open(os.path.join(self.q, 'started', 'w1.json')))['taskId'], 'remote-task')
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+        self.assertEqual(len(self.offline_lines()), 2)
+        self.assertIn('north back online', self.offline_lines()[1])
+
+    def test_an_offline_machine_is_left_out_of_the_idle_alarm(self):
+        self.cfg['idleAlarm'] = {'passes': 1}
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])
+        self.assertEqual(json.load(open(os.path.join(self.state, 'idle.json')))['machines'], {})
+        self.w.api.link_status = {}
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('north', self.w.api.notified[0][2])
+
+    def test_a_machine_parked_by_hand_is_skipped_without_asking_t3(self):
+        self.cfg['machines']['north']['offline'] = True
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', kind='other', machines=['north'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.w.api.links_asked, 0)        # no linked machine left to ask about
+        self.assertEqual(len(self.offline_lines()), 1)
+        self.assertIn('north offline: parked by hand', self.offline_lines()[0])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('north: offline (last run): parked by hand', out.getvalue())
+        self.assertNotIn('north: 0/2 agents', out.getvalue())
+
+    def test_a_machine_gone_from_the_config_keeps_its_starts_and_does_not_crash(self):
+        self.pin_to_north()
+        del self.cfg['machines']['north']
+        self.item('w2', kind='other', machines=['local'])
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(len(self.to_north()), 1)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, 'inflight'))), ['w1.json'])   # kept
+        self.assertEqual(self.started_ids(), ['w2'])                          # w2 ran on local; w1 waits
+        self.assertEqual(len(self.offline_lines()), 1)
+        self.assertIn('north offline: not in the config', self.offline_lines()[0])
+
+    def test_a_t3_without_the_links_route_asks_every_machine_as_before(self):
+        self.w.api.link_status = None
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', kind='other', machines=['north'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(sum('link status unknown' in l for l in self.log_lines()), 1)
 
 
 class Quiet(Base):
@@ -1573,6 +1704,26 @@ MUTATIONS = {
     'no alarm when full': (
         "            if free_a == 0:\n                continue\n", "",
         'IdleAlarm.test_never_when_the_slots_are_full'),
+    'a wrapped refusal from an older server is read': (
+        "    if code == 'orchestration_error' and isinstance(msg, str):\n",
+        "    if False:\n",
+        'StopsHalfWay.test_an_idle_parent_wrapped_by_an_older_server_is_a_clear_refusal_named_parent_idle'),
+    'the log names a machine that did not answer': (
+        "    if UNREACHABLE_RE.search(msg or ''):\n", "    if False:\n",
+        'StopsHalfWay.test_a_machine_that_did_not_answer_is_named_unreachable'),
+    'an offline machine is not asked': (
+        "            if machine in self.offline:\n                continue", "            if False:\n                continue",
+        'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
+    'offline is logged once each way': (
+        "        if off != before:\n            write_json(self.offline_path, off)\n", "",
+        'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
+    'an offline machine is not idle': (
+        "            if name in self.offline:\n                continue                                    # offline",
+        "            if False:\n                continue                                    # offline",
+        'OfflineMachines.test_an_offline_machine_is_left_out_of_the_idle_alarm'),
+    'a machine gone from the config is skipped': (
+        "            if name not in machines:\n                off[name]", "            if False:\n                off[name]",
+        'OfflineMachines.test_a_machine_gone_from_the_config_keeps_its_starts_and_does_not_crash'),
     'lens rounds': (
         "if len(rounds) >= int(lw.get('maxRounds', 2)):", "if False:",
         'Lenses.test_a_new_head_is_a_new_round_and_rounds_stop_at_the_limit'),
