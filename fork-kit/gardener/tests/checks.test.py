@@ -4,7 +4,7 @@ No network, no root.
 
   python3 -I -B fork-kit/gardener/tests/checks.test.py
 """
-import hashlib, json, os, shutil, subprocess, sys, unittest
+import datetime, hashlib, json, os, shutil, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -368,6 +368,151 @@ class WorkflowsOff(Check):
 
     def test_no_repo_is_a_note(self):
         self.assertEqual(self.ids(self.run_check('workflows-off', repo='')), ['workflows.no-repo'])
+
+
+class WorkflowsOffKeepOn(Check):
+    """workflows-off with keepOnStatus: the daily report shows each keep-on entry of the check's repositories."""
+
+    APP = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'},
+           {'name': 'Old', 'path': '.github/workflows/Old.yml', 'state': 'disabled_manually'},
+           {'name': 'Nightly', 'path': '.github/workflows/nightly.yml', 'state': 'disabled_inactivity'},
+           {'name': 'Docs', 'path': '.github/workflows/docs.yml', 'state': 'disabled_manually'}]
+
+    def fake_gh(self, by_repo):
+        return self.script('gh', f'''
+            import json, sys
+            by_repo = {by_repo!r}
+            repo = sys.argv[2][len('repos/'):-len('/actions/workflows?per_page=100')]
+            print(json.dumps({{"workflows": by_repo[repo]}}))
+        ''')
+
+    def status(self, targets, warnings=(), minutes_ago=1, **more):
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+        path = os.path.join(self.tmp, 'keep-on-status.json')
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'at': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'ok': True, 'config': '/x.json',
+                       'targets': targets, 'warnings': list(warnings), **more}, f)
+        return path
+
+    def run_keep_on(self, path, by_repo=None, **options):
+        repos = sorted(by_repo or {'example-owner/app': self.APP})
+        return self.run_check('workflows-off', {'repos': repos, 'keepOnStatus': path, **options},
+                              gh=self.fake_gh(by_repo or {'example-owner/app': self.APP}))
+
+    def found(self, found):
+        return sorted((f['id'], f['severity'], f['where'], f['text']) for f in found)
+
+    def test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason(self):
+        found = self.run_keep_on(self.status({
+            'example-owner/app *': {'result': 'on', 'message': 'active'},
+            'example-owner/app old.yml': {'result': 'off', 'message': 'disabled_manually, as meant: replaced by CI'},
+            'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}))
+        meant = [f for f in found if f['id'] == 'workflows.off-meant']
+        self.assertEqual([(f['severity'], f['where'], f['text']) for f in meant], [
+            ('info', 'example-owner/app: .github/workflows/Old.yml',
+             'workflow Old is off on purpose (keep-on\'s "off" list): disabled_manually, as meant: replaced by CI')])
+        self.assertEqual(sorted(f['where'] for f in found if f['id'] == 'workflows.off'),
+                         ['example-owner/app: .github/workflows/docs.yml',
+                          'example-owner/app: .github/workflows/nightly.yml'])
+
+    def test_a_held_workflow_says_keep_on_holds_it(self):
+        held = 'disabled_manually at the first pass: not turned on until it is in "off" or the owner runs ...'
+        found = self.run_keep_on(self.status({'example-owner/app *': {'result': 'on', 'message': 'active'},
+                                              'example-owner/app docs.yml': {'result': 'held', 'message': held}}))
+        docs = [f for f in found if f['where'].endswith('docs.yml')]
+        self.assertEqual([(f['id'], f['text']) for f in docs],
+                         [('workflows.off', f'workflow Docs is disabled_manually; keep-on holds it: {held}')])
+        self.assertIn('"off" list with the reason', docs[0]['fix'])
+        self.assertIn('gh workflow enable docs.yml -R example-owner/app', docs[0]['fix'])
+
+    def test_errors_pauses_and_warnings_of_these_repositories_only(self):
+        path = self.status({
+            'example-owner/app *': {'result': 'error', 'message': 'cannot list the workflows: HTTP 403'},
+            'example-owner/lib deploy.yml': {'result': 'paused', 'message': 'GitHub API budget: paused until X'},
+            'other-owner/web *': {'result': 'error', 'message': 'not this project'}},
+            warnings=['Example-Owner/App: "off" names gone.yml, which is not in the repository',
+                      'other-owner/web: "off" names x.yml, which is not in the repository'])
+        found = self.run_keep_on(path, {'example-owner/app': [], 'example-owner/lib': []})
+        self.assertEqual(self.found(found), [
+            ('workflows.keep-on-error', 'warn', 'example-owner/app (every workflow)',
+             'keep-on cannot keep it on: cannot list the workflows: HTTP 403'),
+            ('workflows.keep-on-paused', 'info', 'example-owner/lib deploy.yml',
+             'keep-on is paused: GitHub API budget: paused until X'),
+            ('workflows.keep-on-warning', 'info', 'keep-on-status.json',
+             'keep-on: Example-Owner/App: "off" names gone.yml, which is not in the repository')])
+
+    def test_a_repository_keep_on_has_no_entry_for_is_a_note(self):
+        ci = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'}]
+        found = self.run_keep_on(self.status({'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}),
+                                 {'example-owner/app': ci, 'example-owner/lib': ci})
+        self.assertEqual([(f['id'], f['where']) for f in found], [('workflows.keep-on-none', 'example-owner/lib')])
+
+    def test_a_repository_without_workflow_files_needs_no_entry(self):
+        # an `every` entry whose repository has no workflow files left writes no target: nothing is missing
+        ci = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'}]
+        found = self.run_keep_on(self.status({'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}),
+                                 {'example-owner/app': ci, 'example-owner/lib': []})
+        self.assertEqual(found, [])
+
+    def test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error(self):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        broke = {'version': 1, 'at': now, 'ok': False, 'error': 'RuntimeError: boom', 'targets': {}}
+        home = os.path.expanduser('~')
+        refused = {'version': 1, 'at': now, 'ok': False, 'error': f'{home}/kick.json: keepOn[0]: bad', 'entries': {}}
+        for status, error in ((broke, 'RuntimeError: boom'), (refused, '~/kick.json: keepOn[0]: bad')):
+            path = os.path.join(self.tmp, 'keep-on-status.json')
+            with open(path, 'w') as f:
+                json.dump(status, f)
+            found = self.run_keep_on(path)
+            self.assertEqual(self.ids(found), ['workflows.keep-on-failed'] + ['workflows.off'] * 3, error)
+            failed = found[0]
+            self.assertEqual((failed['severity'], failed['where']), ('warn', 'keep-on-status.json'))
+            self.assertIn(error, failed['text'])
+
+    def test_a_last_pass_in_the_future_is_a_warning(self):
+        targets = {'example-owner/app *': {'result': 'on', 'message': 'active'}}
+        self.assertEqual(self.run_keep_on(self.status(targets, minutes_ago=-3), {'example-owner/app': []}), [])
+        found = self.run_keep_on(self.status(targets, minutes_ago=-60), {'example-owner/app': []})
+        self.assertEqual(self.ids(found), ['workflows.keep-on-future'])
+        self.assertEqual((found[0]['severity'], found[0]['where']), ('warn', 'keep-on-status.json'))
+        self.assertIn('in the future', found[0]['text'])
+
+    def test_the_status_path_is_never_shown(self):
+        # the report goes to a public issue: the file's folder (a home path) must not show in it
+        missing = os.path.join(self.tmp, 'missing.json')
+        old = self.status({}, minutes_ago=60, warnings=['example-owner/app: a warning'])
+        for path, name in ((missing, 'missing.json'), (old, 'keep-on-status.json')):
+            found = self.run_keep_on(path, {'example-owner/app': []})
+            self.assertTrue(found, path)
+            for f in found:
+                self.assertNotIn(self.tmp, json.dumps(f), f)
+            self.assertEqual({f['where'] for f in found}, {name})
+
+    def test_an_old_last_pass_means_keep_on_has_stopped(self):
+        targets = {'example-owner/app *': {'result': 'on', 'message': 'active'}}
+        self.assertEqual(self.run_keep_on(self.status(targets, minutes_ago=29), {'example-owner/app': []}), [])
+        found = self.run_keep_on(self.status(targets, minutes_ago=31), {'example-owner/app': []})
+        self.assertEqual(self.ids(found), ['workflows.keep-on-stale'])
+        self.assertIn('keep-on has stopped', found[0]['text'])
+        self.assertEqual(self.ids(self.run_keep_on(self.status(targets, minutes_ago=31), {'example-owner/app': []},
+                                                   keepOnMaxAgeMinutes=60)), [])
+
+    def test_a_missing_or_broken_status_is_a_warning_and_the_off_workflows_still_show(self):
+        broken = os.path.join(self.tmp, 'broken.json')
+        with open(broken, 'w') as f:
+            f.write('{"version": 1, "at": ')
+        other = self.status({}, version=2)
+        for path in (os.path.join(self.tmp, 'missing.json'), broken, other):
+            found = self.run_keep_on(path)
+            self.assertEqual(self.ids(found), ['workflows.keep-on-unreadable'] + ['workflows.off'] * 3, path)
+        self.assertIn('version 2, this check reads 1', [f['text'] for f in found if 'keep-on' in f['id']][0])
+
+    def test_bad_options_fail_the_check(self):
+        for options, why in (({'keepOnStatus': 'relative/status.json'}, 'absolute path'),
+                             ({'keepOnStatus': '/x.json', 'keepOnMaxAgeMinutes': 0}, '1 to 10080'),
+                             ({'keepOnStatus': '/x.json', 'keepOnMaxAgeMinutes': '30'}, '1 to 10080')):
+            self.run_check('workflows-off', options, gh=self.fake_gh({}), code=1)
+            self.assertIn(why, self.last_stderr)
 
 
 class InstallDrift(Check):
@@ -1431,6 +1576,46 @@ MUTATIONS = {
     'workflows-off: names in hints are quoted': (
         'checks/workflows-off', "f'gh workflow enable {shlex.quote(name)} -R {shlex.quote(repo)}",
         "f'gh workflow enable {name} -R {repo}", 'WorkflowsOff.test_the_fix_hint_quotes_the_workflow_name'),
+    'workflows-off: the keep-on off list is a note, not a warning': (
+        'checks/workflows-off', "        if t.get('result') == 'off':", "        if False:",
+        'WorkflowsOffKeepOn.test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason'),
+    'workflows-off: keep-on names match without case': (
+        'checks/workflows-off', "{name.lower()}') or {}", "{name}') or {}",
+        'WorkflowsOffKeepOn.test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason'),
+    'workflows-off: a held workflow says so': (
+        'checks/workflows-off', "        if t.get('result') == 'held':", "        if False:",
+        'WorkflowsOffKeepOn.test_a_held_workflow_says_keep_on_holds_it'),
+    'workflows-off: an old keep-on pass is a finding': (
+        'checks/workflows-off', '    if age > datetime.timedelta(minutes=max_age):', '    if False:',
+        'WorkflowsOffKeepOn.test_an_old_last_pass_means_keep_on_has_stopped'),
+    'workflows-off: only the keep-on warnings of these repositories': (
+        'checks/workflows-off', "w.partition(':')[0].lower() in mine", 'True',
+        'WorkflowsOffKeepOn.test_errors_pauses_and_warnings_of_these_repositories_only'),
+    'workflows-off: a repository without a keep-on entry is told': (
+        'checks/workflows-off', 'and files and not any(', 'and files and False and not any(',
+        'WorkflowsOffKeepOn.test_a_repository_keep_on_has_no_entry_for_is_a_note'),
+    'workflows-off: a pass that failed is one warning with its error': (
+        'checks/workflows-off', "        if isinstance(status, dict) and (error or", "        if False and (error or",
+        'WorkflowsOffKeepOn.test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error'),
+    'workflows-off: a failed pass shows the home folder as ~': (
+        'checks/workflows-off', ".replace(os.path.expanduser('~') + '/', '~/')[:300]", '[:300]',
+        'WorkflowsOffKeepOn.test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error'),
+    'workflows-off: a last pass in the future is a finding': (
+        'checks/workflows-off', '    elif age < -SKEW:', '    elif False:',
+        'WorkflowsOffKeepOn.test_a_last_pass_in_the_future_is_a_warning'),
+    'workflows-off: the status path is shown by its base name': (
+        'checks/workflows-off', '    where = os.path.basename(path)', '    where = path',
+        'WorkflowsOffKeepOn.test_the_status_path_is_never_shown'),
+    'workflows-off: an OSError is shown without its path': (
+        'checks/workflows-off', 'why = e.strerror or type(e).__name__ if isinstance(e, OSError) else e', 'why = e',
+        'WorkflowsOffKeepOn.test_the_status_path_is_never_shown'),
+    'workflows-off: a repository without workflow files needs no entry': (
+        'checks/workflows-off', 'if targets is not None and files and not any(',
+        'if targets is not None and not any(',
+        'WorkflowsOffKeepOn.test_a_repository_without_workflow_files_needs_no_entry'),
+    'workflows-off: keep-on status version is checked': (
+        'checks/workflows-off', "        if status.get('version') != KEEP_ON_VERSION:", '        if False:',
+        'WorkflowsOffKeepOn.test_a_missing_or_broken_status_is_a_warning_and_the_off_workflows_still_show'),
     'context-budget: a broken skill link is a finding': (
         'checks/context-budget', '        except OSError:                              # a broken link',
         '        except ValueError:                              # a broken link',

@@ -176,6 +176,23 @@ All report only, and none needs root. Options as in each script's header.
 - **workflows-off**: GitHub Actions workflows of `repos` (default the project's `repo`) that are switched off, by
   hand or for inactivity; `ignore` lists workflow files meant to be off. One API call per repository. Never fixes:
   a workflow someone switched off is never switched on by a tool.
+  With `keepOnStatus` (the path of [schedule-kick](../schedule-kick/README.md#keep-on-turn-workflows-back-on)'s
+  `keep-on-status.json`, absolute or `~/...`; no API call for it) the report is the one place that shows each
+  keep-on entry of these repositories:
+  - a status that is missing, unreadable or of another version (`workflows.keep-on-unreadable`, warn), or whose last
+    pass is older than `keepOnMaxAgeMinutes` (1 to 10080, default 30: `workflows.keep-on-stale`, warn) or more
+    than 5 minutes in the future (a wrong clock: `workflows.keep-on-future`, warn): keep-on has stopped, or may
+    have, and a workflow switched off since then stays off;
+  - a last pass that failed as a whole (it broke, or the config was refused): one warning that quotes its error
+    (`workflows.keep-on-failed`), and the off workflows are reported as if keep-on were not configured;
+  - an entry's errors (`workflows.keep-on-error`, warn), pauses for the API budget and its warnings (notes);
+  - a repository with workflow files that keep-on has no entry for (`workflows.keep-on-none`, note);
+  - an off workflow its entry's `off` list names is a note with the reason (`workflows.off-meant`), not a warning;
+    one held since an `every` entry's first pass stays a warning that says keep-on holds it and why.
+
+  Targets of other repositories in the same status file are left to the project that reads them. Findings name
+  the status file by its base name only (the report may be a public issue).
+
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
