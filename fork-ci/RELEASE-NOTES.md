@@ -17,8 +17,9 @@ nothing.
 
 `pressure-note` runs the release's `.github/scripts/fork-ci-pressure.py` (now in every release commit): `phase: start`
 after the checkout, `phase: end` as the job's last step with `if: always()` and `job-status`. A job that did not
-succeed leaves the numbers as the notice the one automatic re-run reads. It never fails the job. Nothing changes for a
-project that does not use it.
+succeed leaves the numbers as the notice the one automatic re-run reads. It never fails the job: each failure is a
+warning that starts `fork-ci-pressure:`, so the re-run then reads no note of that job. `time-limit` (default 40) must
+be the re-run config's `probe_limit_seconds`. Nothing changes for a project that does not use it.
 
 ### review rounds: `approach_at: null` is no approach lens
 
