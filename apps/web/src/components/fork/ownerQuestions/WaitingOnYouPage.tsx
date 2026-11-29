@@ -1,12 +1,13 @@
 /**
  * Fork: "Waiting on you", the open owner questions of every project on every connected
- * server, read-only. Upstream's Issues page files are not changed: this page reads the same issue
- * listing and rows, and the rule in contracts (forkOwnerQuestions.ts) picks the questions.
+ * server, each with its recommendation and an answer box (OwnerQuestionAnswer). Upstream's Issues
+ * page files are not changed: this page reads the same issue listing and rows, and the rule in
+ * contracts (forkOwnerQuestions.ts) picks the questions.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
-import { DEFAULT_OWNER_QUESTION_RULE, type IssueComment } from "@t3tools/contracts";
+import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -33,33 +34,36 @@ import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
+import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
+
 import {
-  commentsOfDetail,
   type CutScope,
   listingGaps,
   OWNER_QUESTION_LIST_LIMIT,
   ownerQuestionCandidates,
   ownerQuestionRuleText,
+  type OwnerQuestionRead,
   ownerQuestionTargets,
   readInFull,
+  readOfDetail,
   waitingOnYou,
 } from "./waitingOnYou.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
 
-type CommentsByCandidate = ReadonlyArray<ReadonlyArray<IssueComment> | null>;
+type ReadsByCandidate = ReadonlyArray<OwnerQuestionRead | null>;
 type CandidateRef = Pick<
   EnvironmentIssueEntry,
   "environmentId" | "projectId" | "tracker" | "host" | "scope" | "key"
 >;
 
-// The comments of each candidate, read through the detail query the issue panel shares, in one
-// atom per candidate list: React cannot subscribe to a list of atoms whose length changes. A read
-// that failed counts as no answer (commentsOfDetail), so the question shows.
-const candidateComments = Atom.family((key: string) =>
-  Atom.make((get): CommentsByCandidate =>
+// The comments and label events of each candidate, read through the detail query the issue panel
+// shares, in one atom per candidate list: React cannot subscribe to a list of atoms whose length
+// changes. A read that failed counts as no answer (readOfDetail), so the question shows.
+const candidateReads = Atom.family((key: string) =>
+  Atom.make((get): ReadsByCandidate =>
     (JSON.parse(key) as ReadonlyArray<CandidateRef>).map((candidate) =>
-      commentsOfDetail(
+      readOfDetail(
         get(
           issueEnvironment.detail({
             environmentId: candidate.environmentId,
@@ -74,7 +78,7 @@ const candidateComments = Atom.family((key: string) =>
         ),
       ),
     ),
-  ).pipe(Atom.withLabel(`fork:owner-questions:comments:${key}`)),
+  ).pipe(Atom.withLabel(`fork:owner-questions:reads:${key}`)),
 );
 
 function candidatesKey(candidates: ReadonlyArray<EnvironmentIssueEntry>): string {
@@ -153,13 +157,9 @@ export function WaitingOnYouPage() {
   });
   const complete = readInFull(gaps);
   const candidates = ownerQuestionCandidates(answers, RULE);
-  const comments = useAtomValue(candidateComments(candidatesKey(candidates)));
-  const commentsOf = new Map(candidates.map((candidate, index) => [candidate, comments[index]]));
-  const view = waitingOnYou(
-    candidates,
-    (candidate) => commentsOf.get(candidate) ?? undefined,
-    RULE,
-  );
+  const reads = useAtomValue(candidateReads(candidatesKey(candidates)));
+  const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
+  const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
   const showEnvironment = targets.all.length > 1;
   // Both listings read the same projects, so a project that failed fails in both.
@@ -207,17 +207,19 @@ export function WaitingOnYouPage() {
   ) : (
     <div className="flex flex-col gap-1">
       {view.waiting.map((entry) => (
-        <IssueRow
-          key={`${entry.environmentId}\u0000${entry.url}`}
-          entry={entry}
-          selected={false}
-          showScope
-          showTracker={false}
-          environmentLabel={
-            showEnvironment ? environmentLabels.get(entry.environmentId) : undefined
-          }
-          onSelect={open}
-        />
+        <div key={`${entry.environmentId}\u0000${entry.url}`} className="flex flex-col">
+          <IssueRow
+            entry={entry}
+            selected={false}
+            showScope
+            showTracker={false}
+            environmentLabel={
+              showEnvironment ? environmentLabels.get(entry.environmentId) : undefined
+            }
+            onSelect={open}
+          />
+          <OwnerQuestionAnswer entry={entry} rule={RULE} />
+        </div>
       ))}
       {view.checking > 0 ? (
         <p className="px-3 py-2 text-xs text-muted-foreground">

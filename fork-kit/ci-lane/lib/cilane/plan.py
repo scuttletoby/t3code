@@ -3,7 +3,8 @@
 Each part is one `fork-ci-tests.cjs ARGS` call of Fork tests (.github/scripts/fork-ci-plan.test.py keeps the two the
 same). A part with `lane: true` becomes one job per shard, keyed `<part>:<shard>`; one with `lane: false` stays on
 Actions (it says why). Anything this reader does not know refuses the whole plan: a part it misread could pass
-without having run what Actions runs.
+without having run what Actions runs. A lane part is a file-list call (no `--run`, no option): its records name the
+call's parts and its shard, which the verdict checks against the part's args.
 """
 import json, re
 
@@ -24,8 +25,9 @@ class PlanError(Exception):
 class Job:
     """One shard of one part: what the lane starts, judges and reports."""
 
-    def __init__(self, part, shard, of, check, step):
+    def __init__(self, part, shard, of, check, step, args):
         self.part, self.shard, self.of, self.check, self.step = part, shard, of, check, step
+        self.args = tuple(args)
 
     @property
     def key(self):
@@ -38,8 +40,9 @@ class Job:
 
 
 class Plan:
-    def __init__(self, workflow, jobs, left):
+    def __init__(self, workflow, jobs, left, checks):
         self.workflow, self.jobs, self.left = workflow, jobs, left
+        self.checks = checks        # every part's Actions check name, shards spelled out (no lane check may be one)
 
 
 def _text(value, what):
@@ -57,13 +60,13 @@ def parse(text):
         raise PlanError(f'{PATH}: not JSON ({e})') from None
     if not isinstance(data, dict) or set(data) != {'version', 'workflow', 'parts'}:
         raise PlanError(f'{PATH}: needs exactly version, workflow and parts')
-    if data['version'] != VERSION:
+    if type(data['version']) is not int or data['version'] != VERSION:
         raise PlanError(f'{PATH}: version {data["version"]!r}, this lane reads {VERSION}')
     workflow = _text(data['workflow'], 'workflow')
     parts = data['parts']
     if not isinstance(parts, list) or not 0 < len(parts) <= MAX_PARTS:
         raise PlanError(f'{PATH}: parts must be a list of 1 to {MAX_PARTS}')
-    jobs, left, names = [], [], set()
+    jobs, left, names, checks = [], [], set(), set()
     for i, p in enumerate(parts):
         what = f'{PATH}: part {i + 1}'
         if not isinstance(p, dict) or not {'name', 'job', 'check', 'step', 'args', 'lane'} <= set(p) <= KEYS:
@@ -84,8 +87,12 @@ def parse(text):
             raise PlanError(f'{what}: check names {{shard}} exactly when the part has shards')
         if type(p['lane']) is not bool:
             raise PlanError(f'{what}: lane must be true or false')
+        checks |= {p['check'].replace('{shard}', str(s)) for s in range(1, shards + 1)}
         if not p['lane']:
             left.append((name, _text(p.get('why'), f'{what} why')))
             continue
-        jobs += [Job(name, s, shards, p['check'], p['step']) for s in range(1, shards + 1)]
-    return Plan(workflow, jobs, left)
+        option = next((a for a in args if a.startswith('-')), None)
+        if option is not None:
+            raise PlanError(f'{what}: {option!r}: a lane part is a file-list call (a --run call stays on Actions)')
+        jobs += [Job(name, s, shards, p['check'], p['step'], args) for s in range(1, shards + 1)]
+    return Plan(workflow, jobs, left, checks)

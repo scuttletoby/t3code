@@ -72,6 +72,25 @@ class GhAs:
         return [r for r in runs if isinstance(r, dict) and (r.get('app') or {}).get('id') == app_id
                 and r.get('name') == name and r.get('head_sha') == sha]
 
+    def check(self, check_id, app_id):
+        """One check run, as GitHub has it now, and only when it is our App's."""
+        got = self.api('GET', f'repos/{self.repo}/check-runs/{int(check_id)}')
+        if not isinstance(got, dict) or (got.get('app') or {}).get('id') != app_id or got.get('id') != check_id:
+            raise ApiError(f'check run {check_id}: not one of our App')
+        return got
+
+    def ref_exists(self, ref):
+        """Whether the repository has exactly this ref (`tags/NAME`); GitHub's 404 is no."""
+        try:
+            got = self.api('GET', f'repos/{self.repo}/git/ref/{urllib.parse.quote(ref)}')
+        except ApiError as e:
+            if e.status == 404:
+                return False
+            raise
+        if not isinstance(got, dict) or got.get('ref') != f'refs/{ref}':
+            raise ApiError(f'ref {ref}: not that ref in the answer')
+        return True
+
     def create_check(self, body):
         got = self.api('POST', f'repos/{self.repo}/check-runs', body)
         if not isinstance(got, dict) or type(got.get('id')) is not int:

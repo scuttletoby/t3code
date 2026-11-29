@@ -293,13 +293,120 @@ export function fallbackStep(
   };
 }
 
+/** Finished runs a kind's learned cost looks back on (heavy keeps as many in its `peaks.json`). */
+export const AGENT_PEAK_RUNS = 20;
 /**
- * The agent costs after `raises` raises: the rule file's start cost of each kind, raised 25 % per
- * raise (the rule clamps them at its `learnedBounds`). No cost lives in code.
+ * Finished runs of a kind before its learned cost may go below the start cost. After 10 alike runs
+ * the next tops them all at most 1 time in 11 (and the 15 % headroom covers most of those); half of
+ * `AGENT_PEAK_RUNS`, so it lowers before the window is full. `learnedBounds.minPercent` is the floor.
  */
-export function enforceCosts(rule: CapacityRule, raises: number): CapacityLearned {
+export const AGENT_RUNS_TO_LOWER = 10;
+/** A learned cost is the highest peak plus this much (heavy's x 1.15)... */
+const PEAK_HEADROOM_PERCENT = 115;
+/** ...rounded up to this many MB. */
+const PEAK_ROUND_MB = 128;
+
+/**
+ * The highest memory demand (anon + shmem + swap, MB) of each kind's last runs, newest last, at most
+ * `AGENT_PEAK_RUNS` each. The server keeps them in its state folder (`agent-peaks.json`, written with
+ * `encodeAgentPeaks`), so a restart goes on from the costs learned before it.
+ */
+export type AgentPeaks = Readonly<Record<string, ReadonlyArray<number>>>;
+
+/**
+ * `peaks` with one more finished run of `kind`. A peak that is not a reading of a run (not finite,
+ * negative or zero: an agent always uses memory) changes nothing and is no run, so it never counts
+ * toward `AGENT_RUNS_TO_LOWER`.
+ */
+export function recordAgentPeak(peaks: AgentPeaks, kind: string, peakMb: number): AgentPeaks {
+  if (!Number.isFinite(peakMb) || peakMb <= 0) return peaks;
+  return { ...peaks, [kind]: [...(peaks[kind] ?? []), Math.ceil(peakMb)].slice(-AGENT_PEAK_RUNS) };
+}
+
+/** The version of the agent peaks file this server writes and reads. */
+const AGENT_PEAKS_FILE_VERSION = 1;
+
+/** The text of the agent peaks file for `peaks` (the server writes it after every learned run). */
+export function encodeAgentPeaks(peaks: AgentPeaks): string {
+  return `${JSON.stringify({ version: AGENT_PEAKS_FILE_VERSION, peaks }, null, 2)}\n`;
+}
+
+/** What an agent peaks file holds; `newer`: a newer server wrote it, so it is left as it is. */
+export interface AgentPeaksRead {
+  readonly peaks: AgentPeaks;
+  readonly newer: boolean;
+}
+
+/**
+ * The peaks a file holds for `rule`'s agent kinds, each run through `recordAgentPeak` again (bad
+ * peaks dropped, the last `AGENT_PEAK_RUNS` kept). Unparsable, another version or shape: no runs. A
+ * higher version (a newer server's, after a downgrade) is no runs too and `newer`: never overwrite.
+ */
+export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaksRead {
+  const none = (newer: boolean): AgentPeaksRead => ({ peaks: {}, newer });
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return none(false);
+  }
+  if (typeof value !== "object" || value === null) return none(false);
+  const file = value as { readonly version?: unknown; readonly peaks?: unknown };
+  if (
+    typeof file.version === "number" &&
+    Number.isInteger(file.version) &&
+    file.version > AGENT_PEAKS_FILE_VERSION
+  ) {
+    return none(true);
+  }
+  if (file.version !== AGENT_PEAKS_FILE_VERSION) return none(false);
+  if (typeof file.peaks !== "object" || file.peaks === null || Array.isArray(file.peaks)) {
+    return none(false);
+  }
+  const stored = file.peaks as Readonly<Record<string, unknown>>;
+  let peaks: AgentPeaks = {};
+  for (const [kind, spec] of Object.entries(rule.kinds)) {
+    const runs = Object.hasOwn(stored, kind) ? stored[kind] : undefined;
+    if (spec.group !== "agent" || !Array.isArray(runs)) continue;
+    for (const run of runs) {
+      if (typeof run === "number") peaks = recordAgentPeak(peaks, kind, run);
+    }
+  }
+  return { peaks, newer: false };
+}
+
+/**
+ * A kind's cost before raises: its last runs' highest peak x 1.15, up to 128 MB, within the rule's
+ * `learnedBounds` of the start cost. Below `AGENT_RUNS_TO_LOWER` runs the start cost is the floor
+ * (few runs only raise it); then it follows the peaks down too. One big run raises it at once.
+ */
+export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: string): number {
+  const startMb = rule.kinds[kind]!.startMb;
+  const runs = peaks[kind] ?? [];
+  if (runs.length === 0) return startMb;
+  const highest = Math.max(...runs);
+  const learned =
+    Math.ceil((highest * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB;
+  const { minPercent, maxPercent } = rule.learnedBounds;
+  const floorMb =
+    runs.length >= AGENT_RUNS_TO_LOWER ? Math.ceil((startMb * minPercent) / 100) : startMb;
+  const maxMb = Math.floor((startMb * maxPercent) / 100);
+  // `!(learned > floorMb)`: a learned cost that is not a number (NaN) never lowers one.
+  return Math.min(maxMb, !(learned > floorMb) ? floorMb : learned);
+}
+
+/**
+ * The agent costs after `raises` raises: each kind's cost learned from its last runs (`peaks`; none:
+ * the rule file's start cost), raised 25 % per raise (the rule clamps them at its `learnedBounds`).
+ * No cost lives in code.
+ */
+export function enforceCosts(
+  rule: CapacityRule,
+  raises: number,
+  peaks: AgentPeaks = {},
+): CapacityLearned {
   const factor = (RAISE_PERCENT / 100) ** Math.min(Math.max(0, raises), maxRaises(rule));
-  const raised = (kind: string) => ({ mb: Math.ceil(rule.kinds[kind]!.startMb * factor) });
+  const raised = (kind: string) => ({ mb: Math.ceil(learnedAgentMb(rule, peaks, kind) * factor) });
   return { [LIGHT_KIND]: raised(LIGHT_KIND), [WRITER_KIND]: raised(WRITER_KIND) };
 }
 
@@ -532,6 +639,8 @@ export interface EnforceInput {
   /** `enforceStep`'s `strictBefore` (absent: `settledBefore`). */
   readonly strictBefore?: boolean;
   readonly nowMs: number;
+  /** The peaks of finished runs the costs are learned from (absent: the rule's start costs). */
+  readonly peaks?: AgentPeaks;
 }
 
 /**
@@ -540,7 +649,7 @@ export interface EnforceInput {
  * after `UNREADABLE_FIXED_MS` the fixed ceiling counts alone (an admit with reason `unreadable`).
  */
 export function enforceDecision(rule: CapacityRule, input: EnforceInput): CapacityDecision {
-  const learned = enforceCosts(rule, input.state.fallback.raises);
+  const learned = enforceCosts(rule, input.state.fallback.raises, input.peaks);
   const inUseMb = rule.kinds[LIGHT_KIND]!.startMb;
   const pieces: Array<CapacityPiece> = [
     ...input.running.map((piece) => ({

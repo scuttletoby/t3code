@@ -5,9 +5,9 @@
   ci-lane parity [--json] [--config FILE] [--state-dir DIR]
                                                      the lane against Actions, and the phase 3 gate
 
-Exit codes: 0 fine, 1 a pass with errors (each logged), 2 a config, state or lock problem.
+Exit codes: 0 fine, 1 a pass with errors (each logged), 2 a config, state, host or lock problem.
 """
-import argparse, datetime, fcntl, json, os, re, sys
+import argparse, datetime, fcntl, json, os, pwd, re, sys
 
 from . import lane, parity
 from .github import GhAs
@@ -15,6 +15,9 @@ from .github import GhAs
 REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 CHECK_NAME = re.compile(r'[A-Za-z0-9 _().-]{1,60}')
 MODES = ('shadow', 'off')
+RESERVED = {'fork-ci-result', 'head_check'}      # the required checks: never the lane's (fork-ci-own is not)
+JOURNAL = 2                                     # 2: runs per check generation; jobs keep their args
+GH_APPS = '/etc/gh-apps'
 CONFIG_KEYS = {'version', 'repo', 'mode', 'checkName', 'appId', 'auth', 'launch', 'maxJobs', 'leaseMinutes',
                'explained'}
 
@@ -43,7 +46,8 @@ def read_config(path):
             cfg = json.load(f)
     except (OSError, ValueError) as e:
         raise ConfigError(f'{path}: {e}') from None
-    if not isinstance(cfg, dict) or not set(cfg) <= CONFIG_KEYS or cfg.get('version') != 1:
+    if not isinstance(cfg, dict) or not set(cfg) <= CONFIG_KEYS or type(cfg.get('version')) is not int \
+            or cfg['version'] != 1:
         raise ConfigError(f'{path}: version 1 with only {", ".join(sorted(CONFIG_KEYS))}')
     if not isinstance(cfg.get('repo'), str) or not REPO.fullmatch(cfg['repo']):
         raise ConfigError(f'{path}: repo must be OWNER/NAME')
@@ -53,6 +57,9 @@ def read_config(path):
     cfg.setdefault('checkName', 'fork-ci-own')
     if not isinstance(cfg['checkName'], str) or not CHECK_NAME.fullmatch(cfg['checkName']):
         raise ConfigError(f'{path}: checkName must be a short plain name')
+    if cfg['checkName'] in RESERVED:
+        raise ConfigError(f'{path}: checkName {cfg["checkName"]!r} is a required check of this repository; the '
+                          'lane posts only its own (fork-ci-own)')
     if type(cfg.get('appId')) is not int or cfg['appId'] <= 0:
         raise ConfigError(f'{path}: appId (the CI App\'s id, whose check runs are this lane\'s) is required')
     gh_as = (cfg.get('auth') or {}).get('ghAs') if isinstance(cfg.get('auth'), dict) else None
@@ -74,20 +81,22 @@ def read_config(path):
 
 
 def read_state(folder, log):
-    """The journal, or an empty one: a missing or broken journal is rebuilt from GitHub's check runs."""
+    """The journal, or an empty one: the open heads of a missing, broken or older journal are rebuilt from GitHub's
+    check runs and the launcher's units (the parity history starts again)."""
     path = os.path.join(folder, 'state.json')
     try:
         with open(path, encoding='utf-8') as f:
             state = json.load(f)
-        if isinstance(state, dict) and state.get('version') == 1 and isinstance(state.get('heads'), dict) \
-                and isinstance(state.get('history'), list):
+        if isinstance(state, dict) and type(state.get('version')) is int and state['version'] == JOURNAL \
+                and isinstance(state.get('heads'), dict) and isinstance(state.get('history'), list):
             return state
-        log(f'WARN {path}: not a version 1 journal; starting empty (GitHub\'s check runs rebuild it)')
+        log(f'WARN {path}: not a version {JOURNAL} journal; starting empty (GitHub\'s check runs rebuild its '
+            'open heads)')
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:
-        log(f'WARN {path}: {e}; starting empty (GitHub\'s check runs rebuild it)')
-    return {'version': 1, 'heads': {}, 'history': []}
+        log(f'WARN {path}: {e}; starting empty (GitHub\'s check runs rebuild its open heads)')
+    return {'version': JOURNAL, 'heads': {}, 'history': []}
 
 
 def write_state(folder, state):
@@ -98,6 +107,39 @@ def write_state(folder, state):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def check_host(cfg, folder=GH_APPS, user=None):
+    """The CI App may live only on a gh-apps host of its own (README, Setup): gh-as lets every agent user use every
+    App of the host, so the lane's user must be the only one, and the CI App the only App for the repository (the
+    gh-apps rule: one per repository). Raises ConfigError otherwise."""
+    user = user or pwd.getpwuid(os.geteuid()).pw_name
+    path = os.path.join(folder, 'config.json')
+    try:
+        with open(path, encoding='utf-8') as f:
+            agents = json.load(f).get('agent_users')
+    except (OSError, ValueError, AttributeError) as e:
+        raise ConfigError(f'{path}: {type(e).__name__}: the gh-apps kit is not set up here') from None
+    if agents != [user]:
+        raise ConfigError(f'{path}: agent_users must be only {user!r} (the lane\'s user): any other user of this '
+                          'host could post the lane\'s check as the CI App')
+    apps, folder_apps = [], os.path.join(folder, 'apps')
+    try:
+        names = sorted(n for n in os.listdir(folder_apps) if n.endswith('.json'))
+    except OSError as e:
+        raise ConfigError(f'{folder_apps}: {type(e).__name__}') from None
+    for name in names:
+        try:
+            with open(os.path.join(folder_apps, name), encoding='utf-8') as f:
+                app = json.load(f)
+            repo = app.get('repo')
+        except (OSError, ValueError, AttributeError):
+            raise ConfigError(f'{folder_apps}/{name}: cannot be read; it could be for {cfg["repo"]}') from None
+        if isinstance(repo, str) and repo.lower() == cfg['repo'].lower():
+            apps.append((name, app.get('app_id')))
+    if len(apps) != 1 or type(apps[0][1]) is not int or apps[0][1] != cfg['appId']:
+        raise ConfigError(f'{folder_apps}: the app files for {cfg["repo"]} are {apps}; there must be one, the CI App '
+                          f'({cfg["appId"]})')
 
 
 def log_line(text):
@@ -115,7 +157,7 @@ def rows(state):
     return out
 
 
-def main(argv, gh=None, launcher=None, now=None, log=log_line):
+def main(argv, gh=None, launcher=None, now=None, log=log_line, gh_apps=GH_APPS, user=None):
     p = argparse.ArgumentParser(prog='ci-lane')
     p.add_argument('command', choices=('tick', 'status', 'parity'))
     p.add_argument('--config', default=None)
@@ -143,6 +185,11 @@ def main(argv, gh=None, launcher=None, now=None, log=log_line):
     if cfg['mode'] == 'off':
         log('mode off: nothing runs on the lane; Actions counts for everything')
         return 0
+    try:
+        check_host(cfg, gh_apps, user)
+    except ConfigError as e:
+        log(f'ERROR host: {e}')
+        return 2
     os.makedirs(folder, mode=0o700, exist_ok=True)
     lock = open(os.path.join(folder, 'lock'), 'a')
     try:
@@ -155,10 +202,14 @@ def main(argv, gh=None, launcher=None, now=None, log=log_line):
         state = read_state(folder, log)
         gh = gh or GhAs(cfg['auth']['ghAs'], home(), cfg['repo'])
         launcher = launcher or lane.Launcher(cfg['launch'])
-        errors = lane.Lane(cfg, gh, launcher, state, now, log).tick()
+        run = lane.Lane(cfg, gh, launcher, state, now, log, save=lambda: write_state(folder, state))
+        errors = run.tick()
         write_state(folder, state)     # what the tick did is kept even when the parity reads fail
-        errors += parity.fetch(state, gh, now, log)
-        write_state(folder, state)
+        if run.rate_limited:
+            log('rate limited: no parity reads this tick')
+        else:
+            errors += parity.fetch(state, gh, now, log)
+            write_state(folder, state)
     return 1 if errors else 0
 
 

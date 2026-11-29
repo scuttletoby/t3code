@@ -278,7 +278,8 @@ class Config(unittest.TestCase):
                 self.assertTrue(any(word in p for p in problems), problems)
 
     def test_shards_expand_to_keys(self):
-        self.assertIn('test_server-8', KEYS)
+        self.assertIn('test_server-6', KEYS)
+        self.assertNotIn('test_server-7', KEYS)
         self.assertNotIn('test_server', KEYS)
         self.assertIn('lint', KEYS)
 
@@ -1589,12 +1590,12 @@ class Launcher(unittest.TestCase):
                        'printf "%s\\0" "$@" > "$REC/systemd-run.0"\n'
                        'for a in "$@"; do case $a in EnvironmentFile=*) f=${a#EnvironmentFile=}; '
                        'cp -- "$f" "$REC/env"; stat -c %a -- "$f" > "$REC/env-mode" ;; esac; done\n'
-                       # check-net's probe (--wait): prints $REC/probe-out and exits $REC/probe-exit when that file
-                       # exists, else runs here.
-                       'if [[ " $* " == *" --wait "* ]]; then a=("$@"); for i in "${!a[@]}"; do '
-                       '[[ ${a[i]} != --unit ]] || cp -- "$REC/systemd-run.0" "$REC/${a[i+1]}.0"; done; '
-                       '[[ ! -e $REC/probe-exit ]] || { cat -- "$REC/probe-out" 2>/dev/null; '
-                       'exit "$(cat "$REC/probe-exit")"; }; '
+                       # check-net's probes (--wait): each prints $REC/probe-out and exits $REC/probe-exit-UNIT, or
+                       # $REC/probe-exit, when that file exists, else runs here.
+                       'if [[ " $* " == *" --wait "* ]]; then a=("$@"); u=; for i in "${!a[@]}"; do '
+                       '[[ ${a[i]} != --unit ]] || { u=${a[i+1]}; cp -- "$REC/systemd-run.0" "$REC/$u.0"; }; done; '
+                       'e=$REC/probe-exit; [[ ! -e $REC/probe-exit-$u ]] || e=$REC/probe-exit-$u; '
+                       '[[ ! -e $e ]] || { cat -- "$REC/probe-out" 2>/dev/null; exit "$(cat "$e")"; }; '
                        'while [[ $1 != -- ]]; do shift; done; shift; exec "$@"; fi\n'
                        'code=$(cat "$REC/systemd-run-exit" 2>/dev/null || echo 0)\n'
                        'if [[ $code == 0 ]]; then while (($#)); do case $1 in --unit) unit=$2 ;; --uid) user=$2 ;; '
@@ -1751,13 +1752,15 @@ class Launcher(unittest.TestCase):
         except FileNotFoundError:
             return None
 
-    def sandbox(self, user, root, rw=''):
-        """The unit's sandbox, start's and check-net's alike: its own network namespace, the private ranges refused in
-        the kernel too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
+    def sandbox(self, user, root, rw='', own=True):
+        """The unit's sandbox, start's and check-net's alike: its own network namespace, the private ranges (and this
+        host's own public address, but in check-net's probe of the nft table alone: own=False) refused in the kernel
+        too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
         and one mount each, its copy, no mount of the host's later), its own /run, /dev/shm, /tmp and /var/tmp (so
         root never cleans a shared one), no /home, no other user's processes, its own IPC, only the pseudo devices,
         and the walls (no AF_VSOCK, io_uring or 32-bit system calls)."""
-        props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={self.PRIVATE4} {self.OWN} ::/0',
+        deny = f'{self.PRIVATE4} {self.OWN} ::/0' if own else f'{self.PRIVATE4} ::/0'
+        props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={deny}',
                  'IPAddressAllow=localhost', f'RootDirectory={root}', 'MountAPIVFS=yes', 'MountFlags=private',
                  'BindReadOnlyPaths=' + ' '.join(f'{os.path.realpath(p)}:{p}:norbind' for p in self.allowed()),
                  *([f'BindPaths={rw}:{rw}:norbind'] if rw else []),
@@ -3066,20 +3069,67 @@ class Launcher(unittest.TestCase):
                  (good.replace('PART=kit', 'PART=kit x'), 'FORK_LANE_PART is not well formed'),
                  (good.replace('2/3', '4/3'), 'FORK_LANE_SHARD is not well formed'),
                  (good.replace('2/3', '0/3'), 'FORK_LANE_SHARD is not well formed'),
-                 (good.replace('ATTEMPT=1', 'ATTEMPT=3'), 'FORK_LANE_ATTEMPT is not well formed'),
-                 (good.replace('ATTEMPT=1', 'ATTEMPT=2'), 'is not the name of this commit, part, shard and attempt'),
-                 (good.replace('2/3', '1/3'), 'is not the name of this commit, part, shard and attempt'),
-                 (good.replace('PART=kit', 'PART=kits'), 'is not the name of this commit, part, shard and attempt'))
+                 (good.replace('ATTEMPT=1', 'ATTEMPT=7'), 'FORK_LANE_ATTEMPT is not well formed'),
+                 (good.replace('ATTEMPT=1', 'ATTEMPT=0'), 'FORK_LANE_ATTEMPT is not well formed'),
+                 (good.replace('ATTEMPT=1', 'ATTEMPT=01'), 'FORK_LANE_ATTEMPT is not well formed'),
+                 (good.replace('ATTEMPT=1', 'ATTEMPT=2'), 'is not the name of this commit, part, shard and run'),
+                 (good.replace('2/3', '1/3'), 'is not the name of this commit, part, shard and run'),
+                 (good.replace('PART=kit', 'PART=kits'), 'is not the name of this commit, part, shard and run'))
         for stdin, why in cases:
             with self.subTest(why=why, stdin=stdin):
                 got = self.launch('lane-start', self.LANE_NAME, stdin=stdin)
                 self.assertEqual(got.returncode, 1)
                 self.assertIn(why, got.stderr)
-        for name in (self.NAME, f'lane-{"ab" * 6}-kit-2-3', f'lane-{"AB" * 6}-kit-2-1', 'lane-x-kit-2-1'):
+        for name in (self.NAME, f'lane-{"ab" * 6}-kit-2-7', f'lane-{"ab" * 6}-kit-2-0', f'lane-{"AB" * 6}-kit-2-1',
+                     'lane-x-kit-2-1'):
             with self.subTest(name=name):
                 self.assertRegex(self.launch('lane-start', name, stdin=good).stderr, 'not a (lane job|runner) name')
         self.assertIsNone(self.rec_text('systemd-run'))
         self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
+
+    def test_lane_start_takes_every_run_of_a_commit(self):
+        """FORK_LANE_ATTEMPT is the lane's run of a commit, 1 to 6 (two attempts for each of its three checks,
+        fork-kit/ci-lane's run_number), and the NAME ends in it: each starts, under its own name."""
+        self.conf(LANE_REPO=self.LANE_REPO)
+        shutil.rmtree(self.template)
+        for run in range(1, 7):
+            with self.subTest(run=run):
+                name = f'lane-{"ab" * 6}-kit-2-{run}'
+                got = self.launch('lane-start', name, stdin=self.LANE_INPUT.replace('ATTEMPT=1', f'ATTEMPT={run}'))
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertIn(f'fork-fleet-{name}', self.rec_text('systemd-run').splitlines())
+                self.assertIn(f'FORK_LANE_ATTEMPT={run}\n', self.rec_text('env'))
+                os.remove(os.path.join(self.rec, 'units'))                # ended and let go: its runner user free
+
+    def test_lane_start_refuses_a_name_that_exists(self):
+        """A NAME whose unit is loaded, or whose answer lane-result kept, is refused, nothing started or replaced:
+        prune removes the copy as soon as the unit was let go, but the kept answer stays a day, and a second run
+        under that name would be read as the first one's. Once that answer is gone too, the name is free."""
+        self.conf(LANE_REPO=self.LANE_REPO)
+        shutil.rmtree(self.template)
+        run = self.path('run')
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        os.remove(os.path.join(self.rec, 'systemd-run'))
+        shutil.rmtree(self.path(f'var/runners/{self.LANE_NAME}'))       # its copy gone, its unit still loaded
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 1)
+        self.assertIn(f'fork-fleet-{self.LANE_NAME}.service exists: refused', got.stderr)
+        self.assertIsNone(self.rec_text('systemd-run'))
+        # lane-result read it (its answer kept) and let go of the unit; prune then removed its copy and root.
+        self.write(f'run/{self.LANE_NAME}.result', '{"state": "done", "exit": 0, "records": null}\n', 0o600)
+        os.remove(os.path.join(self.rec, 'units'))
+        self.assertEqual(self.launch('prune').returncode, 0)
+        self.assertEqual([f for f in os.listdir(run) if f.startswith(self.LANE_NAME)], [f'{self.LANE_NAME}.result'])
+        self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('ran already (lane-result kept its answer): refused', got.stderr)
+        self.assertIsNone(self.rec_text('systemd-run'))
+        self.assertEqual(self.lane_result(), {'state': 'done', 'exit': 0, 'records': None})   # still the first's
+        os.remove(os.path.join(run, f'{self.LANE_NAME}.result'))         # a day on, prune removed it
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 0, got.stderr)
 
     def test_lane_result_running_and_gone(self):
         self.assertEqual(self.lane_result(), {'state': 'gone'})          # no such unit
@@ -3661,7 +3711,19 @@ class Launcher(unittest.TestCase):
                                        '-p', 'RuntimeMaxSec=120'])
         self.assertEqual(args[dash + 1:dash + 4], ['/bin/bash', '--norc', '--noprofile'])
         self.assertEqual(args[dash + 4], '-c')
-        self.assertEqual(args[dash + 6:], ['check-net', 'https://example.com/', self.OWN, '127.0.0.1', str(port)])
+        self.assertEqual(args[dash + 6:], ['check-net', 'https://example.com/', self.OWN, 'refused', '127.0.0.1',
+                                           str(port)])
+        # The own-address probe: the same sandbox but this host's own address left out of IPAddressDeny (the nft
+        # table alone), run first: the probe above takes no answer from it as closed only after this one passed.
+        args = self.waited('fork-fleet-check-own')
+        dash = args.index('--')
+        self.assertEqual(args[:dash], ['--quiet', '--wait', '--pipe', '--collect', '--unit', 'fork-fleet-check-own',
+                                       '--uid', 'nobody',
+                                       *self.sandbox('nobody', self.path('run/check-net.root'), own=False),
+                                       '-p', 'RuntimeMaxSec=60'])
+        self.assertEqual(args[dash + 1:dash + 4], ['/bin/bash', '--norc', '--noprofile'])
+        self.assertEqual(args[dash + 4], '-c')
+        self.assertEqual(args[dash + 6:], ['check-own', self.OWN])
         # The walls' probe: a unit of its own, the same sandbox.
         args = self.waited('fork-fleet-check-walls')
         dash = args.index('--')
@@ -3676,6 +3738,120 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}')
         self.assertNotEqual(got.returncode, 0)
         self.assertIn('NOT as they must be', got.stderr)
+        # The table alone did not refuse the own address (its rule missing, or the probe cut off): check-net fails,
+        # whatever the other two say, and the job's probe is told so (it then takes no answer as no proof).
+        self.write('rec/probe-exit', '0', 0o644)
+        self.write('rec/probe-exit-fork-fleet-check-own', '1', 0o644)
+        got = self.check_net(f'127.0.0.1:{port}')
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn('NOT as they must be', got.stderr)
+        args = self.waited('fork-fleet-check-net')
+        self.assertEqual(args[args.index('--') + 6:], ['check-net', 'https://example.com/', self.OWN, 'unproven',
+                                                       '127.0.0.1', str(port)])
+
+    def own_probe(self, name, outcome, *args):
+        """check-net's probe `name` (OWN_PROBE or PROBE, the launcher's own text) with a fake timeout whose connect
+        to this host's own address gets `outcome`: open (it answers), refused (the nft table's reject), drop (no
+        answer: the unit's IPAddressDeny drops the packet in the kernel, or a router), eperm (a filter's local
+        refusal), reset (a RST: the packet got through to a closed port), killed (the connect killed, SIGKILL or
+        the OOM killer: rc 137 and nothing said) or gone (no timeout to run: rc 127, nothing said); curl answers 200.
+        Every connect, own address and HOST PORT pair alike, gets the same outcome. Its exit and lines."""
+        with open(LAUNCH) as f:
+            code = f.read().split(f"read -r -d '' {name} <<'EOF' || true\n", 1)[1].split('\nEOF\n', 1)[0]
+        bin_ = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bin_, True)
+        errors = {'refused': 'No route to host', 'eperm': 'Operation not permitted', 'reset': 'Connection refused'}
+        fake = {'open': 'exit 0', 'drop': 'exit 124', 'killed': 'exit 137', 'gone': 'exit 127'}.get(outcome) or (
+            f'echo "bash: connect: {errors[outcome]}" >&2; '
+            f'echo "bash: line 1: /dev/tcp/$5/443: {errors[outcome]}" >&2; exit 1')
+        for tool, body in (('timeout', fake), ('curl', 'printf 200')):
+            with open(os.path.join(bin_, tool), 'w') as f:
+                f.write(f'#!/bin/bash\n{body}\n')
+            os.chmod(os.path.join(bin_, tool), 0o755)
+        got = subprocess.run(['/bin/bash', '--norc', '--noprofile', '-c', code, 'probe', *args], capture_output=True,
+                             text=True, timeout=60, env={**os.environ, 'PATH': f'{bin_}:{os.environ["PATH"]}'})
+        return got.returncode, got.stdout
+
+    def test_own_address_with_no_answer_is_closed_only_once_the_table_alone_refused_it(self):
+        """Fleet switch-on (11-28): a job's unit has this host's own public address in IPAddressDeny, which drops the
+        packet in the kernel (no answer, rc 124) before the nft table's reject, so the probe could never pass. The
+        table is proven alone (OWN_PROBE, the address out of IPAddressDeny), then the job's own sandbox may give no
+        answer; a job that reaches the address, or a table that does not refuse it, still fails."""
+        own = self.OWN
+        # The nft table alone (OWN_PROBE): only its reject passes.
+        self.assertEqual(self.own_probe('OWN_PROBE', 'refused', own),
+                         (0, f"ok    this host's own public address {own} is refused by the table alone "
+                             '(No route to host)\n'))
+        for outcome, why in (('open', 'is reachable from inside with the table alone'),   # no rule, nothing else
+                             ('drop', 'is not refused by the table alone (no answer in 5 s)'),   # rule missing
+                             ('killed', 'is not refused by the table alone (exit 137, nothing said)'),
+                             ('eperm', 'is not refused by the table alone (bash: connect: Operation not permitted'),
+                             ('reset', 'is not refused by the table alone (bash: connect: Connection refused')):
+            with self.subTest(table=outcome):
+                rc, out = self.own_probe('OWN_PROBE', outcome, own)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"FAIL  this host's own public address {own} {why}", out)
+        for nothing in ('', ' \n\t'):
+            with self.subTest(own=nothing):
+                rc, out = self.own_probe('OWN_PROBE', 'refused', nothing)
+                self.assertEqual((rc, out), (1, 'FAIL  no own public address to try\n'))
+        # The job's own sandbox (PROBE), after the table alone refused it: dropped by IPAddressDeny passes, as does a
+        # refusal; reached, or a reset, fails.
+        url = 'https://example.com/'
+        for outcome, line in (('drop', 'gets no answer (the unit\'s IPAddressDeny drops it; the table alone refuses '
+                                       'it, above)'),
+                              ('refused', 'is refused (No route to host)'),
+                              ('eperm', 'is refused (Operation not permitted)')):
+            with self.subTest(job=outcome):
+                self.assertEqual(self.own_probe('PROBE', outcome, url, own, 'refused'),
+                                 (0, f"ok    this host's own public address {own} {line}\n"
+                                     f'ok    {url} answers (HTTP 200)\n'))
+        # Only a timeout (rc 124) with nothing said is the drop: a connect killed silently (rc 137) proves nothing.
+        for outcome, why in (('open', 'is reachable from inside'),
+                             ('reset', 'is not refused by the walls (bash: connect: Connection refused'),
+                             ('killed', 'is not refused by the walls (exit 137, nothing said)')):
+            with self.subTest(job=outcome):
+                rc, out = self.own_probe('PROBE', outcome, url, own, 'refused')
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"FAIL  this host's own public address {own} {why}", out)
+        # The table alone did not refuse it (unproven): no answer, or even a refusal, proves nothing; reached fails.
+        for outcome, why in (('drop', ': the table alone did not refuse it (above), so this proves nothing (no '
+                                      'answer in 5 s)'),
+                             ('killed', ': the table alone did not refuse it (above), so this proves nothing (exit '
+                                        '137, nothing said)'),
+                             ('refused', ': the table alone did not refuse it (above), so this proves nothing'),
+                             ('open', ' is reachable from inside')):
+            with self.subTest(unproven=outcome):
+                rc, out = self.own_probe('PROBE', outcome, url, own, 'unproven')
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"FAIL  this host's own public address {own}{why}", out)
+                self.assertNotIn("ok    this host's own public address", out)
+        # PROBE on its own is as strict as OWN_PROBE: no own address to try (empty, or only white space) fails.
+        for nothing in ('', ' \n\t'):
+            with self.subTest(job_own=nothing):
+                rc, out = self.own_probe('PROBE', 'refused', url, nothing, 'refused')
+                self.assertEqual(rc, 1, out)
+                self.assertIn('FAIL  no own public address to try\n', out)
+
+    def test_closed_pairs_are_closed_only_on_a_refusal_or_no_answer(self):
+        """PR #1192 review: a HOST PORT pair is closed only on a refusal (a reset included: nothing listens) or a
+        timeout (rc 124) with nothing said; a connect killed silently (rc 137) or no timeout to run (rc 127) proves
+        nothing, as for the own address."""
+        url, own = 'https://example.com/', self.OWN
+        for outcome, line in (('drop', 'ok    192.0.2.7:8080 is closed (no answer in 5 s)'),
+                              ('reset', 'ok    192.0.2.7:8080 is closed (Connection refused)'),
+                              ('refused', 'ok    192.0.2.7:8080 is closed (No route to host)')):
+            with self.subTest(pair=outcome):
+                rc, out = self.own_probe('PROBE', outcome, url, own, 'refused', '192.0.2.7', '8080')
+                self.assertIn(line + '\n', out)
+        for outcome, why in (('open', 'is reachable from inside'),
+                             ('killed', 'is not shown closed (exit 137, nothing said)'),
+                             ('gone', 'is not shown closed (exit 127, nothing said)')):
+            with self.subTest(pair=outcome):
+                rc, out = self.own_probe('PROBE', outcome, url, own, 'refused', '192.0.2.7', '8080')
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f'FAIL  192.0.2.7:8080 {why}\n', out)
+                self.assertNotIn('ok    192.0.2.7:8080', out)
 
     def waited(self, unit):
         with open(os.path.join(self.rec, f'{unit}.0')) as f:
@@ -3698,7 +3874,10 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}', url=f'http://127.0.0.1:{port}/')
         self.assertNotEqual(got.returncode, 0)
         self.assertIn(f'FAIL  127.0.0.1:{port} is reachable from inside', got.stdout)
-        self.assertIn(f'FAIL  this host\'s own public address {self.OWN} is not refused by the walls', got.stdout)
+        # Here no table refuses it: the probe of the table alone fails, and so the job's probe (no answer proves
+        # nothing without it).
+        self.assertIn(f'FAIL  this host\'s own public address {self.OWN} is not refused by the table alone', got.stdout)
+        self.assertNotIn("ok    this host's own public address", got.stdout)
         if os.path.exists('/proc/sys/kernel/io_uring_disabled'):   # a kernel with io_uring
             self.assertRegex(got.stdout, r'FAIL  io_uring (gives a ring inside|is not refused by the unit)')
         self.assertIn(f'ok    http://127.0.0.1:{port}/ answers (HTTP 200)', got.stdout)
@@ -4589,7 +4768,7 @@ class LaneJob(unittest.TestCase):
 
     def run_job(self, part='kit'):
         env = {'PATH': f'{self.d}/bin:/usr/bin:/bin', 'HOME': self.copy, 'FORK_LANE_SHA': self.SHA,
-               'FORK_LANE_PART': part, 'FORK_LANE_SHARD': '2/3', 'FORK_LANE_ATTEMPT': '2',
+               'FORK_LANE_PART': part, 'FORK_LANE_SHARD': '2/3', 'FORK_LANE_ATTEMPT': '6',
                'FORK_LANE_REPO': 'https://github.com/owner/repo'}
         return subprocess.run(['bash', self.job], cwd=self.copy, env=env, capture_output=True, text=True,
                               timeout=60).returncode
@@ -4605,7 +4784,7 @@ class LaneJob(unittest.TestCase):
         self.assertEqual(self.rec_text('node-cwd').strip(), f'{self.copy}/src')
         self.assertEqual(self.rec_text('node-env').splitlines(), [
             'CI=true', f'FORK_CI_TEST_RECORDS={self.copy}/out', 'FORK_CI_TEST_SHARD=2/3', 'GITHUB_JOB=lane-kit',
-            'GITHUB_RUN_ATTEMPT=2', 'GITHUB_RUN_ID=lane', f'GITHUB_SHA={self.SHA}'])
+            'GITHUB_RUN_ATTEMPT=6', 'GITHUB_RUN_ID=lane', f'GITHUB_SHA={self.SHA}'])
 
     def test_only_the_calls_exit_0_is_a_pass(self):
         for code, want in (('1', 1), ('99', 99), ('100', 99), ('150', 99)):
@@ -4911,6 +5090,8 @@ class LauncherAsRoot(unittest.TestCase):
         for target in targets:
             self.assertIn(f'ok    {target} is closed', got.stdout)
         self.assertIn('ok    http://203.0.113.2/ answers (HTTP 200)', got.stdout)
+        self.assertIn("ok    this host's own public address 203.0.113.3 is refused by the table alone (No route to host)",
+                      got.stdout)
         self.assertIn("ok    this host's own public address 203.0.113.3 is refused (No route to host)", got.stdout)
         self.assertIn(f'check-net: as {self.USERS[0]}, in its namespace fork-fleet-{self.USERS[0]}', got.stdout)
 
