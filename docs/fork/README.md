@@ -857,9 +857,14 @@ A retry with the same `clientRequestId` gets the first call's commit before anyt
 so a commit the parent made since, or a remote that cannot be read now, never refuses it. The
 commit is recorded per key (the caller's session, the parent thread, the key) in
 `placed-worktree-pins.json` in the state folder, before the launch is sent, and the first one
-stands; pins older than 7 days are dropped at the next write, and a file this build cannot read
-gives no pins (the retry is checked again, as a new call) and is replaced at the next write. The
-machine there replays the thread it started for that key and makes no second worktree.
+stands. A pin older than 7 days is not used (that retry is checked again, as a new call) and is
+dropped at the next write, and a file this build cannot read gives no pins (the retry is checked
+again too) and is replaced at the next write. The machine there replays the thread it started for
+that key and makes no second worktree. The pin is read before `mode`: with placement turned off
+since the first call, a retry with that key still sends the first launch, so the machine there
+replays the task it started (and starts it, if the first launch never got there); only new keys
+see `off`. A launch refused there keeps its pin as well, so its refusal says that a retry with
+that key sends the same commit again, and that a new `clientRequestId` checks a newer one.
 
 The machine there fetches that commit from its own checkout's primary remote first when it lacks
 it, never from a URL the sender names. It does so only for a launch a linked machine sends (the
