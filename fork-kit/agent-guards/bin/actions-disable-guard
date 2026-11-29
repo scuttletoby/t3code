@@ -377,14 +377,10 @@ def ansi_c(s):
     return ANSI.sub(one, s)
 
 
-SUB_MARK = '$('   # the text of an H piece a command's output makes (Lex)
-
-
 class Lex:
     """Shell text as a shell splits it. cmds: one dict per simple command with words (lists of pieces), redirs
     [(operator, word)] and docs [heredoc body]. A piece is (kind, text, quoted): L literal text, V a $NAME, H text
-    no reader can know ($(..), $1, ${X:-y}; its text is SUB_MARK when a command's output makes it: $(..), `..`,
-    <(..), a ${..} with one inside), M the same but maybe several words ("$@"). subs: the texts inside
+    no reader can know ($(..), $1, ${X:-y}), M the same but maybe several words ("$@"). subs: the texts inside
     $(..), `..`, <(..), which are commands too. taint: names that get a value no reader can know. Never raises:
     an unclosed quote or bracket runs to the end (a shell runs the lines before it all the same)."""
 
@@ -515,7 +511,7 @@ class Lex:
                 if nxt == '(':   # <(..) >(..)
                     j = self.close(i + 1, '(', ')')
                     self.subs.append(t[i + 2:j])
-                    self.piece('H', SUB_MARK, False)
+                    self.piece('H', '', False)
                     i = j + 1
                     continue
                 if self.word is not None and all(p[0] == 'L' and not p[2] and p[1].isdigit() for p in self.word):
@@ -592,7 +588,7 @@ class Lex:
         if c == '(':   # $(..) and $((..))
             j = self.close(i + 1, '(', ')')
             self.subs.append(t[i + 2:j])
-            self.piece('H', SUB_MARK, q)
+            self.piece('H', '', q)
             return j + 1
         if c == '{':
             j = self.close(i + 1, '{', '}')
@@ -605,9 +601,8 @@ class Lex:
                 m = NAME.match(body)
                 if m and re.match(r':?=', body[m.end():]):
                     self.taint.add(m.group())
-                inner = Lex(body).subs
-                self.subs += inner
-                self.piece('H', SUB_MARK if inner else '', q)
+                self.subs += Lex(body).subs
+                self.piece('H', '', q)
             return j + 1
         m = NAME.match(t, i + 1)
         if m:
@@ -635,7 +630,7 @@ class Lex:
         while j < self.n and t[j] != '`':
             j += 2 if t[j] == '\\' else 1
         self.subs.append(re.sub(r'\\([`$\\])', r'\1', t[i + 1:j]))
-        self.piece('H', SUB_MARK, q)
+        self.piece('H', '', q)
         return j + 1
 
     def close(self, i, opener, closer):
@@ -1607,8 +1602,9 @@ def api_reason(args, ctx, top=False):
             return reason('a GraphQL call with a body the guard cannot read (a pipe, a file that is not there yet, '
                           'a file named by a variable): it may delete branch protection or a ruleset',
                           'Write the query to a file in a command before this one and name the file in full.')
+    # a call the guard cannot read fully: its path must be certain (`gh api $(cat f) 1`: the 1 is no path shown)
     if top and HIDDEN_PATH_RULE and write and (eff not in READS or any(WILD in a for a in args)) \
-            and not any(visible_path(a) for a in pos):
+            and (not any(visible_path(a) for a in pos) if exact else certain_path(args) is None):
         return reason(f'{how} `gh api` to a path that is hidden altogether (a variable or command output), so the '
                       'guard cannot tell it from the Actions settings', UNREADABLE)
     return None
@@ -2147,7 +2143,7 @@ def file_reason(path, ctx, force_shell=False):
     # One answer per file and setting: a script that calls its helpers fifty times is read once, not fifty times.
     memo = ctx.setdefault('memo', {})
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
-           bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())))
+           bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')))
     if key not in memo:
         memo[key] = None   # a script that runs itself: the run that is being read already answers for it
         memo[key] = deep_reason(path, ctx) if ctx['depth'] >= MAX_DEPTH else file_reason_now(path, ctx, force_shell)
@@ -4773,83 +4769,197 @@ def pipe_span(runs, k):
     return list(range(k + 1, j + 1))
 
 
-PRINTF_SPEC = re.compile(r"%(?:%|([-+ #0']*)(\*|\d*)(?:\.(\*|\d*))?([a-zA-Z]))")
+# ---------- words made at run time (#1131)
+# The guard reads words. A word put together while the command runs (printf, echo -n, +=, a ${..} edit, an array,
+# command output) is not in the text, and no list of spellings catches every way to make one. So the guard does not
+# try to render them: where a made word can choose gh's command, or be run as shell text, the command is refused
+# (fail closed), and the message gives the form that passes. A mention of a guarded word anywhere (an echo, a #
+# comment) switches nothing off: what is checked is where words come from, not what the text spells.
+GH_CUE = re.compile(r'(?<![\w.-])gh(?![\w-])|api\.github|/api/v3|graphql', re.I)
+PLUS_SET = re.compile(r'[A-Za-z_]\w*(?:\[[^\]]*\])?\+=')
+PARAM_EDIT = re.compile(r'\$\{(?![A-Za-z_]\w*\}|\d\})')   # ${X#..} ${X/a/b} ${X:-y} ${!X} ${a[@]} ${#X}; not ${X}
+ARRAY_SET = re.compile(r'(?<![\w$])[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=\(')
+FIND_RUNS = ('-exec', '-execdir', '-ok', '-okdir')
+STRING_RUNNERS = {'watch', 'script', 'flock'}   # wrappers that run their command word as shell text
+# the flags whose value is an interpreter's inline code (perl and ruby also glued: -ne, -lane)
+CODE_FLAGS = {'python': ('-c',), 'pypy': ('-c',), 'node': ('-e', '--eval', '-p', '--print'),
+              'bun': ('-e', '--eval', '-p', '--print'), 'perl': ('-e', '-E'), 'ruby': ('-e',), 'php': ('-r',),
+              'lua': ('-e',), 'pwsh': ('-c', '-Command'), 'osascript': ('-e',)}
+WORDS_HINT = ('Split the call: run what makes the words (printf, $(..), a variable) as a Bash call of its own, look '
+              'at what it prints, and write the gh command with literal words: `gh workflow list`, `gh pr view 12`, '
+              'not `gh $SUB ..`, `gh "$@"`, `gh $(..) ..`, or gh behind a function, an alias or `xargs`. Command '
+              'output after the subcommand is fine: `gh pr view "$(git branch --show-current)"`.')
+RUN_HINT = ('Split the call: write the commands out as plain Bash, with gh and its subcommand as literal words, '
+            'instead of running text made at run time (eval, `bash -c "$X"`, `| bash`, `source <(..)`, a command '
+            'word from a variable). To run text you made, print it in one Bash call and run it as written in the '
+            'next.')
 
 
-def printf_output(args):
-    """What `printf ARGS` prints, near enough to read for guarded words (#1131): every %s %b %q %c %d .. takes the
-    next argument, a precision cuts it (`%.0s` prints nothing), the format is used again while arguments are left.
-    Hidden text counts as nothing; escapes stay as written (canon() decodes them)."""
-    args = [a.replace(HID, '').replace(WILD, '') for a in args]
-    if args[:1] == ['-v']:
-        args = args[2:]
-    if args[:1] == ['--']:
-        args = args[1:]
-    if not args:
-        return ''
-    fmt, rest, out = args[0], args[1:], []
-    for _ in range(64):
-        took = 0
-
-        def take():
-            nonlocal took
-            took += 1
-            return rest[took - 1] if took <= len(rest) else ''
-
-        def one(m):
-            if m.group(0) == '%%':
-                return '%'
-            if m.group(2) == '*':
-                take()
-            prec = take() if m.group(3) == '*' else m.group(3)
-            arg = take()
-            conv = m.group(4)
-            if conv == 'c':
-                return arg[:1]
-            if conv in 'sbq' and prec is not None:
-                return arg[:int(prec)] if prec.isdigit() else ''
-            return arg
-        out.append(PRINTF_SPEC.sub(one, fmt))
-        rest = rest[took:]
-        if not took or not rest:
-            break
-    return ''.join(out)
+def unwritten(args):
+    """The first word, up to gh's subcommand, that the text does not write out, or None: a hidden word where the
+    subcommand may stand, a hidden flag, or an unquoted hidden flag value (it may split into more words). A quoted
+    hidden value of -R/--repo (`gh -R "$(..)" pr list`) is one word, so it cannot be the subcommand."""
+    cands = sub_candidates(args)
+    for k in range(cands[-1] + 1 if cands else 0):
+        a = args[k]
+        if hidden(a) if k in cands else WILD in a or (a.startswith('-') and hidden(a.partition('=')[0])):
+            return a
+    return None
 
 
-def guarded_labels(text):
-    return {label for label, rx in TOKENS for s in [canon(text)] if s and rx.search(s)}
+def xargs_replace(flags):
+    """The text that xargs -I R / -iR / --replace[=R] swaps for each line it reads, or None."""
+    rep = None
+    for k, t in enumerate(flags):
+        if t == '-I' and k + 1 < len(flags):
+            rep = flags[k + 1]
+        elif t.startswith(('-I', '-i')):
+            rep = t[2:] or '{}'
+        elif t == '--replace' or t.startswith('--replace='):
+            rep = t.partition('=')[2] or '{}'
+    return rep
 
 
-def built_reason(runs, env, plain, ctx):
-    """#1131: words a command puts together at run time. `printf` that prints a guarded word the text itself never
-    writes (`gh $(printf 'workflow dis%sable' '') 1`, `eval "$(printf ..)"`, `printf .. | bash`), each printf alone
-    or all of them in a row; and `gh` whose subcommand comes from command output ($(..), `..`, <(..), or a
-    variable set from one), which the guard cannot read: refused whatever the output is."""
-    outs = []
-    for _, variants in runs:
-        toks = variants[0]
-        h = head(toks)[0] if toks else None
-        if h is not None and os.path.basename(toks[h]) == 'printf':
-            outs.append(printf_output(toks[h + 1:]))
-    if outs:
-        new = set().union(*(guarded_labels(o) for o in outs + [' '.join(outs)])) - guarded_labels(plain)
-        if new:
-            return reason(f'a command that builds {sorted(new)[0]} with `printf` at run time (the words are not in '
-                          'the text), so the guard cannot prove it is harmless', 'Write the words out in the command.')
-    closed = dict(env, open=False)
-
-    def built(w):
-        return any((k == 'H' and t == SUB_MARK) or
-                   (k == 'V' and t in env['set'] and any(hidden(x) for x in var_texts(t, closed))) for k, t, _ in w)
-    for cmd, _ in runs:
-        words = cmd['words']
-        wt = [''.join(t if k == 'L' else HID for k, t, _ in w) for w in words]
-        h = head(wt)[0]
-        if h is None or not is_gh(wt[h], ctx):
+def gh_words_reason(toks, ctx):
+    """gh whose command (the subcommand, or a flag before it) the text does not write out: from command output, a
+    variable, "$@", an array, a ${..}, or the words xargs adds. The guard cannot read which gh command runs."""
+    h, _ = head(toks)
+    if h is None:
+        return None
+    data = os.path.basename(toks[h]) in DATA - {'find'} and not is_gh(toks[h], ctx)   # echo gh $X: no gh runs
+    for i, t in enumerate(toks):
+        if not is_gh(t, ctx) or (i != h and data):
             continue
-        if any(built(words[h + 1 + i]) for i in sub_candidates(wt[h + 1:])):
-            return reason('`gh` with a subcommand made at run time from command output ($(..), `..`, or a variable '
-                          'set from one): the guard cannot read which gh command it runs', UNREADABLE)
+        args = list(toks[i + 1:])
+        x = next((k for k in range(i - 1, -1, -1) if os.path.basename(toks[k]) == 'xargs'), None)
+        if x is not None:   # xargs adds the words it reads: at the end, or where -I's text stands
+            rep = xargs_replace(toks[x + 1:i])
+            args = [HID if rep and rep in a else a for a in args] + [WILD]
+        if unwritten(args) is not None:
+            return reason('`gh` whose subcommand (or a flag before it) is not written out in the command: it comes '
+                          'from command output, a variable, "$@", an array, a ${..} or `xargs`, so the guard cannot '
+                          'read which gh command runs', WORDS_HINT)
+    return None
+
+
+def echo_builds(args):
+    """Whether echo joins or decodes words (-n, -e, a backslash): `echo "$X"` only passes X on, as X was made."""
+    return any(re.fullmatch(r'-[neE]+', a) or '\\' in a for a in args)
+
+
+def sets_args(args):
+    """Whether `set ARGS` sets the positional parameters (set -- a b, set a b), not only options."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a in ('--', '-') or not a.startswith(('-', '+')):
+            return True
+        k += 2 if a in ('-o', '+o') else 1
+    return False
+
+
+def text_builds(runs, env, text):
+    """What in a text puts words together at run time (for the message), or None: printf, echo -n/-e (or echo of a
+    backslash), +=, an array, a ${..} that is more than a name, `set -- ..`, IFS."""
+    for _, variants in runs:
+        for toks in (t for t in variants if t):
+            h, _ = head(toks)
+            if any(PLUS_SET.match(t) for t in (toks if h is None else toks[:h + 1])):
+                return '`+=`'
+            word, args = (os.path.basename(toks[h]), toks[h + 1:]) if h is not None else ('', [])
+            if word == 'printf':
+                return '`printf`'
+            if word == 'echo' and echo_builds(args):
+                return '`echo` with -n/-e or a backslash'
+            if word == 'set' and sets_args(args):
+                return '`set --`'
+    if 'IFS' in env['set']:
+        return 'IFS'
+    m = PARAM_EDIT.search(text)
+    if m:
+        return 'a ${..} that changes a value'
+    if ARRAY_SET.search(text):
+        return 'an array'
+    return None
+
+
+def made_run(toks, cmd, how, loose):
+    """What in one command runs text that the command text does not show, or None: eval of a hidden word, a shell's
+    -c text or script (also `source`) that is hidden, an interpreter's hidden code, hidden words of ssh/su/trap/
+    parallel, xargs into a shell, a shell or interpreter fed by a hidden <<< word or < <(..), a command word made at
+    run time (it may be gh, and its words may be anything)."""
+    h, via = head(toks)
+    word = os.path.basename(toks[h]) if h is not None else ''
+    if 'eval' in via and h is not None and any(hidden(t) for t in toks[h:]):
+        return '`eval` of text made at run time'
+    if 'xargs' in via and (via & {'shell', 'eval'} or INTERPRETERS.match(word)):
+        return '`xargs` into a shell or interpreter'
+    if stdin_runs(toks, how, loose) and any(op in ('<<<', '<') and any(p[0] != 'L' for p in w)
+                                            for op, w in cmd['redirs']):
+        return 'a shell or interpreter that reads a hidden `<<<` word or `< <(..)`'
+    if h is None:
+        return None
+    if 'shell' in via:
+        return '`bash -c`, `source` or a shell script made or named at run time' if hidden(toks[h]) else None
+    args = toks[h + 1:]
+    if INTERPRETERS.match(word):   # its code made at run time, or inline code (it may run its words) given made words
+        flags = next((v for k, v in CODE_FLAGS.items() if word.startswith(k)), ())
+        glued = word.startswith(('perl', 'ruby'))
+        inline = next((j + 1 for j, a in enumerate(args[:-1])
+                       if a in flags or glued and re.fullmatch(r'-[A-Za-z]*e', a)), None)
+        pos = positional(args, set())
+        code = args[inline] if inline is not None else None if '-m' in args else pos[0] if pos else None
+        if code is not None and hidden(code) or inline is not None and any(hidden(a) for a in args):
+            return f'`{word}` with code, or inline code with words, made at run time'
+        return None
+    if word in AWKS and any(AWK_RUNS.search(a) for a in args if not hidden(a)) and any(hidden(a) for a in args):
+        return f'`{word}` that runs commands, given words made at run time'
+    if word in TEXT_ARGS:
+        return f'`{word}` with words made at run time' if any(hidden(a) for a in args) else None
+    # a command word made at run time: it may be gh, and its words may be anything. Also one that a wrapper runs as
+    # shell text (watch, script -c, flock -c, env -S)
+    if hidden(toks[h]) and (WILD in toks[h] or any(hidden(args[c]) for c in sub_candidates(args)) or any(
+            os.path.basename(t) in STRING_RUNNERS or t.startswith(('-S', '--split-string')) for t in toks[:h])):
+        return 'a command word made at run time'
+    return None
+
+
+def built_reason(runs, env, text, ctx, hows, feeds_at, loose):
+    """#1131: words made at run time (see GH_CUE). Two rules, both fail closed:
+    - gh whose command words are not written out is refused (gh_words_reason): in the command and the shell texts
+      it runs; in a script file it runs, when the command hands that script hidden words or the script itself makes
+      words (a wrapper `gh "$@"` run with literal words passes there).
+    - text run as shell or code that the command does not show (eval, bash -c, | sh, source <(..), a command word
+      from a variable, a file it writes from made text and runs) is refused when the command also makes words or
+      calls gh or the GitHub API (ctx['made_cue']; a shell text the command runs inherits it)."""
+    depth = ctx['depth']
+    builds = text_builds(runs, env, text)
+    if depth == 0 or builds or ctx.get('built_args'):
+        for _, variants in runs:
+            for toks in (t for t in variants if t):
+                r = gh_words_reason(toks, ctx)
+                if r:
+                    return r
+    cue = builds or (GH_CUE.search(re.sub(r'["\'\\]', '', text)) and 'gh or the GitHub API')
+    inherited = ctx.get('made_cue')
+    cue = cue or (inherited[1] if inherited and inherited[0] == depth else None)
+    ctx['made_cue'] = (depth, cue) if cue else None
+    if not cue:
+        return None
+    what = 'a pipe into a shell or a program that runs its input' if any(feeds_at) else None
+    for k, (cmd, variants) in enumerate(runs):
+        for toks in (t for t in variants if t):
+            h, _ = head(toks)
+            starts = [0] + [i for i in range(1, len(toks)) if toks[i - 1] in FIND_RUNS]   # find -exec sh -c "$X"
+            what = what or next(filter(None, (made_run(toks[i:], cmd, hows[k], loose) for i in starts)), None)
+            if hows[k] and not what and (h is None or os.path.basename(toks[h]) == 'printf' or
+                                         (os.path.basename(toks[h]) == 'echo' and echo_builds(toks[h + 1:])) or
+                                         any(hidden(t) for t in toks[h + 1:]) or
+                                         (k and runs[k - 1][0].get('pipe'))):
+                what = 'a file the command writes from text made at run time, and runs'
+        if what:
+            return reason(f'a command that runs text made at run time ({what}), and that also makes words '
+                          f'({cue}): the guard cannot read what runs', RUN_HINT)
     return None
 
 
@@ -4924,9 +5034,6 @@ def decide_text(text, ctx, scan_raw=True):
             gh_set += [a for a in text_aliases(toks, stdin_of(cmd, env, c), c) if a not in gh_set]
     c['gh_set'] = gh_set
     c['ghs'] = set(ctx.get('ghs', ())).union(*(gh_names(toks) for _, variants in runs for toks in variants if toks))
-    r = built_reason(runs, env, plain, c)
-    if r:
-        return r
     c['agents'] = dict(ctx.get('agents', {}))
     for _, variants in runs:
         for toks in (t for t in variants if t):
@@ -4999,6 +5106,9 @@ def decide_text(text, ctx, scan_raw=True):
     # { python3 -; } < f, ( bash ) < f, exec < f; python3 -: a part that starts no command hands its stdin to the
     # group before it, or (exec) to the rest of the text: read as fed to any interpreter of the text
     group_code = any(INTERPRETERS.match(os.path.basename(t[h])) for t in firsts for h in [head(t)[0]] if h is not None)
+    r = built_reason(runs, env, text, c, hows, feeds_at, loose)
+    if r:
+        return r
     for k, (how, (cmd, variants)) in enumerate(zip(hows, runs)):
         fed = list(cmd['docs']) + fed_texts(cmd, env, c)   # heredocs, <<< words, < files
         h0, via0 = head(variants[0]) if variants[0] else (None, set())
@@ -5028,7 +5138,10 @@ def decide_text(text, ctx, scan_raw=True):
                     return r
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
-                  feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds)
+                  feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
+                  built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks
+                                                        for h in [head(toks)[0]] if h is not None
+                                                        for t in toks[h + 1:]))   # the words a script it runs gets
         for toks in variants:
             r = toks and segment_reason(toks, cc, loose)
             if r:

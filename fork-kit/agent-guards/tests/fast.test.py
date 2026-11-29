@@ -443,6 +443,29 @@ sys.exit(fast.main(''')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn(repr(data.decode()).encode(), r.stdout)
 
+    def test_a_stdin_select_cannot_wait_on_goes_to_the_hook_whole(self):
+        """#1143 fix round: where select() cannot wait on fd 0, the fast path read under the alarm, so the same race
+        was back there (an alarm right after a read lost its bytes). It now reads nothing more and hands the hook
+        all of stdin, which the hook reads on its own clock."""
+        runner = fx.FAST_RUNNER.replace('sys.exit(fast.main(', '''def no_select(*a):
+    raise OSError('select() cannot wait on this fd')
+fast.select.select = no_select
+real = fast.os.read
+def read(fd, n):
+    b = real(fd, n)
+    if fd == 0 and b:
+        fast._late()   # what the alarm does when it fires right here
+    return b
+fast.os.read = read
+sys.exit(fast.main(''')
+        hook = self.stand_in('actions-disable-guard')
+        for data in (event('pnpm test'), event('pnpm test ' + 'x' * 200000)):
+            with self.subTest(len(data)):
+                argv = [sys.executable, '-I', '-B', '-c', runner, fx.LIB, fx.NO_MACHINE, str(os.geteuid()), hook]
+                r = subprocess.run(argv, input=data, capture_output=True, env=self.env, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(repr(data.decode()).encode(), r.stdout)
+
     def installed(self, name):
         """The installed layout: versions/<sha>/bin/<hook> with the installer's .pyc (crafted: its code prints
         FROM-PYC, so which one ran shows), and the bin folder of links the settings entry names (`"$g"`)."""

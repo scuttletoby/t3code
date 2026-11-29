@@ -160,23 +160,19 @@ def read_stdin(chunks, deadline):
     time.monotonic() `deadline`. It waits with select() and reads only a stdin that is ready, so os.read never
     blocks and no alarm is armed: Late comes only while nothing is read. (An alarm that fires just after os.read
     returns, before its bytes are in `chunks`, loses them, and the hook would read the event without them; #1143.)
-    Where select() cannot wait on fd 0 (no such fd kind for it), the read is the plain one under the alarm."""
+    Where select() cannot wait on fd 0 (no such fd kind for it) nothing more is read here: Late, so the hook reads
+    the rest itself on its own clock. A plain read under the alarm there would bring the same race back."""
     while True:
         left = deadline - time.monotonic()
         if left <= 0:
             raise Late()
         try:
             ready = select.select([0], [], [], left)[0]
-        except (OSError, ValueError):   # select() cannot wait on this fd 0: the plain read, under the alarm
-            alarm(left)
-            try:
-                b = os.read(0, 1 << 16)
-            finally:
-                alarm(0)
-        else:
-            if not ready:
-                raise Late()
-            b = os.read(0, 1 << 16)
+        except (OSError, ValueError):   # select() cannot wait on this fd 0: the hook reads it (no fast pass)
+            raise Late() from None
+        if not ready:
+            raise Late()
+        b = os.read(0, 1 << 16)
         if not b:
             return b''.join(chunks)
         chunks.append(b)
