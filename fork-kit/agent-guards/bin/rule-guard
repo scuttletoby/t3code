@@ -28,17 +28,23 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             GET, or fields with no method; an explicit GET sends its fields as the query and reads, or with none of
             those the repo gh picks from the clone's remotes: `gh-resolved`, else upstream, github, origin, as gh
             does), a `git push` whose remote's push URL is one (the remote named, or the branch's / pushDefault /
-            origin; with `git -C "$VAR"` or after `cd "$VAR"` the folder is unknown: the remotes of the folder it
-            sees, and a remote named upstream that it cannot see there counts as upstream), and curl or wget sending
-            to `api.github.com/repos/OWNER/REPO` (curl's one-letter flags also grouped: `-sd`, `-sSXPOST`).
+            origin; `--git-dir`/GIT_DIR it can see is where the remotes are read; with `git -C "$VAR"`, `--git-dir`,
+            `--work-tree`, GIT_DIR or GIT_WORK_TREE to a variable, or after `cd "$VAR"`, the folder is unknown: the
+            remotes of the folder it sees, and a remote named upstream that it cannot see there counts as upstream),
+            and curl or wget sending to `api.github.com/repos/OWNER/REPO` (curl's one-letter flags also grouped:
+            `-sd`, `-sSXPOST`). A gh write that names no repo after `cd "$VAR"` from a folder that is no clone is
+            refused: the repo gh picks there cannot be told.
   heavy     a whole-repo run (ruleGuard.heavyCommands: knip, `pnpm knip`, `vp test`, `vp run -r test`, `vp check`,
             ...; through the same runners as t3Cli; flags and their values may stand between a row's words: `vp run
             -r --cache --concurrency-limit 4 typecheck`) with nothing that narrows it: an argument after the row's
-            words that is no flag (a test file, a filter) or one of the row's scopedBy flags anywhere (`knip
-            --workspace apps/web`, `vp run -r --filter x test`) passes. A package script (`vp run NAME`, `pnpm [run]
-            NAME`, `npm run NAME`, `npm test`, `bun run NAME`, `yarn [run] NAME`; not with --filter or -r) is judged
-            as the command it runs, from the nearest package.json of its folder: the repo's root `vp run test`, `vp
-            run typecheck` and `vp run tc` are `vp run -r ..` runs. Not judged in text that runs on another machine.
+            words that is no flag (a test file, a filter; the value of a flag like `--reporter verbose` is none) or
+            one of the row's scopedBy flags anywhere (`knip --workspace apps/web`, `vp run -r --filter x test`)
+            passes, and so does `--help`/`-h`. A package script (`vp run NAME`, `pnpm [run] NAME`, `npm run NAME`,
+            `npm test`, `bun run NAME`, `yarn [run] NAME`, the runner's flags before the name skipped: `pnpm -s test`,
+            `vp run --concurrency-limit 4 test`; not with --filter, -r, npm's -w or a folder flag) is judged as the
+            command it runs, from the nearest package.json of its folder (with vp's or pnpm's -w, or after `cd
+            "$VAR"`, the workspace root's): the repo's root `vp run test`, `vp run typecheck` and `vp run tc` are `vp
+            run -r ..` runs. Not judged in text that runs on another machine.
   heredoc   an unquoted heredoc (`<<EOF`, not `<<'EOF'`) whose text holds a backtick that is not escaped: the shell
             runs what is between backticks as a command and writes its output instead (a brief's code spans).
             `$(..)` in it passes (that is asked for on purpose).
@@ -55,13 +61,16 @@ marker itself, which is what ciSkip reads).
 
 Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file, a
 heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they are no shell
-text), a remote's URL rewritten by `insteadOf`, a heavy command's flag with its value as the next word after the
-row's words (`vp test --reporter dot` reads `dot` as a filter and passes), a message given by `-C|-c COMMIT`, a
-`gh api graphql` mutation (it names a node id, not a repo), a message file written by another program (cp, a
+text), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as the
+next word after the row's words (`vp test --shard 1/4` reads `1/4` as a filter and passes), a message given by `-C|-c
+COMMIT`, a `gh api graphql` mutation (it names a node id, not a repo), a message file written by another program (cp, a
 script) or a `cat` of a file into the message across a pipe of more than one step, xargs reading its command from
 stdin, a shell function or alias of the agent's shell, a package script run through `pnpm -C DIR`, `--prefix`, turbo
-or nx, `pnpm -r test`-style recursion of other runners than vp, and with an unknown folder (`git -C "$VAR"`), a remote
-other than "upstream" that points upstream only in that folder.
+or nx, `pnpm -r test`-style recursion of other runners than vp, GIT_DIR set by `export` in an earlier command, and
+with an unknown folder (`git -C "$VAR"`, `cd "$VAR"`): a remote other than "upstream" that points upstream only in
+that folder, a gh write naming no repo whose clone the guard sees but that folder's remotes differ (worktrees of one
+clone share them), and a package script from a folder with no package.json above (nothing to look up; with one, the
+workspace root's script is judged, so `cd "$PKG" && vp run test` from the root is refused: the safe side).
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
@@ -164,7 +173,17 @@ NPM_TEST = {'test', 't', 'tst'}
 PM_OWN = set('''add audit bin cache ci config create dedupe deploy dlx env exec fetch help i import info init install
     install-test it licenses link list ls outdated pack patch plugin prune publish rebuild remove rm root run run-script
     self-update set setup store unlink up update upgrade upgrade-interactive view why workspace workspaces'''.split())
-SCRIPT_WIDE = {'-r', '--recursive', '--filter', '-F', '-w', '--workspace', '--workspaces', '-ws', '--if-present'}
+# runner flags before a script's name: those that run it in other packages or another folder (no lookup), those that
+# run the workspace root's script, and those whose value is the next word
+SCRIPT_WIDE = {'-r', '--recursive', '--filter', '-F', '-w', '--workspace', '--workspaces', '-ws', '-C', '--dir',
+               '--prefix', '--cwd'}
+SCRIPT_ROOT = {'vp': {'-w', '--workspace-root'}, 'pnpm': {'-w', '--workspace-root'}}
+SCRIPT_VALUES = {'--concurrency-limit', '--log', '--loglevel', '--reporter', '--workspace-concurrency'}
+# a heavy command's flags whose value is the next word (it narrows nothing), and the flags that only ask for help
+HEAVY_VALUES = {'--reporter', '--outputFile', '--config', '-c', '--pool', '--environment', '--mode', '--maxWorkers',
+                '--minWorkers', '--testTimeout', '--hookTimeout', '--retry', '--bail', '--concurrency-limit', '--log',
+                '--tsConfig', '--max-issues'}
+HELP = {'--help', '-h'}
 MAX_SCRIPT = 5
 WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file', '--method')
 GH_URL = re.compile(r'github\.com(?::\d+)?[:/]+(?:repos/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/?#]|$)', re.I)
@@ -553,27 +572,45 @@ class Reader:
 
 # ---------- the rules
 
-def git_args(words, cwd):
-    """(subcommand index, the folder git runs in, whether that folder is unknown, {alias: text} given by `-c`) of
-    `git ARGS` (words[0] is git), skipping git's own options. A `-C` to a folder it cannot know (a variable) keeps the
-    folder it sees: worktrees of one clone share its remotes."""
-    i, where, unknown, aliases = 1, cwd, False, {}
+GIT_PLACE = {'--git-dir': 'GIT_DIR', '--work-tree': 'GIT_WORK_TREE'}
+
+
+def git_args(words, cwd, assigns=()):
+    """(subcommand index, the folder git runs in, the folder its config is read from, whether that is unknown,
+    {alias: text} given by `-c`) of `git ARGS` (words[0] is git; assigns: the NAME=value words before the command),
+    skipping git's own options. A `-C`, `--git-dir`, `--work-tree`, GIT_DIR or GIT_WORK_TREE to a folder it cannot know
+    (a variable) keeps the folder it sees: worktrees of one clone share its remotes. A git dir it can see is where
+    the config is read."""
+    i, where, unknown, aliases, place = 1, cwd, False, {}, {}
+    for a in assigns:
+        key, _, value = a.partition('=')
+        if key in GIT_PLACE.values():
+            place[key] = value
     while i < len(words) and words[i].startswith('-'):
         w = words[i]
-        if w in GIT_VALUE:
+        name, eq, glued = w.partition('=')
+        if name in GIT_PLACE and eq:
+            place[GIT_PLACE[name]] = glued
+        elif w in GIT_VALUE:
             value = words[i + 1] if i + 1 < len(words) else ''
             if w == '-C':
                 if HID in value:
                     unknown = True
                 elif where is not None:
                     where = os.path.join(where, os.path.expanduser(value))
+            elif w in GIT_PLACE:
+                place[GIT_PLACE[w]] = value
             elif w == '-c' and value.lower().startswith('alias.') and '=' in value:
                 key, _, text = value.partition('=')
                 aliases[key[len('alias.'):].lower()] = text
             i += 2
             continue
         i += 1
-    return i, where, unknown, aliases
+    unknown = unknown or any(HID in v for v in place.values())
+    repo = where
+    if 'GIT_DIR' in place and HID not in place['GIT_DIR'] and where is not None:
+        repo = os.path.join(where, os.path.expanduser(place['GIT_DIR']))
+    return i, where, repo, unknown, aliases
 
 
 def read_file(path, where):
@@ -768,33 +805,70 @@ def _scoped(row, w):
 
 
 def narrowed(row, skipped, rest):
-    """Whether a scopedBy flag (anywhere) or an argument that is no flag (after the row's words) narrows the run."""
-    if any(_scoped(row, w) for w in skipped):
+    """Whether a scopedBy flag (anywhere) or an argument that is no flag (after the row's words; the value of a
+    HEAVY_VALUES flag is none) narrows the run, or a help flag (anywhere) runs nothing."""
+    if any(_scoped(row, w) or w in HELP for w in skipped):
         return True
-    for w in rest:
-        if not w.startswith('-') or HID in w or _scoped(row, w):
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        if not w.startswith('-') or HID in w or _scoped(row, w) or w in HELP:
             return True
+        i += 2 if w in HEAVY_VALUES else 1
     return False
 
 
 def script_of(words):
-    """(script name, its arguments) of a package script run (SCRIPT_RUN), or None; None too for a run that names
-    its packages (--filter, -r: the root's script is not the one run)."""
+    """(script name, its arguments, whether the workspace root's script is meant) of a package script run
+    (SCRIPT_RUN), or None; None too for a run in other packages or another folder (SCRIPT_WIDE: --filter, -r,
+    --prefix: the script found is not the one run). The runner's flags before the name are skipped, a SCRIPT_VALUES
+    flag with its value (`vp run --concurrency-limit 4 test`, `pnpm -s test`)."""
     name, args = base(words[0]), words[1:]
-    if not args:
+    if name not in SCRIPT_RUN:
         return None
-    if name == 'npm' and args[0] in NPM_TEST:
-        return 'test', args[1:]
-    if args[0] in SCRIPT_RUN.get(name, ()):
-        i = 1
-        while i < len(args) and args[i].startswith('-'):
-            if args[i].partition('=')[0] in SCRIPT_WIDE:
-                return None
-            i += 1
-        return (args[i], args[i + 1:]) if i < len(args) and HID not in args[i] else None
-    if name in ('pnpm', 'yarn') and not args[0].startswith('-') and args[0] not in PM_OWN and HID not in args[0]:
-        return args[0], args[1:]   # pnpm and yarn run a script named as their first word
-    return None
+    i, sub, root = 0, None, False
+    while i < len(args):
+        w = args[i]
+        if not w.startswith('-') or w == '-':
+            if sub is not None or w not in SCRIPT_RUN[name]:
+                break
+            sub, i = w, i + 1
+            continue
+        flag = w.partition('=')[0]
+        if flag in SCRIPT_ROOT.get(name, ()):
+            root = True
+        elif flag in SCRIPT_WIDE:
+            return None
+        i += 2 if flag in SCRIPT_VALUES and '=' not in w else 1
+    if i >= len(args) or HID in args[i]:
+        return None
+    if sub is None:
+        if name == 'npm' and args[i] in NPM_TEST:
+            return 'test', args[i + 1:], root
+        if name not in ('pnpm', 'yarn') or args[i] in PM_OWN:
+            return None   # pnpm and yarn run a script named as their first word
+    return args[i], args[i + 1:], root
+
+
+def workspace_root(cwd):
+    """The nearest folder from cwd up that is a workspace root (pnpm-workspace.yaml, or a package.json with
+    "workspaces"), or cwd when there is none."""
+    d = cwd
+    while d and os.path.isabs(d):
+        if os.path.isfile(os.path.join(d, 'pnpm-workspace.yaml')):
+            return d
+        try:
+            with open(os.path.join(d, 'package.json'), encoding='utf-8') as f:
+                data = json.loads(f.read(MAX_FILE))
+            if isinstance(data, dict) and 'workspaces' in data:
+                return d
+        except (OSError, ValueError):
+            pass
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    return cwd
 
 
 def package_scripts(cwd):
@@ -817,17 +891,18 @@ def package_scripts(cwd):
     return None, None
 
 
-def heavy(words, cwd, depth=0):
+def heavy(words, cwd, depth=0, unknown=False):
     """(what, the row's why) when `words` (from the command word on) are a whole-repo run, also through a package
-    script, else None."""
+    script, else None. `unknown`: it runs in a folder the guard cannot know (after `cd "$VAR"`): a script is looked
+    up at the workspace root of the folder it sees, as with `-w`."""
     row, skipped, rest = heavy_row(words)
     if row:
         return None if narrowed(row, skipped, rest) else (' '.join(words), row.get('why') or 'a whole-repo run')
     sc = script_of(words)
     if not sc or not cwd or depth >= MAX_SCRIPT:
         return None
-    name, extra = sc
-    scripts, path = package_scripts(cwd)
+    name, extra, root = sc
+    scripts, path = package_scripts(workspace_root(cwd) if root or unknown else cwd)
     text = (scripts or {}).get(name)
     if not isinstance(text, str):
         return None
@@ -837,9 +912,11 @@ def heavy(words, cwd, depth=0):
         ws, k = command_at(c.words)
         if k < len(ws):
             p, runner = program(ws, k)
-            hit = heavy(ws[p:] if runner else ws[k:], c.cwd, depth + 1)
+            hit = heavy(ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown)
             if hit:
-                return (' '.join(words), f'the "{name}" script of {path} (`{text}`): {hit[1]}')
+                where = (' (it runs in a folder this guard cannot know, so the workspace root\'s script is judged)'
+                         if unknown and not root else '')
+                return (' '.join(words), f'the "{name}" script of {path} (`{text}`){where}: {hit[1]}')
     return None
 
 
@@ -929,7 +1006,21 @@ def gh_default(where):
     return None
 
 
-def gh_upstream(words, k, env_repo, where):
+UNSEEN_GH = 'the repository gh picks in a folder this guard cannot see (from a folder that is no clone, none named)'
+
+
+def gh_picked(env_repo, where, unknown):
+    """The upstream repo gh writes when the command names none: GH_REPO, else the repo gh picks from the clone at
+    `where`. In a folder it cannot know (`cd "$VAR"`) with no clone to go on, that repo cannot be told: refused."""
+    if env_repo:
+        return upstream(repo_of(env_repo))
+    repo = gh_default(where)
+    if repo is None and unknown:
+        return UNSEEN_GH
+    return upstream(repo)
+
+
+def gh_upstream(words, k, env_repo, where, unknown=False):
     """The upstream repo a `gh ...` command (words[k] is gh) writes, or None."""
     args = words[k + 1:]
     if not args or args[0] in GH_READ_GROUPS:
@@ -970,7 +1061,7 @@ def gh_upstream(words, k, env_repo, where):
             if m and '{' not in m.group(0):
                 return upstream(f'{m.group(1)}/{m.group(2)}')
             if '{owner}' in endpoint or '{repo}' in endpoint:
-                return upstream(repo_of(env_repo) if env_repo else gh_default(where))
+                return gh_picked(env_repo, where, unknown)
         return None
     if sub in GH_READ and (group, sub) != ('label', 'clone'):   # label clone writes into the repo named by -R
         return None
@@ -990,7 +1081,7 @@ def gh_upstream(words, k, env_repo, where):
             if hit:
                 return hit
         return None
-    return upstream(repo_of(env_repo) if env_repo else gh_default(where))
+    return gh_picked(env_repo, where, unknown)
 
 
 def push_upstream(words, where, unknown=False):
@@ -1074,6 +1165,11 @@ def net_upstream(name, args):
 
 
 def fix_upstream(repo):
+    if repo == UNSEEN_GH:
+        return (f'Refused by {NAME}: this gh command names no repository and runs in a folder this guard cannot see '
+                '(`cd "$VAR"` from a folder that is no clone), so it cannot tell whether gh picks an upstream '
+                'repository (ruleGuard.upstreamRepos) from that folder\'s remotes. Name the repo: `-R OWNER/FORK` '
+                '(or GH_REPO=OWNER/FORK).')
     return (f'Refused by {NAME}: this command writes to {repo}, an upstream repository (ruleGuard.upstreamRepos). '
             'Work goes to the fork only: name the fork with `-R OWNER/FORK` (gh picks the clone\'s "upstream" remote '
             'when none is named; `gh repo set-default OWNER/FORK` fixes that for the clone), and push to the fork\'s '
@@ -1122,11 +1218,11 @@ def message_reason(texts):
 
 
 def git_reasons(cmd, ws, raws, k, ctx, depth):
-    s, where, unknown, aliases = git_args(ws[k:], cmd.cwd)
+    s, where, repo, unknown, aliases = git_args(ws[k:], cmd.cwd, [w for w in ws[:k] if ASSIGN.match(w)])
     unknown, s = unknown or cmd.unknown, s + k
     sub = ws[s] if s < len(ws) else ''
     if sub and sub not in GIT_KNOWN and HID not in sub and depth < MAX_ALIAS:
-        text = ctx.run(git_alias, sub, aliases, where)
+        text = ctx.run(git_alias, sub, aliases, repo)
         if text and text.startswith('!'):   # a shell alias: its text with the arguments
             r = Reader(where, cmd.remote, unknown)
             r.read(text[1:] + ''.join(' ' + shlex.quote(w) for w in ws[s + 1:]))
@@ -1143,7 +1239,7 @@ def git_reasons(cmd, ws, raws, k, ctx, depth):
         if why:
             return why
     if sub == 'push' and 'upstream' not in OFF and SETTINGS['upstreamRepos']:
-        hit = ctx.run(push_upstream, ws[s + 1:], where, unknown)
+        hit = ctx.run(push_upstream, ws[s + 1:], repo, unknown)
         if hit:
             return fix_upstream(hit)
     return None
@@ -1166,7 +1262,7 @@ def reasons(cmd, ctx, depth=0):
         if 'upstream' not in OFF and SETTINGS['upstreamRepos']:
             env_repo = next((w.partition('=')[2] for w in ws[:k] if w.startswith('GH_REPO=')),
                             os.environ.get('GH_REPO'))
-            hit = ctx.run(gh_upstream, ws, k, env_repo, cmd.cwd)
+            hit = ctx.run(gh_upstream, ws, k, env_repo, cmd.cwd, cmd.unknown)
             if hit:
                 return fix_upstream(hit)
         return None
@@ -1190,7 +1286,7 @@ def reasons(cmd, ctx, depth=0):
                        'refused: use the T3 tools of the session instead, or ask the owner.')
                     + ' `--version` and `--help` alone pass.')
     if 'heavy' not in OFF:
-        hit = ctx.run(heavy, ws[p:] if runner else ws[k:], cmd.cwd)
+        hit = ctx.run(heavy, ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
         if hit:
             return (f'Refused by {NAME}: `{hit[0]}` is {hit[1]} on this machine. One '
                     'local whole-repo knip run used 3.4 GB for 14 minutes and filled a machine shared by other '

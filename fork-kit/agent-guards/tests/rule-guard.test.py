@@ -108,6 +108,10 @@ REFUSED = [
     ('heavy', 'vp run -r --cache --concurrency-limit 4 typecheck'),   # flags between the row's words
     ('heavy', 'vp run --cache -r test'),
     ('heavy', 'vp test --reporter dot run'),
+    ('heavy', 'vp test --reporter verbose'),                         # a flag's value is no filter
+    ('heavy', 'vp run -r test --reporter verbose'),
+    ('heavy', 'vp test run --config vitest.config.ts --reporter dot'),
+    ('heavy', 'knip --reporter json'),
     ('heredoc', 'cat > /tmp/brief.md <<EOF\nRun `vp test run <file>` first.\nEOF'),
     ('heredoc', 'cat > /tmp/brief.md <<-EOF\n\tRun `ls`.\n\tEOF'),
     ('heredoc', 'tee /tmp/b.md >/dev/null <<END\nthe `x` word\nEND'),
@@ -177,6 +181,14 @@ PASSED = [
     'vp run --filter @t3tools/web -r typecheck',
     'vp test src/x.test.ts run',
     'vp run typecheck',                                     # /tmp holds no package.json: no script to look up
+    'vp test --help',                                       # help runs nothing
+    'vp check --help',
+    'vp test -h',
+    'knip --help',
+    'vp run -r test --help',
+    'vp test --reporter verbose src/x.test.ts',
+    'vp test --coverage src/x.test.ts',                     # a flag with no value: the file after it narrows
+    'vp check --fix apps/web/src/x.ts',
 ]
 
 
@@ -371,6 +383,40 @@ class Configured(unittest.TestCase):
         self.assertIn('git stash', why)
         self.assertIsNone(self.g.git_config('/tmp/x\x00y'))   # never raises
 
+    def test_a_git_dir_or_work_tree_it_cannot_see_is_an_unknown_folder(self):
+        """`--git-dir`, `--work-tree`, GIT_DIR and GIT_WORK_TREE to a variable are a folder it cannot see, as `git -C
+        "$VAR"` is; one it can see is where the remotes are read."""
+        for cmd in ('git --git-dir="$G" push upstream HEAD', 'git --git-dir "$G" push upstream HEAD',
+                    'git --work-tree="$G" push upstream HEAD', 'git --work-tree "$G" push upstream HEAD',
+                    'GIT_DIR="$G" git push upstream HEAD', 'GIT_WORK_TREE="$G" git push upstream HEAD',
+                    'env GIT_DIR="$G/.git" git push upstream HEAD'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.tmp), cmd)
+        for cmd in ('git --git-dir="$G" push origin HEAD', 'GIT_DIR="$G" git push origin HEAD'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.tmp), cmd)
+        self.assertTrue(self.up(f'git --git-dir={self.both}/.git push', self.tmp))   # its branch's remote is upstream
+        self.assertTrue(self.up('GIT_DIR=both/.git git push', self.tmp))
+        self.assertFalse(self.up(f'git --git-dir={self.alone}/.git push', self.both))
+        self.assertFalse(self.up(f'GIT_DIR={self.alone}/.git git push', self.both))
+
+    def test_gh_in_a_folder_it_cannot_see_with_no_clone_to_go_on_is_refused(self):
+        """`cd "$WT" && gh pr create ..` from a folder that is no clone: gh picks a repo from $WT's remotes, which the
+        guard cannot read. Naming the repo passes; in a clone it can see, that clone's remotes are used (worktrees of
+        one clone share them)."""
+        for cwd in (self.tmp, None):
+            for cmd in ('cd "$WT" && gh pr create -t x -b y', 'cd "$WT" && gh issue comment 5 -b x',
+                        'cd "$WT" && gh api repos/{owner}/{repo}/issues -f title=x', 'pushd "$WT" && gh pr merge 3'):
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    self.assertTrue(self.up(cmd, cwd), cmd)
+        for cmd, cwd in ((f'cd "$WT" && gh pr create -R {FORK} -t x -b y', self.tmp),
+                         (f'cd "$WT" && GH_REPO={FORK} gh pr create -t x -b y', self.tmp),
+                         ('cd "$WT" && gh pr view 5', self.tmp), ('cd "$WT" && gh pr create -t x -b y', self.alone),
+                         ('gh pr create -t x -b y', self.tmp)):   # a folder it sees that is no clone: gh stops itself
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        self.assertTrue(self.up('cd "$WT" && gh pr create -t x -b y', self.both))
+
     def test_an_error_judging_one_part_does_not_skip_the_others(self):
         with mock.patch.object(self.g, 'push_upstream', side_effect=RuntimeError('boom')):
             self.assertIn('git stash', self.g.decide('git push origin HEAD && git stash', self.both))
@@ -441,6 +487,8 @@ class Scripts(unittest.TestCase):
                                           'typecheck': 'effect-tsgo tsrs --noEmit'})):
             with open(os.path.join(where, 'package.json'), 'w') as f:
                 json.dump({'name': 'x', 'scripts': scripts}, f)
+        with open(os.path.join(cls.tmp, 'pnpm-workspace.yaml'), 'w') as f:
+            f.write('packages:\n  - packages/*\n')
 
     @classmethod
     def tearDownClass(cls):
@@ -465,6 +513,41 @@ class Scripts(unittest.TestCase):
                          ('cd packages/a && vp run tc', self.tmp), ('vp run tc', os.path.join(self.pkg, 'src'))):
             with self.subTest(cmd=cmd, cwd=cwd):
                 self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_runner_flags_before_the_script_name_do_not_hide_it(self):
+        for cmd in ('vp run --concurrency-limit 4 test', 'vp run --concurrency-limit=4 tc', 'vp run --if-present test',
+                    'vp run --log grouped typecheck', 'vp run -v test', 'pnpm -w test', 'pnpm -s test',
+                    'pnpm --silent test', 'pnpm -s run test', 'npm -s test', 'npm --silent test',
+                    'npm --silent run test', 'yarn -s tc'):
+            with self.subTest(cmd=cmd):
+                why = G.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('package.json', why)
+        # -w (--workspace-root) of vp and pnpm runs the workspace root's script, from any folder in it
+        for cmd in ('pnpm -w test', 'vp run -w tc', 'pnpm --workspace-root run typecheck'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(G.decide(cmd, self.pkg), cmd)
+        for cmd, cwd in (('vp run --concurrency-limit 4 test', self.pkg), ('pnpm -s test', self.pkg),
+                         ('pnpm -s install', self.tmp), ('npm -w packages/a test', self.tmp),
+                         ('npm --workspace=packages/a test', self.tmp), ('pnpm -C packages/a test', self.tmp),
+                         ('pnpm -F x test', self.tmp), ('vp run --concurrency-limit 4 fmt', self.tmp),
+                         ('vp run --help', self.tmp), ('pnpm -s', self.tmp)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_after_a_cd_it_cannot_follow_a_script_is_the_workspace_roots(self):
+        """`cd "$VAR"`: the folder is unknown, so the script is looked up at the root of the workspace it sees (refuse
+        the whole-suite scripts), not in the folder it saw last."""
+        for cmd, cwd in (('cd "$ROOT" && vp run test', self.pkg), ('cd "$X" && pnpm tc', self.pkg),
+                         ('pushd "$X" && npm test', os.path.join(self.pkg, 'src')),
+                         ('cd "$PKG" && vp run test', self.tmp)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertIsNotNone(G.decide(cmd, cwd), cmd)
+        with tempfile.TemporaryDirectory() as bare:   # no package.json above: nothing to look up
+            for cmd, cwd in (('cd "$PKG" && vp run fmt', self.pkg), ('cd "$WT" && vp run test', bare),
+                             ('cd "$PKG" && vp run test src/a.test.ts', self.tmp)):
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    self.assertIsNone(G.decide(cmd, cwd), cmd)
 
     def test_heavy_off_passes_scripts_too(self):
         machine = fx.machine_file(tempfile.mkdtemp(dir=self.tmp), {'ruleGuard': {'off': ['heavy']}})
