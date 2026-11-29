@@ -514,7 +514,7 @@ class Install(fx.FakeHost):
                 os.symlink(target, self.path('/var'))
                 readlink = os.readlink
                 cannot = mock.Mock(side_effect=PermissionError(13, 'Permission denied'))
-                with self.owners(['/'], links=True), self.no_hang(10), \
+                with self.owners(['/'], links=True), self.no_hang(), \
                         mock.patch.object(os, 'readlink', cannot if what == 'a link it cannot read' else readlink):
                     code, _, err = self.run_main('uninstall')
                 self.assertEqual(code, 1, err)
@@ -806,7 +806,7 @@ class Install(fx.FakeHost):
         self.addCleanup(os.close, fd)
         fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
         self.addCleanup(fcntl.fcntl, fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-        with self.no_hang(10):
+        with self.no_hang():
             code, _, err = self.run_main('uninstall')
         self.assertEqual(code, 1, err)
         self.assertIn(f'{STATE}/lock cannot be read (Resource temporarily unavailable)', err)
@@ -883,7 +883,7 @@ class Install(fx.FakeHost):
         wait = start(lambda: time.sleep(30))
         self.m.CHILD_SECONDS = 1
         self.addCleanup(gone_later)
-        with self.no_hang(15), self.assertRaisesRegex(self.mod.kit_install.Refused, r'it took over 1 s'):
+        with self.no_hang(), self.assertRaisesRegex(self.mod.kit_install.Refused, r'it took over 1 s'):
             self.m.run_as(os.geteuid(), os.getegid(), stop, 'make it')
         pid = child_pid()
         with self.assertRaises(ProcessLookupError):                 # killed and reaped
@@ -897,7 +897,7 @@ class Install(fx.FakeHost):
             if child_pid() is not None:
                 raise KeyboardInterrupt
             return real(*a)
-        with self.no_hang(10), mock.patch.object(select, 'select', interrupted), \
+        with self.no_hang(), mock.patch.object(select, 'select', interrupted), \
                 self.assertRaises(KeyboardInterrupt):
             self.m.run_as(os.geteuid(), os.getegid(), wait, 'make it')
         pid = child_pid()
