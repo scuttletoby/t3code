@@ -282,8 +282,26 @@ def _git(root, what, *args):
         proc.communicate()
         raise GitFailed(f'git {what} ran past {PULL_TIMEOUT} s and was stopped')
     if proc.returncode != 0:
-        raise GitFailed(runner._last_line(err) or f'git {what} exited with {proc.returncode}')
+        raise GitFailed(_git_said(err) or f'git {what} exited with {proc.returncode}')
     return out
+
+
+def _git_said(err, names=5):
+    """Why git refused, from its stderr: the first `error:`/`fatal:` line with the file names git lists under it
+    (at most NAMES, then how many more), on one line; else its last line. Not git's closing `Aborting`, which says
+    nothing of the cause (an untracked file in the way, a left-over index.lock, a skip-worktree edit)."""
+    lines = bytes(err).decode('utf-8', 'replace').splitlines()
+    for i, ln in enumerate(lines):
+        if ln.startswith(('error:', 'fatal:')):
+            listed = []
+            for nxt in lines[i + 1:]:
+                if not nxt.startswith('\t'):
+                    break
+                listed.append(nxt.strip())
+            more = f' and {len(listed) - names} more' if len(listed) > names else ''
+            said = ln.strip() + (' ' + ', '.join(listed[:names]) + more if listed else '')
+            return said[:300]
+    return runner._last_line(err)
 
 
 def _dirty(root):
@@ -299,7 +317,8 @@ def _not_pulled(detail):
     return {'id': NOT_PULLED, 'severity': 'warn', 'where': '', 'own': True, 'check': 'gardener', 'detail': detail,
             'text': 'the project root could not be pulled: the checks read it as it was',
             'fix': 'commit or undo the uncommitted changes in the root, or run `git pull --ff-only` there by hand and '
-                   'fix why it fails (local commits, a branch without upstream, a lock file, a missing folder)'}
+                   'fix why it fails (local commits, a branch without upstream, a lock file, an untracked file where a '
+                   'new commit adds one, a missing folder)'}
 
 
 def counts_only(cfg, project, gh_factory):

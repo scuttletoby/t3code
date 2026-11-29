@@ -763,6 +763,88 @@ class Pull(gf.Temp):
         self.assertNotIn('could not be pulled', out)
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), self.git(self.other, 'rev-parse', 'HEAD'))
 
+    def warnings(self):
+        """The root-not-pulled lines of the local report (report.md)."""
+        with open(os.path.join(self.state_dir, 'example', 'report.md')) as f:
+            return [ln for ln in f.read().splitlines() if cli.NOT_PULLED in ln]
+
+    def push_new(self, name, text='upstream'):
+        with open(os.path.join(self.other, name), 'w') as f:
+            f.write(text)
+        self.git(self.other, 'add', name)
+        self.git(self.other, 'commit', '-q', '-m', name)
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+
+    def test_an_untracked_file_where_the_new_commit_adds_one_is_kept_and_the_warning_names_it(self):
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.push_new('added.dat')
+        self.edit('added.dat', 'mine')                                   # untracked, at a path the commit adds
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        with open(os.path.join(self.root, 'added.dat')) as f:
+            self.assertEqual(f.read(), 'mine')
+        [line] = self.warnings()                                         # one warning, naming why and which file
+        self.assertIn('untracked working tree files would be overwritten by merge: added.dat', line)
+        self.assertNotIn('Aborting', line)
+        body = self.gh.issues[1]['body']
+        self.assertEqual(body.count(cli.NOT_PULLED), 1)
+        self.assertNotIn('added.dat', body)                              # what git said stays local
+        self.assertNotIn('overwritten', body)
+
+    def test_what_git_said_lists_a_few_names_on_one_line(self):
+        err = b'hint: x\nerror: The following files would be overwritten:\n' + b''.join(
+            b'\tf%d\n' % i for i in range(8)) + b'Please move them.\nAborting\n'
+        self.assertEqual(cli._git_said(err),
+                         'error: The following files would be overwritten: f0, f1, f2, f3, f4 and 3 more')
+        self.assertEqual(cli._git_said(b'remote: hello\nsomething odd\n'), 'something odd')
+
+    def test_a_left_over_index_lock_is_named_and_the_next_run_after_it_is_gone_pulls(self):
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.push_new('second.txt')
+        lock = os.path.join(self.root, '.git', 'index.lock')
+        open(lock, 'w').close()                                          # what a git killed half-way leaves
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        [line] = self.warnings()
+        self.assertIn("index.lock': File exists", line)
+        self.assertNotIn(self.root, self.gh.issues[1]['body'])
+        code, out = self.run_cli('run', '--force')                       # still there: the same one warning
+        self.assertEqual(len(self.warnings()), 1)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        os.remove(lock)
+        code, out = self.run_cli('run', '--force')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), self.git(self.other, 'rev-parse', 'HEAD'))
+
+    def test_a_skip_worktree_edit_the_new_commit_changes_is_kept_and_named(self):
+        before = self.git(self.root, 'rev-parse', 'HEAD')
+        self.git(self.root, 'update-index', '--skip-worktree', 'first.txt')
+        self.edit('first.txt')                                           # git status does not see it
+        self.push_new('first.txt')
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), before)
+        with open(os.path.join(self.root, 'first.txt')) as f:
+            self.assertEqual(f.read(), 'edited')
+        [line] = self.warnings()
+        self.assertIn('local changes to the following files would be overwritten by merge: first.txt', line)
+
+    def test_an_ignored_file_where_the_new_commit_adds_one_is_overwritten_as_git_does(self):
+        # what the README says: only an untracked file that is not ignored is kept; an ignored one is git's to replace
+        with open(os.path.join(self.root, '.git', 'info', 'exclude'), 'a') as f:
+            f.write('added.dat\n')
+        self.edit('added.dat', 'mine')
+        self.push_new('added.dat')
+        code, out = self.run_cli('run')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), self.git(self.other, 'rev-parse', 'HEAD'))
+        with open(os.path.join(self.root, 'added.dat')) as f:
+            self.assertEqual(f.read(), 'upstream')
+
     def test_a_missing_or_empty_root_is_named_as_such(self):
         gone = os.path.join(self.tmp, 'gone')
         self.write_machine(self.project([{'path': self.check, 'publicText': True}], root=gone, pull=True))
@@ -981,6 +1063,9 @@ MUTATIONS = {
     'a hanging pull is stopped with its children': (
         'cli', '        runner._kill(proc)\n', '        proc.wait()\n',
         'Pull.test_no_upstream_a_missing_git_or_a_hanging_git_is_one_warning'),
+    'a refused pull names why, not just Aborting': (
+        'cli', 'raise GitFailed(_git_said(err)', 'raise GitFailed(runner._last_line(err)',
+        'Pull.test_an_untracked_file_where_the_new_commit_adds_one_is_kept_and_the_warning_names_it'),
     'a failed pull is one finding': (
         'cli', '                findings.append(stale)', '                pass',
         'Pull.test_local_commits_are_kept_and_named_never_merged'),
