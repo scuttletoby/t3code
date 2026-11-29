@@ -95,6 +95,11 @@ export function CapacityBar(props: {
                       ? ""
                       : ` · keeps ${formatGb(machine.memoryFloorMb)} free`}
                   </span>
+                  {machine.hostKit === null ? null : (
+                    <span className="text-muted-foreground" data-testid="fork-work-panel-host-kit">
+                      {machine.hostKit}
+                    </span>
+                  )}
                   <span className="text-2xs text-muted-foreground/80">
                     {machine.agents.source} {machine.memoryMb.source}
                   </span>
