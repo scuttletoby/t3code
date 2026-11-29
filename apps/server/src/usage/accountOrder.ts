@@ -84,11 +84,6 @@ export function orderCandidateIds(input: {
   });
 }
 
-export interface OrderCandidate {
-  readonly instanceId: ProviderInstanceId;
-  readonly state: AccountState;
-}
-
 const percent = (value: number) => `${Math.round(value)}%`;
 
 /** "Weekly 100% used", for a note. */

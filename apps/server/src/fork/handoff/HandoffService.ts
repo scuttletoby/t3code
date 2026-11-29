@@ -321,9 +321,27 @@ export const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     ids: { readonly commandId: string; readonly messageId: string },
     read: NonNullable<Effect.Success<ReturnType<typeof readThread>>>,
+    reason: HandoffReason,
     command: HandoffCommand.HandoffCommandResult | undefined,
     agent?: HandoffAgentResult,
   ) {
+    // An `account` handoff whose send-time plan no longer moves the session (the target went
+    // stale or spent during the write turn) sends nothing below the size backstop: a fresh
+    // session on the spent account is what it was to avoid. The old session carries on.
+    if (reason === "account" && read.account?.due !== true) {
+      const size = handoffThreadFacts(read.records).usedTokens;
+      if (size === undefined || !Number.isFinite(size) || size < read.settings.sizeTokens) {
+        yield* Effect.logInfo(
+          "handoff not sent: the account order no longer moves the new session; the old session carries on",
+          {
+            threadId,
+            runId: run.id,
+            ...(read.account?.note === undefined ? {} : { note: read.account.note }),
+          },
+        );
+        return "not-due" as const;
+      }
+    }
     const firstSends = new Set(
       read.records.runs.flatMap((other) => {
         const parsed = parseHandoffMessageId(threadId, other.userMessageId);
@@ -404,10 +422,11 @@ export const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     ids: { readonly commandId: string; readonly messageId: string },
     first: NonNullable<Effect.Success<ReturnType<typeof readThread>>>,
+    reason: HandoffReason,
     agent: HandoffAgentResult,
     waiting: Waiting,
   ) {
-    let outcome = yield* send(threadId, run, ids, first, undefined, agent);
+    let outcome = yield* send(threadId, run, ids, first, reason, undefined, agent);
     if (waitsForSlot(outcome)) yield* logSlotWait(threadId, outcome);
     while (waitsForSlot(outcome)) {
       waiting.key = handoffPlace(ids.commandId).key;
@@ -419,7 +438,7 @@ export const make = Effect.gen(function* () {
       // Read again at each try: part 1 is T3's state at the send, and a thread off now sends nothing.
       const again = yield* readThread(threadId);
       if (again === null) return "dropped" as const;
-      outcome = yield* send(threadId, run, ids, again, undefined, agent);
+      outcome = yield* send(threadId, run, ids, again, reason, undefined, agent);
     }
     return outcome;
   });
@@ -707,10 +726,11 @@ export const make = Effect.gen(function* () {
           messageId: `${HANDOFF_MESSAGE_PREFIX}${threadId}:${source.id}${parsed.loud ? HANDOFF_LOUD_SUFFIX : ""}`,
         },
         read,
+        trigger,
         agent,
         waiting,
       );
-      if (outcome !== "sent") {
+      if (outcome !== "sent" && outcome !== "not-due") {
         yield* Effect.logWarning("handoff write turn spent, nothing sent: the thread moved on", {
           threadId,
           runId: write.id,
@@ -730,8 +750,9 @@ export const make = Effect.gen(function* () {
   );
 
   /**
-   * At the size backstop after a write turn T3 had to stop (and no handoff since): the fallback at
-   * once, so a slow provider cannot keep the thread growing behind write turn after write turn.
+   * At the size backstop or an `account` handoff, after a write turn T3 had to stop (and no
+   * handoff since): the fallback at once, so a slow provider cannot keep the thread growing behind
+   * write turn after write turn, nor spend more of a spent account.
    */
   const lastWriteTimedOut = Effect.fn("HandoffService.lastWriteTimedOut")(function* (
     threadId: ThreadId,
@@ -927,7 +948,7 @@ export const make = Effect.gen(function* () {
         let agentResult: HandoffAgentResult | undefined;
         if (source === "agent") {
           if (
-            decision.reason === "size" &&
+            (decision.reason === "size" || decision.reason === "account") &&
             (yield* lastWriteTimedOut(threadId, read.records.runs))
           ) {
             agentResult = { ok: false, reason: "the last write turn did not end in time" };
@@ -973,7 +994,15 @@ export const make = Effect.gen(function* () {
             outcome = written;
           }
         }
-        outcome ??= yield* send(threadId, run, ids, read, commandResult, agentResult);
+        outcome ??= yield* send(
+          threadId,
+          run,
+          ids,
+          read,
+          decision.reason,
+          commandResult,
+          agentResult,
+        );
         while (waitsForSlot(outcome)) {
           if (waiting.key !== handoffPlace(place).key) yield* leavePlace(waiting);
           waiting.key = handoffPlace(place).key;
@@ -990,7 +1019,7 @@ export const make = Effect.gen(function* () {
           if (agentResult === undefined) break;
           const again = yield* readThread(threadId);
           if (again === null) return;
-          outcome = yield* send(threadId, run, ids, again, undefined, agentResult);
+          outcome = yield* send(threadId, run, ids, again, decision.reason, undefined, agentResult);
         }
         if (!waitsForSlot(outcome)) return;
       }
