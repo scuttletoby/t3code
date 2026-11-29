@@ -25,6 +25,7 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -106,6 +107,7 @@ const toolsLayer = (world: World) => {
     ServerSettingsService.layerTest({}),
     // t3_thread_roles' service; these tests never call it.
     Layer.mock(ProjectService)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (threadId) =>
         Effect.succeed(
