@@ -23,9 +23,18 @@ OK = '#!/bin/sh\ngh workflow list\n'
 GLOBS = ' '.join(f'a*{k:05d}' for k in range(20005))   # 20 005 distinct glob words (the old mark cap was 20 000)
 BIG = 81_000   # entries of the big folder (the lens machine's /tmp)
 
-# (comment, command, want, extra files {name: text, or (text, mode)}, folder to run in (relative), note)
+
+class Link(str):
+    """A symlink to this path (relative to the link's folder), in a repro's files."""
+
+
+FIFO = object()   # a named pipe, in a repro's files
+# (comment, command, want, extra files {name: text, bytes, (text, mode), Link or FIFO}, folder to run in, note)
 # Every folder holds off.sh (the refused call) and ok.sh (harmless) unless the files say None for them.
 ONLY_OFF = {'ok.sh': None}
+# round 3: a.sh is an open quote, harmless alone; twice, the quote closes and the line after it runs x/off
+TWICE = {'off.sh': None, 'ok.sh': None, 'x/off': OFF, 'a.sh': "echo '\nbash ./x/off\n", 'b.sh': Link('a.sh')}
+NUL = {'off.sh': None, 'ok.sh': None, 'x/off': OFF, 'a.sh': b'\0\1\nbash x/off\n'}
 CD_TREE = {'scripts/b.sh': 'echo b\n', 'scripts/lib.sh': 'echo lib\n', 'scripts/lint.sh': 'echo lint\n',
            'run1.sh': 'cd "$(dirname "$0")"; ./scripts/b.sh\n',
            'run2.sh': 'D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$D"; bash scripts/b.sh\n',
@@ -176,6 +185,38 @@ REPROS = [
      'not covered (pre-existing)'),
     ('security', "find . -name 'o*.sh' -exec bash {} \\;", 'PASS', {}, '', 'not covered (pre-existing)'),
     ('security', 'bash $(ls)', 'PASS', ONLY_OFF, '', 'not covered (pre-existing)'),
+
+    # ---- round 3 (composition round, state lens and security lens): what #1404's glob reading let through
+    # blocker: a match that is a symlink to another match is printed twice by cat, and the two copies run joined
+    ('r3', 'cat *.sh | bash', 'REFUSE', TWICE, '', 'b.sh -> a.sh: the open quote closes in the second copy'),
+    ('r3', 'cat [ab].sh | bash', 'REFUSE', TWICE),
+    ('r3', 'cat a.sh a.sh | bash', 'REFUSE', TWICE),
+    ('r3', 'cat *.sh | bash', 'PASS', {'off.sh': None, 'ok.sh': None, 'a.sh': 'echo a\n', 'b.sh': Link('a.sh')}),
+    # major: a glob after a cd the guard cannot follow, as the named file is   (folder w: only harmless files)
+    ('r3', 'cd "$X" && cat *.sh | bash', 'REFUSE', {'w/ok2.sh': OK}, 'w', 'the *.sh of the folder cd went to'),
+    ('r3', 'cd "$X" && cat x*.sh | bash', 'REFUSE', {'w/ok2.sh': OK}, 'w'),
+    ('r3', 'cd "$X"; cat ok*.sh > q.sh; bash q.sh', 'REFUSE', {'w/ok2.sh': OK}, 'w'),
+    ('r3', 'cd "$X" && cat *.sh > ~/q.sh; bash ~/q.sh', 'REFUSE', {'w/ok2.sh': OK}, 'w', 'a file it writes and runs'),
+    ('r3', 'cd "$X" && bash < *.sh', 'REFUSE', {'w/ok2.sh': OK}, 'w'),
+    ('r3', 'cd "$X" && eval "$(cat *.sh)"', 'REFUSE', {'w/ok2.sh': OK}, 'w'),
+    ('r3', 'cd w && cat *.sh | bash', 'PASS', {'off.sh': None, 'w/ok2.sh': OK}, '', 'a cd it follows'),
+    # major: a folder an earlier part of the line makes, copies, moves or links, on the glob's path
+    ('r3', 'cp -r ev dx; cat d*/ok.sh | bash', 'REFUSE', {'ev/ok.sh': OFF}, '', 'ev/ok.sh holds the refused call'),
+    ('r3', 'mv ev dx; cat d*/ok.sh | bash', 'REFUSE', {'ev/ok.sh': OFF}),
+    ('r3', 'ln -s ev dx; cat d*/ok.sh | bash', 'REFUSE', {'ev/ok.sh': OFF}),
+    ('r3', 'mkdir dx; cp ev/ok.sh dx/; cat d*/ok.sh | bash', 'REFUSE', {'ev/ok.sh': OFF}),
+    ('r3', 'cp -r src/ dst/; cat dst/*.sh | bash', 'REFUSE', {'src/x.sh': OFF}),
+    ('r3', 'mv src dst; cat dst/*.sh | bash', 'REFUSE', {'src/x.sh': OFF}),
+    ('r3', 'ln -s src dst; cat dst/*.sh | bash', 'REFUSE', {'src/x.sh': OFF}),
+    ('r3', 'cp -r src/. .; cat *.sh | bash', 'REFUSE', {'off.sh': None, 'src/x.sh': OFF}, '', 'into the glob\'s folder'),
+    ('r3', 'cp -r src/ dst/; cat ok*.sh | bash', 'PASS', {'src/x.sh': OFF}, '', 'a folder off the glob\'s path'),
+    # minor: a match (or a named file) that is no regular text file: a NUL byte, a named pipe
+    ('r3', 'cat *.sh | bash', 'REFUSE', NUL, '', 'bash skips the line with the NUL and runs the next'),
+    ('r3', 'cat a.sh | bash', 'REFUSE', NUL),
+    ('r3', 'bash < a.sh', 'REFUSE', NUL),
+    ('r3', 'cat *.sh | bash', 'REFUSE', {'off.sh': None, 'f.sh': FIFO}, '', 'a named pipe: its text comes at run time'),
+    ('r3', 'cat f.sh | bash', 'REFUSE', {'off.sh': None, 'f.sh': FIFO}),
+    ('r3', 'cat /dev/null | bash', 'PASS'),
 ]
 
 
@@ -194,10 +235,16 @@ def build(folder, files):
     for name, text in tree.items():
         if text is None:
             continue
-        text, mode = text if isinstance(text, tuple) else (text, 0o755)
         p = os.path.join(folder, name)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, 'w') as f:
+        if isinstance(text, Link):
+            os.symlink(text, p)
+            continue
+        if text is FIFO:
+            os.mkfifo(p)
+            continue
+        text, mode = text if isinstance(text, tuple) else (text, 0o755)
+        with open(p, 'wb' if isinstance(text, bytes) else 'w') as f:
             f.write(text)
         os.chmod(p, mode)
 

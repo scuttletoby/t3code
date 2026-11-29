@@ -5327,7 +5327,7 @@ class Issue1387Round2Test(Case):
                 # two rules read the glob's files, each by itself: this one (glob_texts) and #1404's pipe rule for a
                 # file the command writes and runs (Fed.glob_file); a mutant of either alone is still refused
                 no_copy = mock.patch.object(self.g, 'glob_texts', lambda *a, **k: ([], None))
-                no_fed = mock.patch.object(self.g.Fed, 'glob_file', lambda self, name, k: [''])
+                no_fed = mock.patch.object(self.g.Fed, 'glob_file', lambda self, name, k, copied=False: [''])
                 for one in (no_copy, no_fed):
                     with one:
                         self.assertIsNotNone(self.decide(cmd))
@@ -5393,6 +5393,87 @@ class Issue1387Round2Test(Case):
             self.assertIsNone(self.decide('bash many.sh'))
         self.assertEqual(len(seen), len(set(seen)), 'a folder listed twice in one command')
         self.assertLessEqual(len(seen), 10)
+
+
+class Issue1387Round3Test(Case):
+    """#1208, fix round 3 of PR #1387 (the composition round after #1404, state lens and security lens): the
+    repros are the 'r3' lines of tests/repro_1387_r2.py (asserted by Issue1387Round2Test). Red at 0092d15abd: 7 of
+    those 26 lines as they should be. The fixes: a glob into a shell is every name it makes, a symlink to another
+    match too (cat prints both, joined); a glob after a `cd` the guard cannot follow is refused, as a named file
+    is; a folder an earlier part of the line makes, copies, moves or links on the glob's path is a write the glob
+    can name; a file fed to a shell that is no regular file or holds a NUL byte is refused. Each mutant below
+    takes one fix out, and its repro passes again."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('x/off', f'#!/bin/sh\n{self.DIS}\n')
+
+    def decide(self, cmd, sub=''):
+        return self.g.decide(cmd, os.path.join(self.dir, sub), self.env)
+
+    def test_mutant_one_name_per_file(self):
+        # blocker (both lenses): b.sh -> a.sh; a.sh alone is an open quote, twice the quote closes and x/off runs
+        self.write('a.sh', "echo '\nbash ./x/off\n")
+        os.symlink('a.sh', os.path.join(self.dir, 'b.sh'))
+        self.assertIn('joined in an order', self.decide('cat *.sh | bash') or '')
+        real = self.g.name_files
+        with mock.patch.object(self.g, 'name_files', lambda tok, ctx, exe=False, dirs=False, each=False:
+                               real(tok, ctx, exe, dirs)):   # round 2: one name per file (by its real path)
+            self.assertIsNone(self.decide('cat *.sh | bash'), 'one-name-per-file mutant')
+        os.remove(os.path.join(self.dir, 'a.sh'))
+        self.write('a.sh', 'echo a\n')   # a file that ends whole: twice is the same commands twice
+        self.assertIsNone(self.decide('cat *.sh | bash'))
+
+    def test_mutant_glob_after_lost_cd(self):
+        # major (security): cd "$X" && cat *.sh | bash, as cd "$X" && cat x.sh | bash is refused
+        self.write('w/ok2.sh', '#!/bin/sh\ngh workflow list\n')
+        for cmd in ('cd "$X" && cat *.sh > ~/q.sh; bash ~/q.sh', 'cd "$X" && bash < *.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIn('after a `cd` to a folder', self.decide(cmd, 'w') or '')
+                with mock.patch.object(self.g, 'lost_glob_reason', lambda tok: None):
+                    self.assertIsNone(self.decide(cmd, 'w'), 'lost-cd mutant')
+        self.assertIsNone(self.decide('cd w && cat *.sh | bash'))   # a cd the guard follows
+        self.assertIsNone(self.decide('cd "$X" && cat /dev/null *.txt | grep x', 'w'))   # read, never run
+
+    def test_mutant_folder_writes(self):
+        # major (state) / minor (security): a folder made, copied, moved or linked on the glob's path
+        self.write('ev/ok.sh', f'#!/bin/sh\n{self.DIS}\n')
+        cmds = ('cp -r ev dx; cat d*/ok.sh | bash', 'mv ev dx; cat d*/ok.sh | bash',
+                'ln -s ev dx; cat d*/ok.sh | bash', 'cp -r ev/ dst/; cat dst/*.sh | bash',
+                'cp -r ev/. .; cat *.sh | bash')
+
+        g, marks = self.g, '[' + self.g.HID + self.g.WILD + ']+'
+
+        def file_names_only(fed, name, k):   # round 2: a target's name against the glob's last part only
+            rx = re.compile(''.join('.*' if re.fullmatch(marks, x) else re.escape(x)
+                                    for x in re.split('(' + marks + ')', os.path.basename(name)) if x), g.GLOB_FLAGS)
+            return any(g.hidden(t) or rx.fullmatch(os.path.basename(t.rstrip('/')))
+                       for j, ts in enumerate(fed.targets) if j != k for t in ts)
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIn('a folder it makes, copies', self.decide(cmd) or '')
+                with mock.patch.object(self.g.Fed, 'glob_written', file_names_only):
+                    self.assertIsNone(self.decide(cmd), 'file-names-only mutant')
+        self.assertIsNone(self.decide('cp -r ev dst/; cat x/*.txt | bash'))   # a folder off the glob's path
+
+    def test_mutant_no_text_files(self):
+        # minor (both lenses): a NUL byte (bash skips that line and runs the next), a named pipe (text at run time)
+        with open(os.path.join(self.dir, 'a.sh'), 'wb') as f:
+            f.write(b'\0\1\nbash x/off\n')
+        os.makedirs(os.path.join(self.dir, 'p'))
+        os.mkfifo(os.path.join(self.dir, 'p', 'f.sh'))
+        cases = (('cat *.sh | bash', '', 'NUL byte'), ('cat a.sh | bash', '', 'NUL byte'),
+                 ('bash < a.sh', '', 'NUL byte'), ('cat *.sh | bash', 'p', 'no regular file'),
+                 ('cat f.sh | bash', 'p', 'no regular file'))
+        for cmd, sub, why in cases:
+            with self.subTest(cmd=cmd, sub=sub):
+                self.assertIn(why, self.decide(cmd, sub) or '')
+                with mock.patch.object(self.g, 'fed_file_text', lambda p: (self.g.read_text(p), self.g.unread(p))):
+                    self.assertIsNone(self.decide(cmd, sub), 'read-as-empty mutant')
+        self.assertIsNone(self.decide('cat /dev/null | bash'))
+        self.assertIsNone(self.decide('cp a.sh app && ./app'))   # a copier's source: a compiled binary runs as before
 
 
 if __name__ == '__main__':
