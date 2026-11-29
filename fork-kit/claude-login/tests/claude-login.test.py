@@ -872,16 +872,41 @@ class RealTmux(unittest.TestCase):
                            timeout=60)
         return r.returncode, r.stdout + r.stderr
 
+    def why(self, what, code, out):
+        """What a failed step left behind, built only once it failed (no extra tmux call, nor time, on a pass): the
+        exit code and output of the command, then claude-login's tmux server (its socket, sessions, each pane's
+        screen). Nothing here is a secret (the stand-in claude prints a made-up link), and CODE is masked anyway."""
+        lines = [f'{what}: exit {code}', 'output:', out.rstrip() or '(none)']
+        sock = os.path.join(self.tmp, f'tmux-{os.getuid()}', 'claude-login')
+        lines.append(f'socket {sock}: {"there" if os.path.exists(sock) else "missing"}')
+        r = self.tmux('list-sessions', '-F', '#{session_name} created=#{session_created} server=#{pid} '
+                      'pane=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status}')
+        lines.append(f'list-sessions: exit {r.returncode}')
+        lines += [f'  {line}' for line in (r.stdout + r.stderr).splitlines()]
+        for name in [line.split()[0] for line in r.stdout.splitlines() if line.strip()] if r.returncode == 0 else []:
+            p = self.tmux('capture-pane', '-p', '-J', '-t', f'={name}:')
+            screen = [line for line in p.stdout.splitlines() if line.strip()][-10:]
+            lines.append(f'pane {name} (exit {p.returncode}):')
+            lines += [f'  | {line}' for line in screen + p.stderr.splitlines()]
+        return '\n'.join(lines).replace(CODE, '<code>')
+
+    def step(self, want, *args):
+        """Run claude-login with args, failing with why() when it does not exit `want`."""
+        code, out = self.run_it(*args)
+        if code != want:
+            self.fail(self.why('claude-login ' + ' '.join(args), code, out))
+        return out
+
     def test_again_replaces_a_sign_in_and_another_session_never_blocks_a_start(self):
-        code, out = self.run_it('start', 'a')
-        self.assertEqual(code, 0, out)
-        code, out = self.run_it('start', 'a')
-        self.assertEqual(code, 1, out)
+        self.step(0, 'start', 'a')
+        out = self.step(1, 'start', 'a')
         self.assertIn('already running', out, 'the right reason, not "another start is running"')
-        self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
-        self.assertEqual(self.run_it('start', 'b')[0], 0)
-        self.assertEqual(self.tmux('kill-session', '-t', '=claude-login-a').returncode, 0)
-        self.assertEqual(self.run_it('start', 'a')[0], 0)
+        self.step(0, 'start', 'a', '--again')
+        self.step(0, 'start', 'b')
+        r = self.tmux('kill-session', '-t', '=claude-login-a')
+        if r.returncode:
+            self.fail(self.why('tmux kill-session -t =claude-login-a', r.returncode, r.stdout + r.stderr))
+        self.step(0, 'start', 'a')
 
     def test_finish_pastes_a_dash_code_into_the_real_sign_in(self):
         """The code reaches the sign-in through a tmux buffer (on stdin, never a command line), also when it starts
