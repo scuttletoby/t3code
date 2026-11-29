@@ -1476,6 +1476,61 @@ class ItemCapacity(Base):
         self.run_filler()
         self.assertEqual(self.log_lines(), lines)
 
+    def test_a_whole_float_available_mb_is_read_like_capacity_mb(self):
+        # 1024.0 is 1024, as capacityMb 2048.0 is 2048: the item's larger number still goes in its place
+        self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = 1024.0
+        self.w.capacity[('cap',)] = (1, 'available=1500MB swapfree=1100MB\nNOT OK\n')
+        self.item('l1', kind='lens', capacityMb=3072, priority=1)
+        self.item('l0', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0'])              # 1500 >= 1024; 1500 < 3072
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 3072 MB on local: local low on memory '
+                            '(available=1500MB' in l for l in self.log_lines()))
+        self.w.capacity[('cap',)] = (1, 'available=3100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0', 'l1'])
+
+    def test_an_unreadable_available_mb_makes_the_item_wait_and_the_run_goes_on(self):
+        # the default rule (['cap'], no MB argument) with a free part whose availableMb is not a whole number
+        for bad in ('1k', 1536.5, True, [1024], None):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = bad
+                self.w.capacity[('cap',)] = (0, 'available=1500MB swapfree=1100MB\nOK\n')
+                self.w.capacity[('cap', '1536')] = (0, 'OK\n')
+                self.item('l1', kind='lens', capacityMb=3072, priority=1)
+                self.item('w1')
+                self.run_filler()                                 # does not raise
+                self.assertEqual(self.started_ids(), ['w1'])      # the run goes on to the next item
+                self.assertNotIn(['cap'], self.w.ran)             # the check is not run on a number it cannot read
+                self.assertTrue(any('waiting l1:' in l and 'waiting for 3072 MB on local: local capacity unreadable '
+                                    '(free.availableMb' in l for l in self.log_lines()), self.log_lines())
+                self.assertTrue(os.path.exists(os.path.join(self.q, 'l1.json')))
+
+    def test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number(self):
+        path = os.path.join(self.tmp, 'config.json')
+        free = self.cfg['machines']['local']['capacity']['default']['free']
+        for key in ('availableMb', 'swapfreeMb'):
+            for bad in ('1k', '1024', 1536.5, True, -1, [1024], None):
+                with self.subTest(key=key, bad=bad):
+                    free[key] = bad
+                    with open(path, 'w') as fh:
+                        json.dump(self.cfg, fh)
+                    with self.assertRaises(sf.ConfigError) as e:
+                        sf.load_config(path)
+                    self.assertIn(f'"machines.local.capacity.default.free.{key}" must be a whole number of MB',
+                                  str(e.exception))
+            free[key] = 1024.0                                    # a whole float loads
+            with open(path, 'w') as fh:
+                json.dump(self.cfg, fh)
+            sf.load_config(path)
+        self.cfg['machines']['local']['capacity']['default']['free'] = [1024]
+        with open(path, 'w') as fh:
+            json.dump(self.cfg, fh)
+        with self.assertRaises(sf.ConfigError) as e:
+            sf.load_config(path)
+        self.assertIn('"machines.local.capacity.default.free" must be an object', str(e.exception))
+
 
 class Lenses(Base):
     def setUp(self):
@@ -3079,10 +3134,10 @@ MUTATIONS = {
         "            command[-1] = str(max(mb, int(command[-1])))\n", "            command[-1] = str(mb)\n",
         'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
     'a free rule takes the item capacityMb': (
-        "            free['availableMb'] = max(mb, int(free.get('availableMb', 0)))\n", "            pass\n",
+        "            free['availableMb'] = max(mb, free['availableMb'])\n", "            pass\n",
         'ItemCapacity.test_a_free_rule_takes_the_number_as_its_available_mb'),
     'a smaller capacityMb never lowers the free rule availableMb': (
-        "            free['availableMb'] = max(mb, int(free.get('availableMb', 0)))\n",
+        "            free['availableMb'] = max(mb, free['availableMb'])\n",
         "            free['availableMb'] = mb\n",
         'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
     'a trailing number is replaced only when the rule says it is MB': (
@@ -3098,14 +3153,30 @@ MUTATIONS = {
         "        swapped = mb_arg and re.fullmatch",
         'ItemCapacity.test_a_command_that_is_only_a_number_is_not_replaced'),
     'capacityMb 2048.0 is the whole number 2048': (
-        "            mb = int(mb)                  # 3072.0 is 3072; Infinity and NaN are not whole numbers\n",
-        "            pass\n",
+        "    if isinstance(v, float) and v.is_integer():\n        return int(v)\n",
+        "    if False:\n        return int(v)\n",
         'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
+    'availableMb 1024.0 is read as capacityMb is (the whole number 1024)': (
+        "    if isinstance(v, float) and v.is_integer():\n        return int(v)\n",
+        "    if False:\n        return int(v)\n",
+        'ItemCapacity.test_a_whole_float_available_mb_is_read_like_capacity_mb'),
+    'an unreadable availableMb makes the item wait without running the check': (
+        "            if bad:\n                why = f'{name} capacity unreadable",
+        "            if False:\n                why = f'{name} capacity unreadable",
+        'ItemCapacity.test_an_unreadable_available_mb_makes_the_item_wait_and_the_run_goes_on'),
+    'the config loader refuses a free value that is not a whole number': (
+        "                if k in free and (whole_mb(free[k]) is None or free[k] < 0):\n",
+        "                if False:\n",
+        'ItemCapacity.test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number'),
+    'the config loader refuses a free part that is not an object': (
+        "            if not isinstance(free, dict):\n                raise ConfigError",
+        "            if False:\n                raise ConfigError",
+        'ItemCapacity.test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number'),
     'no number to replace fails closed': (
         "        if mb is not None and not swapped and not free:\n", "        if False:\n",
         'ItemCapacity.test_a_rule_with_no_number_to_replace_never_passes_for_it'),
     'capacityMb is checked when read': (
-        "        if mb is not None and not (isinstance(mb, int) and not isinstance(mb, bool) and mb > 0):\n",
+        "        if raw is not None and not (mb is not None and mb > 0):\n",
         "        if False:\n",
         'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
     'autostep: a step is done once per pull request and head': (
