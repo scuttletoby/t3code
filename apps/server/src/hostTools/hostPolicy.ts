@@ -1,8 +1,8 @@
-// Fork only (host tools, docs/fork/host-tools.md §4.1-§4.3): stage 1.2, the policy core's `decide` for reads. Pure: it
-// takes the keys `resolveHostPath` made. Secrets are a hard refusal, the profile's config areas and other users'
-// profiles need the owner's ask, the rest is readable. Writes, runs, protected areas and the ask itself come later; the
-// reader (1.4) hides secret entries of a listing with `isSecretPath` and re-checks the opened handle.
-import { type HostPlatform, secretFold } from "./hostPath.ts";
+// Fork only (host tools, docs/fork/host-tools.md §4.1-§4.3): `decide` for reads, pure, on `resolveHostPath` keys.
+// Secrets are a hard refusal; profile config and other users' profiles need the ask. The reader re-checks the opened
+// handle against the current policy. Fail closed: a malformed policy, context or path keys refuse with `kind: "policy"`
+// (the settings load runs `hostReadPolicyProblem` first, for a clear error there).
+import { foldName, type HostPlatform, secretFold } from "./hostPath.ts";
 
 /** The two keys of a path `resolveHostPath` resolved (its `ok: true` result fits). */
 export interface HostPathKeys {
@@ -25,9 +25,19 @@ export interface HostReadContext {
   readonly platform: HostPlatform;
   /** The person's home (profile) folder, resolved with `resolveHostPath`. */
   readonly home: HostPathKeys;
+  /**
+   * Other folders that are the person's own profile, resolved the same way (WSL: their Windows profile under
+   * `/mnt/<drive>/Users`). Its config areas still need the ask; without it every WSL Windows profile is another user's.
+   */
+  readonly ownProfiles?: ReadonlyArray<HostPathKeys>;
+  /**
+   * Every account's home the platform lists (getpwall on Linux and macOS, the ProfileList on Windows), resolved. Each
+   * one that is not the person's own is another user's profile, on top of the folders found by name.
+   */
+  readonly accountHomes?: ReadonlyArray<HostPathKeys>;
 }
 
-export type HostAskArea = "profile-config" | "other-user";
+export type HostAskArea = "profile-config" | "other-user" | "unclear-name";
 
 export type HostReadDecision =
   | { readonly ok: true }
@@ -47,7 +57,7 @@ export type HostReadDecision =
 
 /**
  * The built-in sensitive set, one OS-neutral list (§4.1, §4.3 rule 2). Each entry has a hand-written fixture in
- * hostPolicy.test.ts, so weakening or dropping a pattern turns a test red.
+ * hostPolicy.test.ts, so weakening or dropping a pattern turns a test red. Over-matching is the safe direction.
  */
 export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   // Secret files by name.
@@ -59,6 +69,9 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   "*.pfx",
   "*.jks",
   "*.keystore",
+  "*.keytab",
+  "*.keychain",
+  "*.keychain-db",
   "*.ppk",
   "*.kdbx",
   "*.kdb",
@@ -69,102 +82,232 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   ".netrc",
   "_netrc",
   ".pgpass",
+  "pgpass.conf",
+  ".my.cnf",
+  ".mylogin.cnf",
   ".git-credentials",
   ".npmrc",
+  ".yarnrc",
+  ".yarnrc.yml",
   ".pypirc",
+  "pip.conf",
+  "pip.ini",
   ".vault-token",
+  ".terraformrc",
+  "terraform.rc",
+  ".s3cfg",
+  ".boto",
+  ".databrickscfg",
+  "rclone.conf",
+  "ngrok.yml",
+  "wpa_supplicant.conf",
+  "chap-secrets",
+  "pap-secrets",
+  "unattend.xml",
+  "autounattend.xml",
+  "sysprep.inf",
+  "ntds.dit",
+  "ssh_host_*_key",
+  // Crypto wallets.
   "wallet.dat",
-  // Key, credential and token folders of CLIs and agents.
+  "*.wallet",
+  ".electrum",
+  "Electrum/wallets",
+  ".ethereum/keystore",
+  "Ethereum/keystore",
+  ".bitcoin/wallets",
+  "Bitcoin/wallets",
+  ".config/solana/id.json",
+  "Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn",
+  // Key, credential and token folders and files of CLIs, package managers and agents.
   ".ssh",
   ".gnupg",
   ".password-store",
+  ".pki/nssdb",
   ".aws",
   ".azure",
+  ".oci",
   ".kube",
+  ".fly",
+  ".op",
+  ".config/op",
+  "Bitwarden CLI",
+  "Bitwarden/data.json",
   ".docker/config.json",
+  "containers/auth.json",
   ".config/gcloud",
+  "AppData/Roaming/gcloud",
   ".config/gh",
-  ".terraform.d/credentials.tfrc.json",
+  "AppData/Roaming/GitHub CLI",
+  ".config/hub",
+  "glab-cli/config.yml",
+  ".config/git/credentials",
+  ".config/github-copilot",
+  "AppData/Local/github-copilot",
+  ".config/configstore",
+  "sops/age/keys.txt",
+  "doctl/config.yaml",
+  "hcloud/cli.toml",
+  "credentials.tfrc.json",
+  ".cargo/credentials",
+  ".cargo/credentials.toml",
+  ".gem/credentials",
+  ".m2/settings.xml",
+  ".m2/settings-security.xml",
+  ".gradle/gradle.properties",
+  "composer/auth.json",
+  ".composer/auth.json",
+  "NuGet/NuGet.Config",
   ".claude/.credentials.json",
   ".codex/auth.json",
-  ".electrum",
-  // Browser login and cookie stores (Chromium family, Firefox).
+  ".gemini/oauth_creds.json",
+  "opencode/auth.json",
+  // Browser login, card and cookie stores (Chromium family, Firefox).
   "Login Data",
   "Login Data For Account",
+  "Web Data",
   "Cookies",
   "Local State",
   "logins.json",
+  "logins-backup.json",
   "key3.db",
   "key4.db",
   "cookies.sqlite",
   "signons.sqlite",
   // OS keychains and credential managers.
-  "~/Library/Keychains",
-  "~/Library/Cookies",
-  "/Library/Keychains",
+  "Library/Keychains",
+  "Library/Cookies",
   "Microsoft/Credentials",
+  "Microsoft/Crypto",
   "Microsoft/Protect",
   "Microsoft/Vault",
   ".local/share/keyrings",
   ".local/share/kwalletd",
-  // System secrets (the OS denies them already; refused here too).
+  // System secrets (the OS denies them already; refused here too). macOS keys are matched in both their /etc and
+  // /private/etc forms (the path layer gives the /private form), so one row covers both.
   "/etc/shadow",
   "/etc/shadow-",
   "/etc/gshadow",
   "/etc/gshadow-",
   "/etc/ssh/ssh_host_*",
+  "/etc/ssl/private",
+  "/etc/wireguard",
+  "/etc/NetworkManager/system-connections",
   "/etc/master.passwd",
   "/private/etc/master.passwd",
   "/private/var/db/dslocal/nodes/Default/users",
+  "/private/var/db/SystemKey",
+  "/ProgramData/ssh/ssh_host_*",
+  "/Windows/Panther",
   "/Windows/System32/config/SAM",
+  "/Windows/System32/config/SAM.*",
   "/Windows/System32/config/SECURITY",
+  "/Windows/System32/config/SECURITY.*",
+  "/Windows/System32/config/SYSTEM",
+  "/Windows/System32/config/SYSTEM.*",
   "/Windows/System32/config/RegBack",
   "/Windows/repair/SAM",
+  "/Windows/repair/SECURITY",
+  "/Windows/repair/SYSTEM",
 ];
 
 type Anchor = "root" | "home" | "any";
+const STAR = Symbol("*");
+const ONE = Symbol("?");
+/** One name of a pattern: code points (folded literals) and the two wildcards. */
+type Glob = ReadonlyArray<string | typeof STAR | typeof ONE>;
+interface Segment {
+  /** A name with no wildcard, compared whole; `null` when it has one. */
+  readonly literal: string | null;
+  readonly glob: Glob;
+}
 interface CompiledPattern {
   readonly source: string;
   readonly anchor: Anchor;
   /** `null` is `**`. */
-  readonly segments: ReadonlyArray<RegExp | null>;
+  readonly segments: ReadonlyArray<Segment | null>;
 }
 
-const escapeRegExp = (text: string) => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+const badName = (n: string) => n === "" || n === "." || n === ".." || n === "~";
 
 /**
- * One pattern, or why it is not one. `/` is the only separator; `*` is any run of characters inside one name, `?` one
- * character, `**` any number of names. A leading `/` anchors at a volume root (any drive on Windows), `~/` at the
- * home, anything else matches at any depth. Literals are folded with `secretFold`, never the glob syntax, since secret
- * checks match `secretKey` (over-folded, so they only over-match) and reach and grants match `compareKey` (exact).
+ * One pattern, or why not. `/` separates; `*` any run inside a name, `?` one character, `**` any names. A leading `/`
+ * anchors at every volume root, `~/` at the home, else any depth. Literals fold with `secretFold` (they match the
+ * over-folded `secretKey`); a name that is no name once folded (`／`, `．．`, only invisible) or a drive is refused.
  */
 export function compileSecretPattern(
   source: string,
 ): CompiledPattern | { readonly reason: string } {
+  if (typeof source !== "string") return { reason: "a pattern is not text" };
   if (source.length === 0 || source.length > 1024)
     return { reason: "a pattern is empty or too long" };
+  const shown = JSON.stringify(source);
   if (source.includes("\0") || source.includes("\\")) {
-    return { reason: `pattern ${JSON.stringify(source)}: use "/" as the only separator, no NUL` };
+    return { reason: `pattern ${shown}: use "/" as the only separator, no NUL` };
+  }
+  if (/^[A-Za-z]:/.test(source)) {
+    return {
+      reason: `pattern ${shown}: no drive letter; a leading "/" matches the root of every drive`,
+    };
   }
   const anchor: Anchor = source.startsWith("/") ? "root" : source.startsWith("~/") ? "home" : "any";
   const body = anchor === "root" ? source.slice(1) : anchor === "home" ? source.slice(2) : source;
   const names = body.split("/");
-  if (names.some((n) => n === "" || n === "." || n === ".." || n === "~")) {
-    return { reason: `pattern ${JSON.stringify(source)}: an empty, ".", ".." or "~" name` };
+  if (names.some(badName)) {
+    return { reason: `pattern ${shown}: an empty, ".", ".." or "~" name` };
   }
-  if (names.every((n) => n === "**"))
-    return { reason: `pattern ${JSON.stringify(source)} names nothing` };
-  const segments = names.map((name) => {
-    if (name === "**") return null;
-    const regex = name
+  if (names.every((n) => n === "**")) return { reason: `pattern ${shown} names nothing` };
+  const segments: Array<Segment | null> = [];
+  for (const name of names) {
+    if (name === "**") {
+      segments.push(null);
+      continue;
+    }
+    const glob: Glob = name
       .split(/([*?])/)
-      .map((token) =>
-        token === "*" ? ".*" : token === "?" ? "." : escapeRegExp(secretFold(token)),
-      )
-      .join("");
-    return new RegExp(`^${regex}$`, "su");
-  });
+      .flatMap((token): Glob =>
+        token === "*" ? [STAR] : token === "?" ? [ONE] : [...secretFold(token)],
+      );
+    const shape = glob.map((t) => (t === STAR ? "*" : t === ONE ? "?" : t)).join("");
+    if (badName(shape) || shape.includes("/") || shape.includes("\\")) {
+      return {
+        reason: `pattern ${shown}: the name ${JSON.stringify(name)} is not a name once folded`,
+      };
+    }
+    const literal = glob.every((t) => typeof t === "string") ? glob.join("") : null;
+    segments.push({ literal, glob });
+  }
   return { source, anchor, segments };
+}
+
+/**
+ * Whether one name (its code points) matches a glob. Greedy with one remembered `*`, so at most names × glob steps
+ * however many `*` the pattern has (a regex for `*a*a*a*a*b` backtracks polynomially in the stars).
+ */
+function globMatch(glob: Glob, name: ReadonlyArray<string>): boolean {
+  let g = 0;
+  let n = 0;
+  let star = -1;
+  let mark = 0;
+  while (n < name.length) {
+    const token = glob[g];
+    if (token === ONE || (token !== undefined && token !== STAR && token === name[n])) {
+      g += 1;
+      n += 1;
+    } else if (token === STAR) {
+      star = g;
+      g += 1;
+      mark = n;
+    } else if (star >= 0) {
+      g = star + 1;
+      mark += 1;
+      n = mark;
+    } else {
+      return false;
+    }
+  }
+  while (glob[g] === STAR) g += 1;
+  return g === glob.length;
 }
 
 /** A key's volume root (`/`, or a Windows drive such as `c:/`) and its names. */
@@ -175,10 +318,69 @@ function splitKey(key: string): { readonly root: string; readonly names: Readonl
   return { root, names: rest === "" ? [] : rest.split("/") };
 }
 
+/**
+ * Whether a key is absolute and well formed for the platform: `/...` (Windows `X:/...`), `/` as the only separator on
+ * Windows, no empty, `.` or `..` names, no NUL. An empty or relative root would cover every path (`isUnder(k, "")`).
+ */
+function isAbsoluteKey(key: unknown, platform: HostPlatform): key is string {
+  if (typeof key !== "string" || key.includes("\0")) return false;
+  const root =
+    platform === "win32" ? /^[A-Za-z]:\//.exec(key)?.[0] : key.startsWith("/") ? "/" : undefined;
+  if (root === undefined) return false;
+  const rest = key.slice(root.length);
+  if (rest === "") return true;
+  if (platform === "win32" && rest.includes("\\")) return false;
+  return rest.split("/").every((n) => n !== "" && n !== "." && n !== "..");
+}
+
+/**
+ * Why a pair of keys did not come from `resolveHostPath`, or `null`: `compareKey` absolute and well formed,
+ * `secretKey` on the matching root (Windows: lower-case drive) with every name already folded. A `secretKey` name may
+ * be empty or hold `\` (a name of invisible characters, a full-width `＼`); `askArea` treats those as unclear.
+ */
+function keysProblem(keys: unknown, platform: HostPlatform): string | null {
+  if (typeof keys !== "object" || keys === null) return "it has no keys";
+  const { compareKey, secretKey } = keys as HostPathKeys;
+  if (!isAbsoluteKey(compareKey, platform)) return "its compareKey is not an absolute path";
+  if (typeof secretKey !== "string" || secretKey.includes("\0")) return "its secretKey is not text";
+  const root =
+    platform === "win32"
+      ? /^[a-z]:\//.exec(secretKey)?.[0]
+      : secretKey.startsWith("/")
+        ? "/"
+        : undefined;
+  if (root === undefined) return "its secretKey is not an absolute path";
+  if (root.toLowerCase() !== splitKey(compareKey).root.toLowerCase())
+    return "its keys name other volumes";
+  const rest = secretKey.slice(root.length);
+  if (rest !== "" && !rest.split("/").every((n) => secretFold(n) === n)) {
+    return "its secretKey is not folded";
+  }
+  return null;
+}
+
 /** Whether `key` is `root` or inside it (whole names only). */
 function isUnder(key: string, root: string): boolean {
   if (key === root) return true;
   return key.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
+
+/** Whether `names` starts with `head` (names already folded alike). */
+const startsWith = (names: ReadonlyArray<string>, head: ReadonlyArray<string>) =>
+  head.length <= names.length && head.every((h, i) => names[i] === h);
+
+// SQLite and editor companions of a file hold the same data while it is open or after a save (`Cookies-journal`,
+// `cookies.sqlite-wal`, `key4.db.bak`), so a name also counts with one or more of these endings taken off.
+const SIDECAR = /(?:-wal|-shm|-journal|-backup|\.bak|\.backup|\.old|\.orig|\.tmp|\.save|\.swp|~)$/;
+/** A name and its forms without companion endings, each as code points. */
+function nameForms(name: string): ReadonlyArray<ReadonlyArray<string>> {
+  const forms = [[...name]];
+  let rest = name;
+  for (let i = 0; i < 4 && SIDECAR.test(rest); i++) {
+    rest = rest.replace(SIDECAR, "");
+    if (rest !== "") forms.push([...rest]);
+  }
+  return forms;
 }
 
 /**
@@ -188,14 +390,14 @@ function isUnder(key: string, root: string): boolean {
 function matches(
   pattern: CompiledPattern,
   names: ReadonlyArray<string>,
+  forms: ReadonlyArray<ReadonlyArray<ReadonlyArray<string>>>,
   homeNames: ReadonlyArray<string> | null,
 ) {
   let at: boolean[] = names.map(() => false).concat(false);
   if (pattern.anchor === "any") at = at.map((_, i) => i < names.length);
   else if (pattern.anchor === "root") at[0] = true;
   else {
-    if (homeNames === null || homeNames.length > names.length) return false;
-    if (!homeNames.every((h, i) => names[i] === h)) return false;
+    if (homeNames === null || !startsWith(names, homeNames)) return false;
     at[homeNames.length] = true;
   }
   for (const segment of pattern.segments) {
@@ -207,7 +409,13 @@ function matches(
     } else {
       let any = false;
       for (let i = 0; i < names.length; i++) {
-        if (at[i] && segment.test(names[i]!)) {
+        if (!at[i]) continue;
+        const hit = forms[i]!.some((form) =>
+          segment.literal !== null
+            ? form.join("") === segment.literal
+            : globMatch(segment.glob, form),
+        );
+        if (hit) {
           next[i + 1] = true;
           any = true;
         }
@@ -229,113 +437,313 @@ const BUILT_IN = BUILT_IN_SECRET_PATTERNS.map((source) => {
   return compiled;
 });
 
-function compilePatterns(extra: ReadonlyArray<string>): Compiled {
-  const patterns = [...BUILT_IN];
-  for (const source of extra) {
-    const compiled = compileSecretPattern(source);
-    if ("reason" in compiled) return { ok: false, reason: compiled.reason };
-    patterns.push(compiled);
+// Compiled once per pattern list. The entry keeps a copy of the sources and is used only while the list still holds
+// them, so a list changed in place is compiled anew (never an old, wider answer).
+const compiledCache = new WeakMap<object, { sources: string[]; compiled: Compiled }>();
+
+function compilePatterns(extra: unknown): Compiled {
+  if (!Array.isArray(extra)) {
+    return { ok: false, reason: "the policy has no list of secret patterns" };
   }
-  return { ok: true, patterns };
+  const cached = compiledCache.get(extra);
+  if (
+    cached !== undefined &&
+    cached.sources.length === extra.length &&
+    cached.sources.every((source, i) => source === extra[i])
+  ) {
+    return cached.compiled;
+  }
+  const sources: unknown[] = Array.from(extra);
+  const patterns = [...BUILT_IN];
+  let compiled: Compiled | undefined;
+  for (const source of sources) {
+    const one = compileSecretPattern(source as string);
+    if ("reason" in one) {
+      compiled = { ok: false, reason: one.reason };
+      break;
+    }
+    patterns.push(one);
+  }
+  compiled ??= { ok: true, patterns };
+  if (sources.every((s) => typeof s === "string")) {
+    compiledCache.set(extra, { sources: sources as string[], compiled });
+  }
+  return compiled;
+}
+
+const isDrive = (name: string | undefined) => name !== undefined && /^[a-z]$/.test(name);
+/** Linux (WSL): `/mnt/<drive>/...` is a Windows volume; its names after the drive, or `null`. */
+const wslVolume = (platform: HostPlatform, names: ReadonlyArray<string>) =>
+  platform === "linux" && names[0] === "mnt" && isDrive(names[1]) ? names.slice(2) : null;
+
+/**
+ * The forms of a key that secret patterns are matched against. macOS: `/etc`, `/var` and `/tmp` are `/private/etc`,
+ * `/private/var` and `/private/tmp` (the path layer gives the `/private` form; a pattern may name either). WSL:
+ * `/mnt/<drive>/...` is also matched as the root of a Windows volume.
+ */
+function keyForms(platform: HostPlatform, names: ReadonlyArray<string>) {
+  const forms = [names];
+  const top = /^(etc|var|tmp)$/;
+  if (platform === "darwin" && names[0] === "private" && top.test(names[1] ?? "")) {
+    forms.push(names.slice(1));
+  } else if (platform === "darwin" && top.test(names[0] ?? "")) {
+    forms.push(["private", ...names]);
+  }
+  const wsl = wslVolume(platform, names);
+  if (wsl !== null) forms.push(wsl);
+  return forms;
+}
+
+/** A `secretKey`'s names for secret matching (Windows: a `\` a fold made splits too, which only over-matches). */
+function secretNames(key: string, platform: HostPlatform) {
+  const { root, names } = splitKey(key);
+  return { root, names: platform === "win32" ? names.flatMap((n) => n.split("\\")) : names };
 }
 
 /** The first secret pattern (built-in, then the policy's) that covers the path, or `null`. */
 function secretMatch(
   path: HostPathKeys,
   patterns: ReadonlyArray<CompiledPattern>,
-  home: HostPathKeys,
+  context: HostReadContext,
 ): string | null {
-  const { root, names } = splitKey(path.secretKey);
-  const homeSplit = splitKey(home.secretKey);
+  const { root, names } = secretNames(path.secretKey, context.platform);
+  const homeSplit = splitKey(context.home.secretKey);
   const homeNames = homeSplit.root === root ? homeSplit.names : null;
-  return patterns.find((p) => matches(p, names, homeNames))?.source ?? null;
+  for (const form of keyForms(context.platform, names)) {
+    const forms = form.map(nameForms);
+    const hit = patterns.find((p) => matches(p, form, forms, homeNames));
+    if (hit !== undefined) return hit.source;
+  }
+  return null;
 }
 
-/** Whether one pattern covers the path (the fixture test checks each built-in on its own with this). */
+/**
+ * Whether one pattern covers the path; for tests and tooling (the fixture test checks each built-in on its own with
+ * this), never a reader's check, which is `isSecretPath`. A malformed pattern or key counts as covering (fail closed).
+ */
 export function matchesSecretPattern(
   source: string,
   path: HostPathKeys,
   context: HostReadContext,
 ): boolean {
   const compiled = compileSecretPattern(source);
-  if ("reason" in compiled) return false;
-  return secretMatch(path, [compiled], context.home) !== null;
+  if ("reason" in compiled || keysProblem(path, context.platform) !== null) return true;
+  return secretMatch(path, [compiled], context) !== null;
+}
+
+/** Why the context cannot be used, or `null` (fail closed: an empty home would make every path the person's own). */
+function contextProblem(context: HostReadContext): string | null {
+  if (typeof context !== "object" || context === null) return "there is no context";
+  const { platform } = context;
+  if (platform !== "win32" && platform !== "darwin" && platform !== "linux") {
+    return "the platform is unknown";
+  }
+  const lists: unknown[] = [[context.home], context.ownProfiles ?? [], context.accountHomes ?? []];
+  if (!lists.every((list) => Array.isArray(list))) return "a profile list is not a list";
+  const bad = (lists as unknown[][]).flat().find((k) => keysProblem(k, platform) !== null);
+  return bad === undefined ? null : "a profile folder's keys are not from resolveHostPath";
 }
 
 /**
- * For the reader's folder listings (1.4): whether one path is in the sensitive set. A policy with a bad pattern counts
- * every path as secret (fail closed).
+ * Why a read policy cannot be used, or `null`: the check the settings load runs (a clear error there), and `decide`
+ * again on every call (fail closed). Every list must be there; roots absolute, well formed `compareKey`s for this
+ * platform (`""`, `C:` or a relative root is refused, never read as covering everything); every pattern compiles.
+ */
+export function hostReadPolicyProblem(policy: unknown, platform: HostPlatform): string | null {
+  if (typeof policy !== "object" || policy === null) return "there is no policy";
+  const fields = policy as Record<string, unknown>;
+  for (const field of ["reach", "granted"] as const) {
+    const roots = fields[field];
+    if (!Array.isArray(roots)) return `the policy has no ${field} list`;
+    for (let i = 0; i < roots.length; i++) {
+      const root: unknown = roots[i];
+      if (!isAbsoluteKey(root, platform)) {
+        return `the ${field} root ${JSON.stringify(root) ?? String(root)} is not an absolute path on this computer`;
+      }
+    }
+  }
+  const compiled = compilePatterns(fields.extraSecretPatterns);
+  return compiled.ok ? null : `its secret patterns: ${compiled.reason}`;
+}
+
+/**
+ * For the reader's folder listings (1.4): whether one path is in the sensitive set. A policy with a bad or missing
+ * pattern list, an unusable context or keys not from `resolveHostPath` count as secret (fail closed).
  */
 export function isSecretPath(
   path: HostPathKeys,
   policy: Pick<HostReadPolicy, "extraSecretPatterns">,
   context: HostReadContext,
 ): boolean {
-  const compiled = compilePatterns(policy.extraSecretPatterns);
-  return !compiled.ok || secretMatch(path, compiled.patterns, context.home) !== null;
+  const compiled = compilePatterns(
+    typeof policy === "object" && policy !== null ? policy.extraSecretPatterns : undefined,
+  );
+  if (!compiled.ok || contextProblem(context) !== null) return true;
+  if (keysProblem(path, context.platform) !== null) return true;
+  return secretMatch(path, compiled.patterns, context) !== null;
 }
 
-const PROFILE_CONFIG: Record<HostPlatform, ReadonlyArray<string>> = {
-  win32: ["appdata"],
-  darwin: ["library"],
+// Shared profile folders that are no person's own, as the OS names them. Matched on `compareKey` (exact): an exemption
+// must never over-match (`Ｐｕｂｌｉｃ` and `ſhared` fold onto them in `secretKey`, but are other folders).
+const SHARED_PROFILES: Record<HostPlatform, ReadonlyArray<string>> = {
+  win32: ["Public", "Default", "Default User", "All Users"],
+  darwin: ["Shared"],
   linux: [],
 };
-// Shared profile folders that are no person's own.
-const SHARED_PROFILES: Record<HostPlatform, ReadonlyArray<string>> = {
-  win32: ["public", "default", "default user", "all users"],
-  darwin: ["shared"],
-  linux: [],
+// Folders whose every child is a profile (folded names after the volume root). Windows: on any drive.
+const PROFILE_PARENTS: Record<HostPlatform, ReadonlyArray<ReadonlyArray<string>>> = {
+  win32: [["users"]],
+  darwin: [["users"]],
+  // `/var/home` is the real home on Fedora Atomic and Silverblue (`/home` links to it).
+  linux: [["home"], ["var", "home"]],
+};
+// Folders that are one other account's whole profile.
+const SINGLE_PROFILES: Record<HostPlatform, ReadonlyArray<ReadonlyArray<string>>> = {
+  win32: [
+    ["windows", "system32", "config", "systemprofile"],
+    ["windows", "serviceprofiles"],
+  ],
+  darwin: [
+    ["private", "var", "root"],
+    ["var", "root"],
+  ],
+  linux: [["root"]],
 };
 
-/** The ask-list area a path is in (§4.2 rows "profile config and app-data", "other users' data"), or `null`. */
+/** Whether the `compareKey` name is one of the shared profile folders (exact; ASCII case where the volume ignores it). */
+function isShared(name: string | undefined, platform: HostPlatform, windowsVolume: boolean) {
+  if (name === undefined) return false;
+  const style: HostPlatform = windowsVolume ? "win32" : platform;
+  return SHARED_PROFILES[style].some((s) =>
+    style === "linux"
+      ? name === s
+      : [s, s.toLowerCase(), s.toUpperCase(), foldName(s, platform)].includes(name),
+  );
+}
+
+/**
+ * The depths (name counts) of every other-user profile the path is in, found by its `secretKey` names (over-matches,
+ * which only asks more) with the shared folders exempt by `compareKey` (exact).
+ */
+function otherProfileDepths(
+  sNames: ReadonlyArray<string>,
+  cNames: ReadonlyArray<string>,
+  root: string,
+  context: HostReadContext,
+  own: ReadonlyArray<HostPathKeys>,
+): number[] {
+  const { platform } = context;
+  const depths: number[] = [];
+  const parent = (head: ReadonlyArray<string>, offset: number, windowsVolume: boolean) => {
+    const at = offset + head.length;
+    if (sNames.length > at && startsWith(sNames.slice(offset), head)) {
+      if (!isShared(cNames[at], platform, windowsVolume)) depths.push(at + 1);
+    }
+  };
+  const single = (head: ReadonlyArray<string>, offset: number) => {
+    if (startsWith(sNames.slice(offset), head)) depths.push(offset + head.length);
+  };
+  for (const head of PROFILE_PARENTS[platform]) parent(head, 0, platform === "win32");
+  for (const head of SINGLE_PROFILES[platform]) single(head, 0);
+  if (wslVolume(platform, sNames) !== null) {
+    for (const head of PROFILE_PARENTS.win32) parent(head, 2, true);
+    for (const head of SINGLE_PROFILES.win32) single(head, 2);
+  }
+  // The home's own parent folder holds the other profiles too (`D:/Profiles/<x>`, `/export/home/<x>`), unless the
+  // home sits right at a volume root.
+  const home = splitKey(context.home.secretKey);
+  if (home.root === root && home.names.length >= 2) {
+    parent(home.names.slice(0, -1), 0, platform === "win32");
+  }
+  // Listed account homes, except one that holds a profile of the person's own (an account whose home is `/` or
+  // `/home`; matched on `compareKey`, exact).
+  for (const account of context.accountHomes ?? []) {
+    const a = splitKey(account.secretKey);
+    if (a.root !== root || a.names.length === 0) continue;
+    if (own.some((o) => isUnder(o.compareKey, account.compareKey))) continue;
+    single(a.names, 0);
+  }
+  return depths;
+}
+
+// Names directly in a profile that hold its config and app data (besides every dot name). Windows: the profile's
+// registry hive (`NTUSER.DAT` and its logs and backups). Linux `snap/<app>` is each snap's own home.
+const PROFILE_CONFIG: Record<HostPlatform, (name: string) => boolean> = {
+  win32: (n) => n === "appdata" || n.startsWith("ntuser."),
+  darwin: (n) => n === "library",
+  linux: (n) => n === "snap",
+};
+
+/**
+ * The ask-list area a path is in (§4.2 rows "profile config and app-data", "other users' data"), or `null`. The
+ * person's own profiles are found by `compareKey` (exact: `/home/Me`, `C:/Users/weiß` or `/Users/ｍｅ` is not
+ * `/home/me`, `C:/Users/weiss` or `/Users/me`); a path whose keys do not line up name for name (a fold made or removed
+ * a separator, or emptied a name) is unclear and needs the ask.
+ */
 function askArea(path: HostPathKeys, context: HostReadContext): HostAskArea | null {
-  const { platform, home } = context;
-  const key = path.secretKey;
-  if (isUnder(key, home.secretKey)) {
-    const below = splitKey(key).names.slice(splitKey(home.secretKey).names.length);
-    const first = below[0];
-    if (first === undefined) return null;
-    return first.startsWith(".") || PROFILE_CONFIG[platform].includes(first)
-      ? "profile-config"
-      : null;
-  }
-  const names = splitKey(key).names;
-  const usersRoot = platform === "linux" ? "home" : "users";
-  if (
-    names.length >= 2 &&
-    names[0] === usersRoot &&
-    !SHARED_PROFILES[platform].includes(names[1]!)
-  ) {
-    return "other-user";
-  }
-  if (platform === "linux" && names[0] === "root") return "other-user";
-  return null;
+  const { platform } = context;
+  const s = splitKey(path.secretKey);
+  const c = splitKey(path.compareKey);
+  const clean =
+    s.names.length === c.names.length &&
+    s.names.every((n) => n !== "" && n !== "." && n !== ".." && !n.includes("\\"));
+  if (!clean) return "unclear-name";
+  const own = [context.home, ...(context.ownProfiles ?? [])];
+  const mine = own
+    .filter((profile) => isUnder(path.compareKey, profile.compareKey))
+    .map((profile) => splitKey(profile.compareKey).names.length)
+    .reduce<number | null>(
+      (deepest, depth) => (deepest === null || depth > deepest ? depth : deepest),
+      null,
+    );
+  // Another user's profile wins over an own profile above it (a home at `/` or at `/mnt/c/users`).
+  const others = otherProfileDepths(s.names, c.names, s.root, context, own);
+  if (others.some((depth) => mine === null || depth > mine)) return "other-user";
+  if (mine === null) return null;
+  const first = s.names[mine];
+  if (first === undefined) return null;
+  const style = wslVolume(platform, s.names) !== null ? "win32" : platform;
+  return first.startsWith(".") || PROFILE_CONFIG[style](first) ? "profile-config" : null;
 }
 
 const AREA_TEXT: Record<HostAskArea, string> = {
   "profile-config": "your profile's config and app-data areas",
   "other-user": "another user's profile",
+  "unclear-name":
+    "a path with a name that does not compare cleanly (an invisible, look-alike or separator-like character)",
 };
 
+const policyRefusal = (reason: string): HostReadDecision => ({
+  ok: false,
+  kind: "policy",
+  reason: `Host tools refuse every read until the policy is fixed: ${reason}.`,
+});
+
 /**
- * Stage 1's decision for one file read or folder listing. `path` and `context.home` must come from `resolveHostPath`
- * (their keys); the policy's roots too. Refusal reasons are plain text for the agent.
+ * Stage 1's decision for one file read or folder listing. `path` and the context's folders must come from
+ * `resolveHostPath` (their keys); the policy's roots too. Refusal reasons are plain text for the agent.
  */
 export function decide(
   request: { readonly op: HostReadOp; readonly path: HostPathKeys },
   policy: HostReadPolicy,
   context: HostReadContext,
 ): HostReadDecision {
-  const compiled = compilePatterns(policy.extraSecretPatterns);
-  if (!compiled.ok) {
+  const contextIssue = contextProblem(context);
+  if (contextIssue !== null) return policyRefusal(contextIssue);
+  const policyIssue = hostReadPolicyProblem(policy, context.platform);
+  if (policyIssue !== null) return policyRefusal(policyIssue);
+  const pathIssue = keysProblem(request?.path, context.platform);
+  if (pathIssue !== null) {
     return {
       ok: false,
       kind: "policy",
-      reason: `Host tools refuse every read until the policy's secret patterns are fixed: ${compiled.reason}.`,
+      reason: `Host tools refuse this path: ${pathIssue} (keys must come from resolveHostPath).`,
     };
   }
+  const compiled = compilePatterns(policy.extraSecretPatterns);
+  if (!compiled.ok) return policyRefusal(compiled.reason);
   const what = request.op === "list" ? "list" : "read";
-  const pattern = secretMatch(request.path, compiled.patterns, context.home);
+  const pattern = secretMatch(request.path, compiled.patterns, context);
   if (pattern !== null) {
     return {
       ok: false,
