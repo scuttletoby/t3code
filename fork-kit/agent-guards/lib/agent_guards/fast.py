@@ -12,14 +12,15 @@ module reads the event, and:
   - else runs the hook file itself, as __main__, on the same event: from the bytecode the installer wrote beside
     the file the hook really is (versions/<sha>/bin/__pycache__, not beside the /usr/local/bin link), and only a
     checked-hash .pyc of exactly that file's text (hook_code); anything else is compiled from the source as before.
-The fast check and its read of stdin have FAST_BUDGET seconds (an alarm, as the guard's own read of stdin has): past
-that the hook runs on what was read and the rest of stdin, on its own clock, and answers (the guard refuses at its
+The fast check and its read of stdin have FAST_BUDGET seconds: the read waits for stdin with select() up to that time
+and reads only what is ready, so no read is ever cut and no bytes are lost; the check has the rest under an alarm.
+Past it the hook runs on what was read and the rest of stdin, on its own clock, and answers (the guard refuses at its
 5 s budget; a fast check never refuses).
 The hook decides everything the fast check does not; its answer is the answer. Anything unexpected in the fast
 check (a broken event, a machine file problem to report, a missing lib part) goes to the hook, never to a pass.
 tests/fast.test.py runs every case of the hooks' tests both ways and expects the same answer.
 """
-import io, json, os, re, signal, sys
+import io, json, os, re, select, signal, sys, time
 
 TEXT_TOOLS = ('Bash', 'Monitor')   # the tools whose tool_input.command is shell text
 # Seconds for reading stdin and the fast check (ms when all is well). Past it the hook decides on its own clock: the
@@ -154,9 +155,23 @@ def alarm(seconds):
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
 
-def read_stdin(chunks):
-    """Read stdin to its end into `chunks` (a list: what was read stays there when Late cuts the read)."""
+def read_stdin(chunks, deadline):
+    """Read stdin to its end into `chunks` (a list: what was read stays there when Late ends the read), by the
+    time.monotonic() `deadline`. It waits with select() and reads only a stdin that is ready, so os.read never
+    blocks and no alarm is armed: Late comes only while nothing is read. (An alarm that fires just after os.read
+    returns, before its bytes are in `chunks`, loses them, and the hook would read the event without them; #1143.)
+    Where select() cannot wait on fd 0 (no such fd kind for it) nothing more is read here: Late, so the hook reads
+    the rest itself on its own clock. A plain read under the alarm there would bring the same race back."""
     while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Late()
+        try:
+            ready = select.select([0], [], [], left)[0]
+        except (OSError, ValueError):   # select() cannot wait on this fd 0: the hook reads it (no fast pass)
+            raise Late() from None
+        if not ready:
+            raise Late()
         b = os.read(0, 1 << 16)
         if not b:
             return b''.join(chunks)
@@ -201,7 +216,8 @@ def hook_code(hook):
     owner and writable by nobody else. Python itself would also take an unchecked-hash .pyc, or a timestamp one whose
     mtime and size match, without looking at the source, and it looks next to the link: neither is used here.
     Anything else (no .pyc, another Python's cache tag, a changed source, an odd file) compiles the source as
-    `python3 -IB <hook>` does, so the answer is the same, only slower."""
+    `python3 -IB <hook>` does, so the answer is the same, only slower. Either way the code (and every function in
+    it, so a traceback) is named after `hook`, the path given."""
     real = os.path.realpath(hook)
     with open(real, 'rb') as f:
         source, src = f.read(), os.fstat(f.fileno())
@@ -216,6 +232,10 @@ def hook_code(hook):
                     and st.st_uid == src.st_uid and not st.st_mode & 0o022):
                 code = marshal.loads(f.read())
                 if isinstance(code, type(hook_code.__code__)):
+                    # named after the path the hook was given, as the source compiled below is (and as importlib
+                    # names a module's cached code after its file): the .pyc holds the name of the file it was
+                    # compiled from, the installer's temporary folder, gone by now (#1143)
+                    _imp._fix_co_filename(code, hook)
                     return code
     except Exception:   # noqa: BLE001 - no usable bytecode: the source
         pass
@@ -244,9 +264,13 @@ def main(argv):
                          '`agent-guards hooks`)\n')
         return 1
     hook, args, chunks = argv[0], argv[1:], []
-    alarm(FAST_BUDGET)   # before stdin is read: a read or a check that hangs goes to the hook, never to a pass
+    deadline = time.monotonic() + FAST_BUDGET   # a read or a check that hangs goes to the hook, never to a pass
     try:
-        data = read_stdin(chunks)
+        data = read_stdin(chunks, deadline)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Late()
+        alarm(left)   # the check's time: the whole event is in `chunks` by now, an alarm here loses nothing
         ok = not args and passes(hook, data, os.environ)
         alarm(0)
     except Late:   # also one that fires while the alarm is turned off: the timer is one-shot, so this is the last
