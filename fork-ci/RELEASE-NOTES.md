@@ -13,6 +13,13 @@ nothing.
 
 ## After ci/v14
 
+### root-cause: a new action for bug-fix pull request bodies (#864)
+
+[root-cause](actions/root-cause/README.md) reads a pull request that carries a bug label or links a bug or flaky-test
+issue of its repository, and names what its body lacks: a **Cause:** part that points at `file:line`, and a
+**Regression test:** part that names a test file the pull request changes. `mode: report` (the default) only warns;
+`mode: require` fails the step. New, so nothing changes for a project that does not add it.
+
 ### git-clean: `heal`, a job-started hook mode that keeps a checkout only after a trusted job (#1460)
 
 `git_clean.py heal` is for a long-lived runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`). It checks the

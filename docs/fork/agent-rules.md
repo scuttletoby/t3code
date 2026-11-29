@@ -53,6 +53,9 @@ Where a tool enforces a rule, the tool is the authority.
   _Why: each push restarts CI._
 - A test that fails the same way twice is known-failing: its fix goes first, no reruns. _Why: reruns waste CI._
 - "Fixes #N" only when the fix is proven; else "Part of #N". _Why: merging closes the issue._
+- A bug-fix body has a **Cause:** part (what really went wrong, at `file:line`) and a **Regression test:** part (the
+  changed test file, red on the old code); [root-cause](../../fork-ci/actions/root-cause/README.md) checks both.
+  _Why: a patch for one case leaves the cause._
 - Before you merge a PR that is behind main, update it once (`gh pr update-branch`), wait for its CI,
   then merge. Never update PRs that are only waiting, and never on each move of the base. An update that fails on a
   conflict: merge main in locally and fix it; that is a new fix round, and the lenses read it again. _Why: it tests

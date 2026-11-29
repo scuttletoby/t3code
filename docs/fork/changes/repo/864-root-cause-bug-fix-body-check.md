@@ -1,0 +1,5 @@
+- Change: fork-ci action **root-cause**: a pull request that carries a bug label or links a bug or flaky-test issue must name its cause at `file:line` and a regression test file it changes; `report` mode warns, `require` mode fails the step.
+- Why: root-cause fixes were asked for only in prose; nothing checked that a fix says which cause it fixed.
+- Setting: none
+- Default: when a project adds it
+- PR: [#864](https://github.com/scuttletoby/t3code/issues/864)

@@ -1,0 +1,27 @@
+# An example caller of root-cause (README.md). Copy it to .github/workflows/ in the project and pin the release.
+# mode: report never fails; with mode: require, make the job a required check.
+name: Root cause
+
+on:
+  pull_request:
+    # edited: a body edit that adds a part is judged afresh; labeled/unlabeled: a bug label added or removed.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions: {}
+
+concurrency:
+  group: root-cause-${{ github.event.pull_request.number }}
+  cancel-in-progress: true # each run reads the pull request as it is now; only the newest one matters
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read # the body, labels and changed files
+      issues: read # the linked issues' labels and titles
+    steps:
+      # No checkout: the action reads only the API.
+      - uses: scuttletoby/t3code/fork-ci/actions/root-cause@<release sha of ci/vN> # ci/vN
+        with:
+          mode: report
