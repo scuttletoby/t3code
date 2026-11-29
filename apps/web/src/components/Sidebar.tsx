@@ -12,6 +12,7 @@ import {
 import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
+import * as ForkMcp from "./fork/mcpProfile/threadMcpProfileMenu"; // Fork (MCP profile)
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
@@ -144,6 +145,7 @@ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import * as ForkRoles from "./fork/calmSidebar/threadRoleMenu"; // Fork (calm sidebar)
 import { useForkCalmSidebar } from "./fork/calmSidebar/useForkCalmSidebar"; // Fork (calm sidebar)
+import * as ForkCalmList from "./fork/calmSidebar/calmSidebarList"; // Fork (calm sidebar)
 import { useNowMinute } from "../hooks/useNowMinute";
 import {
   useEnvironmentIdentities,
@@ -451,6 +453,7 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
+  readonly forkTop?: ForkCalmList.Top; // Fork (calm sidebar): role rows, drawn above the list
 }) {
   const {
     projectScopeKey,
@@ -579,6 +582,7 @@ function useSidebarThreads(input: {
           };
         });
   const orderedThreads = [
+    ...ForkCalmList.topThreads(input.forkTop), // Fork (calm sidebar): role rows lead, as drawn
     ...pinnedThreads,
     ...(projectFolders === null
       ? activeThreads
@@ -597,6 +601,7 @@ function useSidebarThreads(input: {
   ] as const) {
     for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
   }
+  ForkCalmList.setTopSections(sectionByThreadKey, input.forkTop); // Fork (calm sidebar)
   return {
     ...partition,
     threads,
@@ -641,6 +646,7 @@ function useSidebarThreads(input: {
     threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
     settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
     snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
+    ...ForkCalmList.parkedKeys(input.forkTop, settledThreads, snoozedThreads), // Fork (calm sidebar)
     sectionByThreadKey,
     pinnedKeys: pinnedThreads.map(threadShellKey),
     activeKeys: activeThreads.map(threadShellKey),
@@ -2734,7 +2740,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         // Search results also reach threads in collapsed shelves, which are not rendered rows.
         const thread =
           threadByKeyRef.current.get(threadKey) ??
-          forkCalm.roleThread(threadKey) ?? // Fork (calm sidebar): role rows are not in the list
           searchableThreads.find((candidate) => threadShellKey(candidate) === threadKey);
         if (!thread) return;
         const threadWorkspacePath =
@@ -2763,6 +2768,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ),
           ) ?? null;
         const forkHandoff = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)
+        const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             buildThreadActionMenuItems({
@@ -2803,6 +2809,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               },
               snoozePresets,
               forkHandoff, // Fork (HO5)
+              forkMcpProfile, // Fork (MCP profile)
             }),
             position,
             source,
@@ -2815,6 +2822,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         )
           return;
         if (ForkRoles.runIfThreadRoleMenuAction(threadRef, clicked.value)) return; // Fork (calm sidebar)
+        if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"
@@ -3680,7 +3688,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     };
                     const from = isContextDrag ? null : (dragState?.activeSection ?? null);
                     const items: ReactNode[] = [
-                      ...forkCalm.topRows(renderThreadRow), // Fork (calm sidebar)
                       <SidebarDraftBlock
                         key="draft-sessions"
                         draftIds={draftIds}
@@ -3693,6 +3700,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onNavigateToDraft={navigateToDraft}
                         onDraftContextMenu={handleDraftContextMenu}
                       />,
+                      ...forkCalm.topRows(renderThreadRow), // Fork (calm sidebar): after the drafts, as jumps go
                     ];
                     for (const item of sidebarListItems) {
                       if (item.kind === "thread") {

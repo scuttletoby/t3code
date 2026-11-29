@@ -1291,6 +1291,10 @@ describe("Markdown markers around styled text", () => {
     ) => cdp().send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     const end = editor.state.doc.content.size - 1;
     const hidden = editor.state.doc.textContent;
+    // Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms
+    // focus timer; on a slow runner it can rewrite the caret before ProseMirror
+    // reads the press, and Chrome then ends the drag under the held button.
+    await focusAt(editor, end);
     await mouse("mousePressed", point(end));
     for (const pos of [end - 2, "start bold wo".length + 1, "start bo".length + 1]) {
       await mouse("mouseMoved", point(pos));

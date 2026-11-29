@@ -21,6 +21,7 @@ const { PROMPT_MIRROR_CARDS_SHOWN, promptMirrorItems } = await import("./promptM
 const {
   nextPromptMirrorRead,
   promptMirrorEntries,
+  readPromptMirrorWith,
   PROMPT_MIRROR_POLL_IDLE_MS,
   PROMPT_MIRROR_POLL_SHOWN_MS,
 } = await import("./useForkPromptMirrorItems");
@@ -128,6 +129,35 @@ describe("prompt mirror cards", () => {
     );
     expect(promptMirrorItems([])).toEqual([]);
   });
+
+  it("the count card counts tasks whose prompts are not known apart from waiting prompts", () => {
+    const notKnown = (taskId: string) =>
+      entry({
+        taskId,
+        status: "unknown",
+        kind: null,
+        label: null,
+        promptId: null,
+        reason: "older",
+      });
+    const shown = Array.from({ length: PROMPT_MIRROR_CARDS_SHOWN }, (_, index) =>
+      entry({ promptId: `req-${index}` }),
+    );
+    // On main: "3 more prompts wait" and "1 more prompt waits", the not-known tasks counted as prompts.
+    expect(
+      promptMirrorItems([
+        ...shown,
+        entry({ promptId: "req-x" }),
+        notKnown("t-a"),
+        notKnown("t-b"),
+      ]).at(-1),
+    ).toMatchObject({
+      title: "1 more prompt waits in delegated tasks, and 2 more tasks may be waiting (not known)",
+    });
+    expect(promptMirrorItems([...shown, notKnown("t-a")]).at(-1)).toMatchObject({
+      title: "1 more delegated task may be waiting (not known)",
+    });
+  });
 });
 
 describe("prompt mirror reads", () => {
@@ -142,6 +172,44 @@ describe("prompt mirror reads", () => {
     expect(nextPromptMirrorRead({ type: "elsewhere" })).toBeNull();
     expect(promptMirrorEntries(read)).toEqual([entry()]);
     expect(promptMirrorEntries({ type: "failed" })).toEqual([]);
+  });
+
+  it("cards that are only not known are read at the idle pace, not every 10 s", () => {
+    const notKnown = entry({
+      status: "unknown",
+      kind: null,
+      promptId: null,
+      reason: "unreachable",
+    });
+    // On main: 10 s, so a down machine is tried again every 10 s for each open task.
+    expect(nextPromptMirrorRead({ type: "read", mirror: mirror([notKnown]) })).toBe(
+      PROMPT_MIRROR_POLL_IDLE_MS,
+    );
+    expect(nextPromptMirrorRead({ type: "read", mirror: mirror([notKnown, entry()]) })).toBe(
+      PROMPT_MIRROR_POLL_SHOWN_MS,
+    );
+  });
+
+  it("no primary environment known yet is a failed read, read again later, not another's", async () => {
+    const fetch = answer(mirror([]));
+    vi.stubGlobal("fetch", fetch);
+    env.primary = null;
+    // On main: "elsewhere", which stops the reads until the parent's shell changes.
+    const read = await readPromptMirror(REF);
+    expect(read).toEqual({ type: "failed" });
+    expect(nextPromptMirrorRead(read)).toBe(PROMPT_MIRROR_POLL_IDLE_MS);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("mirror calls that fail to load are a failed read, so the reads go on", async () => {
+    // On main the load's rejection went unhandled and no next read was set.
+    const gone = () => Promise.reject(new TypeError("Failed to fetch dynamically imported module"));
+    expect(await readPromptMirrorWith(gone, REF)).toEqual({ type: "failed" });
+    vi.stubGlobal("fetch", answer(mirror([entry()])));
+    expect(await readPromptMirrorWith(() => import("./promptMirrorApi"), REF)).toEqual({
+      type: "read",
+      mirror: mirror([entry()]),
+    });
   });
 
   it("reads the parent's cards from its own server, by thread id", async () => {
