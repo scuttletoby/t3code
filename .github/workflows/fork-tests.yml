@@ -1101,6 +1101,18 @@ jobs:
           cat "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
+      # The wait above has no output of its own when it times out (a stalled mirror, 2026-11-29):
+      # show what apt was doing. A finished install already printed its whole log, so this stays quiet then.
+      - name: Show the browser secret helper install log after a timeout
+        if: ${{ !cancelled() && steps.apt.outcome == 'failure' }}
+        timeout-minutes: 1
+        run: |
+          if test -s "$RUNNER_TEMP/apt-status"; then exit 0; fi
+          echo "::error::The browser secret helper install did not finish in 5 minutes; the last lines of its log:"
+          tail -n 60 "$RUNNER_TEMP/apt.log" 2>/dev/null || echo "(no apt.log)"
+          echo "apt processes still running:"
+          pgrep -a 'apt|dpkg|http' || echo "(none)"
+
       - name: Build desktop pipeline
         id: build
         if: ${{ !cancelled() && steps.electron.outcome == 'success' && steps.apt.outcome == 'success' && needs.changes.outputs.build != 'false' }}
@@ -1292,12 +1304,25 @@ jobs:
         run: rm -f .github/workflows/mobile-eas-preview-fork.yml
 
       - name: Finish installing browser secret helper build libraries
+        id: apt
         if: steps.shard.outputs.any == 'true'
         timeout-minutes: 5
         run: |
           until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-status")"
+
+      # The wait above has no output of its own when it times out (a stalled mirror, 2026-11-29):
+      # show what apt was doing. A finished install already printed its whole log, so this stays quiet then.
+      - name: Show the browser secret helper install log after a timeout
+        if: ${{ failure() && steps.apt.outcome == 'failure' }}
+        timeout-minutes: 1
+        run: |
+          if test -s "$RUNNER_TEMP/apt-status"; then exit 0; fi
+          echo "::error::The browser secret helper install did not finish in 5 minutes; the last lines of its log:"
+          tail -n 60 "$RUNNER_TEMP/apt.log" 2>/dev/null || echo "(no apt.log)"
+          echo "apt processes still running:"
+          pgrep -a 'apt|dpkg|http' || echo "(none)"
 
       # Fork only, as upstream's Test Server: Vitest's module cache (transformed files, keyed
       # inside by each file's content, the config and Vitest's version), saved only by pushes
