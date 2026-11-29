@@ -265,7 +265,11 @@ A unit wait on a unit systemd does not know when it is asked is refused (`invali
 not started yet, or it ended and systemd forgot it, and counting it as ended would wake the thread at
 once every time (a parent asking before its child started the unit). `unit.missing: "ended"` asks
 for the old answer: it counts as ended at once. A wait stored while systemd knew the unit (and one
-stored before this rule) ends when systemd forgets it, as a transient unit's end.
+stored before this rule) ends when systemd forgets it, as a transient unit's end. When every unit
+check is busy for the few seconds a registration waits, systemd cannot be asked, so the wait is
+refused (`too_many`, try again) and nothing is stored, rather than stored unjudged and ended by its
+first sweep. `missing` is part of the wait's key only when it is `"ended"` (older waits keep their
+key), so the same unit asked with and without it makes two separate waits.
 
 The same switch turns on the delegated result reminder: when a `delegate_task` child ends and its
 result has still not reached the idle parent a couple of minutes later (upstream's own wake did not
