@@ -69,7 +69,7 @@ export const makeProbe =
  * When each machine was first found silent, since it last answered. Pure: the watcher feeds it
  * one probe per machine and tick.
  */
-export const observe = (
+const observe = (
   silentSince: Map<EnvironmentId, number>,
   environmentId: EnvironmentId,
   probe: Probe,
@@ -83,7 +83,7 @@ export const observe = (
 };
 
 /** The time a machine went silent, once it has been silent `after` or longer; else null. */
-export const lostSince = (
+const lostSince = (
   silentSince: ReadonlyMap<EnvironmentId, number>,
   environmentId: EnvironmentId,
   now: number,
@@ -99,13 +99,13 @@ const quoted = (task: OrchestrationV2Subagent) => {
   return label === undefined ? "" : ` "${label}"`;
 };
 
-export const lostText = (task: OrchestrationV2Subagent, since: number, now: number): string => {
+const lostText = (task: OrchestrationV2Subagent, since: number, now: number): string => {
   const remote = task.remoteChild!;
   const minutes = Math.floor((now - since) / 60_000);
   return `Delegated task ${task.id}${quoted(task)} runs on ${remote.label}, which has not answered for ${minutes} minutes (since ${DateTime.formatIso(DateTime.makeUnsafe(since))}). Its thread there is ${remote.threadId} (environmentId ${remote.environmentId}). It may still be running, or it may have pushed, merged or deployed before ${remote.label} went away, so do not run it again by itself: decide what to do, and check the repository's remote for anything it pushed before you redo it. While ${remote.label} is away its task stays open here: if it comes back, its result still arrives and you are told it answers again. task_cancel ends the task here now and stops it there once ${remote.label} answers.`;
 };
 
-export const backText = (task: OrchestrationV2Subagent): string => {
+const backText = (task: OrchestrationV2Subagent): string => {
   const remote = task.remoteChild!;
   return `${remote.label} answers again. Delegated task ${task.id}${quoted(task)} on it (thread ${remote.threadId}) is followed there again: its result arrives here as usual, or task_cancel stops it.`;
 };
