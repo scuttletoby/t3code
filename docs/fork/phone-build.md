@@ -48,8 +48,9 @@ the sign job, gets the key: it checks out only `.github/scripts`, downloads the 
 it, signs it, and checks that it has exactly one signer, a v2 or newer signature, the pinned
 certificate, the fork's application id, the run's version code, a version name ending in
 `-fork.<commit>` and the fork's name, is not debuggable, and has over-the-air updates off
-(`expo.modules.updates.ENABLED` is `false`) in the manifest the APK was really built with, read from
-the APK itself. Anything else is refused, and no signed file is kept. The key is written to a private
+(`expo.modules.updates.ENABLED` is `false` in the `<application>` meta-data, the only one
+expo-updates reads; a `false` entry elsewhere, such as under an activity, does not count) in the
+manifest the APK was really built with, read from the APK itself. Anything else is refused, and no signed file is kept. The key is written to a private
 temporary folder for the signing only and removed afterwards.
 
 The key lives in the repository Environment **`fork-android-release`**, which only `main` can use:
