@@ -121,6 +121,8 @@ export const ForkServerSettingsFields = {
       Effect.succeed(Duration.toMillis(DEFAULT_HEADLESS_USAGE_REFRESH_INTERVAL)),
     ),
   ),
+  /** Antigravity limits from the CLI's own `/usage` report (Google account instances). */
+  antigravityUsageLimits: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Named MCP profiles besides the built-in `all` and `t3-only`; each checked when used. */
   mcpProfiles: McpProfilesFromSettingsFile,
   /** The MCP profile a thread gets; `all` (or empty) is today's behaviour. Read leniently. */
@@ -181,6 +183,7 @@ export const ForkServerSettingsPatchFields = {
   waitChecks: Schema.optionalKey(WaitChecks),
   agentSlots: Schema.optionalKey(AgentSlotsSettingsPatch),
   headlessUsageRefreshInterval: Schema.optionalKey(Schema.DurationFromMillis),
+  antigravityUsageLimits: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad profile or a built-in name (reading the file keeps it as is). */
   mcpProfiles: Schema.optionalKey(McpProfilesPatch),
   /** A profile name, not `inherit`; the server also refuses a name no profile has. */
@@ -243,6 +246,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // `maxPerAccount` is one field, so a patch that names it replaces the whole map.
   agentSlots: "merge-fields",
   headlessUsageRefreshInterval: "replace",
+  antigravityUsageLimits: "replace",
   // One profile per entry, so two people editing different profiles keep both.
   mcpProfiles: { replaceEntries: {} },
   mcpProfile: "replace",
