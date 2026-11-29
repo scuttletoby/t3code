@@ -1197,7 +1197,9 @@ never run) leaves the gate's own rule to decide, with one warning in the log unt
 again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
 never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
 5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
-`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures. The work panel's
+**Per machine** list shows whether the gate finds and asks the kit and its last answer
+(`client.workPanelEnabled`).
 
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
@@ -2120,7 +2122,11 @@ the device knows is asked with the same `fork.workPanel` read, without a thread 
 a separate read, so neither waits on the other). A machine that is not connected, does not answer
 (also after an earlier answer), answers more than three minutes late, or runs a version without the
 capacity read is grey and unknown, with why. Agents above a lowered limit read against the gate's
-own limit. CI runners: busy is the running runs of this thread's repositories (the queue lines),
+own limit. **Per machine** also gives the host kit's line (#882 D8, see `server.agentSlots`): not
+installed, never run (a path others could change, with why), installed but not asked (agent slots
+not in `"enforce"`), or asked, with its last answer since the server started (free, busy with the
+kit's reason, or no answer with why), aged by the server's clock. A machine that looks for no kit
+(not Linux), or an older server, has no line. Finding the kit runs nothing. CI runners: busy is the running runs of this thread's repositories (the queue lines),
 and free is always unknown, since GitHub does not report the hosted runners' cap and the fleet
 starts a runner per job (#13). Under it, each provider account (by its label, no e-mail): session
 and weekly room left (the tightest window of each), from the provider status T3 already reads. A
