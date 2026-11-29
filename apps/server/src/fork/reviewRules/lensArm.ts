@@ -3,7 +3,11 @@
  * override, which is never a person's. Any report of this head whose `nit-only:` line is not a bare `yes` refuses,
  * cited or not; a cited quick check must be the newest, of this head, with no blocker or major.
  */
-import type { EffectiveReviewRules } from "@t3tools/contracts";
+import {
+  type EffectiveReviewRules,
+  REVIEW_SECOND_LENS,
+  reviewSecondRunner,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { fold, readFindings } from "./findings.ts";
@@ -355,6 +359,46 @@ function judge(
   return { rounds, unread, split, passes: passes && rounds.problems.length === 0 };
 }
 
+/**
+ * Why the second reviewer's newest comment does not let `head` through, or null when it does: it must be a report the
+ * gate reads (not edited, not hidden), of this head or its change, with a findings section and no blocker or major.
+ */
+function secondReviewProblem(
+  entry: { readonly at: PostAt; readonly sha: string | null; readonly body: string } | undefined,
+  pull: LensArmPullRequest,
+  head: string,
+  weight: ReviewPlan["weight"],
+): readonly [LensArmCode, string] | null {
+  const lens =
+    `lens ${REVIEW_SECOND_LENS} (this machine's second reviewer for a ${weight} change, review rules: ` +
+    `secondReviewers.${weight})`;
+  const fix = "call lens_start and wait for its report; no override stands in for it";
+  if (entry === undefined)
+    return ["unread", `${lens} has posted no report of this head ${head}: ${fix}`];
+  const where = pull.posts[entry.at[1]]!.where;
+  if (entry.sha === null || !SHA.test(entry.sha)) {
+    return [
+      "unread",
+      `${lens}'s newest comment ${where} reads no head (edited, hidden or no full sha): ${fix}`,
+    ];
+  }
+  if (entry.sha !== head && !(pull.sameChange ?? (() => false))(entry.sha)) {
+    return ["unread", `${lens} reads ${entry.sha}, not this head ${head}: ${fix}`];
+  }
+  const [found, section] = readFindings(entry.body);
+  if (found.length > 0) {
+    const [kind, line] = found[0]!;
+    return ["findings", `${lens} reports a ${kind} at this head (${line}) ${where}`];
+  }
+  if (!section) {
+    return [
+      "findings",
+      `${lens}'s report ${where} has no findings section: it writes \`blocker: none\` and \`major: none\``,
+    ];
+  }
+  return null;
+}
+
 export function planLensArm(input: LensArmInput): LensArmPlan {
   const pr = input.pr.number;
   const refuse = (code: LensArmCode, reason: string): LensArmPlan => ({
@@ -577,6 +621,19 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
           "T3's own override would cover it: that lens posts its report with the lens header as the first line, " +
           "or a person writes an override",
       );
+    }
+    // This machine's second reviewer for the change's weight (`secondReviewers`): the gate does not require it, T3
+    // does. Running, crashed, refused (no runner) or not yet asked, it holds the head: only its own clean report of this
+    // head lets it through, never T3's override, posted or planned. A person's override of this head newer than its
+    // newest comment (or with none) decides without it, as a person's override decides for the gate.
+    const second = reviewSecondRunner(input.rules, plan.weight);
+    if (second !== null) {
+      const entry = entries.get(lensKey(REVIEW_SECOND_LENS));
+      const decided = pull.posts.some(
+        (post, i) => people(post) && (entry === undefined || olderThan(entry.at, [post.when, i])),
+      );
+      const problem = decided ? null : secondReviewProblem(entry, pull, head, plan.weight);
+      if (problem !== null) return refuse(problem[0], problem[1]);
     }
     const now = judge(block, plan, named, pull.posts, pull, head, input.overridePrefix);
     const arm = (override: string | null, rounds: Rounds, notes: string[]): LensArmPlan => ({

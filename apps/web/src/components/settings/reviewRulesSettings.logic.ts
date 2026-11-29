@@ -44,6 +44,7 @@ const FIELD_LABELS: Readonly<Record<string, string>> = {
   runner: "Lens runner",
   lensRunners: "Lens runners",
   weightRunners: "Runners by weight",
+  secondReviewers: "Second reviewers",
   stateQuestion: "State question",
   minors: "Small findings",
   configPath: "Repository config",
@@ -120,6 +121,19 @@ export function effectiveReviewRulesRows(
               label: `Runner for every lens of a ${weight} change`,
               value: formatReviewRunner(runner),
               fromPreset: !Object.hasOwn(value.weightRunners ?? {}, weight),
+            },
+          ];
+    }),
+    ...REVIEW_WEIGHTS.flatMap((weight) => {
+      const runner = effective.secondReviewers[weight];
+      return runner === undefined
+        ? []
+        : [
+            {
+              key: `secondReviewers.${weight}`,
+              label: `Second reviewer of a ${weight} change`,
+              value: formatReviewRunner(runner),
+              fromPreset: !Object.hasOwn(value.secondReviewers ?? {}, weight),
             },
           ];
     }),
