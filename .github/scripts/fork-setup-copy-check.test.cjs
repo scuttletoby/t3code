@@ -158,6 +158,9 @@ const HIT = "steps.node_modules_cache.outputs.cache-hit != 'true'";
 // A step's text without comments and blank lines; the store steps' one fork clause (skip after a
 // node_modules hit) taken out, so everything else must be upstream's text.
 const FORK_CLAUSE = {
+  // Fork: the Vite+ entry links into the home it was made in, so only GitHub-hosted runners use it.
+  "Restore Vite+": [" && runner.environment == 'github-hosted'", ""],
+  "Save Vite+": [" && runner.environment == 'github-hosted'", ""],
   "Restore pnpm store": [" && steps.node_modules_cache.outputs.cache-hit != 'true'", ""],
   "Save pnpm store": ["\n        steps.node_modules_cache.outputs.cache-hit != 'true' &&", ""],
 };
