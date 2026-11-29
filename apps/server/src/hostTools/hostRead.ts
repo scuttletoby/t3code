@@ -1,9 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - the thin real file-system adapter at the end opens handles with node:fs.
 // Fork only (host tools, design docs/fork/host-tools.md §9): the reader, stage 1.4. The core of `host_read`,
 // `host_stat` and `host_list` (no tool wiring yet). It follows the path layer's contract (hostPath.ts): resolve, decide
-// (also the keys a path refusal carries, so nothing below a secret tells what exists there), open `real` as a bare
-// handle that reads nothing (Linux O_PATH: no device, pipe or cloud file is opened, a link at the last part is the
-// link itself), then read the handle's own final path and run it through `resolveHostPath` again, refusing any change
+// (every name the walk entered, on success and on refusal: a folder left with `..`, a link by its own name, so nothing
+// inside a secret or ask area tells what exists there), open `real` as a bare handle that reads nothing (Linux O_PATH:
+// no device, pipe or cloud file is opened, a link at the last part is the link itself), then read the handle's own final path and run it through `resolveHostPath` again, refusing any change
 // (a link swapped in between the two calls), and check the handle itself: a file for a read (link count 1, no hard
 // links), a folder for a listing. Only then is it read, through that handle. A file system that cannot say what it
 // opened is refused before any open (`unsupported`). Every file system call is injected, so it runs on any CI.
@@ -38,6 +38,8 @@ export interface HostHandleStat {
   readonly links: number;
   readonly size: number;
   readonly modifiedMs: number;
+  /** The inode's change time (ctime): set by the system on every write, never by a writer. */
+  readonly changedMs: number;
 }
 
 export interface HostListEntry {
@@ -161,14 +163,21 @@ const codeOf = (error: unknown): string | undefined => {
   return typeof code === "string" ? code : undefined;
 };
 
-/** An open or read that threw. */
-function failed(error: unknown, real: string, what: "opened" | "read"): HostReadRefusal {
+/**
+ * An open or read that threw. A `changed` refusal names the typed path only: what the path is now was never decided
+ * (a part swapped for a link into a secret place).
+ */
+function failed(
+  error: unknown,
+  { real, typed }: { readonly real: string; readonly typed: string },
+  what: "opened" | "read",
+): HostReadRefusal {
   const code = codeOf(error);
   // The path layer checked every folder above and the last part: one of them changed since.
   if (code === "ELOOP" || code === "ENOTDIR") {
     return refusal(
       "changed",
-      `${real} changed after it was checked (a part became a link or a file); refused. Ask again to check it anew.`,
+      `${typed} changed after it was checked (a part became a link or a file); refused. Ask again to check it anew.`,
     );
   }
   if (code === "ENOENT") return refusal("missing", `Nothing is at ${real}.`);
@@ -245,29 +254,37 @@ export async function hostRead(
   }
   const decideOp = op === "list" ? "list" : "read";
   const resolved = await resolveHostPath(request.path, resolveOptions);
+  // Every name the walk entered is decided in walk order before any answer; the first refusal wins, so what exists
+  // inside a refused name never shows. An ask on a folder of the final path passes when the final path is allowed
+  // (a reach or grant root inside an ask area). A stat is decided as a read.
   if (!resolved.ok) {
-    // What the path layer says may depend on what exists there: a policy refusal of those keys comes first.
     for (const keys of resolved.decideFirst) {
       const refused = checkDecision(decideOp, keys, options);
       if (refused !== null) return refused;
     }
     return refusal("path", `Host tools refuse this path: ${resolved.reason}.`);
   }
-  // A stat shows what a read would: it is decided as a read.
-  const refused = checkDecision(decideOp, resolved, options);
-  if (refused !== null) return refused;
+  const finalRefused = checkDecision(decideOp, resolved, options);
+  for (const keys of resolved.entered) {
+    const refused = checkDecision(decideOp, keys, options);
+    if (refused === null) continue;
+    if (refused.kind === "ask" && keys.onFinalPath && finalRefused === null) continue;
+    return refused;
+  }
+  if (finalRefused !== null) return finalRefused;
   if (resolved.missing > 0) return refusal("missing", `Nothing is at ${resolved.real}.`);
 
+  const shown = { real: resolved.real, typed: request.path };
   let handle: HostReadHandle;
   try {
     handle = await options.fs.open(resolved.real);
   } catch (error) {
-    return failed(error, resolved.real, "opened");
+    return failed(error, shown, "opened");
   }
   try {
-    return await readOpened(handle, op, offset, resolved, resolveOptions, options);
+    return await readOpened(handle, op, offset, resolved, shown.typed, resolveOptions, options);
   } catch (error) {
-    return failed(error, resolved.real, "read");
+    return failed(error, shown, "read");
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -278,6 +295,7 @@ async function readOpened(
   op: "read" | "stat" | "list",
   offset: number,
   resolved: HostPathKeys & { readonly real: string },
+  typed: string,
   resolveOptions: Parameters<typeof resolveHostPath>[1],
   options: HostReaderOptions,
 ): Promise<HostReadResult> {
@@ -285,7 +303,7 @@ async function readOpened(
   if (stat.kind !== "file" && stat.kind !== "dir") {
     return refusal(
       "changed",
-      `${resolved.real} became ${stat.kind === "link" ? "a link" : "a device, pipe or socket"} after it was checked; refused. Ask again to check it anew.`,
+      `${typed} became ${stat.kind === "link" ? "a link" : "a device, pipe or socket"} after it was checked; refused. Ask again to check it anew.`,
     );
   }
   // The contract's second way: what was opened must be what was decided. Same keys under the same policy is the same
@@ -306,7 +324,7 @@ async function readOpened(
   ) {
     return refusal(
       "changed",
-      `What was opened for ${resolved.real} is another place (${final}); a link was swapped in after the check. Refused.`,
+      `What was opened for ${typed} is another place; a link was swapped in after the check. Refused. Ask again to check it anew.`,
     );
   }
 
@@ -349,10 +367,14 @@ async function readOpened(
   if (length > 0) {
     // A write during the read can mix two versions in one page.
     const after = await handle.stat();
-    if (after.size !== stat.size || after.modifiedMs !== stat.modifiedMs) {
+    if (
+      after.size !== stat.size ||
+      after.modifiedMs !== stat.modifiedMs ||
+      after.changedMs !== stat.changedMs
+    ) {
       return refusal(
         "changed",
-        `${resolved.real} changed while it was read; read it again (from offset 0 if earlier pages matter).`,
+        `${typed} changed while it was read; read it again (from offset 0 if earlier pages matter).`,
       );
     }
   }
@@ -398,6 +420,8 @@ export function makeNodeHostReadFs(
   base: HostPathFs,
   platform: NodeJS.Platform,
   arch: NodeJS.Architecture,
+  /** Where this process's open handles are named (tests point it at a folder that is not there). */
+  procFds = "/proc/self/fd",
 ): HostReadFs {
   const flags = NodeFSP.constants;
   const confirmsHandles = platform === "linux" && O_PATH_ARCHES.has(arch);
@@ -409,9 +433,10 @@ export function makeNodeHostReadFs(
       // O_PATH | O_NOFOLLOW: a link at the last part is opened as the link itself, nothing is read or opened for real.
       const file = await NodeFSP.open(real, O_PATH | flags.O_NOFOLLOW);
       // The handle's own magic link: reopening it reaches this very file, whatever its path is now.
-      const proc = `/proc/self/fd/${file.fd}`;
+      const proc = `${procFds}/${file.fd}`;
       return {
-        finalPath: () => NodeFSP.readlink(proc),
+        // Without /proc (some containers and chroots) the handle cannot say what it is: unsupported, not missing.
+        finalPath: () => NodeFSP.readlink(proc).catch(() => undefined),
         stat: async () => {
           const stat = await file.stat();
           return {
@@ -419,6 +444,7 @@ export function makeNodeHostReadFs(
             links: stat.nlink,
             size: stat.size,
             modifiedMs: stat.mtimeMs,
+            changedMs: stat.ctimeMs,
           };
         },
         read: async (position, length) => {

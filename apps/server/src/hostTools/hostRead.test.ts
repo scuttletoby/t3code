@@ -69,7 +69,13 @@ const fakeFs = (
           const final = options.finalPaths?.[real];
           return final === null ? undefined : (final ?? real);
         },
-        stat: async () => ({ kind, links: file?.links ?? 1, size, modifiedMs: 1_700_000_000_000 }),
+        stat: async () => ({
+          kind,
+          links: file?.links ?? 1,
+          size,
+          modifiedMs: 1_700_000_000_000,
+          changedMs: 1_700_000_000_000,
+        }),
         read: async (position, length) => {
           counts.reads.push([position, length]);
           if (file?.content === undefined) return new Uint8Array(Math.min(length, size - position));
@@ -670,6 +676,206 @@ describe("hostRead: round 1 (written failing first)", () => {
             return handle.read(position, length);
           },
           stat: async () => ({ ...(await handle.stat()), modifiedMs: 1_700_000_000_000 + reads }),
+        };
+      },
+    };
+    expect(
+      await hostRead({ op: "read", path }, { fs: changing, policy: NO_POLICY, context }),
+    ).toMatchObject({ ok: false, kind: "changed", reason: expect.stringContaining("while") });
+  });
+});
+
+describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "hostRead: round 2, every name the walk enters is decided (written failing first)",
+  () => {
+    const withHome = async (
+      body: (dir: string, options: Parameters<typeof hostRead>[1]) => Promise<void>,
+      policy: (dir: string) => HostReadPolicy = () => NO_POLICY,
+    ) => {
+      const dir = await NodeFSP.realpath(
+        await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "host-read-")),
+      );
+      try {
+        await NodeFSP.mkdir(NodePath.join(dir, "proj", "sub"), { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(dir, "proj", "a.txt"), "hello");
+        await NodeFSP.writeFile(NodePath.join(dir, "a.txt"), "A");
+        const home = await resolveHostPath(dir, { platform: "linux", fs: nodeHostPathFs });
+        if (!home.ok) throw new Error(home.reason);
+        const fs = makeNodeHostReadFs(
+          nodeHostPathFs,
+          "linux",
+          HostProcess.Architecture.defaultValue(),
+        );
+        await body(dir, {
+          fs,
+          policy: policy(dir),
+          context: { platform: "linux", home },
+        });
+      } finally {
+        await NodeFSP.rm(dir, { recursive: true, force: true });
+      }
+    };
+    const all = (paths: ReadonlyArray<string>, options: Parameters<typeof hostRead>[1]) =>
+      Promise.all(
+        paths.flatMap((path) =>
+          (["read", "stat", "list"] as const).map((op) => hostRead({ op, path }, options)),
+        ),
+      );
+
+    it("a folder inside a secret folder, walked into and left with .., gives the same refusal whether it exists or not", async () => {
+      await withHome(async (dir, options) => {
+        // The security lens's example (.ssh) and the code lens's (.gnupg), to a file and to a folder.
+        await NodeFSP.mkdir(NodePath.join(dir, ".ssh", "keys"), { recursive: true });
+        await NodeFSP.mkdir(NodePath.join(dir, ".gnupg", "private-keys-v1.d"), { recursive: true });
+        await NodeFSP.mkdir(NodePath.join(dir, ".gnupg", "sub"), { recursive: true });
+        const tails = [
+          "../../proj/a.txt",
+          "../../a.txt",
+          "../../proj",
+          "../..",
+          "../../nothere/..",
+        ];
+        const paths = (folder: string) => tails.map((tail) => `${dir}/${folder}/${tail}`);
+        for (const [folder, gone] of [
+          [".ssh/keys", ".ssh/nothere"],
+          [".gnupg/private-keys-v1.d", ".gnupg/nothere"],
+          [".gnupg/sub", ".gnupg/nothere"],
+        ] as const) {
+          const there = await all(paths(folder), options);
+          for (const got of there) expect(got).toMatchObject({ ok: false, kind: "secret" });
+          expect(await all(paths(gone), options)).toEqual(there);
+          await NodeFSP.rm(NodePath.join(dir, folder), { recursive: true });
+          expect(await all(paths(folder), options)).toEqual(there);
+        }
+      });
+    });
+
+    it("a folder inside an ask area, walked into and left with .., asks whether it exists or not", async () => {
+      await withHome(async (dir, options) => {
+        await NodeFSP.mkdir(NodePath.join(dir, ".config", "sub"), { recursive: true });
+        const paths = (folder: string) =>
+          ["../../proj/a.txt", "../../proj", "../.."].map((tail) => `${dir}/${folder}/${tail}`);
+        const there = await all(paths(".config/sub"), options);
+        for (const got of there) {
+          expect(got).toMatchObject({ ok: false, kind: "ask", area: "profile-config" });
+        }
+        expect(await all(paths(".config/nothere"), options)).toEqual(there);
+        await NodeFSP.rm(NodePath.join(dir, ".config", "sub"), { recursive: true });
+        expect(await all(paths(".config/sub"), options)).toEqual(there);
+      });
+    });
+
+    it("a link inside a secret folder is decided by its own name too, not only by its target", async () => {
+      await withHome(async (dir, options) => {
+        await NodeFSP.mkdir(NodePath.join(dir, ".ssh"));
+        await NodeFSP.symlink(
+          NodePath.join(dir, "proj", "a.txt"),
+          NodePath.join(dir, ".ssh", "config"),
+        );
+        await NodeFSP.symlink(NodePath.join(dir, "proj"), NodePath.join(dir, ".ssh", "dir"));
+        const there = await all(
+          [`${dir}/.ssh/config`, `${dir}/.ssh/config/x`, `${dir}/.ssh/dir/a.txt`],
+          options,
+        );
+        for (const got of there) expect(got).toMatchObject({ ok: false, kind: "secret" });
+        const absent = await all(
+          [`${dir}/.ssh/nothere`, `${dir}/.ssh/nothere/x`, `${dir}/.ssh/nothere/a.txt`],
+          options,
+        );
+        expect(absent).toEqual(there);
+      });
+    });
+
+    it("still reads through .. and links outside the refused areas, and a reach root inside an ask area", async () => {
+      await withHome(
+        async (dir, options) => {
+          await NodeFSP.symlink(NodePath.join(dir, "proj"), NodePath.join(dir, "lnk"));
+          await NodeFSP.mkdir(NodePath.join(dir, ".config", "app"), { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(dir, ".config", "app", "s.json"), "{}");
+          for (const path of [
+            `${dir}/proj/sub/../a.txt`,
+            `${dir}/lnk/a.txt`,
+            `${dir}/lnk/sub/../a.txt`,
+            `${dir}/.config/app/s.json`,
+          ]) {
+            expect(await hostRead({ op: "stat", path }, options)).toMatchObject({
+              ok: true,
+              kind: "file",
+            });
+          }
+          expect(
+            await hostRead({ op: "stat", path: `${dir}/.config/app/../app/s.json` }, options),
+          ).toMatchObject({ ok: true, kind: "file" });
+        },
+        // `.config/app` is in the reach map: walking through `.config` to it is not an ask.
+        (dir) => ({ ...NO_POLICY, reach: [`${dir}/.config/app`] }),
+      );
+    });
+
+    it("refuses as unsupported, not missing, where /proc is not mounted", async () => {
+      await withHome(async (dir, options) => {
+        const noProc = makeNodeHostReadFs(
+          nodeHostPathFs,
+          "linux",
+          HostProcess.Architecture.defaultValue(),
+          `${dir}/no-proc`,
+        );
+        for (const [op, path] of [
+          ["read", `${dir}/a.txt`],
+          ["stat", `${dir}/a.txt`],
+          ["list", `${dir}/proj`],
+        ] as const) {
+          expect(await hostRead({ op, path }, { ...options, fs: noProc })).toMatchObject({
+            ok: false,
+            kind: "unsupported",
+          });
+        }
+      });
+    });
+  },
+);
+
+describe("hostRead: round 2 minors (written failing first)", () => {
+  it("names the typed path in a changed refusal, never the place the handle turned out to be", async () => {
+    const typed = "/home/me/docs/../docs/notes.txt";
+    const { options } = setup({
+      finalPaths: { "/home/me/docs/notes.txt": "/home/me/.ssh/id_ed25519" },
+    });
+    const got = await hostRead({ op: "read", path: typed }, options);
+    expect(got).toMatchObject({
+      ok: false,
+      kind: "changed",
+      reason: expect.stringContaining(typed),
+    });
+    expect(JSON.stringify(got)).not.toContain(".ssh");
+    for (const [code, kind] of [
+      ["ELOOP", "changed"],
+      ["ENOTDIR", "changed"],
+    ] as const) {
+      const failing = setup({ openErrors: { "/home/me/docs/notes.txt": code } });
+      expect(await hostRead({ op: "read", path: typed }, failing.options)).toMatchObject({
+        ok: false,
+        kind,
+        reason: expect.stringContaining(typed),
+      });
+    }
+  });
+
+  it("refuses a file whose change time moved while it was read (same size and modified time)", async () => {
+    const path = "/home/me/docs/notes.txt";
+    const { fs } = fakeFs(TREE.dirs, TREE.files);
+    let reads = 0;
+    const changing: HostReadFs = {
+      ...fs,
+      open: async (real) => {
+        const handle = await fs.open(real);
+        return {
+          ...handle,
+          read: async (position, length) => {
+            reads++;
+            return handle.read(position, length);
+          },
+          stat: async () => ({ ...(await handle.stat()), changedMs: 1_700_000_000_000 + reads }),
         };
       },
     };
