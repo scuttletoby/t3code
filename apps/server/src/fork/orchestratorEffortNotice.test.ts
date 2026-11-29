@@ -18,6 +18,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -218,7 +219,7 @@ describe("OrchestratorEffortNotice.check", () => {
         } as unknown as OrchestrationV2DomainEvent),
       ).toBe("ignored");
       // An orchestrator pointer whose thread is archived holds no role now.
-      world.state.shells.set(ORCH, shell(ORCH, { archivedAt: "2026-11-29T12:00:00.000Z" }));
+      world.state.shells.set(ORCH, shell(ORCH, { archivedAt: DateTime.makeUnsafe("2026-11-29T12:00:00.000Z") }));
       expect(yield* world.start(notice, ORCH, NO_EFFORT)).toBe("notOrchestrator");
       expect(world.notices()).toEqual([]);
     }),
