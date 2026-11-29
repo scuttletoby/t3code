@@ -517,7 +517,10 @@ named and left (a re-run would judge the old base, and with `cancel-in-progress`
 newer run); a newer run that is listed only then counts even when it has ended, since T3 has not
 read its check runs (the next call does). A red run whose workflow run is on another attempt than in
 the first list (a re-run by hand, or another call) is left too: its latest jobs were read for the
-old attempt. GitHub re-runs
+old attempt. A workflow run whose latest jobs hold none of the check runs T3 read (a new attempt
+started and ended after the check runs were read) is left the same way, not its older red job. The
+note for a newer run says whether it still runs ("once it ends"), started and ended while T3 planned
+("call lens_arm again now"), or had ended with no run of the check and runs again now. GitHub re-runs
 no job while its workflow run still runs other jobs: such a run is named with "call lens_arm again
 after workflow run <id> ends". A red run another App made (the gate App) is named and left: the
 gate judges the head again on a comment, review or dispatch. A run queued again by an earlier call

@@ -262,6 +262,27 @@ describe("which runs are re-run", () => {
     assert.deepStrictEqual(planHeadCheckReruns(runs, late).rerun, []);
   });
 
+  it("latest jobs read, but none is a check run T3 read: the run is left, not its old red job", () => {
+    // The check runs were read before a new attempt (a re-run by hand, another call) started and ended: its job 12
+    // may have passed, and job 11 is an older attempt's.
+    const plan = planHeadCheckReruns(
+      runsOf(actions(11, 1, "completed", "failure")),
+      new Map([[1, { workflow: 100, status: "completed", attempt: 2, jobs: [12] }]]),
+    );
+    assert.deepStrictEqual(plan.rerun, []);
+    assert.deepStrictEqual(
+      plan.stale.map(({ workflowRun, attempt, older }) => [workflowRun, attempt, older.id]),
+      [[1, 2, 11]],
+    );
+    // Latest jobs not read: the newest check run in it still decides.
+    assert.deepStrictEqual(
+      planHeadCheckReruns(runsOf(actions(11, 1, "completed", "failure"))).rerun.map(
+        (run) => run.job,
+      ),
+      [11],
+    );
+  });
+
   it("a newer run of a workflow with nothing red in it, or of another workflow: no note", () => {
     const plan = planHeadCheckReruns(
       runsOf(actions(11, 1, "completed", "success"), actions(21, 2, "completed", "failure")),
