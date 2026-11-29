@@ -1221,22 +1221,32 @@ def own(r, cwds):
     return any(under(c, r['prefixes']) for c in cwds if c)
 
 
+def heavy_scope_of(cgroup, slice_cg):
+    """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
+    One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
+    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
+    if not cgroup or not slice_cg:
+        return None
+    parent, _, leaf = cgroup.rpartition('/')
+    return leaf if parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope') else None
+
+
 def own_job(slice_name, uid=None):
-    """The scope of this user's heavy job the caller runs in (its cgroup is that scope or below it), else None.
-    slice_name: heavy's slice; only a heavy-*.scope right below it is one.
+    """The scope of this user's heavy job the caller runs in (its cgroup is that scope itself: heavy_scope_of), else
+    None. slice_name: heavy's slice.
     From /proc/self/cgroup only, as heavy tells a nested run (in_heavy_scope): $HEAVY_SCOPE is not trusted, since a
-    process that left the scope (`systemd-run --scope`) still has it. Unreadable, cgroup v1 or anywhere else: None."""
+    process that left the scope (`systemd-run --scope`) still has it. Unreadable, cgroup v1, a path that is not in
+    plain form, a cgroup below the scope or anywhere else: None."""
     uid = os.getuid() if uid is None else uid
     text, _err = _small_text(ROOT + '/proc/self/cgroup')
-    line = next((x[3:] for x in (text or '').splitlines() if x.startswith('0::')), None)
-    path = rd.cgroup_path(line) if line is not None else None
-    if path is None:
+    line = next((x[3:].strip() for x in (text or '').splitlines() if x.startswith('0::')), None)    # as heavy's
+    if line is None or rd.cgroup_path(line) != line:
         return None
-    box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'[len(rd.CGROUP):] + '/'
-    scope = path[len(box):].partition('/')[0] if path.startswith(box) else ''
-    # a scope heavy made (in_heavy_scope's test): heavy's own start check, made there, is a nested run and never
-    # asks, so a new job's check is never given another job's room
-    return scope if SCOPE_RE.match(scope) and scope.startswith('heavy-') else None
+    box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'[len(rd.CGROUP):]
+    scope = heavy_scope_of(line, box)
+    return scope if scope is not None and SCOPE_RE.match(scope) else None
 
 
 def own_piece(readings, group, job):
@@ -1305,10 +1315,13 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
                              'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
                             for r in readings['reservations']],
            'notes': list(readings['notes'])}
-    if mine is not None and held_mb is not None:
+    if mine is not None:
+        # always said when the piece was left out, so the object says why it reads more free memory (heldMb None: the
+        # rule could not read the machine, so nothing was counted toward the ask either)
         out['ownJob'] = {'scope': job, 'heldMb': held_mb}
-        out['notes'].insert(0, f'own heavy job {job}: not counted against this ask (it still holds {held_mb} MB, '
-                               'counted toward it)')
+        held = 'what it still holds is not known' if held_mb is None else \
+            f'it still holds {held_mb} MB, counted toward it'
+        out['notes'].insert(0, f'own heavy job {job}: not counted against this ask ({held})')
     if not free and roomy:
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
     elif not free:
