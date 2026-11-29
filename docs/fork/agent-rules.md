@@ -82,7 +82,8 @@ Where a tool enforces a rule, the tool is the authority.
 
 ## The owner
 
-- Automate what does not need the owner. Only real decisions go to them: plain English, recommendation first.
+- Automate what does not need the owner. Only real decisions go to them: plain English, in the
+  [owner-question template](owner-questions.md) (a big decision adds a decision brief).
 - Before asking, read the issue and its comments; ask only what is open. One issue per question, plus a short
   list in chat. A sub-agent asks its orchestrator, never the owner. _Why: repeat questions waste their time._
 - A command the owner must run goes at the top of the reply, ready to paste, for a machine they can reach.
