@@ -5,9 +5,11 @@ import { msg } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import * as ForkRoleMenu from "./fork/calmSidebar/threadRoleMenu.logic"; // Fork (calm sidebar)
 import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
+import * as ForkMcpMenu from "./fork/mcpProfile/threadMcpProfile.logic"; // Fork (MCP profile)
 
 export type ThreadActionMenuId =
   | ForkRoleMenu.ThreadRoleMenuId // Fork (calm sidebar)
+  | ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)
   | "find"
   | "new-thread-on-branch"
   | "filter-by-project"
@@ -137,6 +139,7 @@ export interface ThreadActionMenuState {
   readonly canTurnIntoProject?: boolean;
   readonly forkThreadRole?: ForkRoleMenu.ThreadRoleMenuState | undefined; // Fork (calm sidebar)
   readonly forkHandoff?: ForkHandoffMenu.HandoffMenuState; // Fork (HO5)
+  readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)
 }
 
 /** Local navigation, read markers, and copying remain available to read-only clients. */
@@ -324,6 +327,7 @@ export function buildThreadActionMenuItems(
       : []),
     ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
     ...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)
+    ...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)
     {
       id: "copy",
       label: resolve(msg({ context: "submenu of things to copy" })`Copy`),

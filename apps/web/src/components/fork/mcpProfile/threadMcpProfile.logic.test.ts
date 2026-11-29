@@ -301,6 +301,27 @@ describe("what only the server knows of a thread's profile (fork.mcpProfileFacts
     });
   });
 
+  it("each pick in the menu says what the thread gets, and marks one wider than its parent's (#102)", () => {
+    const facts = factsOf({ child: "narrow" });
+    const [item] = mcpProfileMenuItems(mcpProfileMenuState(settings, "child", shells, facts, true));
+    const pick = (name: string) =>
+      item!.children!.find((c) => c.id === `mcp-profile:pick:${name}`)!;
+    // The parent has docs: a pick of all keeps more, and a pick is never cut down to the parent's.
+    expect(pick("all")).toMatchObject({
+      label: "all (wider than its parent's)",
+      destructive: true,
+      detail: threadPickEffect(settings, "child", "all", shells, facts).text,
+    });
+    expect(pick("all").detail).toMatch(/That is more than the parent's docs/);
+    for (const name of ["docs", "narrow"]) {
+      expect(pick(name)).toMatchObject({
+        label: name,
+        detail: threadPickEffect(settings, "child", name, shells, facts).text,
+      });
+      expect(pick(name).destructive).toBeUndefined();
+    }
+  });
+
   it("marks a thread the assistant started with the owner rule", () => {
     const launched = [shell("launched"), shell("helper", "launched")];
     const facts = factsOf({}, ["launched"]);
