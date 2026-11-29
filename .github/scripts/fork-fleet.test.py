@@ -1464,6 +1464,64 @@ class Dispatch(unittest.TestCase):
             self.assertIn(f'{config} changed since this dispatcher started', log)
             os.close(ff.take_locks(os.path.join(d, 'locks'), [WAITING])[0])   # and it let go of its lock
 
+    def passes(self, outcomes, every=20):
+        """cmd_dispatch over outcomes (None: the pass goes through; an exception: the pass raises it), every s apart
+        on a fake clock: (each line it said, the clock when it was said)."""
+        class Done(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as d:
+            token = os.path.join(d, 'token')
+            with open(token, 'w') as f:
+                f.write('tok\n')
+            os.chmod(token, 0o600)
+            clock, todo, said = [T0], list(outcomes), []
+
+            def one(*_):
+                got = todo.pop(0)
+                if got is not None:
+                    raise got
+
+            def sleep(_):
+                if not todo:
+                    raise Done()
+                clock[0] += every
+
+            args = ff.argparse.Namespace(pool=[WAITING], token_file=token, lock_dir=os.path.join(d, 'locks'),
+                                         once=False, config=ff.CONFIG)
+            with unittest.mock.patch.object(ff, 'dispatch_pass', side_effect=one), \
+                    unittest.mock.patch.object(ff, 'GitHub'), \
+                    unittest.mock.patch.object(ff, 'say', side_effect=lambda m: said.append((m, clock[0]))), \
+                    self.assertRaises(Done):
+                ff.cmd_dispatch(CFG, args, sleep=sleep, now=lambda: clock[0])
+            return [(m.replace(token, 'TOKEN'), t - T0) for m, t in said]
+
+    def test_a_refused_token_is_said_once_not_every_pass_and_its_end_is_said(self):
+        """#929 item 12: while GitHub refuses the token (expired, revoked), every pass stops the same way. That is
+        said once, with the token file, then only every DOWN_EVERY s with the count of passes; the first pass that
+        goes through again says so once. A pass that goes through after passes that did too says nothing."""
+        said = self.passes([http_error(401)] * 5 + [None, None])
+        self.assertEqual(len(said), 2, said)
+        (stopped, at), (back, back_at) = said
+        self.assertEqual(at, 0)
+        self.assertTrue(stopped.startswith('::warning::fork-fleet: this pass stopped (HTTPError: HTTP Error 401: no)'),
+                        stopped)
+        self.assertIn('TOKEN', stopped)   # where the token that GitHub refused is read
+        self.assertEqual(back_at, 100)
+        self.assertEqual(back, 'fork-fleet: passes go through again after 5 stopped passes in a row')
+
+    def test_a_failure_that_lasts_is_said_again_every_down_every_with_its_count(self):
+        said = self.passes([http_error(401)] * 40)   # 800 s of passes 20 s apart
+        self.assertEqual([t for _, t in said], [0, ff.DOWN_EVERY])
+        self.assertIn('still stops every pass (31 passes in a row)', said[1][0])
+
+    def test_another_reason_is_said_at_once_and_a_reason_that_is_not_githubs_names_no_token(self):
+        said = self.passes([http_error(401), http_error(401), urllib.error.URLError('timed out'), None])
+        self.assertEqual([t for _, t in said], [0, 40, 60])
+        self.assertIn('URLError', said[1][0])
+        self.assertNotIn('TOKEN', said[1][0])
+        self.assertEqual(said[2][0], 'fork-fleet: passes go through again after 3 stopped passes in a row')
+
     def test_a_beacon_write_other_than_missing_fails(self):
         self.gh.trouble.append((r'PATCH actions/variables/\w+', http_error(403)))
         with self.assertRaises(urllib.error.HTTPError):
