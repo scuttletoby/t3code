@@ -869,8 +869,11 @@ already have:
 
 Bun, Node and Rust are installed per job by the setup actions, into the job's
 own home, which goes with its copy. The Vite+ cache entry is for GitHub-hosted
-runners only (it links into `/home/runner`), so a fleet job installs Vite+
-from npm. Leave a few tens of GB of disk for
+runners only (it links into `/home/runner`), so a fleet job installs Vite+,
+Node.js and pnpm from npm on every run: an npm outage fails fleet jobs. A
+fleet job restores the other caches but never saves one (its paths are its
+own copy's; `.github/scripts/fork-ci-cache-keys.cjs` checks every save step
+for `runner.environment == 'github-hosted'`). Leave a few tens of GB of disk for
 `/var/lib/fork-fleet/runners`.
 
 #### Seeds (warm caches for a desk pool)
