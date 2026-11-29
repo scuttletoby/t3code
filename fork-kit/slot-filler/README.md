@@ -3,7 +3,8 @@
 Fills free agent slots from a queue folder, by code: a timer runs `slot-filler` every minute, it counts the live
 children of one parent (orchestrator) thread per machine from T3 itself, and starts the highest-priority ready
 items until every machine is full. Slots that no queue item fits take standing work from a backlog folder, and
-slots that stay idle with nothing ready for them make the filler tell the parent. Part of fork issue #870 ("orchestrator logic as software, not prose").
+slots that stay idle with nothing ready for them make the filler tell the parent. A PR that items wait on and whose CI
+check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 One file, Python 3 standard library only: `bin/slot-filler`. Tests: `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
@@ -63,13 +64,18 @@ without printing it).
 - `id` equals the file name; letters, digits, `.`, `_`, `-`. `kind`: `writer`, `lens` or `other`.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
   `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head.
-- `machines`: allowed machines, in order of preference (default: every machine in the config, in config order).
-  `account`, `model`, `effort` default from the config's `defaults`.
+  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
+  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
+- `machines`: allowed machines, in order of preference (default: every machine in the config that takes the
+  item's kind, in config order). Leave it out unless the work really needs one machine: an item pinned to one
+  machine waits for that machine while the others sit idle. `account`, `model`, `effort` default from the
+  config's `defaults`.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_annemette", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
   used is in the started record (`account`) and the log line ("started `<id>` on `<machine>` as `<account>`").
+  On a machine with an `accounts` map (Config), each account is first replaced by the account it runs as there,
+  so an item that names an account only the server has still runs on the other machines, as their account.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
   your whole brief." (`taskTemplate` changes it).
 
@@ -78,9 +84,132 @@ A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThre
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
-(`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and "Read `<lensRules>` fully and follow
-it") and queues one `lens` item pinned to that head, with role `review`. A new head is a new round; at most
-`maxRounds` rounds per lens. Delete the watch file when the PR is done.
+(`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
+lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
+`review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+
+## Red PRs
+
+A red PR never waits silently. When a queue item with `readyWhen` `pr-green` (or a lens-watch file) waits for PR
+`n`, the newest run of `ciCheck` on n's current head **failed** (its conclusion is one of `fixRed.conclusions`,
+default `["failure"]`; pending, a rerun or no run yet is not red), and nobody works on `n`, the filler queues one
+writer item `fix-red-<n>-<head7>` and logs it ("queued fix-red-41-abc1234: PR #41 fork-ci-result failure on
+abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a `fixRed` block or with
+`"enabled": false`.
+
+- **Nobody works on it:** no queued item names the PR (as catch-up-rebase reads it: a `pr` field, an id like
+  `w-fix-<n>`, `#<n>` in the title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief), leaving out lens items and
+  items that only wait for the PR to go green or be merged; no started record like that whose task T3 lists as
+  live (after a handover, under its old parent); no live child of the parent whose title has `#<n>`, `PR <n>` or
+  `pull/<n>` (one the orchestrator started itself). Otherwise it is logged once ("not queueing a fix-red writer for PR #41: queued
+  w-fix-41 works on it").
+- **The item:** kind `writer`, `pr: n`, `readyWhen` `{"type": "pr-red", "pr": n, "head": <head>}`, `fixRed`
+  `{pr, head, for}` (the waiting items). Its brief, `<queueDir>/briefs/fix-red-<n>-<head7>.md`, is the
+  `fixRed.brief` template with `{pr}`, `{head}`, `{head7}`, `{repo}`, `{check}`, `{conclusion}`, `{waiting}`
+  (the waiting items) and `{runs}` (earlier fix-red runs of the PR) filled in; other braces stay as they are.
+  Machines: those the waiting items name, in their order (none when one of them names none: every machine). When
+  every waiting item names machines but none of them is in the config, nothing is queued and that is logged once.
+  Priority: `fixRed.priority` (default 0), raised to one above the highest of the waiting items, every queued
+  lens item and every lens-watch file. `account`, `model`, `effort`, `role`, `isolation` come from `fixRed`.
+- **One per head:** a head whose fix-red started already never gets another. A new head gets a new one, until
+  `fixRed.maxRuns` (2) fix-red items of the PR have started; then the PR is not queued again.
+- **Listed in status:** a PR still red after its fix-red ran on this head, or after `maxRuns` red heads, is noted
+  once in the log and kept in `stateDir/fix-red.json`; `slot-filler status` prints it ("fix-red: PR #41 red on
+  abc1234: 2 fix-red runs on red heads already (...); not queued again: look at it by hand").
+- **Ours, no longer red:** a queued fix-red item (not yet started) whose PR head went green, moved on, or whose PR
+  closed or merged is moved to `fixRed.cancelledDir` (default `cancelled/` next to the queue folder, as
+  catch-up-rebase) and logged. The moved file gets `"cancelled": {"by": "slot-filler", "why", "at"}`: that mark
+  is what tells the filler's own cancels from a drop by hand. One being started (an `inflight/` marker) is left
+  alone, and nothing is cancelled while GitHub cannot be read. A rerun that is still running only makes it wait.
+- **Dropping one by hand:** move `<queueDir>/fix-red-<n>-<head7>.json` to the cancelled folder, or delete it.
+  Either way that head of the PR gets no fix-red writer again; a new head gets one as usual. Any
+  `cancelled/fix-red-<n>-<head7>.json` without the filler's `cancelled.by` mark counts as a drop. A deleted queue
+  file (one the filler queued, with no started record, cancelled file or start in flight) is written to the
+  cancelled folder as `{"id", "fixRed", "droppedByHand"}` on the next run and logged. A drop is noted once and
+  listed in `slot-filler status` ("fix-red: PR #41 red on abc1234: fix-red-41-abc1234 was dropped by hand (...)").
+  To undo a drop, delete that cancelled file.
+
+```json
+"fixRed": {
+  "brief": "/abs/path/fix-red-brief.md",
+  "maxRuns": 2,
+  "priority": 6,
+  "account": "claudeAgent",
+  "effort": "high"
+}
+```
+
+## Autostep (each pull request's next step)
+
+With `"autostep": {"enabled": true, ...}` the filler starts each open pull request's next step itself, from its
+state on GitHub (fork issue #862). Every `everyMinutes` (5) it asks T3 `POST /api/fork/pr-steps` (the same session
+token; it needs `orchestration:read`) for `repository` (default `repo`). T3 reads GitHub once for that (one list
+request, then one detail request for the green heads; an answer is kept two minutes) and judges each pull request
+with the merge gate's own rules (docs/fork/README.md, "Pull request steps route"). The filler acts on each step
+once per pull request and head:
+
+Anything unknown, missing or unreadable means "do nothing and say so", never the label. An answer whose
+`contract` is not 2 (a T3 older than #1270's fix round) is refused whole: no step is acted on.
+
+| Step            | When                                                                                      | What the filler does                                                                                                                                                               |
+| --------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lens`          | green, and some lens report this head needs is missing (T3 names each `{lens, reviewer}`) | one `lens` item per missing pair: a named reviewer, or the weight's `reviewers.<weight>` (normal and light: Opus medium; critical: Opus high and Neon high, two reviewers or more) |
+| `fix`           | red after the re-run grace                                                                | one writer with the failed runs and the error lines of up to 3 job logs                                                                                                            |
+| `fixRound`      | a lens reported a blocker or major on this head, before the last round                    | one writer with the findings (at most 40 listed)                                                                                                                                   |
+| `label`         | every required report is clean (minors only) on this green, mergeable head                | reads the pull request again right before: open, not a draft, same head, from this repository, no hands-off or blocked label, `ciCheck` green; then adds `fork:merge-ready`        |
+| `unlabel`       | labelled ready, but the head has no clean round on its own change                         | takes `fork:merge-ready` off                                                                                                                                                       |
+| `unblock`       | labelled `fork:merge-blocked`, and a newer head merges                                    | takes `fork:merge-blocked` off (the pull request goes on to CI and lenses)                                                                                                         |
+| `rebase`        | conflicting, or labelled `fork:merge-blocked`                                             | one writer `rebase-<pr>-<head7>` (catch-up-rebase's id, #1268) that replays the pull request's own changes onto its base and records a merge (never force, never a plain merge)    |
+| `skip` / `wait` | closed, draft, `do-not-touch`, another repository, past the round cap, CI running, ...    | nothing (logged once)                                                                                                                                                              |
+
+Item ids are `auto-<pr>-<head7>-<step>[-r<round>][-<lens>-<reviewer>]` (and `rebase-<pr>-<head7>`), with
+`"autostep": {"pr", "head", "key"}`. Every value in an id or a file name is checked first (a round is a whole
+number from 1 to 99, a lens or reviewer a tag); a row the filler cannot read is skipped and logged, and the others
+go on. Each brief (`<queueDir>/briefs/<id>.md`) inlines the rules file (`writerRules` for writers, `lensRules` for
+lenses), so a child on another machine gets the whole text; a lens brief names the exact header line, with the
+reviewer's tag. The items have no `readyWhen`, but each checks its pull request again when it starts: one that
+moved, closed, became a draft or got a hands-off label since the sweep does not start (the next sweep cancels it).
+
+- **Work by hand still goes first:** a pull request with other work in flight waits: a queue or backlog item, a
+  start without a clear answer, or a live child naming it by its `pr`/`prs`, `readyWhen` (not `pr-merged`) or
+  `autostep` field, any `#<n>`, `PR <n>` or `pull/<n>` in its title, or a number segment of its id (`w-fix-<n>`,
+  `rebase-<n>-<head7>`); a `lens-watch` file holds that pull request's lens steps. A later step of the same head
+  waits while an earlier one runs.
+- **A reviewer that never reports:** a lens item whose child finished, failed or was dropped, and whose pair T3
+  still asks for a whole sweep later, is queued once more as `<id>-again`; after that the filler stops for that
+  pair and says so (a person looks). The label never comes on a head that lacks a required report.
+- **Cancelled:** a queued (not yet starting) autostep item moves to `cancelledDir` (default `cancelled/` next to
+  the queue; another mount works too) when its pull request's head moved, or it was closed, made a draft or
+  labelled hands-off. Its step is then forgotten, so it is queued again if it is wanted later. A sweep cut short
+  (`cut`) cancels nothing for the pull requests it did not reach. A child already running for a moved head is not
+  stopped: the log says once that its result is stale.
+
+```json
+"autostep": {
+  "enabled": true,
+  "everyMinutes": 5,
+  "repository": "owner/repo",
+  "configPath": ".github/fork-pr-queue.json",
+  "writerRules": "/abs/path/writer-rules.md",
+  "lensRules": "/abs/path/lens-rules.md",
+  "reviewers": {
+    "critical": [
+      { "tag": "opus", "model": "claude-opus-5-5", "effort": "high" },
+      { "tag": "neon", "account": "antigravity", "model": "gemini-4-neon", "effort": "high", "machines": ["main"] }
+    ]
+  },
+  "writer": { "model": "claude-opus-5-5", "effort": "high" },
+  "priority": { "fix": 2, "fixRound": 2, "rebase": 2, "lens": 1 },
+  "labels": { "ready": "fork:merge-ready", "blocked": "fork:merge-blocked", "skip": ["do-not-touch"] }
+}
+```
+
+`configPath` (default `.github/fork-pr-queue.json`), `labels` and each weight's reviewer tags always go to T3,
+and `rerunGraceMinutes` when set. `labels.skip` adds to `do-not-touch`, never drops it. A reviewer or `writer` may
+name `account`, `model`, `effort` and `machines` like a queue item; `reviewers.<weight>` replaces that weight's
+list. The done steps, and when each lens item was first seen settled, are in `stateDir/autostep.json` (written
+after each pull request, so a run stopped half-way keeps what it did; a label added but not written down is seen
+on GitHub next sweep, and a lost or broken file starts again empty without queueing twice).
 
 ## Backlog
 
@@ -171,7 +300,17 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
         }
       }
     },
-    "spare": { "environmentId": "<linked environment id>", "maxAgents": 6, "maxWriters": 3 },
+    "spare": {
+      "environmentId": "<linked environment id>",
+      "maxAgents": 6,
+      "maxWriters": 3,
+      "accounts": { "claudeAgent_second": "claudeAgent", "antigravity": null },
+      "kinds": ["lens", "other"],
+      "inlinePreamble": {
+        "lens": "/abs/path/remote-lens-rules.md",
+        "default": "/abs/path/remote-rules.md"
+      }
+    },
     "wsl": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
@@ -213,7 +352,34 @@ checkout:
   `"isolation": "worktree"` is refused when it is read (logged once, kept) if one of the machines it names, or
   every machine when it names none, has this false. When it names no machines, it runs only where this is true.
 - `inlineBrief` (default: true when the machine has an `environmentId`): the brief's text goes in the task
-  text, since another machine cannot read this machine's files (at most 100,000 characters, else refused).
+  text, since another machine cannot read this machine's files (at most 100,000 characters, else refused). An
+  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute, `~/`, `$HOME/` or
+  `${HOME}/` path, a shell-quoted `"$HOME"/x` too, that is a file here under one of them as written or with its links
+  resolved, such as a rules file it says to read; a path is also tried with up to 8 next words after a space, so
+  `$HOME/my notes.md` is found) is refused on that machine ("names files
+  only this machine has"), and the item goes to the next allowed machine: put that file's text in the brief
+  instead. Files every machine has (`/usr/bin/env`, `/bin/sh`), paths that are not files here (a folder to clone
+  into) and URLs are fine. The in-flight marker keeps the task text a new start checked (`prompt`), and a start
+  asked again from a left-over marker sends that text unchanged, without reading the brief or preamble again (its
+  first try may have made the task; the same request id finds it), and still goes only to the marker's machine. So
+  an edited brief, or an item queued again with the same id, cannot skip the checks, and a retry is never longer
+  than its first try. A marker from before the text was kept is checked as a new start (refused: it stays, with a
+  note, and is asked again only there each run). A machine where an item's brief is refused
+  does not count that item as waiting work for the idle alarm.
+- `inlinePreamble` (`{kind or "default": file}`): a file of this machine whose text goes before an inlined brief
+  of that kind, e.g. the rules for a lens on a linked machine (no `t3-capacity` there, where to clone). A missing
+  file refuses the start on that machine, logged once; the item is kept.
+- `accounts` (`{account: account or null}`): which account an item's account runs as on this machine. An item
+  (or `defaults`) that names `claudeAgent_second`, an account only the server has, runs as `claudeAgent` on a
+  machine mapping it so; `null` means it never runs there (e.g. a provider not signed in there): that account is
+  skipped, and an item with no account left waits with "no account of `<id>` runs on `<machine>`". An account the
+  map does not name runs as it is. The map is followed to its end: with `{"A": "B", "B": null}` an item asking
+  for A never runs there, and an account mapped to itself ends there; a cycle (`{"A": "B", "B": "A"}`) refuses
+  the config ("has a cycle: A -> B -> A"). The usage meter is the mapped account's, and the started record and log
+  line name it. A machine where no account of an item runs does not count that item as waiting work for the idle
+  alarm.
+- `kinds` (default: every kind): the item kinds this machine takes. An item of another kind skips it ("`<machine>`
+  takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
   `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used).
 - `usage`: `maxUsedPercent` (95), `maxAgeMinutes` (90), `cacheDir` (`~/.t3/caches`), `remoteAccounts`
@@ -229,6 +395,9 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
+  machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
+  Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
@@ -254,6 +423,10 @@ checkout:
   The log names the case: `parent idle` (the orchestrator thread had no run to start it under; the machine was not
   asked) or `machine unreachable` (the linked machine did not answer). A machine T3 already lists as offline is
   not asked at all ([Offline machines](#offline-machines)).
+- **`bad_request` on a retry:** the server checks the body before it looks the request id up, so a left-over
+  marker's retry refused `bad_request` may still have a task from its first try. The marker stays (with
+  `stopped`), pinned to that machine, and is not asked again: the log says to check that machine's children and
+  then delete the marker. A new start refused `bad_request` drops its marker as before.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
@@ -282,6 +455,22 @@ checkout:
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
+  (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
+  all its items were queued or its label added. The item ids come from the pull request, head and step, so a step
+  whose items are already in the queue, `started/` or `inflight/` is never queued again: a run that stopped
+  half-way queues only the missing items (each brief and item is written atomically), and a missing, empty or
+  broken state file (logged once) starts again empty without starting anything twice. `lastSweepAt` is written
+  before T3 is asked, so a failing route is asked once per `everyMinutes`, logged once, and the filling goes on.
+  A state file of a newer version is not swept and not written. Done steps older than 30 days are dropped. A
+  label that GitHub refused is tried again next sweep (adding a label twice changes nothing).
+- **Old lens briefs and pinned items:** a lens brief rendered before the rules went inline says "Read `<lensRules>`":
+  on a linked machine that is a file only the server has (when `lensRules` is under `serverOnlyPaths`, e.g. the
+  home folder), so a new start is refused there and runs on the server, as before. Queue items that name `"machines": ["<server>"]` stay pinned: the filler never widens what an item
+  names; drop `machines` from them to let them run anywhere. A config without `accounts`, `kinds`,
+  `inlinePreamble` or `serverOnlyPaths` works as before, except that an inlined brief naming a file under the home,
+  queue or state folder is refused on a linked machine (it could not read it there). An in-flight marker left by
+  an older filler (no `prompt`) is checked as a new start before it is asked again.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
 - **Parent thread gone:** the run stops, logs it and starts nothing.
@@ -300,6 +489,32 @@ checkout:
   next comes 15 minutes later). Each alarm has its own request id (`idle-alarm:<time>`), so T3 sends it once.
   `idle.json` is written only when it changes (the count stops at `passes`), so long idle runs write nothing.
 - **Recovery starts even if caps are now full:** the route's own slot gate still refuses it.
+- **Fix-red, runs again:** the item's id is one per PR head, and the run count is read from `started/`
+  (`fix-red-<n>-*`), so a run with nothing new writes nothing; `fix-red.json` is written only when its list
+  changes. A rerun of the check makes the queued item wait (not cancelled); a rerun that turns the head green
+  cancels it; a rerun that fails again on a head whose item was cancelled queues it again (none has run there).
+- **Fix-red, stops half-way:** the brief is written first, then the item (atomically). A stop between the two
+  leaves a brief and no item: the next run writes both again. A stop after the item finds it queued and does not
+  write it again. A stop between a cancel and the next head's item: the next run queues it. A start stops
+  half-way like any queue item (above).
+- **Fix-red, old or missing files:** no `fixRed` block (an old config): off. A missing template is logged once
+  and nothing is queued. Broken queue files are skipped (they are refused and logged as before). An old started
+  record without `kind` that names the PR and is live counts as working on it. A missing or broken
+  `fix-red.json` is an empty list. Deleting `started/fix-red-<n>-*` records resets the run count. A
+  `cancelled/fix-red-*` file from before the `cancelled.by` mark has no mark, so it counts as a drop for its head:
+  that head was green, moved on or closed when it was cancelled, so this only holds back a rerun that fails again
+  on that same head, or a reopened PR with that head; it is logged and listed in status, and deleting the file
+  lets it be queued. An old `fix-red.json` without `queued` knows no queued items yet: the next run reads them
+  from the queue folder, so a deletion is seen from then on.
+- **Fix-red, drops and stops half-way:** a cancel writes the marked copy to the cancelled folder first (atomically)
+  and then removes the queue file, so there is never an unmarked copy of ours. A stop between the two leaves both:
+  the next run finds the queue file and cancels it again (or keeps it, if the head is red again), and the marked
+  copy is not a drop. `fix-red.json` lists our queued items (`queued`: id to head); it is written after the item,
+  and each run also adds the fix-red items it finds in the queue folder, so a stop before the state is written
+  never makes a queued item look deleted. A start removes the queue file only after its started record is
+  written, so a started item never looks deleted either.
+- **Fix-red, two items waiting on one PR** (two lens items, a lens-watch file and a writer, ...): one fix-red item
+  for the PR head, on the machines of all of them, named in its brief.
 
 ## Install
 
