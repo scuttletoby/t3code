@@ -7,8 +7,11 @@ import { planLensArm, type LensArmCode, type LensArmInput, type LensArmJudged } 
 import type { FindingKind } from "./findings.ts";
 import type { HeadCheckRun } from "./lensArmRerun.ts";
 
-/** The head's CI result as the queue reads it (`fork-ci-result`). */
-export type RoundCi = "green" | "red" | "pending";
+/**
+ * The head's CI result as the queue reads it (`fork-ci-result`). Unknown: the config names no head check, so T3
+ * cannot tell (lens_arm still reads the required checks when it is called).
+ */
+export type RoundCi = "green" | "red" | "pending" | "unknown";
 
 /** A CI result and the commit it is of: only a result of the head the step judges counts. */
 export interface RoundCiResult {
@@ -67,14 +70,21 @@ export type RoundStep =
       readonly message: string;
       readonly findings: ReadonlyArray<RoundFinding>;
     }
-  | { readonly kind: "arm"; readonly pr: number; readonly head: string; readonly round: number }
+  | {
+      readonly kind: "arm";
+      readonly pr: number;
+      readonly head: string;
+      readonly round: number;
+      /** Green, or unknown: no head check in the config, so the orchestrator arms and lens_arm reads the checks. */
+      readonly ci: "green" | "unknown";
+    }
   | {
       readonly kind: "ci";
       readonly pr: number;
       readonly head: string;
       readonly round: number;
-      /** This head's CI result; null: not read, or the result read is of another commit. */
-      readonly ci: RoundCi | null;
+      /** This head's CI result; null: not read, or the result read is of another commit. Red: the orchestrator hears. */
+      readonly ci: Exclude<RoundCi, "green" | "unknown"> | null;
     }
   | {
       readonly kind: "owner";
@@ -111,8 +121,8 @@ const short = (sha: string) => sha.slice(0, 12);
 /** Why the owner is woken: past the cap, a report the gate does not count, one it cannot judge, the last round, or a refusal. */
 type OwnerClass = "cap" | "uncounted" | "unjudged" | "last" | "refused";
 
-/** FNV-1a of `text`, 8 hex digits: a short, stable name for one owner reason in its key. */
-function reasonHash(text: string): string {
+/** FNV-1a of `text`, 8 hex digits: a short, stable name for one owner reason (or finding set) in its key. */
+export function reasonHash(text: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
     h ^= text.charCodeAt(i);
@@ -155,8 +165,8 @@ export function planRoundStep(input: RoundStepInput): RoundStep {
     // Only a CI result of this head counts: a result of another commit is not read.
     const ci =
       input.ci !== null && input.ci.sha.toLowerCase() === plan.head ? input.ci.result : null;
-    return ci === "green"
-      ? { kind: "arm", pr, head: plan.head, round: plan.round }
+    return ci === "green" || ci === "unknown"
+      ? { kind: "arm", pr, head: plan.head, round: plan.round, ci }
       : { kind: "ci", pr, head: plan.head, round: plan.round, ci };
   }
   if (CALLER_CODES.has(plan.code)) {

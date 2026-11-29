@@ -322,8 +322,8 @@ function armInputOf(
 
 /**
  * The round step (roundStep.ts) for one pull request as it stands now, from lens_arm's own reads, and the CI result
- * of its head: the runs of the config's head check on that commit (roundCiOf). Null: review rules are off, or the
- * project has no GitHub repository.
+ * of its head: the runs of the config's head check on that commit (roundCiOf), or unknown when the config names no
+ * head check. Null: review rules are off, or the project has no GitHub repository.
  */
 export const readRoundStep = Effect.fn("lensArm.readRoundStep")(function* (
   world: LensArmWorld,
@@ -333,11 +333,15 @@ export const readRoundStep = Effect.fn("lensArm.readRoundStep")(function* (
   const poster = yield* world.poster;
   const read = yield* readArm(world, pr);
   const head = read.pull?.head.toLowerCase() ?? null;
-  const check = read.config?.headCheck ?? null;
+  // An empty name is no head check (the parser takes any string).
+  const check = read.config?.headCheck || null;
+  // No head check in the config: CI is unknown, never pending forever (the orchestrator is told to arm).
   const ci =
-    head === null || check === null
+    head === null
       ? null
-      : { sha: head, result: roundCiOf(yield* world.headCheckRuns(head, check)) };
+      : check === null
+        ? { sha: head, result: "unknown" as const }
+        : { sha: head, result: roundCiOf(yield* world.headCheckRuns(head, check)) };
   const { pr: call, ...input } = armInputOf(world, world.repo, { pr }, read, poster);
   return planRoundStep({ ...input, pr: { number: call.number }, ci });
 });

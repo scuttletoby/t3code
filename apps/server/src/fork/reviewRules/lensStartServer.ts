@@ -7,7 +7,7 @@ import {
   effectiveReviewRules,
   OrchestratorMcpDelegateTaskInput,
   type EnvironmentId,
-  type ProjectId,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -48,7 +48,8 @@ import {
   READING_PAUSE,
 } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
-import { runRoundAfterReport, type RoundRunWorld } from "./roundRun.ts";
+import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
+import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
 import {
@@ -677,8 +678,6 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
    * post, never posts twice, and no lens report goes up between lens_arm's read and its override.
    */
   const reportLock = yield* Semaphore.make(1);
-  /** One round step at a time: two reports that end a round together send its message once. */
-  const roundLock = yield* Semaphore.make(1);
   const noStart = () =>
     Effect.succeed<StartAnswer>({ type: "refused", code: "orchestration_error", message: "none" });
 
@@ -756,25 +755,27 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       );
     const parent = stored.find((child) => child.childThreadId === args.threadId)?.parentThreadId;
     if (
-      rounds !== undefined &&
+      roundRunner !== null &&
       parent !== undefined &&
       (answer.type === "posted" || answer.type === "already")
     ) {
       // After the report's answer, never holding it up: a step that fails is logged, and the next report runs it.
+      // One pull request's steps take turns in the runner (roundRun.ts); other pull requests never wait on them.
       yield* Effect.forkDetach(
-        roundLock
-          .withPermits(1)(
-            runRoundAfterReport(
-              roundWorldOf(world, {
-                pr: args.pr,
-                projectId: args.projectId,
-                reporter: args.threadId,
-                parent: ThreadId.make(parent),
-                children: stored,
-                deliver: rounds.deliver,
-              }),
-            ),
-          )
+        roundRunner
+          .afterReport({
+            projectId: args.projectId,
+            pr: args.pr,
+            reporter: args.threadId,
+            parent: ThreadId.make(parent),
+            pull: roundPullOf(world, {
+              pr: args.pr,
+              projectId: args.projectId,
+              reporter: args.threadId,
+              parent: ThreadId.make(parent),
+              children: stored,
+            }),
+          })
           .pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning(
@@ -788,10 +789,12 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   });
 
   /**
-   * The round step's world after a lens report (roundRun.ts): the reads are lens_arm's, as the reporter; the writer
-   * is the one open thread of the project that links the pull request and is neither the parent nor a lens child.
+   * One report's view of its pull request for the round step (roundRun.ts): the reads are lens_arm's, as the
+   * reporter; the writers are the parent's open direct children that link the pull request and are no lens child.
+   * Any other thread (one the parent did not start, a lens's own sub-agent, the parent's own parent) is never sent
+   * the fix.
    */
-  const roundWorldOf = (
+  const roundPullOf = (
     world: LensWorld,
     args: {
       readonly pr: number;
@@ -799,19 +802,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       readonly reporter: ThreadId;
       readonly parent: ThreadId;
       readonly children: ReadonlyArray<StoredChild>;
-      readonly deliver: WaitDelivery["deliver"];
     },
-  ): RoundRunWorld => {
-    const skip = new Set<string>([
-      args.parent,
-      ...args.children.flatMap((child) =>
-        child.childThreadId === null ? [] : [child.childThreadId],
-      ),
-    ]);
+  ): RoundPullWorld => {
+    const lenses = new Set<string>(
+      args.children.flatMap((child) => (child.childThreadId === null ? [] : [child.childThreadId])),
+    );
     const repo = world.repo?.toLowerCase() ?? null;
     return {
       step: readRoundStep(armWorldOf(world, args.reporter), args.pr),
-      parent: args.parent,
       writers:
         repo === null
           ? Effect.succeed(null)
@@ -820,7 +818,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
                 snapshot.threads
                   .filter(
                     (shell) =>
-                      !skip.has(shell.id) &&
+                      shell.lineage.relationshipToParent === "subagent" &&
+                      shell.lineage.parentThreadId === args.parent &&
+                      !lenses.has(shell.id) &&
                       (shell.pullRequests ?? []).some(
                         (link) =>
                           link.number === args.pr &&
@@ -832,8 +832,6 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
               ),
               Effect.orElseSucceed(() => null),
             ),
-      deliver: args.deliver,
-      pause: Effect.sleep(ROUND_SEND_PAUSE),
     };
   };
 
@@ -1059,6 +1057,37 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       ...(args.why === undefined ? {} : { why: args.why }),
     });
   });
+
+  /** The round runner (roundRun.ts) with its sends kept in the state folder; none without `rounds`. */
+  const roundRunner =
+    rounds === undefined
+      ? null
+      : makeRoundRunner({
+          store: yield* RoundSends.make(config.stateDir),
+          deliver: rounds.deliver,
+          pause: Effect.sleep(ROUND_SEND_PAUSE),
+          // Before each retry: the head as the reporter reads it (it may be settled; its project still reads).
+          headOf: (record) =>
+            worldFor({
+              threadId: ThreadId.make(record.reporter),
+              projectId: ProjectId.make(record.projectId),
+              start: noStart,
+            }).pipe(
+              Effect.flatMap((world) =>
+                armWorldOf(world, ThreadId.make(record.reporter)).pullHead(record.pr),
+              ),
+            ),
+        });
+  if (roundRunner !== null) {
+    // Sends a restart left half-way go out now, without a further report.
+    yield* Effect.forkDetach(
+      roundRunner.resume.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(`review rounds: resuming sends: ${String(cause).slice(0, 300)}`),
+        ),
+      ),
+    );
+  }
 
   return {
     worldFor,

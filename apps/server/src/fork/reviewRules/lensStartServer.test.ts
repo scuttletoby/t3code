@@ -11,8 +11,10 @@ import type { WaitRecord } from "@t3tools/contracts/waitFor";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
 import { ServerConfig } from "../../config.ts";
@@ -986,9 +988,14 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           pr: 7,
           body,
         });
-      const linked = (id: string) => ({
+      /** A thread that links #7: a top-level one, or a sub-agent of `parent`. */
+      const linked = (id: string, parent: string | null = null) => ({
         id,
-        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id },
+        lineage: {
+          parentThreadId: parent,
+          relationshipToParent: parent === null ? null : "subagent",
+          rootThreadId: parent ?? id,
+        },
         pullRequests: [
           {
             host: "github.com",
@@ -1029,29 +1036,99 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           }),
       );
 
-      it.effect("a major on this head: the one linked writer thread gets the fix message", () =>
+      it.effect(
+        "a major on this head: the orchestrator's one linked child gets the fix message",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            // The orchestrator and its lens child link the pull request too: neither is the writer.
+            shells.set(THREAD, { ...linked(THREAD), ...(shells.get(THREAD) as object) });
+            shells.set(CHILD_THREAD, linked(CHILD_THREAD, THREAD));
+            shells.set("thread-writer", linked("thread-writer", THREAD));
+            // Threads the orchestrator did not start never count: the lens's own sub-agent, another top-level one.
+            shells.set("thread-lens-helper", linked("thread-lens-helper", CHILD_THREAD));
+            shells.set("thread-elsewhere", linked("thread-elsewhere"));
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              ["thread-writer"],
+            );
+            assert.include(sent[0]?.text, "the cache never expires");
+            assert.match(sent[0]?.messageId ?? "", /^review-round-fix:7:a{40}:thread-writer$/u);
+          }),
+      );
+
+      it.effect(
+        "only threads the orchestrator did not start link it: the orchestrator relays the fix",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            shells.set("thread-lens-helper", linked("thread-lens-helper", CHILD_THREAD));
+            shells.set("thread-elsewhere", linked("thread-elsewhere"));
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              [THREAD],
+            );
+            assert.include(sent[0]?.text, "no open thread you started links this pull request");
+          }),
+      );
+
+      it.effect("a send a restart left pending goes out on start, with no further report", () =>
         Effect.gen(function* () {
-          const gh = github(OLD);
-          const shells = orchestrator();
-          // The orchestrator and the lens child link the pull request too: neither is the writer.
-          shells.set(THREAD, { ...linked(THREAD), ...(shells.get(THREAD) as object) });
-          shells.set(CHILD_THREAD, linked(CHILD_THREAD));
-          shells.set("thread-writer", linked("thread-writer"));
+          const gh = github(HEAD);
           const { sent, first, rounds } = yield* roundsOf;
-          const built = yield* make(gh.script, shells, rounds).server;
-          yield* (yield* worldOf(built)).children.add(lensChild);
-          const answer = yield* report(
-            built,
-            "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
-          );
-          assert.strictEqual(answer.type, "posted");
-          yield* Deferred.await(first);
+          const key = `review-round-arm:7:${HEAD}`;
+          const pending = {
+            key,
+            idKey: key,
+            projectId: PROJECT,
+            pr: 7,
+            head: HEAD,
+            reporter: CHILD_THREAD,
+            parent: THREAD,
+            role: "parent",
+            to: THREAD,
+            text: "Call lens_arm for #7",
+            fix: null,
+            state: "pending",
+          };
+          yield* Effect.gen(function* () {
+            const config = yield* ServerConfig;
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            yield* fs.makeDirectory(config.stateDir, { recursive: true });
+            yield* fs.writeFileString(
+              path.join(config.stateDir, "review-round-sends.json"),
+              JSON.stringify({ version: 1, sends: [pending] }),
+            );
+            yield* makeLensStartServer(rounds);
+            yield* Deferred.await(first);
+          }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
           assert.deepStrictEqual(
-            sent.map((message) => message.threadId),
-            ["thread-writer"],
+            sent.map((message) => [message.threadId, message.messageId]),
+            [[THREAD, `${key}:${THREAD}`]],
           );
-          assert.include(sent[0]?.text, "the cache never expires");
-          assert.match(sent[0]?.messageId ?? "", /^review-round-fix:7:a{40}:thread-writer$/u);
+          // The head was read first: a send for a head that moved would be dropped.
+          assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
         }),
       );
 

@@ -160,10 +160,23 @@ describe("the review round step: what comes after the lenses of a head", () => {
 
   it("a clean head arms only on green CI; pending, red or unread CI waits for it", () => {
     const posts = [post("code", B, MAJOR("x")), post("code r2", A)];
-    assert.deepStrictEqual(step({ posts }), { kind: "arm", pr: 7, head: A, round: 2 });
+    assert.deepStrictEqual(step({ posts }), { kind: "arm", pr: 7, head: A, round: 2, ci: "green" });
     for (const ci of ["pending", "red", null] as const) {
       assert.deepStrictEqual(step({ posts, ci }), { kind: "ci", pr: 7, head: A, round: 2, ci });
     }
+  });
+
+  it("no head check in the config: CI is unknown, so arm (the orchestrator is told), never wait forever", () => {
+    const posts = [post("code", B, MAJOR("x")), post("code r2", A)];
+    assert.deepStrictEqual(step({ posts, ci: "unknown" }), {
+      kind: "arm",
+      pr: 7,
+      head: A,
+      round: 2,
+      ci: "unknown",
+    });
+    // A major on the head is still a fix, whatever CI says.
+    kindOf(step({ posts: [post("code", A, MAJOR("x"))], ci: "unknown" }), "fix");
   });
 
   it("a CI result of another commit is not this head's: wait for CI, never arm", () => {
@@ -180,6 +193,7 @@ describe("the review round step: what comes after the lenses of a head", () => {
       pr: 7,
       head: A,
       round: 2,
+      ci: "green",
     });
   });
 
@@ -312,7 +326,7 @@ describe("the review round step: what comes after the lenses of a head", () => {
         pull,
         posts: [post("data-1", A), post("data-2", A), post("second-review", A)],
       });
-      assert.deepStrictEqual(s, { kind: "arm", pr: 7, head: A, round: 1 });
+      assert.deepStrictEqual(s, { kind: "arm", pr: 7, head: A, round: 1, ci: "green" });
     });
   });
 });
