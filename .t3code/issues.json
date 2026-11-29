@@ -1,0 +1,44 @@
+{
+  "labels": {
+    "required": ["type", "size", "area"],
+    "unset": { "prio": "prio:medium" },
+    "groups": { "area": { "prefixes": ["area:"] } },
+    "project": [
+      {
+        "name": "area:agents",
+        "color": "bfdadc",
+        "description": "Orchestration, slots, delegate, handoff, wake-ups, model policy, review rules"
+      },
+      {
+        "name": "area:machines",
+        "color": "bfdadc",
+        "description": "Fleet, placement, capacity, host tools, updates, kits on machines"
+      },
+      {
+        "name": "area:guards",
+        "color": "bfdadc",
+        "description": "Agent guards, hooks, permissions"
+      },
+      {
+        "name": "area:ci",
+        "color": "bfdadc",
+        "description": "Fork CI, runners, merge path, workflows"
+      },
+      {
+        "name": "area:release",
+        "color": "bfdadc",
+        "description": "Upstream sync, releases, signing, adopting the fork in a project"
+      },
+      {
+        "name": "area:ui",
+        "color": "bfdadc",
+        "description": "Web and phone pages, Issues page, assistant UI"
+      },
+      {
+        "name": "area:process",
+        "color": "bfd4f2",
+        "description": "Audits, gardener, general-vs-project, roadmaps"
+      }
+    ]
+  }
+}
