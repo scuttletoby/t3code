@@ -75,7 +75,7 @@ export const MCP_T3_UNGROUPED_TOOL_KITS: Readonly<Record<string, string>> = {
  * Tools in a group other than their toolkit's, each pinned to the toolkit that has it: `playtest`
  * claims a shared test target and runs build and deploy steps, so keeping `waits` (to wait and
  * list tasks) does not give it; `lens_start` starts delegated children, so it needs `orchestration`, and
- * `lens_report` goes with it. The test in personOnlySettings.test.ts checks each row against the toolkit files.
+ * `lens_report` and `lens_arm` go with it. The test in personOnlySettings.test.ts checks each row against the toolkit files.
  */
 export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   Record<string, { readonly toolkit: string; readonly group: McpT3ToolGroup }>
@@ -87,6 +87,8 @@ export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   lens_report: { toolkit: "waits", group: "orchestration" },
   // Fork (assistant): it reads threads (the role pointers), so it goes with the thread tools.
   t3_thread_roles: { toolkit: "waits", group: "threads" },
+  // Fork (review rules): it can merge a pull request, so it goes with lens_start, never with waits.
+  lens_arm: { toolkit: "waits", group: "orchestration" },
 };
 
 /**
