@@ -67,7 +67,7 @@ const approvalItem = (
   );
 
 /** A thread's pending approvals, oldest first, with what each offers. */
-export const pendingApprovals = (projection: {
+const pendingApprovals = (projection: {
   readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
   readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
 }): ReadonlyArray<ListedApproval> =>

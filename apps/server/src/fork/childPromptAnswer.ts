@@ -151,7 +151,7 @@ const refused = (code: ChildPromptAnswerRefusal, reason: string): ChildPromptAns
   reason,
 });
 
-const NOT_OWN_TASK: ChildPromptAnswerRefused = refused(
+export const NOT_OWN_TASK: ChildPromptAnswerRefused = refused(
   "notOwnTask",
   "Only an open task this thread delegated can be answered from here.",
 );
@@ -327,7 +327,7 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
  * The rules that need the request, run where it lives: on its own machine for a linked task,
  * whose machine there checked the caller's task records before it sent the call.
  */
-const planRequestAnswer = (
+export const planRequestAnswer = (
   input: Omit<ChildPromptAnswerInput, "callerTasks">,
 ): ChildPromptAnswerPlan => {
   const request = input.request;
