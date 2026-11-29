@@ -53,6 +53,7 @@ import {
   LensReadError,
   afterCiReport,
   lensStartNamespace,
+  ownerLineMemory,
   runLensStart,
   type CheckoutState,
   type LensStartWorld,
@@ -117,7 +118,7 @@ const encodeCommentBody = (value: { readonly body: string }) =>
       () => new LensReadError({ message: "the report could not be written as JSON" }),
     ),
   );
-/** The most waits lens_start remembers telling the owner of; the oldest go first. */
+/** The most waits lens_start remembers giving the owner line of; the least recently asked go first. */
 const MAX_TOLD_OWNER = 500;
 
 /** How long the after-CI start waits for the thread's run (the wake starts it): 20 tries, 2 s apart. */
@@ -224,20 +225,10 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const config = yield* ServerConfig;
   const children = yield* LensChildren.make(config.stateDir);
   /**
-   * The waits the owner was told of (lens_start's `tellOwnerOnce`), the newest kept. Held in memory: after a restart
-   * the owner hears of a wait that still holds once more.
+   * The waits whose owner line an earlier answer gave (lens_start's `ownerLineGivenBefore`), the newest kept. Held in
+   * memory: after a restart a wait that still holds is told as new once more.
    */
-  const toldOwner = new Set<string>();
-  const tellOwnerOnce = (key: string) =>
-    Effect.sync(() => {
-      if (toldOwner.has(key)) return false;
-      toldOwner.add(key);
-      if (toldOwner.size > MAX_TOLD_OWNER) {
-        const oldest = toldOwner.values().next().value;
-        if (oldest !== undefined) toldOwner.delete(oldest);
-      }
-      return true;
-    });
+  const ownerLineGivenBefore = ownerLineMemory(MAX_TOLD_OWNER);
   const postedOverrides = yield* LensArmOverrides.make(config.stateDir);
 
   const run = (
@@ -569,7 +560,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       children,
       childRunning,
       start: args.start,
-      tellOwnerOnce,
+      ownerLineGivenBefore,
       ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
       parentThreadId: args.threadId,
       now: Clock.currentTimeMillis.pipe(

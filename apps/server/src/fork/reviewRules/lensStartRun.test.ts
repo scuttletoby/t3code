@@ -16,6 +16,7 @@ import {
   delegateInputOf,
   lensPosts,
   lensStartNamespace,
+  ownerLineMemory,
   parseQueueConfig,
   runLensStart,
   type CheckoutState,
@@ -94,7 +95,7 @@ interface Scene {
   waitForCi?: () => WaitForCiAnswer;
   /** The head GitHub names at the second read (just before the start). */
   headLater?: string;
-  /** The waits the owner was told of (tellOwnerOnce), shared across calls of one test. */
+  /** The waits whose owner line an earlier answer gave (ownerLineGivenBefore), shared across calls of one test. */
   told?: Set<string>;
 }
 
@@ -159,11 +160,11 @@ function world(scene: Scene = {}) {
     ...(scene.told === undefined
       ? {}
       : {
-          tellOwnerOnce: (key: string) =>
+          ownerLineGivenBefore: (key: string) =>
             Effect.sync(() => {
-              const first = !scene.told!.has(key);
+              const before = scene.told!.has(key);
               scene.told!.add(key);
-              return first;
+              return before;
             }),
         }),
     waitForCi: (args) =>
@@ -693,12 +694,12 @@ describe("lens_start: a second reviewer whose provider cannot run it waits (#888
         assert.include(first.next, "Tell the owner now");
         assert.include(first.next, "holds the head");
 
-        // Again on the same head: it waits again, but the owner is not told twice.
+        // Again on the same head: it waits again, and the caller is asked not to tell the owner twice.
         const again = yield* runLensStart(w, { pr: 7 });
         assert.lengthOf(again.waiting, 1);
-        assert.isUndefined(again.owner);
-        assert.include(again.next, "The owner was told of this wait already.");
-        assert.notInclude(again.next, "Tell the owner now");
+        assert.strictEqual(again.owner, first.owner);
+        assert.include(again.next, "An earlier lens_start answer gave this wait's owner line");
+        assert.include(again.next, "do not tell them again");
       }),
   );
 
@@ -724,12 +725,70 @@ describe("lens_start: a second reviewer whose provider cannot run it waits (#888
       assert.deepStrictEqual(result.refused, []);
       assert.lengthOf(result.waiting, 1);
       assert.strictEqual(result.waiting[0]!.why, "out_of_usage");
-      // No tellOwnerOnce in the world: the call tells.
+      // No ownerLineGivenBefore in the world: the call tells.
       assert.include(result.owner!, "out of usage");
       assert.match(result.next, /^Nothing started\. Waiting, not started: lens second-review/);
       const report = afterCiReport(7, HEAD, result);
       assert.include(report!, "started nothing: lens second-review waits on its runner");
       assert.include(report!, `Tell the owner: ${result.owner!}`);
+    }),
+  );
+
+  it.effect("an after-CI re-run (lost send, timeout, restart) still tells the owner", () =>
+    Effect.gen(function* () {
+      const { w } = world({
+        rules: RULES,
+        changes: [["M", ".github/ci.yml"]],
+        told: new Set<string>(),
+        pull: {
+          posts: [
+            lensPost("code", HEAD, "2026-11-20T00:00:00Z"),
+            lensPost("state", HEAD, "2026-11-20T00:00:01Z"),
+          ],
+        },
+        start: (child) =>
+          child.lens === "second-review"
+            ? HELD
+            : { type: "started", taskId: "t", childThreadId: null },
+      });
+      // The wait's action runs, and its text is not delivered; WaitService runs it again.
+      const lost = afterCiReport(7, HEAD, yield* runLensStart(w, { pr: 7, head: HEAD }));
+      assert.include(lost!, "Tell the owner: Review of #7");
+      const delivered = afterCiReport(7, HEAD, yield* runLensStart(w, { pr: 7, head: HEAD }));
+      assert.include(delivered!, "Tell the owner: Review of #7");
+      assert.include(delivered!, "does not swap it for another model");
+    }),
+  );
+
+  it.effect("a repeat after a lost answer is never told the owner heard it", () =>
+    Effect.gen(function* () {
+      const { w } = world({
+        rules: RULES,
+        changes: [["M", ".github/ci.yml"]],
+        told: new Set<string>(),
+        start: (child) =>
+          child.lens === "second-review"
+            ? SIGNED_OUT
+            : { type: "started", taskId: `task-${child.lens}`, childThreadId: null },
+      });
+      yield* runLensStart(w, { pr: 7 }); // its answer is lost (an MCP timeout, a dropped session)
+      const repeat = yield* runLensStart(w, { pr: 7 });
+      assert.notInclude(repeat.next, "was told");
+      assert.include(repeat.next, "if that answer did not reach you, tell the owner now");
+      assert.include(repeat.next, repeat.owner!);
+      assert.include(repeat.owner!, "#7 at aaaaaaa");
+    }),
+  );
+
+  it.effect("the owner-line memory keeps the newest, a touched key moved to the newest", () =>
+    Effect.gen(function* () {
+      const givenBefore = ownerLineMemory(2);
+      assert.isFalse(yield* givenBefore("a"));
+      assert.isFalse(yield* givenBefore("b"));
+      assert.isTrue(yield* givenBefore("a")); // a is the newest now, b the oldest
+      assert.isFalse(yield* givenBefore("c")); // b goes, not a
+      assert.isTrue(yield* givenBefore("a"));
+      assert.isFalse(yield* givenBefore("b"));
     }),
   );
 

@@ -142,10 +142,11 @@ export interface LensStartWorld {
     readonly checks: ReadonlyArray<string>;
   }) => Effect.Effect<WaitForCiAnswer>;
   /**
-   * Whether the owner is told of a waiting lens now: true the first time for its key (repository, pull request,
-   * head, lens, runner, why), false after. Absent: every call tells.
+   * Whether an earlier answer already gave the owner line of a waiting lens (key: repository, pull request, head,
+   * lens, runner, why); it remembers this one. It only picks the words of `next`: an answer can be lost after it was
+   * built, so the line is carried every time and never said to be told (ownerLineMemory). Absent: never given before.
    */
-  readonly tellOwnerOnce?: (key: string) => Effect.Effect<boolean>;
+  readonly ownerLineGivenBefore?: (key: string) => Effect.Effect<boolean>;
   /** The thread that starts the children; stored with each one. */
   readonly parentThreadId?: string;
   readonly now?: Effect.Effect<string>;
@@ -173,7 +174,7 @@ export interface LensStartResult {
   readonly refused: ReadonlyArray<string>;
   /** Second reviewers whose provider is signed out, cannot run or is out of usage: not started, never swapped. */
   readonly waiting: ReadonlyArray<LensStartWaiting>;
-  /** What to tell the owner about `waiting`, only the first time for that wait (`tellOwnerOnce`). */
+  /** What to tell the owner about `waiting`, on every answer with a wait; `next` says if an earlier one gave it. */
   readonly owner?: string;
   readonly notes: ReadonlyArray<string>;
   readonly waitId?: string;
@@ -342,7 +343,7 @@ const ownerLineOf = (pr: number, head: string, waiting: ReadonlyArray<LensStartW
     .map((w) => `the second reviewer (${runnerText(w.runner)}) waits: ${waitText(w)}`)
     .join(
       "; ",
-    )}. T3 does not swap it for another model; the pull request is not armed until it has read the head. Sign that provider in, or wait for its usage, then lens_start starts it.`;
+    )}. T3 does not swap it for another model; the pull request is not armed until it has read the head or a person overrides it. Sign that provider in, or wait for its usage, then lens_start starts it.`;
 
 const refusedResult = (
   pr: number,
@@ -411,8 +412,27 @@ const readPlan = Effect.fn("lensStart.readPlan")(function* (
 });
 
 /**
+ * lens_start's `ownerLineGivenBefore` held in memory: the newest `max` keys, a key moved to the newest on each touch,
+ * so a wait that still holds is never the first one forgotten.
+ */
+export const ownerLineMemory = (max: number) => {
+  const given = new Set<string>();
+  return (key: string) =>
+    Effect.sync(() => {
+      const before = given.delete(key);
+      given.add(key);
+      if (given.size > max) {
+        const oldest = given.values().next().value;
+        if (oldest !== undefined) given.delete(oldest);
+      }
+      return before;
+    });
+};
+
+/**
  * What the after-CI start tells its thread (the wait's wake): null when every lens started; else what was refused and
- * what waits, and the owner's line the first time a wait is told.
+ * what waits, and always the owner's line. The wait's action runs again after a restart, a timeout or a failed send,
+ * and only the delivered run's text reaches the thread, so the line is never left to an earlier run.
  */
 export const afterCiReport = (pr: number, head: string, result: LensStartResult): string | null => {
   if (result.refused.length === 0 && result.waiting.length === 0) return null;
@@ -424,7 +444,9 @@ export const afterCiReport = (pr: number, head: string, result: LensStartResult)
   ];
   return (
     `lens_start for #${pr} at ${short(head)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${missed.join("; ")}` +
-    (result.owner === undefined ? "" : `. Tell the owner: ${result.owner}`)
+    (result.waiting.length === 0
+      ? ""
+      : `. Tell the owner: ${ownerLineOf(pr, head, result.waiting)}`)
   );
 };
 
@@ -634,20 +656,22 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
       attempt: child.attempt,
     });
   }
-  // The owner hears of a wait once per pull request head, lens, runner and why, not at every call.
-  let toldNow = false;
+  // The owner hears of a wait once per pull request head, lens, runner and why. Only the caller knows whether an
+  // earlier answer reached it, so the line is in every answer, and a repeat asks it not to tell twice.
+  let newWait = false;
   for (const w of waiting) {
     const key = `${repo}#${request.pr}/${head}/${w.lens}/${w.runner.driver}\u0000${w.runner.model}\u0000${w.runner.effort}/${w.why}`;
-    if (world.tellOwnerOnce === undefined || (yield* world.tellOwnerOnce(key))) toldNow = true;
+    if (world.ownerLineGivenBefore === undefined || !(yield* world.ownerLineGivenBefore(key)))
+      newWait = true;
   }
-  const owner = waiting.length > 0 && toldNow ? ownerLineOf(request.pr, head, waiting) : undefined;
+  const owner = waiting.length > 0 ? ownerLineOf(request.pr, head, waiting) : undefined;
   const waitNext =
-    waiting.length === 0
+    owner === undefined
       ? ""
       : ` Waiting, not started: ${waiting.map((w) => `lens ${w.lens} on its runner (${runnerText(w.runner)}): ${waitText(w)}`).join("; ")}. It is not swapped for another model, and it holds the head (lens_arm arms nothing it has not read): call lens_start again once that provider is signed in or has usage again.` +
-        (owner === undefined
-          ? " The owner was told of this wait already."
-          : ` Tell the owner now, in these words: "${owner}"`);
+        (newWait
+          ? ` Tell the owner now, in these words: "${owner}"`
+          : ` An earlier lens_start answer gave this wait's owner line: if you told the owner then, do not tell them again; if that answer did not reach you, tell the owner now, in these words: "${owner}"`);
   const told = { waiting, ...(owner === undefined ? {} : { owner }) };
   if (started.length === 0 && allRefused.length === 0) {
     return {
