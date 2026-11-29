@@ -42,6 +42,7 @@
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
           ".github/fork-windows-tests-upstream.json",
+          "apps/server/src/fork/childPromptAnswer.ts",
           "docs/fork/gate-trust.md",
           "fork-ci/**",
           "fork-kit/gh-apps/**",
