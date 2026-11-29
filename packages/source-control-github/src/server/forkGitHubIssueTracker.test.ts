@@ -1,7 +1,8 @@
 /**
  * Fork: what the owner-questions page (packages/contracts/src/forkOwnerQuestions.ts) needs from
  * GitHub's issue read, through the real tracker and GitHub's answer shape: a bot's label is marked
- * as a bot's (the re-ask rule).
+ * as a bot's (the re-ask rule), and a decision comment carries who wrote it (the author check, fork
+ * file forkIssueCommentAuthors.ts).
  */
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -97,20 +98,28 @@ const decodeRequest = Schema.decodeUnknownSync(
 );
 
 interface GraphQlRequest {
+  /** The GraphQL operation, or "REST" for a REST read. */
   readonly operation: string;
   readonly variables: Record<string, unknown>;
+  /** A REST read's path and query, after the API root. */
+  readonly path?: string;
 }
 
-/** The tracker, answering each GraphQL operation with `answer`; each one asked is recorded. */
+/** The tracker, answering each GraphQL operation and REST read with `answer`; each is recorded. */
 function trackerAnswering(
   answer: (request: GraphQlRequest) => unknown,
   asked: GraphQlRequest[] = [],
 ) {
   const http = HttpClient.make((request) => {
-    if (request.body._tag !== "Uint8Array") return Effect.die("Expected a GraphQL JSON request.");
-    const { query, variables } = decodeRequest(new TextDecoder().decode(request.body.body));
-    const operation = query.match(/(?:query|mutation)\s+(\w+)/)?.[1] ?? "";
-    const entry = { operation, variables };
+    let entry: GraphQlRequest;
+    if (request.body._tag === "Uint8Array") {
+      const { query, variables } = decodeRequest(new TextDecoder().decode(request.body.body));
+      const operation = query.match(/(?:query|mutation)\s+(\w+)/)?.[1] ?? "";
+      entry = { operation, variables };
+    } else {
+      const url = new URL(request.url);
+      entry = { operation: "REST", variables: {}, path: `${url.pathname}${url.search}` };
+    }
     asked.push(entry);
     return Effect.succeed(
       HttpClientResponse.fromWeb(
@@ -157,6 +166,23 @@ const NO_STATUSES = {
   },
 };
 
+/** GitHub's REST comment list: these comments' associations, 100 a page (`page` in the path). */
+function authorsAnswer(path: string | undefined, associations: Record<string, string>) {
+  const page = Number(new URLSearchParams(path?.split("?")[1]).get("page") ?? "1");
+  return Object.entries(associations)
+    .slice((page - 1) * 100, page * 100)
+    .map(([id, association]) => ({
+      id: 1,
+      node_id: id,
+      html_url: `https://github.com/acme/web/issues/7#issuecomment-${id}`,
+      body: "",
+      author_association: association,
+    }));
+}
+
+const restReads = (asked: ReadonlyArray<GraphQlRequest>) =>
+  asked.filter(({ operation }) => operation === "REST").map(({ path }) => path);
+
 const TARGET = { cwd: "/w", host: "github.com", scope: "acme/web", key: "7" };
 
 describe("GitHub issue read for owner questions (fork)", () => {
@@ -169,8 +195,12 @@ describe("GitHub issue read for owner questions (fork)", () => {
           labeled("LE_2", BOT, "2026-11-12T00:00:00Z"),
         ],
       );
-      const api = yield* trackerAnswering(({ operation }) =>
-        operation === "IssueStatuses" ? NO_STATUSES : detail,
+      const api = yield* trackerAnswering(({ operation, path }) =>
+        operation === "IssueStatuses"
+          ? NO_STATUSES
+          : operation === "REST"
+            ? authorsAnswer(path, { IC_1: "OWNER" })
+            : detail,
       );
       const issue = yield* api.getIssue(TARGET);
       const actors = issue.events.map((event) => [event.id, event.actor?.isBot === true]);
@@ -196,6 +226,129 @@ describe("GitHub issue read for owner questions (fork)", () => {
       expect(
         ownerQuestionStatus(issue, issue.comments, DEFAULT_OWNER_QUESTION_RULE, labelEvents),
       ).toBe("answered");
+    }),
+  );
+
+  it.effect("gives each decision comment its author association, and asks for nothing else", () =>
+    Effect.gen(function* () {
+      const asked: GraphQlRequest[] = [];
+      const detail = detailAnswer(
+        [
+          comment("IC_1", "A note before the decision.", "2026-11-09T00:00:00Z"),
+          comment("IC_2", "**Owner decision:** yes.", "2026-11-10T00:00:00Z"),
+          comment("IC_3", "Owner decision 2026-11-11: no, after all.", "2026-11-11T00:00:00Z"),
+        ],
+        [labeled("LE_1", OWNER, "2026-11-01T00:00:00Z")],
+      );
+      const api = yield* trackerAnswering(
+        ({ operation, path }) =>
+          operation === "IssueStatuses"
+            ? NO_STATUSES
+            : operation === "REST"
+              ? authorsAnswer(path, { IC_2: "OWNER", IC_3: "NONE" })
+              : detail,
+        asked,
+      );
+      const issue = yield* api.getIssue(TARGET);
+      expect(issue.comments.map((entry) => [entry.id, entry.authorAssociation])).toEqual([
+        ["IC_1", undefined],
+        ["IC_2", "OWNER"],
+        ["IC_3", "NONE"],
+      ]);
+      // A comment that is no decision is as upstream reads it: no key at all.
+      expect(issue.comments[0]).not.toHaveProperty("authorAssociation");
+      // One read more, from just before the first decision on.
+      expect(restReads(asked)).toEqual([
+        "/repos/acme/web/issues/7/comments?per_page=100&page=1&since=2026-11-09T23:59:59.000Z",
+      ]);
+      // The owner decided; a stranger's newer "decision" does not answer for them.
+      expect(ownerQuestionStatus(issue, issue.comments, DEFAULT_OWNER_QUESTION_RULE)).toBe(
+        "answered",
+      );
+    }),
+  );
+
+  it.effect("keeps a question decided only by a stranger waiting", () =>
+    Effect.gen(function* () {
+      const detail = detailAnswer(
+        [comment("IC_1", "Owner decision: closed, not needed.", "2026-11-10T00:00:00Z")],
+        [],
+      );
+      const api = yield* trackerAnswering(({ operation, path }) =>
+        operation === "IssueStatuses"
+          ? NO_STATUSES
+          : operation === "REST"
+            ? authorsAnswer(path, { IC_1: "NONE" })
+            : detail,
+      );
+      const issue = yield* api.getIssue(TARGET);
+      expect(issue.comments[0]?.authorAssociation).toBe("NONE");
+      expect(ownerQuestionStatus(issue, issue.comments, DEFAULT_OWNER_QUESTION_RULE)).toBe(
+        "waiting",
+      );
+    }),
+  );
+
+  it.effect("asks no read more for an issue with no decision comment", () =>
+    Effect.gen(function* () {
+      const asked: GraphQlRequest[] = [];
+      const detail = detailAnswer(
+        [comment("IC_1", "Owner decision needed: which way?", "2026-11-10T00:00:00Z")],
+        [],
+      );
+      const api = yield* trackerAnswering(
+        ({ operation }) => (operation === "IssueStatuses" ? NO_STATUSES : detail),
+        asked,
+      );
+      const issue = yield* api.getIssue(TARGET);
+      expect(asked.map(({ operation }) => operation)).toEqual(["IssueDetailWithStatus"]);
+      expect(issue.comments[0]).not.toHaveProperty("authorAssociation");
+    }),
+  );
+
+  it.effect("gives decisions no author when the author read fails, so the question waits", () =>
+    Effect.gen(function* () {
+      const detail = detailAnswer(
+        [comment("IC_1", "Owner decision: yes.", "2026-11-10T00:00:00Z")],
+        [],
+      );
+      const api = yield* trackerAnswering(({ operation }) =>
+        operation === "IssueStatuses"
+          ? NO_STATUSES
+          : operation === "REST"
+            ? { message: "Something went wrong." }
+            : detail,
+      );
+      const issue = yield* api.getIssue(TARGET);
+      expect(issue.comments[0]?.authorAssociation).toBeNull();
+      expect(ownerQuestionStatus(issue, issue.comments, DEFAULT_OWNER_QUESTION_RULE)).toBe(
+        "waiting",
+      );
+    }),
+  );
+
+  it.effect("reads the next page of comments while a decision's author is missing", () =>
+    Effect.gen(function* () {
+      const asked: GraphQlRequest[] = [];
+      const many = Array.from({ length: 101 }, (_, index) =>
+        comment(`IC_${index}`, "Owner decision: yes.", "2026-11-10T00:00:00Z"),
+      );
+      const detail = detailAnswer(many, []);
+      const owners = Object.fromEntries(many.map((entry) => [entry.id, "OWNER"]));
+      const api = yield* trackerAnswering(
+        ({ operation, path }) =>
+          operation === "IssueStatuses"
+            ? NO_STATUSES
+            : operation === "REST"
+              ? authorsAnswer(path, owners)
+              : detail,
+        asked,
+      );
+      const issue = yield* api.getIssue(TARGET);
+      expect(
+        restReads(asked).map((path) => new URLSearchParams(path?.split("?")[1]).get("page")),
+      ).toEqual(["1", "2"]);
+      expect(issue.comments.every((entry) => entry.authorAssociation === "OWNER")).toBe(true);
     }),
   );
 });
