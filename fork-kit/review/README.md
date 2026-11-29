@@ -62,6 +62,10 @@ pull request is held and the held line names the file to pass.
   In `enforce` the path rules name the lenses of the head's weight, and every one must have read this head (or an
   override must vouch for it). A critical change with one of its two lenses, or with one lens read twice (two
   reviewers of merge-path are one lens, `review_judge.unread_lenses`), is held.
+- An override vouches for a read. It clears a finding or passes the round cap only when its author is in the review
+  block's `override_authors`, and then it clears every lens report older than it, blockers too, in any round. The fork
+  lists no one until agents post under their own GitHub App identity (issue #916): until then an orchestrator's vouch
+  would read as the owner's decision.
 - Fail closed: it merges only after a pass. It holds (exit 1, and says why) when:
   - a required lens has not read the head, or a finding or round is open;
   - the config at the base tip is missing, has no `review` block or is refused;

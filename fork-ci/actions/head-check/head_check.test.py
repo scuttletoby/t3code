@@ -1441,7 +1441,8 @@ class FindingsAndRounds(unittest.TestCase):
         self.assertIn('review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides', out)
         code, out = self.check(base, head, comments=five + [self.p.override(head)])
         self.assertEqual(code, 1, out)   # no override_authors (the default, #78): the owner's login proves no person
-        self.assertIn('no one is listed in review.override_authors yet, so no override is accepted', out)
+        self.assertIn('the owner decides it, not an override (review.override_authors lists no one', out)
+        self.assertNotIn('override comment `', out)   # never tells an agent to write one (#1287)
         base, head = self.pair(override_authors=['owner'])
         five = [self.said('code', sha) for sha in OLD] + [self.said('code', head)]   # no approach lens at all
         code, out = self.check(base, head, comments=five)
@@ -1470,6 +1471,18 @@ class FindingsAndRounds(unittest.TestCase):
         override = self.p.override(head)
         later = self.said('code r2', head, 'blocker: wrong again')   # a report newer than the override counts again
         self.assertEqual(self.check(base, head, comments=[report, override, later])[0], 1)
+
+    def test_a_persons_override_clears_every_older_report_blockers_too(self):   # what the docs say (#1287)
+        # Not only the last round's major: every lens entry older than a listed person's override for this head is
+        # cleared, a round-1 blocker of another lens too. That is why the fork lists no login while agents post as the
+        # owner's (#78, #916): one routine vouch would clear them all.
+        base, head = self.pair(override_authors=['a-person'])
+        posts = [self.said('code', OLD[0], 'blocker: data lost on restart'), self.said('state', head, 'blocker: x'),
+                 self.said('code r2', head, 'major: two writers race')]
+        code, out = self.check(base, head, comments=posts)
+        self.assertEqual(code, 1, out)
+        self.assertIn('lens state reported a blocker', out)
+        self.assertEqual(self.check(base, head, comments=posts + [self.p.override(head, login='a-person')])[0], 0)
 
     def test_an_unreadable_report_under_an_agents_override_fails(self):   # hidden after the override covered it
         base, head = self.pair()
@@ -1619,10 +1632,10 @@ class FindingsAndRoundsBare(FindingsAndRounds):
     BARE = True
 
 
-# --- the fork's own config: .github/fork-pr-queue.json in enforce (#82, #99, #100; no override author, #78) ---------
+# --- the fork's own config: .github/fork-pr-queue.json in enforce (#82, #99, #100; override_authors [], #78, #916) ---
 FORK_ROOT = os.path.join(HERE, '..', '..', '..')
 FORK_CONFIG_PATH = '.github/fork-pr-queue.json'
-OWNER_LOGIN = 'scuttletoby'   # the repo owner: the fork's override author (#1287)
+OWNER_LOGIN = 'scuttletoby'   # the repo owner's login: agents post as it and open pull requests as it (#78); not listed
 with open(os.path.join(FORK_ROOT, FORK_CONFIG_PATH), encoding='utf-8') as _f:
     FORK_RAW = json.load(_f)
 
@@ -1648,12 +1661,15 @@ class ForkConfigRules(unittest.TestCase):
         self.addCleanup(self.w.close)
         self.p = Posts()
 
-    def pair(self, *changed, mode=None):
-        """A base with the fork's config (its mode replaced by `mode`) and a head on it that changes `changed`."""
+    def pair(self, *changed, mode=None, people=None):
+        """A base with the fork's config (its mode replaced by `mode`, its override_authors by `people`) and a head on
+        it that changes `changed`."""
         raw = json.loads(json.dumps(FORK_RAW))
         if mode:
             raw['review']['mode'] = mode
-        tree = {FORK_CONFIG_PATH: json.dumps(raw, indent=2) + '\n', **fork_prompts(), **self.FILES}
+        if people is not None:
+            raw['review']['override_authors'] = people
+        self.tree = tree = {FORK_CONFIG_PATH: json.dumps(raw, indent=2) + '\n', **fork_prompts(), **self.FILES}
         base = self.w.commit(tree)
         return base, self.w.commit({**tree, **{p: lines(30, ['x'], 3) for p in changed or ('apps/server/src/x.ts',)}},
                                    [base])
@@ -1665,18 +1681,21 @@ class ForkConfigRules(unittest.TestCase):
     def said(self, name, sha, *lines):
         return FindingsAndRounds.said(self, name, sha, *lines)
 
-    def override(self, sha, login='owner', what='read it myself'):   # an owner-association login that is not listed
+    def override(self, sha, login='owner', what='read it myself'):   # OWNER association; listed only if `people` says
         return self.p.post(f"{FORK_RAW['override']['prefix']} {sha}: {what}", login=login)
 
     def test_it_is_in_enforce(self):
         self.assertEqual(FORK_RAW['review']['mode'], 'enforce')
-        # #1287: the repo owner's login decides an override. Labels and lens comments come from it already (#78: agents
-        # post as it), so listing it adds no trust; it lets the gate take the policy's own override step.
-        self.assertEqual(FORK_RAW['review']['override_authors'], [OWNER_LOGIN])
+        # #78: agents post as the owner's login, so no override proves a person: the list stays empty until agents post
+        # under their own GitHub App identity (#916), and the owner's login is listed then, in its own pull request
+        # (#1287: listed now, the overrides agents already posted, such as vouches for a read, would count as decisions).
+        # Written out, empty: releases ci/v20 and older do not know the key and refuse the config (fail closed), where
+        # they would judge no finding and no round (fail open).
+        self.assertEqual(FORK_RAW['review']['override_authors'], [])
 
     def fixed(self, base, *changed):
         """(read, head): a head that changes `changed` on the base, and a fix commit on it that changes them again."""
-        tree = {FORK_CONFIG_PATH: json.dumps(FORK_RAW, indent=2) + '\n', **fork_prompts(), **self.FILES}
+        tree = self.tree   # the base's own files: the head changes only `changed`
         read = self.w.commit({**tree, **{p: lines(30, ['x'], 3) for p in changed}}, [base])
         return read, self.w.commit({**tree, **{p: lines(30, ['y'], 3) for p in changed}}, [read])
 
@@ -1759,7 +1778,7 @@ class ForkConfigRules(unittest.TestCase):
         self.assertEqual(code, 1, out)   # the fix is unread
         code, out = self.check(base, head, [self.said('code', read),
                                             self.override(head, OWNER_LOGIN, 'read the fix commit in full')])
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 0, out)   # an orchestrator's vouch for a read works as before: no login listed needed
 
     def test_seam_lines_with_a_gate_file_still_need_both_gate_lenses(self):   # not weaker (#82)
         base, head = self.pair('fork-ci/actions/x.py', '.github/fork-seams.json')
@@ -1773,26 +1792,49 @@ class ForkConfigRules(unittest.TestCase):
         code, out = self.check(base, head, [self.said(x, head) for x in ('merge-path', 'state', 'code')])
         self.assertEqual(code, 0, out)
 
-    def test_the_owners_override_after_a_last_round_fix_clears_its_major(self):   # #1287, #99
+    def test_a_writers_own_override_never_clears_a_last_round_major(self):   # #1287: the #1270 case, #99, #78
         base = self.pair()[0]
         read, head = self.fixed(base, 'apps/server/src/x.ts')
         major = [self.said('code', read), self.said('code r2', head, 'major: two writers race')]   # round 2 of 2
         code, out = self.check(base, head, major)
         self.assertEqual(code, 1, out)
-        self.assertIn('this is round 2 of 2: no more rounds; a person decides', out)
-        self.assertIn(f'by {OWNER_LOGIN}, newer than every lens comment', out)
-        code, out = self.check(base, head, major + [self.override(head, OWNER_LOGIN, 'read the round 2 fix')])
-        self.assertEqual(code, 0, out)
+        self.assertIn('this is round 2 of 2: no more rounds; a person decides: close the pull request, or the owner '
+                      'decides it, not an override', out)
+        self.assertNotIn('override comment `', out)   # the held line never tells an agent to write an override
+        code, out = self.check(base, head, major + [self.override(head, OWNER_LOGIN, 'read the round-2 fix myself')])
+        self.assertEqual(code, 1, out)   # posted from the owner's login, as agents post: no person's decision
+        self.assertIn('lens code reported a major that no later round cleared', out)
 
-    def test_an_override_clears_nothing_when_it_is_older_for_another_head_or_by_another_login(self):
-        base = self.pair()[0]
+    def test_an_unlisted_login_never_clears_a_major_or_the_cap_the_pr_authors_neither(self):   # #1287, #78, #99, #100
+        # The gate never reads who opened the pull request: the author's login (here the owner's, as on the fork, where
+        # agents open them) counts only when override_authors lists it. Checked on the fork's list ([]) and on one that
+        # lists another person, so the test still means something once a login is listed (#916).
+        for people in ([], ['a-person']):
+            with self.subTest(people=people):
+                base = self.pair(people=people)[0]
+                read, head = self.fixed(base, 'apps/server/src/x.ts')
+                first = self.said('code', read)
+                major = self.said('code r2', head, 'major: two writers race')
+                three = [self.said('code', OLD[0]), self.said('code r2', OLD[1]), self.said('code r3', head)]
+                for login in (OWNER_LOGIN, 'owner', 'agent-login'):
+                    code, out = self.check(base, head, [first, major, self.override(head, login)])
+                    self.assertEqual(code, 1, out)
+                    self.assertIn('lens code reported a major that no later round cleared', out)
+                    code, out = self.check(base, head, three + [self.override(head, login)])
+                    self.assertEqual(code, 1, out)
+                    self.assertIn('review round 3 is past the cap of 2 rounds (issue #100)', out)
+                if people:   # the listed person's override, posted the same way, does decide both
+                    self.assertEqual(self.check(base, head, [first, major, self.override(head, 'a-person')])[0], 0)
+                    self.assertEqual(self.check(base, head, three + [self.override(head, 'a-person')])[0], 0)
+
+    def test_a_listed_override_clears_nothing_when_it_is_older_or_for_another_head(self):
+        base = self.pair(people=['a-person'])[0]
         read, head = self.fixed(base, 'apps/server/src/x.ts')
         first = self.said('code', read)
-        before = self.override(head, OWNER_LOGIN)
+        before = self.override(head, 'a-person')
         major = self.said('code r2', head, 'major: two writers race')
         for case, posts in (('older than the report', [first, before, major]),
-                            ('for the read head, not this one', [first, major, self.override(read, OWNER_LOGIN)]),
-                            ('by a login that is not listed', [first, major, self.override(head)])):
+                            ('for the read head, not this one', [first, major, self.override(read, 'a-person')])):
             with self.subTest(case):
                 code, out = self.check(base, head, posts)
                 self.assertEqual(code, 1, out)
@@ -1824,11 +1866,11 @@ class ForkConfigRules(unittest.TestCase):
         code, out = self.check(base, head, three)
         self.assertEqual(code, 1, out)
         self.assertIn('review round 3 is past the cap of 2 rounds (issue #100)', out)
-        code, out = self.check(base, head, three + [self.override(head)])   # a login that is not listed
+        code, out = self.check(base, head, three + [self.override(head, OWNER_LOGIN)])   # the owner's login: not listed
         self.assertEqual(code, 1, out)
-        self.assertIn(f'by {OWNER_LOGIN}, newer than every lens comment', out)
-        code, out = self.check(base, head, three + [self.override(head, OWNER_LOGIN)])   # the owner decides
-        self.assertEqual(code, 0, out)
+        self.assertIn('no more rounds; a person decides: close the pull request, or the owner decides it, not an '
+                      'override', out)
+        self.assertNotIn('override comment `', out)
 
     def test_shadow_only_reports_what_enforce_refuses(self):   # the rollback: the same config in shadow
         base, head = self.pair('.github/workflows/ci.yml', mode='shadow')

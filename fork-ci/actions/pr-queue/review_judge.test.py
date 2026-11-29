@@ -332,10 +332,10 @@ class Rounds(unittest.TestCase):
         self.assertTrue(r.over_cap)
         self.assertEqual(r.problems, (
             'review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull '
-            'request, or a person\'s override comment, but no one is listed in review.override_authors yet, so no '
-            'override is accepted (issue #78: until agents no longer post as the person\'s login, an override is not '
-            'proof of a person). A person\'s override alone is enough, also for a required approach lens that never '
-            'posted',))
+            'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
+            'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
+            'agents post under their own GitHub App identity, issue #916)',))
+        self.assertNotIn('override comment `', r.problems[0])   # never tells an agent to write one (#1287)
         r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
         self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
                       'than every lens comment', r.problems[0])
@@ -683,12 +683,12 @@ class ForkConfig(unittest.TestCase):
     def judge(self, path):
         return rj.judge(self.review, [('M', (path,))], FORK_CONFIG)
 
-    def test_it_parses_in_enforce_with_the_owners_numbers_and_the_owner_as_override_author(self):
-        r = self.review   # #82 #99 #100 decided 2026-11-14, cap of 2 rounds 2026-11-16. The owner's login decides an
-        # override (#1287): the orchestrator's "override for head <sha>" after reading a last-round fix is the review
-        # policy's own step, and labels and lens comments come from that login already, so it adds no new trust (#78)
+    def test_it_parses_in_enforce_with_the_owners_numbers_and_no_person_yet(self):
+        r = self.review   # #82 #99 #100 decided 2026-11-14, cap of 2 rounds 2026-11-16; no override author while agents
+        # post as the owner (#78): listed only once they post under their own App identity (#916), or an orchestrator's
+        # vouch for a read would count as the owner's decision (#1287)
         self.assertEqual((r.mode, r.findings, r.rounds.approach_at, r.rounds.max, r.warnings, r.override_authors),
-                         ('enforce', True, None, 2, (), ('scuttletoby',)))
+                         ('enforce', True, None, 2, (), ()))
         # no approach lens: a PR stuck after round 2 gets an audit outside the gate
         self.assertEqual(r.order, ())
         self.assertGreaterEqual(r.min_lenses.critical, r.min_lenses.normal + 1)   # #82: one extra review

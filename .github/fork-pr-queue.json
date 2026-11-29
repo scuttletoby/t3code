@@ -59,7 +59,7 @@
     "min_lenses": { "critical": 2, "normal": 1, "light": 0 },
     "rounds": { "approach_at": null, "max": 2, "approach_lens": "approach" },
     "findings": true,
-    "override_authors": ["scuttletoby"],
+    "override_authors": [],
     "state_line": false
   }
 }

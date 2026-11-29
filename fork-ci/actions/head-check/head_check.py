@@ -23,8 +23,9 @@ judge (no merge base, a failed diff) is refused, never passed. The same block ju
 (review_judge.judge_rounds, review_rounds): in `enforce` a lens's newest report with a blocker or major finding that
 no later round or person cleared fails the head (`findings: true`), and so does a report with no findings section;
 the approach lens is required from round `rounds.approach_at`; a round past `rounds.max` fails the head until a
-person's override comment for it (a login in `override_authors`; none listed: no override is a person's, issue #78)
-lets it through. A round is a read of a different own change (own_change), so a queue update adds none. In `shadow`
+person's override comment for it (a login in `override_authors`; none listed: no override is a person's, issue #78,
+and the fork lists none until agents post under their own App identity, issue #916) lets it through. A person's
+override clears every lens report older than it, blockers too, in any round (review_rounds). A round is a read of a different own change (own_change), so a queue update adds none. In `shadow`
 the summary only says so. Without the block nothing of this runs.
 
 Pass: every lens read the head (or a newer override vouches for it), and every required lens is there; a pull
