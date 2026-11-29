@@ -9,6 +9,7 @@ const WHOLE_ONLY = [
   "accountOrder",
   "assistant",
   "handoff",
+  "hostTools",
   "lanes",
   "mcpCarriedProfiles",
   "mcpProfile",
