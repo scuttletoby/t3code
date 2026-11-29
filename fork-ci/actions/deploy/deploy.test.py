@@ -6,7 +6,7 @@ signal stops the step's whole process group; two deploys never run at once; and 
 runs nothing. Real processes in a temporary folder: the adapter steps write a fake live system (app, schema) and a log.
 Run: python3 fork-ci/actions/deploy/deploy.test.py
 """
-import fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
+import fcntl, json, os, shutil, signal, stat, subprocess, sys, tempfile, time, unittest
 
 import yaml
 
@@ -15,6 +15,8 @@ sys.dont_write_bytecode = True   # leave no __pycache__ in the action folder
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, 'deploy.py')
 ACTION = os.path.join(HERE, 'action.yml')
+sys.path.insert(0, HERE)
+import deploy  # noqa: E402
 
 # Each step logs itself and its env, writes the fake live system and fails when $CTL/fail-<step> exists. A step whose
 # $CTL/hang-<step> exists marks $CTL/<step>-started and waits for $CTL/go (and stops if the test's folder is gone).
@@ -78,6 +80,28 @@ class Base(unittest.TestCase):
             if time.monotonic() > end:
                 self.fail(f'{name} never appeared')
             time.sleep(0.02)
+
+    def kill9(self, proc):
+        proc.kill()   # SIGKILL: no handler runs; only the journal says what was going on
+        proc.wait()
+        proc.stdout.close()
+
+    def read_ctl(self, name):
+        with open(os.path.join(self.ctl, name)) as f:
+            return f.read().strip()
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        with open(f'/proc/{pid}/stat') as f:   # a zombie is gone too
+            return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
+
+    def write_journal(self, data):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, 'deploy.json'), 'w') as f:
+            json.dump(data, f)
 
     def ctl_file(self, name):
         open(os.path.join(self.ctl, name), 'w').close()
@@ -238,6 +262,31 @@ class Failures(Base):
         self.assertEqual(self.live_state(), ('v1', 'v1'))
 
 
+    def test_a_failed_redeploy_of_the_live_version_goes_back_to_the_good_one_before_never_to_itself(self):
+        self.deploy('v1')
+        self.deploy('v2')
+        self.reset_log()
+        self.ctl_file('fail-smoke')
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertIn('rolled back to v1', out['reason'])
+        self.assertIn('rollback v2 prev=v1 reason=smoke of v2 failed: smoke exited 1', self.full_lines())
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+        j = self.journal()
+        self.assertEqual((j['last_good'], j['good_before'], j['pending_rollback']), ('v1', None, None))
+
+    def test_a_failed_redeploy_of_the_only_good_version_goes_back_to_nothing(self):
+        self.deploy('v1')
+        self.reset_log()
+        self.ctl_file('fail-smoke')
+        p, out = self.deploy('v1')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertIn('rolled back to nothing (no version before v1 passed its smoke test)', out['reason'])
+        self.assertIn('rollback v1 prev= reason=smoke of v1 failed: smoke exited 1', self.full_lines())
+        self.assertEqual(self.live_state(), (None, None))
+        self.assertIsNone(self.journal()['last_good'])
+
+
 class StoppedHalfWay(Base):
     def test_a_run_killed_during_its_smoke_test_is_rolled_back_by_the_next_run_first(self):
         self.deploy('v1')
@@ -245,8 +294,7 @@ class StoppedHalfWay(Base):
         self.ctl_file('hang-smoke')
         proc = self.start('v2')
         self.wait_for('smoke-started', proc)
-        proc.kill()   # SIGKILL: no handler runs; only the journal says what was going on
-        proc.wait()
+        self.kill9(proc)
         self.ctl_clear('hang-smoke')
         self.ctl_file('go')   # lets the orphaned smoke step end
         self.assertEqual(self.live_state(), ('v2', 'v2'))
@@ -262,8 +310,7 @@ class StoppedHalfWay(Base):
         self.ctl_file('hang-build')
         proc = self.start('v2')
         self.wait_for('build-started', proc)
-        proc.kill()
-        proc.wait()
+        self.kill9(proc)
         self.ctl_clear('hang-build')
         self.ctl_file('go')
         self.assertIsNone(self.journal()['pending_rollback'])
@@ -277,8 +324,7 @@ class StoppedHalfWay(Base):
         self.ctl_file('hang-install')
         proc = self.start('v2')
         self.wait_for('install-started', proc)
-        proc.kill()
-        proc.wait()
+        self.kill9(proc)
         self.ctl_clear('hang-install')
         self.ctl_file('go')
         self.reset_log()
@@ -312,8 +358,7 @@ class StoppedHalfWay(Base):
         self.ctl_file('hang-tag')
         proc = self.start('v1')
         self.wait_for('tag-started', proc)
-        proc.kill()
-        proc.wait()
+        self.kill9(proc)
         self.ctl_clear('hang-tag')
         self.ctl_file('go')
         self.reset_log()
@@ -323,6 +368,228 @@ class StoppedHalfWay(Base):
         self.assertEqual(self.lines(), [])
         self.assertEqual(self.journal()['last_good'], 'v1')
         self.assertIsNone(self.journal()['run'])
+
+
+# A step child that ignores SIGTERM and keeps writing $DEPLOY_VERSION to the live app until it is SIGKILLed (or the
+# test's folder is gone). Its pid is in $CTL/child.pid.
+WRITER = ('sh -c \'trap "" TERM; echo $$ > "$CTL/child.pid"; touch "$CTL/$DEPLOY_STEP-started";'
+          ' while [ -d "$CTL" ]; do echo "$DEPLOY_VERSION" > "$LIVE/app"; sleep 0.05; done\'')
+# The rollback logs whether that child still ran when the rollback started.
+CHECKED_ROLLBACK = ('if [ -e "$CTL/child.pid" ] && kill -0 "$(cat "$CTL/child.pid")" 2>/dev/null'
+                    ' && [ "$(cut -d" " -f3 "/proc/$(cat "$CTL/child.pid")/stat")" != Z ]; then'
+                    ' echo "child alive at rollback" >> "$LOG"; fi; ' + STEPS['rollback'])
+
+
+class ProcessGroups(Base):
+    """A step is over only when its whole process group is gone, and nothing (no rollback, no next step) starts
+    before that: a timeout, processes left behind, and a run SIGKILLed with its step still running."""
+
+    def test_a_timed_out_steps_child_that_finishes_on_sigterm_ends_before_the_rollback_starts(self):
+        # The child takes 1.5 s to finish after SIGTERM (a migration finishing its transaction), within the grace.
+        child = ('sh -c \'trap "echo child got TERM >> \\"$LOG\\"" TERM; echo $$ > "$CTL/child.pid";'
+                 ' sleep 1.5 & wait; sleep 1.5; echo "$DEPLOY_VERSION" > "$LIVE/app"; echo child wrote >> "$LOG"\'')
+        self.config({**STEPS, 'install': f'{LOGLINE}; echo "$DEPLOY_VERSION" > "$LIVE/app"; [ "$DEPLOY_VERSION" = v1 ]'
+                     f' || {child}', 'rollback': CHECKED_ROLLBACK}, timeouts={'install': 1})
+        self.deploy('v1')
+        self.reset_log()
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertIn('install ran over its timeout of 1 s and was stopped', out['reason'])
+        lines = self.full_lines()
+        self.assertNotIn('child alive at rollback', lines)
+        self.assertLess(lines.index('child wrote'), [i for i, l in enumerate(lines) if l.startswith('rollback')][0])
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_timed_out_steps_child_that_ignores_sigterm_is_killed_before_the_rollback_starts(self):
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" || {WRITER}',
+                     'rollback': CHECKED_ROLLBACK}, timeouts={'install': 1})
+        self.deploy('v1')
+        t0 = time.monotonic()
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertGreater(time.monotonic() - t0, 1 + 2 - 0.5)   # the timeout, then the grace before SIGKILL
+        self.assertNotIn('child alive at rollback', self.full_lines())
+        self.assertFalse(self.alive(int(self.read_ctl('child.pid'))))
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_step_that_leaves_a_process_in_its_group_fails_and_the_process_is_stopped(self):
+        self.config({**STEPS, 'smoke': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] || {{ sleep 30 & echo $! > '
+                     '"$CTL/left.pid"; }'})
+        self.deploy('v1')
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertIn('smoke exited 0 and left processes running in its process group; they were stopped',
+                      out['reason'])
+        self.assertFalse(self.alive(int(self.read_ctl('left.pid'))))
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_run_sigkilled_with_its_step_still_running_is_stopped_by_recover_before_the_rollback(self):
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" || {WRITER}',
+                     'rollback': CHECKED_ROLLBACK})
+        self.deploy('v1')
+        proc = self.start('v2')
+        self.wait_for('install-started', proc)
+        self.kill9(proc)
+        child = int(self.read_ctl('child.pid'))
+        self.assertTrue(self.alive(child))   # the step outlived the run that started it
+        p, out = self.deploy(None, 'recover')   # at once, as an `if: cancelled()` step would
+        self.assertEqual((p.returncode, out['result'], out['version']), (0, 'rolled-back', 'v2'), p.stdout)
+        self.assertIn("an earlier run's install of v2 was still running; its process group was stopped", p.stdout)
+        self.assertNotIn('child alive at rollback', self.full_lines())
+        self.assertFalse(self.alive(child))
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+        j = self.journal()
+        self.assertEqual((j['last_good'], j['pending_rollback'], j['run']), ('v1', None, None))
+
+    def test_a_run_sigkilled_during_its_rollback_is_stopped_by_the_next_run_before_it_rolls_back_again(self):
+        self.config({**STEPS, 'rollback': f'{LOGLINE}; [ -e "$CTL/child.pid" ] || {WRITER}; {STEPS["rollback"]}'})
+        self.deploy('v1')
+        self.ctl_file('fail-smoke')
+        proc = self.start('v2')
+        self.wait_for('rollback-started', proc)
+        self.kill9(proc)
+        child = int(self.read_ctl('child.pid'))
+        self.ctl_clear('fail-smoke')
+        p, out = self.deploy('v3')
+        self.assertEqual((p.returncode, out['result']), (0, 'deployed'), p.stdout)
+        self.assertIn("an earlier run's rollback of v2 was still running", p.stdout)
+        self.assertFalse(self.alive(child))
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v3', 'v3'))
+
+    def test_a_group_the_journal_names_that_is_not_the_steps_is_left_alone_and_nothing_runs(self):
+        other = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        pending = {'version': 'v2', 'to': 'v1', 'reason': 'a run was stopped during install of v2'}
+        data = {'version': 1, 'last_good': 'v1', 'good_before': None, 'pending_rollback': pending,
+                'run': {'version': 'v2', 'step': 'install', 'since': 0,
+                        'group': {'pgid': other.pid, 'id': '0' * 32, 'boot': deploy.boot_id()}}}
+        self.write_journal(data)
+        p, out = self.deploy(None, 'recover')
+        self.assertEqual((p.returncode, out['result']), (73, 'step-running'), p.stdout)
+        self.assertIn('none of its processes carries', out['reason'])
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(self.journal(), data)
+        self.assertIsNone(other.poll())   # not ours to stop
+        data['run']['group']['boot'] = 'another-boot'   # the machine restarted: that group is not the step
+        self.write_journal(data)
+        p, out = self.deploy(None, 'recover')
+        self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+        self.assertIsNone(other.poll())
+
+    def test_a_signal_stops_a_steps_child_that_ignores_sigterm_too(self):
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" || {WRITER}'})
+        self.deploy('v1')
+        proc = self.start('v2')
+        self.wait_for('install-started', proc)
+        proc.send_signal(signal.SIGINT)
+        output, _ = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 128 + signal.SIGINT, output)
+        self.assertFalse(self.alive(int(self.read_ctl('child.pid'))))
+        self.assertEqual(self.journal()['pending_rollback']['version'], 'v2')
+
+    def test_a_step_never_runs_when_its_group_cannot_be_recorded(self):
+        def started(group):
+            raise RuntimeError('the journal write failed')
+        runner = deploy.ShellRunner()
+        with self.assertRaises(RuntimeError):
+            runner.run('install', 'touch "$CTL/ran"', self.env, None, started)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(os.path.join(self.ctl, 'ran')))
+        self.assertIsNone(runner.child)
+
+
+class JournalWrites(Base):
+    def setUp(self):
+        super().setUp()
+        if os.geteuid() == 0:
+            self.skipTest('root writes to a read-only folder')
+        # The step makes the state folder read-only (a full disk) before it fails, when $CTL/ro-<step> exists.
+        ro = 'if [ -e "$CTL/ro-$DEPLOY_STEP" ]; then chmod a-w "$DEPLOY_STATE_DIR"; fi'
+        self.config({**STEPS, 'install': f'{LOGLINE}; echo "$DEPLOY_VERSION" > "$LIVE/app"; {ro}; {FAIL}'})
+        self.addCleanup(lambda: os.path.isdir(self.state) and os.chmod(self.state, 0o755))
+
+    def test_a_failed_journal_write_after_a_failed_install_still_rolls_back_in_that_run(self):
+        self.deploy('v1')
+        self.reset_log()
+        self.ctl_file('ro-install')
+        self.ctl_file('fail-install')
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result'], out['version']), (74, 'journal-failed', 'v2'),
+                         p.stdout + p.stderr)
+        self.assertNotIn('Traceback', p.stderr)
+        self.assertIn('cannot be written', out['reason'])
+        self.assertIn('the rollback of v2 to v1 passed; the journal still says it is pending', out['reason'])
+        self.assertEqual(self.lines(), ['build v2', 'migrate v2', 'install v2', 'rollback v2'])
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+        os.chmod(self.state, 0o755)
+        self.ctl_clear('ro-install')
+        self.ctl_clear('fail-install')
+        self.reset_log()
+        p, out = self.deploy('v3')   # the journal still had it pending: run again first (safe to run twice)
+        self.assertEqual((p.returncode, out['result']), (0, 'deployed'), p.stdout)
+        self.assertEqual(self.lines()[:2], ['rollback v2', 'build v3'])
+
+    def test_a_rollback_run_while_the_journal_cannot_be_written_holds_the_lock_when_its_run_is_killed(self):
+        self.deploy('v1')
+        self.ctl_file('ro-install')
+        self.ctl_file('fail-install')
+        self.ctl_file('hang-rollback')
+        proc = self.start('v2')
+        self.wait_for('rollback-started', proc)
+        self.kill9(proc)
+        p, out = self.deploy('v3')   # the killed run's rollback still runs, unrecorded: it holds the lock
+        self.assertEqual((p.returncode, out['result']), (75, 'busy'), p.stdout)
+        self.ctl_file('go')
+        lock = os.open(os.path.join(self.state, 'deploy.lock'), os.O_RDWR)
+        self.addCleanup(os.close, lock)
+        end = time.monotonic() + 20
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                self.assertLess(time.monotonic(), end, 'the rollback never let the lock go')
+                time.sleep(0.05)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.chmod(self.state, 0o755)
+        for name in ('ro-install', 'fail-install', 'hang-rollback'):
+            self.ctl_clear(name)
+        p, out = self.deploy('v3')
+        self.assertEqual((p.returncode, out['result']), (0, 'deployed'), p.stdout)
+        self.assertEqual(self.live_state(), ('v3', 'v3'))
+
+    def test_a_journal_write_fsyncs_the_folder_after_the_rename(self):
+        os.makedirs(self.state)
+        calls = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd):
+            calls.append('folder' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file')
+            return real_fsync(fd)
+
+        def replace(a, b):
+            calls.append('rename')
+            return real_replace(a, b)
+
+        os.fsync, os.replace = fsync, replace
+        try:
+            deploy.Store(self.state).save(deploy.empty_journal())
+        finally:
+            os.fsync, os.replace = real_fsync, real_replace
+        self.assertEqual(calls, ['file', 'rename', 'folder'])
+
+    def test_a_temp_file_a_killed_write_left_is_removed(self):
+        os.makedirs(self.state)
+        left = os.path.join(self.state, '.deploy.abc123')
+        open(left, 'w').close()
+        p, out = self.deploy('v1')
+        self.assertEqual(out['result'], 'deployed', p.stdout)
+        self.assertFalse(os.path.exists(left))
 
 
 class Refusals(Base):
@@ -338,6 +605,9 @@ class Refusals(Base):
     def test_a_journal_it_cannot_read_runs_nothing_and_is_left_as_it_is(self):
         cases = {'empty': '', 'broken': '{"version": 1,', 'newer': '{"version": 2, "last_good": "v1"}',
                  'no version': '{"last_good": "v1"}', 'bad pending': '{"version": 1, "pending_rollback": "v2"}',
+                 'a version of true': '{"version": true}',
+                 'a pending rollback with no target': '{"version": 1, "pending_rollback": {"version": "v2"}}',
+                 'a run with a bad group': '{"version": 1, "run": {"step": "install", "group": {"pgid": "1"}}}',
                  'a list': '[1]'}
         os.makedirs(self.state)
         for name, text in cases.items():
@@ -357,6 +627,8 @@ class Refusals(Base):
         bad = {
             'an unknown key (a newer config)': {'version': 1, 'steps': STEPS, 'max_minutes': 5},
             'a newer version': {'version': 2, 'steps': STEPS},
+            'a version of true': {'version': True, 'steps': STEPS},
+            'a version of "1"': {'version': '1', 'steps': STEPS},
             'no rollback': {'version': 1, 'steps': {k: v for k, v in STEPS.items() if k != 'rollback'}},
             'an unknown step': {'version': 1, 'steps': {**STEPS, 'notify': 'true'}},
             'an empty command': {'version': 1, 'steps': {**STEPS, 'smoke': ' '}},
@@ -407,6 +679,19 @@ class TheAction(Base):
             self.assertIn(f'inputs.{name}', ' '.join(step['env'].values()))
         p, out, _ = self.step(mode='recover')
         self.assertEqual((p.returncode, out['result']), (0, 'nothing'), p.stdout + p.stderr)
+
+    def test_a_signal_while_the_result_is_written_does_not_cut_it_short(self):
+        driver = ('import os, signal, sys; sys.path.insert(0, sys.argv[1]); import deploy;'
+                  ' real = deploy.write_outputs\n'
+                  'def write(res):\n    os.kill(os.getpid(), signal.SIGTERM); real(res)\n'
+                  'deploy.write_outputs = write; sys.exit(deploy.main(sys.argv[2:]))')
+        out = os.path.join(self.tmp, 'out')
+        argv = self.args('run', 'v1', '--github-output')[4:]
+        p = subprocess.run([sys.executable, '-I', '-B', '-c', driver, HERE] + argv,
+                           env=dict(self.env, GITHUB_OUTPUT=out), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(out) as f:
+            self.assertEqual(f.read().splitlines()[0], 'result=deployed')
 
     def test_a_bad_mode_runs_nothing(self):
         p, out, _ = self.step(version='v1', mode='deploy')

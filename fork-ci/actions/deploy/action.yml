@@ -26,7 +26,8 @@ outputs:
   result:
     description: >-
       deployed, build-failed, rolled-back, rollback-failed, tag-failed, nothing (recover: none pending), busy,
-      interrupted, bad-input or bad-state. Empty when the step failed before the tool ran.
+      step-running, journal-failed, interrupted, bad-input or bad-state. Empty when the step failed before the tool
+      ran.
     value: ${{ steps.deploy.outputs.result }}
   version:
     description: "The version the result is about (for a pending rollback: the version rolled back)."
@@ -38,7 +39,8 @@ runs:
   using: composite
   steps:
     # Python is the step's own process (exec), so the runner's cancel signal reaches it: it stops the running step's
-    # process group and leaves the rollback pending for the next run or a `recover` step.
+    # process group and leaves the rollback pending for the next run or a `recover` step. When the runner SIGKILLs it
+    # first, the journal names the step's group, and that next run stops the group before it rolls back.
     - id: deploy
       shell: bash
       env:
