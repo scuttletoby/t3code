@@ -292,7 +292,9 @@ class Install(unittest.TestCase):
         self.assertTrue(os.path.isfile(real), real)
         r = subprocess.run([sys.executable, '-I', '-B', real, '--help'], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('t3-capacity [--kind KIND] [MB]', r.stdout)
+        # The usage line of every release that ships it: ci/v23 to ci/v33 print `[--kind KIND] [MB]`, #1150 (ci/v34
+        # on) added `[--long]`. The tag-only rollback test runs the older copies through here too.
+        self.assertRegex(r.stdout, r'\n  t3-capacity \[--kind KIND\] (\[--long\] )?\[MB\]\n')
 
     def test_a_rollback_to_a_release_without_t3_capacity_is_mended_by_either_line(self):
         # ci/v20 or older switches `current` to a release without bin/t3-capacity. The README says to run this
