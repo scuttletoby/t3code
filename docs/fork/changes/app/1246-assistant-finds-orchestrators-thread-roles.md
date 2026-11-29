@@ -1,0 +1,5 @@
+- Change: The T3 tool `t3_thread_roles` lists the role threads (the assistant and each project's orchestrator), each marked when it holds no role now, so the assistant finds the orchestrators by itself.
+- Why: The assistant messages a project's orchestrator without guessing from thread titles.
+- Setting: `server.threadRoles`
+- Default: always (read only; the person sets the roles)
+- PR: [#1246](https://github.com/scuttletoby/t3code/pull/1246)

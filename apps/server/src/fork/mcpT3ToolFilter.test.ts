@@ -546,6 +546,8 @@ const ASSISTANT_TOOLS = [
   "t3_submit_output",
   "t3_project_list",
   "t3_project_read",
+  // read (fork, issue 879): the role pointers, so it finds each project's orchestrator
+  "t3_thread_roles",
   // start
   "delegate_task",
   "create_threads",
