@@ -260,3 +260,47 @@ checkout:
 The units belong to the machine's private config: a user service running
 `/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), and a timer with
 `OnUnitActiveSec=60s`. Enable with `systemctl --user enable --now slot-filler.timer`.
+
+## After an upstream catch-up: `catch-up-rebase`
+
+fork-follow rebases the fork's series onto a new upstream tag, so main's history is new and an open PR still holds
+the old series. GitHub then merges it against the old upstream point and calls it CONFLICTING in dozens of fork
+files that are not the PR's (the 11-29 catch-up: 31 of 36 open PRs). `bin/catch-up-rebase` (fork #862) brings them
+back by code: it replays each such PR's own changes onto main and pushes that as a merge of main into the branch
+(a plain fast-forward, never a force), and queues one rebase writer only for a PR whose own changes really
+conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
+
+- **When:** a timer every 5 minutes. A run fetches main and the `fork-follow/pre-*` tags (one per catch-up, on the
+  old series' tip) into a bare clone; only a tag it has not seen makes it read the PR list (one `gh pr list`).
+- **Which PRs:** open, on main, not draft, from this repository, without a `skipLabels` label, and CONFLICTING on
+  GitHub. One try per PR head. A PR still UNKNOWN keeps the catch-up pending (next run) for `pendingHours`.
+- **The replay:** base = the PR's merge base with main or with an old series tip, whichever leaves it the fewest
+  own commits; `git merge-tree --merge-base=<base> main <head>`, with attributes from main (so
+  a `merge=union` in main's `.github/.gitattributes` applies). Clean: commit with parents `<head>`, main; push; a "## Rebase"
+  comment. Not clean: `<queueDir>/rebase-<pr>-<head7>.json` (kind `writer`) and its brief in `<queueDir>/briefs/`,
+  naming the files that still conflict and the commands that give the writer the same replay with markers.
+- **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
+  `--dry-run` logs what it would do and changes nothing.
+- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
+
+```json
+"catchUp": {
+  "clone": "~/.local/state/slot-filler/catch-up.git",
+  "tagPrefix": "fork-follow/pre-",
+  "branch": "main",
+  "maxAgeHours": 24,
+  "pendingHours": 6,
+  "skipLabels": ["do-not-touch"],
+  "comment": true,
+  "briefHeader": "/abs/path/writer-rules.md",
+  "writer": { "priority": 6, "machines": ["main"], "account": "claudeAgent", "effort": "high" }
+}
+```
+
+`clone` defaults to `<stateDir>/catch-up.git`, `log` to the filler's log; `briefHeader` (optional) is put above
+each writer brief (the machine's writer rules). The state question is answered in the script's docstring: once
+per head, the state written after each PR, a run killed after its push finds its own merge and posts the comment,
+a queue item already in the queue or `started/` is not written again, an old tag on a first run is only noted, a
+broken state file is refused and kept. Pushing needs the user's git credentials for the repository (as a
+writer's push). Units: a user service `/usr/bin/python3 -I -B <path>/bin/catch-up-rebase --config <config>`
+(`Type=oneshot`) and a timer with `OnUnitActiveSec=5min`. Tests: `tests/catch-up.test.py`.
