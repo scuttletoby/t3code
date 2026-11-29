@@ -1,0 +1,49 @@
+/*
+ * Fork (assistant texting look). Applies only inside a timeline whose root has
+ * data-fork-look="assistant" (useForkAssistantLook.ts): the assistant's replies and the text it sent
+ * with send_to_user are drawn as bubbles on the left with a small face, the user's own messages keep
+ * upstream's bubbles on the right. No animation: a still face costs nothing to paint.
+ */
+[data-fork-look="assistant"]
+  :is(
+    [data-timeline-row-kind="message"][data-message-role="assistant"],
+    [data-timeline-row-kind="sent-message"]
+  )
+  > div {
+  position: relative;
+  width: fit-content;
+  max-width: 80%;
+  margin-inline-start: 2.5rem;
+  padding: 0.625rem 0.875rem;
+  border-radius: 1rem;
+  border-start-start-radius: 0.375rem;
+  background: var(--color-muted);
+}
+
+/* The assistant's face: a circle with two eyes, beside the bubble's first line. */
+[data-fork-look="assistant"]
+  :is(
+    [data-timeline-row-kind="message"][data-message-role="assistant"],
+    [data-timeline-row-kind="sent-message"]
+  )
+  > div::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: -2.5rem;
+  width: 1.875rem;
+  height: 1.875rem;
+  border-radius: 9999px;
+  background:
+    radial-gradient(
+      circle at 36% 44%,
+      var(--color-primary-foreground) 0 0.14rem,
+      transparent 0.15rem
+    ),
+    radial-gradient(
+      circle at 64% 44%,
+      var(--color-primary-foreground) 0 0.14rem,
+      transparent 0.15rem
+    ),
+    var(--color-primary);
+}
