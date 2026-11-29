@@ -769,7 +769,7 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
   "capacity": {
     "holds": [
       { "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] },
-      { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci-light.slice" }
+      { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice" }
     ],
     "reserveDirs": [{ "user": "owner", "dir": "/var/lib/t3-capacity/owner/reserve.d" }]
   }
@@ -788,14 +788,17 @@ At most 8 holds, none in another's cgroup (it would hold the same room twice). T
 `capacity` key and leave it to `heavy facts`.
 
 **A slice in a user's own manager (#949)**, such as a "CI light" slice for small tooling steps
-(`user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice`, the same uid twice, slices only below the manager):
-while it uses more than `inUseFromMb` it holds what it can still grow to (its `MemoryMax` less the RAM it uses) for
-every caller, its own user's builds too, so a build cannot start while a light step is small and then grow with it.
-Leave its own user out with `users` if their callers are the light steps themselves. The rest of `user.slice` is
-the ledger's: heavy's slice, a slice in, on or around it, and `app.slice` / `app-*.slice` (where T3's agents run)
-are refused, since their jobs and agents are counted already. A `t3code-*.scope` run inside the held slice would be
-counted twice (as an agent and in the hold): the strict side. Set its size with the slice's own `MemoryMax=` (a unit
-in the user's `~/.config/systemd/user/`); without one, `budgetMb`.
+(`user.slice/user-<uid>.slice/user@<uid>.service/ci.slice/ci-light.slice`, the same uid twice, slices only below the
+manager): while it uses more than `inUseFromMb` it holds what it can still grow to (its `MemoryMax` less the RAM it
+uses) for every caller, its own user's builds too, so a build cannot start while a light step is small and then grow
+with it. Leave its own user out with `users` if their callers are the light steps themselves. The rest of
+`user.slice` is the ledger's: heavy's slice, a slice in, on or around it, and `app.slice` / `app-*.slice` (where
+T3's agents run) are refused, since their jobs and agents are counted already. A `t3code-*.scope` run inside the
+held slice would be counted twice (as an agent and in the hold): the strict side. Set its size with the slice's own
+`MemoryMax=` (a unit in the user's `~/.config/systemd/user/`); without one, `budgetMb`. Name the folder systemd
+makes: a slice `a-b.slice` is always in `a.slice` (systemd.slice(5)), so `ci-light.slice` is at
+`ci.slice/ci-light.slice` (in a user manager and at the top alike) and a hold on any other folder is refused, since
+it would hold nothing.
 
 **`reserveDirs` (#844, #800 item 2):** a person's reservations in a folder others can read, for hosts whose homes
 are closed to others (mode 750 or 700, Ubuntu's default). For that person (`user`, a name) the folder `dir`

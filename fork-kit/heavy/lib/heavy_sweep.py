@@ -96,7 +96,9 @@ TOKEN_SHAPE = re.compile(r'(gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|
 
 
 _LIB = os.path.dirname(os.path.realpath(__file__))
-sys.path[:0] = [] if _LIB in sys.path else [_LIB]
+sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
+if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != _LIB:
+    sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
 import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 # fork-kit/common/machine_file.py: in the version folder once installed, next to the kit in the repository

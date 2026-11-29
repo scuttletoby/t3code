@@ -15,7 +15,7 @@ never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
 import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import pwd, sys, tempfile, time, types, unittest
+import pwd, re, sys, tempfile, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1144,7 +1144,7 @@ class Holds(Case):
 
     def light(self, uid, anon_mb, limit=str(2048 * MB)):
         """A "CI light" slice in user uid's own manager, using anon_mb (#949)."""
-        folder = f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/ci-light.slice'
+        folder = f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/ci.slice/ci-light.slice'
         self.m.write(folder + '/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')
         self.m.write(folder + '/memory.max', f'{limit}\n')
         self.m.write(folder + '/run-light.scope/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')   # the step
@@ -1183,19 +1183,44 @@ class Holds(Case):
     def test_a_user_manager_hold_that_would_count_jobs_or_agents_twice_is_refused(self):
         # #949: only a slice in a user's own manager, and never heavy's slice or app.slice (agents), around or in them
         m = f'user.slice/user-{UID}.slice/user@{UID}.service'
-        for cgroup in (f'{m}/heavy.slice', f'{m}/heavy.slice/x.slice', f'{m}/app.slice',
+        for cgroup in (f'{m}/heavy.slice', f'{m}/heavy.slice/heavy-x.slice', f'{m}/heavy-light.slice', f'{m}/app.slice',
                        f'{m}/app-t3code.slice', f'user.slice/user-{UID}.slice/user@1.service/x.slice',
                        f'{m}/x.scope', f'{m}/x.slice/y.scope', f'user.slice/user-{UID}.slice', m, 'user.slice'):
             with self.subTest(cgroup=cgroup):
                 self.holds({'label': 'light', 'cgroup': cgroup})
                 self.assertEqual(self.facts('--fresh'), (1, None))
-        self.holds({'label': 'light', 'cgroup': f'{m}/heavy-light.slice'})   # shares heavy's first letters only
+        self.holds({'label': 'light', 'cgroup': f'{m}/heavyx.slice'})   # shares heavy's first letters only
         self.assertEqual(self.facts('--fresh')[0], 0)
         self.holds({'label': 'light', 'cgroup': f'{m}/ci.slice/ci-light.slice'})
         self.assertEqual(self.facts('--fresh')[0], 0)
         with mock.patch.object(hf, 'ROOT', self.m.root):   # heavy's own check before a job refuses it the same way
             self.holds({'label': 'light', 'cgroup': f'{m}/heavy.slice'})
             self.assertIn('heavy\'s slice heavy.slice', hf.ready(hq, 'heavy.slice') or '')
+
+    def test_a_hold_on_a_folder_systemd_never_makes_is_refused_with_the_right_one(self):
+        # systemd puts a-b.slice in a.slice (systemd.slice(5)): a hold on ci-light.slice right below a manager (or
+        # ci-runners.slice at the top) would find no folder and hold nothing, silently, so it is refused, naming
+        # the folder systemd makes
+        m = f'user.slice/user-{UID}.slice/user@{UID}.service'
+        path = self.m.root + '/etc/fork-kit/machine.json'
+        for wrong, right in ((f'{m}/ci-light.slice', f'{m}/ci.slice/ci-light.slice'),
+                             (f'{m}/x.slice/ci-light.slice', f'{m}/ci.slice/ci-light.slice'),
+                             ('ci-runners.slice', 'ci.slice/ci-runners.slice'),
+                             ('ci-runners.slice/run.scope', 'ci.slice/ci-runners.slice/run.scope'),
+                             ('system.slice/ci-runners.slice', 'ci.slice/ci-runners.slice')):
+            with self.subTest(cgroup=wrong):
+                self.holds({'label': 'light', 'cgroup': wrong})
+                self.assertEqual(self.facts('--fresh'), (1, None))
+                with self.assertRaisesRegex(hq.machine_file.MachineFileError,
+                                            re.escape(f'systemd never makes this folder') + '.*' +
+                                            re.escape(f'use "{right}"')):
+                    hf.capacity_settings(hq.machine_file, hq.SECTION, path, os.getuid(), 'heavy.slice')
+                self.holds({'label': 'light', 'cgroup': right})
+                self.assertEqual(self.facts('--fresh')[0], 0, right)
+        for ok in ('system.slice/docker-abc.scope', 'ci.slice/a', 'machine.slice/libpod-1.scope/container'):
+            with self.subTest(cgroup=ok):       # after its last slice a folder is not systemd's slice naming
+                self.holds({'label': 'light', 'cgroup': ok})
+                self.assertEqual(self.facts('--fresh')[0], 0)
 
     def test_the_example_machine_file_is_accepted(self):
         with open(os.path.join(os.path.dirname(KIT), 'common', 'machine.example.json')) as f:
@@ -2463,7 +2488,7 @@ class OneLoader(unittest.TestCase):
         self.assertIn('lib/kit_load.py', m.SOURCE_FILES)
 
     def test_a_copy_of_the_kit_loads_its_own_files(self):
-        # the loader is shared through sys.modules (the first kit's), so it must load beside the asking file
+        # each copy runs its own kit_load (never the one another copy left in sys.modules) and loads its own files
         tmp = tempfile.mkdtemp(prefix='kit-copy-')
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         for part in ('heavy', 'common'):
@@ -2474,6 +2499,11 @@ class OneLoader(unittest.TestCase):
                          os.path.realpath(os.path.join(tmp, 'common', 'machine_file.py')))
         self.assertEqual(os.path.realpath(hq.machine_file.__file__),
                          os.path.realpath(os.path.join(os.path.dirname(KIT), 'common', 'machine_file.py')))
+        self.assertEqual(os.path.realpath(copy.kit_load.__file__),
+                         os.path.realpath(os.path.join(tmp, 'heavy', 'lib', 'kit_load.py')))
+        again = load_module('heavy_queue_again', os.path.join(KIT, 'lib', 'heavy_queue.py'))   # and back: its own
+        self.assertEqual(os.path.realpath(again.kit_load.__file__), os.path.realpath(os.path.join(KIT, 'lib',
+                                                                                                   'kit_load.py')))
         os.unlink(os.path.join(tmp, 'common', 'machine_file.py'))    # gone from the copy: never the other kit's
         with self.assertRaises(ImportError):
             load_module('heavy_queue_copy2', os.path.join(tmp, 'heavy', 'lib', 'heavy_queue.py'))

@@ -4,9 +4,12 @@ A kit file loads another kit file with load(name, rel, __file__): rel ('lib/capa
 'common/machine_file.py') is looked up in the kit that holds the asking file (the installed version folder), then
 next to that kit in the repository (fork-kit/<rel>), so a copy of the kit (a test's red-check copy, an older release)
 always loads its own files. Each module comes fresh (not shared through sys.modules). The asking file finds this one
-by putting its own lib folder first on sys.path (it runs with -I, so nothing else is there):
+by putting its own lib folder first on sys.path (it runs with -I, so nothing else is there) and dropping a kit_load
+of another kit copy from sys.modules (a test process loads several copies), so it always runs its own kit's loader:
 
-    sys.path[:0] = [] if LIB in sys.path else [LIB]
+    sys.path[:] = [LIB] + [p for p in sys.path if p != LIB]
+    if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != LIB:
+        sys.modules.pop('kit_load', None)
     import kit_load
 """
 import importlib.machinery, importlib.util, os

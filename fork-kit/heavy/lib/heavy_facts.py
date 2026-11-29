@@ -622,6 +622,20 @@ def release_idle(res, now_s):
     return notes
 
 
+def _systemd_folder(parts):
+    """None when the slices of a hold's folder sit where systemd puts them, else the folder systemd uses instead
+    (systemd.slice(5): a-b.slice is always a.slice/a-b.slice, so a folder like ci-light.slice right below a user
+    manager is never made, and a hold on it would hold nothing, silently, #949). Below a user manager the slices
+    start again from its own root slice; the part after the last slice (a service, a scope) is left as it is."""
+    base = 3 if MANAGER_HOLD_RE.match('/'.join(parts)) else 0
+    slices = [i for i in range(base, len(parts)) if parts[i].endswith('.slice')]
+    if not slices:
+        return None
+    last = slices[-1]
+    want = slice_path(parts[last]).split('/')
+    return None if parts[base:last + 1] == want else '/'.join(parts[:base] + want + parts[last + 1:])
+
+
 def _hold_cgroup(value):
     parts = value.split('/')
     if len(parts) > 16 or any(p in ('.', '..') or not CG_PART_RE.match(p) for p in parts):
@@ -632,10 +646,14 @@ def _hold_cgroup(value):
         m = MANAGER_HOLD_RE.match(value)
         if not m or m.group(1) != m.group(2) or not all(p.endswith('.slice') for p in parts[3:]):
             return ('below user.slice only a slice in a user manager, like '
-                    '"user.slice/user-1000.slice/user@1000.service/ci-light.slice": the rest of user.slice is '
+                    '"user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice": the rest of user.slice is '
                     'counted already (heavy jobs and agents: it would count them twice)')
         if parts[3] == 'app.slice' or parts[3].startswith('app-'):
             return 'is in app.slice, where T3\'s agents run and are counted already (it would count them twice)'
+    right = _systemd_folder(parts)
+    if right:
+        return (f'systemd never makes this folder (a-b.slice is always in a.slice), so it would hold nothing: '
+                f'use "{right}"')
     return None
 
 
@@ -1810,7 +1828,9 @@ def ready(hq, slice_name=None):
 
 
 _LIB = os.path.dirname(os.path.realpath(__file__))
-sys.path[:0] = [] if _LIB in sys.path else [_LIB]
+sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
+if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != _LIB:
+    sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
 import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 
