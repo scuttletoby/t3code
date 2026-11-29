@@ -1071,6 +1071,20 @@ class Heavy(unittest.TestCase):
             self.assertGreaterEqual(running, 1, r.stdout)
         self.stop(p)
 
+    def test_heavy_facts_inside_a_job_names_it_as_its_own_and_outside_does_not(self):
+        # the caller's own job is not owed against its own ask (its held MB count toward it): it is found from the
+        # real cgroup of the caller, for a plain job and for a queued --kind one (whose ticket names its scope)
+        for args in ((), ('--kind', 'build', '--mb', '2048')):
+            with self.subTest(args=args):
+                r = self.heavy(*args, 'sh', '-c', '"$0" facts --mb 0 --fresh; echo "$HEAVY_SCOPE"', HEAVY)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                facts, scope = r.stdout.splitlines()
+                own = json.loads(facts).get('ownJob')
+                self.assertEqual((own or {}).get('scope'), scope, facts)
+                self.assertGreaterEqual(own['heldMb'], 0)
+        r = self.heavy('facts', '--mb', '0', '--fresh')
+        self.assertNotIn('ownJob', json.loads(r.stdout))
+
     def test_two_waiters_without_kind_are_admitted_one_at_a_time(self):
         """Both see room for one more job: without the admission lock both checks answer before either scope can be
         counted, and both start (#866). The fake check writes how many of this test's scopes it can see."""

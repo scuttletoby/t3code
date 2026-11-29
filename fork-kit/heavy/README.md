@@ -585,6 +585,23 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
+- **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
+  server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
+  still has) is a scope heavy made in this user's heavy slice, the scope itself: the same test heavy uses for a
+  nested run (one rule in two copies, checked to agree), so heavy's own start check is never given a job's room. A
+  cgroup below the scope gets nothing (a `heavy` started there is not nested and runs its own check). For an ask of
+  the job group (MB alone, or a `job-*` kind: work it starts there is part of that job) its own job is neither a
+  live piece nor owed, so what the job still holds (its cost less its use) counts toward the ask: a job admitted
+  with 2048 MB that asks for 3072 needs about 1024 MB more, not 5120. An MB-alone ask up to what it still holds is
+  free while that room is still there, and one past it needs only the difference. A `job-*` kind asks the rule, its
+  job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
+  free budget (never past the severe line), as one from outside may while no job runs. The object adds `ownJob`
+  (`scope`, `heldMb`; `heldMb` null when the machine could not be read) and a note; t3-capacity's 20 s hold keys it
+  on that scope. Not for an agent kind (a new agent never runs in the job's scope), not for a scope the readings do
+  not count (ended, another tool's cgroup), not from readings of an older kit (no scopes in its cache: as before).
+  Two processes in one scope each see the same held room, as two callers outside see the same free room: the check
+  is not a booking. A job that starts two servers starts them one after another (each asks once its first one is
+  running), or asks once for the sum.
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
 - **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
   through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
