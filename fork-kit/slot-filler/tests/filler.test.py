@@ -1050,7 +1050,8 @@ class Lenses(Base):
         self.assertEqual(body['role'], 'review')
         brief = open(os.path.join(self.q, 'briefs', 'lens-7-code-a1b2c3d.md')).read()
         self.assertIn(f'PR #7 at head {HEAD}, lens code. Focus: the state question.', brief)
-        self.assertIn(f'Read {self.rules} fully and follow it.', brief)
+        self.assertIn('---- lens rules ----\nLens rules.\n', brief)     # the rules' text, not their path
+        self.assertNotIn(self.rules, brief)
         self.run_filler()
         self.assertEqual(len(self.w.api.starts), 2)
 
@@ -1327,6 +1328,128 @@ class IdleAlarm(Base):
         self.assertFalse(os.path.exists(os.path.join(self.state, 'idle.json')))
 
 
+class AnyMachine(Base):
+    """Fork #862 fix 3: lens (and other) items run on every machine that can run them. A machine's `accounts` map
+    runs a server-only account as the account that machine has, `kinds` says what it takes, and an inlined brief
+    carries everything it needs: a machine preamble, the lens rules' text, and no path to a file only the server
+    has."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['defaults']['account'] = 'claude-anne'          # an account only the server machine has
+        self.meter('claude-anne', 40)
+        self.cfg['machines']['north']['accounts'] = {'claude-anne': 'claudeAgent'}
+
+    def started(self, iid):
+        with open(os.path.join(self.q, 'started', iid + '.json')) as f:
+            return json.load(f)
+
+    def test_a_server_only_account_runs_as_the_machine_account_there(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('l1', kind='lens')                              # names no account: the default
+        self.item('l2', kind='lens', account='claude-anne')       # names the server-only account itself
+        self.run_filler()
+        self.assertEqual([(b['task']['target']['providerInstanceId'], b['task']['target'].get('environmentId'))
+                          for b in self.w.api.starts], [('claudeAgent', 'env-north')] * 2)
+        self.assertEqual((self.started('l1')['account'], self.started('l1')['machine']), ('claudeAgent', 'north'))
+        self.assertTrue(any('started l2 on north as claudeAgent' in l for l in self.log_lines()))
+
+    def test_on_the_server_the_account_is_kept(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item('l1', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started('l1')['account'], 'claude-anne')
+
+    def test_an_account_mapped_to_null_never_runs_there(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['accounts']['neon'] = None
+        self.item('n1', kind='lens', account='neon')
+        self.item('n2', kind='lens', account=['neon', 'claude-anne'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['n2'])
+        self.assertEqual(self.started('n2')['account'], 'claudeAgent')
+        self.assertTrue(any('waiting n1: no machine has room (local full (0/0 agents); no account of n1 runs on '
+                            'north' in l for l in self.log_lines()))
+
+    def test_a_machine_takes_only_its_kinds(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['kinds'] = ['lens']
+        self.item('w1')
+        self.item('l1', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.assertTrue(any('waiting w1: no machine has room (local full; north takes no writer items)'
+                            in l for l in self.log_lines()))
+
+    def test_a_rendered_lens_runs_on_a_linked_machine_with_the_rules_inline(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = green()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-7-code-a1b2c3d'])
+        task = self.w.api.starts[0]['task']
+        self.assertEqual(task['target'].get('environmentId'), 'env-north')
+        self.assertIn('Lens rules.', task['task'])
+        self.assertNotIn(self.rules, task['task'])
+
+    def test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can(self):
+        self.item('w1', machines=['north', 'local'])
+        with open(os.path.join(self.tmp, 'briefs', 'w1.md'), 'w') as fh:
+            fh.write(f'Read {self.rules}, then go.\n')
+        self.item('w2', machines=['north'])
+        with open(os.path.join(self.tmp, 'briefs', 'w2.md'), 'w') as fh:   # no file here: fine there
+            fh.write(f'Clone into {self.tmp}/work/<name>, see https://example.com/a/b and /no/such/file.md.\n')
+        self.run_filler()
+        self.assertEqual([(b['task']['title'], b['task']['target'].get('environmentId')) for b in self.w.api.starts],
+                         [('Task w1', None), ('Task w2', 'env-north')])
+        self.assertTrue(any(f'refused w1 on north: brief' in l and f'names files only this machine has ({self.rules})'
+                            in l for l in self.log_lines()))
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+
+    def test_a_preamble_by_kind_goes_before_an_inlined_brief(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=3, maxWriters=2)
+        self.cfg['machines']['north']['inlinePreamble'] = {
+            'lens': self.write('pre/lens.md', 'REMOTE LENS RULES.\n'),
+            'default': self.write('pre/any.md', 'REMOTE RULES.')}
+        self.item('l1', kind='lens')
+        self.item('w1')
+        self.run_filler()
+        tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts}
+        self.assertIn('REMOTE LENS RULES.\n\nBrief for l1.', tasks['Task l1'])
+        self.assertIn('REMOTE RULES.\n\nBrief for w1.', tasks['Task w1'])
+        os.remove(os.path.join(self.tmp, 'pre', 'lens.md'))       # a preamble that is gone: refused there, kept
+        self.item('l2', kind='lens')
+        self.run_filler()
+        self.assertTrue(any('refused l2 on north:' in l for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'l2.json')))
+
+    def test_the_idle_alarm_uses_the_machine_accounts(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        f = sf.Filler(sf.load_config(self.cfg_file()), self.w)
+        self.assertIsNone(f.startable('north'))                   # claude-anne runs as claudeAgent there
+        self.cfg['machines']['north']['accounts'] = {'claude-anne': None, 'claudeAgent': None}
+        f = sf.Filler(sf.load_config(self.cfg_file()), self.w)
+        self.assertTrue(f.startable('north'))                     # no account can run there: never idle
+
+    def test_bad_machine_fields_are_refused_in_the_config(self):
+        for field, value in (('accounts', ['claudeAgent']), ('accounts', {'a': 5}), ('kinds', ['lenses']),
+                             ('kinds', []), ('inlinePreamble', {'lens': ''}), ('inlinePreamble', {'x': '/a'})):
+            with self.subTest(field=field, value=value):
+                self.cfg['machines']['north'][field] = value
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(self.cfg_file())
+                del self.cfg['machines']['north'][field]
+        self.cfg['machines']['north']['accounts'] = {'claude-anne': 'claudeAgent', 'neon': None}
+        sf.load_config(self.cfg_file())
+
+    def cfg_file(self):
+        path = os.path.join(self.tmp, 'config.json')
+        with open(path, 'w') as fh:
+            json.dump(self.cfg, fh)
+        return path
+
+
 MUTATIONS = {
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
@@ -1425,6 +1548,20 @@ MUTATIONS = {
     'no alarm when full': (
         "            if free_a == 0:\n                continue\n", "",
         'IdleAlarm.test_never_when_the_slots_are_full'),
+    'a machine runs an account as its own': (
+        "        return list(dict.fromkeys(b for b in (amap.get(a, a) for a in self.accounts(it)) if b))\n",
+        "        return self.accounts(it)\n",
+        'AnyMachine.test_a_server_only_account_runs_as_the_machine_account_there'),
+    'a machine takes only its kinds': (
+        "        return kinds is None or kind in kinds\n", "        return True\n",
+        'AnyMachine.test_a_machine_takes_only_its_kinds'),
+    'no server-only file in an inlined brief': (
+        "            if local:\n                raise BriefTooLong(", "            if False:\n                raise BriefTooLong(",
+        'AnyMachine.test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can'),
+    'no account left is not startable': (
+        "        return '; '.join(why) or f'no account runs on {name} (its \"accounts\" map)'\n",
+        "        return '; '.join(why)\n",
+        'AnyMachine.test_the_idle_alarm_uses_the_machine_accounts'),
     'lens rounds': (
         "if len(rounds) >= int(lw.get('maxRounds', 2)):", "if False:",
         'Lenses.test_a_new_head_is_a_new_round_and_rounds_stop_at_the_limit'),
