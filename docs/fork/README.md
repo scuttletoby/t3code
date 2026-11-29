@@ -454,6 +454,35 @@ finds the earlier comment and posts nothing new, including after a post whose an
 tool then says `failed`: call it again). One report posts at a time, so two calls at once post
 once. Nothing is stored.
 
+**`lens_arm {pr, head?, why?}`** (T3 tool, in the same group, hidden and refused while review rules
+are off) turns on auto-merge for a pull request only if the gate would pass its head. It reads what
+lens_start reads (the pull request, its draft flag, the config at the base, the changed paths) and
+the login gh posts as (`gh api user`), and plans with `lensArm.ts`: every required lens reads the
+head, and no round, finding, approach lens or `nit-only` hold is open. With `why`, for a nit-only
+fix no lens read yet, T3 first posts the override `<override.prefix> <head>: <why>` as an issue
+comment, reads the posts back and plans again; T3's own override covers reads but never clears a
+finding. Only that second plan arms: `gh pr merge <pr> --auto --<merge_method> --match-head-commit
+<head>`. A later push leaves auto-merge on (GitHub keeps it after a push by anyone with write
+access), so lens_arm refuses (`gate`) unless the base's rules require the config's `head_check` in a
+way that binds T3's login (an admin): a ruleset whose `current_user_can_bypass` is `never`, or
+classic protection that includes administrators. That required check holds a later head until its
+lenses read it. Whenever a plan refuses a head (also a later call's, after a restart), or T3 cannot
+confirm the override it just posted (the read back fails or does not list it yet), T3 hides its own
+override for that head (Outdated) and says so; a hide that fails answers `failed` with a "hide it"
+step, and the next call that refuses the head tries again. A repeat finds T3's override and posts
+none again. Each post is kept in `<stateDir>/lens-arm-overrides.json` (newest 500), so a repeat
+before GitHub lists the post, or after a person edited its first words, posts nothing (`notCounted`,
+hidden), and an override a person deleted is respected (`withdrawn`). A record file that cannot be
+read refuses (`record`) until a person moves it aside. An override the gate
+does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
+refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
+(`poster`): its override would count as a person's decision or not at all. Only a top-level thread
+in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
+linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
+caller's `required-lenses` input. It posts one at a time with lens_report. Not yet: waiting for
+the head's checks, and re-running a head check that went red before the override was posted (T5
+part 3).
+
 ### Slot filler route (`/api/fork/delegate`)
 
 Lets a program start a delegated task as a given parent thread, so a script (fork-kit/slot-filler)
