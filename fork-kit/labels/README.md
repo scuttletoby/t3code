@@ -10,9 +10,13 @@ nothing: run it from a checkout of the fork.
 | --------- | -------------------------------------------------------------------------------------------------------------- |
 | `sync`    | creates the missing labels and fixes colour, description and the name's case; never deletes; lists the rest    |
 | `relabel` | applies a reviewed list of label changes (and retitles) to open issues, checking each result against the rules |
+| `status`  | `size:big` on an issue with sub-issues, `status:blocked` from GitHub's "blocked by" links                      |
+| `claim`   | claims an open issue for an agent run: `status:in-progress` and one claim comment                              |
+| `release` | takes a claim off                                                                                              |
+| `stale`   | releases claims older than `--hours` (24) that no open pull request mentions                                   |
 | `check`   | prints the config's labels and groups (no GitHub access)                                                       |
 
-`sync` and `relabel` are dry runs unless `--apply`. Both read the repository in one bulk read (all pages) and
+`sync`, `relabel`, `status` and `stale` are dry runs unless `--apply`. Both read the repository in one bulk read (all pages) and
 compare before they write, so a second run changes nothing and a run stopped half-way is finished by the next one.
 
 ```
@@ -102,8 +106,48 @@ differences: a label someone took off since the read is already off, no error.
 Owner questions are not labelled through this list: the owner-questions action puts its label on and takes it off,
 and a label put on by a person's token would read as the question asked again.
 
+## status
+
+GitHub records the links; the labels follow them, so a listing by label finds them (D3 of #1255). One bulk read of the
+open issues, then per issue:
+
+- **sub-issues** put `size:big` on and take any other `size:*` off. `size:big` is never taken off here: an issue
+  with no sub-issues may still be big.
+- **"blocked by" links** put `status:blocked` on while one of the blocking issues is open, and take it off once every
+  one is closed. The list of blockers is read only for an issue whose summary shows links or that has the label
+  already. A `status:blocked` with no links behind it (waiting on an outside fix) was a person's and stays.
+
+It refuses, before any write, to put on a label the repository lacks (run `sync --apply` first). Pull requests are
+not touched. The [issue-labels](../../fork-ci/actions/issue-labels/README.md) action runs it (and `stale`) from a
+workflow.
+
+## Claims
+
+An agent run that works on an issue claims it, so another run (or a person) can see it is taken (D4):
+
+```
+python3 -I fork-kit/labels/labels.py claim --repo owner/name --issue 12 --run <run id>     # 0 claimed, 3 taken
+python3 -I fork-kit/labels/labels.py release --repo owner/name --issue 12 --run <run id>   # at the run's end, no PR
+python3 -I fork-kit/labels/labels.py stale --repo owner/name --apply                       # hourly: over 24 h, no PR
+```
+
+- **A claim** is `status:in-progress` and one comment with a hidden marker naming the run (letters, digits and
+  `._:/#-`, at most 200). The label is the claim, the comment says whose. Only a comment by someone who can write the
+  repository (`OWNER`, `MEMBER`, `COLLABORATOR`) or by a bot counts: on a public repository anyone can comment.
+- **The same run again** changes nothing. **Another run's claim** is refused with exit status 3, nothing written.
+  **Two runs at once** both write, read again, and the older comment wins; the other takes its comment back and gets 3. If the comment cannot be written, the label is taken back.
+- **The label taken off by hand** ends the claim: its comment is left over, and the next claim deletes it.
+- **release** takes the comments off, then the label. With `--run`, only that run's claim: another run's is left
+  (exit 3), and so is a label with no claim comment (whose it is cannot be told). Without `--run` it takes off
+  whatever is there. Nothing to take off is no error.
+- **stale** releases each claim whose comment is older than `--hours` and whose issue no open pull request mentions
+  (GitHub's cross-reference events). A `status:in-progress` with no claim comment was put on by a person and stays.
+
+Each of them reads before it writes, so a run stopped half-way is finished by the next.
+
 Tests (no network, no host changes):
 
 ```
 python3 -I -B fork-kit/labels/tests/labels.test.py
+python3 -I -B fork-kit/labels/tests/status.test.py
 ```

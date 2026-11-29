@@ -1,0 +1,331 @@
+"""labels.py `status`, `claim`, `release` and `stale` against a fake `gh api` that holds one repository's labels,
+issues (sub-issues, "blocked by" links, comments, cross-references) and records every write. The state question for
+each: a second run changes nothing, a run stopped half-way is finished by the next, a label a person set is left
+alone, two runs that claim at once end with one claim.
+
+  python3 -I -B fork-kit/labels/tests/status.test.py
+"""
+import copy, json, os, subprocess, sys, unittest, urllib.parse
+
+sys.dont_write_bytecode = True   # the CI runner has no -B; keep the kit folder free of __pycache__
+
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(KIT))
+sys.path.insert(0, KIT)
+import labels  # noqa: E402
+
+FORK_CONFIG = os.path.join(REPO, '.t3code', 'issues.json')
+R = 'owner/repo'
+NOW = 1_800_000_000.0   # 2027-01-15T08:00:00Z
+HOUR = 3600
+
+
+def stamp(seconds):
+    import datetime
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def issue(number, *names, state='open', pull=False, sub=0, blockers=None, comments=(), prs=()):
+    """blockers: None for no links, else [(number, state)]; comments: [(run or body, hours ago, association)]."""
+    return {'number': number, 'state': state, 'pull': pull, 'labels': list(names), 'subIssues': sub,
+            'blockers': [{'number': n, 'state': s, 'repo': R} for n, s in (blockers or [])],
+            'links': blockers is not None, 'comments': [], 'prs': list(prs), 'seed': list(comments)}
+
+
+class FakeGh:
+    """`have` the repository's label names. `fail`: (method, path part, stderr) fails that kind of write, or `stop
+    after <n>` fails every write after the n-th. `after_write(fake, method, path)` runs after each write (another
+    run writing at the same moment)."""
+
+    def __init__(self, issues, have=None, fail=None, after_write=None):
+        self.issues = {i['number']: copy.deepcopy(i) for i in issues}
+        self.have = list(have if have is not None else [l['name'] for l in labels.load_config(FORK_CONFIG)['labels']])
+        self.fail, self.after_write, self.writes, self.reads, self.next_id = fail, after_write, [], [], 100
+        for i in self.issues.values():
+            for text, ago, association in i.pop('seed'):
+                self.comment(i['number'], text if '<!--' in text else labels.claim_text(text), NOW - ago * HOUR,
+                             association)
+
+    def comment(self, number, body, at=NOW, association='OWNER', bot=False):
+        self.next_id += 1
+        self.issues[number]['comments'].append({'id': self.next_id, 'body': body, 'at': stamp(at),
+                                                'association': association, 'bot': bot})
+        return self.next_id
+
+    def __call__(self, *args, input=None):
+        args = list(args)
+        done = lambda out='', code=0, err='': subprocess.CompletedProcess(args, code, out, err)   # noqa: E731
+        lines = lambda rows: done(''.join(json.dumps(r) + '\n' for r in rows))   # noqa: E731
+        if '-X' in args:
+            method, path = args[args.index('-X') + 1], args[args.index('-X') + 2]
+            body = json.loads(input) if input else None
+            if isinstance(self.fail, str) and len(self.writes) >= int(self.fail.split()[-1]):
+                return done(code=1, err='gh: stopped (HTTP 502)')
+            self.writes.append((method, path, body))
+            if isinstance(self.fail, tuple) and self.fail[0] == method and self.fail[1] in path:
+                return done(code=1, err=self.fail[2])
+            r = self.write(method, path.split('/')[3:], body, done)
+            if self.after_write:
+                self.after_write(self, method, path)
+            return r
+        path = args[args.index('--paginate') + 1 if '--paginate' in args else 1].split('?')[0]
+        self.reads.append(path)
+        parts = path.split('/')[3:]
+        if parts == ['labels']:
+            return lines({'name': n, 'color': 'aaaaaa', 'description': ''} for n in self.have)
+        if parts == ['issues']:
+            return lines({'number': i['number'], 'pull': i['pull'], 'labels': i['labels'], 'subIssues': i['subIssues'],
+                          'dependencies': {'blocked_by': sum(b['state'] == 'open' for b in i['blockers']),
+                                           'total_blocked_by': len(i['blockers'])} if i['links'] else None}
+                         for i in self.issues.values() if i['state'] == 'open')
+        i = self.issues[int(parts[1])]
+        if len(parts) == 2:
+            return done(json.dumps({k: i[k] for k in ('number', 'state', 'pull', 'labels')}))
+        if parts[2:] == ['dependencies', 'blocked_by']:
+            return lines(i['blockers'])
+        if parts[2:] == ['comments']:
+            return lines(sorted(i['comments'], key=lambda c: c['id']))
+        if parts[2:] == ['timeline']:
+            return lines({'number': n, 'url': f'https://github.com/{R}/pull/{n}'} for n in i['prs'])
+        raise AssertionError(f'unexpected read {args}')
+
+    def write(self, method, parts, body, done):
+        if parts[:2] == ['issues', 'comments'] and method == 'DELETE':
+            for i in self.issues.values():
+                kept = [c for c in i['comments'] if c['id'] != int(parts[2])]
+                if len(kept) != len(i['comments']):
+                    i['comments'] = kept
+                    return done()
+            return done(code=1, err='gh: Not Found (HTTP 404)')
+        i = self.issues[int(parts[1])]
+        if parts[2:] == ['comments'] and method == 'POST':
+            self.comment(i['number'], body['body'])
+        elif parts[2:] == ['labels'] and method == 'POST':
+            i['labels'] += [n for n in body['labels'] if n not in i['labels']]
+        elif parts[2] == 'labels' and method == 'DELETE':
+            name = urllib.parse.unquote(parts[3])
+            if name not in i['labels']:
+                return done(code=1, err='gh: Label does not exist (HTTP 404)')
+            i['labels'].remove(name)
+        else:
+            raise AssertionError(f'unexpected write {method} {parts}')
+        return done()
+
+    def runs(self, number):
+        return [labels.CLAIM_MARK.search(c['body']).group(1) for c in self.issues[number]['comments']
+                if labels.CLAIM_MARK.search(c['body'])]
+
+
+def run(gh, *argv):
+    lines = []
+    code = labels.cli(['--config', FORK_CONFIG, *argv], gh=gh, out=lines.append, now=NOW)
+    return code, lines
+
+
+class Status(unittest.TestCase):
+    def test_sub_issues_make_it_big_in_place_of_another_size_and_a_second_run_changes_nothing(self):
+        gh = FakeGh([issue(1, 'type:feature', 'size:small', 'area:ci', sub=3), issue(2, 'size:medium')])
+        code, lines = run(gh, 'status', '--repo', R)
+        self.assertEqual((code, gh.writes), (0, []))
+        self.assertIn('#1: + size:big; - size:small', lines)
+        self.assertIn('1 issue to change; dry run', lines[-1])
+        self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
+        self.assertEqual(gh.issues[1]['labels'], ['type:feature', 'area:ci', 'size:big'])
+        self.assertEqual(gh.issues[2]['labels'], ['size:medium'])
+        gh.writes.clear()
+        self.assertIn('0 issues to change; 0 changed', run(gh, 'status', '--repo', R, '--apply')[1][-1])
+        self.assertEqual(gh.writes, [])
+
+    def test_big_stays_when_the_sub_issues_go(self):
+        gh = FakeGh([issue(1, 'size:big', sub=0)])
+        run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], ['size:big']))
+
+    def test_blocked_while_a_blocker_is_open_and_off_once_all_are_closed(self):
+        gh = FakeGh([issue(1, blockers=[(5, 'open'), (6, 'closed')]), issue(2, 'status:blocked', blockers=[(7, 'closed')]),
+                     issue(3, 'status:blocked', blockers=[(8, 'open')])])
+        run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual(gh.issues[1]['labels'], ['status:blocked'])
+        self.assertEqual(gh.issues[2]['labels'], [])
+        self.assertEqual(gh.issues[3]['labels'], ['status:blocked'])
+
+    def test_a_blocked_label_with_no_links_is_a_persons_and_stays(self):
+        gh = FakeGh([issue(1, 'status:blocked')])
+        run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], ['status:blocked']))
+        self.assertIn(f'repos/{R}/issues/1/dependencies/blocked_by', gh.reads)   # read: its links may all be gone
+
+    def test_issues_with_no_links_and_no_label_cost_no_read(self):
+        gh = FakeGh([issue(n) for n in range(1, 30)])
+        run(gh, 'status', '--repo', R)
+        self.assertEqual(gh.reads, [f'repos/{R}/issues', f'repos/{R}/labels'])
+
+    def test_pull_requests_are_not_touched(self):
+        gh = FakeGh([issue(1, pull=True, sub=2, blockers=[(5, 'open')])])
+        run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual(gh.writes, [])
+
+    def test_a_label_the_repository_lacks_is_refused_before_any_write(self):
+        gh = FakeGh([issue(1, sub=2), issue(2, blockers=[(5, 'open')])], have=['size:big'])
+        code, lines = run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual((code, gh.writes), (1, []))
+        self.assertIn('refused: not in the repository yet (run sync --apply first): status:blocked', lines)
+
+    def test_a_run_stopped_half_way_is_finished_by_the_next(self):
+        gh = FakeGh([issue(1, 'size:small', sub=2), issue(2, blockers=[(5, 'open')])], fail='stop after 1')
+        code, lines = run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual(code, 1)
+        self.assertTrue(lines[-1].startswith('error: could not change'))
+        gh.fail = None
+        self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
+        self.assertEqual((gh.issues[1]['labels'], gh.issues[2]['labels']), (['size:big'], ['status:blocked']))
+
+    def test_a_label_taken_off_since_the_read_is_off_as_wanted(self):
+        gh = FakeGh([issue(1, 'status:blocked', blockers=[(5, 'closed')])],
+                    fail=('DELETE', 'labels/status', 'gh: Label does not exist (HTTP 404)'))
+        self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
+
+
+class Claim(unittest.TestCase):
+    def test_a_claim_is_the_label_and_one_comment_and_claiming_again_changes_nothing(self):
+        gh = FakeGh([issue(1, 'type:bug')])
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 0)
+        self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), (['type:bug', 'status:in-progress'], ['thread-a']))
+        gh.writes.clear()
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a'),
+                         (0, [f'{R}#1: claimed for thread-a']))
+        self.assertEqual(gh.writes, [])
+
+    def test_another_runs_claim_is_refused_with_3_and_nothing_written(self):
+        gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-a', 2, 'OWNER')])])
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')
+        self.assertEqual((code, gh.writes), (3, []))
+        self.assertIn('claimed by another run (thread-a', lines[0])
+
+    def test_a_strangers_marker_claims_nothing(self):
+        gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-x', 1, 'NONE')])])
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 0)
+        self.assertEqual(gh.runs(1), ['thread-x', 'thread-b'])   # theirs left: not ours to delete
+
+    def test_a_bots_marker_counts(self):
+        gh = FakeGh([issue(1, 'status:in-progress')])
+        gh.comment(1, labels.claim_text('thread-a'), association='NONE', bot=True)
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 3)
+
+    def test_comments_left_after_the_label_was_taken_off_by_hand_are_cleared(self):
+        gh = FakeGh([issue(1, comments=[('thread-a', 30, 'OWNER')])])
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 0)
+        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-b'], ['status:in-progress']))
+
+    def test_two_runs_at_once_end_with_the_older_claim(self):
+        def b_writes_too(fake, method, path):
+            if method == 'POST' and path.endswith('/labels') and not fake.runs(1):
+                fake.comment(1, labels.claim_text('thread-b'))   # B's comment lands first
+        gh = FakeGh([issue(1)], after_write=b_writes_too)
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')
+        self.assertEqual(code, 3)
+        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-b'], ['status:in-progress']))
+
+    def test_the_label_is_taken_back_when_the_comment_cannot_be_written(self):
+        gh = FakeGh([issue(1)], fail=('POST', '/comments', 'gh: Forbidden (HTTP 403)'))
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')
+        self.assertEqual(code, 1)
+        self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), ([], []))
+
+    def test_extra_comments_of_the_same_run_are_trimmed_to_one(self):
+        gh = FakeGh([issue(1)], after_write=lambda fake, method, path: (
+            fake.comment(1, labels.claim_text('thread-a')) if path.endswith('/comments') and len(fake.runs(1)) == 1
+            else None))
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 0)
+        self.assertEqual(gh.runs(1), ['thread-a'])
+
+    def test_refused_targets(self):
+        gh = FakeGh([issue(1, state='closed'), issue(2, pull=True)])
+        for number, text in ((1, 'not an open issue'), (2, 'not an open issue')):
+            code, lines = run(gh, 'claim', '--repo', R, '--issue', str(number), '--run', 'thread-a')
+            self.assertEqual(code, 1)
+            self.assertIn(text, lines[-1])
+        for argv, text in ((['--issue', '1', '--run', 'a b'], 'letters, digits'),
+                           (['--issue', '1', '--run', 'x' * 201], 'at most 200'),
+                           (['--issue', '0', '--run', 'thread-a'], 'not an issue number')):
+            code, lines = run(gh, 'claim', '--repo', R, *argv)
+            self.assertEqual(code, 1)
+            self.assertIn(text, lines[-1])
+        self.assertEqual(gh.writes, [])
+
+
+class Release(unittest.TestCase):
+    def test_release_takes_the_comment_and_the_label_and_again_is_no_error(self):
+        gh = FakeGh([issue(1, 'type:bug', 'status:in-progress', comments=[('thread-a', 1, 'OWNER')])])
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a'),
+                         (0, [f'{R}#1: released']))
+        self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), (['type:bug'], []))
+        gh.writes.clear()
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a'),
+                         (0, [f'{R}#1: not claimed']))
+        self.assertEqual(gh.writes, [])
+
+    def test_another_runs_claim_is_left_but_this_runs_lost_comment_goes(self):
+        gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-a', 2, 'OWNER'), ('thread-b', 1, 'OWNER')])])
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 3)
+        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-a'], ['status:in-progress']))
+
+    def test_a_label_with_no_comment_is_left_for_a_run_and_taken_by_hand(self):
+        gh = FakeGh([issue(1, 'status:in-progress')])
+        code, lines = run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a')
+        self.assertEqual((code, gh.writes), (0, []))
+        self.assertIn("a person's", lines[0])
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1')[1], [f'{R}#1: released'])
+        self.assertEqual(gh.issues[1]['labels'], [])
+
+    def test_a_release_stopped_half_way_is_finished_by_the_next(self):
+        gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-a', 1, 'OWNER')])], fail='stop after 1')
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 1)
+        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), ([], ['status:in-progress']))
+        gh.fail = None
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1')[0], 0)   # the hourly stale run: no --run
+        self.assertEqual(gh.issues[1]['labels'], [])
+
+
+class Stale(unittest.TestCase):
+    def fleet(self):
+        return FakeGh([issue(1, 'status:in-progress', comments=[('old', 30, 'OWNER')]),
+                       issue(2, 'status:in-progress', comments=[('young', 3, 'OWNER')]),
+                       issue(3, 'status:in-progress', comments=[('old-with-pr', 30, 'OWNER')], prs=[44]),
+                       issue(4, 'status:in-progress'),
+                       issue(5, comments=[('released-by-hand', 30, 'OWNER')])])
+
+    def test_only_an_old_claim_with_no_open_pull_request_goes_and_the_dry_run_writes_nothing(self):
+        gh = self.fleet()
+        code, lines = run(gh, 'stale', '--repo', R)
+        self.assertEqual((code, gh.writes), (0, []))
+        self.assertIn('#1: claim of old is 30 h old with no open pull request; release', lines)
+        self.assertIn('#3: claim 30 h old, open pull request #44; kept', lines)
+        self.assertIn("#4: in progress with no claim comment (a person's); left", lines)
+        self.assertIn('1 stale claim; dry run', lines[-1])
+        run(gh, 'stale', '--repo', R, '--apply')
+        self.assertEqual([gh.issues[n]['labels'] for n in (1, 2, 3, 4)],
+                         [[], ['status:in-progress'], ['status:in-progress'], ['status:in-progress']])
+        self.assertEqual(gh.runs(1), [])
+        gh.writes.clear()
+        self.assertIn('0 stale claims', run(gh, 'stale', '--repo', R, '--apply')[1][-1])
+        self.assertEqual(gh.writes, [])
+
+    def test_hours_is_the_limit(self):
+        gh = self.fleet()
+        self.assertIn('2 stale claims', run(gh, 'stale', '--repo', R, '--hours', '2')[1][-1])
+        for bad in ('0', '-1', 'nan'):
+            code, lines = run(gh, 'stale', '--repo', R, '--hours', bad)
+            self.assertEqual(code, 1)
+            self.assertIn('must be more than 0', lines[-1])
+
+    def test_an_unreadable_claim_time_stops_with_a_message(self):
+        gh = FakeGh([issue(1, 'status:in-progress', comments=[('a', 30, 'OWNER')])])
+        gh.issues[1]['comments'][0]['at'] = 'yesterday'
+        code, lines = run(gh, 'stale', '--repo', R)
+        self.assertEqual(code, 1)
+        self.assertIn('cannot be read', lines[-1])
+
+
+if __name__ == '__main__':
+    unittest.main()
