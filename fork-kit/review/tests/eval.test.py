@@ -287,11 +287,12 @@ class Cost(Fixture):
         self.put('transcripts/two.jsonl', transcript([{'type': 'text', 'text': f'RUN-ID: {b["id"]}'}], [
             turn('n1', '2026-01-01T00:00:30Z', 'model-b', output_tokens=1)]))
         self.put('transcripts/parent.jsonl', transcript(f'start the runs; RUN-ID: {a["id"]}', [
-            turn('p1', '2026-01-01T00:00:30Z', output_tokens=10 ** 6)]))   # mentions a run, is none
+            turn('p1', '2026-01-01T04:00:00Z', output_tokens=10 ** 6)]))   # mentions a run, is none; ends last
         self.put('transcripts/broken.jsonl', '{not json\n')
         out = self.ok('cost')
         self.assertIn('2 runs costed; no transcript: ', out)
         self.assertIn('no price for model-b', out)
+        self.assertNotIn('transcripts start with its RUN-ID', out)   # parent.jsonl is not a second start of run a
         with open(os.path.join(self.work, 'gt', 'cost.json')) as f:
             cost = json.load(f)
         ca = cost[a['id']]
@@ -374,6 +375,69 @@ class Cost(Fixture):
             cost = json.load(f)
         self.assertEqual((cost[a['id']]['output'], cost[a['id']]['files']), (130, 2))
         self.assertEqual((cost[b['id']]['output'], cost[b['id']]['files']), (7 + 11 + 13 + 17, 4))
+        self.assertEqual(self.ok('cost'), out)
+
+    def cost_of(self, rid):
+        with open(os.path.join(self.work, 'gt', 'cost.json')) as f:
+            return json.load(f).get(rid)
+
+    def test_only_claude_codes_layout_marks_a_sub_agent(self):   # #963 item 5
+        """A folder named subagents higher up the path is no sign: a session there is still a session and its own
+        sub-agents count. Under a session's subagents/ only agent-<id>.jsonl files are transcripts."""
+        self.cfg['transcripts'] = ['../subagents/p/*.jsonl']
+        self.put('eval/eval.json', json.dumps(self.cfg))
+        self.ok('runs')
+        a = next(r for r in self.runs() if r['model'] == 'model-a')
+        self.put('subagents/p/s.jsonl', transcript(f'RUN-ID: {a["id"]}\n\nreview', [
+            turn('m1', '2026-01-01T00:01:00Z', output_tokens=100)]))
+        self.put('subagents/p/s/subagents/agent-x.jsonl', transcript('help', [
+            turn('x1', '2026-01-01T00:01:30Z', output_tokens=40)]))
+        self.put('subagents/p/s/subagents/notes.jsonl', transcript('no agent', [
+            turn('n1', '2026-01-01T00:01:40Z', output_tokens=10 ** 6)]))   # not an agent-<id>.jsonl: no transcript
+        out = self.ok('cost')
+        self.assertEqual((self.cost_of(a['id'])['output'], self.cost_of(a['id'])['files']), (140, 2))
+        self.assertEqual(self.ok('cost'), out)
+
+    def test_a_sub_agent_whose_parent_is_unknown_is_named(self):   # #963 item 6
+        """For a run that is a sub-agent, a sibling transcript whose meta file is missing, broken, or below depth 1
+        with no parentAgentId may be the run's cost: it is not counted, and the output says so."""
+        self.cfg['transcripts'] = ['../transcripts/*/subagents/*.jsonl']
+        self.put('eval/eval.json', json.dumps(self.cfg))
+        self.ok('runs')
+        b = next(r for r in self.runs() if r['model'] == 'model-b')
+        self.put('transcripts/orch.jsonl', transcript('start the eval runs', []))
+        for name, m in (('y', meta()), ('gone', None), ('broken', '{not json'), ('deep', meta(None, 2)),
+                        ('sib', meta())):
+            first = f'RUN-ID: {b["id"]}\n\nreview' if name == 'y' else f'work of {name}'
+            self.put(f'transcripts/orch/subagents/agent-{name}.jsonl', transcript(first, [
+                turn(f'{name}1', '2026-01-01T00:00:20Z', 'model-b', output_tokens=5)]))
+            if m is not None:
+                self.put(f'transcripts/orch/subagents/agent-{name}.meta.json', m)
+        out = self.ok('cost')
+        self.assertEqual((self.cost_of(b['id'])['output'], self.cost_of(b['id'])['files']), (5, 1))
+        note = next((line for line in out.splitlines() if line.startswith(f'note: {b["id"]}: no meta file')), '')
+        for name in ('gone', 'broken', 'deep'):
+            self.assertIn(f'agent-{name}.jsonl', note)
+        self.assertNotIn('agent-sib.jsonl', note)   # depth 1 with no parent: the session's, not this run's
+        self.assertIn('the cost may be low', note)
+        self.assertEqual(self.ok('cost'), out)
+
+    def test_two_sessions_with_one_run_id_count_once(self):   # #963 item 7
+        """A run started again has a transcript per attempt (and a pattern may find one file twice): the run's cost is
+        the attempt that ended last, never the sum, and the output names the other."""
+        self.cfg['transcripts'] = ['../transcripts/*.jsonl', os.path.join(self.dir, 'transcripts', '*.jsonl')]
+        self.put('eval/eval.json', json.dumps(self.cfg))
+        self.ok('runs')
+        a = next(r for r in self.runs() if r['model'] == 'model-a')
+        self.put('transcripts/first.jsonl', transcript(f'RUN-ID: {a["id"]}\n\nreview', [
+            turn('f1', '2026-01-01T00:01:00Z', output_tokens=1000)]))   # stopped: started again below
+        self.put('transcripts/again.jsonl', transcript(f'RUN-ID: {a["id"]}\n\nreview', [
+            turn('g1', '2026-01-01T00:05:00Z', output_tokens=30)]))
+        out = self.ok('cost')
+        self.assertEqual((self.cost_of(a['id'])['output'], self.cost_of(a['id'])['files']), (30, 1))
+        self.assertIn(f'note: {a["id"]}: 2 transcripts start with its RUN-ID; costed from the one that ended last', out)
+        self.assertIn('again.jsonl), not from ', out)
+        self.assertIn('first.jsonl', out)
         self.assertEqual(self.ok('cost'), out)
 
     def test_each_message_is_priced_at_its_own_model(self):   # #957 item 3
@@ -552,16 +616,30 @@ MUTATIONS = {
                                (Runs, 'test_runs_again_the_same')),
     'only a run\'s own session counts': ('m = RUN_RE.match(_first_user_text(f).lstrip())',
                                          'm = RUN_RE.search(_first_user_text(f))', (Cost, 'test_tokens_dollars_and_minutes')),
-    "a run's own sub-agents count": ("tree = os.path.join(f[:-len('.jsonl')], 'subagents')",
-                                     "tree = os.path.join(f[:-len('.jsonl')], 'none')",
+    "a run's own sub-agents count": ("return [f, *_agents(os.path.join(f[:-len('.jsonl')], 'subagents'))], []",
+                                     "return [f], []",
                                      (Cost, 'test_sub_agent_transcripts_count')),
-    "workflow agents count": ("glob.glob(os.path.join(glob.escape(tree), '**', '*.jsonl'), recursive=True)",
-                              "glob.glob(os.path.join(glob.escape(tree), '*.jsonl'))",
+    "workflow agents count": ("glob.glob(os.path.join(glob.escape(tree), '**', AGENT_FILE), recursive=True)",
+                              "glob.glob(os.path.join(glob.escape(tree), AGENT_FILE))",
                               (Cost, 'test_sub_agents_at_every_depth_and_in_workflows_count')),
-    "a sub-agent run's own descendants count": ("_meta(g).get('parentAgentId') in ids", 'False',
+    "a sub-agent run's own descendants count": ("(metas[aid] or {}).get('parentAgentId') in ids", 'False',
                                                 (Cost, 'test_sub_agents_at_every_depth_and_in_workflows_count')),
-    "a sub-agent run's siblings do not count": ('    return own\n', '    return [f, *(g for g in agents.values() if g != f)]\n',
+    "a sub-agent run's siblings do not count": ('    return own, [g for aid, g in agents.items() if aid not in ids and _parent_unknown(metas[aid])]\n',
+                                                '    return [f, *(g for g in agents.values() if g != f)], []\n',
                                                 (Cost, 'test_sub_agents_at_every_depth_and_in_workflows_count')),
+    'only the agent layout marks a sub-agent': ('    tree = _subagents_dir(f)\n',
+                                                "    tree = next((os.sep.join(f.split(os.sep)[:i + 1]) for i, p in "
+                                                "enumerate(f.split(os.sep)[:-1]) if p == 'subagents'), None)\n",
+                                                (Cost, 'test_only_claude_codes_layout_marks_a_sub_agent')),
+    'only agent files are sub-agent transcripts': ("AGENT_FILE = 'agent-*.jsonl'", "AGENT_FILE = '*.jsonl'",
+                                                   (Cost, 'test_only_claude_codes_layout_marks_a_sub_agent')),
+    'an unknown parent is named': ('        if unknown:\n            notes.append(', '        if False:\n            notes.append(',
+                                   (Cost, 'test_a_sub_agent_whose_parent_is_unknown_is_named')),
+    'a deep agent with no parent is unknown': ('and depth > 1 and not m.get(\'parentAgentId\')', 'and False',
+                                               (Cost, 'test_a_sub_agent_whose_parent_is_unknown_is_named')),
+    'one transcript per run': ('        own, unknown = _own_files(f)\n',
+                               '        own, unknown = [g for x in fs for g in _own_files(x)[0]], []\n',
+                               (Cost, 'test_two_sessions_with_one_run_id_count_once')),
     'each message at its own price': ("p = c['prices'].get(msg_model or runs[rid]['model'])",
                                       "p = c['prices'].get(runs[rid]['model'])",
                                       (Cost, 'test_each_message_is_priced_at_its_own_model')),
