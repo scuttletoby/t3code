@@ -64,7 +64,7 @@ class CiLaneInstaller(kit_install.Installer):
         try:
             with open(real, encoding='utf-8') as f:
                 return f.readline().startswith(UNIT_HEADER)
-        except OSError:
+        except (OSError, UnicodeDecodeError):     # a foreign file in another encoding is not ours either
             return False
 
     def plan(self, a):

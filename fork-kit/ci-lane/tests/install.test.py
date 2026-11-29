@@ -136,6 +136,15 @@ class Install(fx.FakeHost):
             f.write('# ci-lane kit: written by ci-lane-install.\n')     # to a file that says so
         os.symlink(self.path('/elsewhere'), self.path(UNITS[1]))
         self.assertEqual(self.install('--timer')[0], 1)
+        os.unlink(self.path(UNITS[1]))
+        latin = '# ci-lane kit: written by ci-lane-install.\n# caf\xe9\n'.encode('latin-1')
+        with open(self.path(UNITS[1]), 'wb') as f:                      # not UTF-8: not ours, never a crash
+            f.write(latin)
+        code, _, err = self.install('--timer')
+        self.assertEqual(code, 1)
+        self.assertIn('was not written by this kit', err)
+        with open(self.path(UNITS[1]), 'rb') as f:
+            self.assertEqual(f.read(), latin)
 
     def test_a_unit_someone_writes_during_the_install_is_refused_and_kept(self):
         """The units are checked again right before they are written: one written while the installer ran (after

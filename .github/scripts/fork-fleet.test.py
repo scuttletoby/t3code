@@ -2996,10 +2996,14 @@ class Launcher(unittest.TestCase):
     LANE_REPO = 'https://github.com/owner/repo'
     LANE_RECORDS = {'v': 1, 'sha': LANE_SHA, 'job': 'lane-kit', 'run_attempt': 1, 'owed': ['a'], 'results': []}
 
-    def lane_unit(self, state, result='exit-code', how=1, status=100, user='nobody'):
-        """The lane unit as `systemctl show` prints it (the fake systemctl's $REC/lane-show)."""
+    def lane_unit(self, state, result='exit-code', how=1, status=100, user='nobody', sha=LANE_SHA):
+        """The lane unit as `systemctl show` prints it (the fake systemctl's $REC/lane-show), and the whole commit
+        lane-start kept in its root (RUN_DIR/NAME.root/fork-lane.sha)."""
         self.write('rec/lane-show', f'LoadState=loaded\nActiveState={state}\nResult={result}\nExecMainCode={how}\n'
                                     f'ExecMainStatus={status}\nUser={user}\n', 0o644)
+        os.makedirs(self.path(f'run/{self.LANE_NAME}.root'), exist_ok=True)
+        if sha is not None:
+            self.write(f'run/{self.LANE_NAME}.root/fork-lane.sha', f'{sha}\n', 0o644)
 
     def lane_copy(self, files=None):
         """The lane job's copy with its out folder (one records file unless files says otherwise), all of it this
@@ -3046,6 +3050,10 @@ class Launcher(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(job).st_mode), 0o644)
         with open(job) as f:
             self.assertEqual(f.read(), lane_job() + '\n')
+        sha = f'{run_dir}/{self.LANE_NAME}.root/fork-lane.sha'          # the whole commit, root's, for lane-result
+        self.assertEqual(stat.S_IMODE(os.stat(sha).st_mode), 0o644)
+        with open(sha) as f:
+            self.assertEqual(f.read(), self.LANE_SHA + '\n')
         self.assertEqual(self.rec_text('shown'), f'{SHOW_ARGS} fork-fleet-{self.LANE_NAME}.service\n')
         self.assertIsNone(self.rec_text('killed'))
         # A second start of the same name is refused: its copy is there until prune.
@@ -3135,7 +3143,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.lane_result(), {'state': 'gone'})          # no such unit
         for state in ('activating', 'active', 'deactivating'):
             self.lane_unit(state)
-            self.assertEqual(self.lane_result(), {'state': 'running'}, state)
+            self.assertEqual(self.lane_result(), {'state': 'running', 'sha': self.LANE_SHA}, state)
         self.lane_unit('inactive')                                          # stopped, about to be let go
         self.assertEqual(self.lane_result(), {'state': 'gone'})
         self.assertEqual(self.rec_text('lane-shown').splitlines()[0],
@@ -3151,13 +3159,46 @@ class Launcher(unittest.TestCase):
         wrote its journal) gives the same answer, not `gone`."""
         self.lane_copy()
         self.lane_unit('failed')
-        want = {'state': 'done', 'exit': 0, 'records': self.LANE_RECORDS}
+        # A half answer a lane-result killed while it wrote left behind (kept.new): replaced, never given.
+        self.write(f'run/{self.LANE_NAME}.result.new', '{"state": "do', 0o600)
+        want = {'state': 'done', 'sha': self.LANE_SHA, 'exit': 0, 'records': self.LANE_RECORDS}
         self.assertEqual(self.lane_result(), want)
         self.assertEqual(self.rec_text('killed'), f'kill --signal=KILL -- fork-fleet-{self.LANE_NAME}.service\n')
         self.assertEqual(self.rec_text('reset-failed'), f'reset-failed -- fork-fleet-{self.LANE_NAME}.service\n')
+        self.assertFalse(os.path.exists(self.path(f'run/{self.LANE_NAME}.result.new')))
         os.remove(os.path.join(self.rec, 'lane-show'))                     # the unit is gone now
         self.assertEqual(self.lane_result(), want)
         self.assertEqual(stat.S_IMODE(os.stat(self.path(f'run/{self.LANE_NAME}.result')).st_mode), 0o600)
+
+    def test_lane_result_names_the_whole_commit_lane_start_checked(self):
+        """The answer names the commit lane-start kept in the unit's root (root's), never one the NAME's 12 hex
+        could stand for: without it, or with one the NAME does not begin, there is no answer (exit 1), nothing kept."""
+        self.lane_copy()
+        for sha, why in ((None, 'no file'), ('ab' * 19, 'too short'), ('cd' * 20, 'not this NAME'),
+                         ('AB' * 20, 'not lower hex')):
+            with self.subTest(why=why):
+                if os.path.exists(self.path(f'run/{self.LANE_NAME}.root/fork-lane.sha')):
+                    os.remove(self.path(f'run/{self.LANE_NAME}.root/fork-lane.sha'))
+                self.lane_unit('failed', sha=sha)
+                got = self.launch('lane-result', self.LANE_NAME)
+                self.assertEqual(got.returncode, 1)
+                self.assertIn('has no commit of its own', got.stderr)
+                self.assertFalse(os.path.exists(self.path(f'run/{self.LANE_NAME}.result')))
+        self.assertIsNone(self.rec_text('killed'))
+        other = 'ab' * 6 + 'ef' * 14                                       # the same 12 hex, another commit
+        self.lane_unit('failed', sha=other)
+        self.assertEqual(self.lane_result()['sha'], other)
+
+    def test_lane_result_of_a_job_that_never_ran_its_call_is_an_error(self):
+        """LANE_SETUP (101, a tool missing, the fetch failed): `error`, no records, so the lane takes it as lost;
+        101 any other way than a plain exit (a timeout) is the exit it is, a failure."""
+        self.lane_copy()
+        self.lane_unit('failed', status=101)
+        self.assertEqual(self.lane_result(), {'state': 'error', 'sha': self.LANE_SHA, 'why': 'setup'})
+        self.assertEqual(self.rec_text('reset-failed'), f'reset-failed -- fork-fleet-{self.LANE_NAME}.service\n')
+        os.remove(self.path(f'run/{self.LANE_NAME}.result'))
+        self.lane_unit('failed', status=101, result='timeout')
+        self.assertEqual(self.lane_result()['exit'], 101)
 
     def test_lane_result_exit_is_systemds_and_only_the_jobs_pass_code_is_0(self):
         self.lane_copy()
@@ -3212,10 +3253,49 @@ class Launcher(unittest.TestCase):
                                               os.symlink(self.path('other'),
                                                          self.path(f'var/runners/{self.LANE_NAME}/out'))),
             'another owner': lambda: (self.lane_copy(), self.write('rec/id-u-nobody', f'{os.getuid() + 1}\n', 0o644)),
+            'a second file whose name begins ..': lambda: self.lane_copy({'a.json': good, '..b': 'x'}),
+            'a FIFO': lambda: os.mkfifo(os.path.join(self.lane_copy({}), 'a.json')),
+            'the copy a link': lambda: (os.makedirs(self.path('var/runners')), os.makedirs(self.path('other/out')),
+                                        shutil.copy(secret, self.path('other/out/a.json')),
+                                        os.symlink(self.path('other'), self.path(f'var/runners/{self.LANE_NAME}'))),
+            'NaN': lambda: self.lane_copy({'a.json': '{"a": NaN}'}),
+            'over LANE_RECORDS_MAX': lambda: self.lane_copy({'a.json': '{"a": "' + 'x' * 8388608 + '"}'}),
         }
         for why, setup in cases.items():
             with self.subTest(why=why):
-                self.assertIsNone(answer(setup))
+                self.assertIsNone(answer(setup))           # a FIFO too: opened without blocking, so no hang
+
+    def test_lane_records_swapped_mid_read_are_never_followed(self):
+        """Another local user may swap the records file (or out) for a link to root's own file, or a FIFO, after it
+        was listed and before it is opened (issue #1188, reproduced against a path check): the reader opens it
+        through out's descriptor, without following a link and without blocking, and only that open file counts."""
+        secret = self.write('secret.json', '{"secret": 1}', 0o600)
+        with open(LAUNCH) as f:
+            launcher = f.read()
+        reader = re.search(r"^read -r -d '' LANE_RECORDS_READ <<'EOF' \|\| true\n(.*?)\nEOF\n", launcher,
+                           re.M | re.S).group(1)
+
+        def swapped(swap):
+            shutil.rmtree(self.path('var/runners'), ignore_errors=True)
+            out = self.lane_copy()
+            # At the race's own point: right after out was listed, before the file is opened.
+            hook = ('import os, sys\n_ls = os.listdir\n'
+                    'def listdir(fd):\n    names = _ls(fd)\n'
+                    f'    exec({swap!r}, {{"os": os, "out": {out!r}, "secret": {secret!r}}})\n    return names\n'
+                    'os.listdir = listdir\n')
+            return subprocess.run([sys.executable, '-I', '-c', hook + reader, self.path('var/runners'),
+                                   self.LANE_NAME, str(os.getuid()), '8388608'],
+                                  capture_output=True, text=True, timeout=20)
+
+        name = 'part-2of3-fork-kit_.json'
+        self.assertEqual(json.loads(swapped('pass').stdout), self.LANE_RECORDS)
+        for why, swap in (('a link to root\'s file', f'os.remove(out + "/{name}"); os.symlink(secret, out + "/{name}")'),
+                          ('a FIFO', f'os.remove(out + "/{name}"); os.mkfifo(out + "/{name}")')):
+            with self.subTest(why=why):
+                got = swapped(swap)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertNotIn('secret', got.stdout)
+                self.assertEqual(got.stdout, '')
 
     def test_lane_result_waits_until_nothing_of_the_job_is_left(self):
         """A unit whose processes cannot be ended: no answer (exit 1), nothing kept, the unit kept: asked again."""
@@ -3267,6 +3347,68 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.launch('prune').returncode, 0)
         self.assertEqual(sorted(os.listdir(self.path('run'))),
                          sorted(['fleet-vm-t3code-11.keep', os.path.basename(new), 'launch.lock']))
+
+    def test_prune_lets_go_at_once_of_an_ended_lane_unit_whose_answer_is_kept(self):
+        """lane-result kept its answer but could not let go (reset-failed failed): nothing is left to read, so prune
+        lets go of it at once, not an hour on. A running one with a kept answer (a later run of that NAME cannot
+        start) is left alone."""
+        names = [f'lane-{"ab" * 6}-kit-1-{i}' for i in (1, 2)]
+        os.makedirs(self.path('run'))
+        self.write('rec/units', ''.join(f'fork-fleet-{n}.service loaded failed failed x\n' for n in names), 0o644)
+        now = time.strftime('%a %Y-%m-%d %H:%M:%S UTC', time.gmtime())
+        for name, state in zip(names, ('failed', 'active')):
+            self.write(f'rec/ended-fork-fleet-{name}.service', f'StateChangeTimestamp={now}\nActiveState={state}\n',
+                       0o644)
+            self.write(f'run/{name}.result', '{"state": "done"}\n', 0o600)
+        self.assertEqual(self.launch('prune').returncode, 0)
+        self.assertEqual(self.rec_text('reset-failed'), f'reset-failed -- fork-fleet-{names[0]}.service\n')
+
+    def test_lane_start_does_the_lanes_own_prune_first(self):
+        """The lane's sudoers rule runs no prune, and a host whose pools are stopped runs none (issue #1188): each
+        lane-start first lets go of the ended lane units prune would, and removes the copies of units that went."""
+        self.conf(LANE_REPO=self.LANE_REPO)
+        shutil.rmtree(self.template)
+        old, stale = f'lane-{"cd" * 6}-kit-1-1', f'lane-{"ef" * 6}-kit-1-1'
+        self.write('rec/units', f'fork-fleet-{old}.service loaded failed failed x\n', 0o644)
+        when = time.strftime('%a %Y-%m-%d %H:%M:%S UTC', time.gmtime(time.time() - 2 * 3600))
+        self.write(f'rec/ended-fork-fleet-{old}.service', f'StateChangeTimestamp={when}\nActiveState=failed\n', 0o644)
+        self.write(f'rec/user-fork-fleet-{old}.service', 'daemon\n', 0o644)   # it holds the other runner user
+        os.makedirs(self.path(f'var/runners/{stale}/out'))                # its unit long gone, its copy left
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(self.rec_text('reset-failed'), f'reset-failed -- fork-fleet-{old}.service\n')
+        self.assertFalse(os.path.exists(self.path(f'var/runners/{stale}')))
+        self.assertTrue(os.path.isdir(self.path(f'var/runners/{self.LANE_NAME}')))
+
+    def test_a_failed_lane_start_leaves_no_copy(self):
+        """systemd-run failed: the unit is killed and let go, and its copy removed (nothing of it left), so the
+        lane's next try of that NAME starts, not refused for a copy no prune would remove."""
+        self.conf(LANE_REPO=self.LANE_REPO)
+        shutil.rmtree(self.template)
+        self.write('rec/systemd-run-exit', '3', 0o644)
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 3)
+        self.assertIn('failed to start', got.stderr)
+        self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
+        self.assertEqual(self.rec_text('reset-failed'), f'reset-failed -- fork-fleet-{self.LANE_NAME}.service\n')
+        self.assertEqual([n for n in os.listdir(self.path('run')) if n.endswith('.env')], [])
+        os.remove(os.path.join(self.rec, 'systemd-run-exit'))
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+    def test_lane_names_are_the_lanes_alone(self):
+        """sudoers lets the lane run `stop lane-*`: such a NAME must be a whole lane job name, and no runner's NAME
+        begins lane- (start refuses it), so the lane can stop no runner's unit."""
+        for name in ('lane-x', f'lane-{"ab" * 6}-kit-2-7', 'lane-1', f'lane-{"ab" * 6}-kit-2-1 x'):
+            with self.subTest(name=name):
+                got = self.launch('stop', name)
+                self.assertEqual(got.returncode, 1)
+                self.assertRegex(got.stderr, 'not a (lane job|runner) name')
+        self.assertIsNone(self.rec_text('stopped'))
+        got = self.launch('start', 'lane-runner-11', stdin=self.INPUT)
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('not a runner name', got.stderr)
+        self.assertIsNone(self.rec_text('systemd-run'))
 
     # Item 1 of round 3: each runner user's own network namespace, internet only, made (or found) before every start.
     NOBODY_NET, DAEMON_NET = '10.204.255.248', '10.204.0.4'   # uid % 16384 * 4 from NET_BASE: 65534 and 1
@@ -4738,7 +4880,8 @@ class LaneJob(unittest.TestCase):
             'git': '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$REC/git"\ncase $1 in\n'
                    '  init) mkdir -p -- "${@: -1}" ;;\n'
                    '  fetch) [[ ! -e $REC/fetch-fails ]] || exit 128 ;;\n'
-                   '  -c) mkdir -p .github && cp -- "$REC/plan.json" .github/fork-ci-plan.json ;;\n'
+                   '  -c) mkdir -p .github/scripts && cp -- "$REC/plan.json" .github/fork-ci-plan.json\n'
+                   '      [[ -e $REC/no-runner ]] || : >.github/scripts/fork-ci-tests.cjs ;;\n'
                    '  rev-parse) cat -- "$REC/head" ;;\nesac\n',
             'node': '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$REC/node"\npwd > "$REC/node-cwd"\n'
                     'env | grep -E "^(FORK_CI_|GITHUB_|CI=)" | sort > "$REC/node-env"\nexit "$(cat "$REC/node-exit")"\n',
@@ -4766,13 +4909,12 @@ class LaneJob(unittest.TestCase):
         except FileNotFoundError:
             return None
 
-    def run_job(self, part='kit'):
-        env = {'PATH': f'{self.d}/bin:/usr/bin:/bin', 'HOME': self.copy, 'FORK_LANE_SHA': self.SHA,
+    def run_job(self, part='kit', path=None):
+        env = {'PATH': path or f'{self.d}/bin:/usr/bin:/bin', 'HOME': self.copy, 'FORK_LANE_SHA': self.SHA,
                'FORK_LANE_PART': part, 'FORK_LANE_SHARD': '2/3', 'FORK_LANE_ATTEMPT': '6',
                'FORK_LANE_REPO': 'https://github.com/owner/repo'}
-        return subprocess.run(['bash', self.job], cwd=self.copy, env=env, capture_output=True, text=True,
-                              timeout=60).returncode
-
+        return subprocess.run([shutil.which('bash'), self.job], cwd=self.copy, env=env, capture_output=True,
+                              text=True, timeout=60).returncode
     def test_runs_the_plan_parts_call_at_the_commit_it_checked_out(self):
         self.assertEqual(self.run_job(), 100)
         self.assertEqual(self.rec_text('git').splitlines(), [
@@ -4793,16 +4935,31 @@ class LaneJob(unittest.TestCase):
                 self.assertEqual(self.run_job(), want)
 
     def test_no_call_without_the_commit_and_a_lane_part_of_its_plan(self):
+        """A job that never ran its call exits LANE_SETUP (101): lane-result's `error`, which the lane takes as
+        lost (asked again elsewhere), never as a test that failed."""
         self.put('fetch-fails', '')
-        self.assertEqual(self.run_job(), 99)                   # git's 128
+        self.assertEqual(self.run_job(), 101)                  # git's 128
         os.remove(os.path.join(self.rec, 'fetch-fails'))
         shutil.rmtree(os.path.join(self.copy, 'src'))
         self.put('head', 'ef' * 20)                             # another commit than asked for
-        self.assertEqual(self.run_job(), 1)
+        self.assertEqual(self.run_job(), 101)
         self.put('head', self.SHA)
         for part in ('root', 'nope'):                           # Actions' part, or none
             shutil.rmtree(os.path.join(self.copy, 'src'))
-            self.assertEqual(self.run_job(part), 1, part)
+            self.assertEqual(self.run_job(part), 101, part)
+        shutil.rmtree(os.path.join(self.copy, 'src'))
+        self.put('no-runner', '')                               # a commit without fork-ci-tests.cjs
+        self.assertEqual(self.run_job(), 101)
+        self.assertIsNone(self.rec_text('node'))
+
+    def test_no_call_without_its_tools(self):
+        """No node (or git, or python3) on the runner user's PATH: 101 before anything is fetched."""
+        bare = os.path.join(self.d, 'bare')
+        os.mkdir(bare)
+        os.symlink(os.path.join(self.d, 'bin', 'git'), os.path.join(bare, 'git'))
+        os.symlink(sys.executable, os.path.join(bare, 'python3'))
+        self.assertEqual(self.run_job(path=bare), 101)
+        self.assertIsNone(self.rec_text('git'))
         self.assertIsNone(self.rec_text('node'))
 
 

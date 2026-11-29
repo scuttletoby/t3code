@@ -28,9 +28,11 @@ anything else that could change the call: step keys other than `name`, `env` and
 
 `ci-lane tick`, one at a time (a lock in the state folder):
 
-1. **Collect.** For each running job, the launcher's `lane-result`: `done` is judged (below); `gone` (the machine
-   died, the unit was removed) is **lost**; still running past its lease (`leaseMinutes`, 40 by default) is stopped
-   and lost. A launcher that cannot answer leaves the job to its lease.
+1. **Collect.** For each running job, the launcher's `lane-result`: `done` is judged (below); `error` (its setup
+   failed: no checkout, a tool missing, so no test ran) and `gone` (the machine died, the unit was removed) are
+   **lost**, as is an answer that names another whole commit than the head (the unit name holds only its first 12
+   hex); still running past its lease (`leaseMinutes`, 40 by default) is stopped and lost. A launcher that cannot
+   answer leaves the job to its lease.
 2. **Heads.** One GraphQL call: the default branch's tip and the 100 open pull requests updated last, with each
    pull request's author. Only trusted heads count (see "Who may run code here" below).
 3. **Superseded.** A head that is no longer a head (a new push to its branch, a closed PR, a new tip) has its running
@@ -94,16 +96,20 @@ the upstream sync tag prefix):
   each early failure, each verdict and at the end of the tick.
   - Stopped before the check was posted: the head is planned again next tick; nothing ran.
   - Stopped after a start but before its save: the next tick's start of that name is refused (the unit is there);
-    `lane-result` shows it running or done, so the lane adopts it (its lease from then) and never starts it twice.
+    `lane-result` shows it running, done or `error` for this very commit, so the lane adopts it (its lease from
+    then) and never starts it twice.
     A refused start with no unit of that name counts as a try; after three the job goes to its one retry under a
     new name.
   - Stopped after `lane-result` read a done job but before the journal: the launcher kept that answer, so the
     next tick gets the same one, not `gone`.
   - The journal lost while jobs ran: the next tick finds our `in_progress` check and asks the launcher for each
-    job's units of that check: an attempt 2 unit, else an attempt 1 unit. Running: kept. Done: judged (so a failure
-    stays a failure). Neither: the one retry. A posted early failure is a completed check: kept, nothing runs again.
+    job's units of that check: an attempt 2 unit, else an attempt 1 unit (one of another commit is none). Running:
+    kept. Done: judged (so a failure stays a failure). `error`: lost (attempt 1: the retry; attempt 2: Actions).
+    Neither: the one retry. A posted early failure is a completed check: kept, nothing runs again.
     A unit no `lane-result` reads again (an older attempt's, a cancelled check's) ends at its `RuntimeMaxSec`, and
-    the launcher's prune lets go of it an hour after it ended, so it does not hold its runner user for good.
+    the launcher lets go of it an hour after it ended (at once if its answer is kept), so it does not hold its runner
+    user for good. Each `lane-start` does that first, as prune does, so it happens even on a host whose pools are
+    stopped and never prune.
   - A verdict that GitHub refused is posted again next tick. A cancel GitHub refused stays `cancelling` and is tried
     again each tick; if the head is a head again it is cancelled, then planned again as a new generation; after 5
     refusals it is an `ALERT` and let go.
@@ -187,24 +193,37 @@ as `/opt/fork-fleet/fork-fleet-launch.sh`), as root through `sudo -n`:
   write decides what runs) makes an anonymous checkout of that commit from the launcher's `LANE_REPO` (launch.conf:
   the lane names a commit, never where it comes from), reads the plan at that checkout and runs that part's call
   with `FORK_CI_TEST_SHARD`, and `FORK_CI_TEST_RECORDS` in the copy with `GITHUB_RUN_ID=lane` (the records need
-  one), `GITHUB_JOB=lane-<part>` and `GITHUB_RUN_ATTEMPT=<run>`. It exits 100 only when that call exited 0, anything
-  else 1 to 99, so the unit always ends `failed` and systemd keeps it (`CollectMode=inactive`), with its exit, and
-  ends whatever the job left running. A NAME that exists (its unit loaded, its copy, or the answer `lane-result`
+  one), `GITHUB_JOB=lane-<part>` and `GITHUB_RUN_ATTEMPT=<run>`. It exits 100 only when that call exited 0, 101 when
+  it never ran it (`git`, `python3` or `node` missing, the fetch or checkout failed, no such lane part or no
+  `fork-ci-tests.cjs` at that commit), anything else 1 to 99, so the unit always ends `failed` and systemd keeps it
+  (`CollectMode=inactive`), with its exit, and ends whatever the job left running. The whole commit is kept beside
+  the job, root's, for `lane-result`. A NAME that exists (its unit loaded, its copy, or the answer `lane-result`
   kept) is **refused** (exit non-zero, nothing started or replaced); the lane counts that as a refused start, or
-  adopts the unit when `lane-result` shows it running or done (Stopped half-way, above).
-- `lane-result NAME`: one JSON line, `{"state": "running"}`, `{"state": "gone"}`, or
-  `{"state": "done", "exit": N, "records": {...} or null}`. N is the exit as systemd saw it, from outside the job:
-  0 only for the job's pass code with no timeout, OOM kill or signal; 128 + the signal for a killed job. The records
-  are read by root only once nothing of the job is left, and only from one plain `.json` file of the runner user's
-  own in the copy's `out` folder (no link, no second name), that parses as an object; else `null` (judged
-  `failed`). The answer is kept root's (`RUN_DIR/NAME.result`) before the unit is let go (`reset-failed`), so a lane
-  that stopped before writing its journal gets the same answer again, not `gone`; prune removes it a day later.
-- `stop NAME` (the launcher's existing verb): for a lane job, also lets go of a unit that had ended.
+  adopts the unit when `lane-result` shows it there (Stopped half-way, above). A start that fails after it made the
+  copy removes it again. First, under the launcher's lock, it does prune's work for lane units (below).
+- `lane-result NAME`: one JSON line, `{"state": "running", "sha": S}`, `{"state": "gone"}`,
+  `{"state": "error", "sha": S, "why": "setup"}` (exit 101: no test ran), or
+  `{"state": "done", "sha": S, "exit": N, "records": {...} or null}`. S is the whole commit `lane-start` checked;
+  the lane takes an answer as its job's only when S is that job's head. N is the exit as systemd saw it, from
+  outside the job: 0 only for the job's pass code with no timeout, OOM kill or signal; 128 + the signal for a
+  killed job. The exit is read before root kills what is left of the job and the answer is kept before the unit is
+  let go, so nothing depends on how systemd shows a unit after that. The records are read by root only once nothing
+  of the job is left, and only from one plain `.json` file of the runner user's own in the copy's `out` folder (no
+  link, no second name, dotfiles counted), at most 8 MiB, that parses as an object; else `null` (judged `failed`).
+  Root reads them through file descriptors (each folder and the file opened without following a link, the file
+  without blocking, and checked on the open file itself), so a runner user who swaps a file for a link or a FIFO
+  meanwhile gets `null`, never root's file and never a hang. The answer is kept root's (`RUN_DIR/NAME.result`,
+  written whole to a new file and renamed into place) before the unit is let go (`reset-failed`), so a lane that
+  stopped before writing its journal gets the same answer again, not `gone`; prune removes it a day later.
+- `stop NAME` (the launcher's existing verb): for a lane job, also lets go of a unit that had ended. A NAME that
+  begins `lane-` must be a whole lane job name, and no runner's NAME may begin `lane-`, so the lane's `stop lane-*`
+  can stop no runner.
 
 A lane job holds its runner user from its start until `lane-result` read it (or `stop`). The dispatcher's pools and
 the lane draw from the same `RUNNER_USERS`, so give the host at least the pools' slots plus `maxJobs` of them. The
 host's `/usr` (the jobs' view) needs `git`, `python3` and a Node the fork's scripts run with: a lane job sets up
-nothing itself, and a part whose tools are missing fails there, which the parity report shows.
+nothing itself, and one whose tools are missing is `error` (lost, so Actions counts for that part), which the
+parity report shows.
 
 ## Install
 
@@ -214,6 +233,11 @@ It copies the kit into `/usr/local/libexec/ci-lane/versions/<sha>/`, links `/usr
 `--timer` writes the user units `ci-lane.service` and `ci-lane.timer` (a tick every 2 minutes) in
 `/etc/systemd/user/`. Written is not enabled: nothing runs until the service user enables the timer itself. Safe to
 run again and to stop at any step; `uninstall` removes it all (the users disable the timer first).
+`--no-timer` and `uninstall` remove the unit files, but a user manager that loaded the timer already keeps it
+running until it is told: as that user, `systemctl --user disable --now ci-lane.timer` (the installer prints it),
+or `systemctl --user daemon-reload` once the files are gone. Until then it ticks on: after `--no-timer` the kit is
+still installed and each tick runs (set `mode: "off"` first to stop it doing anything); after `uninstall` each tick
+fails to start and runs nothing.
 
 The owner's steps, in this order:
 
@@ -221,8 +245,11 @@ The owner's steps, in this order:
    kit, and `gh-as` allowed for the service user.
 2. On the fleet host: the launcher release with these verbs (the walls pin moves with it),
    `LANE_REPO=https://github.com/OWNER/REPO` in `/etc/fork-fleet/launch.conf`, and enough `RUNNER_USERS` (above).
-3. A service user with no other rights, and a sudoers rule for it that allows exactly these three:
-   `/opt/fork-fleet/fork-fleet-launch.sh lane-start *`, `... lane-result *` and `... stop lane-*`.
+3. A service user with no other rights, and a sudoers rule for it that allows exactly these three (no `SETENV`,
+   no other verb, so the lane can start, read and stop lane jobs only):
+   `ci-lane ALL=(root) NOPASSWD: /opt/fork-fleet/fork-fleet-launch.sh lane-start lane-*,
+   /opt/fork-fleet/fork-fleet-launch.sh lane-result lane-*, /opt/fork-fleet/fork-fleet-launch.sh stop lane-*`
+   (one line; `ci-lane` the service user). The launcher checks the whole NAME of each itself.
 4. The kit with `--timer`, that user's `~/.config/ci-lane/config.json` (Config, above), `loginctl enable-linger`
    for it, then as it: `systemctl --user daemon-reload && systemctl --user enable --now ci-lane.timer`.
 

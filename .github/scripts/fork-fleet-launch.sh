@@ -23,7 +23,9 @@
 #   fits MB      exit 0 when MemAvailable minus RESERVE_MB leaves MB megabytes and, with FREE_COMMAND set, that free
 #                script answers free (free/v1, fork-kit/common/FREE.md: run by FREE_CHECK, its reader).
 #   stop NAME    stops that unit (a job on it fails: its runner is gone). A lane job's unit that already ended
-#                (failed, below) is let go too, so it no longer holds its runner user.
+#                (failed, below) is let go too, so it no longer holds its runner user. A NAME that begins lane- must
+#                be a lane job's whole name (below), and no runner's NAME may begin so: the lane's own sudoers rule
+#                (`stop lane-*`) reaches lane units only.
 #   lane-start NAME
 #                stdin: the lines FORK_LANE_SHA= (40 hex), FORK_LANE_PART= (a plan part's name), FORK_LANE_SHARD=
 #                (I/N) and FORK_LANE_ATTEMPT= (the lane's run of this commit, 1 to 6: two per check of it), nothing
@@ -34,14 +36,22 @@
 #                fork-ci-tests.cjs call with its records in the copy. Its unit is not collected: it stays (failed)
 #                once the job ended, for lane-result, and holds its runner user until then. Refused when LANE_REPO
 #                is not set, and for a NAME that exists: its unit loaded, its copy, or the answer lane-result kept
-#                (nothing started or replaced; the lane adopts it).
+#                (nothing started or replaced; the lane adopts it). Before those checks it does prune's work (lets
+#                go of lane units nobody read, removes what is left of units that are gone), so a host whose pools
+#                are stopped still frees its runner users for the lane. A start that fails removes the copy it made
+#                (unless its unit may still run in it), so the lane's next try of that NAME is not refused for it.
 #   lane-result NAME
-#                one JSON line: {"state": "running"}, {"state": "gone"} (no such unit), or {"state": "done", "exit":
-#                N, "records": {...} or null}. N is the exit as systemd saw it, from outside the job (0 only for the
-#                lane job's own pass code, LANE_PASS); records the one records file the call wrote in the copy, read
-#                only once nothing of the job is left (kill_unit) and only a plain file of the runner user's. The
-#                answer is kept (RUN_DIR/NAME.result, root's) before the unit is let go, so asking again gives the same
-#                answer; prune removes it a day later.
+#                one JSON line: {"state": "running", "sha": S}, {"state": "gone"} (no such unit), {"state": "error",
+#                "sha": S, "why": "setup"} (the job could not check the commit out or run its call: a missing tool,
+#                a fetch that failed; no test ran, the lane takes it as lost, not failed), or {"state": "done", "sha":
+#                S, "exit": N, "records": {...} or null}. S is the whole commit lane-start checked (root's, kept in the
+#                unit's root), never only the 12 hex the NAME holds. N is the exit as systemd saw it, from outside
+#                the job (0 only for the lane job's own pass code, LANE_PASS); records the one records file the call
+#                wrote in the copy, read only once nothing of the job is left (kill_unit), through file descriptors
+#                (no path a runner user could swap between a check and the read) and only a plain file of the runner
+#                user's. The answer is kept (RUN_DIR/NAME.result, root's, written whole: a new file renamed into
+#                place) before the unit is let go, so asking again gives the same answer; prune removes it a day
+#                later, and lets go at once of an ended unit whose answer is kept.
 #   prune        removes the copies and environment files whose unit is gone.
 #   refresh-net  every dispatcher pass: looks this host's own public address up again (once its last answer is
 #                OWN_ADDRESS_SECONDS old, or the table is gone, or a unit still waits for its IPAddressDeny) and, when
@@ -203,6 +213,11 @@ LANE_NAME='^lane-[0-9a-f]{12}-[a-z][a-z0-9-]{0,23}-[1-9][0-9]?-[1-6]$'
 lane_name_ok() {
   name_ok "$1"
   [[ $1 =~ $LANE_NAME ]] || die "not a lane job name: $1"
+}
+# A runner's NAME: never one that begins lane- (the lane's sudoers rule may stop those).
+runner_name_ok() {
+  name_ok "$1"
+  [[ $1 != lane-* ]] || die "not a runner name: $1 (lane- begins a lane job's name)"
 }
 
 active() {
@@ -1362,6 +1377,12 @@ launch_job() {
   own=$(own_address)
 
   setup
+  # The lane's own prune (issue #1188): its sudoers rule runs no prune, and a host whose pools are stopped runs none
+  # either, so an unread lane unit would hold its runner user and a copy left behind refuse its NAME for good.
+  if [[ $kind == lane ]]; then
+    let_go_lanes
+    prune_now
+  fi
   # cp -al hard-links the template's files: it cannot cross filesystems (and a full copy would be writable).
   [[ $kind == lane || $(stat -c %d -- "$TEMPLATE") == "$(stat -c %d -- "$WORK_ROOT")" ]] ||
     die "TEMPLATE ($TEMPLATE) and WORK_ROOT ($WORK_ROOT) must be on one filesystem: cp -al hard-links the template"
@@ -1385,14 +1406,18 @@ launch_job() {
   sandbox "$user" "$resolv" "$blocked" "$RUN_DIR/$name.root" "$dir"
   # Expanded now: the trap runs at exit, after this function's locals are gone (set -u would fail it, file left).
   # shellcheck disable=SC2064
-  trap "rm -f -- $(printf '%q' "$env_file")" EXIT
+  trap "rm -f -- $(printf '%q' "$env_file"); lane_copy_go" EXIT
   if [[ $kind == lane ]]; then
     # An empty copy (no runner), and the lane job in the unit's own root (job_fs made it, root's, read-only in the
     # unit): nothing a runner user can write decides what the job runs. Not collected: lane-result reads how it ended.
+    # The whole commit beside it (root's too): lane-result names it, as the NAME holds only its first 12 hex.
+    # A start refused from here until systemd-run removes the copy it made (lane_copy_go): nothing ran in it yet.
     mkdir -m 0700 -- "$dir"
-    (set -o noclobber && printf '%s\n' "$LANE_JOB" >"$RUN_DIR/$name.root/fork-lane-job.sh") ||
+    LANE_COPY=$dir
+    (set -o noclobber && printf '%s\n' "$LANE_JOB" >"$RUN_DIR/$name.root/fork-lane-job.sh" &&
+      printf '%s\n' "${got[FORK_LANE_SHA]}" >"$RUN_DIR/$name.root/$LANE_SHA_FILE") ||
       die "lane-start: could not make the lane job in $RUN_DIR/$name.root, a new file: refused"
-    chmod 0644 -- "$RUN_DIR/$name.root/fork-lane-job.sh"
+    chmod 0644 -- "$RUN_DIR/$name.root/fork-lane-job.sh" "$RUN_DIR/$name.root/$LANE_SHA_FILE"
     job_cmd=(/bin/bash /fork-lane-job.sh) collect=inactive
   else
     cp -al -- "$TEMPLATE" "$dir"
@@ -1423,10 +1448,18 @@ launch_job() {
   start
 }
 
+# The copy a lane-start made and must remove if it is refused (empty: none, or its unit may run in it).
+LANE_COPY=''
+# The EXIT trap's half for it: root removes a copy only while nothing of the runner user runs (reset_user, or
+# kill_unit, emptied it), as prune_now does.
+lane_copy_go() {
+  [[ -z $LANE_COPY ]] || rm -rf --one-file-system -- "$LANE_COPY"
+}
+
 # start's input lines (stdin) into got.
 runner_input() {
   local line key value
-  name_ok "$1"
+  runner_name_ok "$1"
   while IFS= read -r line; do
     [[ $line =~ ^(ACTIONS_RUNNER_INPUT_JITCONFIG|FORK_FLEET_RUN|FORK_FLEET_ATTEMPT)=(.*)$ ]] || die "start: an unexpected input line"
     key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
@@ -1499,6 +1532,7 @@ start() {
     die "start: ${SECONDS}s in already, START_BY ($START_BY s) left too little time (under $START_MIN s) to start" \
       "and check a unit: refused"
   code=0
+  LANE_COPY=''         # from here its unit may run in the copy: removed only once kill_unit emptied it (below)
   timeout -k 2 "$wait" "$SYSTEMD_RUN" --quiet --unit "fork-fleet-$name" --uid "$user" \
     --working-directory "$dir" -p Type=exec -p KillMode=control-group -p "CollectMode=$collect" \
     -p "EnvironmentFile=$env_file" \
@@ -1529,8 +1563,12 @@ start() {
       "could not kill it (${left:-unreadable}): refused; kill it by hand:" \
       "systemctl kill --signal=KILL -- fork-fleet-$name.service"
     warn "start: fork-fleet-$name.service $bad: $why; $left and refused"
-    # A lane unit is not collected: let go of it, so it no longer holds its runner user.
-    [[ $kind != lane ]] || systemctl_by reset-failed -- "fork-fleet-$name.service" 2>/dev/null || true
+    # A lane unit is not collected: let go of it, so it no longer holds its runner user, and remove its copy
+    # (nothing of it is left), so the lane's next try of this NAME is not refused for a copy no prune removed.
+    if [[ $kind == lane ]]; then
+      systemctl_by reset-failed -- "fork-fleet-$name.service" 2>/dev/null || true
+      LANE_COPY=$dir
+    fi
     ((code == 0 || code == 124 || code == 137)) || exit "$code"
     exit 1
   fi
@@ -2099,31 +2137,38 @@ check_net() {
 # The lane job (lane-start), run by bash as the runner user in its unit (cwd: its copy): an anonymous checkout of
 # FORK_LANE_SHA from FORK_LANE_REPO, then the plan part's call at that commit (.github/fork-ci-plan.json, the part
 # with lane true), with its records in the copy's out folder keyed lane-<part>, this attempt and this shard. Exit
-# LANE_PASS (100) only when that call exited 0; else its code (1 to 99, and 99 for anything higher), so a job that
-# ends 0 in any other way never reads as a pass, and the unit always ends failed: systemd keeps it, with its exit, for
-# lane-result, and stops whatever the job left behind.
+# LANE_PASS (100) only when that call exited 0; LANE_SETUP (101) when it never ran (a tool missing, the fetch or
+# checkout failed, no such lane part or no fork-ci-tests.cjs at that commit: lane-result's "error", which the lane
+# takes as lost, not failed); else the call's code (1 to 99, and 99 for anything higher), so a job that ends 0 in any
+# other way never reads as a pass, and the unit always ends failed: systemd keeps it, with its exit, for lane-result,
+# and stops whatever the job left behind.
 LANE_PASS=100
+LANE_SETUP=101
 read -r -d '' LANE_JOB <<'EOF' || true
 set +e -uo pipefail
 umask 077
-(
-  set -e
-  top=$PWD
-  git init -q -- "$top/src"
-  cd -- "$top/src"
-  git remote add origin "$FORK_LANE_REPO"
-  git fetch -q --no-tags --depth=1 origin "$FORK_LANE_SHA"
-  git -c advice.detachedHead=false checkout -q FETCH_HEAD
-  [[ $(git rev-parse HEAD) == "$FORK_LANE_SHA" ]]
-  args=$(python3 -I -c 'import json, sys
+top=$PWD
+# Each step checked by itself: bash ignores set -e in a $(...) whose status a || tests.
+args=$(
+  exec 3>&1 1>&2
+  for tool in git python3 node; do command -v "$tool" >/dev/null || exit 1; done
+  git init -q -- "$top/src" || exit 1
+  cd -- "$top/src" || exit 1
+  git remote add origin "$FORK_LANE_REPO" || exit 1
+  git fetch -q --no-tags --depth=1 origin "$FORK_LANE_SHA" || exit 1
+  git -c advice.detachedHead=false checkout -q FETCH_HEAD || exit 1
+  [[ $(git rev-parse HEAD) == "$FORK_LANE_SHA" ]] || exit 1
+  [[ -f .github/scripts/fork-ci-tests.cjs ]] || exit 1
+  python3 -I -c 'import json, sys
 parts = [p for p in json.load(open(".github/fork-ci-plan.json"))["parts"] if p.get("name") == sys.argv[1]]
 assert len(parts) == 1 and parts[0].get("lane") is True, "no such lane part in the plan at this commit"
-print("\n".join(parts[0]["args"]))' "$FORK_LANE_PART")
-  mapfile -t argv <<<"$args"
-  export FORK_CI_TEST_SHARD=$FORK_LANE_SHARD FORK_CI_TEST_RECORDS=$top/out GITHUB_JOB=lane-$FORK_LANE_PART \
-    GITHUB_RUN_ATTEMPT=$FORK_LANE_ATTEMPT GITHUB_RUN_ID=lane GITHUB_SHA=$FORK_LANE_SHA CI=true
-  node .github/scripts/fork-ci-tests.cjs "${argv[@]}"
-)
+print("\n".join(parts[0]["args"]))' "$FORK_LANE_PART" >&3 || exit 1
+) || exit 101
+cd -- "$top/src" || exit 101
+mapfile -t argv <<<"$args"
+export FORK_CI_TEST_SHARD=$FORK_LANE_SHARD FORK_CI_TEST_RECORDS=$top/out GITHUB_JOB=lane-$FORK_LANE_PART \
+  GITHUB_RUN_ATTEMPT=$FORK_LANE_ATTEMPT GITHUB_RUN_ID=lane GITHUB_SHA=$FORK_LANE_SHA CI=true
+node .github/scripts/fork-ci-tests.cjs "${argv[@]}"
 code=$?
 ((code != 0)) || exit 100
 ((code < 100)) || code=99
@@ -2131,10 +2176,13 @@ exit "$code"
 EOF
 # The largest records file lane-result reads (bytes).
 LANE_RECORDS_MAX=8388608
+# The whole commit lane-start checked, in the lane unit's root (root's: RUN_DIR/NAME.root, read-only in the unit).
+LANE_SHA_FILE=fork-lane.sha
 
-# lane-result: how lane job NAME's unit is, and once it ended, its exit and records (the header above).
+# lane-result: how lane job NAME's unit is, and once it ended, its exit and records (the header above). Under
+# launch.lock (setup): no start can take the runner user while its records are read, even if the unit went meanwhile.
 lane_result() {
-  local name=$1 unit out line load='' state='' result='' how='' status='' user='' code left records kept
+  local name=$1 unit out line load='' state='' result='' how='' status='' user='' code left records kept sha
   lane_name_ok "$name"
   unit=fork-fleet-$name.service
   setup
@@ -2161,16 +2209,20 @@ lane_result() {
     return 0
   fi
   [[ $load == loaded ]] || die "lane-result: $unit is $load"
+  sha=$(lane_sha "$name")
   case $state in
     active | activating | deactivating | reloading | refreshing)
-      printf '{"state": "running"}\n'
+      printf '{"state": "running", "sha": "%s"}\n' "$sha"
       return 0
       ;;
     failed) ;;
     *) die "lane-result: $unit is $state" ;;
   esac
   # Ended. How, as systemd saw it: CLD_EXITED (1) with its status, else a signal (128 + it). 0 only for the lane
-  # job's own pass code with nothing else wrong (Result exit-code: no timeout, no OOM kill, no signal).
+  # job's own pass code with nothing else wrong (Result exit-code: no timeout, no OOM kill, no signal). Read here,
+  # before kill_unit, and nothing below asks systemd how the unit is after that kill and stop: a failed unit stays
+  # failed through them (systemd 255), and one an older systemd collected meanwhile frees its runner user only once
+  # this verb lets go of launch.lock, when the answer is kept already.
   [[ $how =~ ^[1-3]$ && $status =~ ^[0-9]{1,3}$ ]] || die "lane-result: $unit has no readable exit"
   if ((how != 1)); then
     code=$((128 + status))
@@ -2184,46 +2236,102 @@ lane_result() {
   [[ ",$RUNNER_USERS," == *",$user,"* ]] || die "lane-result: $unit runs as $user, no runner user"
   # Nothing of the job left before its records are read: no process of it can change them meanwhile.
   left=$(kill_unit "$unit" "$user") || die "lane-result: $unit ended but could not be emptied (${left:-unreadable})"
-  records=$(lane_records "$WORK_ROOT/$name" "$user")
-  (set -o noclobber && printf '{"state": "done", "exit": %d, "records": %s}\n' "$code" "$records" >"$kept") ||
-    die "lane-result: could not keep the answer in $kept, a new file: refused"
-  # Let go of the unit: its runner user is free again, and prune removes the copy.
+  if ((how == 1 && status == LANE_SETUP)) && [[ $result == exit-code ]]; then
+    # The job never ran its call (a missing tool, a fetch that failed): no records, and no test failed.
+    out=$(printf '{"state": "error", "sha": "%s", "why": "setup"}' "$sha")
+  else
+    records=$(lane_records "$name" "$user")
+    out=$(printf '{"state": "done", "sha": "%s", "exit": %d, "records": %s}' "$sha" "$code" "$records")
+  fi
+  # Kept whole or not at all: a new file (noclobber), renamed into place, so a verb killed half-way (or a full disk)
+  # leaves no half answer that every later ask would give. RUN_DIR is root's: nothing else writes there.
+  rm -f -- "$kept.new"
+  (set -o noclobber && printf '%s\n' "$out" >"$kept.new") ||
+    die "lane-result: could not keep the answer in $kept.new, a new file: refused"
+  mv -f -T -- "$kept.new" "$kept" || die "lane-result: could not keep the answer in $kept"
+  # Let go of the unit: its runner user is free again, and prune removes the copy (if this fails, prune and the next
+  # lane-start let go of it at once: its answer is kept).
   systemctl_by reset-failed -- "$unit" || warn "lane-result: could not let go of $unit (reset-failed)"
   cat -- "$kept"
 }
 
-# The one records file (fork-ci-tests.cjs's) in copy $1's out folder, as one JSON line, or null: only a plain .json
-# file of runner user $2's own (no link, one name only), at most LANE_RECORDS_MAX bytes, that parses as an object.
-lane_records() {
-  local out=$1/out uid f file='' n=0 owner links size
-  uid=$(id -u -- "$2") || die "lane-result: no uid of $2"
-  if [[ ! -d $out || -L $out ]]; then
-    printf 'null'
-    return 0
-  fi
-  for f in "$out"/* "$out"/.[!.]*; do
-    [[ -e $f || -L $f ]] || continue
-    n=$((n + 1)) file=$f
-  done
-  read -r owner links size < <(stat -c '%u %h %s' -- "$file" 2>/dev/null) || true
-  if ((n != 1)) || [[ $file != *.json || ! -f $file || -L $file || $owner != "$uid" || $links != 1 ]] ||
-    ((size > LANE_RECORDS_MAX)); then
-    printf 'null'
-    return 0
-  fi
-  python3 -I -c 'import json, sys
-d = json.load(sys.stdin)
-print(json.dumps(d, separators=(",", ":")) if isinstance(d, dict) else "null", end="")' <"$file" 2>/dev/null ||
-    printf 'null'
+# The whole commit lane-start checked for lane job $1 (its LANE_SHA_FILE, root's), which must begin with the 12 hex
+# its name holds.
+lane_sha() {
+  local f=$RUN_DIR/$1.root/$LANE_SHA_FILE sha=''
+  if [[ -f $f && ! -L $f ]]; then read -r sha <"$f" || true; fi
+  [[ $sha =~ ^[0-9a-f]{40}$ && $1 == "lane-${sha:0:12}-"* ]] ||
+    die "lane-result: fork-fleet-$1.service has no commit of its own in $f"
+  printf '%s' "$sha"
 }
+
+# The one records file (fork-ci-tests.cjs's) in lane job $1's copy's out folder, as one JSON line, or null: only a
+# plain .json file of runner user $2's own (no link, one name only), at most LANE_RECORDS_MAX bytes, that parses as
+# an object. The copy and its out folder are the runner user's, and another local user may change them while root
+# reads (issue #1188: a path checked and then opened can be swapped for a link to root's own files, or a FIFO that
+# holds launch.lock for good), so all of it goes through file descriptors, never a path twice: WORK_ROOT (root's)
+# opened, the copy and out opened in it without following a link, out's entries listed by descriptor (dotfiles
+# too), the file opened the same way and non-blocking, and only that open file's own fstat decides. No runner user
+# can make a device file (no CAP_MKNOD) or a hard link to another's (protected_hardlinks); a FIFO opens and is refused.
+lane_records() {
+  local uid got
+  uid=$(id -u -- "$2") || die "lane-result: no uid of $2"
+  got=$(python3 -I -c "$LANE_RECORDS_READ" "$WORK_ROOT" "$1" "$uid" "$LANE_RECORDS_MAX" 2>/dev/null) || got=''
+  printf '%s' "${got:-null}"
+}
+read -r -d '' LANE_RECORDS_READ <<'EOF' || true
+import json, os, stat, sys
+
+root, name, uid, cap = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+
+
+def mine(fd, kind):
+    st = os.fstat(fd)
+    if not kind(st.st_mode) or st.st_uid != uid:
+        raise SystemExit(1)
+    return st
+
+
+def constant(c):
+    raise ValueError(c)
+
+
+top = os.open(root, DIR)
+copy = os.open(name, DIR, dir_fd=top)
+mine(copy, stat.S_ISDIR)
+out = os.open('out', DIR, dir_fd=copy)
+mine(out, stat.S_ISDIR)
+names = os.listdir(out)
+if len(names) != 1 or not names[0].endswith('.json'):
+    raise SystemExit(1)
+fd = os.open(names[0], FILE, dir_fd=out)
+st = mine(fd, stat.S_ISREG)
+if st.st_nlink != 1 or st.st_size > cap:
+    raise SystemExit(1)
+data = b''
+while len(data) <= cap:
+    chunk = os.read(fd, cap + 1 - len(data))
+    if not chunk:
+        break
+    data += chunk
+if len(data) > cap:
+    raise SystemExit(1)
+d = json.loads(data.decode('utf-8'), parse_constant=constant)
+if not isinstance(d, dict):
+    raise SystemExit(1)
+print(json.dumps(d, separators=(',', ':'), allow_nan=False), end='')
+EOF
 
 # How long (seconds) an ended lane unit that no lane-result read is kept: then prune lets go of it. The lane never
 # asks for some units again (an older attempt's, a cancelled check's), and each would hold its runner user for good.
 # Over the lane's lease (40 minutes by default), so a lane that still knows the unit reads it first.
 LANE_KEEP_SECONDS=3600
 
-# prune's first step: lets go (reset-failed) of each lane unit that ended LANE_KEEP_SECONDS ago (failed, as every
-# lane unit ends); prune_now then removes its copy and root. A unit whose state or time cannot be read is kept.
+# prune's (and lane-start's) first step: lets go (reset-failed) of each lane unit that ended (failed, as every lane
+# unit ends) and whose answer lane-result kept already (its own reset-failed failed), or that ended LANE_KEEP_SECONDS
+# ago; prune_now then removes its copy and root. A unit whose state or time cannot be read is kept.
 let_go_lanes() {
   local name out line state when now
   now=$(date +%s)
@@ -2237,9 +2345,12 @@ let_go_lanes() {
         StateChangeTimestamp=*) when=${line#*=} ;;
       esac
     done <<<"$out"
-    [[ $state == failed && -n $when ]] || continue
-    when=$(date -d "$when" +%s 2>/dev/null) || continue
-    ((now - when > LANE_KEEP_SECONDS)) || continue
+    [[ $state == failed ]] || continue
+    if [[ ! -f $RUN_DIR/$name.result || -L $RUN_DIR/$name.result ]]; then
+      [[ -n $when ]] || continue
+      when=$(date -d "$when" +%s 2>/dev/null) || continue
+      ((now - when > LANE_KEEP_SECONDS)) || continue
+    fi
     "$SYSTEMCTL" reset-failed -- "fork-fleet-$name.service" || warn "prune: could not let go of fork-fleet-$name.service"
   done
 }
@@ -2266,8 +2377,9 @@ prune_now() {
     if grep -qxF -- "$name" <<<"$live"; then continue; fi
     rm -rf --one-file-system -- "$entry"
   done
-  # lane-result's kept answers, a day after it gave them (its unit and copy are long gone by then).
-  find "$RUN_DIR" -maxdepth 1 -type f -name 'lane-*.result' -mmin +1440 -delete
+  # lane-result's kept answers, a day after it gave them (its unit and copy are long gone by then), and any half one
+  # a lane-result stopped half-way left behind (the next one for that NAME replaces it anyway).
+  find "$RUN_DIR" -maxdepth 1 -type f \( -name 'lane-*.result' -o -name 'lane-*.result.new' \) -mmin +1440 -delete
 }
 
 case "${1-}:$#" in
@@ -2278,7 +2390,8 @@ case "${1-}:$#" in
   active:1) active ;;
   fits:2) fits "$2" ;;
   stop:2)
-    name_ok "$2"
+    # The lane's sudoers rule allows `stop lane-*`: such a NAME must be a lane job's, all of it.
+    if [[ $2 == lane-* ]]; then lane_name_ok "$2"; else name_ok "$2"; fi
     "$SYSTEMCTL" stop -- "fork-fleet-$2.service"
     # A lane unit is not collected: one that had ended already stays failed until it is let go.
     if [[ $2 =~ $LANE_NAME ]]; then "$SYSTEMCTL" reset-failed -- "fork-fleet-$2.service" 2>/dev/null || true; fi
