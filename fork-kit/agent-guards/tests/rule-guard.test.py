@@ -274,6 +274,8 @@ class Configured(unittest.TestCase):
         # a fork clone with an upstream remote (gh picks "upstream" when no -R is given), one with gh-resolved set to
         # the fork, and a clone of the fork alone
         cls.both, cls.resolved, cls.alone = (os.path.join(cls.tmp, n) for n in ('both', 'resolved', 'alone'))
+        cls.bare = os.path.join(cls.tmp, 'bare')   # a fresh clone with no remotes
+        git(cls.tmp, 'init', '-q', '-b', 'work', cls.bare)
         for repo in (cls.both, cls.resolved, cls.alone):
             git(cls.tmp, 'init', '-q', '-b', 'work', repo)
             git(repo, 'remote', 'add', 'origin', f'git@github.com:{FORK}.git')
@@ -417,6 +419,71 @@ class Configured(unittest.TestCase):
                 self.assertFalse(self.up(cmd, cwd), cmd)
         self.assertTrue(self.up('cd "$WT" && gh pr create -t x -b y', self.both))
 
+    def test_gh_repo_set_by_export_earlier_in_the_command_names_the_repo(self):
+        """The refusal's own advice, given as `export GH_REPO=..` before the gh command, counts as naming the repo;
+        `unset GH_REPO` takes it back."""
+        for cmd, cwd in ((f'export GH_REPO={FORK}; cd "$WT" && gh pr create -t x', self.tmp),
+                         (f'export GH_REPO={FORK} && gh pr create -t x -b y', self.both),
+                         (f'export A=1 GH_REPO={FORK}\ncd "$WT"\ngh issue comment 5 -b x', None)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        for cmd, cwd in ((f'export GH_REPO={UP}; gh pr create -t x -b y', self.alone),
+                         (f'export GH_REPO={FORK}; unset GH_REPO; cd "$WT" && gh pr create -t x', self.tmp),
+                         (f'export GH_REPO={FORK}; unset GH_REPO; gh pr create -t x', self.both)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertTrue(self.up(cmd, cwd), cmd)
+        with mock.patch.dict(os.environ, {'GH_REPO': FORK}):   # the agent's own environment, unset in the call
+            self.assertFalse(self.up('gh pr create -t x', self.both))
+            self.assertTrue(self.up('unset GH_REPO; gh pr create -t x', self.both))
+
+    def test_a_gh_secret_or_variable_of_a_user_or_org_names_no_repo(self):
+        """`gh secret|variable` with `--user` or `--org` targets no repo: nothing for gh to pick."""
+        for cmd in ('cd "$WT" && gh secret set FOO --user', 'cd "$WT" && gh secret set FOO -u',
+                    'cd "$WT" && gh secret set FOO --org example-org', 'cd "$WT" && gh secret set FOO -o example-org',
+                    'cd "$WT" && gh secret set FOO --org=example-org', 'cd "$WT" && gh secret delete FOO --org x',
+                    'cd "$WT" && gh variable set V --org example-org -b 1', 'cd "$WT" && gh variable delete V -ox'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.tmp), cmd)
+        self.assertFalse(self.up('gh secret set FOO --user', self.both))
+        for cmd in ('cd "$WT" && gh secret set FOO', 'cd "$WT" && gh secret set FOO --env prod',
+                    'cd "$WT" && gh variable set V -b --org'):   # --org as -b's value: still the repo's variable
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.tmp), cmd)
+        self.assertTrue(self.up('gh secret set FOO', self.both))
+
+    def test_gh_help_passes_everywhere(self):
+        for cmd, cwd in (('gh pr create --help', self.both), ('gh pr comment -h', self.both),
+                         ('gh pr comment 5 --help', self.both), (f'gh api repos/{UP}/issues -X POST --help', self.both),
+                         ('cd "$WT" && gh pr create --help', self.tmp), ('cd "$WT" && gh issue comment -h', None)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        for cmd in ('gh pr comment 5 -b --help', 'gh pr comment 5 --body -h', 'gh pr comment 5 -b x -- --help'):
+            with self.subTest(cmd=cmd):   # text given to a flag, or a word after `--`: no help asked for
+                self.assertTrue(self.up(cmd, self.both), cmd)
+        self.assertTrue(self.up(f'gh pr comment -b x -- https://github.com/{UP}/pull/1', self.alone))
+
+    def test_the_reason_for_an_unseen_gh_pick_says_why_it_cannot_be_told(self):
+        """No remote to go on, no clone, or no folder given: each said as it is."""
+        cmd = 'cd "$WT" && gh pr create -t x'
+        why = self.g.decide(cmd, self.bare)
+        self.assertIn('with no GitHub remote to go on', why)
+        self.assertNotIn('no clone', why)
+        self.assertIn('from a folder that is no clone', self.g.decide(cmd, self.tmp))
+        why = self.g.decide(cmd, None)
+        self.assertIn('given no folder', why)
+        self.assertNotIn('no clone', why)
+        self.assertFalse(self.up('gh pr create -t x', self.bare))   # a clone it sees, no remote: gh stops itself
+
+    def test_with_no_cwd_an_absolute_git_dir_or_folder_is_used(self):
+        for cmd in (f'git --git-dir={self.both}/.git push upstream HEAD', f'git --git-dir {self.both}/.git push',
+                    f'GIT_DIR={self.both}/.git git push', f'git -C {self.both} push', f'git -C {self.both} pu HEAD'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, None), cmd)
+        for cmd in (f'git --git-dir={self.alone}/.git push', f'git -C {self.alone} push upstream HEAD',
+                    'git --git-dir=both/.git push', 'git -C both push'):   # relative with no folder: nothing to read
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, None), cmd)
+
     def test_an_error_judging_one_part_does_not_skip_the_others(self):
         with mock.patch.object(self.g, 'push_upstream', side_effect=RuntimeError('boom')):
             self.assertIn('git stash', self.g.decide('git push origin HEAD && git stash', self.both))
@@ -548,6 +615,13 @@ class Scripts(unittest.TestCase):
                              ('cd "$PKG" && vp run test src/a.test.ts', self.tmp)):
                 with self.subTest(cmd=cmd, cwd=cwd):
                     self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_the_reason_after_a_cd_it_cannot_follow_names_a_one_package_run(self):
+        why = G.decide('cd "$WT/packages/a" && vp run test', self.pkg)
+        self.assertIn('cannot know', why)
+        self.assertIn('`vp run --filter PKG test`', why)
+        self.assertIn('literal path', why)
+        self.assertNotIn('--filter PKG', G.decide('vp run test', self.tmp))   # a folder it knows: no such advice
 
     def test_heavy_off_passes_scripts_too(self):
         machine = fx.machine_file(tempfile.mkdtemp(dir=self.tmp), {'ruleGuard': {'off': ['heavy']}})
