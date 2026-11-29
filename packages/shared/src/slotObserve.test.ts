@@ -7,6 +7,7 @@ import {
   AGENT_PEAK_RUNS,
   AGENT_RUNS_TO_LOWER,
   type AgentPeaks,
+  agentUnitName,
   ENFORCE_START,
   enforceCeilings,
   enforceCosts,
@@ -27,6 +28,7 @@ import {
   decodeAgentPeaks,
   encodeAgentPeaks,
   LIGHT_KIND,
+  readAgentUnit,
   MAX_AGENT_CEILING,
   maxRaises,
   OBSERVE_START_PRESSURE,
@@ -373,6 +375,23 @@ const runsOf = (kind: string, mb: number, count: number) => {
 };
 
 describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
+  it("reads every scope unit of agent-learning.json as the host kit does", () => {
+    for (const testCase of agentLearning.units) {
+      expect([testCase.unit, readAgentUnit(testCase.unit)]).toEqual([
+        testCase.unit,
+        testCase.expect,
+      ]);
+    }
+    for (const testCase of agentLearning.names) {
+      const name = agentUnitName(testCase.name, testCase.kind ?? undefined);
+      expect([testCase, name]).toEqual([testCase, testCase.expect]);
+      expect(readAgentUnit(`t3code-${name}-0a1b2c3d.scope`)).toEqual({
+        name: testCase.name,
+        kind: name === testCase.name ? null : testCase.kind,
+      });
+    }
+  });
+
   it("agrees with the host kit on every case of agent-learning.json", () => {
     expect(agentLearning.format).toBe("agent-learning/1");
     for (const testCase of agentLearning.cases) {

@@ -9,6 +9,11 @@ runner [../capacityVectors.ts](../capacityVectors.ts)) and the host kit's Python
 (`fork-kit/heavy/lib/capacity_rule.py`), which runs the same vectors from this folder (its installer copies the
 three files).
 
+[agent-units.json](agent-units.json) names the agents whose scope units carry their capacity kind
+(`t3code-claude-writer-<8 hex>.scope`): the units both the server's slot gate and the host kit learn agent costs
+from (dynamic slots D5; heavy-install copies it). [agent-learning.json](agent-learning.json) holds the cases both
+sides answer the same way (learned costs, unit names). Tests only.
+
 [free-fixtures.json](free-fixtures.json) holds the cases every free/v1 reader (`fork-kit/common/FREE.md`, the answer
 of `heavy facts`) must judge the same way: the kit's `fork-kit/common/free_contract.py` and the server's
 `apps/server/src/slots/freeAnswer.ts` both run them. Tests only: no installer copies it.

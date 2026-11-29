@@ -98,9 +98,11 @@ class Machine:
         with open(full, 'w') as f:
             f.write(text)
 
-    def agent(self, name, demand_mb, pids=()):
-        folder = f'{AGENTS}/t3code-{name}-0a1b2c3d.scope'
+    def agent(self, name, demand_mb, pids=(), peak_mb=None, unit=None):
+        folder = f'{AGENTS}/{unit or f"t3code-{name}-0a1b2c3d.scope"}'
         self.write(folder + '/memory.stat', f'anon {demand_mb * MB}\nfile 999999999\nshmem 0\n')
+        if peak_mb is not None:                     # memory.peak: the cgroup's high-water mark (current, with cache)
+            self.write(folder + '/memory.peak', f'{peak_mb * MB}\n')
         self.write(folder + '/cgroup.procs', ''.join(f'{p}\n' for p in pids))
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
@@ -1859,71 +1861,188 @@ class State(Case):
         self.assertEqual(sorted(os.listdir(os.path.join(run, str(UID)))), files)
 
 
+# #882 D5: the server's agent learning, as its docs give it (slotObserve.ts learnedAgentMb), spelled out here so the
+# tests below fail on main on what a writer costs, not on a name main lacks
+RUNS_FILE = 'agent-runs.json'
+RUNS_TO_LOWER, PEAK_RUNS = 10, 20
+
+
+def learned_mb(runs, kind):
+    """The highest of the last 20 runs x 1.15, up to 128 MB; the start cost the floor below 10 runs, then half of it;
+    at most 4x it."""
+    start, runs = RULE['kinds'][kind]['startMb'], runs[-PEAK_RUNS:]
+    if not runs:
+        return start
+    b = RULE['learnedBounds']
+    floor = -(-start * b['minPercent'] // 100) if len(runs) >= RUNS_TO_LOWER else start
+    return min(start * b['maxPercent'] // 100, max(floor, -(-max(runs) * 115 // (100 * 128)) * 128))
+
+
 class AgentCosts(Case):
     """#882 D5, the kit's half: agent scopes cost what agents here really use, learned from their finished scopes
-    with the server's numbers (capacity_rule.learned_agent_mb, held to agent-learning.json)."""
+    with the server's numbers (capacity_rule.learned_agent_mb, held to agent-learning.json), each kind from the runs
+    of the units the server's gate learns from (agent-units.json)."""
+
+    LIGHT = 'agent-light'
 
     def state(self):
-        return os.path.join(self.m.home, '.local', 'state', 'heavy', hf.AGENT_RUNS_FILE)
+        return os.path.join(self.m.home, '.local', 'state', 'heavy', RUNS_FILE)
+
+    def file(self):
+        """The agent runs file ({} while there is none)."""
+        try:
+            with open(self.state()) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
 
     def runs(self):
-        with open(self.state()) as f:
-            return json.load(f)
+        return self.file().get('runs', {})
 
-    def finish(self, name, demand_mb, now=NOW):
+    @staticmethod
+    def unit(i, tag='writer', agent='claude'):
+        return f't3code-{agent}-{tag}-{i:08x}.scope'
+
+    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None):
         """One agent scope that lived with demand_mb and ended; the reads see it live, then gone."""
-        self.m.agent(name, demand_mb)
-        self.facts('--kind', WRITER, '--fresh', now=now)
-        shutil.rmtree(self.m.root + f'{AGENTS}/t3code-{name}-0a1b2c3d.scope')
+        unit = self.unit(i, tag, agent)
+        self.m.agent(None, demand_mb, unit=unit, peak_mb=peak_mb)
+        self.facts('--kind', WRITER, '--fresh')
+        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
 
     def test_a_fresh_machine_costs_the_start_value_until_enough_runs_ended(self):
         self.m.agent('live', 250)
         d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 250, 'no runs yet: the start cost')
-        for i in range(cr.AGENT_RUNS_TO_LOWER - 1):
-            self.finish(f'r{i}', 300)
+        for i in range(RUNS_TO_LOWER - 1):
+            self.finish(i, 300)
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(len(self.runs()['runs']), cr.AGENT_RUNS_TO_LOWER - 1)
+        self.assertEqual(self.runs(), {WRITER: [320] * (RUNS_TO_LOWER - 1)})
         self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 250, 'few runs only raise a cost')
-        self.finish('last', 300)
+        self.finish(99, 300)
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        learned = cr.learned_agent_mb(RULE, [320] * cr.AGENT_RUNS_TO_LOWER, WRITER)
+        learned = learned_mb([320] * RUNS_TO_LOWER, WRITER)
         self.assertLess(learned, self.cost(WRITER))
         self.assertEqual(d['memory']['owedMb'], learned - 250, 'ten ended scopes: their learned cost')
-        self.assertEqual(self.runs()['runs'], [320] * cr.AGENT_RUNS_TO_LOWER, 'a peak is kept rounded up to 32 MB')
+        self.assertEqual(self.runs(), {WRITER: [320] * RUNS_TO_LOWER}, 'a peak is kept rounded up to 32 MB')
 
-    def test_a_scope_keeps_its_highest_demand_and_one_big_run_raises_the_cost(self):
-        for i in range(cr.AGENT_RUNS_TO_LOWER):
-            self.finish(f'r{i}', 200)
-        self.m.agent('big', 300)
+    def test_terminals_the_preview_browser_and_untagged_scopes_are_never_runs(self):
+        # The state lens's repro: 12 terminals that each used 12 MB and closed lowered the writer to the floor.
+        names = ['t3code-terminal-%08x.scope', 't3code-preview-browser-%08x.scope', 't3code-claude-%08x.scope',
+                 't3code-codex-%08x.scope']
+        for i in range(12):
+            unit = names[i % len(names)] % i
+            self.m.agent(None, 12, unit=unit)
+            self.facts('--kind', WRITER, '--fresh')
+            shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(self.runs(), {}, 'no run of a scope the gate does not learn from')
+        self.assertEqual(d['memory']['costMb'], self.cost(WRITER))
+        self.m.agent(None, 12, unit='t3code-terminal-0000abcd.scope')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 12, 'a live terminal still owes as a writer')
+
+    def test_light_runs_are_learned_apart_and_never_lower_the_writer(self):
+        # The code lens's repro B: one 1500 MB writer, then 20 light runs, gave a writer cost of 384.
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 1500)
+        writer = learned_mb([1504] * RUNS_TO_LOWER, WRITER)
+        self.assertGreater(writer, self.cost(WRITER))
+        for i in range(PEAK_RUNS):
+            self.finish(100 + i, 100, tag='light')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['costMb'], writer, 'light runs are no evidence of what a writer needs')
+        self.assertEqual(self.runs(), {WRITER: [1504] * RUNS_TO_LOWER, self.LIGHT: [128] * PEAK_RUNS})
+        d = self.facts('--kind', self.LIGHT, '--fresh')[1]
+        self.assertEqual(d['memory']['costMb'], learned_mb([128] * 20, self.LIGHT))
+
+    def test_a_peak_between_two_readings_is_learned_from_memory_peak(self):
+        # The code lens's repro A: read at 300 MB, grew to 1.5 GB and fell back between readings.
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 200)
+        unit = self.unit(50)
+        self.m.agent(None, 300, unit=unit, peak_mb=300)
         self.facts('--kind', WRITER, '--fresh')
-        self.m.agent('big', 1500)
+        self.m.agent(None, 300, unit=unit, peak_mb=1500)        # a compiler ran in it and ended
         self.facts('--kind', WRITER, '--fresh')
-        self.m.agent('big', 400)                    # it fell again: its peak stays
-        self.assertEqual(self.runs()['live'], {f'{AGENTS}/t3code-big-0a1b2c3d.scope': 1504})
-        shutil.rmtree(self.m.root + f'{AGENTS}/t3code-big-0a1b2c3d.scope')
+        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': {'kind': WRITER, 'mb': 1504}})
+        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
         self.m.agent('now', 100)
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['owedMb'], cr.learned_agent_mb(RULE, [1504], WRITER) - 100)
+        self.assertEqual(d['memory']['costMb'], learned_mb([224] * 9 + [1504], WRITER))
+        self.assertGreater(d['memory']['costMb'], self.cost(WRITER))
+
+    def test_a_scope_keeps_its_highest_demand_and_one_big_run_raises_the_cost(self):
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 200)
+        unit = self.unit(50)
+        for demand in (300, 1500, 400):                         # it fell again: its peak stays
+            self.m.agent(None, demand, unit=unit)
+            self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': {'kind': WRITER, 'mb': 1504}})
+        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+        self.m.agent('now', 100)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], learned_mb([224] * 9 + [1504], WRITER) - 100)
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
-        self.m.agent('a', 300)
+        unit = self.unit(1)
+        self.m.agent(None, 300, unit=unit)
         self.facts('--kind', WRITER, '--fresh')
-        os.unlink(self.m.root + f'{AGENTS}/t3code-a-0a1b2c3d.scope/memory.stat')    # owes its full cost now
+        os.unlink(self.m.root + f'{AGENTS}/{unit}/memory.stat')    # owes its full cost now
         self.facts('--kind', WRITER, '--fresh')
-        self.assertEqual(self.runs(), {'v': 1, 'runs': [], 'live': {f'{AGENTS}/t3code-a-0a1b2c3d.scope': 320}})
+        self.assertEqual(self.file(), {'v': 2, 'runs': {},
+                                       'live': {f'{AGENTS}/{unit}': {'kind': WRITER, 'mb': 320}}})
 
-    def test_runs_again_or_two_callers_record_one_run_once(self):
-        self.finish('a', 300)
+    def test_runs_again_record_one_run_once(self):
+        self.finish(1, 300)
         for _ in range(3):
             self.facts('--kind', WRITER, '--fresh')
-        self.assertEqual(self.runs()['runs'], [320])
+        self.assertEqual(self.runs(), {WRITER: [320]})
+
+    def test_two_readers_at_once_record_one_run_once(self):
+        # The state lens's order: reader A reads scope S alive; S ends; reader B records S; then A takes the lock.
+        unit = self.unit(1)
+        self.m.agent(None, 300, unit=unit)
+        self.facts('--kind', WRITER, '--fresh')
+        real = fcntl.flock
+        reader_b = []
+
+        def flock(fd, op):
+            if not reader_b and op & fcntl.LOCK_EX and os.readlink(f'/proc/self/fd/{fd}').endswith(
+                    RUNS_FILE + '.lock'):
+                reader_b.append(True)
+                shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+                self.facts('--kind', WRITER, '--fresh')
+            return real(fd, op)
+        with mock.patch.object(fcntl, 'flock', flock):
+            self.facts('--kind', WRITER, '--fresh')
+        self.assertTrue(reader_b, 'reader A tried the lock')
+        for _ in range(2):
+            self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(self.runs(), {WRITER: [320]}, 'one ended agent is one run')
+        self.assertEqual(self.file().get('live'), {})
+
+    def test_other_users_agents_keep_the_start_cost(self):
+        # The lenses' repro C: another user's 10 MB agent owed this user's learned cost less 10.
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 200)
+        learned = learned_mb([224] * RUNS_TO_LOWER, WRITER)
+        self.assertLess(learned, self.cost(WRITER))
+        self.m.agent('now', 100)
+        self.m.write(OTHER + '/app.slice/app-t3code.slice/t3code-claude-writer-0000000f.scope/memory.stat',
+                     f'anon {10 * MB}\nshmem 0\n')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], (learned - 100) + (self.cost(WRITER) - 10),
+                         "this user's runs lower only this user's agents")
 
     def test_a_missing_broken_old_or_newer_file_costs_the_start_value(self):
-        self.m.agent('now', 100)
+        self.m.agent(None, 100, unit=self.unit(7))
         os.makedirs(os.path.dirname(self.state()))
-        for text, written in (('{broken', True), ('', True), ('[]', True), ('{"v": 0, "runs": [1], "live": {}}', True),
-                              ('{"v": 1, "runs": "x", "live": {}}', True), ('{"v": 2, "runs": [], "live": {}}', False)):
+        v1 = json.dumps({'v': 1, 'runs': [1] * 20, 'live': {}})            # the first draft's: any T3 scope
+        for text, written in (('{broken', True), ('', True), ('[]', True), (v1, True),
+                              ('{"v": 2, "runs": [1], "live": {}}', True),
+                              ('{"v": 3, "runs": {}, "live": {}}', False)):
             with open(self.state(), 'w') as f:
                 f.write(text)
             d = self.facts('--kind', WRITER, '--fresh')[1]
@@ -1931,30 +2050,35 @@ class AgentCosts(Case):
             with open(self.state()) as f:
                 self.assertEqual(f.read() != text, written, text)
         self.assertTrue(any('newer kit' in n for n in d['notes']), d['notes'])
-        hostile = {'v': 1, 'runs': [1] * 30 + [0, -4, 'x', True], 'live': {'rel': 5, '/x': -1, '/y': 'z'}}
+        hostile = {'v': 2, 'runs': {WRITER: [1] * 30 + [0, -4, 'x', True], 'job-build': [1] * 20, 'x': 5},
+                   'live': {'rel': {'kind': WRITER, 'mb': 5}, '/x': {'kind': WRITER, 'mb': -1},
+                            '/y': {'kind': 'job-build', 'mb': 5}, '/z': 7}}
         with open(self.state(), 'w') as f:
             json.dump(hostile, f)
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['owedMb'], cr.learned_agent_mb(RULE, [1] * 20, WRITER) - 100,
+        self.assertEqual(d['memory']['owedMb'], learned_mb([1] * 20, WRITER) - 100,
                          'a hostile file lowers a writer to the rule floor at most')
-        self.assertEqual(cr.learned_agent_mb(RULE, [1] * 20, WRITER),
+        self.assertEqual(learned_mb([1] * 20, WRITER),
                          RULE['kinds'][WRITER]['startMb'] * RULE['learnedBounds']['minPercent'] // 100)
+        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{self.unit(7)}': {'kind': WRITER, 'mb': 128}},
+                         'odd live entries are dropped')
 
     def test_a_writer_stopped_half_way_leaves_no_trace_that_matters(self):
-        self.finish('a', 300)
+        self.finish(1, 300)
         self.facts('--kind', WRITER, '--fresh')
         folder = os.path.dirname(self.state())
-        stale = os.path.join(folder, hf.AGENT_RUNS_FILE + '.123.dead.tmp')
+        os.makedirs(folder, exist_ok=True)
+        stale = os.path.join(folder, RUNS_FILE + '.123.dead.tmp')
         with open(stale, 'w') as f:
-            f.write('{"v": 1, "ru')
+            f.write('{"v": 2, "ru')
         os.utime(stale, (time.time() - 3600,) * 2)
-        self.finish('b', 300)
+        self.finish(2, 300)
         self.facts('--kind', WRITER, '--fresh')
-        self.assertEqual(self.runs()['runs'], [320, 320])
+        self.assertEqual(self.runs(), {WRITER: [320, 320]})
         self.assertFalse(os.path.exists(stale))
 
     def test_a_busy_lock_learns_nothing_and_never_holds_the_answer(self):
-        self.finish('a', 300)
+        self.finish(1, 300)
         os.makedirs(os.path.dirname(self.state()), exist_ok=True)
         fd = os.open(self.state() + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
@@ -1963,20 +2087,31 @@ class AgentCosts(Case):
         code, d = self.facts('--kind', WRITER, '--fresh')
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(code, 0)
-        self.assertEqual(self.runs()['runs'], [], 'nothing written while another caller holds the lock')
+        self.assertEqual(self.runs().get(WRITER, []), [], 'nothing written while another caller holds the lock')
         fcntl.flock(fd, fcntl.LOCK_UN)
         self.facts('--kind', WRITER, '--fresh')
-        self.assertEqual(self.runs()['runs'], [320])
+        self.assertEqual(self.runs(), {WRITER: [320]})
 
     def test_a_new_writer_costs_the_learned_value_and_more_fit(self):
         before = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(before['memory']['costMb'], self.cost(WRITER))
-        for i in range(cr.AGENT_RUNS_TO_LOWER):
-            self.finish(f'r{i}', 200)
-        learned = cr.learned_agent_mb(RULE, [224] * cr.AGENT_RUNS_TO_LOWER, WRITER)
-        self.assertLess(learned, self.cost(WRITER))
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 200)
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['costMb'], learned)
+        self.assertLess(d['memory']['costMb'], self.cost(WRITER), 'ten small writer runs lower a writer')
+        self.assertEqual(d['memory']['costMb'], learned_mb([224] * RUNS_TO_LOWER, WRITER))
+
+    def test_every_unit_case_of_agent_learning_json(self):
+        cases = cr.load('agent-learning.json')
+        for case in cases['units']:
+            with self.subTest(case['unit']):
+                got = hf.agent_unit(case['unit'])
+                self.assertEqual(None if got is None else {'name': got[0], 'kind': got[1]}, case['expect'])
+        for case in cases['names']:
+            with self.subTest(case):
+                got = hf.agent_unit(f't3code-{case["expect"]}-0a1b2c3d.scope')
+                tagged = case['expect'] != case['name']
+                self.assertEqual(got, (case['name'], case['kind'] if tagged else None))
 
 
 def fake_heavy(tmp, body):

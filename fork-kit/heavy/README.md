@@ -632,15 +632,22 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
   Basic (Memory queue, above), as no wait would change them.
 
-- **Agent costs are learned:** an agent scope has no kind label, so it is the rule's `unknownKinds.other` (a
-  writer). Each reading of the caller's own machine keeps every live agent scope's highest demand in
-  `agent-runs.json` (heavy's state folder, beside its peaks); a scope that is surely gone becomes one finished run.
-  From those runs the writer costs what T3's own agent learning gives (the highest of the last 20 runs x 1.15,
-  rounded up to 128 MB; the start cost until 10 runs, then never below half of it, never above 4x it; one shared
-  case file, `agent-learning.json`, checks both). So ten idle 250 MB agents hold about 1.3 to 2.6 GB of growth
-  room (a learned 384 or 512 MB each), not
-  5.2 GB. A fresh machine, a missing, broken, older or newer file all cost the start value; a newer file is never
-  overwritten; a run that stopped half-way leaves the old file whole; a busy lock skips one reading's learning.
+- **Agent costs are learned:** each reading of the caller's own machine keeps, in `agent-runs.json` (heavy's state
+  folder, beside its peaks), the high-water mark (`memory.peak`, or the demand when higher) of each live agent
+  scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
+  for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
+  the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
+  both read. A terminal, the preview browser, a shared (Codex) or untagged agent scope still owes as a writer but
+  is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  are learned apart, so light runs never lower the writer cost. Each kind costs what T3's own agent learning
+  gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
+  then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
+  readers at once record a run once: under the file lock a scope that is no longer followed is followed again
+  only while its cgroup is still there. Growth after a scope's last reading is not seen (the cgroup is gone by
+  then); `memory.peak` at any later reading catches all growth before it. Other users' agents never cost less
+  than the start cost: this user's runs are no evidence about theirs. A fresh machine, a missing, broken, older
+  or newer file all cost the start value; a newer file is never overwritten; a run that stopped half-way leaves
+  the old file whole; a busy lock skips one reading's learning.
 - **Unreadable signals** (PSI, a box with a live piece but without its `memory.pressure`, or with no folder at
   all) give "elevated", never "ok"; a missing MemAvailable or a container limit that cannot be read gives busy for
   every kind. A box with no live piece of its own passes no box pressure (as the server's observer). A piece whose

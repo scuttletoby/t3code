@@ -16,6 +16,7 @@ import {
   type CapacityRule,
   type PressureState,
 } from "./capacityRule.ts";
+import agentUnits from "./capacity/agent-units.json" with { type: "json" };
 
 export type SlotAnswer = "allow" | "refuse";
 export type SlotReadings = SlotRuleObservation["readings"];
@@ -102,6 +103,38 @@ export const WRITER_KIND = "agent-writer";
  */
 export const kindOfRole = (role: string | undefined): string =>
   role === "research" || role === "review" || role === "design" ? LIGHT_KIND : WRITER_KIND;
+
+/** T3's scope unit names: `t3code-<name>-<8 hex>.scope` (`process/agentScope.ts`). */
+const SCOPE_UNIT = /^t3code-(.+)-[0-9a-f]{8}\.scope$/;
+
+/**
+ * The `<name>` part of the scope unit for `name` of capacity `kind`: an agent of
+ * `capacity/agent-units.json` gets its kind's tag (`claude-writer`), so the host kit learns each
+ * kind from the units alone. Anything else (a terminal, no kind) keeps its plain name: no run.
+ */
+export function agentUnitName(name: string, kind: string | undefined): string {
+  if (kind === undefined || !agentUnits.agents.includes(name)) return name;
+  const tag = Object.entries(agentUnits.kinds).find(([, unitKind]) => unitKind === kind)?.[0];
+  return tag === undefined ? name : `${name}-${tag}`;
+}
+
+/**
+ * What a scope unit's name says: `name` is what launched it (`claude`, `terminal`), `kind` the
+ * capacity kind of a tagged agent unit (`agentUnitName`), else null (never a learned run). Not a
+ * T3 scope unit: null. The host kit's twin is `heavy_facts.agent_unit` (agent-learning.json).
+ */
+export function readAgentUnit(
+  unit: string,
+): { readonly name: string; readonly kind: string | null } | null {
+  const name = SCOPE_UNIT.exec(unit)?.[1];
+  if (name === undefined) return null;
+  for (const agent of agentUnits.agents) {
+    for (const [tag, kind] of Object.entries(agentUnits.kinds)) {
+      if (name === `${agent}-${tag}`) return { name: agent, kind };
+    }
+  }
+  return { name, kind: null };
+}
 
 /** Swap with less free than this (percent of swap) that is also filling trips the fallback. */
 const SWAP_FULL_FREE_PERCENT = 10;
