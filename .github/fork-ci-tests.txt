@@ -133,6 +133,7 @@ fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/claude-login/tests/claude-login.test.py unittest
 fork-kit/claude-login/tests/install.test.py unittest
+fork-kit/claude-settings/tests/settings.test.py unittest
 fork-kit/cleaner/tests/compress.test.py ~15s unittest
 fork-kit/cleaner/tests/daily.test.py ~19s unittest
 fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
@@ -181,7 +182,7 @@ fork-kit/heavy/tests/sweep.test.py ~37s unittest
 fork-kit/heavy/tests/heavy.test.py run by .github/workflows/fork-tests.yml unittest
 fork-kit/homelab/tests/check.test.py unittest
 fork-kit/homelab/tests/lease.test.py unittest
-fork-kit/model-guard/tests/guard.test.py unittest
+fork-kit/model-guard/tests/guard.test.py ~14s unittest
 fork-kit/model-guard/tests/install.test.py ~21s unittest
 fork-kit/pc-agents/tests/check.test.py ~32s unittest
 fork-kit/pc-agents/tests/linux.test.py ~60s unittest
