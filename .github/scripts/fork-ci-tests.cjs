@@ -395,19 +395,40 @@ const THIS_WORKFLOW = ".github/workflows/fork-tests.yml";
 const UNITTEST_SHIM = ".github/scripts/fork-ci-unittest.py";
 // The node --test reporter each node test also reports to, which counts its tests (countTests()).
 const NODE_COUNTS = ".github/scripts/fork-ci-node-counts.cjs";
-// Every test's git: no auto maintenance or gc. The runners' git 2.56 runs a detached `git maintenance run --auto`
-// that takes .git/objects/maintenance.lock while a test removes its scratch repo (FileNotFoundError).
-// Added after the caller's GIT_CONFIG_* entries, so a test's own HOME or GIT_CONFIG_GLOBAL keeps them.
-const QUIET_GIT = [
-  ["maintenance.auto", "false"],
-  ["gc.auto", "0"],
-];
+// Every test's git: no auto maintenance or gc (a detached one took .git/objects/maintenance.lock while a test removed
+// its scratch repo). GIT_TEMPLATE_DIR puts GIT_TEMPLATE's config into each repository a test makes, receive-pack's
+// remotes too; QUIET_GIT, read from it, goes after the caller's GIT_CONFIG_* for any other repository.
+const GIT_TEMPLATE = ".github/scripts/fork-ci-git-template";
+const QUIET_GIT = gitTemplateConfig(
+  fs.readFileSync(path.join(ROOT, GIT_TEMPLATE, "config"), "utf8"),
+);
 
-// `env` with QUIET_GIT added as GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n after the entries it has.
+// [[key, value]] of a git config of plain `[section]` and `key = value` lines (comments and blank lines skipped).
+function gitTemplateConfig(text) {
+  const out = [];
+  let section = null;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    const head = /^\[([A-Za-z][\w-]*)\]$/.exec(line);
+    const entry = /^([A-Za-z][\w-]*)\s*=\s*(\S+)$/.exec(line);
+    if (head) section = head[1];
+    else if (entry && section) out.push([`${section}.${entry[1]}`, entry[2]]);
+    else throw new Error(`${GIT_TEMPLATE}/config: not a plain git config line: ${raw}`);
+  }
+  return out;
+}
+
+// `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git would
+// refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole environment.
 function quietGit(env) {
-  const have = Number(env.GIT_CONFIG_COUNT ?? "0");
-  const start = Number.isInteger(have) && have > 0 ? have : 0;
-  const out = { ...env, GIT_CONFIG_COUNT: String(start + QUIET_GIT.length) };
+  const have = env.GIT_CONFIG_COUNT ?? "";
+  const start = /^\d{1,6}$/.test(have) ? Number(have) : 0;
+  const out = {
+    ...env,
+    GIT_TEMPLATE_DIR: path.join(ROOT, GIT_TEMPLATE),
+    GIT_CONFIG_COUNT: String(start + QUIET_GIT.length),
+  };
   QUIET_GIT.forEach(([key, value], i) => {
     out[`GIT_CONFIG_KEY_${start + i}`] = key;
     out[`GIT_CONFIG_VALUE_${start + i}`] = value;
@@ -1297,7 +1318,9 @@ module.exports = {
   RUN_ELSEWHERE,
   UNITTEST_SHIM,
   NODE_COUNTS,
+  GIT_TEMPLATE,
   QUIET_GIT,
+  gitTemplateConfig,
   quietGit,
   ownRuns,
   runKey,
