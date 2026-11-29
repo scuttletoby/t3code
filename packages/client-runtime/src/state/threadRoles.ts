@@ -11,6 +11,7 @@ import {
   type ProjectId,
   type ThreadId,
   type ThreadRoles,
+  threadRoleProblem,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
@@ -55,20 +56,15 @@ const isChild = (thread: ThreadRoleCandidate): boolean =>
 
 /**
  * Whether `thread` can hold a role now: it exists, is neither deleted nor archived, is top-level
- * and, for an orchestrator (`projectId` given), belongs to that project. The server's save check
- * uses the same rule except archive, which only pauses a role.
+ * and, for an orchestrator (`projectId` given), belongs to that project. The one rule
+ * (contracts threadRoles.ts), also read by Settings and `t3_thread_roles`; the server's save check
+ * uses it except archive, which only pauses a role.
  */
 function canHoldRole(
   thread: ThreadRoleCandidate | undefined,
   projectId: string | null,
 ): thread is ThreadRoleCandidate {
-  return (
-    thread !== undefined &&
-    thread.deletedAt == null &&
-    thread.archivedAt == null &&
-    !isChild(thread) &&
-    (projectId === null || thread.projectId === projectId)
-  );
+  return threadRoleProblem(thread, projectId) === null;
 }
 
 /**
