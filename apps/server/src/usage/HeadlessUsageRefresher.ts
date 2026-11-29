@@ -23,9 +23,10 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
+import { effectiveIntervalMs } from "./HeadlessUsageRefresher.interval.ts";
 
-/** The shortest interval honoured, whatever the settings say. */
-const MIN_INTERVAL_MS = 60 * 1000;
+export { effectiveIntervalMs };
+
 /** Longest wait after failures, unless the interval itself is longer. */
 const MAX_BACKOFF_MS = 2 * 60 * 60 * 1000;
 /** A refresh still running after this counts as failed, and is interrupted. */
@@ -49,16 +50,6 @@ export interface RefresherDeps {
   readonly clientRefreshes: (instanceId: ProviderInstanceId) => Effect.Effect<boolean>;
   /** True while the host should do no background work (locked, low power, battery). */
   readonly hostConstrained: (settings: ServerSettings) => Effect.Effect<boolean>;
-}
-
-/** The interval in ms, or null when the refresher is off. */
-export function effectiveIntervalMs(settings: ServerSettings): number | null {
-  const own = Duration.toMillis(settings.headlessUsageRefreshInterval);
-  const client = Duration.toMillis(
-    resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval,
-  );
-  if (!(own > 0) || !(client > 0)) return null;
-  return Math.max(own, client, MIN_INTERVAL_MS);
 }
 
 /** Signed in, usage supported, nothing to log in to. */
