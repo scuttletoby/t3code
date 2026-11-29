@@ -237,8 +237,10 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   account in it, first to last, and never past it: with no room in the order it lowers the effort
   or holds the task. With no order anywhere it may move a task to any account of the same provider.
   An order that names no account of the task's provider (only Claude accounts, a Codex task) is no
-  order for that task: the gate moves it as with none. An id the server does not have still counts
-  as the order's, so it never moves a task past the order.
+  order for that task: the gate moves it as with none. An id the server does not have (an account
+  removed from the provider list but left in the order) still counts as the order's, so it never
+  moves a task past the order: a Claude-only order with one removed Claude id holds or lowers every
+  Codex task too. The hold or lower-effort reply names such ids.
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
@@ -1850,7 +1852,10 @@ text is refused); only `null` clears it, as for `playtest`.
 ### `projectOverride.accountOrder`
 
 A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
-server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
+server's `accountOrder` as a whole for the tasks delegated from that project's threads, not per
+provider: a project order of only Claude accounts leaves that project's Codex tasks with no order
+at all (the server's Codex order does not apply), so the gate may move them to any Codex account
+with room. To keep the server's order for a provider, list its accounts in the project's too; `[]` says
 that project's tasks never move by order, even when the server has one. With `usagePacingGate` on,
 the pacing gate runs after it and moves a task only to an account in the project's order, first to
 last, so a project's `[]` keeps its tasks where they are (they run at a lower effort or are held
