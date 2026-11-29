@@ -2,4 +2,4 @@
 - Why: these were only lines in the agents' instructions, and each was broken at least once (one local whole-repo knip run filled a machine).
 - Setting: the machine file's `agent-guards.ruleGuard` (`off`, `upstreamRepos`, `t3Names`, `t3Binaries`, `heavyCommands`)
 - Default: on with the kit; no upstream repo and no T3 binary set (every T3 CLI run is refused until one is)
-- PR: [#1220](https://github.com/scuttletoby/t3code/issues/1220), [#1361](https://github.com/scuttletoby/t3code/pull/1361), [#1394](https://github.com/scuttletoby/t3code/pull/1394)
+- PR: [#1220](https://github.com/scuttletoby/t3code/issues/1220), [#1361](https://github.com/scuttletoby/t3code/pull/1361), [#1394](https://github.com/scuttletoby/t3code/pull/1394), [#1421](https://github.com/scuttletoby/t3code/pull/1421)
