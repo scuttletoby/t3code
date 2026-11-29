@@ -392,6 +392,7 @@ jobs:
       # scripts/: some tests are run by a script there (.github/fork-ci-tests.txt).
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages whose commands and links a test runs (fork-gate-trust-docs.test.py).
+      # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
       # model.ts: the ultracode mapping, ModelManifest.ts and model-manifest.json: T3's model list and its
@@ -411,6 +412,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -592,6 +594,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -694,6 +697,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
