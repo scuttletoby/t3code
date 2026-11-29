@@ -1,7 +1,8 @@
 /**
  * Fork: when an orchestrator may answer a prompt its own delegated task waits on (here or on a
- * linked machine), and the one command that answers it. It accepts only one request, only what it
- * could do itself unasked, and never what the owner's rules keep for a person. Pure.
+ * linked machine), and the one command that answers it. It answers only an open task's own run,
+ * accepts only one request the asking adapter says an agent may accept, only what it could do
+ * itself unasked, and never what the owner's rules keep for a person. Pure.
  */
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the command id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
@@ -9,24 +10,43 @@ import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
   type EnvironmentId,
+  type OrchestrationV2LinkedSender,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
   type ProviderApprovalDecision,
   type ProviderApprovalFullAccessOverride,
   type ProviderApprovalOption,
+  type ProviderInteractionMode,
+  type ProviderRequestKind,
   type ProviderUserInputAnswers,
   type RuntimeMode,
   type RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
 
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { openTaskRuns, type TaskRef } from "./localTaskPrompts.ts";
+
+/** A task record as the caller's own thread keeps it. */
+export type CallerTask = Pick<
+  OrchestrationV2Subagent,
+  "origin" | "status" | "result" | "completionDelivery" | "childThreadId" | "remoteChild"
+>;
+
 export interface ChildPromptAnswerInput {
-  /** The thread that answers, with the runtime mode it runs with now. */
-  readonly caller: { readonly threadId: ThreadId; readonly runtimeMode: RuntimeMode };
+  /**
+   * The thread that answers, with the modes it runs with now. `environmentId` is null for a
+   * thread here, else the linked machine it runs on (the asking machine's view of a link's call).
+   */
+  readonly caller: {
+    readonly environmentId: EnvironmentId | null;
+    readonly threadId: ThreadId;
+    readonly runtimeMode: RuntimeMode;
+    readonly interactionMode: ProviderInteractionMode;
+  };
   /** The caller's delegated tasks, as its own thread records them. */
-  readonly callerTasks: ReadonlyArray<
-    Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild">
-  >;
+  readonly callerTasks: ReadonlyArray<CallerTask>;
   /** The thread that asked: `environmentId` null when it runs on this machine. */
   readonly target: { readonly environmentId: EnvironmentId | null; readonly threadId: ThreadId };
   readonly requestId: RuntimeRequestId;
@@ -37,11 +57,25 @@ export interface ChildPromptAnswerInput {
         "id" | "kind" | "status" | "responseCapability" | "decision"
       >
     | undefined;
-  /** An approval's own fields from its `approval_request` item; undefined when it was not read. */
+  /**
+   * The request waits in a run of the task that has not ended, by the asking machine's records
+   * (`requestInLocalTask` here, `requestInLinkedTask` on a linked task's machine). A turn the owner
+   * started in the task's thread is not the task's.
+   */
+  readonly inTaskRun: boolean;
+  /** The request's own `approval_request` item; undefined when it was not read. */
   readonly approval:
     | {
+        readonly requestId: RuntimeRequestId;
+        readonly requestKind: ProviderRequestKind;
         readonly fullAccessOverride?: ProviderApprovalFullAccessOverride | undefined;
         readonly options?: ReadonlyArray<Pick<ProviderApprovalOption, "decision">> | undefined;
+        /**
+         * The adapter's word that only the thread's mode asked (no owner ask rule, provider check
+         * or policy a person must see) and that accept grants this request alone. No adapter says
+         * it yet (Claude's SDK hides a plain ask rule outside bypass), so every accept is refused.
+         */
+        readonly agentMayAccept?: true | undefined;
       }
     | undefined;
   readonly answer:
@@ -50,7 +84,7 @@ export interface ChildPromptAnswerInput {
 }
 
 export type ChildPromptAnswerRefusal =
-  /** The thread is not a task the caller delegated. */
+  /** Not an open task the caller delegated, or not a run of that task. */
   | "notOwnTask"
   /** The asking machine has no such request in that thread. */
   | "notFound"
@@ -60,18 +94,20 @@ export type ChildPromptAnswerRefusal =
   | "notResumable"
   /** A person answers it: an approval the owner's rules keep, an MCP input request, a sign-in. */
   | "ownerOnly"
-  /** An approval whose own item was not read, so its owner-only marks are unknown. */
+  /** An approval whose own item was not read, or is another request's. */
   | "unread"
-  /** A kind of request no answer here is for. */
+  /** A request no answer here is for: a dynamic tool call, or an approval no provider waits on. */
   | "notAnswerable"
-  /** A decision for a question, answers for an approval, or empty answers. */
+  /** A decision for a question, answers for an approval, or no usable answer. */
   | "wrongAnswer"
   /** An accept that lasts past this one request. */
   | "widens"
-  /** An accept from a caller that would itself be asked: its mode is not full access. */
+  /** An accept from a caller that would itself be asked: not full access in default mode. */
   | "callerWouldAsk"
-  /** A decision the approval does not offer. */
-  | "notOffered";
+  /** A decision the approval does not offer, or an accept it does not list. */
+  | "notOffered"
+  /** An accept the asking adapter does not say an agent may give. */
+  | "unattested";
 
 export interface ChildPromptAnswerCommand {
   readonly type: "runtime-request.respond";
@@ -91,6 +127,8 @@ export type ChildPromptAnswerPlan =
     }
   | { readonly type: "refused"; readonly code: ChildPromptAnswerRefusal; readonly reason: string };
 
+export type ChildPromptAnswerRefused = Extract<ChildPromptAnswerPlan, { readonly type: "refused" }>;
+
 const APPROVAL_KINDS: ReadonlySet<string> = new Set([
   "command",
   "file-read",
@@ -99,22 +137,117 @@ const APPROVAL_KINDS: ReadonlySet<string> = new Set([
 ]);
 const OWNER_KINDS: ReadonlySet<string> = new Set(["mcp-elicitation", "auth_refresh"]);
 const ONE_REQUEST: ReadonlySet<ProviderApprovalDecision> = new Set(["accept", "decline", "cancel"]);
+// promptMirror.ts's open task: a task that ended, was cancelled or was let go gives no rights.
+const SETTLED_TASK: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
 
-const refused = (code: ChildPromptAnswerRefusal, reason: string): ChildPromptAnswerPlan => ({
+const refused = (code: ChildPromptAnswerRefusal, reason: string): ChildPromptAnswerRefused => ({
   type: "refused",
   code,
   reason,
 });
 
-const isOwnTask = (input: ChildPromptAnswerInput): boolean =>
-  input.callerTasks.some((task) =>
-    input.target.environmentId === null
-      ? task.remoteChild === undefined && task.childThreadId === input.target.threadId
-      : task.remoteChild?.environmentId === input.target.environmentId &&
-        task.remoteChild.threadId === input.target.threadId,
-  );
+export const NOT_OWN_TASK: ChildPromptAnswerRefused = refused(
+  "notOwnTask",
+  "Only an open task this thread delegated can be answered from here.",
+);
 
-/** JSON with object keys sorted at every level, so equal answers give equal text. */
+const isOpenTask = (task: CallerTask): boolean =>
+  task.origin === "app_owned" &&
+  task.result === null &&
+  !SETTLED_TASK.has(task.status) &&
+  task.completionDelivery?.state !== "disposed";
+
+/**
+ * The caller's open task that the target is, by the caller's own records: a local task by its
+ * thread here, a linked one by machine and thread there. Never the caller's own thread.
+ */
+export const ownTaskOf = <Task extends CallerTask>(input: {
+  readonly caller: Pick<ChildPromptAnswerInput["caller"], "threadId">;
+  readonly callerTasks: ReadonlyArray<Task>;
+  readonly target: ChildPromptAnswerInput["target"];
+}): Task | undefined => {
+  const { target } = input;
+  if (target.environmentId === null && target.threadId === input.caller.threadId) return undefined;
+  return input.callerTasks.find(
+    (task) =>
+      isOpenTask(task) &&
+      (target.environmentId === null
+        ? task.remoteChild === undefined && task.childThreadId === target.threadId
+        : task.remoteChild?.environmentId === target.environmentId &&
+          task.remoteChild.threadId === target.threadId),
+  );
+};
+
+export const isOwnTask = (input: Parameters<typeof ownTaskOf>[0]): boolean =>
+  ownTaskOf(input) !== undefined;
+
+const runOfRequest = (
+  records: Pick<OrchestrationV2ThreadProjection, "nodes" | "runtimeRequests">,
+  requestId: RuntimeRequestId,
+) => {
+  const nodeId = records.runtimeRequests.find((request) => request.id === requestId)?.nodeId;
+  return nodeId === undefined
+    ? null
+    : (records.nodes.find((node) => node.id === nodeId)?.runId ?? null);
+};
+
+/** Here: the request waits in a run of `task` that has not ended (localTaskPrompts.ts's rule). */
+export const requestInLocalTask = (
+  task: TaskRef,
+  child: Pick<
+    OrchestrationV2ThreadProjection,
+    "runs" | "nodes" | "runtimeRequests" | "contextTransfers"
+  >,
+  requestId: RuntimeRequestId,
+): boolean => {
+  const runId = runOfRequest(child, requestId);
+  return runId !== null && openTaskRuns(task, child).has(runId);
+};
+
+/**
+ * On a linked task's machine, for a link's call made for `senderThread`: that link delegated the
+ * thread from that thread (`delegatedFrom`; a fork or plain launch has none), and the request is
+ * in an unended run its agent started (first message, or one the link sent), not the owner's.
+ */
+export const requestInLinkedTask = (
+  records: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "nodes" | "runtimeRequests" | "messages"
+  >,
+  requestId: RuntimeRequestId,
+  link: { readonly sessionId: string; readonly senderThread?: OrchestrationV2LinkedSender },
+): boolean => {
+  const sender = link.senderThread;
+  const from = records.thread.delegatedFrom;
+  if (
+    sender === undefined ||
+    records.thread.linkOrigin?.sessionId !== link.sessionId ||
+    from == null ||
+    from.environmentId !== sender.environmentId ||
+    from.threadId !== sender.threadId
+  ) {
+    return false;
+  }
+  const runId = runOfRequest(records, requestId);
+  const run = records.runs.find((candidate) => candidate.id === runId);
+  if (run === undefined || ThreadManagement.isTerminalRunStatus(run.status)) return false;
+  const message = records.messages.find((candidate) => candidate.id === run.userMessageId);
+  return (
+    message !== undefined &&
+    message.createdBy === "agent" &&
+    message.senderThreadId === undefined &&
+    (message.linkedSender === undefined ||
+      (message.linkedSender.environmentId === sender.environmentId &&
+        message.linkedSender.threadId === sender.threadId))
+  );
+};
+
+/** JSON-like text with object keys sorted at every level, so equal answers give equal text. */
 const canonical = (value: unknown): string => {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value !== null && typeof value === "object") {
@@ -123,30 +256,66 @@ const canonical = (value: unknown): string => {
       .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonical(entry)}`).join(",")}}`;
   }
-  return JSON.stringify(value) ?? "null";
+  // Not JSON: an undefined or non-finite value never reads as null.
+  if (typeof value === "number" && !Number.isFinite(value)) return String(value);
+  return JSON.stringify(value) ?? String(value);
 };
 
 /**
- * The one command id for this answer to this request in this thread: a retry over a lost link
- * reply is the same command and applies once; another answer is a new command, which the asking
- * machine refuses once the request is resolved.
+ * One id per caller, machine, thread, request and answer: a retry over a lost reply applies once.
+ * A rejection's receipt is final for its id whatever the reason (the Orchestrator keeps it): the
+ * same answer gets it again, so the owner answers the request.
  */
 export const childPromptAnswerCommandId = (
-  threadId: ThreadId,
+  caller: Pick<ChildPromptAnswerInput["caller"], "environmentId" | "threadId">,
+  target: ChildPromptAnswerInput["target"],
   requestId: RuntimeRequestId,
   answer: ChildPromptAnswerInput["answer"],
 ): CommandId => {
   const digest = NodeCrypto.createHash("sha256")
-    .update(canonical({ threadId, requestId, answer }))
+    .update(
+      canonical({
+        caller: { environmentId: caller.environmentId, threadId: caller.threadId },
+        target: { environmentId: target.environmentId, threadId: target.threadId },
+        requestId,
+        answer,
+      }),
+    )
     .digest("hex")
     .slice(0, 32);
   return CommandId.make(`fork:child-answer:${digest}`);
 };
 
-export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromptAnswerPlan => {
-  if (!isOwnTask(input)) {
-    return refused("notOwnTask", "Only a task this thread delegated can be answered from here.");
-  }
+const isText = (value: unknown): value is string => typeof value === "string";
+const isTextList = (value: unknown): boolean => Array.isArray(value) && value.every(isText);
+/** The shapes the Orchestrator takes for a question's answer (`decodeUserInputAnswers`). */
+const isAnswerValue = (value: unknown): boolean =>
+  isText(value) ||
+  isTextList(value) ||
+  (value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 1 &&
+    isTextList((value as { readonly answers?: unknown }).answers));
+
+const answersProblem = (answers: ProviderUserInputAnswers): string | undefined => {
+  const given = Object.values(answers).filter((value) => value !== undefined);
+  if (given.length === 0) return "Give at least one answer.";
+  return given.every(isAnswerValue)
+    ? undefined
+    : "Each answer is text, a list of text, or { answers: [text] }.";
+};
+
+export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromptAnswerPlan =>
+  isOwnTask(input) ? planRequestAnswer(input) : NOT_OWN_TASK;
+
+/**
+ * The rules that need the request, run where it lives: on its own machine for a linked task,
+ * whose machine there checked the caller's task records before it sent the call.
+ */
+export const planRequestAnswer = (
+  input: Omit<ChildPromptAnswerInput, "callerTasks">,
+): ChildPromptAnswerPlan => {
   const request = input.request;
   if (request === undefined || request.id !== input.requestId) {
     return refused("notFound", `That thread has no request ${input.requestId}.`);
@@ -157,6 +326,12 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
   }
   if (request.responseCapability.type === "not_resumable") {
     return refused("notResumable", request.responseCapability.reason);
+  }
+  if (!input.inTaskRun) {
+    return refused(
+      "notOwnTask",
+      "That request is not in a run of the task (a turn someone else started there, or one that ended).",
+    );
   }
   if (OWNER_KINDS.has(request.kind)) {
     return refused(
@@ -171,21 +346,28 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
     if (answer.type !== "answers") {
       return refused("wrongAnswer", "A question takes answers, not a decision.");
     }
-    if (Object.keys(answer.answers).length === 0) {
-      return refused("wrongAnswer", "Give at least one answer.");
-    }
+    const problem = answersProblem(answer.answers);
+    if (problem !== undefined) return refused("wrongAnswer", problem);
     return answerWith(input, { answers: answer.answers });
   }
   if (!APPROVAL_KINDS.has(request.kind)) {
     return refused("notAnswerable", `A ${request.kind} request is not answered here.`);
   }
-  if (input.approval === undefined) {
+  if (request.responseCapability.type !== "live") {
+    return refused("notAnswerable", "No provider waits on this approval; the owner answers.");
+  }
+  const approval = input.approval;
+  if (
+    approval === undefined ||
+    approval.requestId !== request.id ||
+    approval.requestKind !== request.kind
+  ) {
     return refused("unread", "This approval's details could not be read; the owner answers.");
   }
-  if (input.approval.fullAccessOverride !== undefined) {
+  if (approval.fullAccessOverride !== undefined) {
     return refused(
       "ownerOnly",
-      input.approval.fullAccessOverride === "ask_rule"
+      approval.fullAccessOverride === "ask_rule"
         ? "The owner's own rule asks a person for this approval."
         : "The provider asks a person for this approval even under full access.",
     );
@@ -193,27 +375,40 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
   if (answer.type !== "decision") {
     return refused("wrongAnswer", "An approval takes a decision, not answers.");
   }
-  if (!ONE_REQUEST.has(answer.decision)) {
-    return refused(
-      "widens",
-      `${answer.decision} lasts past this request; only the owner gives it.`,
-    );
+  const decision = answer.decision;
+  if (!ONE_REQUEST.has(decision)) {
+    return refused("widens", `${decision} lasts past this request; only the owner gives it.`);
   }
-  const options = input.approval.options;
-  if (options !== undefined && !options.some((option) => option.decision === answer.decision)) {
-    return refused("notOffered", `This approval does not offer ${answer.decision}.`);
+  const options = approval.options;
+  if (options !== undefined && !options.some((option) => option.decision === decision)) {
+    return refused("notOffered", `This approval does not offer ${decision}.`);
   }
-  if (answer.decision === "accept" && input.caller.runtimeMode !== "full-access") {
-    return refused(
-      "callerWouldAsk",
-      `This thread runs ${input.caller.runtimeMode} and would be asked itself; the owner answers.`,
-    );
+  if (decision === "accept") {
+    const { runtimeMode, interactionMode } = input.caller;
+    if (runtimeMode !== "full-access" || interactionMode !== "default") {
+      return refused(
+        "callerWouldAsk",
+        `This thread runs ${runtimeMode}/${interactionMode} and would be asked itself; the owner answers.`,
+      );
+    }
+    if (options === undefined) {
+      return refused(
+        "notOffered",
+        "This approval lists no options, so an accept for this request alone is not known; the owner answers.",
+      );
+    }
+    if (approval.agentMayAccept !== true) {
+      return refused(
+        "unattested",
+        "The provider does not say that only the task's mode asked or that an accept ends with this request; the owner answers.",
+      );
+    }
   }
-  return answerWith(input, { decision: answer.decision });
+  return answerWith(input, { decision });
 };
 
 const answerWith = (
-  input: ChildPromptAnswerInput,
+  input: Omit<ChildPromptAnswerInput, "callerTasks">,
   body:
     | { readonly decision: ProviderApprovalDecision }
     | { readonly answers: ProviderUserInputAnswers },
@@ -222,7 +417,12 @@ const answerWith = (
   environmentId: input.target.environmentId,
   command: {
     type: "runtime-request.respond",
-    commandId: childPromptAnswerCommandId(input.target.threadId, input.requestId, input.answer),
+    commandId: childPromptAnswerCommandId(
+      input.caller,
+      input.target,
+      input.requestId,
+      input.answer,
+    ),
     threadId: input.target.threadId,
     requestId: input.requestId,
     ...body,
