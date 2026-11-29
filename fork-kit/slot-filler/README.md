@@ -426,7 +426,11 @@ checkout:
 - **`bad_request` on a retry:** the server checks the body before it looks the request id up, so a left-over
   marker's retry refused `bad_request` may still have a task from its first try. The marker stays (with
   `stopped`), pinned to that machine, and is not asked again: the log says to check that machine's children and
-  then delete the marker. A new start refused `bad_request` drops its marker as before.
+  then delete the marker. A new start refused `bad_request` drops its marker as before. A stopped marker holds
+  no slot: the server has answered it, so a task its first try made is a live child in T3 and is counted there.
+  `slot-filler status` lists it as `stopped:` (not in flight) with the refusal and the file to delete, the idle
+  alarm names every stopped marker, and the log repeats its line once a day while it stays. Deleting it starts
+  the item again with the same request id, so a task the first try made is found, not started twice.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
