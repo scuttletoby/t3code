@@ -58,7 +58,7 @@ vi.mock(import("../../../hooks/useSettings"), async (original) => ({
 }));
 
 import { CalmSidebarTop } from "./CalmSidebarTop";
-import { calmSidebarView, calmThreadKey } from "./calmSidebar.logic";
+import { calmSidebarView } from "./calmSidebar.logic";
 import { ForkThreadRoleBadge } from "./ForkThreadRoleBadge";
 import { CALM_OTHER_EXPANDED_KEY, useForkCalmSidebar } from "./useForkCalmSidebar";
 
@@ -185,7 +185,10 @@ describe("the sidebar's calm hook", () => {
             : input.threads.map((thread) => thread.id).join(",")}
         </p>
         <ul>{calm.topRows(renderRow)}</ul>
-        <p data-testid="role-thread">{calm.roleThread(calmThreadKey(LIST[1]!))?.id ?? "none"}</p>
+        <p data-testid="top">
+          {(input.forkTop ?? []).map((row) => `${row.thread.id}:${row.section}`).join(",") ||
+            "none"}
+        </p>
       </div>
     );
   }
@@ -194,6 +197,7 @@ describe("the sidebar's calm hook", () => {
     state.calm = false;
     await using screen = await render(<Probe routeKey={null} />);
     await expect.element(screen.getByTestId("input")).toHaveTextContent("upstream list");
+    expect(screen.getByTestId("top").element().textContent).toBe("none");
     await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
   });
 
@@ -204,7 +208,8 @@ describe("the sidebar's calm hook", () => {
     // Settled threads stay in upstream's own Settled shelf.
     await expect.element(screen.getByTestId("input")).toHaveTextContent("done");
     expect(screen.getByTestId("input").element().textContent).toBe("done");
-    await expect.element(screen.getByTestId("role-thread")).toHaveTextContent("lead");
+    // The role rows go to upstream's list data too, in drawn order with their sections.
+    expect(screen.getByTestId("top").element().textContent).toBe("helper:active,lead:active");
     await userEvent.click(screen.getByRole("button", { name: /Other threads/ }));
     await expect.element(screen.getByTestId("input")).toHaveTextContent("worker,done");
     localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);

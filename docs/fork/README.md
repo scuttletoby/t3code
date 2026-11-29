@@ -2000,8 +2000,11 @@ client settings file without it reads as off. Switch it in **Settings â†’ Fork â
 
 On the web, with it on:
 
-- The role threads come first, under the heading Assistant, then Orchestrator(s), drawn as ordinary
-  rows (their menu, settle and pin work as anywhere). A settled or snoozed role thread stays on top.
+- The role threads come first (after any unsent drafts), under the heading Assistant, then
+  Orchestrator(s), drawn as ordinary rows: their menu, settle, snooze and pin work as anywhere, and
+  so do the jump keys (numbered in the order drawn), shift-click ranges, the bulk-selection menu and
+  swipes. A settled or snoozed role thread stays on top, and its menu offers Un-settle or Wake.
+  Dragging a role row is not supported yet.
   An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
 - **Other threads (N)** folds every other thread the list would show open (pinned, active,
   working). Its heading counts them and, when any waits for you (an approval, a question, a
