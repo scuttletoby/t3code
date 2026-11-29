@@ -91,6 +91,8 @@ NOT_SCANNED = (
 NOT_READS = {
     ("vite.config.ts", ".gitleaks.toml"): "vp fmt's ignore list: Lint, which runs on every pull request, skips the file",
     (".github/secret_scanning.yml", ".gitleaks.toml"): "GitHub's secret scanning settings, read by GitHub, not a job",
+    ("apps/web/src/components/settings/fork/PlacementSettings.tsx", "fork-kit/placement-facts"):
+        "help text that points a person at the example facts commands; no code or test opens the folder",
 }
 
 
