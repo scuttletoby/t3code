@@ -1132,6 +1132,14 @@ readers are free, until it ends or the server restarts. Delegations go through t
 time, so with a stuck store queued callers wait about 5 s each in turn (the third one about 15 s)
 and are then refused.
 
+Programs on this machine read the same count from `agent-slots.json` beside the home's
+`server-runtime.json` (`apps/server/src/fork/agentSlotsCountFile.ts`): `{"version": 1, "pid",
+"writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
+20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
+machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
+fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
+of counting processes.
+
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is
 refused.
