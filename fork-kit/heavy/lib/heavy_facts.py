@@ -1035,7 +1035,10 @@ def read_machine(rule, where, carry, now):
             # an admitted job whose scope is not there (yet) owes its whole cost: it is never dropped
             demand = rd.read_piece_demand(host, 'v2', cg(heavy_box + '/' + scope)).get('demandMb')
             owners.update(dict.fromkeys(scope_pids(heavy_box + '/' + scope), len(pieces)))
-        pieces.append({'kind': ticket_kind(rule, t['kind']), 'demandMb': demand, 'declaredMb': t.get('mb')})
+        piece = {'kind': ticket_kind(rule, t['kind']), 'demandMb': demand, 'declaredMb': t.get('mb')}
+        if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
+            piece['scope'] = scope              # its caller's own job when it asks from inside it (own_job)
+        pieces.append(piece)
     if mine:
         # a plain heavy (no --kind: no ticket) and a kept scope are jobs too: every scope in this user's heavy slice
         # that no live ticket names is one of the rule's unknownKinds.job, as another user's are (other_users)
@@ -1051,7 +1054,7 @@ def read_machine(rule, where, carry, now):
             demand = scope_demand(host, f'{heavy_box}/{n}')
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
+                pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
                 running += 1
     own_jobs = running
     agents, agent_box = 0, None
@@ -1218,21 +1221,67 @@ def own(r, cwds):
     return any(under(c, r['prefixes']) for c in cwds if c)
 
 
-def facts_for(readings, group, cwds):
-    """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out)."""
+def heavy_scope_of(cgroup, slice_cg):
+    """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
+    One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
+    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
+    if not cgroup or not slice_cg:
+        return None
+    parent, _, leaf = cgroup.rpartition('/')
+    return leaf if parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope') else None
+
+
+def own_job(slice_name, uid=None):
+    """The scope of this user's heavy job the caller runs in (its cgroup is that scope itself: heavy_scope_of), else
+    None. slice_name: heavy's slice.
+    From /proc/self/cgroup only, as heavy tells a nested run (in_heavy_scope): $HEAVY_SCOPE is not trusted, since a
+    process that left the scope (`systemd-run --scope`) still has it. Unreadable, cgroup v1, a path that is not in
+    plain form, a cgroup below the scope or anywhere else: None."""
+    uid = os.getuid() if uid is None else uid
+    text, _err = _small_text(ROOT + '/proc/self/cgroup')
+    line = next((x[3:].strip() for x in (text or '').splitlines() if x.startswith('0::')), None)    # as heavy's
+    if line is None or rd.cgroup_path(line) != line:
+        return None
+    box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'[len(rd.CGROUP):]
+    scope = heavy_scope_of(line, box)
+    return scope if scope is not None and SCOPE_RE.match(scope) else None
+
+
+def own_piece(readings, group, job):
+    """The caller's own heavy job among the readings' pieces, for an ask of the job group (work it starts from
+    inside its scope is part of that job; a new agent never is), else None. Readings without scopes (an older kit's
+    cache) have none."""
+    if job is None or group != 'job' or not isinstance(readings['facts'].get('pieces'), list):
+        return None
+    return next((p for p in readings['facts']['pieces'] if isinstance(p, dict) and p.get('scope') == job), None)
+
+
+def facts_for(readings, group, cwds, job=None):
+    """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out, and its
+    own heavy job for a job-group ask: own_piece)."""
     res = [{'mb': r['mb'], 'useMb': r['useMb'] + r['owedMb']} for r in readings['reservations'] if not own(r, cwds)]
-    return dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
+    facts = dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
+    if own_piece(readings, group, job) is not None:
+        facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
+    return facts
 
 
-def answer(rule, readings, kind=None, need_mb=None, cwds=()):
-    """(exit code, the free/v1 object) for one caller."""
+def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
+    """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     kind = ask_kind(rule, kind) if kind else (rule['unknownKinds']['job'] if need_mb is None else None)
     group = rule['kinds'][kind]['group'] if kind else 'job'
     ask = {'kind': kind or rule['unknownKinds']['job']}
     if need_mb is not None:
         ask['declaredMb'] = need_mb
-    d = cr.decision(rule, facts_for(readings, group, cwds), ask, learned, carry.get(group), now_ms)
+    d = cr.decision(rule, facts_for(readings, group, cwds, job), ask, learned, carry.get(group), now_ms)
+    mine = own_piece(readings, group, job)
+    if mine is not None:
+        # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
+        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, learned, carry.get(group), now_ms)
+        held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
     basic = readings['tier'] not in ('full', 'machine')
     # with a kind the rule alone decides (its floor too: a declared size is already a floor of the cost); MB alone
     # asks only whether they fit the free budget at level ok
@@ -1244,7 +1293,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=()):
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
-        fits[k] = 0 if basic or busy_cpu and g == 'job' else cr.fill(rule, facts_for(readings, g, cwds),
+        fits[k] = 0 if basic or busy_cpu and g == 'job' else cr.fill(rule, facts_for(readings, g, cwds, job),
                                           [{'kind': k, 'count': rule['ceilings'][g]}], learned, carry.get(g),
                                           now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
@@ -1266,6 +1315,13 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=()):
                              'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
                             for r in readings['reservations']],
            'notes': list(readings['notes'])}
+    if mine is not None:
+        # always said when the piece was left out, so the object says why it reads more free memory (heldMb None: the
+        # rule could not read the machine, so nothing was counted toward the ask either)
+        out['ownJob'] = {'scope': job, 'heldMb': held_mb}
+        held = 'what it still holds is not known' if held_mb is None else \
+            f'it still holds {held_mb} MB, counted toward it'
+        out['notes'].insert(0, f'own heavy job {job}: not counted against this ask ({held})')
     if not free and roomy:
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
     elif not free:
@@ -1903,7 +1959,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
         code, out = answer(rule, readings, opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None,
-                           (os.getcwd(),))
+                           (os.getcwd(),), own_job(slice_name))
     except Exception as e:      # a reading this code did not expect: no answer, never "free"
         print(f'heavy: facts: {e.__class__.__name__}: {e}', file=sys.stderr)
         return EXIT_ERROR
@@ -1944,12 +2000,14 @@ def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False):
     return verdict, why, obj
 
 
-def question(kind, mb, own=()):
+def question(kind, mb, own=(), own_job=None):
     """The hold's key for one question: the same kind and MB is the same question for every caller that reads the
     same numbers. own: the reservations the caller works in (they do not hold it back, so it reads more free memory
-    than a caller outside them): a NOT OK read outside them does not hold it."""
+    than a caller outside them): a NOT OK read outside them does not hold it. own_job: the scope of the heavy job
+    it asks from inside (the answer's ownJob), for the same reason."""
     own = sorted({o for o in own if isinstance(o, str)})
-    return f'{kind or ""}:{"" if mb is None else mb}' + (f':own={",".join(own)}' if own else '')
+    return f'{kind or ""}:{"" if mb is None else mb}' + (f':own={",".join(own)}' if own else '') + \
+        (f':job={own_job}' if isinstance(own_job, str) and own_job else '')
 
 
 def read_at(d):
@@ -1969,7 +2027,10 @@ def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS):
     d_ok = isinstance(d, dict)
     own = [r.get('name') for r in (d.get('reservations') if d_ok and isinstance(d.get('reservations'), list) else ())
            if isinstance(r, dict) and r.get('own') is True]
-    verdict, held, note = hold(question(kind, mb, own), verdict, who=caller_id(), read_ms=read_at(d) if d_ok else None)
+    job = d.get('ownJob') if d_ok else None
+    job = job.get('scope') if isinstance(job, dict) else None
+    verdict, held, note = hold(question(kind, mb, own, job), verdict, who=caller_id(),
+                               read_ms=read_at(d) if d_ok else None)
     if note and d is not None and isinstance(d.get('notes'), list):     # another script's object may have none
         d['notes'].append(note)
     return verdict, held or why, d
