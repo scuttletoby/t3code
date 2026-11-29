@@ -173,7 +173,7 @@ jobs:
           python3 -I .github/scripts/fork-android.py verify-apk --badging "$RUNNER_TEMP/badging.txt" \
             --xmltree "$RUNNER_TEMP/manifest.txt" \
             --application-id "$FORK_ANDROID_APPLICATION_ID" --version-code "$FORK_ANDROID_VERSION_CODE" \
-            --version-name-suffix "$FORK_ANDROID_VERSION_NAME_SUFFIX" --label "$FORK_ANDROID_APP_NAME"
+            --version-name-suffix="$FORK_ANDROID_VERSION_NAME_SUFFIX" --label "$FORK_ANDROID_APP_NAME"
 
       - name: Keep the unsigned APK for signing
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -248,7 +248,7 @@ jobs:
             --keystore-base64-env FORK_ANDROID_KEYSTORE_BASE64 --pass-env FORK_ANDROID_KEYSTORE_PASSWORD \
             --alias t3-fork --expected-sha256 "$CERT_SHA256" \
             --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
-            --version-name-suffix "$VERSION_NAME_SUFFIX" --label "$APP_NAME"
+            --version-name-suffix="$VERSION_NAME_SUFFIX" --label "$APP_NAME"
           (cd "$RUNNER_TEMP/signed" && sha256sum "t3code-fork-$VERSION_CODE.apk" > "t3code-fork-$VERSION_CODE.apk.sha256")
           {
             echo "### Fork phone build $VERSION_CODE"
@@ -324,4 +324,4 @@ jobs:
             --keystore "$key" --pass-env CHECK_KEY_PASSWORD \
             --alias t3-fork --expected-sha256 "$expected" \
             --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
-            --version-name-suffix "$VERSION_NAME_SUFFIX" --label "$APP_NAME"
+            --version-name-suffix="$VERSION_NAME_SUFFIX" --label "$APP_NAME"

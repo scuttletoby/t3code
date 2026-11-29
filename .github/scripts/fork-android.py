@@ -104,7 +104,8 @@ def updates_off(metas, where):
     enabled = [v for n, v in updates if n == UPDATES_PREFIX + "ENABLED"]
     if enabled != ["false"]:
         raise Refused(f"{where}: {UPDATES_PREFIX}ENABLED is {enabled or 'not set'}, not exactly ['false'] "
-                      "(set T3CODE_MOBILE_UPDATES_ENABLED=0 for prebuild)")
+                      f"({len(metas)} meta-data, {len(updates)} updates entries read; "
+                      "set T3CODE_MOBILE_UPDATES_ENABLED=0 for prebuild)")
     return len(updates)
 
 

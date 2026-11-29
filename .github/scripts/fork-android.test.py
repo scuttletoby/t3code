@@ -243,6 +243,23 @@ class VerifyApk(unittest.TestCase):
         with self.assertRaisesRegex(fa.Refused, "no package line"):
             self.check("ERROR: dump failed\n")
 
+    def test_the_cli_takes_a_suffix_that_starts_with_a_dash_as_the_workflow_passes_it(self):
+        # argparse reads `--version-name-suffix -fork.x` as a missing value: the workflow uses `=`.
+        root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root))
+        (root / "badging.txt").write_text(badging())
+        (root / "manifest.txt").write_text(UPDATES_OFF)
+        base = [sys.executable, "-I", str(SCRIPT), "verify-apk", "--badging", str(root / "badging.txt"),
+                "--xmltree", str(root / "manifest.txt"), "--application-id", fa.APPLICATION_ID,
+                "--version-code", "475710", "--label", fa.APP_NAME]
+        r = subprocess.run(base + [f"--version-name-suffix={SUFFIX}"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("2 updates entries, updates off", r.stdout)
+        (root / "manifest.txt").write_text(xmltree(("expo.modules.updates.ENABLED", "true")))
+        r = subprocess.run(base + [f"--version-name-suffix={SUFFIX}"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("::error::fork-android: the APK's AndroidManifest.xml: expo.modules.updates.ENABLED", r.stderr)
+
 
 class VerifyCerts(unittest.TestCase):
     def test_one_signer_v2_and_the_pinned_cert_pass_in_any_digest_spelling(self):
@@ -482,11 +499,11 @@ class WorkflowShape(unittest.TestCase):
         build = next(s for s in self.jobs["build"]["steps"] if s.get("name") == "Check the APK")["run"]
         self.assertIn('dump xmltree --file AndroidManifest.xml "$apk" > "$RUNNER_TEMP/manifest.txt"', build)
         self.assertIn('--xmltree "$RUNNER_TEMP/manifest.txt"', build)
-        self.assertIn('--version-name-suffix "$FORK_ANDROID_VERSION_NAME_SUFFIX"', build)
+        self.assertIn('--version-name-suffix="$FORK_ANDROID_VERSION_NAME_SUFFIX"', build)
         for name in ("sign", "sign_check"):
             step = next(s for s in self.jobs[name]["steps"] if "fork-android.py sign " in s.get("run", ""))
             self.assertEqual(step["env"]["VERSION_NAME_SUFFIX"], "${{ needs.plan.outputs.version_name_suffix }}")
-            self.assertIn('--version-name-suffix "$VERSION_NAME_SUFFIX"', step["run"], name)
+            self.assertIn('--version-name-suffix="$VERSION_NAME_SUFFIX"', step["run"], name)
 
     def test_the_init_script_sets_the_fork_id_code_and_suffix_and_builds_release_unsigned(self):
         text = INIT.read_text()
