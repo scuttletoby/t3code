@@ -1,0 +1,58 @@
+name: issue-labels
+description: >-
+  Keeps a repository's issue labels in line with GitHub's own links and with agent claims, using the fork kit's label
+  tool (fork-kit/labels): `status` puts size:big on an issue with sub-issues and status:blocked on one an open issue
+  blocks, `stale` takes off agent claims older than `hours` that no open pull request mentions, `sync` creates and
+  fixes the labels from the config. A dry run unless `apply` is true. GitHub only; needs gh and python3. Usage:
+  README.md next to this file.
+inputs:
+  command:
+    description: status, stale or sync.
+    required: true
+  apply:
+    description: true writes; anything else is a dry run that only prints.
+    required: false
+    default: "false"
+  config:
+    description: The project's issues config (its `labels` section), a path in the checkout.
+    required: false
+    default: .t3code/issues.json
+  repo:
+    description: The repository, owner/name.
+    required: false
+    default: ${{ github.repository }}
+  hours:
+    description: stale only, the age of a claim that is taken off when no open pull request mentions its issue.
+    required: false
+    default: "24"
+  token:
+    description: A token that can read the repository's issues (and, with apply, write their labels and comments).
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    # Only code from the caller's pinned release commit runs (this folder and fork-kit/labels in it); the checkout
+    # gives only the config's data.
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        COMMAND: ${{ inputs.command }}
+        APPLY: ${{ inputs.apply }}
+        CONFIG: ${{ inputs.config }}
+        REPO: ${{ inputs.repo }}
+        HOURS: ${{ inputs.hours }}
+      run: |
+        set -o pipefail
+        case "$COMMAND" in
+          status|sync) args=("$COMMAND" --repo "$REPO") ;;
+          stale) args=(stale --repo "$REPO" --hours "$HOURS") ;;
+          *) echo "::error::issue-labels: command ${COMMAND@Q} is not status, stale or sync"; exit 1 ;;
+        esac
+        [[ "$APPLY" == true ]] && args+=(--apply)
+        tool="$GITHUB_ACTION_PATH/../../../fork-kit/labels/labels.py"
+        { echo "### issue-labels: $COMMAND"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        status=0
+        python3 -I "$tool" --config "$CONFIG" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+        echo '```' >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"
