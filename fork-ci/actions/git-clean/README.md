@@ -83,7 +83,8 @@ No outputs. A refusal fails the step, so the checkout and every later step do no
 - `<path>/.git/shallow` other than the one a `fetch-depth: 1` checkout writes (exactly the commit of `HEAD`): a deeper
   shallow fetch (`fetch-depth: 2` or more) is refused too. Check out with `fetch-depth: 0` or `1`.
 - A key in `.git/config` or `.git/config.worktree` that `actions/checkout` (v4 to v7) and `git init` do not write, or
-  one of those keys with another kind of value. Allowed: the core settings of `git init`, sparse checkout, the object
+  one of those keys with another kind of value. Allowed: the core settings of `git init`, sparse checkout (with the
+  `index.sparse` boolean that `git sparse-checkout disable` writes on git 2.43), the object
   format, `gc.auto 0`, `remote.origin` url/fetch/partial clone, `branch.*.remote`/`merge`, the token header, the LFS
   filter exactly as `git lfs install` writes it, submodule url (`https://` or `git@host:`, as for origin)/active,
   `user.name`/`user.email`. The include
