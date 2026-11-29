@@ -137,12 +137,18 @@ Each step is done by another agent than the author.
    or dropped with a reason under "Left", and becomes an issue (with the project's labels) only as a real bug outside
    the pull request's scope. Blockers and majors are not minors: they are fixed before merge or the pull request is
    stuck. A project that sets `issue` does what `MINORS['issue']` says instead.
-9. **Ready:** the project's ready command (the queue config's `ready_command`) arms the head every lens read. A push
-   after it leaves auto-merge on: the queue only quotes `push_command` in its comments, and nothing turns auto-merge
-   off on a push. Only the required `head_check` keeps the new, unread head from merging; it needs the lenses again
-   (or an override). Merging the base in to resolve a conflict makes a new head too. A project that wants a push to
-   disarm makes its push command turn auto-merge off. A pull request that is only behind its base is left to the
-   queue, which updates it.
+9. **Ready:** the project's ready command (the queue config's `ready_command`) moves the head every lens read to
+   merge. Where it arms auto-merge (`gh pr merge --auto`), a push after it leaves auto-merge on: the queue only quotes
+   `push_command` in its comments, and nothing turns auto-merge off on a push. Only the required `head_check` keeps
+   the new, unread head from merging; it needs the lenses again (or an override). Where the gate's check is not
+   required (no gate caller, or a ruleset without it), nothing holds the head at merge time, so the ready command must
+   not arm auto-merge: an armed auto-merge merges once CI is green and never judges the head. The ready command is then
+   `review_kit.py merge` (README.md, "Merge"), which judges the head with the gate's rules at the base tip and merges
+   it, pinned to that head, only on a pass; a hold turns auto-merge off if anyone armed it. Another agent than the
+   author runs it from an up-to-date checkout of the base branch, never from the pull request's worktree: it reads its
+   settings and rules at the base tip and holds when its own code differs from the base tip's. Merging the base in to
+   resolve a conflict makes a new head too. A project that wants a push to disarm makes its push command turn
+   auto-merge off. A pull request that is only behind its base is left to the queue, which updates it.
 
 ## 4. Lenses
 
