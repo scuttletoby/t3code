@@ -82,6 +82,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "accountOrder",
+    default: [],
+    off: true,
+    reason:
+      "A delegated task stays on its account when that account is spent; none moves by order.",
+    decidedIn: "#881",
+  },
+  {
+    scope: "server",
     key: "waitFor",
     default: { enabled: false },
     fields: true,
@@ -248,6 +257,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#925",
   },
   {
+    scope: "server",
+    key: "lanes",
+    default: { enabled: false },
+    fields: true,
+    off: true,
+    reason: "No lane can be switched on; the project's orchestrator works alone, as today.",
+    decidedIn: "#1156",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,
@@ -302,6 +320,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "A project without its own needs uses the server's.",
     decidedIn: "#134",
+  },
+  {
+    scope: "projectOverride",
+    key: "accountOrder",
+    default: undefined,
+    off: true,
+    reason: "A project without its own account order uses the server's.",
+    decidedIn: "#881",
   },
   {
     scope: "client",
