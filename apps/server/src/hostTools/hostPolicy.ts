@@ -32,12 +32,18 @@ export interface HostReadContext {
   readonly ownProfiles?: ReadonlyArray<HostPathKeys>;
   /**
    * Every account's home the platform lists (getpwall on Linux and macOS, the ProfileList on Windows), resolved. Each
-   * one that is not the person's own is another user's profile, on top of the folders found by name.
+   * one that is not the person's own is another user's profile, on top of the folders found by name. A home in a system
+   * folder is a service account's, not a person's, and is skipped (Linux and macOS, see `isServiceHome`).
    */
   readonly accountHomes?: ReadonlyArray<HostPathKeys>;
+  /**
+   * WSL: the folder Windows drives are mounted in (`wsl.conf` `[automount] root`), resolved. `/mnt` always counts too,
+   * so only a different root needs passing (`/` makes `/c/...` drive C).
+   */
+  readonly wslDriveRoot?: HostPathKeys;
 }
 
-export type HostAskArea = "profile-config" | "other-user" | "unclear-name";
+export type HostAskArea = "profile-config" | "other-user" | "unclear-name" | "short-name";
 
 export type HostReadDecision =
   | { readonly ok: true }
@@ -63,6 +69,8 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   // Secret files by name.
   ".env",
   ".env.*",
+  ".envrc",
+  ".dev.vars",
   "*.pem",
   "*.key",
   "*.p12",
@@ -72,6 +80,12 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   "*.keytab",
   "*.keychain",
   "*.keychain-db",
+  "*.p8",
+  "*.ovpn",
+  "*.tfstate",
+  "*.tfstate.*",
+  "*.tfvars",
+  "*.tfvars.json",
   "*.ppk",
   "*.kdbx",
   "*.kdb",
@@ -79,6 +93,7 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   "id_dsa*",
   "id_ecdsa*",
   "id_ed25519*",
+  ".htpasswd",
   ".netrc",
   "_netrc",
   ".pgpass",
@@ -118,7 +133,9 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   ".bitcoin/wallets",
   "Bitcoin/wallets",
   ".config/solana/id.json",
-  "Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn",
+  // Chromium-family extension storage, every extension: wallets (MetaMask, Phantom) and password managers
+  // (Bitwarden, 1Password) keep their vaults there, under ids that differ per browser store.
+  "Local Extension Settings",
   // Key, credential and token folders and files of CLIs, package managers and agents.
   ".ssh",
   ".gnupg",
@@ -174,6 +191,10 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   "key4.db",
   "cookies.sqlite",
   "signons.sqlite",
+  // Firefox session cookies, and Chromium and Electron page storage (Discord and Slack tokens).
+  "sessionstore.jsonlz4",
+  "sessionstore-backups",
+  "Local Storage/leveldb",
   // OS keychains and credential managers.
   "Library/Keychains",
   "Library/Cookies",
@@ -183,8 +204,10 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   "Microsoft/Vault",
   ".local/share/keyrings",
   ".local/share/kwalletd",
-  // System secrets (the OS denies them already; refused here too). macOS keys are matched in both their /etc and
-  // /private/etc forms (the path layer gives the /private form), so one row covers both.
+  // System secrets (the OS denies them already; refused here too). A leading `/` matches at every volume root
+  // (`volumeRoots`: a second disk, a mounted volume, WSL drives, `Windows.old`). macOS keys are matched in both their
+  // /etc and /private/etc forms (the path layer gives the /private form), so one row covers both. The Windows hive and
+  // setup rows match at any depth: a copy of a Windows tree anywhere (`D:/Backup/Windows/...`) holds the same hashes.
   "/etc/shadow",
   "/etc/shadow-",
   "/etc/gshadow",
@@ -198,17 +221,17 @@ export const BUILT_IN_SECRET_PATTERNS: ReadonlyArray<string> = [
   "/private/var/db/dslocal/nodes/Default/users",
   "/private/var/db/SystemKey",
   "/ProgramData/ssh/ssh_host_*",
-  "/Windows/Panther",
-  "/Windows/System32/config/SAM",
-  "/Windows/System32/config/SAM.*",
-  "/Windows/System32/config/SECURITY",
-  "/Windows/System32/config/SECURITY.*",
-  "/Windows/System32/config/SYSTEM",
-  "/Windows/System32/config/SYSTEM.*",
-  "/Windows/System32/config/RegBack",
-  "/Windows/repair/SAM",
-  "/Windows/repair/SECURITY",
-  "/Windows/repair/SYSTEM",
+  "Windows/Panther",
+  "Windows/System32/config/SAM",
+  "Windows/System32/config/SAM.*",
+  "Windows/System32/config/SECURITY",
+  "Windows/System32/config/SECURITY.*",
+  "Windows/System32/config/SYSTEM",
+  "Windows/System32/config/SYSTEM.*",
+  "Windows/System32/config/RegBack",
+  "Windows/repair/SAM",
+  "Windows/repair/SECURITY",
+  "Windows/repair/SYSTEM",
 ];
 
 type Anchor = "root" | "home" | "any";
@@ -370,15 +393,29 @@ const startsWith = (names: ReadonlyArray<string>, head: ReadonlyArray<string>) =
   head.length <= names.length && head.every((h, i) => names[i] === h);
 
 // SQLite and editor companions of a file hold the same data while it is open or after a save (`Cookies-journal`,
-// `cookies.sqlite-wal`, `key4.db.bak`), so a name also counts with one or more of these endings taken off.
-const SIDECAR = /(?:-wal|-shm|-journal|-backup|\.bak|\.backup|\.old|\.orig|\.tmp|\.save|\.swp|~)$/;
-/** A name and its forms without companion endings, each as code points. */
+// `cookies.sqlite-wal`, `key4.db.bak`, Emacs `id_rsa.~1~`), so a name also counts with one or more of these endings
+// taken off.
+const SIDECAR =
+  /(?:-wal|-shm|-journal|-backup|\.bak|\.backup|\.old|\.orig|\.tmp|\.save|\.sw[nop]|\.~\d+~|~)$/;
+/**
+ * A name and its forms without companion endings, each as code points. Also Emacs autosave `#name#`, and Vim's swap
+ * `.name.swp` of a name without a leading dot (`.id_ed25519.swp` is `id_ed25519`'s).
+ */
 function nameForms(name: string): ReadonlyArray<ReadonlyArray<string>> {
   const forms = [[...name]];
+  const add = (form: string) => {
+    if (form !== "") forms.push([...form]);
+  };
   let rest = name;
+  if (rest.length > 2 && rest.startsWith("#") && rest.endsWith("#")) {
+    rest = rest.slice(1, -1);
+    add(rest);
+  }
   for (let i = 0; i < 4 && SIDECAR.test(rest); i++) {
+    const swap = /\.sw[nop]$/.test(rest);
     rest = rest.replace(SIDECAR, "");
-    if (rest !== "") forms.push([...rest]);
+    add(rest);
+    if (swap && rest.startsWith(".")) add(rest.slice(1));
   }
   return forms;
 }
@@ -472,25 +509,62 @@ function compilePatterns(extra: unknown): Compiled {
 }
 
 const isDrive = (name: string | undefined) => name !== undefined && /^[a-z]$/.test(name);
-/** Linux (WSL): `/mnt/<drive>/...` is a Windows volume; its names after the drive, or `null`. */
-const wslVolume = (platform: HostPlatform, names: ReadonlyArray<string>) =>
-  platform === "linux" && names[0] === "mnt" && isDrive(names[1]) ? names.slice(2) : null;
+
+/** The OS whose layout a volume has; `any` when it cannot be told (a mounted disk), so every OS's rules apply. */
+type VolumeStyle = HostPlatform | "any";
+interface VolumeRoot {
+  /** How many of the key's names come before the volume's root. */
+  readonly at: number;
+  readonly style: VolumeStyle;
+}
+const ANY_STYLE: ReadonlyArray<HostPlatform> = ["win32", "darwin", "linux"];
+const stylesOf = (style: VolumeStyle) => (style === "any" ? ANY_STYLE : [style]);
+const WINDOWS_COPY = /^(?:windows\.old(?:\.\d+)?|\$windows\.~bt|\$windows\.~ws)$/;
 
 /**
- * The forms of a key that secret patterns are matched against. macOS: `/etc`, `/var` and `/tmp` are `/private/etc`,
- * `/private/var` and `/private/tmp` (the path layer gives the `/private` form; a pattern may name either). WSL:
- * `/mnt/<drive>/...` is also matched as the root of a Windows volume.
+ * Every volume root a path is on: its own, Linux `/media/[<user>/]<x>`, `/run/media/[<user>/]<x>`, `/mnt/<x>[/<y>]`
+ * (WSL `/mnt/<drive>` and `<wslDriveRoot>/<drive>` are Windows), macOS `/Volumes/<x>`, and a Windows copy right under
+ * one (`Windows.old`, `$WINDOWS.~BT`, `$WINDOWS.~WS`). A mounted volume's OS is unknown (`any`): every OS's secrets and
+ * profile folders apply there, so an unknown layout asks or refuses, never reads ok. Each candidate only over-matches.
  */
-function keyForms(platform: HostPlatform, names: ReadonlyArray<string>) {
-  const forms = [names];
-  const top = /^(etc|var|tmp)$/;
-  if (platform === "darwin" && names[0] === "private" && top.test(names[1] ?? "")) {
-    forms.push(names.slice(1));
-  } else if (platform === "darwin" && top.test(names[0] ?? "")) {
-    forms.push(["private", ...names]);
+function volumeRoots(names: ReadonlyArray<string>, context: HostReadContext): VolumeRoot[] {
+  const { platform } = context;
+  const roots: VolumeRoot[] = [{ at: 0, style: platform }];
+  const add = (at: number, style: VolumeStyle) => {
+    if (at <= names.length) roots.push({ at, style });
+  };
+  const [top, second] = names;
+  if (platform === "linux") {
+    if (top === "media") [2, 3].forEach((at) => add(at, "any"));
+    if (top === "run" && second === "media") [3, 4].forEach((at) => add(at, "any"));
+    if (top === "mnt" && isDrive(second)) add(2, "win32");
+    else if (top === "mnt") [2, 3].forEach((at) => add(at, "any"));
+    if (context.wslDriveRoot !== undefined) {
+      const wsl = splitKey(context.wslDriveRoot.secretKey).names;
+      if (startsWith(names, wsl) && isDrive(names[wsl.length])) add(wsl.length + 1, "win32");
+    }
   }
-  const wsl = wslVolume(platform, names);
-  if (wsl !== null) forms.push(wsl);
+  if (platform === "darwin" && top === "volumes") add(2, "any");
+  // Copies right under the roots found so far, not under another copy (a bounded number of roots).
+  const found = roots.length;
+  for (let i = 0; i < found; i++) {
+    const { at } = roots[i]!;
+    if (WINDOWS_COPY.test(names[at] ?? "")) add(at + 1, "win32");
+  }
+  return roots;
+}
+
+const PRIVATE_TOP = /^(etc|var|tmp)$/;
+/**
+ * The forms of one volume's names that root-anchored secret patterns are matched against: the names, and the other
+ * macOS form (`/etc`, `/var` and `/tmp` are `/private/etc`, `/private/var` and `/private/tmp`; the path layer gives
+ * the `/private` form and a pattern may name either). On a volume of unknown OS the macOS forms count too.
+ */
+function rootForms(names: ReadonlyArray<string>, style: VolumeStyle) {
+  const forms = [names];
+  if (style !== "darwin" && style !== "any") return forms;
+  if (names[0] === "private" && PRIVATE_TOP.test(names[1] ?? "")) forms.push(names.slice(1));
+  else if (PRIVATE_TOP.test(names[0] ?? "")) forms.push(["private", ...names]);
   return forms;
 }
 
@@ -509,10 +583,16 @@ function secretMatch(
   const { root, names } = secretNames(path.secretKey, context.platform);
   const homeSplit = splitKey(context.home.secretKey);
   const homeNames = homeSplit.root === root ? homeSplit.names : null;
-  for (const form of keyForms(context.platform, names)) {
-    const forms = form.map(nameForms);
-    const hit = patterns.find((p) => matches(p, form, forms, homeNames));
-    if (hit !== undefined) return hit.source;
+  // The whole key against every pattern (a `~/` one only here), then each volume's forms against the patterns.
+  const whole = patterns.find((p) => matches(p, names, names.map(nameForms), homeNames));
+  if (whole !== undefined) return whole.source;
+  for (const { at, style } of volumeRoots(names, context)) {
+    const volumeForms = rootForms(names.slice(at), style);
+    for (const form of at === 0 ? volumeForms.slice(1) : volumeForms) {
+      const forms = form.map(nameForms);
+      const hit = patterns.find((p) => matches(p, form, forms, null));
+      if (hit !== undefined) return hit.source;
+    }
   }
   return null;
 }
@@ -527,21 +607,37 @@ export function matchesSecretPattern(
   context: HostReadContext,
 ): boolean {
   const compiled = compileSecretPattern(source);
-  if ("reason" in compiled || keysProblem(path, context.platform) !== null) return true;
+  if ("reason" in compiled || contextProblem(context) !== null) return true;
+  if (keysProblem(path, context.platform) !== null) return true;
   return secretMatch(path, [compiled], context) !== null;
 }
 
-/** Why the context cannot be used, or `null` (fail closed: an empty home would make every path the person's own). */
+/**
+ * Why the context cannot be used, or `null` (fail closed: an empty home would make every path the person's own). Every
+ * folder in it is checked, a missing home or a hole or `undefined` in a list included (never a TypeError later).
+ */
 function contextProblem(context: HostReadContext): string | null {
   if (typeof context !== "object" || context === null) return "there is no context";
   const { platform } = context;
   if (platform !== "win32" && platform !== "darwin" && platform !== "linux") {
     return "the platform is unknown";
   }
-  const lists: unknown[] = [[context.home], context.ownProfiles ?? [], context.accountHomes ?? []];
+  const { home, ownProfiles = [], accountHomes = [], wslDriveRoot } = context;
+  const lists: unknown[] = [
+    [home],
+    ownProfiles,
+    accountHomes,
+    wslDriveRoot === undefined ? [] : [wslDriveRoot],
+  ];
   if (!lists.every((list) => Array.isArray(list))) return "a profile list is not a list";
-  const bad = (lists as unknown[][]).flat().find((k) => keysProblem(k, platform) !== null);
-  return bad === undefined ? null : "a profile folder's keys are not from resolveHostPath";
+  for (const list of lists as unknown[][]) {
+    for (let i = 0; i < list.length; i++) {
+      if (keysProblem(list[i], platform) !== null) {
+        return "a profile folder's keys are not from resolveHostPath";
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -610,14 +706,18 @@ const SINGLE_PROFILES: Record<HostPlatform, ReadonlyArray<ReadonlyArray<string>>
   linux: [["root"]],
 };
 
-/** Whether the `compareKey` name is one of the shared profile folders (exact; ASCII case where the volume ignores it). */
-function isShared(name: string | undefined, platform: HostPlatform, windowsVolume: boolean) {
+/**
+ * Whether the `compareKey` name is one of the shared profile folders of the volume's OS (any OS's on a volume of
+ * unknown OS); exact, in ASCII case where the volume ignores it.
+ */
+function isShared(name: string | undefined, platform: HostPlatform, style: VolumeStyle) {
   if (name === undefined) return false;
-  const style: HostPlatform = windowsVolume ? "win32" : platform;
-  return SHARED_PROFILES[style].some((s) =>
-    style === "linux"
-      ? name === s
-      : [s, s.toLowerCase(), s.toUpperCase(), foldName(s, platform)].includes(name),
+  return stylesOf(style).some((os) =>
+    SHARED_PROFILES[os].some((s) =>
+      os === "linux"
+        ? name === s
+        : [s, s.toLowerCase(), s.toUpperCase(), foldName(s, platform)].includes(name),
+    ),
   );
 }
 
@@ -634,36 +734,56 @@ function otherProfileDepths(
 ): number[] {
   const { platform } = context;
   const depths: number[] = [];
-  const parent = (head: ReadonlyArray<string>, offset: number, windowsVolume: boolean) => {
+  const parent = (head: ReadonlyArray<string>, offset: number, style: VolumeStyle) => {
     const at = offset + head.length;
     if (sNames.length > at && startsWith(sNames.slice(offset), head)) {
-      if (!isShared(cNames[at], platform, windowsVolume)) depths.push(at + 1);
+      if (!isShared(cNames[at], platform, style)) depths.push(at + 1);
     }
   };
   const single = (head: ReadonlyArray<string>, offset: number) => {
     if (startsWith(sNames.slice(offset), head)) depths.push(offset + head.length);
   };
-  for (const head of PROFILE_PARENTS[platform]) parent(head, 0, platform === "win32");
-  for (const head of SINGLE_PROFILES[platform]) single(head, 0);
-  if (wslVolume(platform, sNames) !== null) {
-    for (const head of PROFILE_PARENTS.win32) parent(head, 2, true);
-    for (const head of SINGLE_PROFILES.win32) single(head, 2);
+  // The profile folders of each volume the path is on, by that volume's OS (every OS's when it is unknown).
+  for (const { at, style } of volumeRoots(sNames, context)) {
+    for (const os of stylesOf(style)) {
+      for (const head of PROFILE_PARENTS[os]) parent(head, at, style);
+      for (const head of SINGLE_PROFILES[os]) single(head, at);
+    }
   }
   // The home's own parent folder holds the other profiles too (`D:/Profiles/<x>`, `/export/home/<x>`), unless the
   // home sits right at a volume root.
   const home = splitKey(context.home.secretKey);
   if (home.root === root && home.names.length >= 2) {
-    parent(home.names.slice(0, -1), 0, platform === "win32");
+    parent(home.names.slice(0, -1), 0, platform);
   }
-  // Listed account homes, except one that holds a profile of the person's own (an account whose home is `/` or
-  // `/home`; matched on `compareKey`, exact).
+  // Listed account homes, except a service account's and one that holds a profile of the person's own (an account
+  // whose home is `/` or `/home`; matched on `compareKey`, exact).
   for (const account of context.accountHomes ?? []) {
     const a = splitKey(account.secretKey);
     if (a.root !== root || a.names.length === 0) continue;
+    if (platform !== "win32" && isServiceHome(a.names)) continue;
     if (own.some((o) => isUnder(o.compareKey, account.compareKey))) continue;
     single(a.names, 0);
   }
   return depths;
+}
+
+const SYSTEM_TOPS = new Set(
+  "usr bin sbin lib lib32 lib64 libx32 etc dev proc sys run boot nonexistent library system".split(
+    " ",
+  ),
+);
+/**
+ * Linux and macOS: whether a listed account home (folded names) is a service account's, not a person's: one in a
+ * system folder (`/usr/sbin`, `/bin`, `/var/www`, `/var/spool/lpd`, `/var/empty`, `/nonexistent`, `/dev/null`,
+ * `/Library/...`), so reading `/usr/sbin/sshd` does not ask. `/var/home/<x>` (Fedora Atomic homes) and root's
+ * `/var/root` stay accounts; any other home (`/srv/x`, `/opt/x`) does too.
+ */
+function isServiceHome(names: ReadonlyArray<string>): boolean {
+  const [top, second, third] = names;
+  if (top === "var") return second !== "home" && second !== "root";
+  if (top === "private") return !(second === "var" && (third === "root" || third === "home"));
+  return SYSTEM_TOPS.has(top ?? "");
 }
 
 // Names directly in a profile that hold its config and app data (besides every dot name). Windows: the profile's
@@ -681,7 +801,6 @@ const PROFILE_CONFIG: Record<HostPlatform, (name: string) => boolean> = {
  * a separator, or emptied a name) is unclear and needs the ask.
  */
 function askArea(path: HostPathKeys, context: HostReadContext): HostAskArea | null {
-  const { platform } = context;
   const s = splitKey(path.secretKey);
   const c = splitKey(path.compareKey);
   const clean =
@@ -702,8 +821,26 @@ function askArea(path: HostPathKeys, context: HostReadContext): HostAskArea | nu
   if (mine === null) return null;
   const first = s.names[mine];
   if (first === undefined) return null;
-  const style = wslVolume(platform, s.names) !== null ? "win32" : platform;
-  return first.startsWith(".") || PROFILE_CONFIG[style](first) ? "profile-config" : null;
+  // The config names of the OS of the volume the own profile is on (the deepest root above it).
+  const volume = volumeRoots(s.names, context)
+    .filter((r) => r.at <= mine)
+    .reduce((deepest, r) => (r.at > deepest.at ? r : deepest));
+  const config = stylesOf(volume.style).some((os) => PROFILE_CONFIG[os](first));
+  return first.startsWith(".") || config ? "profile-config" : null;
+}
+
+/**
+ * On a Windows drive (Windows, WSL): how many names reach the last one with a short (8.3) form (`AWS~1`, any `~` and a
+ * digit), or 0. Windows resolves a short name on lookup, so `AWS~1/CREDEN~1` may be `.aws/credentials`; the path layer
+ * expands short names on Windows only. Matched on `secretKey` (`～１` folds to `~1`).
+ */
+function shortNameDepth(path: HostPathKeys, context: HostReadContext): number {
+  const { names } = splitKey(path.secretKey);
+  const windows = volumeRoots(names, context).filter((r) => r.style === "win32");
+  if (windows.length === 0) return 0;
+  const from = Math.min(...windows.map((r) => r.at));
+  for (let i = names.length - 1; i >= from; i--) if (/~\d/.test(names[i]!)) return i + 1;
+  return 0;
 }
 
 const AREA_TEXT: Record<HostAskArea, string> = {
@@ -711,6 +848,8 @@ const AREA_TEXT: Record<HostAskArea, string> = {
   "other-user": "another user's profile",
   "unclear-name":
     "a path with a name that does not compare cleanly (an invisible, look-alike or separator-like character)",
+  "short-name":
+    "a path with a Windows short name (an 8.3 form such as AWS~1, which can stand for a secret's long name)",
 };
 
 const policyRefusal = (reason: string): HostReadDecision => ({
@@ -728,6 +867,15 @@ export function decide(
   policy: HostReadPolicy,
   context: HostReadContext,
 ): HostReadDecision {
+  // Reads only: a write, delete or unknown op from a caller written before stage 3 is refused, never read as a read.
+  const op: unknown = request?.op;
+  if (op !== "read" && op !== "list") {
+    return {
+      ok: false,
+      kind: "policy",
+      reason: `Host tools decide only reads and listings here, not ${JSON.stringify(op) ?? String(op)}.`,
+    };
+  }
   const contextIssue = contextProblem(context);
   if (contextIssue !== null) return policyRefusal(contextIssue);
   const policyIssue = hostReadPolicyProblem(policy, context.platform);
@@ -742,7 +890,7 @@ export function decide(
   }
   const compiled = compilePatterns(policy.extraSecretPatterns);
   if (!compiled.ok) return policyRefusal(compiled.reason);
-  const what = request.op === "list" ? "list" : "read";
+  const what = op === "list" ? "list" : "read";
   const pattern = secretMatch(request.path, compiled.patterns, context);
   if (pattern !== null) {
     return {
@@ -750,6 +898,21 @@ export function decide(
       kind: "secret",
       pattern,
       reason: `Host tools never ${what} secrets: this path matches the secret pattern ${JSON.stringify(pattern)}, and no answer can open it.`,
+    };
+  }
+  // A short name asks before any other area, and only a grant that names the short-name folders itself opens it (the
+  // reach map and a grant above them were given for long names).
+  const short = shortNameDepth(request.path, context);
+  if (short > 0) {
+    const named = policy.granted.some(
+      (root) => isUnder(request.path.compareKey, root) && splitKey(root).names.length >= short,
+    );
+    if (named) return { ok: true };
+    return {
+      ok: false,
+      kind: "ask",
+      area: "short-name",
+      reason: `This path is ${AREA_TEXT["short-name"]}; host tools ${what} it only after the owner allows this path itself through the ask.`,
     };
   }
   const area = askArea(request.path, context);

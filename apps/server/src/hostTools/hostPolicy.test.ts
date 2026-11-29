@@ -38,6 +38,15 @@ const read = (platform: HostPlatform, secretKey: string, policy: HostReadPolicy 
 const FIXTURES: Record<string, ReadonlyArray<readonly [HostPlatform, string]>> = {
   ".env": [["linux", "/home/me/code/app/.env"]],
   ".env.*": [["linux", "/home/me/code/app/.env.local"]],
+  ".envrc": [["linux", "/home/me/code/app/.envrc"]],
+  ".dev.vars": [["linux", "/home/me/code/worker/.dev.vars"]],
+  "*.p8": [["darwin", "/users/me/downloads/authkey_abc123.p8"]],
+  "*.ovpn": [["win32", "c:/users/me/documents/office.ovpn"]],
+  "*.tfstate": [["linux", "/home/me/code/infra/terraform.tfstate"]],
+  "*.tfstate.*": [["linux", "/home/me/code/infra/terraform.tfstate.1700000000.backup"]],
+  "*.tfvars": [["linux", "/home/me/code/infra/prod.tfvars"]],
+  "*.tfvars.json": [["linux", "/home/me/code/infra/prod.auto.tfvars.json"]],
+  ".htpasswd": [["linux", "/srv/www/site/.htpasswd"]],
   "*.pem": [
     ["linux", "/home/me/documents/cert.pem"],
     ["win32", "c:/users/me/desktop/server.pem"],
@@ -107,10 +116,14 @@ const FIXTURES: Record<string, ReadonlyArray<readonly [HostPlatform, string]>> =
   ".bitcoin/wallets": [["linux", "/home/me/.bitcoin/wallets/main/db.log"]],
   "Bitcoin/wallets": [["win32", "c:/users/me/appdata/roaming/bitcoin/wallets/main/db.log"]],
   ".config/solana/id.json": [["linux", "/home/me/.config/solana/id.json"]],
-  "Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn": [
+  "Local Extension Settings": [
     [
       "win32",
       "c:/users/me/appdata/local/google/chrome/user data/default/local extension settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log",
+    ],
+    [
+      "linux",
+      "/home/me/.config/brave/default/local extension settings/bfnaelmomeimhlpmgjnjophhpkkoljpa",
     ],
   ],
   "wallet.dat": [["win32", "c:/users/me/appdata/roaming/bitcoin/wallet.dat"]],
@@ -192,6 +205,20 @@ const FIXTURES: Record<string, ReadonlyArray<readonly [HostPlatform, string]>> =
   "key4.db": [["darwin", "/users/me/library/application support/firefox/profiles/abc/key4.db"]],
   "cookies.sqlite": [["linux", "/home/me/.mozilla/firefox/abc.default/cookies.sqlite"]],
   "signons.sqlite": [["linux", "/home/me/.mozilla/firefox/abc.default/signons.sqlite"]],
+  "sessionstore.jsonlz4": [["linux", "/home/me/.mozilla/firefox/abc.default/sessionstore.jsonlz4"]],
+  "sessionstore-backups": [
+    [
+      "win32",
+      "c:/users/me/appdata/roaming/mozilla/firefox/profiles/abc/sessionstore-backups/recovery.jsonlz4",
+    ],
+  ],
+  "Local Storage/leveldb": [
+    ["linux", "/home/me/.config/discord/local storage/leveldb/000005.ldb"],
+    [
+      "win32",
+      "c:/users/me/appdata/local/google/chrome/user data/default/local storage/leveldb/000003.log",
+    ],
+  ],
   "Library/Keychains": [
     ["darwin", "/users/me/library/keychains/login.keychain-db"],
     ["darwin", "/library/keychains/system.keychain"],
@@ -230,17 +257,17 @@ const FIXTURES: Record<string, ReadonlyArray<readonly [HostPlatform, string]>> =
   ],
   "/private/var/db/SystemKey": [["darwin", "/private/var/db/systemkey"]],
   "/ProgramData/ssh/ssh_host_*": [["win32", "c:/programdata/ssh/ssh_host_rsa_key.pub"]],
-  "/Windows/Panther": [["win32", "c:/windows/panther/unattend/unattend.xml"]],
-  "/Windows/System32/config/SAM": [["win32", "c:/windows/system32/config/sam"]],
-  "/Windows/System32/config/SAM.*": [["win32", "c:/windows/system32/config/sam.log1"]],
-  "/Windows/System32/config/SECURITY": [["win32", "d:/windows/system32/config/security"]],
-  "/Windows/System32/config/SECURITY.*": [["win32", "c:/windows/system32/config/security.log2"]],
-  "/Windows/System32/config/SYSTEM": [["win32", "c:/windows/system32/config/system"]],
-  "/Windows/System32/config/SYSTEM.*": [["win32", "c:/windows/system32/config/system.sav"]],
-  "/Windows/System32/config/RegBack": [["win32", "c:/windows/system32/config/regback/sam"]],
-  "/Windows/repair/SAM": [["win32", "c:/windows/repair/sam"]],
-  "/Windows/repair/SECURITY": [["win32", "c:/windows/repair/security"]],
-  "/Windows/repair/SYSTEM": [["win32", "c:/windows/repair/system"]],
+  "Windows/Panther": [["win32", "c:/windows/panther/unattend/unattend.xml"]],
+  "Windows/System32/config/SAM": [["win32", "c:/windows/system32/config/sam"]],
+  "Windows/System32/config/SAM.*": [["win32", "c:/windows/system32/config/sam.log1"]],
+  "Windows/System32/config/SECURITY": [["win32", "d:/windows/system32/config/security"]],
+  "Windows/System32/config/SECURITY.*": [["win32", "c:/windows/system32/config/security.log2"]],
+  "Windows/System32/config/SYSTEM": [["win32", "c:/windows/system32/config/system"]],
+  "Windows/System32/config/SYSTEM.*": [["win32", "c:/windows/system32/config/system.sav"]],
+  "Windows/System32/config/RegBack": [["win32", "c:/windows/system32/config/regback/sam"]],
+  "Windows/repair/SAM": [["win32", "c:/windows/repair/sam"]],
+  "Windows/repair/SECURITY": [["win32", "c:/windows/repair/security"]],
+  "Windows/repair/SYSTEM": [["win32", "c:/windows/repair/system"]],
 };
 
 describe("hostPolicy decide: the sensitive set", () => {
@@ -291,7 +318,7 @@ describe("hostPolicy decide: the sensitive set", () => {
 
   it("near misses stay readable: anchors hold, and a name only matches whole", () => {
     const readable: ReadonlyArray<readonly [HostPlatform, string]> = [
-      ["linux", "/home/me/code/app/.envrc"],
+      ["linux", "/home/me/code/infra/main.tf"],
       ["linux", "/home/me/code/app/env.ts"],
       ["linux", "/home/me/documents/keys.txt"],
       ["linux", "/home/me/code/sshd/readme.md"],
@@ -338,11 +365,11 @@ describe("hostPolicy decide: the sensitive set", () => {
 
 describe("hostPolicy decide: the policy's own patterns", () => {
   it("adds a pattern, and an added pattern cannot take a built-in away", () => {
-    const policy: HostReadPolicy = { ...NO_POLICY, extraSecretPatterns: ["*.tfstate"] };
-    expect(read("linux", "/home/me/code/infra/prod.tfstate", policy)).toMatchObject({
+    const policy: HostReadPolicy = { ...NO_POLICY, extraSecretPatterns: ["*.vaultdump"] };
+    expect(read("linux", "/home/me/code/infra/prod.vaultdump", policy)).toMatchObject({
       ok: false,
       kind: "secret",
-      pattern: "*.tfstate",
+      pattern: "*.vaultdump",
     });
     expect(read("linux", "/home/me/code/app/.env", policy)).toMatchObject({
       kind: "secret",
@@ -662,7 +689,7 @@ describe("hostPolicy decide: lens probes, round 1", () => {
   });
 
   it("compiles a policy's patterns once, and anew when the list changes in place", () => {
-    const patterns = ["*.tfstate"];
+    const patterns = ["*.vaultdump"];
     let iterated = 0;
     const plain = patterns[Symbol.iterator].bind(patterns);
     Object.defineProperty(patterns, Symbol.iterator, {
@@ -678,8 +705,8 @@ describe("hostPolicy decide: lens probes, round 1", () => {
     }
     expect(iterated).toBeLessThanOrEqual(1);
     // Same call twice, same answer; a list changed in place is not answered from the old compile.
-    expect(read("linux", "/home/me/code/a.tfstate", policy)).toMatchObject({ kind: "secret" });
-    expect(read("linux", "/home/me/code/a.tfstate", policy)).toMatchObject({ kind: "secret" });
+    expect(read("linux", "/home/me/code/a.vaultdump", policy)).toMatchObject({ kind: "secret" });
+    expect(read("linux", "/home/me/code/a.vaultdump", policy)).toMatchObject({ kind: "secret" });
     patterns.push("a\\b");
     expect(read("linux", "/home/me/code/plain.txt", policy)).toMatchObject({ kind: "policy" });
   });
@@ -898,5 +925,291 @@ describe("hostPolicy decide: Neon lens probes, round 1", () => {
     expect(read("linux", "/home/me/snap/firefox/common/x")).toMatchObject({
       area: "profile-config",
     });
+  });
+});
+
+// Round-2 lens probes (state and security lenses at 1203193e): each test here fails on the policy before this round.
+// Every decision is asked twice and must come back the same (decide is pure; the compile cache never changes it).
+describe("hostPolicy decide: lens probes, round 2", () => {
+  const decideTwice = (
+    request: Parameters<typeof decide>[0],
+    policy: HostReadPolicy,
+    context: HostReadContext,
+  ) => {
+    const first = decide(request, policy, context);
+    expect(decide(request, policy, context)).toEqual(first);
+    return first;
+  };
+  const at = (platform: HostPlatform, home: string, extra: Partial<HostReadContext> = {}) => ({
+    ...ctx(platform),
+    home: keys(platform, home),
+    ...extra,
+  });
+  const probe = (
+    platform: HostPlatform,
+    key: string,
+    context: HostReadContext = ctx(platform),
+    policy: HostReadPolicy = NO_POLICY,
+  ) => decideTwice({ op: "read", path: keys(platform, key) }, policy, context);
+  const everything = (platform: HostPlatform): HostReadPolicy => {
+    const roots = platform === "win32" ? ["C:/", "D:/"] : ["/"];
+    return { reach: roots, granted: roots, extraSecretPatterns: [] };
+  };
+  const wslAtRoot = (extra: Partial<HostReadContext> = {}) =>
+    at("linux", "/home/me", { wslDriveRoot: keys("linux", "/"), ...extra });
+
+  it("system secrets and other users' profiles hold at every volume root: mounted disks, Windows copies, WSL drives", () => {
+    const secrets: ReadonlyArray<readonly [HostPlatform, string, HostReadContext?]> = [
+      // A dual-boot Windows partition or a Linux disk auto-mounted by udisks, or mounted by hand.
+      ["linux", "/media/me/os/windows/system32/config/sam"],
+      ["linux", "/run/media/me/os/windows/system32/config/system"],
+      ["linux", "/media/me/win/programdata/ssh/ssh_host_rsa_key.pub"],
+      ["linux", "/media/me/disk/etc/shadow"],
+      ["linux", "/media/usb0/etc/shadow"],
+      ["linux", "/mnt/data/etc/shadow"],
+      ["linux", "/mnt/disks/sda1/etc/gshadow"],
+      ["linux", "/mnt/c/windows.old/windows/system32/config/sam"],
+      // A macOS external or backup volume.
+      ["darwin", "/volumes/backup/private/etc/master.passwd"],
+      ["darwin", "/volumes/backup/etc/ssh/ssh_host_rsa_key.pub"],
+      ["darwin", "/volumes/backup/private/etc/ssh/ssh_host_rsa_key.pub"],
+      ["darwin", "/volumes/backup/private/var/db/dslocal/nodes/default/users/bob.plist"],
+      // Copies of a Windows tree: an upgrade's old system, setup folders, a backup, hive backups.
+      ["win32", "c:/windows.old/windows/system32/config/sam"],
+      ["win32", "c:/windows.old.000/windows/system32/config/security"],
+      ["win32", "c:/$windows.~bt/windows/system32/config/sam"],
+      ["win32", "c:/$windows.~ws/windows/system32/config/system"],
+      ["win32", "d:/backup/windows/system32/config/security"],
+      ["win32", "c:/windows.old/windows/system32/config/regback/sam"],
+      ["win32", "c:/windows/system32/config/sam.bak"],
+      ["win32", "c:/windows/system32/config/system.old"],
+      ["win32", "c:/windows.old/programdata/ssh/ssh_host_rsa_key.pub"],
+      // WSL with `[automount] root = /`: drives are /c, /d.
+      ["linux", "/c/programdata/ssh/ssh_host_rsa_key.pub", wslAtRoot()],
+      ["linux", "/d/windows/system32/config/sam", wslAtRoot()],
+    ];
+    const opened = secrets
+      .map(
+        ([platform, key, context]) =>
+          [key, probe(platform, key, context, everything(platform))] as const,
+      )
+      .filter(([, got]) => got.ok || got.kind !== "secret")
+      .map(([key]) => key);
+    expect(opened).toEqual([]);
+
+    const others: ReadonlyArray<readonly [HostPlatform, string, HostReadContext?]> = [
+      ["linux", "/media/me/os/users/bob/documents/tax.pdf"],
+      ["linux", "/run/media/me/os/home/bob/notes.txt"],
+      ["linux", "/mnt/data/users/bob/a.txt"],
+      ["linux", "/mnt/c/windows.old/users/other/a.txt"],
+      ["darwin", "/volumes/backup/users/bob/documents/tax.pdf"],
+      ["win32", "c:/windows.old/users/other/documents/a.txt"],
+      ["linux", "/c/users/other/documents/a.txt", wslAtRoot()],
+    ];
+    expect(others.map(([platform, key, context]) => probe(platform, key, context))).toEqual(
+      others.map(() => expect.objectContaining({ ok: false, kind: "ask", area: "other-user" })),
+    );
+    // The person's own Windows profile under the configured drive root keeps its config ask.
+    const ownAtRoot = wslAtRoot({ ownProfiles: [keys("linux", "/c/users/me")] });
+    expect(probe("linux", "/c/users/me/appdata/roaming/x.json", ownAtRoot)).toMatchObject({
+      area: "profile-config",
+    });
+
+    const readable: ReadonlyArray<readonly [HostPlatform, string, HostReadContext?]> = [
+      ["linux", "/media/me/os/documents/a.txt"],
+      ["linux", "/mnt/data/projects/a.txt"],
+      ["darwin", "/volumes/backup/users/shared/a.txt"],
+      ["win32", "c:/windows.old/users/public/a.txt"],
+      ["linux", "/home/me/code/etc/shadow"],
+      ["linux", "/c/users/me/documents/a.txt", ownAtRoot],
+      // An old context without wslDriveRoot: only /mnt holds drives, so a native /c is an ordinary folder.
+      ["linux", "/c/users/other/documents/a.txt"],
+    ];
+    expect(readable.map(([platform, key, context]) => probe(platform, key, context))).toEqual(
+      readable.map(() => ({ ok: true })),
+    );
+  });
+
+  it("a Windows short (8.3) name on a Windows or WSL drive asks, and only a grant naming it opens it", () => {
+    const wsl = at("linux", "/home/me", { ownProfiles: [keys("linux", "/mnt/c/users/me")] });
+    // Each path, and the profile folder above its short names.
+    const shortPaths: ReadonlyArray<readonly [HostPlatform, string, string, HostReadContext?]> = [
+      ["linux", "/mnt/c/users/me/aws~1/creden~1", "/mnt/c/users/me", wsl],
+      [
+        "linux",
+        "/mnt/c/users/me/appdat~1/local/google/chrome/userda~1/default/logind~1",
+        "/mnt/c/users/me",
+        wsl,
+      ],
+      ["linux", "/c/users/me/aws~1/creden~1", "/c/users/me", wslAtRoot()],
+      ["win32", "c:/users/me/aws~1/creden~1", "c:/users/me"],
+    ];
+    for (const [platform, key, profile, context] of shortPaths) {
+      const got = probe(platform, key, context);
+      expect(got).toMatchObject({ ok: false, kind: "ask", area: "short-name" });
+      expect(got.ok || got.reason).toContain("short name");
+      // Neither the reach map nor a grant above the short name opens it.
+      const above = compareOf(platform, profile);
+      expect(
+        probe(platform, key, context, { ...NO_POLICY, reach: [above], granted: [above] }),
+      ).toMatchObject({ kind: "ask", area: "short-name" });
+    }
+    // A grant that names the short-name folder opens below it, but not a further short name.
+    const named: HostReadPolicy = { ...NO_POLICY, granted: ["/mnt/c/users/me/progra~1"] };
+    expect(probe("linux", "/mnt/c/users/me/progra~1/notes.txt", wsl, named)).toEqual({ ok: true });
+    expect(probe("linux", "/mnt/c/users/me/progra~1/x/creden~1", wsl, named)).toMatchObject({
+      area: "short-name",
+    });
+    // The long forms stay secrets, and a secret wins over the short-name ask.
+    expect(probe("linux", "/mnt/c/users/me/.aws/credentials", wsl)).toMatchObject({
+      kind: "secret",
+    });
+    expect(probe("linux", "/mnt/c/users/me/.ssh/id_rs~1", wsl)).toMatchObject({ kind: "secret" });
+    // Off Windows drives a ~ and a digit is just a name.
+    expect(probe("linux", "/home/me/code/a~1.txt")).toEqual({ ok: true });
+    expect(probe("linux", "/srv/backup~2/a")).toEqual({ ok: true });
+  });
+
+  it("the secret files, browser and app token stores and editor backups the lenses named are secrets", () => {
+    const paths: ReadonlyArray<readonly [HostPlatform, string]> = [
+      ["linux", "/home/me/code/app/.envrc"],
+      ["linux", "/home/me/code/worker/.dev.vars"],
+      ["linux", "/home/me/code/infra/terraform.tfstate"],
+      ["linux", "/home/me/code/infra/terraform.tfstate.backup"],
+      ["linux", "/home/me/code/infra/prod.tfvars"],
+      ["linux", "/home/me/vpn/client.ovpn"],
+      ["linux", "/home/me/keys/authkey_abc123.p8"],
+      ["linux", "/home/me/site/.htpasswd"],
+      ["linux", "/home/me/.mozilla/firefox/abc.default/sessionstore.jsonlz4"],
+      ["linux", "/home/me/.mozilla/firefox/abc.default/sessionstore-backups/recovery.jsonlz4"],
+      ["linux", "/home/me/.config/discord/local storage/leveldb/000005.ldb"],
+      ["linux", "/home/me/.config/slack/local storage/leveldb/000003.log"],
+      ["linux", "/home/me/.config/google-chrome/default/local storage/leveldb/000003.log"],
+      // Wallet and password manager extensions (Phantom, Bitwarden, 1Password).
+      [
+        "win32",
+        "c:/users/me/appdata/local/google/chrome/user data/default/local extension settings/bfnaelmomeimhlpmgjnjophhpkkoljpa/000003.log",
+      ],
+      [
+        "linux",
+        "/home/me/.config/google-chrome/default/local extension settings/nngceckbapebfimnlniiiahkandclblb",
+      ],
+      [
+        "linux",
+        "/home/me/.config/google-chrome/default/local extension settings/aeblfdkhhhdcdjpifhhbdiojplfjncoa",
+      ],
+      // Editor backups of a secret: Vim swap of a name without a dot, Emacs autosave and numbered backup, the rest.
+      ["linux", "/home/me/proj/.id_ed25519.swp"],
+      ["linux", "/home/me/proj/.rclone.conf.swp"],
+      ["linux", "/home/me/proj/.wallet.dat.swo"],
+      ["linux", "/home/me/proj/#.netrc#"],
+      ["linux", "/home/me/proj/#id_rsa#"],
+      ["linux", "/home/me/backup/id_rsa.~1~"],
+      ["linux", "/home/me/proj/.env.orig"],
+      ["linux", "/home/me/proj/prod.tfvars.bak"],
+      ["linux", "/home/me/proj/terraform.tfstate~"],
+    ];
+    const opened = paths
+      .map(
+        ([platform, key]) =>
+          [key, probe(platform, key, ctx(platform), everything(platform))] as const,
+      )
+      .filter(([, got]) => got.ok || got.kind !== "secret")
+      .map(([key]) => key);
+    expect(opened).toEqual([]);
+    // Near misses: Terraform code, an ordinary file's swap or autosave.
+    for (const key of [
+      "/home/me/code/infra/main.tf",
+      "/home/me/proj/.notes.txt.swp",
+      "/home/me/proj/#notes.md#",
+    ]) {
+      expect(probe("linux", key)).toEqual({ ok: true });
+    }
+  });
+
+  it("a context with no home or a bad profile entry refuses as policy, never a TypeError", () => {
+    const home = keys("linux", "/home/me");
+    const bad: unknown[] = [
+      { platform: "linux" },
+      { platform: "linux", home: undefined },
+      { platform: "linux", home: "" },
+      { platform: "linux", home, ownProfiles: [undefined] },
+      { platform: "linux", home, ownProfiles: [""] },
+      { platform: "linux", home, ownProfiles: [5] },
+      { platform: "linux", home, ownProfiles: new Array(1) },
+      { platform: "linux", home, accountHomes: [undefined] },
+      { platform: "linux", home, accountHomes: [""] },
+      { platform: "linux", home, accountHomes: [{}] },
+      { platform: "linux", home, accountHomes: new Array(2) },
+      { platform: "linux", home, wslDriveRoot: "" },
+      { platform: "linux", home, wslDriveRoot: keys("linux", "mnt") },
+      { platform: "linux", home, wslDriveRoot: null },
+    ];
+    for (const shape of bad) {
+      const context = shape as HostReadContext;
+      for (const key of ["/home/me/documents/a.txt", "/home/other/a.txt"]) {
+        const path = keys("linux", key);
+        expect(() => decide({ op: "read", path }, NO_POLICY, context)).not.toThrow();
+        expect(decideTwice({ op: "read", path }, NO_POLICY, context)).toMatchObject({
+          ok: false,
+          kind: "policy",
+        });
+        expect(isSecretPath(path, NO_POLICY, context)).toBe(true);
+        expect(matchesSecretPattern(".env", path, context)).toBe(true);
+      }
+    }
+  });
+
+  it("decides reads and listings only: any other op refuses as policy", () => {
+    const path = keys("linux", "/home/me/code/a.txt");
+    for (const op of ["write", "delete", undefined, null, "READ", ""]) {
+      const request = { op, path } as unknown as Parameters<typeof decide>[0];
+      expect(decideTwice(request, everything("linux"), ctx("linux"))).toMatchObject({
+        ok: false,
+        kind: "policy",
+      });
+    }
+    expect(
+      decide(undefined as unknown as Parameters<typeof decide>[0], NO_POLICY, ctx("linux")),
+    ).toMatchObject({ kind: "policy" });
+    expect(decideTwice({ op: "read", path }, NO_POLICY, ctx("linux"))).toEqual({ ok: true });
+    expect(decideTwice({ op: "list", path }, NO_POLICY, ctx("linux"))).toEqual({ ok: true });
+  });
+
+  it("service accounts' homes in system folders are not other users' profiles; people's homes still are", () => {
+    const linux = at("linux", "/home/me", {
+      accountHomes: [
+        "/usr/sbin",
+        "/bin",
+        "/var/www",
+        "/var/spool/lpd",
+        "/var/lib/postgresql",
+        "/nonexistent",
+        "/dev/null",
+        "/var/home/bob",
+        "/srv/backup",
+        "/opt/svc",
+      ].map((home) => keys("linux", home)),
+    });
+    for (const key of [
+      "/usr/sbin/sshd",
+      "/bin/ls",
+      "/var/www/html/index.html",
+      "/var/spool/lpd/queue",
+      "/var/lib/postgresql/readme",
+    ]) {
+      expect(probe("linux", key, linux)).toEqual({ ok: true });
+    }
+    for (const key of ["/var/home/bob/a.txt", "/srv/backup/a.txt", "/opt/svc/a.txt"]) {
+      expect(probe("linux", key, linux)).toMatchObject({ kind: "ask", area: "other-user" });
+    }
+    const mac = at("darwin", "/users/me", {
+      accountHomes: ["/private/var/empty", "/library/teamsserver", "/private/var/root"].map((h) =>
+        keys("darwin", h),
+      ),
+    });
+    expect(probe("darwin", "/private/var/empty/x", mac)).toEqual({ ok: true });
+    expect(probe("darwin", "/library/teamsserver/x", mac)).toEqual({ ok: true });
+    expect(probe("darwin", "/private/var/root/x", mac)).toMatchObject({ area: "other-user" });
   });
 });
