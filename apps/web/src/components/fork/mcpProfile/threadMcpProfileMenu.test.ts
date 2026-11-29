@@ -150,6 +150,32 @@ describe("reading the entry as the sidebar's menu opens", () => {
     );
   });
 
+  it("facts not read in time: each pick that may be wider than its parent's says so", async () => {
+    state.settings = fromFile({
+      mcpProfiles: { narrow: { servers: ["docs"], t3Tools: "all" } },
+      mcpThreadProfiles: { parent: "narrow" },
+    });
+    state.facts.mockResolvedValue({
+      _tag: "Unknown",
+      message:
+        "The server did not answer in time, so the MCP profile it applies is not known here.",
+    });
+    const { mcpProfileMenuItems } = await import("./threadMcpProfile.logic");
+    const [entry] = mcpProfileMenuItems(await readMcpProfileMenuState(ref("child")));
+    expect(entry!.label).toBe("MCP profile: unknown");
+    const labels = entry!.children!.filter((item) => item.id.startsWith("mcp-profile:pick:"));
+    // Each profile keeps something, so each may be wider.
+    expect(labels.map((item) => item.label)).toEqual(
+      labels.map(
+        (item) => `${item.id.slice("mcp-profile:pick:".length)} (may be wider than its parent's)`,
+      ),
+    );
+    expect(labels.map((item) => item.label)).toContain("all (may be wider than its parent's)");
+    expect(labels[0]!.detail).toMatch(
+      /cannot be told \(its parent's profile cannot be worked out here\)/,
+    );
+  });
+
   it("unreadable starter picks: cannot apply, as the server refuses it", async () => {
     state.facts.mockResolvedValue({
       _tag: "Answered",
