@@ -19,7 +19,9 @@ explained). A 1 hides a 3: a real failure is never shown as "new only". The last
 
 Any exit but 0, a machine file it cannot use included, also goes through the machine's alert channel
 (fork-kit/common/alert.py, event `daily-failed`) with that last line (`alerting`): a timer that fails every day is
-never only in the journal. An alert that cannot be sent is one more line and changes no exit code.
+never only in the journal. So does a crash (a bug: an exception), which then goes on as before (a traceback, exit 1).
+An alert that cannot be sent is one more line and changes no exit code: the run failed already, so the unit stays
+failed. `fork-cleaner plan` checks first that this user can use the channel (`channel_problems`).
 """
 import errno, os, re, subprocess, tempfile, time
 
@@ -51,19 +53,42 @@ def channel_alert(text, run=subprocess.run):
         return False, f'{type(ex).__name__}: {ex}'
 
 
+def channel_problems(read=None, problems=None):
+    """Why this user cannot use the machine file's alert channel, as lines; [] when it can or there is none (no
+    channel is journal only, which `daily` says). Never raises."""
+    try:
+        import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
+        from . import config
+        section = (read or channel.read)(config.MACHINE_FILE or None, config.MACHINE_OWNER)
+        return [] if section is None else (problems or channel.user_problems)(section)
+    except Exception as ex:     # noqa: BLE001 - a broken section or an old install is a problem to name
+        return [f'{type(ex).__name__}: {ex}']
+
+
 def alerting(job, say=print, send=channel_alert):
     """Runs job(say), the whole daily command, and returns its exit code. Any code but 0 also goes to the alert
-    channel, with the last line the job said."""
+    channel, with the last line the job said. A crash alerts too and is raised again: the alert never changes how
+    the run ends."""
     lines = []
 
     def tell(text):
         lines.append(text)
         say(text)
-    code = job(tell)
-    if code != 0:
-        sent, why = send(f'fork-cleaner daily exit {code}: {lines[-1] if lines else "it said nothing"}')
+
+    def alert(text):
+        try:
+            sent, why = send(text)
+        except Exception as ex:     # noqa: BLE001 - never hides the run's own result
+            sent, why = False, f'{type(ex).__name__}: {ex}'
         if not sent:
             say(f'fork-cleaner daily: alert not sent: {why}')
+    try:
+        code = job(tell)
+    except Exception as ex:
+        alert(f'fork-cleaner daily crashed: {type(ex).__name__}: {ex}')
+        raise
+    if code != 0:
+        alert(f'fork-cleaner daily exit {code}: {lines[-1] if lines else "it said nothing"}')
     return code
 
 

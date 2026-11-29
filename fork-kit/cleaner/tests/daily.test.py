@@ -488,9 +488,66 @@ class Alert(Case):
         self.assertEqual(code, 2)
         self.assertIn('fork-cleaner daily: alert not sent: the alert command exited 4', lines)
 
+    def test_a_crash_alerts_and_still_ends_the_run_as_a_crash(self):
+        sent, lines = [], []
+
+        def job(tell):
+            tell('step one')
+            raise KeyError('cfg')
+        with self.assertRaises(KeyError):
+            self.c.daily.alerting(job, lines.append, send=lambda text: (sent.append(text), (True, ''))[1])
+        self.assertEqual(sent, ["fork-cleaner daily crashed: KeyError: 'cfg'"])
+        with self.assertRaises(KeyError):                            # an alert that fails too: the crash wins
+            self.c.daily.alerting(job, lines.append, send=lambda text: (False, 'exit 4'))
+        self.assertEqual(lines[-1], 'fork-cleaner daily: alert not sent: exit 4')
+
+    def test_a_send_that_raises_never_hides_the_runs_code(self):
+        lines = []
+
+        def send(text):
+            raise RuntimeError('broken sender')
+        self.assertEqual(self.c.daily.alerting(lambda tell: 1, lines.append, send=send), 1)
+        self.assertEqual(lines, ['fork-cleaner daily: alert not sent: RuntimeError: broken sender'])
+
+    def test_failing_every_day_alerts_once_a_run_and_the_unit_stays_failed(self):
+        command, state = self.stub('alert', STUB_ALERT, {'code': 4})
+        path = self.machine({'command': [command]}, {'nonsense': 1})
+        for _ in range(3):                                           # three days: one alert a day, each failed
+            self.assertEqual(self.main_daily(path)[0], 2)
+        self.assertEqual(len(read(state + '.sent').splitlines()), 3)
+
+    def main_plan(self, path):
+        lines = []
+        with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
+                mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
+            code = self.c.engine.main(['plan'], say=lines.append)
+        return code, lines
+
+    def test_plan_refuses_while_this_user_cannot_use_the_alert_channel(self):
+        command, state = self.stub('alert', STUB_ALERT, {})
+        key = self.path('notify.key')
+        with open(key, 'w') as f:
+            f.write('k')
+        os.chmod(key, 0o600)
+        path = self.machine({'command': [command], 'readsFiles': [key]})
+        code, lines = self.main_plan(path)
+        self.assertNotEqual(code, 2, lines)                          # this user can read it: the plan runs
+        self.assertFalse(any('alert channel' in line for line in lines), lines)
+        os.chmod(key, 0o000)
+        if os.access(key, os.R_OK):
+            self.skipTest('runs as a user who reads every file')
+        code, lines = self.main_plan(path)
+        self.assertEqual(code, 2)
+        self.assertIn(f'fork-cleaner: alert channel: {key}: this user (uid {os.getuid()}) cannot read it', lines[0])
+        self.assertIn('nothing planned', lines[-1])
+        code, lines = self.main_plan(self.machine({'command': 'notify'}))     # a broken section is said too
+        self.assertEqual(code, 2)
+        self.assertIn('MachineFileError', lines[0])
+        self.assertFalse(os.path.exists(state + '.sent'))            # a check never sends
+
 
 MUTATIONS = {
-    'daily: a failed run alerts': ('daily', '    if code != 0:\n        sent, why = send(', '    if False:\n        sent, why = send(',
+    'daily: a failed run alerts': ('daily', '    if code != 0:\n        alert(', '    if False:\n        alert(',
                                    Alert, 'test_every_exit_but_0_alerts_with_the_last_line'),
     'daily: a failed alert is said': ('daily', "            say(f'fork-cleaner daily: alert not sent: {why}')", '            pass',
                                       Alert, 'test_an_alert_that_cannot_be_sent_is_a_line_and_no_other_exit_code'),
@@ -499,6 +556,13 @@ MUTATIONS = {
                                   'test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too'),
     'daily: the alert kit and event': ('daily', "env=channel.environment(KIT, EVENT)", "env=channel.environment('cleaner', 'other')",
                                        Alert, 'test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too'),
+    'daily: a crash alerts': ('daily', "        alert(f'fork-cleaner daily crashed:", "        pass  # (",
+                              Alert, 'test_a_crash_alerts_and_still_ends_the_run_as_a_crash'),
+    'daily: a raising send is a line': ('daily', '        except Exception as ex:     # noqa: BLE001 - never hides',
+                                        '        except ArithmeticError as ex:     # noqa: BLE001 - never hides',
+                                        Alert, 'test_a_send_that_raises_never_hides_the_runs_code'),
+    'daily: plan checks the alert channel': ('engine', '        if problems:\n            for problem',
+                                             '        if False:\n            for problem', Alert, 'test_plan_refuses_while_this_user_cannot_use_the_alert_channel'),
     'daily: a failing alert command': ('daily', "return (True, '') if done.returncode == 0 else", "return (True, '') if True else",
                                        Alert, 'test_no_channel_or_a_failing_command_is_said_and_changes_no_code'),
     'daily: run refuses while an old timer is on': ('daily', '        if on:\n            say(f\'fork-cleaner daily: refuses',
