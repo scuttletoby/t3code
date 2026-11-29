@@ -50,6 +50,7 @@
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
 .github/scripts/fork-ci-tested-main.test.py unittest
+.github/scripts/fork-android.test.py unittest
 .github/scripts/fork-contracts.test.py ~91s ok lines
 .github/scripts/fork-fleet-desk-agent.test.py ~23s unittest
 .github/scripts/fork-fleet-desk-key.test.py ~10s unittest
@@ -90,10 +91,13 @@
 .github/scripts/fork-workflow-triggers.test.cjs
 fork-ci/actions/checkout-state/checkout_state.test.py unittest
 fork-ci/actions/ci-demand/ci_demand.test.py ~17s unittest
+fork-ci/actions/deploy/deploy.test.py ~38s unittest
+fork-ci/actions/deploy/deploy_laws.test.py unittest
 fork-ci/actions/doc-check/doc_check.test.py unittest
 fork-ci/actions/docs-scope/docs-scope.test.py ~12s unittest
 fork-ci/actions/fleet-route/fleet_route.test.py unittest
 fork-ci/actions/fleet-watch/fleet_watch.test.py unittest
+fork-ci/actions/frame-time/frame_time.test.py unittest
 fork-ci/actions/git-clean/git_clean.test.py ~8s unittest
 fork-ci/actions/gradle-cache/gradle_cache.test.py unittest
 fork-ci/actions/handoff-put/handoff.test.py ~16s unittest
@@ -133,6 +137,7 @@ fork-kit/agent-guards/tests/lens-packet.test.py unittest
 fork-kit/agent-guards/tests/memory-index.test.py unittest
 fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
+fork-kit/agent-guards/tests/rule-guard.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/ci-lane/tests/lane.test.py unittest
 fork-kit/ci-lane/tests/parity.test.py unittest
@@ -150,12 +155,13 @@ fork-kit/cleaner/tests/report.test.py unittest
 fork-kit/cleaner/tests/scratch.test.py unittest
 fork-kit/cleaner/tests/worktrees.test.py ~43s unittest
 fork-kit/common/tests/alert.test.py unittest
+fork-kit/common/tests/branch_work.test.py unittest
 fork-kit/common/tests/free_contract.test.py ~6s unittest
-fork-kit/common/tests/kit_install.test.py ~130s unittest
+fork-kit/common/tests/kit_install.test.py ~95s unittest
 fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
-fork-kit/gardener/tests/checks.test.py unittest
+fork-kit/gardener/tests/checks.test.py ~31s unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest

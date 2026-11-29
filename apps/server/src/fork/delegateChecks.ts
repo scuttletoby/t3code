@@ -320,6 +320,9 @@ const NO_HOLD: DelegateHold = { started: () => Effect.void, release: Effect.void
  * server runs them; they are optional so no test of the host has to provide them (server.ts
  * refuses to compile without them).
  */
+/** Moved to `usage/accountOrder.ts` (the handoff reads it too); kept here for its callers. */
+export const orderThatApplies = AccountOrder.orderThatApplies;
+
 export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -512,9 +515,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     settings: ServerSettingsValue,
   ) {
     const unchanged: BeforeWorkspaceResult = { target: input.target };
-    const accountOrder =
-      settings.projectSettingsOverrides[input.parent.thread.projectId]?.accountOrder ??
-      settings.accountOrder;
+    const accountOrder = orderThatApplies(settings, input.parent.thread.projectId) ?? [];
     if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
       return unchanged;
     }
@@ -569,7 +570,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The usage pacing gate (`usagePacingGate` setting, off by default). A setting or a pace that
    * cannot be read lets the task through as asked. The pacer moves a task only to a target with
-   * the same runtime mode, so the mode the caller checked on the requested target still holds.
+   * the same runtime mode, so the mode the caller checked on the requested target still holds, and
+   * only within the account order that applies to the task, when one is set.
    */
   const gateTarget = Effect.fn("DelegateChecks.gateTarget")(function* (
     input: BeforeWorkspaceInput,
@@ -591,6 +593,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
       instanceId,
       pinned: input.requested?.providerInstanceId !== undefined,
       providers,
+      order: orderThatApplies(settings, input.parent.thread.projectId),
       descriptors:
         provider === undefined
           ? undefined
