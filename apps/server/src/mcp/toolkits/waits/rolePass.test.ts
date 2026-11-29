@@ -65,7 +65,7 @@ const archived = new Set<string>();
 const shellOf = (threadId: ThreadId): OrchestrationV2ThreadShell | null => {
   const shell = shells[threadId];
   if (shell === undefined) return null;
-  return archived.has(threadId) ? { ...shell, archivedAt: "2026-11-29T00:00:00.000Z" } : shell;
+  return archived.has(threadId) ? { ...shell, archivedAt: shell.updatedAt } : shell;
 };
 
 /** The MCP scope of a call from `threadId`, or from a client outside any T3 thread (`null`). */
