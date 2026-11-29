@@ -1,15 +1,19 @@
 /**
- * Fork (prompt mirror): what a parent thread's open delegated tasks wait on, as read-only banners
+ * Fork (prompt mirror): what a parent thread's open delegated tasks wait on, as banners
  * (`GET /api/fork/prompt-mirror`), joined into both ChatView banner lists. Read on each thread
- * change and polled, since a child's prompt need not change the parent's shell. Primary only.
+ * change and polled, since a child's prompt need not change the parent's shell. Primary only. A
+ * secret or link card of a task on a machine this app is connected to holds the task's own card.
  */
-import type { MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
-import { useEffect, useState } from "react";
+import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import { createElement, useEffect, useState } from "react";
 
 import { useQuietThreadShell } from "../../../state/entities";
+import { useConnectedEnvironmentIds } from "../../../state/environments";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
+import { PromptMirrorAnswer } from "./PromptMirrorAnswer";
+import { answerHere } from "./promptMirrorAnswer.logic";
 import type { PromptMirrorRead } from "./promptMirrorApi";
-import { isNotKnown, promptMirrorItems } from "./promptMirrorItems";
+import { isNotKnown, type PromptMirrorAnswerCard, promptMirrorItems } from "./promptMirrorItems";
 
 /**
  * While cards of open prompts show: they go once their prompt is answered, which the parent's shell
@@ -59,12 +63,24 @@ export function promptMirrorEntries(read: PromptMirrorRead): ReadonlyArray<Mirro
 
 const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
 
+/** The task's own card, for a card answered from this app (the parent's machine or a connected one). */
+export function promptMirrorAnswerCard(
+  parent: ScopedThreadRef,
+  connected: ReadonlyArray<EnvironmentId>,
+): PromptMirrorAnswerCard {
+  return (entry) => {
+    const answer = answerHere(entry, parent, connected);
+    return answer === null ? null : createElement(PromptMirrorAnswer, { answer });
+  };
+}
+
 export function useForkPromptMirrorItems(
   threadRef: ScopedThreadRef | null,
 ): ReadonlyArray<ComposerBannerStackItem> {
   const environmentId = threadRef?.environmentId ?? null;
   const threadId = threadRef?.threadId ?? null;
   const shell = useQuietThreadShell(threadRef);
+  const connected = useConnectedEnvironmentIds();
   // The thread's change marker: a turn end, a request, a wake from a waiting task.
   const changed = shell?.updatedAt ?? null;
   const [read, setRead] = useState<{
@@ -98,5 +114,6 @@ export function useForkPromptMirrorItems(
     };
   }, [key, environmentId, threadId, changed]);
 
-  return entries.length === 0 ? NONE : promptMirrorItems(entries);
+  if (entries.length === 0 || environmentId === null || threadId === null) return NONE;
+  return promptMirrorItems(entries, promptMirrorAnswerCard({ environmentId, threadId }, connected));
 }
