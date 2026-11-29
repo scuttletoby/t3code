@@ -2269,7 +2269,9 @@ describe("SlotGate enforce mode (the default)", () => {
               // Three starts close together: only the first asks the kit.
               yield* start;
               yield* start;
-              yield* TestClock.adjust(Duration.millis(Duration.toMillis(SlotGate.KIT_RETRY_AFTER) - 1));
+              yield* TestClock.adjust(
+                Duration.millis(Duration.toMillis(SlotGate.KIT_RETRY_AFTER) - 1),
+              );
               yield* start;
               // The window has passed: asked again (no answer), then held off again.
               yield* TestClock.adjust(Duration.millis(1));
