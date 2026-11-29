@@ -14,6 +14,7 @@ import {
   modelPolicyListedRows,
   modelPolicyStartsFromStartRows,
   modelPolicyTextRows,
+  oldClaudeUnderModelPolicy,
   personModelPickMarks,
   staleModelPolicyRows,
   unknownModelPolicyDrivers,
@@ -619,5 +620,58 @@ describe("modelPolicyTextRows and withAddedModelPolicyRow (#876 M6)", () => {
     expect(withAddedModelPolicyRow(JSON.stringify(ROW), row)).toEqual({
       error: "Fix the rows' JSON first; a listed model is added to a valid list.",
     });
+  });
+});
+
+describe("oldClaudeUnderModelPolicy (#987 item 4)", () => {
+  const policy = (mode: string) => fromFile({ modelPolicy: { mode, allow: [ROW] } }).modelPolicy;
+  const claude = (version: string | null, extra: Record<string, unknown> = {}) => ({
+    driver: "claudeAgent",
+    instanceId: "claudeAgent",
+    enabled: true,
+    installed: true,
+    version,
+    ...extra,
+  });
+
+  it("names a Claude Code older than 2.1.295 while the policy is on, Advise too", () => {
+    for (const mode of ["advise", "enforce"]) {
+      expect(oldClaudeUnderModelPolicy(policy(mode), [claude("2.1.294")])).toEqual([
+        { key: JSON.stringify([null, "claudeAgent"]), name: "claudeAgent", version: "2.1.294" },
+      ]);
+    }
+    expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.0.9")])).toHaveLength(1);
+  });
+
+  it("names nothing when the policy is off, or for 2.1.295 and newer", () => {
+    expect(oldClaudeUnderModelPolicy(policy("off"), [claude("2.1.0")])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.1.295")])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.1.326")])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("3.0.0")])).toEqual([]);
+  });
+
+  it("reads an unreadable policy as the server does: on", () => {
+    const unreadable = fromFile({ modelPolicy: { mode: "sometimes" } }).modelPolicy;
+    expect("unreadable" in unreadable).toBe(true);
+    expect(oldClaudeUnderModelPolicy(unreadable, [claude("2.1.100")])).toHaveLength(1);
+  });
+
+  it("skips other drivers, a disabled or missing Claude, and a version it cannot read", () => {
+    const on = policy("enforce");
+    expect(oldClaudeUnderModelPolicy(on, [{ ...claude("1.0.0"), driver: "codex" }])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(on, [claude("2.1.0", { enabled: false })])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(on, [claude("2.1.0", { installed: false })])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(on, [claude(null)])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(on, [claude("unknown")])).toEqual([]);
+  });
+
+  it("names each instance on each machine once, by its display name", () => {
+    const here = claude("2.1.200", { environmentId: "here", displayName: "Claude work" });
+    const there = claude("2.1.201", { environmentId: "there" });
+    const named = oldClaudeUnderModelPolicy(policy("advise"), [here, there, here]);
+    expect(named.map(({ name, version }) => [name, version])).toEqual([
+      ["Claude work", "2.1.200"],
+      ["claudeAgent", "2.1.201"],
+    ]);
   });
 });
