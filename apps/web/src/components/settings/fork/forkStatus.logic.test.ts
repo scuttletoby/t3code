@@ -21,6 +21,7 @@ describe("forkFeatureStatuses", () => {
       "Account order: Off",
       "Limit on running agents: Off",
       "Stop finished sub-agents: Off",
+      "Watch sub-agents' pull requests (settings file only): Off",
       "Agent waits: Off",
       "Models agents may use: Off",
       "Handoff instead of compaction: Off",
@@ -43,6 +44,7 @@ describe("forkFeatureStatuses", () => {
         automaticUpdates: true,
         activityProbe: true,
         stopFinishedChildren: { enabled: true },
+        childPullRequestWatch: true,
         handoff: { mode: "compact", threads: { "thread-1": "handoff", "thread-2": "compact" } },
       }),
     );
@@ -51,6 +53,7 @@ describe("forkFeatureStatuses", () => {
       "Account order: On",
       "Limit on running agents: On",
       "Stop finished sub-agents: On",
+      "Watch sub-agents' pull requests (settings file only): On",
       "Agent waits: On",
       "Models agents may use: On: enforce",
       "Handoff instead of compaction: On for 1 thread",

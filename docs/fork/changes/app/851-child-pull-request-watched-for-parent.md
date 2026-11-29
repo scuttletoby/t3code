@@ -1,0 +1,5 @@
+- Change: A pull request a delegated child links is watched for its parent through upstream's own pull request watch, once per child and PR, unless the parent already has it on its list.
+- Why: A child cannot watch, so a parent missed CI and merges of its children's PRs unless it called watch_pull_request each time.
+- Setting: `server.childPullRequestWatch`
+- Default: off
+- PR: [#851](https://github.com/scuttletoby/t3code/issues/851)
