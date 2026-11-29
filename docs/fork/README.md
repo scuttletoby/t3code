@@ -265,7 +265,11 @@ A unit wait on a unit systemd does not know when it is asked is refused (`invali
 not started yet, or it ended and systemd forgot it, and counting it as ended would wake the thread at
 once every time (a parent asking before its child started the unit). `unit.missing: "ended"` asks
 for the old answer: it counts as ended at once. A wait stored while systemd knew the unit (and one
-stored before this rule) ends when systemd forgets it, as a transient unit's end.
+stored before this rule) ends when systemd forgets it, as a transient unit's end. When every unit
+check is busy for the few seconds a registration waits, systemd cannot be asked, so the wait is
+refused (`too_many`, try again) and nothing is stored, rather than stored unjudged and ended by its
+first sweep. `missing` is part of the wait's key only when it is `"ended"` (older waits keep their
+key), so the same unit asked with and without it makes two separate waits.
 
 The same switch turns on the delegated result reminder: when a `delegate_task` child ends and its
 result has still not reached the idle parent a couple of minutes later (upstream's own wake did not
@@ -619,7 +623,9 @@ pick" with route `Agent` or `Skill`. A check that fails refuses the call; while 
 the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
 in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
 query, with an error that asks to remove `onFailure: "block"` from the hooks (a person cannot; turn
-the policy off or update Claude Code). With the policy off it is left out. The hook is fixed
+the policy off or update Claude Code). Settings (Models agents may use) names each enabled Claude
+instance on the selected machines whose Claude Code, as its provider check read it, is older than
+that while a policy is on. With the policy off it is left out. The hook is fixed
 when the Claude process opens: a process started before this version runs without it until T3
 opens a new one (a new profile, a restart). Workflow `agent()` calls are not read here (the script
 is code); the model guard reads them. On the MCP routes, a pick is inside when it
