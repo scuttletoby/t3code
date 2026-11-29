@@ -35,6 +35,7 @@ AD = suite('actions-disable.test.py')
 CAP = suite('capacity-pipe.test.py')
 MEM = suite('memory-index.test.py')
 LEAK = suite('leak-guard.test.py')
+RULE = suite('rule-guard.test.py')
 
 
 def quick_for(machine):
@@ -231,6 +232,42 @@ class LeakContractTest(LEAK.Case):
         self.assertFalse(fast.leak(event('ls'), {}))   # a machine file problem: the hook says so
 
 
+class RuleContractTest(unittest.TestCase):
+    """Is every command the fast path passes one rule-guard passes, over its own cases and the other hooks'? And
+    does it leave every refused one to the hook?"""
+
+    def test_what_the_fast_path_passes_the_guard_passes(self):
+        fx.use_machine(fx.NO_MACHINE)
+        g = fx.load_hook('rule-guard')
+        cases = [c for _r, c in RULE.REFUSED] + RULE.PASSED + CAP.REFUSED + CAP.ALLOWED + AD.QUICK_PASS + AD.TRICKY
+        n = 0
+        for cmd in cases:
+            cmd = cmd if isinstance(cmd, str) else cmd[0]
+            with self.subTest(cmd=cmd):
+                if fast.rule(event(cmd), {}):
+                    n += 1
+                    self.assertIsNone(g.decide(cmd, '/tmp'), cmd)
+        self.assertGreater(n, 50)
+        for _rule, cmd in RULE.REFUSED + [('x', "g''it stash"), ('x', 'g\\\nit stash'), ('x', '"vp" test')]:
+            self.assertFalse(fast.rule(event(cmd), {}), cmd)
+        self.assertTrue(fast.rule(event('git stash', 'Read'), {}))
+        self.assertTrue(fast.rule(event('ls -la'), {}))
+        self.assertFalse(fast.passes('/x/rule-guard', b'{"tool_name": ["Bash"]}', {}))
+
+    def test_the_machines_names_are_words_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx.use_machine(fx.machine_file(d, {'ruleGuard': {
+                't3Names': ['t3dev'], 'heavyCommands': [{'words': ['make'], 'scopedBy': [], 'why': 'all'}]}}))
+            try:
+                self.assertFalse(fast.rule(event('t3dev serve'), {}))
+                self.assertFalse(fast.rule(event('make'), {}))
+                self.assertTrue(fast.rule(event('ls'), {}))
+                fx.use_machine(fx.machine_file(d, text='{'))
+                self.assertFalse(fast.rule(event('ls'), {}))   # a machine file problem: the hook says so
+            finally:
+                fx.use_machine(fx.NO_MACHINE)
+
+
 class ViaFast:
     """Mixed into a hook's own test class: every hook run of it goes through the fast path."""
 
@@ -258,6 +295,10 @@ class LeakHookViaFast(ViaFast, LEAK.HookTest):
 
 class CapacityConfiguredViaFast(ViaFast, CAP.Configured):
     """capacity-pipe-guard with a machine file (other checks, a broken section), through the fast path."""
+
+
+class RuleHookViaFast(ViaFast, RULE.Hook):
+    """rule-guard as Claude Code runs it, through the fast path: the same answers?"""
 
 
 class CapacityHookViaFast(CAP.Hook):
@@ -359,7 +400,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_a_machine_file_problem_an_unknown_hook_or_arguments_go_to_the_hook(self):
         broken = fx.machine_file(self.tmp, text='{')
-        for name in ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard'):
+        for name in ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard', 'rule-guard'):
             with self.subTest(name):
                 r = self.via(self.stand_in(name), event('ls'), machine=broken)
                 self.assertIn(b'"command": "ls"', r.stdout)
@@ -495,7 +536,7 @@ sys.exit(fast.main(''')
         """Fix round 1 of #1119: the settings entry gives the link /usr/local/bin/<hook>. The bytecode used is the
         installer's, beside the file the link points to; a .pyc planted beside the link (outside the manifest and the
         self-check) never runs, whatever kind it is; an unchecked or writable one in the copy is not used either."""
-        for name in ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard'):
+        for name in ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard', 'rule-guard'):
             with self.subTest(name):
                 hook, link, source = self.installed(name)
                 for flags in (1, 3):   # Python takes an unchecked one as it is, a checked one if the source matches
