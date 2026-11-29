@@ -48,6 +48,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as RemoteReplyRead from "../fork/remoteReplyRead.ts"; // Fork: replies across versions
 import * as RemoteMcpProfile from "../fork/remoteMcpProfile.ts"; // Fork: MCP profile carry
+import * as ForkPlacedWorktree from "../fork/placedWorktree.ts"; // Fork: placement P7
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -385,6 +386,7 @@ const make = Effect.gen(function* () {
           modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
+          ...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there
           message: task,
           clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
           // The thread there shows it is this thread's subagent, with a way back.

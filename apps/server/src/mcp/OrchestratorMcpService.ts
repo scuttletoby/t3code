@@ -3075,6 +3075,7 @@ const make = Effect.gen(function* () {
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
           ...(title === undefined ? {} : { title }),
+          ...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child
           target: yield* delegateChecks.remoteTarget({ ...input.target, environmentId }), // Fork: its own options
         });
         return yield* input.mode === "wait"
@@ -3135,6 +3136,7 @@ const make = Effect.gen(function* () {
         parent,
         requested: { ...input.target, role: input.role },
         runtimeMode: input.runtimeMode,
+        isolation: input.isolation, // Fork: placement advises only a worktree child
         cwd: yield* parentWorkspaceCwd(parent),
         target,
       });
