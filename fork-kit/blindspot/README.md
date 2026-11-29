@@ -1,0 +1,98 @@
+# blindspot: file what the blind-spot explorer found, once, within a budget
+
+The 11-21 audit found 22 gaps, but only because the owner asked. The blind-spot explorer (#869) is a scheduled agent
+run that looks for what nobody asked about: repeated manual work, tools copied in more than one place, waste, and
+slow or missing feedback loops. It writes what it found as a findings file; `blindspot file` is the only part that
+writes to GitHub. It files each new finding as one labelled issue, never the same blind spot twice, at most a fixed
+number per run, and when a run found nothing new it posts one short note instead of noise.
+
+This is part 1: the format and the filing. The scheduled agent run that reads transcripts, CI history and the
+repositories and writes the findings is part 2. No installer: run from a checkout of the fork. Python 3 standard
+library; `file` runs `gh` with the caller's login (`issues: write` on the repository).
+
+```sh
+python3 -I fork-kit/blindspot/blindspot.py check findings.json
+python3 -I fork-kit/blindspot/blindspot.py file findings.json --dry-run
+python3 -I fork-kit/blindspot/blindspot.py file findings.json --max 5 --note-issue 869
+python3 -I fork-kit/blindspot/blindspot.py plan findings.json --existing issues.json
+```
+
+| Command                           | What it does                                                                                                                                                          |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check FINDINGS`                  | refuses findings that break the format: one line per problem on stderr, exit 1; nothing printed when they hold                                                        |
+| `file FINDINGS`                   | reads the label's issues, files the new findings, prints one line per finding (`filed`, `known`, `over budget`); `--dry-run` reads only and prints what it would file |
+| `plan FINDINGS --existing ISSUES` | what `file` would do, as JSON, from a saved `gh issue list --label blindspot --state all --json number,state,body`                                                    |
+
+Options of `file` and `plan`: `--max N` (default 5) issues per run, `--label NAME` (default `blindspot`) the label
+that marks the explorer's issues. `file` also takes `--note-issue N` (the issue that gets the quiet-run note; none:
+the note is only printed) and `--gh GH` (the `gh` command).
+
+Exit codes: 0 fine, 1 refused findings or a GitHub read or write failed, 2 the findings (or `--existing`) cannot be
+read, are not JSON, or `--max` is below 0.
+
+## The findings format (version 1)
+
+```json
+{
+  "version": 1,
+  "repo": "owner/name",
+  "date": "2026-11-29",
+  "looked": [
+    { "source": "transcripts", "what": "the last 7 days of agent threads of this project" }
+  ],
+  "findings": [
+    {
+      "key": "manual-label-sync",
+      "kind": "manual-work",
+      "title": "Labels are synced by hand after every new project",
+      "what": "Agents ran the same label sync command by hand in four threads.",
+      "evidence": [
+        {
+          "what": "the same labels.py sync command typed by an agent",
+          "where": "4 threads, 11-24 to 11-28"
+        }
+      ],
+      "size": "small",
+      "type": "ops",
+      "proposal": "Run the label sync from the project kickoff step."
+    }
+  ]
+}
+```
+
+[findings.example.json](findings.example.json) is a full example. Every key is required unless it says optional; a
+key the format does not know is refused, so a typo is never ignored.
+
+| Key                   | Meaning                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`             | `1`                                                                                                                                                                                                                                                                                                                                                         |
+| `repo`                | the repository the issues go to, `owner/name`                                                                                                                                                                                                                                                                                                               |
+| `date`                | the day of the run, `YYYY-MM-DD`; names the quiet-run note                                                                                                                                                                                                                                                                                                  |
+| `looked`              | at least one place the run read, so a quiet note says what was checked: `source` (`transcripts`, `ci`, `repos`, `machines`, `other`) and `what` (text)                                                                                                                                                                                                      |
+| `findings`            | the list, empty for a quiet run                                                                                                                                                                                                                                                                                                                             |
+| `findings[].key`      | 3-60 lower case letters, digits and `-`; the same blind spot keeps the same key on every run, and each key is used once per file                                                                                                                                                                                                                            |
+| `findings[].kind`     | `manual-work` (repeated manual work: the same commands typed again, owner interventions, "workaround" notes), `copies` (a tool copied in more than one place, or drift between copies), `waste` (re-runs, idle reservations, long CI queues, abandoned worktrees), `feedback-loop` (a slow or missing feedback loop, as in [toolfit](../toolfit/README.md)) |
+| `findings[].title`    | the issue title, at most 100 characters                                                                                                                                                                                                                                                                                                                     |
+| `findings[].what`     | what the blind spot is, at most 600 characters                                                                                                                                                                                                                                                                                                              |
+| `findings[].evidence` | 1-10 things seen: `what` (text) and `where` (a thread, run, file or issue, at most 300 characters); a finding without evidence is a guess and is refused                                                                                                                                                                                                    |
+| `findings[].size`     | `small`, `medium`, `big`: becomes the `size:` label                                                                                                                                                                                                                                                                                                         |
+| `findings[].type`     | `bug`, `feature`, `tech-debt`, `ops`, `test`, `docs`, `refactor`: becomes the `type:` label                                                                                                                                                                                                                                                                 |
+| `findings[].proposal` | optional: what would fix it, at most 600 characters                                                                                                                                                                                                                                                                                                         |
+
+## Filing
+
+- **Once per blind spot.** Each issue's body starts with `<!-- blindspot:KEY -->`. Before filing, `file` lists every
+  issue with the label, open or closed, and skips a finding whose key one of them carries (`known KEY: #N (state)`).
+  A closed one counts: the owner already decided it. Only the marker counts, not the key written elsewhere in a body.
+- **Labels:** the marker label, `size:<size>` and `type:<type>`. They must exist on the repository (the
+  [labels](../labels/README.md) kit's general set has the `size:` and `type:` ones; add the marker label as a project
+  label). A missing label makes `gh` refuse the issue, and the run stops there.
+- **Budget:** at most `--max` new issues per run, in the findings' order (the explorer puts the strongest first). The
+  rest are printed as `over budget KEY` and are found again by the next run.
+- **A failed write stops the run** with exit 1. What was filed carries its key, so the next run files only the rest.
+- **Quiet run:** when no finding is new (none found, or all already filed), no issue is written. With `--note-issue N`
+  one short comment goes on issue N, `Blind-spot run of DATE: nothing new.`, with what was looked at and the issues
+  found again; it starts with `<!-- blindspot-note:DATE -->`, so a second run on the same day does not post it again.
+  A run that filed something posts no note.
+
+The explorer itself (what it reads, its schedule and its budget of agent time) is part 2.
