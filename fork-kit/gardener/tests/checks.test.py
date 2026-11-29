@@ -1197,6 +1197,104 @@ class Reservations(Check):
                 self.assertIn(why, self.last_stderr)
 
 
+# A stand-in for systemctl: the units of each scope come from the JSON file FAKE_UNITS names ({scope: {unit:
+# {property: value}}}); FAKE_SYSTEMCTL_FAIL makes it exit 1. It answers list-units --state=failed and show -p.
+FAKE_SYSTEMCTL = r'''
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get('FAKE_SYSTEMCTL_FAIL'):
+    sys.stderr.write('Failed to connect to bus: No medium found\n')
+    sys.exit(1)
+scope = 'user' if '--user' in args else 'system'
+units = json.load(open(os.environ['FAKE_UNITS'])).get(scope, {})
+with open(os.environ['FAKE_UNITS'] + '.calls', 'a') as f:
+    f.write(' '.join(args) + '\n')
+if 'list-units' in args:
+    assert '--state=failed' in args and '--plain' in args and '--no-legend' in args, args
+    for name, props in units.items():
+        if props.get('ActiveState') == 'failed':
+            print(f'{name} loaded failed failed {name} job')
+    sys.exit(0)
+assert 'show' in args, args
+props = [a.split('=', 1)[1] for a in args if a.startswith('--property=')][0].split(',')
+names = [a for a in args if not a.startswith('-') and a != 'show']
+blocks = []
+for name in names:
+    have = dict({'Id': name, 'LoadState': 'loaded', 'ActiveState': 'inactive', 'Result': 'success',
+                 'ExecMainStatus': '0', 'StateChangeTimestamp': ''}, **units.get(name, {}))
+    if name not in units:
+        have.update(LoadState='not-found')
+    blocks.append('\n'.join(f'{k}={have[k]}' for k in reversed(props)))   # systemd's own order, not the asked one
+print('\n\n'.join(blocks))
+'''
+
+FAILED = {'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '2',
+          'StateChangeTimestamp': 'Sun 2026-11-29 06:31:12 UTC'}
+
+
+class Units(Check):
+    """Units whose last run failed: the daily report is the alert for a timer's job that fails in silence."""
+
+    def setUp(self):
+        super().setUp()
+        self.tool = self.script('systemctl', FAKE_SYSTEMCTL)
+        self.units = os.path.join(self.tmp, 'units.json')
+        self.env = {'FAKE_UNITS': self.units}
+
+    def given(self, **scopes):
+        with open(self.units, 'w') as f:
+            json.dump(scopes, f)
+
+    def check(self, code=0, **opts):
+        return self.run_check('units', dict({'systemctl': self.tool}, **opts), code=code)
+
+    def test_a_failed_unit_is_an_error_with_its_result_and_how_to_read_its_log(self):
+        self.given(user={'example-cleaner.service': FAILED, 'fine.service': {'ActiveState': 'inactive'}})
+        [f] = self.check()
+        self.assertEqual((f['id'], f['severity'], f['where']), ('units.failed', 'error', ''))
+        self.assertEqual(f['text'], 'example-cleaner.service (user) failed: exit-code, exit status 2, since '
+                                    'Sun 2026-11-29 06:31:12 UTC')
+        self.assertIn('journalctl --user -u example-cleaner.service', f['fix'])
+
+    def test_nothing_failed_is_no_finding(self):
+        self.given(user={'fine.service': {'ActiveState': 'inactive'}})
+        self.assertEqual(self.check(), [])
+        self.given()
+        self.assertEqual(self.check(), [])
+
+    def test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named(self):
+        self.given(user={'example-cleaner.service': FAILED, 'other.service': FAILED})
+        found = self.check(units=['example-cleaner.service', 'typo.service'])
+        self.assertEqual([(f['id'], f['text'].split()[0]) for f in sorted(found, key=lambda f: f['id'])],
+                         [('units.failed', 'example-cleaner.service'), ('units.missing', 'typo.service')])
+
+    def test_a_unit_with_a_failed_result_that_is_not_in_the_failed_state_counts(self):
+        """A oneshot job that failed but was reset or restarted keeps its Result: still the last run's answer."""
+        self.given(user={'job.service': dict(FAILED, ActiveState='inactive')})
+        self.assertEqual(self.ids(self.check(units=['job.service'])), ['units.failed'])
+
+    def test_scopes_and_ignore(self):
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED, 'snap-x.service': FAILED})
+        self.assertEqual([f['text'].split()[0] for f in self.check()], ['a.service'])
+        found = self.check(scopes=['user', 'system'], ignore=['snap-*'])
+        self.assertEqual(sorted(f['text'].split()[:2] for f in found), [['a.service', '(user)'],
+                                                                         ['b.service', '(system)']])
+        self.assertIn('journalctl --system -u b.service', [f for f in found if 'b.service' in f['text']][0]['fix'])
+
+    def test_a_manager_that_cannot_answer_fails_the_check_never_all_fine(self):
+        self.given(user={'a.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_FAIL='1')
+        self.check(code=1)
+        self.assertIn('No medium found', self.last_stderr)
+
+    def test_bad_options_fail_the_check(self):
+        self.given()
+        for bad in ({'scopes': ['nobody']}, {'scopes': []}, {'units': 'a.service'}, {'units': ['-a']},
+                    {'ignore': [3]}, {'systemctl': 'systemctl'}):
+            with self.subTest(bad=bad):
+                self.check(code=1, **bad)
+
+
 class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
@@ -1218,6 +1316,16 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
+    'units: a failed result counts outside the failed state too': (
+        'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
+        "    if p.get('ActiveState') == 'failed':",
+        'Units.test_a_unit_with_a_failed_result_that_is_not_in_the_failed_state_counts'),
+    'units: an unknown listed unit is named': (
+        'checks/units', "    if p.get('LoadState') == 'not-found':", "    if False:",
+        'Units.test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named'),
+    'units: a manager that cannot answer fails the check': (
+        'checks/units', "    if r.returncode != 0:", "    if False:",
+        'Units.test_a_manager_that_cannot_answer_fails_the_check_never_all_fine'),
     'reservations: an entry that ends within soonDays is ending': (
         'checks/reservations', "    if left <= datetime.timedelta(days=soon_days):", "    if False:",
         'Reservations.test_soon_days_decides_ending'),
