@@ -1672,9 +1672,12 @@ assistant (the agent in T3 thread ...) sent this message, not the user" in place
 "agent in T3 thread" note ([#879](https://github.com/scuttletoby/t3code/issues/879)). It follows the
 same rule: an archived, deleted, missing or nested `assistant` thread gives upstream's note, and an
 unarchive gives the assistant's back. The server follows the setting and that thread's archive,
-unarchive and delete as they happen. If it cannot read the thread, it gives upstream's note; if it
-loses the thread events, it gives upstream's note until it restarts. A message from a linked machine
-never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
+unarchive and delete as they happen: for each pointer it reads where the thread's events stand, then
+the thread, then streams the thread's events from that point, so a change between the read and the
+start of the stream is not missed (at boot either). If it cannot read the thread, it gives
+upstream's note until the thread's next event; if it cannot read where the events stand, until
+`assistant` changes. If it loses the thread events, or the follow stops on an error, it gives
+upstream's note until it restarts. A message from a linked machine never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
 stored with the message. So in a later handoff transcript, an old message is labelled by who holds
 the role then: after `assistant` moves, the old assistant's earlier messages read as upstream's
 note, and the new assistant's earlier messages read as the assistant's. Both notes say "not the
