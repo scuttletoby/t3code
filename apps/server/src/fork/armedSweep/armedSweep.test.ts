@@ -35,6 +35,10 @@ const on: ArmedSweepSettings = { ...DEFAULT_ARMED_SWEEP_SETTINGS, mode: "on" };
 
 interface FakePull {
   readonly number: number;
+  /** acme/app unless set. */
+  readonly repository?: string;
+  /** The signed-in gh account ("me") unless set. */
+  readonly author?: string;
   readonly state?: "OPEN" | "CLOSED";
   readonly merged?: boolean;
   readonly armed?: boolean;
@@ -48,16 +52,22 @@ interface FakePull {
   }>;
 }
 
+const repositoryOf = (pull: FakePull) => pull.repository ?? "acme/app";
+const idOf = (pull: FakePull) =>
+  repositoryOf(pull) === "acme/app"
+    ? `PR_${pull.number}`
+    : `PR_${repositoryOf(pull)}#${pull.number}`;
+
 const nodeOf = (pull: FakePull) => ({
-  id: `PR_${pull.number}`,
+  id: idOf(pull),
   number: pull.number,
-  url: `https://github.com/acme/app/pull/${pull.number}`,
+  url: `https://github.com/${repositoryOf(pull)}/pull/${pull.number}`,
   title: `Change ${pull.number}`,
   state: pull.state ?? "OPEN",
   merged: pull.merged ?? false,
   headRefOid: pull.head ?? HEAD,
   mergeable: pull.mergeable ?? "MERGEABLE",
-  repository: { nameWithOwner: "acme/app" },
+  repository: { nameWithOwner: repositoryOf(pull) },
   autoMergeRequest: pull.armed === false ? null : { enabledAt: "2026-11-27T00:00:00Z" },
   commits: {
     nodes: [
@@ -102,8 +112,12 @@ interface World {
   readonly sent: Array<ArmedWake>;
   readonly requests: Array<string>;
   readonly logs: Array<string>;
-  readonly accepted: Set<string>;
-  sendResult: "sent" | "retry" | "fail" | "die";
+  /** The engine's receipts: a rejected id is answered with its rejection on every later try. */
+  readonly receipts: Map<string, "accepted" | "rejected">;
+  /** `reject`: the engine rejects the dispatch (its receipt says so). */
+  sendResult: "sent" | "retry" | "fail" | "die" | "reject";
+  /** Repositories the sweep is given besides the links'. */
+  repositories: ReadonlyArray<string>;
   graphqlFails: boolean;
   writes: number;
 }
@@ -128,8 +142,9 @@ const makeWorld = (): World => {
     sent: [],
     requests: [],
     logs: [],
-    accepted: new Set(),
+    receipts: new Map(),
     sendResult: "sent",
+    repositories: ["acme/app"],
     graphqlFails: false,
     writes: 0,
     world: undefined as never,
@@ -137,29 +152,44 @@ const makeWorld = (): World => {
   (w as { world: ArmedWorld }).world = {
     sources: () =>
       Effect.sync(() => ({
-        repositories: [{ repository: "acme/app", projectId: PROJECT }],
+        repositories: w.repositories.map((repository) => ({ repository, projectId: PROJECT })),
         links: w.links,
       })),
     graphql: (document) =>
       Effect.suspend(() => {
         w.requests.push(document);
         if (w.graphqlFails) return Effect.fail(new ArmedWorldError({ message: "rate limited" }));
+        // GitHub's search, as the sweep uses it: `repo:` and `author:@me`, 50 a page.
+        const data: Record<string, unknown> = {};
+        const search =
+          /(s\d+): search\(type: ISSUE, first: (\d+), query: ("(?:[^"\\]|\\.)*")(?:, after: ("(?:[^"\\]|\\.)*"))?\)/g;
+        for (const match of document.matchAll(search)) {
+          const query = JSON.parse(match[3]!) as string;
+          const first = Number(match[2]);
+          const start = match[4] === undefined ? 0 : Number(JSON.parse(match[4]));
+          const repos = [...query.matchAll(/repo:(\S+)/g)].map((found) => found[1]!);
+          const mine = query.includes("author:@me");
+          const hits = w.open.filter(
+            (pull) =>
+              repos.includes(repositoryOf(pull)) && (!mine || (pull.author ?? "me") === "me"),
+          );
+          const page = hits.slice(start, start + first);
+          data[match[1]!] = {
+            pageInfo: {
+              hasNextPage: start + first < hits.length,
+              endCursor: String(start + first),
+            },
+            nodes: page.map(nodeOf),
+          };
+        }
         const ids = /nodes\(ids: (\[[^\]]*\])\)/.exec(document);
-        const followed = ids === null ? undefined : (JSON.parse(ids[1]!) as string[]);
-        return Effect.succeed({
-          data: {
-            s0: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: w.open.map(nodeOf) },
-            ...(followed === undefined
-              ? {}
-              : {
-                  followed: followed.map((id) => {
-                    const open = w.open.find((pull) => `PR_${pull.number}` === id);
-                    const pull = open ?? w.byId[id];
-                    return pull === undefined ? null : nodeOf(pull);
-                  }),
-                }),
-          },
-        });
+        if (ids !== null) {
+          data.followed = (JSON.parse(ids[1]!) as string[]).map((id) => {
+            const pull = w.open.find((open) => idOf(open) === id) ?? w.byId[id];
+            return pull === undefined ? null : nodeOf(pull);
+          });
+        }
+        return Effect.succeed({ data });
       }),
     thread: (threadId) => Effect.sync(() => w.threads[threadId] ?? null),
     fallback: () => Effect.sync(() => w.orchestrator),
@@ -168,13 +198,18 @@ const makeWorld = (): World => {
         if (w.sendResult === "die") return Effect.die("server stopped");
         if (w.sendResult === "fail")
           return Effect.fail(new ArmedWorldError({ message: "send failed" }));
+        // The engine answers an id it rejected once with that rejection, every time.
+        if (w.receipts.get(wake.commandId) === "rejected" || w.sendResult === "reject") {
+          w.receipts.set(wake.commandId, "rejected");
+          return Effect.fail(new ArmedWorldError({ message: "rejected" }));
+        }
         if (w.sendResult === "sent") {
           w.sent.push(wake);
-          w.accepted.add(wake.commandId);
+          w.receipts.set(wake.commandId, "accepted");
         }
         return Effect.succeed(w.sendResult);
       }),
-    accepted: (commandId) => Effect.sync(() => w.accepted.has(commandId)),
+    receipt: (commandId) => Effect.sync(() => w.receipts.get(commandId) ?? "none"),
     readState: Effect.sync(() => w.state),
     writeState: (text) =>
       Effect.sync(() => {
@@ -455,6 +490,215 @@ describe("ArmedSweep", () => {
         w.sendResult = "sent";
         yield* sweepAt(w, T0 + 5 * MIN);
         expect(w.sent).toHaveLength(1);
+      }),
+    );
+  });
+
+  describe("a last wake (closed, disarmed) that did not go is sent next sweep, then forgotten", () => {
+    const DAY = 24 * 60 * MIN;
+    /** Sweep 1 follows PR 1 green; then it is closed or disarmed. Returns when its wake is due. */
+    const lastWake = (w: World, reason: "closed" | "disarmed") =>
+      Effect.gen(function* () {
+        w.open = [{ number: 1 }];
+        yield* sweepAt(w, T0);
+        if (reason === "closed") {
+          w.open = [];
+          w.byId = { PR_1: { number: 1, state: "CLOSED" } };
+          return T0 + 5 * MIN;
+        }
+        w.open = [{ number: 1, armed: false }];
+        yield* sweepAt(w, T0 + 5 * MIN);
+        expect(w.sent).toHaveLength(0);
+        return T0 + 20 * MIN;
+      });
+    const wakesOf = (w: World, reason: string) =>
+      w.sent.filter((wake) => wake.text.includes(`: ${reason}, `));
+
+    const reasons = ["closed", "disarmed"] as const;
+    const firstSends = reasons.flatMap((reason) =>
+      (["retry", "fail", "die"] as const).map((result) => ({ reason, result })),
+    );
+
+    it.effect.each(firstSends)("$reason, first send $result", ({ reason, result }) =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        const due = yield* lastWake(w, reason);
+        w.sendResult = result;
+        yield* Effect.exit(sweepAt(w, due));
+        expect(w.sent).toHaveLength(0);
+        expect(Object.keys(stateOf(w).tracked)).toEqual(["PR_1"]);
+        w.sendResult = "sent";
+        yield* sweepAt(w, due + 5 * MIN);
+        expect(wakesOf(w, reason)).toHaveLength(1);
+        expect(stateOf(w).tracked).toEqual({});
+        yield* sweepAt(w, due + 10 * MIN);
+        expect(w.sent).toHaveLength(1);
+      }),
+    );
+
+    it.effect.each(reasons)(
+      "%s, its thread archived and no orchestrator yet: sent once one is set",
+      (reason) =>
+        Effect.gen(function* () {
+          const w = makeWorld();
+          const due = yield* lastWake(w, reason);
+          w.threads = { ...w.threads, [OWNER]: { ...w.threads[OWNER]!, gone: true } };
+          w.orchestrator = null;
+          const first = yield* sweepAt(w, due);
+          expect(first?.pullRequests).toMatchObject([{ state: reason, wake: "no-thread" }]);
+          w.orchestrator = ORCHESTRATOR;
+          yield* sweepAt(w, due + 5 * MIN);
+          expect(wakesOf(w, reason).map((wake) => wake.threadId)).toEqual([ORCHESTRATOR]);
+          expect(stateOf(w).tracked).toEqual({});
+        }),
+    );
+
+    it.effect.each(reasons)("%s, dry then on: on sends it", (reason) =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        const due = yield* lastWake(w, reason);
+        const dry = yield* sweepAt(w, due, { ...on, mode: "dry" });
+        expect(dry?.pullRequests).toMatchObject([{ state: reason, wake: "would-send" }]);
+        yield* sweepAt(w, due + 5 * MIN);
+        expect(wakesOf(w, reason)).toHaveLength(1);
+      }),
+    );
+
+    it.effect("a capped last wake is forgotten, never sent", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        const due = yield* lastWake(w, "closed");
+        const settings = { ...on, maxWakesPerHead: 0 };
+        const report = yield* sweepAt(w, due, settings);
+        expect(report?.pullRequests).toMatchObject([{ state: "closed", wake: "capped" }]);
+        expect(stateOf(w).tracked).toEqual({});
+      }),
+    );
+
+    it.effect("a followed id GitHub stops resolving is forgotten after 7 days missing", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        w.open = [{ number: 1 }];
+        yield* sweepAt(w, T0);
+        w.open = [];
+        yield* sweepAt(w, T0 + 5 * MIN);
+        expect(stateOf(w).tracked.PR_1?.missingSince).toBe(T0 + 5 * MIN);
+        yield* sweepAt(w, T0 + 5 * MIN + 7 * DAY - MIN);
+        expect(Object.keys(stateOf(w).tracked)).toEqual(["PR_1"]);
+        yield* sweepAt(w, T0 + 5 * MIN + 7 * DAY);
+        expect(stateOf(w).tracked).toEqual({});
+        expect(w.logs.some((line) => line.includes("no longer has"))).toBe(true);
+        expect(w.sent).toHaveLength(0);
+      }),
+    );
+  });
+
+  describe("busy repositories", () => {
+    it.effect("a linked repository with 2,500 open pull requests: only ours are read", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        w.links = [
+          { repository: "acme/app", number: 1, threadId: OWNER, projectId: PROJECT },
+          { repository: "acme/big", number: 7, threadId: OWNER, projectId: PROJECT },
+        ];
+        w.open = [
+          red(1),
+          ...Array.from({ length: 2_500 }, (_, index) => ({
+            number: index + 1,
+            repository: "acme/big",
+            author: "someone",
+          })),
+        ];
+        const report = yield* sweepAt(w, T0);
+        expect(w.requests).toHaveLength(1);
+        expect(w.requests[0]).toContain("author:@me repo:acme/big");
+        expect(report?.warning).toBeUndefined();
+        expect(w.sent.map((wake) => wake.threadId)).toEqual([OWNER]);
+      }),
+    );
+
+    it.effect("a repository with more of ours than the page budget is read in part, alone", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        w.repositories = ["acme/app", "acme/big"];
+        w.open = [
+          red(1),
+          ...Array.from({ length: 250 }, (_, index) => ({
+            number: index + 1,
+            repository: "acme/big",
+          })),
+        ];
+        const report = yield* sweepAt(w, T0);
+        expect(report?.error).toBeUndefined();
+        expect(report?.warning).toContain("acme/big: more than 200 open pull requests of ours");
+        expect(w.logs.some((line) => line.includes("acme/big"))).toBe(true);
+        expect(w.sent.map((wake) => wake.text.includes("acme/app#1"))).toEqual([true]);
+      }),
+    );
+
+    it.effect("a followed pull request past the first 100 ids is still asked", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        // Entries as an older build wrote them (no failedAt, rerunSince, missingSince).
+        const tracked = Object.fromEntries(
+          Array.from({ length: 150 }, (_, index) => {
+            const number = index + 1;
+            return [
+              `PR_${number}`,
+              {
+                id: `PR_${number}`,
+                repository: "acme/app",
+                number,
+                url: `https://github.com/acme/app/pull/${number}`,
+                title: `Change ${number}`,
+                head: HEAD,
+                notGreenSince: null,
+                offSince: null,
+              },
+            ];
+          }),
+        );
+        w.state = JSON.stringify({ version: STATE_VERSION, tracked, sent: {}, pending: [] });
+        w.links = [{ repository: "acme/app", number: 120, threadId: OWNER, projectId: PROJECT }];
+        w.byId = { PR_120: { number: 120, state: "CLOSED" } };
+        yield* sweepAt(w, T0);
+        expect(w.requests).toHaveLength(2);
+        expect(w.sent.map((wake) => wake.text.includes("acme/app#120"))).toEqual([true]);
+        expect(stateOf(w).tracked).not.toHaveProperty("PR_120");
+        expect(Object.keys(stateOf(w).tracked)).toHaveLength(149);
+      }),
+    );
+  });
+
+  describe("a wake the engine rejected", () => {
+    it.effect("is sent again with a new command and message id", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        w.open = [red(1)];
+        w.sendResult = "reject";
+        const first = yield* sweepAt(w, T0);
+        expect(first?.pullRequests).toMatchObject([{ wake: "retry" }]);
+        const rejected = stateOf(w).pending[0]!.commandId;
+        w.sendResult = "sent";
+        yield* sweepAt(w, T0 + 5 * MIN);
+        expect(w.sent).toHaveLength(1);
+        expect(w.sent[0]!.commandId).not.toBe(rejected);
+        expect(w.sent[0]!.messageId).not.toBe(rejected.replace("server:", "message:"));
+        expect(stateOf(w).pending).toEqual([]);
+      }),
+    );
+
+    it.effect("is given up (logged) after three rejected tries", () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        w.open = [red(1)];
+        w.sendResult = "reject";
+        for (let sweep = 0; sweep < 4; sweep++) yield* sweepAt(w, T0 + sweep * 5 * MIN);
+        expect(w.receipts.size).toBe(3);
+        expect(w.logs.some((line) => line.includes("given up"))).toBe(true);
+        w.sendResult = "sent";
+        yield* sweepAt(w, T0 + 20 * MIN);
+        expect(w.sent).toHaveLength(0);
       }),
     );
   });

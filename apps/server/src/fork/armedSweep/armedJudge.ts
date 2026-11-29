@@ -43,6 +43,12 @@ export interface Tracked {
   readonly notGreenSince: number | null;
   /** First sweep auto-merge was seen off; null while on. */
   readonly offSince: number | null;
+  /** When this head's newest failure ended, once every check had ended; null when none. */
+  readonly failedAt: number | null;
+  /** First sweep this head was seen running again after that failure (its re-run); null else. */
+  readonly rerunSince: number | null;
+  /** First sweep GitHub did not resolve this followed id (a deleted repository); null else. */
+  readonly missingSince: number | null;
 }
 
 export type WakeReason = "conflict" | "red" | "stalled" | "disarmed" | "closed";
@@ -59,22 +65,33 @@ export interface Judged {
   readonly verdict: Verdict;
   /** What to remember for the next sweep; null forgets it. */
   readonly next: Tracked | null;
+  /**
+   * A last wake (closed, disarmed): `next` is kept only until this wake is sent, so a wake that
+   * did not go (no slot, a send error, a stop, no thread, dry) is asked again next sweep.
+   */
+  readonly final?: true;
 }
 
 type JudgeSettings = Pick<ArmedSweepSettings, "stallMinutes" | "rerunGraceMinutes">;
 
 const minutes = (ms: number) => `${Math.max(0, Math.floor(ms / 60_000))} min`;
 
-const trackedOf = (pull: ArmedPull, previous: Tracked | undefined): Tracked => ({
-  id: pull.id,
-  repository: pull.repository,
-  number: pull.number,
-  url: pull.url,
-  title: pull.title,
-  head: pull.head,
-  notGreenSince: previous?.head === pull.head ? previous.notGreenSince : null,
-  offSince: previous?.offSince ?? null,
-});
+const trackedOf = (pull: ArmedPull, previous: Tracked | undefined): Tracked => {
+  const sameHead = previous?.head === pull.head;
+  return {
+    id: pull.id,
+    repository: pull.repository,
+    number: pull.number,
+    url: pull.url,
+    title: pull.title,
+    head: pull.head,
+    notGreenSince: sameHead ? previous.notGreenSince : null,
+    offSince: previous?.offSince ?? null,
+    failedAt: sameHead ? previous.failedAt : null,
+    rerunSince: sameHead ? previous.rerunSince : null,
+    missingSince: null,
+  };
+};
 
 /** One check per name: a pending run wins, else the one that ended last (a re-run's attempt). */
 export function latestChecks(checks: ReadonlyArray<ArmedCheck>): ReadonlyArray<ArmedCheck> {
@@ -105,7 +122,8 @@ export function judgePull(input: {
       ? { verdict: { type: "drop" }, next: null }
       : {
           verdict: { type: "wake", reason: "closed", detail: "closed without merging" },
-          next: null,
+          next: trackedOf(pull, previous),
+          final: true,
         };
   }
   if (!pull.armed) {
@@ -119,7 +137,8 @@ export function judgePull(input: {
           reason: "disarmed",
           detail: `auto-merge turned off ${minutes(nowMs - offSince)} ago`,
         },
-        next: null,
+        next: { ...trackedOf(pull, previous), offSince },
+        final: true,
       };
     }
     return {
@@ -128,16 +147,23 @@ export function judgePull(input: {
     };
   }
   const base = { ...trackedOf(pull, previous), offSince: null };
-  const notGreen = (detail: string, reason?: WakeReason): Judged => {
+  /** `stallFrom`: where the stall clock starts (a re-run's own start; else the since-when). */
+  const notGreen = (
+    detail: string,
+    reason?: WakeReason,
+    remember: Partial<Tracked> = {},
+    stallFrom?: number,
+  ): Judged => {
     const since = base.notGreenSince ?? nowMs;
-    const next = { ...base, notGreenSince: since };
+    const next = { ...base, ...remember, notGreenSince: since };
     if (reason !== undefined) return { verdict: { type: "wake", reason, detail }, next };
-    if (nowMs - since >= settings.stallMinutes * 60_000) {
+    const stalledFor = nowMs - (stallFrom ?? since);
+    if (stalledFor >= settings.stallMinutes * 60_000) {
       return {
         verdict: {
           type: "wake",
           reason: "stalled",
-          detail: `${detail} for ${minutes(nowMs - since)}`,
+          detail: `${detail} for ${minutes(stalledFor)}`,
         },
         next,
       };
@@ -149,25 +175,45 @@ export function judgePull(input: {
   if (checks.length === 0) return notGreen("no checks");
   if (checks.some((check) => check.state === "pending")) {
     const pending = checks.filter((check) => check.state === "pending").map((check) => check.name);
+    // Running again after this head failed (its one re-run): the re-run gets its own stall
+    // time, counted from the first sweep that saw it running, not from the head's since-when.
+    const rerun =
+      base.failedAt !== null ||
+      pull.checks.some((check) => check.state === "failure" && pending.includes(check.name));
+    if (rerun) {
+      const rerunSince = base.rerunSince ?? nowMs;
+      return notGreen(
+        `checks pending: ${pending.join(", ")} (a re-run)`,
+        undefined,
+        { rerunSince },
+        rerunSince,
+      );
+    }
     return notGreen(`checks pending: ${pending.join(", ")}`);
   }
   const failed = checks.filter((check) => check.state === "failure");
-  if (failed.length === 0)
-    return { verdict: { type: "green" }, next: { ...base, notGreenSince: null } };
+  if (failed.length === 0) {
+    return {
+      verdict: { type: "green" },
+      next: { ...base, notGreenSince: null, failedAt: null, rerunSince: null },
+    };
+  }
   const names = `failing: ${failed.map((check) => check.name).join(", ")}`;
   // A failure without an end time counts from the sweep that first saw this head not green.
   const endedAt = Math.max(
     ...failed.map((check) => check.completedAt ?? base.notGreenSince ?? nowMs),
   );
+  // Every check ended: a re-run that was running has finished (red), so its clock ends here.
+  const ended = { ...base, failedAt: endedAt, rerunSince: null };
   const graceLeft = endedAt + settings.rerunGraceMinutes * 60_000 - nowMs;
   if (graceLeft > 0) {
     return notGreenOnly(
-      base,
+      ended,
       nowMs,
       `${names}; waiting ${minutes(graceLeft)} more for its one re-run`,
     );
   }
-  return notGreen(names, "red");
+  return notGreen(names, "red", { failedAt: endedAt, rerunSince: null });
 }
 
 /** Red inside its re-run grace: listed and its time counted, never stalled (the re-run decides). */

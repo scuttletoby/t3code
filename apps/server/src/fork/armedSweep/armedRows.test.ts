@@ -1,7 +1,7 @@
 /**
  * Fork (issue 880): `wait_list`'s armed rows. Questions: does scope `thread` list only the pull
  * requests that wake the caller and `project` every one of its project? Is nothing listed while
- * the sweep is off, and does a failed sweep say so?
+ * the sweep is off, and does a failed sweep, or a repository left out, say so?
  */
 import { describe, expect, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
@@ -64,6 +64,19 @@ describe("armedRowsFor", () => {
       mode: "dry",
       error: "the last sweep failed",
       pullRequests: [],
+    });
+  });
+
+  it("a repository left out of a good sweep is said in the error field", () => {
+    publishArmedReport({
+      mode: "on",
+      sweptAt: 0,
+      warning: "left out: acme/big: more than 200 open pull requests of ours, the rest not read",
+      pullRequests: [row(1, ME, PROJECT)],
+    });
+    expect(armedRowsFor({ threadId: ME, projectId: PROJECT })).toMatchObject({
+      error: "left out: acme/big: more than 200 open pull requests of ours, the rest not read",
+      pullRequests: [{ pullRequest: "acme/app#1" }],
     });
   });
 });

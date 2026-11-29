@@ -136,6 +136,13 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
         );
       if (out.timedOut) return yield* new ArmedWorldError({ message: "gh timed out" });
       // gh exits non-zero on a GraphQL error but still prints the answer: the parser judges it.
+      // An HTTP refusal (a rate limit, a login) prints JSON without `data`: say why in the log.
+      if (out.code !== 0 && out.stderr.trim() !== "") {
+        yield* Effect.logInfo("armed sweep: gh api graphql exited non-zero", {
+          code: out.code,
+          stderr: out.stderr.trim().slice(0, 300),
+        });
+      }
       return yield* decodeJson(out.stdout).pipe(
         Effect.mapError(
           () =>
@@ -198,9 +205,15 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
       },
       Effect.mapError(worldError("the wake could not be sent")),
     ),
-    accepted: (commandId) =>
+    receipt: (commandId) =>
       receipts.getByCommandId(CommandId.make(commandId)).pipe(
-        Effect.map((receipt) => Option.isSome(receipt) && receipt.value.status !== "rejected"),
+        Effect.map((receipt) =>
+          Option.isNone(receipt)
+            ? ("none" as const)
+            : receipt.value.status === "rejected"
+              ? ("rejected" as const)
+              : ("accepted" as const),
+        ),
         Effect.mapError(worldError("a receipt could not be read")),
       ),
     readState: fs.readFileString(statePath).pipe(
