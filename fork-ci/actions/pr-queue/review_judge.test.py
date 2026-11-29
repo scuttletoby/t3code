@@ -5,7 +5,7 @@ The shared vectors (review.vectors.json: `cases`, `findings`, `scans`, `rounds`)
 rest here: reading git's name-status output, and that a rule set the parser
 would refuse, or a diff line nobody knows, never judges.
 """
-import bisect, dataclasses, html, json, os, re, sys, time, types, unittest, unittest.mock
+import bisect, dataclasses, html, json, os, re, subprocess, sys, time, types, unittest, unittest.mock
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 
@@ -714,6 +714,28 @@ class ForkConfig(unittest.TestCase):
         j = rj.judge(self.review, [('M', ('docs/fork/gate-trust.md',)), ('M', ('docs/fork/host-tools.md',))],
                      FORK_CONFIG)
         self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses + ('code',)))
+
+    def test_the_answer_rules_file_keeps_the_code_lens_and_gets_the_gate_lenses(self):   # #808
+        # childPromptAnswer.ts decides which provider prompts an orchestrator may answer for the owner: a change to it
+        # needs the code lens it had and the gate lenses. A path takes the FIRST rule that matches it, so the file has
+        # its own critical rule (after the gate rule, which stays the first critical rule protected paths take, and
+        # before the catch-all code rule); in the gate rule it would lose the code lens.
+        path = 'apps/server/src/fork/childPromptAnswer.ts'
+        j = self.judge(path)
+        self.assertEqual(j.weight, 'critical')
+        self.assertEqual(set(j.lenses), {'code', *self.critical.lenses})
+        self.assertIs(self.critical, self.review.rules[0])
+        # Every other path judges as it did before the rule (the rules without it, as on main), alone and with a gate
+        # file.
+        before = dataclasses.replace(self.review, rules=tuple(r for r in self.review.rules if r.name != 'answer-rules'))
+        self.assertEqual(len(before.rules), len(self.review.rules) - 1)
+        out = subprocess.run(['git', '-C', ROOT, 'ls-files', '-z'], capture_output=True, check=True).stdout
+        paths = [p for p in os.fsdecode(out).split('\0') if p and p != path]
+        self.assertGreater(len(paths), 100)
+        for changes in ([[('M', (p,))] for p in paths]
+                        + [[('M', (p,)), ('M', ('fork-ci/x',))] for p in paths[::50]]):
+            self.assertEqual(rj.judge(self.review, changes, FORK_CONFIG), rj.judge(before, changes, FORK_CONFIG),
+                             changes)
 
     def test_every_fork_kit_folder_is_sorted(self):   # a new kit must be sorted too
         top = sorted(os.listdir(os.path.join(ROOT, 'fork-kit')))
