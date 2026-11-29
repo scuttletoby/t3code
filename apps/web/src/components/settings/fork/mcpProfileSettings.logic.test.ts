@@ -12,6 +12,7 @@ import {
   mcpProfileChoices,
   mcpProfileRows,
   mcpProfileUsers,
+  mcpPickProblemSummary,
   mcpT3GroupHint,
   mcpThreadPickRows,
   notSetUpNotes,
@@ -233,6 +234,18 @@ describe("thread picks", () => {
     // Runs again: the pick is gone, so a second clear (or the same pick again) writes nothing.
     expect(threadPickPatch(cleared.mcpThreadProfiles, "thread-a", null)).toBeNull();
     expect(threadPickPatch(cleared.mcpThreadProfiles, "thread-b", "lean")).toBeNull();
+  });
+});
+
+describe("the thread picks' summary", () => {
+  it("counts picks that may give more than the parent has when it cannot be told", () => {
+    expect(mcpPickProblemSummary(0, 0, 0)).toBeNull();
+    expect(mcpPickProblemSummary(0, 1, 2)).toBe(
+      "1 thread pick gives more than the thread's parent has; 2 thread picks may give more than the thread's parent has (it cannot be told here).",
+    );
+    expect(mcpPickProblemSummary(1, 0, 1)).toBe(
+      "1 thread pick is blank and ignored; 1 thread pick may give more than the thread's parent has (it cannot be told here).",
+    );
   });
 });
 
