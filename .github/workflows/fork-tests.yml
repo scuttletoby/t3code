@@ -402,7 +402,8 @@ jobs:
       # policy reads the same effort ids, same test; modelPolicyRoutesMarker.ts: the routes marker's name and
       # routes, same test); packages/shared/src/capacity/: the capacity rule's one
       # source, which the heavy kit's evaluator and its tests read and heavy-install copies
-      # (fork-kit/heavy/tests/capacity_rule.test.py, facts.test.py, install.test.py); keep the lists in step.
+      # (fork-kit/heavy/tests/capacity_rule.test.py, facts.test.py, install.test.py), and free/v1's shared cases
+      # (free-fixtures.json: fork-kit/common/tests/free_contract.test.py); keep the lists in step.
       # The workspace files (pnpm-workspace.yaml, the package.json files) are what fork-owned-paths.cjs narrows a
       # partly fork-owned change with, as in `changes`; fork-owned-paths.test.py runs it here.
       - name: Checkout
