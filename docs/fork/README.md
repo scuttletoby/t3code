@@ -703,19 +703,42 @@ A worktree child on a linked machine (placement row P7, `apps/server/src/fork/pl
 While `mode` is `advise` or `enforce`, a `delegate_task` that names a `target.environmentId` and
 asks for `isolation: "worktree"` runs there in a new worktree at the parent's commit, which
 upstream refuses (and still refuses while `mode` is `off`). First this machine checks that the
-commit is pushed: it fetches the parent checkout's branch from its remote (its upstream, or the
-same name on `origin`), never trusting a tracking ref it already has, and the commit must be that
-branch's tip or behind it. Otherwise the call is refused with `parent_not_pushed` and the reason:
-no branch (detached), no remote, the branch not on the remote, the remote not readable now, or
-commits the remote lacks (a force-pushed branch that no longer holds the commit counts as not
-pushed). The child's worktree starts at exactly the checked commit, not at the branch, so a push
-after the check changes nothing for it. The machine there fetches that commit from its own
-checkout's remote first when it lacks it (only for a launch a linked machine sends with a full
-commit id, never from a URL the sender names, within 60 seconds); if it cannot, its base check
-refuses the launch and no thread is made. A machine there on an older build refuses it the same
-way. Uncommitted edits are not copied, as for a worktree child here. A retry with the same
-`clientRequestId` finds the thread it started there and makes no second worktree; each new child
-there gets a new branch name of its own. Nothing picks the machine yet: the caller names it.
+commit is pushed to its primary remote (`origin`, else the first remote), because that is the
+remote the machine there fetches from: it fetches the parent checkout's branch there (its
+upstream's branch name, or the same name), never trusting a tracking ref it already has, and the
+commit must be that branch's tip or behind it. Otherwise the call is refused with
+`parent_not_pushed` and the reason: no branch (detached), no remote, the branch not on the remote
+(also when it is pushed only to another remote: the reason names both), the remote not readable
+now, or commits the remote lacks (a force-pushed branch that no longer holds the commit counts as
+not pushed). The child's worktree starts at exactly the checked commit, not at the branch, so a
+push after the check changes nothing for it. A force-push after the check does not move it
+either: Git servers (GitHub among them) still serve a commit a force-push left unreachable until
+they prune it, so the child starts at the commit that was checked; once it is pruned, the fetch
+there fails and the launch is refused.
+
+A retry with the same `clientRequestId` gets the first call's commit before anything is checked,
+so a commit the parent made since, or a remote that cannot be read now, never refuses it. The
+commit is recorded per key (the caller's session, the parent thread, the key) in
+`placed-worktree-pins.json` in the state folder, before the launch is sent, and the first one
+stands; pins older than 7 days are dropped at the next write, and a file this build cannot read
+gives no pins (the retry is checked again, as a new call) and is replaced at the next write. The
+machine there replays the thread it started for that key and makes no second worktree.
+
+The machine there fetches that commit from its own checkout's primary remote first when it lacks
+it, never from a URL the sender names. It does so only for a launch a linked machine sends (the
+call's link, not a `delegatedFrom` an agent there could write into its own `t3_thread_launch`),
+with a full commit id, and only while `placement.mode` is on there too; with it off, upstream's
+base check decides alone. The fetch has 60 seconds and runs into a quarantine folder in the
+checkout's Git folder, moved in only when it succeeds, so a fetch stopped part way leaves no
+`tmp_pack_*` file, and it writes no `FETCH_HEAD` and no ref. A checkout there with no commit yet
+(an unborn HEAD) is refused, since upstream's base check would let it fall back to the default
+branch. If the fetch fails or is slow, the launch is refused with the commit and the remote named,
+and the likely causes: that remote is not the one the parent pushed to, or its server does not
+serve a commit by its id (Git protocol v0 serves only branch and tag tips, so a commit behind the
+tip cannot be fetched). No thread is made. A machine there on an older build refuses it at its
+base check (the commit is not found). Uncommitted edits are not copied, as for a worktree child
+here. Each new child there gets a new branch name of its own. Nothing picks the machine yet: the
+caller names it.
 
 Threat notes for the rows that act on it (P4 and later). `placement` (and `factsCommand` with it)
 is a guard against mistakes, not against an agent that sets out to get around it: an agent with a

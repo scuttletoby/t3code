@@ -17,8 +17,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { TestClock } from "effect/testing";
 
 import * as ServerConfig from "../config.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -102,11 +104,27 @@ const refusedWith = (result: PlacedWorktree.PushedCheck, says: string) => {
   if (!result.pushed) assert.include(result.reason, says);
 };
 
-/** The remote-branch check of `delegate_task`, with placement in `mode` and the parent at `cwd`. */
-const remoteWorktree = (mode: "off" | "advise" | "enforce", cwd: string) =>
+/** The settings service with placement in `mode`. */
+const placementIn = (mode: "off" | "advise" | "enforce") =>
+  Layer.mock(ServerSettings.ServerSettingsService)({
+    getSettings: Effect.succeed({
+      ...DEFAULT_SERVER_SETTINGS,
+      placement: { ...DEFAULT_PLACEMENT_SETTINGS, mode },
+    }),
+  });
+
+/**
+ * The remote-branch check of `delegate_task`, with placement in `mode` and the parent at `cwd`.
+ * Its pins go to the state folder under `baseDir`, or to a new one kept for the call's scope.
+ */
+const remoteWorktree = (mode: "off" | "advise" | "enforce", cwd: string, baseDir?: string) =>
   PlacedWorktree.makeRemoteWorktree().pipe(
     Effect.provide(
       Layer.mergeAll(
+        ServerConfig.layerTest(
+          process.cwd(),
+          baseDir ?? { prefix: "t3-fork-placed-worktree-state-" },
+        ),
         Layer.mock(ServerSettings.ServerSettingsService)({
           getSettings: Effect.succeed({
             ...DEFAULT_SERVER_SETTINGS,
@@ -126,6 +144,8 @@ const remoteWorktree = (mode: "off" | "advise" | "enforce", cwd: string) =>
   );
 
 const threadId = ThreadId.make("thread:parent");
+/** The parent's call: its thread and its provider session (the retry key's scope). */
+const caller = { threadId, requestNamespace: "provider-session:parent" };
 
 it.layer(layerTest)("fork placement P7: the parent's commit is pushed", (it) => {
   it.effect(
@@ -193,6 +213,30 @@ it.layer(layerTest)("fork placement P7: the parent's commit is pushed", (it) => 
       }),
     ),
   );
+
+  it.effect(
+    "a branch pushed only to a second remote is refused: the machine there fetches from its primary remote",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { parent, root } = yield* makeRepos;
+          const fork = `${root}/fork.git`;
+          yield* git(root, ["init", "--quiet", "--bare", "--initial-branch=main", fork]);
+          yield* git(parent, ["remote", "add", "fork", fork]);
+          yield* git(parent, ["checkout", "--quiet", "-b", "feature"]);
+          const local = yield* commit(parent, "README.md", "on the fork only");
+          yield* git(parent, ["push", "--quiet", "-u", "fork", "feature"]);
+          refusedWith(yield* check(parent), "origin/feature is not on the remote");
+          refusedWith(
+            yield* check(parent),
+            "branch feature tracks fork/feature, but the machine there fetches from its primary remote, origin",
+          );
+          // Pushed to the primary remote too: it is the commit the machine there can fetch.
+          yield* git(parent, ["push", "--quiet", "origin", "feature"]);
+          assert.deepStrictEqual(yield* check(parent), { pushed: true, commitSha: local });
+        }),
+      ),
+  );
 });
 
 it.layer(layerTest)("fork placement P7: delegate_task's check before a linked machine", (it) => {
@@ -201,10 +245,10 @@ it.layer(layerTest)("fork placement P7: delegate_task's check before a linked ma
       Effect.gen(function* () {
         const { parent } = yield* makeRepos;
         const advise = yield* remoteWorktree("advise", parent);
-        assert.deepStrictEqual(yield* advise(threadId, {}), {});
-        assert.deepStrictEqual(yield* advise(threadId, { isolation: "shared" }), {});
+        assert.deepStrictEqual(yield* advise(caller, {}), {});
+        assert.deepStrictEqual(yield* advise(caller, { isolation: "shared" }), {});
         const off = yield* remoteWorktree("off", parent);
-        assert.deepStrictEqual(yield* off(threadId, { isolation: "worktree" }), {});
+        assert.deepStrictEqual(yield* off(caller, { isolation: "worktree" }), {});
       }),
     ),
   );
@@ -214,7 +258,7 @@ it.layer(layerTest)("fork placement P7: delegate_task's check before a linked ma
       Effect.gen(function* () {
         const { parent, first } = yield* makeRepos;
         const pin = yield* remoteWorktree("enforce", parent);
-        const spread = yield* pin(threadId, { isolation: "worktree" });
+        const spread = yield* pin(caller, { isolation: "worktree" });
         const call = { task: "work", isolation: "worktree" as const, ...spread };
         assert.strictEqual(call.isolation, "shared");
         assert.deepStrictEqual(PlacedWorktree.launchWorkspace(call), {
@@ -236,13 +280,86 @@ it.layer(layerTest)("fork placement P7: delegate_task's check before a linked ma
         const { parent } = yield* makeRepos;
         yield* commit(parent, "README.md", "unpushed");
         const pin = yield* remoteWorktree("advise", parent);
-        const refused = yield* Effect.flip(pin(threadId, { isolation: "worktree" }));
+        const refused = yield* Effect.flip(pin(caller, { isolation: "worktree" }));
         assert.strictEqual(refused.code, "parent_not_pushed");
         assert.include(refused.message, PlacedWorktree.REFUSED_PREFIX);
         assert.include(refused.message, "has commits the remote lacks");
         assert.include(refused.message, PlacedWorktree.REFUSED_HINT);
       }),
     ),
+  );
+
+  it.effect(
+    "a retry with the same clientRequestId sends the first pin, unchecked: a later local commit or an unreadable remote never refuses it",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { parent, first, root } = yield* makeRepos;
+          const pin = yield* remoteWorktree("enforce", parent);
+          const launchOf = (spread: PlacedWorktree.RemoteWorktreeSpread) =>
+            PlacedWorktree.launchWorkspace({ isolation: "worktree", ...spread });
+          const atFirst = {
+            workspaceStrategy: { type: "worktree", baseRef: first, startFromOrigin: false },
+          } as const;
+          const call = { isolation: "worktree", clientRequestId: "build-on-box" } as const;
+          assert.deepStrictEqual(launchOf(yield* pin(caller, call)), atFirst);
+          // The parent keeps working: its HEAD is now a commit the remote lacks.
+          yield* commit(parent, "README.md", "parent keeps working");
+          assert.deepStrictEqual(launchOf(yield* pin(caller, call)), atFirst);
+          yield* git(parent, ["remote", "set-url", "origin", `${root}/gone.git`]);
+          assert.deepStrictEqual(launchOf(yield* pin(caller, call)), atFirst);
+          // A new key, or another session's same key, is a new task: checked, and refused.
+          const fresh = yield* Effect.flip(pin(caller, { ...call, clientRequestId: "another" }));
+          assert.strictEqual(fresh.code, "parent_not_pushed");
+          const otherSession = yield* Effect.flip(
+            pin({ ...caller, requestNamespace: "provider-session:other" }, call),
+          );
+          assert.strictEqual(otherSession.code, "parent_not_pushed");
+          // No key: nothing to replay, so it is checked every time.
+          const keyless = yield* Effect.flip(pin(caller, { isolation: "worktree" }));
+          assert.strictEqual(keyless.code, "parent_not_pushed");
+        }),
+      ),
+  );
+
+  it.effect(
+    "a pins file this version cannot read gives no pins: the retry is checked again, and the next pin replaces the file",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { parent, first, root } = yield* makeRepos;
+          const baseDir = path.join(root, "state");
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+          );
+          const file = path.join(stateDir, "placed-worktree-pins.json");
+          yield* fs.writeFileString(file, "{ not json");
+          const pin = yield* remoteWorktree("enforce", parent, baseDir);
+          const call = { isolation: "worktree", clientRequestId: "build-on-box" } as const;
+          yield* pin(caller, call);
+          const written = JSON.parse(yield* fs.readFileString(file)) as {
+            readonly version: number;
+            readonly pins: Record<string, { readonly commitSha: string }>;
+          };
+          assert.strictEqual(written.version, 1);
+          assert.deepStrictEqual(
+            Object.values(written.pins).map((entry) => entry.commitSha),
+            [first],
+          );
+          // Runs again after a restart (a new store on the same file): the first pin stands.
+          yield* commit(parent, "README.md", "after a restart");
+          const again = yield* remoteWorktree("enforce", parent, baseDir);
+          assert.deepStrictEqual(
+            PlacedWorktree.launchWorkspace({
+              isolation: "worktree",
+              ...(yield* again(caller, call)),
+            }),
+            { workspaceStrategy: { type: "worktree", baseRef: first, startFromOrigin: false } },
+          );
+        }),
+      ),
   );
 
   it.effect("an input decoded from an agent cannot carry a pin", () =>
@@ -262,6 +379,12 @@ it.layer(layerTest)("fork placement P7: the receiving machine fetches the pinned
     threadId: "thread:parent",
     title: "Parent",
   };
+  /** Who makes the launch call there: the parent machine's peer link, or a caller there. */
+  const callers = {
+    link: { sessionId: "link-session", label: "parent", access: "full-access", linked: true },
+    "outside client": { sessionId: "client-session", label: "an app", access: "full-access" },
+    "agent there": undefined,
+  } as const;
   /** The receiving machine's clone, made before the parent's commit was pushed. */
   const behind = Effect.gen(function* () {
     const repos = yield* makeRepos;
@@ -271,37 +394,68 @@ it.layer(layerTest)("fork placement P7: the receiving machine fetches the pinned
     assert.isFalse(yield* hasCommit(receiver, pinned));
     return { ...repos, receiver, pinned };
   });
+  type FetchArgs = Parameters<typeof PlacedWorktree.fetchPinnedBase>[0];
+  /** The launch there, by `caller` (the parent machine's link), with placement in `mode` there. */
   const fetchThere = (
     receiver: string,
-    args: Omit<Parameters<typeof PlacedWorktree.fetchPinnedBase>[0], "projectId">,
+    args: Partial<Omit<FetchArgs, "projectId">> & Pick<FetchArgs, "strategy">,
+    mode: "off" | "advise" | "enforce" = "advise",
+    caller: keyof typeof callers = "link",
   ) =>
-    PlacedWorktree.fetchPinnedBase({ projectId: ProjectId.make("project:there"), ...args }).pipe(
+    PlacedWorktree.fetchPinnedBase({
+      projectId: ProjectId.make("project:there"),
+      input: { delegatedFrom },
+      replaying: false,
+      ...args,
+    }).pipe(
       Effect.provide(
-        Layer.mock(ProjectService.ProjectService)({
-          getById: () => Effect.succeedSome({ workspaceRoot: receiver }) as never,
-        }),
+        Layer.mergeAll(
+          Layer.succeed(McpInvocationContext.McpInvocationContext, {
+            environmentId: EnvironmentId.make("environment-there"),
+            capabilities: new Set(["orchestration"] as const),
+            issuedAt: 1,
+            requestNamespace: "there",
+            thread:
+              caller === "agent there"
+                ? {
+                    threadId: ThreadId.make("thread:there"),
+                    providerSessionId: "provider-session:there",
+                    providerInstanceId: "claude" as never,
+                  }
+                : undefined,
+            client: callers[caller],
+          }),
+          placementIn(mode),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome({ workspaceRoot: receiver }) as never,
+          }),
+        ),
       ),
     );
   const at = (baseRef: string, startFromOrigin = false) =>
     ({ type: "worktree", baseRef, startFromOrigin }) as const;
+  const packResidue = (cwd: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const pack = yield* fs.readDirectory(path.join(cwd, ".git", "objects", "pack"));
+      const quarantines = yield* fs.readDirectory(path.join(cwd, ".git"));
+      return [
+        ...pack.filter((name) => name.startsWith("tmp_")),
+        ...quarantines.filter((name) => name.startsWith("t3-placed-fetch-")),
+      ];
+    });
 
   it.effect("a launch from a linked machine at a full commit it lacks fetches it first", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const { receiver, pinned } = yield* behind;
-        yield* fetchThere(receiver, {
-          strategy: at(pinned),
-          input: { delegatedFrom },
-          replaying: false,
-        });
+        yield* fetchThere(receiver, { strategy: at(pinned) });
         assert.isTrue(yield* hasCommit(receiver, pinned));
         // Runs again (a retry, or a second child at the same commit): it has it, nothing fetched.
-        yield* fetchThere(receiver, {
-          strategy: at(pinned),
-          input: { delegatedFrom },
-          replaying: false,
-        });
+        yield* fetchThere(receiver, { strategy: at(pinned) });
         assert.isTrue(yield* hasCommit(receiver, pinned));
+        assert.deepStrictEqual(yield* packResidue(receiver), []);
       }),
     ),
   );
@@ -312,46 +466,143 @@ it.layer(layerTest)("fork placement P7: the receiving machine fetches the pinned
       Effect.scoped(
         Effect.gen(function* () {
           const { receiver, pinned } = yield* behind;
-          yield* fetchThere(receiver, { strategy: at(pinned), input: {}, replaying: false });
-          yield* fetchThere(receiver, {
-            strategy: at(pinned),
-            input: { delegatedFrom },
-            replaying: true,
-          });
-          yield* fetchThere(receiver, {
-            strategy: at(pinned, true),
-            input: { delegatedFrom },
-            replaying: false,
-          });
-          yield* fetchThere(receiver, {
-            strategy: at("main"),
-            input: { delegatedFrom },
-            replaying: false,
-          });
-          yield* fetchThere(receiver, {
-            strategy: { type: "root" },
-            input: { delegatedFrom },
-            replaying: false,
-          });
+          yield* fetchThere(receiver, { strategy: at(pinned), input: {} });
+          yield* fetchThere(receiver, { strategy: at(pinned), replaying: true });
+          yield* fetchThere(receiver, { strategy: at(pinned, true) });
+          yield* fetchThere(receiver, { strategy: at("main") });
+          yield* fetchThere(receiver, { strategy: { type: "root" } });
           assert.isFalse(yield* hasCommit(receiver, pinned));
         }),
       ),
   );
 
   it.effect(
-    "a remote that cannot be read there fails nothing: the base check refuses it later",
+    "a launch that names delegatedFrom but comes from no peer link (an agent or app there) fetches nothing",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { receiver, pinned, root } = yield* behind;
-          yield* git(receiver, ["remote", "set-url", "origin", `${root}/gone.git`]);
-          yield* fetchThere(receiver, {
-            strategy: at(pinned),
-            input: { delegatedFrom },
-            replaying: false,
-          });
+          const { receiver, pinned } = yield* behind;
+          // Any caller's t3_thread_launch input keeps delegatedFrom as it decodes.
+          yield* fetchThere(receiver, { strategy: at(pinned) }, "advise", "agent there");
+          yield* fetchThere(receiver, { strategy: at(pinned) }, "advise", "outside client");
           assert.isFalse(yield* hasCommit(receiver, pinned));
         }),
+      ),
+  );
+
+  it.effect(
+    "placement off on the receiving machine fetches nothing: upstream's check decides",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { receiver, pinned } = yield* behind;
+          yield* fetchThere(receiver, { strategy: at(pinned) }, "off");
+          assert.isFalse(yield* hasCommit(receiver, pinned));
+        }),
+      ),
+  );
+
+  it.effect(
+    "an unborn checkout there is refused, never left to fall back to the default branch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { remote, root, first } = yield* makeRepos;
+          const unborn = `${root}/unborn`;
+          yield* fs.makeDirectory(unborn);
+          yield* git(unborn, ["init", "--quiet", "--initial-branch=main"]);
+          yield* git(unborn, ["remote", "add", "origin", remote]);
+          yield* git(unborn, ["fetch", "--quiet", "origin"]);
+          const refused = yield* Effect.flip(fetchThere(unborn, { strategy: at(first) }));
+          assert.strictEqual(refused.code, "invalid_request");
+          assert.include(refused.message, first);
+          assert.include(refused.message, "its HEAD is unborn");
+          assert.include(refused.message, "No thread was created.");
+        }),
+      ),
+  );
+
+  it.effect(
+    "a remote there that cannot serve the commit is refused, naming the commit and the remote",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { receiver, pinned, parent } = yield* behind;
+          // Others push on top, so the pinned commit is behind the tip: a protocol v0 server
+          // serves only tips, and refuses a fetch by its id.
+          yield* commit(parent, "OTHER.md", "on top");
+          yield* git(parent, ["push", "--quiet", "origin", "main"]);
+          yield* git(receiver, ["config", "protocol.version", "0"]);
+          const refused = yield* Effect.flip(fetchThere(receiver, { strategy: at(pinned) }));
+          assert.strictEqual(refused.code, "invalid_request");
+          assert.include(refused.message, pinned);
+          assert.include(refused.message, "fetching it from origin failed");
+          assert.include(refused.message, "Git protocol v0");
+          assert.include(refused.message, "No thread was created.");
+          assert.isFalse(yield* hasCommit(receiver, pinned));
+          // Gone remote: the same refusal, with the remote named.
+          yield* git(receiver, ["config", "--unset", "protocol.version"]);
+          yield* git(receiver, ["remote", "set-url", "origin", `${parent}/gone.git`]);
+          const gone = yield* Effect.flip(fetchThere(receiver, { strategy: at(pinned) }));
+          assert.include(gone.message, "fetching it from origin failed");
+          assert.deepStrictEqual(yield* packResidue(receiver), []);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a fetch stopped by its time limit leaves no tmp_pack, and a fetch never writes FETCH_HEAD",
+    () =>
+      // Live: the time limit runs on the real clock, as in the server.
+      TestClock.withLive(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const { receiver, parent, root } = yield* behind;
+            // A large commit, so its pack is still arriving when the time limit ends the fetch.
+            // xorshift digits: too little repetition for zlib to shrink much.
+            let state = 0x9e3779b9;
+            const big = Array.from({ length: 4096 }, (_, index) => {
+              const digits = Array.from({ length: 4 }, () => {
+                state ^= state << 13;
+                state ^= state >>> 17;
+                state ^= state << 5;
+                return (state >>> 0).toString(36);
+              });
+              return `${index}:${digits.join("")}`;
+            }).join("\n");
+            yield* fs.writeFileString(path.join(parent, "BIG.txt"), big.repeat(8));
+            yield* git(parent, ["add", "BIG.txt"]);
+            yield* git(parent, ["commit", "--quiet", "-m", "a large file"]);
+            const large = yield* git(parent, ["rev-parse", "HEAD"]);
+            yield* git(parent, ["push", "--quiet", "origin", "main"]);
+            const slow = path.join(root, "slow-upload-pack.sh");
+            yield* fs.writeFileString(
+              slow,
+              // dd writes each read at once (head would hold it in a buffer): the pack stops part way.
+              '#!/bin/sh\ngit upload-pack "$@" | { dd bs=4096 count=12 status=none; sleep 3; }\n',
+            );
+            yield* fs.chmod(slow, 0o755);
+            yield* git(receiver, ["config", "remote.origin.uploadpack", slow]);
+            const fetchHead = path.join(receiver, ".git", "FETCH_HEAD");
+            yield* fs.writeFileString(fetchHead, "the user's own FETCH_HEAD\n");
+            const refused = yield* Effect.flip(
+              fetchThere(receiver, { strategy: at(large), fetchSeconds: 1 }),
+            );
+            assert.include(refused.message, large);
+            assert.include(refused.message, "took longer than");
+            assert.isFalse(yield* hasCommit(receiver, large));
+            assert.deepStrictEqual(yield* packResidue(receiver), []);
+            // A fetch that succeeds leaves FETCH_HEAD as it was.
+            yield* git(receiver, ["config", "--unset", "remote.origin.uploadpack"]);
+            yield* fetchThere(receiver, { strategy: at(large) });
+            assert.isTrue(yield* hasCommit(receiver, large));
+            assert.strictEqual(yield* fs.readFileString(fetchHead), "the user's own FETCH_HEAD\n");
+            assert.deepStrictEqual(yield* packResidue(receiver), []);
+          }),
+        ),
       ),
   );
 });

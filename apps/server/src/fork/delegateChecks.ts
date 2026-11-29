@@ -172,12 +172,13 @@ export interface DelegateChecks {
   ) => Effect.Effect<Target, OrchestratorMcpFailure>;
   /**
    * A remote `delegate_task` with `isolation: "worktree"` while placement is on: the parent's
-   * pushed commit pinned for the launch there, or `parent_not_pushed` (`placedWorktree.ts`).
-   * Spread over the call's input; nothing otherwise.
+   * pushed commit pinned for the launch there, or `parent_not_pushed` (`placedWorktree.ts`). A
+   * retry (the same clientRequestId) gets the first call's pin, unchecked. Spread over the call's
+   * input; nothing otherwise.
    */
   readonly remoteWorktree: (
-    scope: { readonly thread: { readonly threadId: ThreadId } },
-    input: Pick<OrchestratorMcpDelegateTaskInput, "isolation">,
+    scope: { readonly thread: { readonly threadId: ThreadId }; readonly requestNamespace: string },
+    input: Pick<OrchestratorMcpDelegateTaskInput, "isolation" | "clientRequestId">,
   ) => Effect.Effect<PlacedWorktree.RemoteWorktreeSpread, OrchestratorMcpFailure>;
   /**
    * A remote task's status: what its thread on the linked machine waits on, read from that
@@ -815,7 +816,11 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             Effect.map((target) => ({ target })),
           );
     },
-    remoteWorktree: (scope, input) => remoteWorktree(scope.thread.threadId, input),
+    remoteWorktree: (scope, input) =>
+      remoteWorktree(
+        { threadId: scope.thread.threadId, requestNamespace: scope.requestNamespace },
+        input,
+      ),
     remoteTarget: (target) =>
       (remoteTarget(target) === target
         ? Effect.succeed(target)

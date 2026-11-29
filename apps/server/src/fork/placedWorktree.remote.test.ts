@@ -154,7 +154,14 @@ const makeRemote = Effect.gen(function* () {
 
 /** The pinned spread for `PINNED`, as `makeRemoteWorktree` makes it for a pushed parent. */
 const pinnedSpread = PlacedWorktree.makeRemoteWorktree().pipe(
-  Effect.flatMap((pin) => pin(parentThreadId, { isolation: "worktree" })),
+  Effect.flatMap((pin) =>
+    pin(
+      { threadId: parentThreadId, requestNamespace: scope.requestNamespace },
+      {
+        isolation: "worktree",
+      },
+    ),
+  ),
   Effect.provide(
     Layer.mergeAll(
       Layer.mock(ServerSettingsService.ServerSettingsService)({
@@ -173,6 +180,7 @@ const pinnedSpread = PlacedWorktree.makeRemoteWorktree().pipe(
         readCurrentBranch: () => Effect.succeed("main"),
         resolveWorktreeBaseRemote: () =>
           Effect.succeed({ remoteName: "origin", branchName: "main" }) as never,
+        resolvePrimaryRemoteName: () => Effect.succeed("origin"),
         fetchWorktreeBaseCommit: () =>
           Effect.succeed({ commitSha: PINNED, remoteRefName: "origin/main" }),
       }),
