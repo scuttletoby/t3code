@@ -1,4 +1,4 @@
-- Change: Account order: when a delegated task's account is spent, it moves to the next account in the person's order (or the project's own) that has room.
+- Change: Account order: when a delegated task's account, or that of a thread an agent creates with `create_threads`, is spent, it moves to the next account in the person's order (or the project's own) that has room.
 - Why: Delegated work leaves a spent account without the agent picking one.
 - Setting: `server.accountOrder`, `projectOverride.accountOrder`
 - Default: off (empty order)
