@@ -36,6 +36,7 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
 import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
+import { RolePassToolInput, RolePassToolResult } from "../../../fork/threadRolePassTool.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -203,6 +204,29 @@ const ThreadRolesTool = Tool.make("t3_thread_roles", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (calm sidebar CAL6, an owner decision): a project's orchestrator passes its role on without
+// a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
+const RolePassTool = Tool.make("role_pass", {
+  description:
+    "Pass this thread's role as its project's orchestrator to another top-level thread of the project, such as the one replacing it. Only the thread holding the role can; this thread then holds none.",
+  parameters: RolePassToolInput,
+  success: RolePassToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ServerSettings.ServerSettingsService,
+  ],
+})
+  .annotate(Tool.Title, "Pass the orchestrator role")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // A repeat after a pass changes nothing.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (review rules T5, issue 888): arm a PR head only if the gate would pass it; T3 posts its override once and
 // pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
 const LensArmTool = Tool.make("lens_arm", {
@@ -233,4 +257,5 @@ export const WaitsToolkit = Toolkit.make(
   LensReportTool,
   ThreadRolesTool,
   LensArmTool,
+  RolePassTool,
 );
