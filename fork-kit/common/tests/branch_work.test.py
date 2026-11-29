@@ -24,6 +24,20 @@ class OwnCommits(unittest.TestCase):
             with self.subTest(entry=entry):
                 self.assertIs(branch_work.own_commits([REBASED, entry, CREATED], '', 'main'), True)
 
+    def test_a_reset_onto_the_base_or_back_is_no_work(self):
+        for target in ('main', 'origin/main', 'refs/remotes/origin/main', 'refs/heads/main', 'HEAD', 'HEAD~2',
+                       'HEAD@{1}'):
+            with self.subTest(target=target):
+                self.assertIs(branch_work.own_commits([f'reset: moving to {target}', CREATED], '', 'main'), False)
+
+    def test_a_reset_onto_other_work_says_nothing(self):
+        """#1283 code lens: a branch moved onto a pull request's commits (`git reset --hard FETCH_HEAD`) and pushed
+        without -u holds that work: the reflog cannot tell, so the caller's own rule judges it."""
+        for target in ('FETCH_HEAD', 'origin/fix-2', '0123abcd', 'refs/pull/8/head'):
+            with self.subTest(target=target):
+                self.assertIsNone(branch_work.own_commits([f'reset: moving to {target}', CREATED], '', 'main'))
+        self.assertIs(branch_work.own_commits(['commit: x', 'reset: moving to FETCH_HEAD', CREATED], '', 'main'), True)
+
     def test_no_reflog_says_nothing(self):
         self.assertIsNone(branch_work.own_commits([], '', 'main'))
         self.assertIsNone(branch_work.own_commits([None], 'refs/remotes/origin/main', 'main'))

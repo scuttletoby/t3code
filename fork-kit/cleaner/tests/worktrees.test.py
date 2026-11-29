@@ -104,6 +104,27 @@ class Worktrees(Case):
         self.merged[0]['headRefOid'] = self.head(tree)
         self.assertDeletes(self.planned(), tree)
 
+    def test_a_branch_moved_onto_a_pull_requests_work_is_judged_by_it(self):
+        """#1283 code lens: a worktree made, then moved onto a pull request's commits with `reset --hard` and pushed
+        without -u, holds that pull request's work: it is not "no commits of its own", the merged pull request
+        decides."""
+        clone = self.clone('base')
+        other = self.worktree(clone, 'elsewhere')
+        work = self.commit(other)
+        tree = self.worktree(clone, 'fix-2')
+        self.git(tree, 'reset', '-q', '--hard', work)
+        self.git(tree, 'push', '-q', 'origin', 'fix-2')
+        self.pr(tree, 8)
+        self.assertDeletes(self.planned(), tree)
+
+    def test_the_default_branch_is_asked_once_per_worktree(self):
+        """#1283 code lens: one `ls-remote` per worktree, not two."""
+        tree = self.finished()
+        real = self.c.rules.default_branch
+        with mock.patch.object(self.c.rules, 'default_branch', side_effect=real) as asked:
+            self.assertDeletes(self.planned(), tree)
+        self.assertEqual([c.args[0] for c in asked.call_args_list].count(tree), 1, asked.call_args_list)
+
     def test_merged_less_than_a_day_ago_keeps_it(self):
         young, old = self.finished('young', number=1, hours=23), self.finished('old', number=2, hours=25)
         plan = self.planned()
@@ -1103,7 +1124,7 @@ MUTATIONS = {
     'orphaned worktree': ('rules', "gone = orphaned_worktree(path) if kind == 'worktree' else None", 'gone = None',
                           Worktrees, 'test_a_worktree_whose_main_repository_is_gone_is_kept_as_orphaned'),
     'no merged PR': ('rules', 'if not ended:', 'if False:', Worktrees, 'test_no_merged_pull_request_keeps_it'),
-    'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default_branch(path)) is False:',
+    'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default) is False:',
                               'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
                                "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    if not ended",
@@ -1146,7 +1167,9 @@ MUTATIONS = {
                                                Worktrees, 'test_ignored_files_that_are_not_build_output_keep_it'),
     'a fork PR': ('rules', " and not row['isCrossRepository']", '', Worktrees, 'test_a_fork_pull_request_with_the_same_branch_name_does_not_finish_it'),
     'a base branch': ('rules', 'if based:', 'if False:', Worktrees, 'test_a_branch_pull_requests_merge_into_is_kept'),
-    'the default branch': ('rules', 'if branch == default_branch(path):', 'if False:', Clones, 'test_a_clone_of_the_default_branch_is_kept'),
+    'the default branch': ('rules', "if branch == default:\n        return Refusal('base branch', f'{branch} is the default",
+                           "if False:\n        return Refusal('base branch', f'{branch} is the default",
+                           Clones, 'test_a_clone_of_the_default_branch_is_kept'),
     'a moved worktree': ('rules', "if len(mine) != 1 or (kind == 'clone') != (mine[0] is entries[0]) or 'bare' in entries[0]:",
                          "if False:", Worktrees, 'test_a_worktree_that_was_moved_is_kept'),
     'the last check: the same kind': ('rules', 'if answer is None or answer[0] != item.kind:', 'if answer is None:',
