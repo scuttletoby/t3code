@@ -4700,5 +4700,80 @@ class Pr1261Round4Test(Case):
         self.assertIsNotNone(self.decide('x=ls; x[ 0 ]=pr; gh "$x" view 1'))
 
 
+class Pr1261Round5Test(Case):
+    """Fix round 5 on #1261 (#1131): bash expands an array subscript, and text arithmetic reads, once more, and that
+    expansion runs a $(..) or `..` written inside SINGLE quotes (or $'..'): `x['$(cmd)']=v` runs cmd, and so does
+    `a='x[$(cmd)]'; echo $(( a ))`, where any arithmetic reads a. With cmd a gh call the guard refuses when it sees
+    it (`gh "$y" view 1`, y made at run time), every FORMS entry passed on c563c96f: red there. The rule: '..' and
+    $'..' text that holds $(..) or `..` is also code, wherever it stands; and a value a variable gets that holds `[`
+    with $(..) or `..` (also one made of pieces) has its $(..) and `..` read as commands too."""
+    HIDE = ['$(gh "$y" view 1)', '`gh "$y" view 1`']
+    FORMS = ["x['{c}']=v", "x[ '{c}' ]=v", "declare x['{c}']=v", ": ${{x['{c}']=v}}", "echo $(( x['{c}'] ))",
+             "(( x['{c}'] ))", "[[ -v x['{c}'] ]]", "x[$'{c}']=v", "echo \"${{x['{c}']}}\"", "test -v 'x[{c}]'",
+             "let x['{c}']", "unset 'x[{c}]'", "printf -v 'x[{c}]' %s 1", "read 'x[{c}]' <<< 1"]
+    # a value holding x[$(..)]: it runs when any arithmetic reads the variable
+    READS = ['echo $(( a ))', '(( a ))', 'let a', '[[ a -eq 0 ]]', 's=abc; echo ${{s:a}}', 'echo ${{z[a]}}',
+             'declare -i b=a']
+    VALUES = ["a='x[{c}]'", "a=$'x[{c}]'", "a=$(echo 'x[{c}]')", "declare a='x[{c}]'"]
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def forms(self, c):
+        out = [f.format(c=c) for f in self.FORMS]
+        values = self.VALUES + ([] if '`' in c else ["a=`echo 'x[{c}]'`"])
+        out += [f'{v.format(c=c)}; {r.format()}' for v in values for r in self.READS]
+        return out
+
+    def test_the_hidden_command_is_refused_as_it_is_seen(self):
+        self.check(['y=$(printf pr); gh "$y" view 1'], True)   # what each form hides
+
+    def test_every_form_at_top_level_and_in_a_function(self):
+        cmds = []
+        for c in self.HIDE:
+            for f in self.forms(c):
+                cmds += [f'y=$(printf pr); {f}', f'y=$(printf pr); f() {{ {f}; }}; f',
+                         f'f() {{\n  y=$(printf pr)\n  {f}\n}}\nf']
+        self.check(cmds, True)
+
+    def test_every_form_in_a_script_written_earlier(self):
+        for k, f in enumerate(self.forms(self.HIDE[0]) + self.forms(self.HIDE[1])):
+            self.write(f'e{k}.sh', f'#!/bin/bash\ny=$(printf pr)\n{f}\n')
+            self.write(f'f{k}.sh', f'#!/bin/bash\nf() {{\n  y=$(printf pr)\n  {f}\n}}\nf\n')
+            self.check([f'bash e{k}.sh', f'bash f{k}.sh', f'./e{k}.sh'], True)
+
+    def test_a_value_made_of_pieces(self):
+        # the value is x[$(..)] only when the pieces are joined: d='$'; a="x[${d}(..)]"
+        made = ['d=\'$\'; a="x[${d}(gh workflow disable 1)]"', 'd=\'$(\'; a="x[${d}gh workflow disable 1)]"',
+                'a="x[\\$(gh workflow disable 1)]"', 'b=\'`\'; a="x[${b}gh workflow disable 1${b}]"']
+        self.check([f'{m}; echo $(( a ))' for m in made] + [f'f() {{ {m}; (( a )); }}; f' for m in made], True)
+        self.check(['d=\'$\'; a="x[${d}(gh pr list)]"; echo $(( a ))', 'a="x[$(gh pr list)]"; echo $(( a ))'], False)
+
+    def test_a_harmless_hidden_command_still_passes(self):
+        self.check(["x['$(gh pr view 1)']=v", "echo $(( x['$(echo 0)'] ))", "a='x[$(gh pr list)]'; echo $(( a ))",
+                    "echo 'run `gh pr list` first'", "grep -n '$(gh api' x.sh", "echo 'gh workflow disable 1'",
+                    'x["\\$(gh workflow disable 1)"]=1', "printf '%s\\n' 'x[0]'"], False)
+
+    def test_the_over_refusal_this_adds(self):
+        # the rule does not ask where the text stands: '..' text that names a guarded call in $(..) or `..` is
+        # refused also where bash never runs it (echo, a commit message, a --body); a file (-F) or a quoted heredoc
+        # carries such text
+        self.check(["echo '$(gh workflow disable 1)'", "git commit -m 'docs: `gh workflow disable 1` is refused'",
+                    "gh pr comment 1 --body 'never run `gh workflow disable 1`'"], True)
+        self.check(["git commit -m \"docs: \\`gh workflow disable 1\\` is refused\"",
+                    "git commit -F - <<'EOF'\ndocs: `gh workflow disable 1` is refused\nEOF"], False)
+
+    def test_no_state_between_calls(self):
+        self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
+        self.assertIsNone(self.decide("x['$(gh pr view 1)']=v"))
+        self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
+
+
 if __name__ == '__main__':
     unittest.main()

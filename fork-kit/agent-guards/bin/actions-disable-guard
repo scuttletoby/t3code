@@ -14,7 +14,8 @@ How it reads a command (by parsing, not by pattern):
   1. Shell text, as a shell reads it: quotes, backslashes, $'..', comments, redirections, heredocs, && ; | chains,
      $(..) `..` <(..) (their insides are commands too), plain NAME=value and `for NAME in ..` variables (every value
      a name gets in the text is tried). Text it cannot know (other $VARs, $(..) output, "$@", {a,b}) stays in the
-     word as a hidden mark, it is never dropped.
+     word as a hidden mark, it is never dropped. '..' and $'..' text that holds $(..) or `..` is code too: bash runs
+     it where it expands the text again (x['$(..)']=v, $(( x['$(..)'] )), a='x[$(..)]'; $(( a ))).
   2. `gh` arguments, as gh reads them (cobra/pflag, gh 2.102): flags before the subcommand, `--flag=value`,
      `--flag value`, joined short flags (`-iXPUT`, `-XPUT`, `-X=PUT`), and which `gh api` flags take a value, so a
      value that looks like a flag (`-p -XGET`, `--jq --method=GET`) is a value. The last -X/--method wins. An
@@ -515,6 +516,7 @@ class Lex:
                 j = t.find("'", i + 1)
                 j = n if j < 0 else j
                 self.lit(t[i + 1:j], True)
+                self.quoted_code(t[i + 1:j])
                 i = j + 1
             elif c == '"':
                 i = self.dquote(i + 1)
@@ -648,6 +650,15 @@ class Lex:
                 j += 1
         return 0
 
+    def quoted_code(self, s):
+        """'..' or $'..' text that holds $(..) or `..`: bash runs those too where it expands the text again, as an
+        array subscript or in arithmetic (x['$(..)']=v, $(( x['$(..)'] )), [[ -v x['$(..)'] ]], test -v, read or
+        printf -v of 'x[$(..)]', a value a='x[$(..)]' that arithmetic reads: $(( a )), [[ a -eq 1 ]], ${s:a}).
+        Read as code wherever such text stands (the safe side, not one rule per place bash expands it again): its
+        $(..) and `..` are commands too. So `echo '$(gh workflow disable 1)'` is refused as well."""
+        if '$(' in s or '`' in s:
+            self.subs += Lex.expansions(s)
+
     def dquote(self, i):
         t, n = self.t, self.n
         self.lit('', True)
@@ -719,6 +730,7 @@ class Lex:
             while j < self.n and t[j] != "'":
                 j += 2 if t[j] == '\\' else 1
             self.lit(ansi_c(t[i + 2:j]), True)
+            self.quoted_code(ansi_c(t[i + 2:j]))
             return j + 1
         if c == '"' and not q:   # $".."
             return self.dquote(i + 2)
@@ -919,6 +931,19 @@ SHIELD_VALUE = str.maketrans('{},.', '')
 UNSHIELD = {v: k for k, v in SHIELD_QUOTED.items()}
 GLOB = re.compile(r'[*?]|\[[^\]\s]+\]')
 IFS = ' \t\n'
+
+
+def arith_code(env):
+    """The commands in the values the text's variables get that hold an element with $(..) or `..`, also one made
+    of pieces (d='$'; a="x[${d}(..)]"): arithmetic that reads such a variable ($(( a )), (( a )), let a, [[ a -eq 1 ]],
+    ${s:a}, y[a], declare -i) expands the subscript and runs them. Text written in one '..' is read where it stands
+    (Lex.quoted_code)."""
+    out = []
+    for name in env['vals']:
+        for t in var_texts(name, env):
+            if '[' in t and ('$(' in t or '`' in t):
+                out += [x for x in Lex.expansions(t) if x not in out]
+    return out
 
 
 def finish(tok, wild):
@@ -5408,6 +5433,10 @@ def decide_text(text, ctx, scan_raw=True):
             return r
     env = variables(cmds, taint)
     env['base'] = {'HOME': ctx['env'].get('HOME') or ''}
+    for code in arith_code(env):   # a='x[$(..)]'; $(( a )): the $(..) runs too
+        r = decide_text(code, dict(ctx, nest=nest + 1, stdin=None, cmd={}, leak=False, targets=()))
+        if r:
+            return r
     runs = [(c, file_sub(c, env) or readings(c, env)) for c in cmds]
     firsts = [r[0] for _, r in runs if r[0]]
     loose = any(reads_stdin_as_shell(t) for t in firsts)
