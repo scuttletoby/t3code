@@ -197,8 +197,10 @@ runs:
       # Unquoted so each filter is its own argument.
       run: vp install $INSTALL_ARGS
 
+    # Fork: on GitHub-hosted runners only. A fleet job's path to the record is its own copy's, and the
+    # path is part of the entry's version, so no other job could restore what it saved.
     - name: Save lockfile verification
-      if: inputs.install == 'true' && steps.pnpm_verified.outputs.cache-hit != 'true'
+      if: inputs.install == 'true' && steps.pnpm_verified.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm_store.outputs.verified }}
@@ -210,11 +212,13 @@ runs:
     # Concurrent jobs with the same install args reserve one key, so the losers
     # compress the store for nothing; all but one pass save-pnpm-store: false.
     # Fork: never after a node_modules hit, when the store was not restored (it would save a nearly
-    # empty store under the full store's key).
+    # empty store under the full store's key). And on GitHub-hosted runners only: a fleet job's store
+    # sits in its own copy, so its ~1 GB entry would have a version no other job restores.
     - name: Save pnpm store
       if: >-
         inputs.install == 'true' && inputs.save-pnpm-store == 'true' &&
         steps.node_modules_cache.outputs.cache-hit != 'true' &&
+        runner.environment == 'github-hosted' &&
         (github.event_name != 'pull_request' || github.base_ref == github.event.repository.default_branch) &&
         steps.pnpm_cache.outputs.cache-hit != 'true' &&
         (steps.pnpm_store.outputs.namespace == 'full' ||
@@ -229,10 +233,12 @@ runs:
     # of install args). Only a push to the default branch that tests the pushed commit saves (the key
     # script's `save`, checked again here): a pull request, a dispatch or call that tests another
     # ref, and a schedule only restore. An entry is only ever written whole: actions/cache commits it
-    # after the upload finishes.
+    # after the upload finishes. On GitHub-hosted runners only (the key script gives a fleet job no key
+    # either).
     - name: Save node_modules
       if: >-
         steps.node_modules.outputs.key != '' && steps.node_modules.outputs.save == 'true' &&
+        runner.environment == 'github-hosted' &&
         inputs.save-pnpm-store == 'true' &&
         github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
         steps.node_modules_cache.outputs.cache-hit != 'true'
