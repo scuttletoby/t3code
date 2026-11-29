@@ -288,6 +288,14 @@ class ConfigError(Exception):
     pass
 
 
+def whole_mb(v):
+    """A number of MB as an int, or None when it is not a whole number: 3072 and 3072.0 are 3072; a string, true, a
+    fraction, Infinity, NaN, null or a list are not. One reader for an item's capacityMb and a rule's free values."""
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
 def account_list(a):
     """The ordered accounts an "account" field names (a string or a non-empty list of strings), else None."""
     if isinstance(a, str) and a:
@@ -329,6 +337,18 @@ def load_config(path):
                 run_as(amap, a)
             except ValueError as e:
                 raise ConfigError(f'config {path}: "machines.{name}.accounts" has a cycle: {e}') from None
+        cap = m.get('capacity')
+        for kind, rule in (cap.items() if isinstance(cap, dict) else ()):
+            free = rule.get('free') if isinstance(rule, dict) else None
+            if free is None:
+                continue
+            where = f'machines.{name}.capacity.{kind}.free'
+            if not isinstance(free, dict):
+                raise ConfigError(f'config {path}: "{where}" must be an object ({{"availableMb": N, "swapfreeMb": N}})')
+            for k in ('availableMb', 'swapfreeMb'):
+                if k in free and (whole_mb(free[k]) is None or free[k] < 0):
+                    raise ConfigError(f'config {path}: "{where}.{k}" must be a whole number of MB, 0 or more '
+                                      f'(not {json.dumps(free[k])})')
         kinds = m.get('kinds')
         if kinds is not None and not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
             raise ConfigError(f'config {path}: "machines.{name}.kinds" must list kinds from {", ".join(KINDS)}')
@@ -609,6 +629,13 @@ class Filler:
                               'other machines')
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
+        raw = it.get('capacityMb')
+        mb = whole_mb(raw)                # 3072.0 is 3072
+        if raw is not None and not (mb is not None and mb > 0):
+            return None, ('"capacityMb" must be a whole number of MB above 0 (the memory this item needs, asked '
+                          'of each machine\'s capacity rule in place of its kind\'s number)')
+        if mb is not None:
+            it['capacityMb'] = mb
         if backlog:
             rep = it.get('repeat')
             if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or rep < 0):
@@ -1649,14 +1676,47 @@ class Filler:
             return f'{name} has no writer slot ({c["writers"]}/{m.get("maxWriters")} writers)'
         return None
 
-    def capacity(self, name, kind):
-        """None when the machine's capacity check for this kind passes, else why not."""
+    def capacity(self, name, kind, mb=None):
+        """None when the machine's capacity check for this kind passes, else why not. `mb` (an item's capacityMb)
+        asks the same rule for that many MB when it is more than the rule's own number, never less: it replaces the
+        command's last argument when the rule says that argument is its MB number (a `t3-capacity` command, or
+        `"mbArg": true`; `t3-capacity 1536` becomes `t3-capacity 3072`) and the `free` rule's availableMb. A rule
+        with neither never passes for it: nothing there says how much it would ask for."""
         cap = (self.cfg['machines'][name].get('capacity') or {})
         rule = cap.get(kind, cap.get('default'))
         if not rule:
             return None
-        rc, out = self.w.run(list(rule['command']))
-        free = rule.get('free')
+        command, free = [str(a) for a in rule['command']], rule.get('free') or {}
+        if free:
+            # read as an item's capacityMb is (1024.0 is 1024). A value that is not a whole number is not guessed at:
+            # the check is not run and the item waits (the config loader refuses such a value too).
+            bad = None if isinstance(free, dict) else ('free', free)
+            for k in ('availableMb', 'swapfreeMb') if bad is None else ():
+                n = whole_mb(free.get(k, 0))
+                if n is None:
+                    bad = (f'free.{k}', free[k])
+                    break
+                free = dict(free, **{k: n})
+            if bad:
+                why = f'{name} capacity unreadable ({bad[0]} {json.dumps(bad[1])} is not a whole number of MB)'
+                return f'waiting for {mb} MB on {name}: {why}' if mb is not None else why
+        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'
+        swapped = mb_arg and len(command) > 1 and re.fullmatch(r'[0-9]+', command[-1]) is not None
+        asked = []
+        if mb is not None and swapped:
+            command[-1] = str(max(mb, int(command[-1])))
+            asked.append(int(command[-1]))
+        if mb is not None and free:
+            free['availableMb'] = max(mb, free['availableMb'])
+            asked.append(free['availableMb'])
+        if mb is not None and not swapped and not free:
+            return (f'waiting for {mb} MB on {name}: its capacity rule ({" ".join(command)}) does not end in an MB '
+                    'number to replace (a t3-capacity command, or "mbArg": true)')
+        why = self.capacity_check(name, command, free)
+        return f'waiting for {max(asked)} MB on {name}: {why}' if why and mb is not None else why
+
+    def capacity_check(self, name, command, free):
+        rc, out = self.w.run(command)
         if free:
             line = next((l for l in (out or '').splitlines() if 'available=' in l), '')
             vals = dict(re.findall(r'(\w+)=(\d+)MB', line))
@@ -1664,9 +1724,9 @@ class Filler:
                 ok = (int(vals['available']) >= int(free.get('availableMb', 0))
                       and int(vals['swapfree']) >= int(free.get('swapfreeMb', 0)))
             except (KeyError, ValueError):
-                return f'{name} capacity unreadable ({" ".join(rule["command"])})'
+                return f'{name} capacity unreadable ({" ".join(command)})'
             return None if ok else f'{name} low on memory ({line.strip()[:80]})'
-        return None if rc == 0 else f'{name} capacity NOT OK ({" ".join(rule["command"])})'
+        return None if rc == 0 else f'{name} capacity NOT OK ({" ".join(command)})'
 
     # --- usage -----------------------------------------------------------------------------------------------
     def usage_cfg(self):
@@ -2267,7 +2327,7 @@ class Filler:
                     reasons.append(backoff)
                     backed = backed or self.hold_on(it, name, self.last_code(it['id'], name))
                     continue
-                r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'])
+                r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'], it.get('capacityMb'))
                 account = skipped = None
                 if not r:
                     account, skipped = self.pick_account(name, it)
