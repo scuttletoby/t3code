@@ -13,6 +13,13 @@ nothing.
 
 ## After ci/v14
 
+### git-clean: allows the `index.sparse` that checkout's own `sparse-checkout disable` writes (#1259)
+
+`git_clean.py check` refused `index.sparse` in `.git/config.worktree`, which git 2.43 (Ubuntu 24.04) writes when
+actions/checkout runs `git sparse-checkout disable` (every checkout without a `sparse-checkout` input). So every
+action that runs the check failed its first step after such a checkout. `index.sparse` with a boolean value now
+passes; any other value is still refused.
+
 ### review rounds: `approach_at: null` is no approach lens
 
 `review.rounds.approach_at` may be `null`: no round requires the approach lens, and `approach_lens` may then be left
