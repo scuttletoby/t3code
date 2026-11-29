@@ -142,7 +142,7 @@ or a default of the administrator's managed policy), `policy` (on only because t
 in the server's `handoff.threads`) or `project:<id>/thread:<id>` (one in a project's). The features are `agentSlots`, `waitFor`,
 `usagePacingGate`, `automaticUpdates`, `reviewRules`, `handoff`, `playtest` and `modelPolicy` (by its
 `mode`; a value that does not decode reads as `enforce`). Not listed, as none is a
-switch: `headlessUsageRefreshInterval` (runs by default in every fork build and only reads usage), MCP
+switch: `headlessUsageRefreshInterval` and `antigravityUsageLimits` (run by default in every fork build and only read usage), MCP
 profiles (nothing applies a profile yet), `usagePacing` and `usagePacingLowerEffort` (only the pacing
 gate acts on them), `waitChecks` (only `waitFor` runs them) and `automaticUpdatesQuietCommand`.
 
