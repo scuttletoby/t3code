@@ -1,0 +1,493 @@
+{
+  "format": "reservation-vectors/1",
+  "//": "The rules of a reservation line (fork-kit/heavy README, Reservations), one source: tests/facts.test.py runs every case through lib/heavy_facts.py reservation_files (the gate's reading: holdsMb, expired notes, notes) and its listing (entries), and fork-kit/gardener/tests/checks.test.py runs every case through the gardener's reservations check over bin/t3-capacity --reservations (gardener: the finding ids, sorted). A case: files in a fresh reserve.d (text, or hex for bytes; ageHours: the file was last written that long before now, negative = in the future), {work} an existing folder, {gone} one that does not exist. entries: only the keys given are compared; notes: each is a part of one note, in order, of the notes that are not about an expired line. Every expected value is worked by hand from now.",
+  "now": "2026-11-28T12:00:00+00:00",
+  "defaultDays": 7,
+  "soonDays": 2,
+  "cases": [
+    {
+      "name": "old format, written 2 days ago",
+      "why": "A line without until= (the format before every reservation had an end) still holds, and ends 7 days after its file was last written.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work}\n",
+          "ageHours": 48
+        }
+      },
+      "expect": {
+        "holdsMb": 1536,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-12-03T12:00Z",
+            "endsFrom": "default",
+            "folderMissing": false,
+            "fileTimeFuture": false
+          }
+        ],
+        "gardener": ["reservations.active"]
+      }
+    },
+    {
+      "name": "old format, written 8 days ago",
+      "why": "The forgotten reservation: past its default end it holds nothing and says it expired.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work}\n",
+          "ageHours": 192
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 1,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "expired",
+            "until": "2026-11-27T12:00Z",
+            "endsFrom": "default"
+          }
+        ],
+        "gardener": ["reservations.expired"]
+      }
+    },
+    {
+      "name": "old format, ends tomorrow",
+      "why": "6 days old: it holds, and the daily report warns that it ends within 2 days.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work}\n",
+          "ageHours": 144
+        }
+      },
+      "expect": {
+        "holdsMb": 1536,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-11-29T12:00Z",
+            "endsFrom": "default"
+          }
+        ],
+        "gardener": ["reservations.ending"]
+      }
+    },
+    {
+      "name": "until= date ahead, old file",
+      "why": "An explicit until= decides the end, however old the file is.",
+      "files": {
+        "r.conf": {
+          "text": "2048 {work} until=2026-12-10\n",
+          "ageHours": 720
+        }
+      },
+      "expect": {
+        "holdsMb": 2048,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-12-10",
+            "endsFrom": "until"
+          }
+        ],
+        "gardener": ["reservations.active"]
+      }
+    },
+    {
+      "name": "until= today",
+      "why": "A date holds through that UTC day.",
+      "files": {
+        "r.conf": {
+          "text": "512 {work} until=2026-11-28\n",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 512,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-11-28",
+            "endsFrom": "until"
+          }
+        ],
+        "gardener": ["reservations.ending"]
+      }
+    },
+    {
+      "name": "until= yesterday",
+      "why": "Past its date it holds nothing, even in a file written a minute ago.",
+      "files": {
+        "r.conf": {
+          "text": "512 {work} until=2026-11-27\n",
+          "ageHours": 0
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 1,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "expired",
+            "until": "2026-11-27",
+            "endsFrom": "until"
+          }
+        ],
+        "gardener": ["reservations.expired"]
+      }
+    },
+    {
+      "name": "until= ISO times",
+      "why": "An ISO time in UTC (Z), with an offset (turned into UTC), or past by a minute.",
+      "files": {
+        "r.conf": {
+          "text": "100 {work} until=2026-11-28T11:59Z\n200 {work} until=2026-12-01T00:00+02:00\n",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 200,
+        "expired": 1,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "expired",
+            "until": "2026-11-28T11:59Z",
+            "endsFrom": "until"
+          },
+          {
+            "file": "r.conf",
+            "line": 2,
+            "state": "active",
+            "until": "2026-11-30T22:00Z",
+            "endsFrom": "until"
+          }
+        ],
+        "gardener": ["reservations.active", "reservations.expired"]
+      }
+    },
+    {
+      "name": "a bad until=",
+      "why": "A broken until= never makes a line hold for good nor drop at once: a note, and it ends as without it (the default).",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work} until=2026-13-45\n1536 {work} until=soon\n",
+          "ageHours": 24
+        }
+      },
+      "expect": {
+        "holdsMb": 3072,
+        "expired": 0,
+        "notes": ["until= not read", "until= not read"],
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-12-04T12:00Z",
+            "endsFrom": "default"
+          },
+          {
+            "file": "r.conf",
+            "line": 2,
+            "state": "active",
+            "until": "2026-12-04T12:00Z",
+            "endsFrom": "default"
+          }
+        ],
+        "gardener": ["reservations.active", "reservations.active"]
+      }
+    },
+    {
+      "name": "ttl= and until= together",
+      "why": "The earlier end wins.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work} ttl=2h until=2026-12-10\n",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 1536,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-11-28T13:00Z",
+            "endsFrom": "ttl"
+          }
+        ],
+        "gardener": ["reservations.ending"]
+      }
+    },
+    {
+      "name": "an end too far for a date",
+      "why": "The longest ttl= (999999d) still reads as a date, and until=9999-12-31 ends at 9000-01-01: never a crash.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work} ttl=999999d\n1 {work} until=9999-12-31\n",
+          "ageHours": 0
+        }
+      },
+      "expect": {
+        "holdsMb": 1537,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "4764-10-24T12:00Z",
+            "endsFrom": "ttl"
+          },
+          {
+            "file": "r.conf",
+            "line": 2,
+            "state": "active",
+            "until": "9000-01-01T00:00Z",
+            "endsFrom": "until"
+          }
+        ],
+        "gardener": ["reservations.active", "reservations.active"]
+      }
+    },
+    {
+      "name": "an empty file",
+      "why": "Nothing to hold, nothing to report.",
+      "files": {
+        "r.conf": {
+          "text": "",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 0,
+        "entries": [],
+        "gardener": []
+      }
+    },
+    {
+      "name": "comments and blank lines only",
+      "why": "Not lines.",
+      "files": {
+        "r.conf": {
+          "text": "# kept for a big build\n\n   \n",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 0,
+        "entries": [],
+        "gardener": []
+      }
+    },
+    {
+      "name": "malformed lines",
+      "why": "Each holds nothing and is reported, never read as a smaller size.",
+      "files": {
+        "r.conf": {
+          "text": "garbage\n1536 relative/path\n-5 {work}\n1536\n",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "ignored"
+          },
+          {
+            "file": "r.conf",
+            "line": 2,
+            "state": "ignored"
+          },
+          {
+            "file": "r.conf",
+            "line": 3,
+            "state": "ignored"
+          },
+          {
+            "file": "r.conf",
+            "line": 4,
+            "state": "ignored"
+          }
+        ],
+        "gardener": [
+          "reservations.ignored",
+          "reservations.ignored",
+          "reservations.ignored",
+          "reservations.ignored"
+        ]
+      }
+    },
+    {
+      "name": "a file that is not text",
+      "why": "It cannot be read: it holds nothing and is reported.",
+      "files": {
+        "bin.conf": {
+          "hex": "fffe31303030202f780a",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "bin.conf",
+            "line": null,
+            "state": "unreadable"
+          }
+        ],
+        "gardener": ["reservations.unreadable"]
+      }
+    },
+    {
+      "name": "a folder that no longer exists",
+      "why": "It still holds until its end (the gate stays safe), and the report says the folder is gone.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {gone}\n",
+          "ageHours": 24
+        }
+      },
+      "expect": {
+        "holdsMb": 1536,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "folderMissing": true
+          }
+        ],
+        "gardener": ["reservations.active", "reservations.folder-missing"]
+      }
+    },
+    {
+      "name": "a file written in the future",
+      "why": "Its default end counts from its file time (it holds, never ends at once), and the report says so.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work}\n",
+          "ageHours": -72
+        }
+      },
+      "expect": {
+        "holdsMb": 1536,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-12-08T12:00Z",
+            "endsFrom": "default",
+            "fileTimeFuture": true
+          }
+        ],
+        "gardener": ["reservations.active", "reservations.file-time-future"]
+      }
+    },
+    {
+      "name": "a file written in the future with until=",
+      "why": "until= does not count from the file time: nothing to report about it.",
+      "files": {
+        "r.conf": {
+          "text": "1536 {work} until=2026-12-20\n",
+          "ageHours": -72
+        }
+      },
+      "expect": {
+        "holdsMb": 1536,
+        "expired": 0,
+        "entries": [
+          {
+            "file": "r.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-12-20",
+            "fileTimeFuture": false
+          }
+        ],
+        "gardener": ["reservations.active"]
+      }
+    },
+    {
+      "name": "files that are not .conf",
+      "why": "Only *.conf files are reservations.",
+      "files": {
+        "r.conf.bak": {
+          "text": "1536 {work}\n",
+          "ageHours": 1
+        },
+        "notes.txt": {
+          "text": "1536 {work}\n",
+          "ageHours": 1
+        }
+      },
+      "expect": {
+        "holdsMb": 0,
+        "expired": 0,
+        "entries": [],
+        "gardener": []
+      }
+    },
+    {
+      "name": "several files",
+      "why": "Read in name order; each line has its own end.",
+      "files": {
+        "b.conf": {
+          "text": "512 {work} until=2026-12-31\n",
+          "ageHours": 1
+        },
+        "a.conf": {
+          "text": "1024 {work}\n",
+          "ageHours": 200
+        }
+      },
+      "expect": {
+        "holdsMb": 512,
+        "expired": 1,
+        "entries": [
+          {
+            "file": "a.conf",
+            "line": 1,
+            "state": "expired"
+          },
+          {
+            "file": "b.conf",
+            "line": 1,
+            "state": "active",
+            "until": "2026-12-31"
+          }
+        ],
+        "gardener": ["reservations.active", "reservations.expired"]
+      }
+    }
+  ]
+}
