@@ -115,6 +115,8 @@ interface World {
   factsGate?: Deferred.Deferred<void> | undefined;
   /** Told when both linked machines' facts were asked for under the gate. */
   factsAsked?: Deferred.Deferred<void>;
+  /** Runs at each send, before its outcome (a test changes the world mid-call). */
+  onSend?: (there: string) => Effect.Effect<void>;
 }
 
 const newWorld = (): World => ({
@@ -273,6 +275,7 @@ const delegateTaskIn =
       const there = input.target?.environmentId ?? "here";
       world.sent.push(there);
       world.targets.push(input.target);
+      if (world.onSend !== undefined) yield* world.onSend(there);
       if (world.gate !== undefined) yield* Deferred.await(world.gate);
       const outcome = world.outcomes.get(there)?.shift() ?? "ok";
       if (outcome === "ok") return resultFor(there);
@@ -330,6 +333,47 @@ const storedPick = (clientRequestId = "call-1") =>
     };
     return record.picks[pickKey(baseScope.requestNamespace, parentThreadId, clientRequestId)]
       ?.environmentId;
+  });
+
+/** Writes the store with `picks` (call id → machine), as an earlier try left it. */
+const writePicks = (picks: Record<string, string>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs.writeFileString(
+      yield* picksFile,
+      JSON.stringify({
+        version: 1,
+        picks: Object.fromEntries(
+          Object.entries(picks).map(([clientRequestId, environmentId]) => [
+            pickKey(baseScope.requestNamespace, parentThreadId, clientRequestId),
+            { environmentId, recordedAt: DateTime.formatIso(DateTime.makeUnsafe(NOW)) },
+          ]),
+        ),
+      }),
+    );
+  });
+
+/** A `remote-delegate` receipt here for call-1, with its task recorded for `environmentId`. */
+const recordRemote = (world: World, environmentId: string | undefined) => {
+  const remoteId = delegateCommandId(baseScope.requestNamespace, "call-1", "remote-delegate");
+  world.receipts.add(remoteId);
+  if (environmentId !== undefined) {
+    world.remoteTasks.set(
+      IdAllocator.derive.delegatedTaskNode({ commandId: remoteId }),
+      environmentId,
+    );
+  }
+};
+
+/** Runs `body` with `target`'s mode set to `mode`, restoring it after (the file stays readable). */
+const withMode = <A, E, R>(target: string, mode: number, body: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    return yield* Effect.acquireUseRelease(
+      fs.chmod(target, mode).pipe(Effect.orDie),
+      () => body,
+      () => fs.chmod(target, 0o755).pipe(Effect.orDie),
+    );
   });
 
 const run = <A, E>(
@@ -722,6 +766,148 @@ describe("fork placement enforce (P8)", () => {
           success(yield* delegateIn(world));
           assert.deepStrictEqual(world.sent, [boxId]);
           assert.strictEqual(yield* storedPick(), boxId);
+        }),
+      );
+    });
+
+    describe("a call sent to a linked machine before, its pick lost (only its receipts here)", () => {
+      // Receipts are read before the mode, the links and the model, so none of these runs it here.
+      it.effect.each([
+        ["placement was set to off", (world: World): void => void (world.mode = "off")],
+        ["placement was set to advise", (world: World): void => void (world.mode = "advise")],
+        [
+          "Linked environments was turned off in Settings",
+          (world: World): void => void (world.linksEnabled = false),
+        ],
+      ] as const)("%s: sent to that machine again, never run here", ([, change]) => {
+        const world = newWorld();
+        recordRemote(world, box2Id);
+        change(world);
+        return run(
+          world,
+          Effect.gen(function* () {
+            success(yield* delegateIn(world));
+            assert.deepStrictEqual(world.sent, [box2Id]);
+          }),
+        );
+      });
+
+      it.effect("the call's scope has Linked environments off: sent there, never run here", () => {
+        const world = newWorld();
+        recordRemote(world, box2Id);
+        const scope = { ...baseScope, linkedEnvironments: false };
+        return run(
+          world,
+          Effect.gen(function* () {
+            assert.isDefined(success(yield* delegateIn(world, task(), scope)));
+            assert.deepStrictEqual(world.sent, [box2Id]);
+          }),
+        );
+      });
+
+      it.effect("its record names no machine and placement is off: refused", () => {
+        const world = newWorld();
+        recordRemote(world, undefined);
+        world.mode = "off";
+        return run(
+          world,
+          Effect.gen(function* () {
+            assert.strictEqual(failure(yield* delegateIn(world)), PlacementEnforce.lostPickRefusal);
+            assert.deepStrictEqual(world.sent, []);
+          }),
+        );
+      });
+
+      it.effect("its model cannot be read now: refused, never run here", () => {
+        const world = newWorld();
+        recordRemote(world, box2Id);
+        const input = { ...task(), target: { driverKind: ProviderDriverKind.make("claudeAgent") } };
+        return run(
+          world,
+          Effect.gen(function* () {
+            assert.strictEqual(
+              failure(yield* delegateIn(world, input))?.code,
+              "orchestration_error",
+            );
+            assert.deepStrictEqual(world.sent, []);
+          }),
+        );
+      });
+
+      it.effect.each([
+        ["no longer full-access", (world: World) => world.access.set(box2Id, "auto")],
+        ["gone", (world: World) => world.cpu.delete(box2Id)],
+      ] as const)("that machine's link is %s: refused, never run here", ([, change]) => {
+        const world = newWorld();
+        recordRemote(world, box2Id);
+        change(world);
+        return run(
+          world,
+          Effect.gen(function* () {
+            assert.strictEqual(failure(yield* delegateIn(world))?.code, "orchestration_error");
+            assert.deepStrictEqual(world.sent, []);
+          }),
+        );
+      });
+    });
+
+    it.effect.each([
+      ["no longer full-access", (world: World) => world.access.set(boxId, "auto")],
+      ["gone", (world: World) => world.cpu.delete(boxId)],
+    ] as const)(
+      "the stored machine's link is %s: refused, not sent there or anywhere else",
+      ([, change]) => {
+        const world = newWorld();
+        return run(
+          world,
+          Effect.gen(function* () {
+            yield* writePicks({ "call-1": boxId });
+            change(world);
+            assert.strictEqual(failure(yield* delegateIn(world))?.code, "orchestration_error");
+            assert.deepStrictEqual(world.sent, []);
+            assert.strictEqual(yield* storedPick(), boxId);
+          }),
+        );
+      },
+    );
+
+    it.effect("a pick of here that cannot be stored after a machine refused: refused", () => {
+      const world = newWorld();
+      world.outcomes.set(boxId, ["slots_full"]);
+      world.outcomes.set(box2Id, ["slots_full"]);
+      return run(
+        world,
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const folder = path.dirname(yield* picksFile);
+          const fs = yield* FileSystem.FileSystem;
+          // The second machine's pick is stored, then the folder takes no more writes.
+          world.onSend = (there) =>
+            there === box2Id ? fs.chmod(folder, 0o555).pipe(Effect.orDie) : Effect.void;
+          const result = yield* delegateIn(world).pipe(
+            Effect.ensuring(fs.chmod(folder, 0o755).pipe(Effect.orDie)),
+          );
+          assert.strictEqual(failure(result)?.code, "orchestration_error");
+          assert.deepStrictEqual(world.sent, [boxId, box2Id]);
+          // Nothing ran here, so a retry going to the stored machine starts it once.
+          assert.strictEqual(yield* storedPick(), box2Id);
+        }),
+      );
+    });
+
+    it.effect("a store that cannot be read: refused, and the file is kept as it was", () => {
+      const world = newWorld();
+      return run(
+        world,
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const file = yield* picksFile;
+          yield* writePicks({ "call-other": box2Id });
+          const before = yield* fs.readFileString(file);
+          const result = yield* withMode(file, 0o000, delegateIn(world));
+          assert.strictEqual(failure(result)?.code, "orchestration_error");
+          assert.deepStrictEqual(world.sent, []);
+          assert.strictEqual(yield* fs.readFileString(file), before);
         }),
       );
     });

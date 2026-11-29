@@ -805,13 +805,19 @@ the caller cannot send work to another machine (Linked environments off, no call
 orchestration capability, no full-access link). The reply's note says where it runs and why.
 
 The pick is stored per call (the caller's session, the parent thread, the `clientRequestId`) in
-`placement-picks.json` in the state folder before the task is sent. A retry goes to the same
-machine, also after a restart or a change of `mode` (to `off` too), and moves on only after one of
-those two refusals. A call with no stored pick is checked against its receipts here first: one that
-already ran here stays here, one recorded for a linked machine goes there again, and one recorded
-for a machine whose record cannot be read is refused rather than started twice. Picks older than 7
-days are dropped at the next write; a file this build cannot read gives no picks and is replaced at
-the next write. Two tries of one call at the same time run one after the other.
+`placement-picks.json` in the state folder before the task is sent. A retry is checked first, before
+`mode`, Linked environments, the links and the model are read: it goes to the same machine, also
+after a restart or a change of `mode` (to `off` too), and moves on only after one of those two
+refusals. A pick of this machine never moves on: a retry stays here, and upstream's own checks
+decide. A call with no stored pick is checked against its receipts here: one that already ran here
+stays here, one recorded for a linked machine goes there again, and one recorded for a machine whose
+record cannot be read is refused rather than started twice. A retry to a linked machine whose link
+is no longer unexpired and full-access is refused, never sent elsewhere or run here. Picks older
+than 7 days are dropped at the next write; a file this build cannot decode gives no picks and is
+replaced at the next write. A file that is there but cannot be read is left as it is, and a call
+whose receipts do not answer is refused (nothing sent; retry). When a machine refused in the call
+and the pick of this machine cannot be stored, the call is refused rather than run here. Two tries
+of one call at the same time run one after the other.
 
 A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
 While `mode` is `advise` or `enforce`, a `delegate_task` that names a `target.environmentId` and

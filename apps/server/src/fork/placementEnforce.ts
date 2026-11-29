@@ -101,8 +101,9 @@ const withKeyLock = <A, E, R>(key: string | undefined, effect: Effect.Effect<A, 
 
 /**
  * Places `input` or returns `undefined` (upstream's call then runs as before). Only a worktree
- * child whose call names neither a machine nor a project is placed. A call whose pick is stored
- * goes there whatever `placement.mode` says now; any other only while it is `enforce`.
+ * child whose call names neither a machine nor a project is placed. A retry (its pick stored, or
+ * its receipts here) goes where it went before whatever `placement.mode`, the links or the model
+ * say now, or is refused; any other call is placed only while the mode is `enforce`.
  */
 export const delegate = Effect.fn("PlacementEnforce.delegate")(function* (
   scope: Scope,
@@ -129,18 +130,31 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
 ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult | undefined, OrchestratorMcpFailure> {
   const thread = scope.thread;
   const picks = yield* makePlacementPicks;
+  const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+  /** The machines asked in this call that refused and started nothing, in turn. */
+  const refusals: Array<Refusal> = [];
   const stay = (why: string) =>
     PlacementAdvice.handNote(scope, hereNote(why)).pipe(Effect.as(undefined));
-  /** Kept here, the pick stored so a retry stays (unstored, upstream's receipts still hold it). */
+  const unsent = (issue: string) =>
+    new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: `${WHY_STORE_FAILED} (${issue}). Nothing was sent; retry with the same clientRequestId.`,
+    });
+  /**
+   * Kept here, the pick stored so a retry stays. Unstored, upstream's receipts still hold it,
+   * unless a machine that refused in this call is the stored pick: a retry would go there and
+   * start it a second time, so the call is refused instead.
+   */
   const keepHere = Effect.fn("PlacementEnforce.keepHere")(function* (why: string) {
     if (key !== undefined && picks !== undefined) {
-      yield* picks
-        .set(key, scope.environmentId)
-        .pipe(Effect.catch((issue) => Effect.logWarning("placement.pick-not-stored", { issue })));
+      const stored = yield* picks.set(key, scope.environmentId).pipe(Effect.result);
+      if (Result.isFailure(stored)) {
+        if (refusals.length > 0) return yield* unsent(stored.failure);
+        yield* Effect.logWarning("placement.pick-not-stored", { issue: stored.failure });
+      }
     }
     return yield* stay(why);
   });
-  const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
 
   /**
    * What the task runs as there: the parent's driver and model unless the call names them. An
@@ -191,32 +205,83 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
       target: { ...target, environmentId: environmentId as EnvironmentId },
     }).pipe(Effect.result);
   });
-  const unsent = (issue: string) =>
-    new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: `${WHY_STORE_FAILED} (${issue}). Nothing was sent; retry with the same clientRequestId.`,
-    });
 
-  const refusals: Array<Refusal> = [];
-
-  // A retry: the stored machine, whatever the mode is now, so the task never starts on two.
-  const stored = key === undefined || picks === undefined ? undefined : yield* picks.get(key);
-  if (stored !== undefined) {
-    if (stored === scope.environmentId) return yield* stay(WHY_RETRY_HERE);
+  /**
+   * What a retry to `environmentId` (a machine this call went to before) sends, or a refusal:
+   * nothing else may run it, here or elsewhere, since it may have started there.
+   */
+  const retryTarget = Effect.fn("PlacementEnforce.retryTarget")(function* (environmentId: string) {
+    if (!(yield* hasFullAccessLink(environmentId))) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `This call was sent to linked machine ${environmentId} before, and that machine no longer has an unexpired full-access link here. Nothing was sent again; link it with full access and retry with the same clientRequestId, or pass target.environmentId yourself.`,
+      });
+    }
     const placed = yield* placedTarget;
     if (placed === undefined || typeof placed === "string") {
       return yield* new OrchestratorMcpFailure({
         code: "orchestration_error",
-        message: `This call was sent to linked machine ${stored} before, but what it runs as cannot be read now (${placed ?? "the parent thread was not found"}). Nothing was sent again; retry with the same clientRequestId.`,
+        message: `This call was sent to linked machine ${environmentId} before, but what it runs as cannot be read now (${placed ?? "the parent thread was not found"}). Nothing was sent again; retry with the same clientRequestId.`,
       });
     }
-    const sent = yield* delegateTask(scope, {
-      ...input,
-      target: { ...placed.target, environmentId: stored as EnvironmentId },
-    }).pipe(Effect.result);
-    if (Result.isSuccess(sent)) return withNote(sent.success, sentNote(stored, [], true));
-    if (!startsNothing(sent.failure)) return yield* sent.failure;
-    refusals.push({ environmentId: stored, failure: sent.failure });
+    return placed.target;
+  });
+
+  // A retry first, before the mode, the links or the model are read: a call that went somewhere
+  // before goes there again whatever they say now (`off` too), so it never starts on two machines.
+  if (key !== undefined) {
+    const stored =
+      picks === undefined ? Result.succeed(undefined) : yield* picks.get(key).pipe(Effect.result);
+    const pick = Result.isSuccess(stored) ? stored.success : undefined;
+    if (pick === scope.environmentId) return yield* stay(WHY_RETRY_HERE);
+    if (pick !== undefined) {
+      const target = yield* retryTarget(pick);
+      const sent = yield* delegateTask(scope, {
+        ...input,
+        target: { ...target, environmentId: pick as EnvironmentId },
+      }).pipe(Effect.result);
+      if (Result.isSuccess(sent)) return withNote(sent.success, sentNote(pick, [], true));
+      if (!startsNothing(sent.failure)) return yield* sent.failure;
+      refusals.push({ environmentId: pick, failure: sent.failure });
+    } else if (Option.isSome(threads) && input.clientRequestId !== undefined) {
+      // No stored pick (a lost or older store, a mode switched on since): the receipts here say
+      // where the call ran, so it is never started a second time elsewhere.
+      const localId = delegateCommandId(
+        scope.requestNamespace,
+        input.clientRequestId,
+        "delegate-task",
+      );
+      if (yield* threads.value.hasReceipt(localId)) return yield* stay(WHY_RAN_HERE);
+      const remoteId = delegateCommandId(
+        scope.requestNamespace,
+        input.clientRequestId,
+        "remote-delegate",
+      );
+      if (yield* threads.value.hasReceipt(remoteId)) {
+        const taskId = IdAllocator.derive.delegatedTaskNode({ commandId: remoteId });
+        const there =
+          thread === undefined
+            ? undefined
+            : yield* threads.value
+                .getThreadRecords(thread.threadId, ["subagents"], { subagentIds: [taskId] })
+                .pipe(
+                  Effect.map(({ subagents }) => subagents[0]?.remoteChild?.environmentId),
+                  Effect.orElseSucceed(() => undefined),
+                );
+        if (there === undefined) return yield* lostPickRefusal;
+        const target = yield* retryTarget(there);
+        const sent = yield* sendTo(there, target).pipe(Effect.mapError(unsent));
+        if (Result.isSuccess(sent)) return withNote(sent.success, sentNote(there, [], true));
+        return yield* sent.failure;
+      }
+    }
+    // The store cannot be read and no receipt answers: a pick may be in it, so nothing is sent.
+    if (pick === undefined && Result.isFailure(stored)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `Where this call went before cannot be read now (${stored.failure}). Nothing was sent; retry with the same clientRequestId.`,
+      });
+    }
   }
 
   const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -241,35 +306,6 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
   const placed = yield* placedTarget;
   if (placed === undefined) return yield* keepHere(WHY_RANK_FAILED);
   if (typeof placed === "string") return yield* keepHere(placed);
-
-  // No stored pick, but the call may have run before (an older store, a mode switched on since):
-  // its receipts here say where, so it is never started a second time elsewhere.
-  if (stored === undefined && input.clientRequestId !== undefined) {
-    const localId = delegateCommandId(
-      scope.requestNamespace,
-      input.clientRequestId,
-      "delegate-task",
-    );
-    if (yield* threads.value.hasReceipt(localId)) return yield* keepHere(WHY_RAN_HERE);
-    const remoteId = delegateCommandId(
-      scope.requestNamespace,
-      input.clientRequestId,
-      "remote-delegate",
-    );
-    if (yield* threads.value.hasReceipt(remoteId)) {
-      const taskId = IdAllocator.derive.delegatedTaskNode({ commandId: remoteId });
-      const there = yield* threads.value
-        .getThreadRecords(thread.threadId, ["subagents"], { subagentIds: [taskId] })
-        .pipe(
-          Effect.map(({ subagents }) => subagents[0]?.remoteChild?.environmentId),
-          Effect.orElseSucceed(() => undefined),
-        );
-      if (there === undefined) return yield* lostPickRefusal;
-      const sent = yield* sendTo(there, placed.target).pipe(Effect.mapError(unsent));
-      if (Result.isSuccess(sent)) return withNote(sent.success, sentNote(there, [], true));
-      return yield* sent.failure;
-    }
-  }
 
   const advice = yield* PlacementAdvice.make();
   const ranked = yield* advice
@@ -321,6 +357,22 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
   // Every machine that fits refused, and this one is not among them: the last refusal stands.
   const last = refusals.at(-1);
   return last === undefined ? yield* keepHere(WHY_RANK_FAILED) : yield* last.failure;
+});
+
+/** Whether `environmentId` has an unexpired full-access link here now (a retry is sent only so). */
+const hasFullAccessLink = Effect.fn("PlacementEnforce.hasFullAccessLink")(function* (
+  environmentId: string,
+) {
+  const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+  if (Option.isNone(links)) return false;
+  const link = yield* links.value
+    .get(environmentId as EnvironmentId)
+    .pipe(Effect.orElseSucceed(() => Option.none()));
+  if (Option.isNone(link)) return false;
+  return (
+    link.value.access === "full-access" &&
+    DateTime.isGreaterThan(link.value.expiresAt, yield* DateTime.now)
+  );
 });
 
 /**

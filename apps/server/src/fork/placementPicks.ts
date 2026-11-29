@@ -74,11 +74,15 @@ const lockFor = (filePath: string) => {
 
 export interface PlacementPicks {
   /**
-   * The machine stored for `key`, if any. A file that is missing reads as no pick; one that cannot
-   * be read or decoded reads as none too, logged: the caller then checks the task's receipts.
+   * The machine stored for `key`, if any. A file that is missing reads as no pick; one that does
+   * not decode reads as none too, logged: the caller then checks the task's receipts. Fails when
+   * the file is there but cannot be read: a pick may be in it.
    */
-  readonly get: (key: string) => Effect.Effect<string | undefined>;
-  /** Stores `environmentId` for `key`, over any earlier pick. Fails when it cannot write. */
+  readonly get: (key: string) => Effect.Effect<string | undefined, string>;
+  /**
+   * Stores `environmentId` for `key`, over any earlier pick. Fails when it cannot write, and when
+   * the file cannot be read, which is then left as it is (its other picks are not wiped).
+   */
   readonly set: (key: string, environmentId: string) => Effect.Effect<void, string>;
 }
 
@@ -95,22 +99,26 @@ export const makePlacementPicks: Effect.Effect<PlacementPicks | undefined> = Eff
     const path = paths.value;
     const filePath = path.join(config.value.stateDir, PLACEMENT_PICKS_FILE);
     const lock = lockFor(filePath);
-    const read: Effect.Effect<ReadonlyMap<string, PickRecord>> = fs.readFileString(filePath).pipe(
-      Effect.map(decodePicks),
-      Effect.catch((error) =>
-        Effect.succeed(
+    /** The stored picks; a file that does not decode gives none (logged), as a lost store. */
+    const read: Effect.Effect<ReadonlyMap<string, PickRecord>, string> = fs
+      .readFileString(filePath)
+      .pipe(
+        Effect.catch((error) =>
           error._tag === "PlatformError" && error.reason._tag === "NotFound"
-            ? new Map<string, PickRecord>()
-            : `it cannot be read (${error.message})`,
+            ? Effect.undefined
+            : Effect.fail(
+                `${PLACEMENT_PICKS_FILE} in the server's state folder cannot be read (${error.message})`,
+              ),
         ),
-      ),
-      Effect.tap((picks) =>
-        typeof picks === "string"
-          ? Effect.logWarning("placement.picks-file-unreadable", { issue: picks })
-          : Effect.void,
-      ),
-      Effect.map((picks) => (typeof picks === "string" ? new Map<string, PickRecord>() : picks)),
-    );
+        Effect.flatMap((text) => {
+          const picks = text === undefined ? new Map<string, PickRecord>() : decodePicks(text);
+          return typeof picks === "string"
+            ? Effect.logWarning("placement.picks-file-undecodable", { issue: picks }).pipe(
+                Effect.as(new Map<string, PickRecord>()),
+              )
+            : Effect.succeed(picks);
+        }),
+      );
     return {
       get: (key) => read.pipe(Effect.map((picks) => picks.get(key)?.environmentId)),
       set: (key, environmentId) =>
