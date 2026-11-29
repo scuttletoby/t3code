@@ -49,6 +49,12 @@
         ],
         "lenses": ["merge-path", "state"]
       },
+      {
+        "name": "answer-rules",
+        "weight": "critical",
+        "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
+        "lenses": ["code", "merge-path", "state"]
+      },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],
     "lenses": {
