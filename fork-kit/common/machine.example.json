@@ -2,7 +2,8 @@
   "version": 1,
   "alert": {
     "command": ["/srv/example/bin/notify-owner", "--topic", "machine"],
-    "timeoutSeconds": 60
+    "timeoutSeconds": 60,
+    "readsFiles": ["/srv/example/etc/notify-owner.key"]
   },
   "heavy": {
     "sweep": {
