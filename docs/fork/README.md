@@ -245,8 +245,9 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
-- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
-  account order yet, neither a project's nor the server's.
+- `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
+  read an order. Remote handoffs and `create_threads` read no account order yet, neither a
+  project's nor the server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -1673,9 +1674,12 @@ assistant (the agent in T3 thread ...) sent this message, not the user" in place
 "agent in T3 thread" note ([#879](https://github.com/scuttletoby/t3code/issues/879)). It follows the
 same rule: an archived, deleted, missing or nested `assistant` thread gives upstream's note, and an
 unarchive gives the assistant's back. The server follows the setting and that thread's archive,
-unarchive and delete as they happen. If it cannot read the thread, it gives upstream's note; if it
-loses the thread events, it gives upstream's note until it restarts. A message from a linked machine
-never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
+unarchive and delete as they happen: for each pointer it reads where the thread's events stand, then
+the thread, then streams the thread's events from that point, so a change between the read and the
+start of the stream is not missed (at boot either). If it cannot read the thread, it gives
+upstream's note until the thread's next event; if it cannot read where the events stand, until
+`assistant` changes. If it loses the thread events, or the follow stops on an error, it gives
+upstream's note until it restarts. A message from a linked machine never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
 stored with the message. So in a later handoff transcript, an old message is labelled by who holds
 the role then: after `assistant` moves, the old assistant's earlier messages read as upstream's
 note, and the new assistant's earlier messages read as the assistant's. Both notes say "not the
@@ -1964,6 +1968,27 @@ On the web, with it on:
 - While a search runs, the calm view steps aside, so the search finds every thread.
 - The project filter applies first: role rows outside it are not shown.
 
+On the phone ([#878](https://github.com/scuttletoby/t3code/issues/878), `apps/mobile/src/fork/calmSidebar`)
+the calm view has its own switch: **Settings → General → Calm view**. The phone has no client
+settings file, so the switch is kept per device in the fork's own key-value store (expo-sqlite's
+`kv-store`, its own database file), not in upstream's mobile preferences. Only the stored text
+`true` is on: a phone that never set it, a value that could not be read or any other value reads as
+off, and the group as closed. With it on, the home list shows:
+
+- the role threads first (assistant, then orchestrators), drawn with the list's own row;
+- **Other threads (N)** (or "Other threads in _project_ (N)" while a project is picked), with "W
+  waiting" as on the web. Tapping it opens or folds the group; it starts closed;
+- upstream's rows without the role threads and, while the group is closed, without the folded ones.
+  Only the threads above upstream's shelves fold: the Working, Snoozed and Settled shelves stay as
+  upstream draws them, with upstream's own "Show more" footer. The thread open in the side column is
+  never folded.
+
+A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
+object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
+`.github/fork-seams.json`): the hook call and its props spread in `HomeScreen.tsx`, and
+`<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
+count upstream's order.
+
 ### `client.ownerQuestionsPage`
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
@@ -2176,6 +2201,8 @@ switch.
 - [playtest.md](playtest.md): the playtest adapter contract (steps, environment, exit codes).
 - [handoff.md](handoff.md): handoff instead of compaction (when, the quiet rule, the message).
 - [assistant.md](assistant.md): the assistant thread (setup, its profile, what it cannot do yet).
+- [phone-build.md](phone-build.md): the fork's Android app build (its own id and key, the owner's
+  one-time key set-up, limits).
 - [run-records.md](run-records.md): one record per agent run (usage, time, labels) and the weekly
   summary.
 - [delegate-prepare.md](delegate-prepare.md): set up a checkout (merge, install, baseline tests)
