@@ -690,12 +690,13 @@ class Pull(gf.Temp):
         self.assertEqual(code, 0, out)
         self.assertIn('git could not start (FileNotFoundError)', out)
         with open(os.path.join(bin_dir, 'git'), 'w') as f:               # a git that hangs, with a child of its own
-            f.write(f'#!/bin/sh\n{shutil.which("sleep")} 30 &\nexec {shutil.which("sleep")} 30\n')
+            # 10 s, not longer: the red check's copy without the kill waits all of it
+            f.write(f'#!/bin/sh\n{shutil.which("sleep")} 10 &\nexec {shutil.which("sleep")} 10\n')
         os.chmod(os.path.join(bin_dir, 'git'), 0o755)
         start = time.monotonic()
         with mock.patch.dict(os.environ, {'PATH': bin_dir}), mock.patch.object(cli, 'PULL_TIMEOUT', 1):
             code, out = self.run_cli('run', '--force')
-        self.assertLess(time.monotonic() - start, 15, 'the hanging pull and its child were not stopped')
+        self.assertLess(time.monotonic() - start, 8, 'the hanging pull and its child were not stopped')
         self.assertEqual(code, 0, out)
         self.assertIn('git pull ran past 1 s and was stopped', out)
         self.assertEqual(self.state()['doneDay'], '2026-11-23')
