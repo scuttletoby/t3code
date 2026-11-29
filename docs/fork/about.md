@@ -41,6 +41,9 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
 - Usage history: the server records each account's usage-limit readings and reads them every 10
   minutes while no app is open. On by default (read only); settings file only
   (`headlessUsageRefreshInterval`).
+- Antigravity limits: a Google account Antigravity instance shows its plan limits from the CLI's
+  own `/usage` report, read with that instance's own sign-in. On by default (read only); settings
+  file only (`antigravityUsageLimits`).
 - Limit on running agents: a new sub-agent is refused above a number of running agents per machine
   or account, or below a free-memory floor, and can wait for a free slot. Settings → Fork → Limit on
   running agents.
