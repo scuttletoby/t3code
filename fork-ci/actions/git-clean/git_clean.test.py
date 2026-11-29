@@ -328,6 +328,20 @@ class Allowed(Base):
                 git(repo, 'sparse-checkout', 'set', cone, 'a.txt' if cone == '--no-cone' else 'd')
                 self.assertEqual(G.problems(repo, self.env()), [])
 
+    def test_the_switches_that_turn_auto_maintenance_off_pass_off_only(self):
+        """Fork CI's tests make each repository from .github/scripts/fork-ci-git-template, whose config turns git's
+        auto maintenance off: switches that run nothing. Only the off value passes."""
+        repo = self.checkout()
+        self.plant(repo, ('maintenance.auto', 'false'), ('receive.autogc', 'false'))
+        self.assertEqual(G.problems(repo, self.env()), [])
+        for key in ('maintenance.auto', 'receive.autogc'):
+            with self.subTest(key=key):
+                self.plant(repo, (key, 'true'))
+                found = G.problems(repo, self.env())
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f"{key} = 'true', not a value actions/checkout writes", found[0])
+                self.plant(repo, (key, 'false'))
+
     def test_index_sparse_holds_a_boolean_only(self):
         repo = self.checkout()
         git(repo, 'sparse-checkout', 'disable')
