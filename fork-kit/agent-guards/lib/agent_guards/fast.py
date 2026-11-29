@@ -1,6 +1,6 @@
 """agent_guards.fast: the fast path of the hooks that run on every Bash call (bin/agent-guards-fast).
 
-Each Bash call runs actions-disable-guard, capacity-pipe-guard, leak-guard and memory-index-guard. Started as a
+Each Bash call runs actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and rule-guard. Started as a
 script, Python compiles a hook's whole file on every call (a script's bytecode is never cached), and
 actions-disable-guard is 5,000 lines: ~30 ms of compiling and ~10 ms of regular expressions before it reads the command, on an idle machine,
 and many times that under memory pressure, up to the hook's timeout, which refuses the call.
@@ -125,8 +125,35 @@ def leak(data, env):
     return not LEAK_NAMES.search(plain)
 
 
+# rule-guard's words: a command with none of them anywhere in its text (quotes and backslashes taken out, as for
+# leak-guard) and no `<<` (a heredoc) breaks none of its rules. The T3 names and the heavy commands' first words come
+# from the machine file; the package runners can start either
+RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp')
+
+
+def rule(data, env):
+    """rule-guard's own first step, as a word search: a Bash or Monitor command that names none of the programs its
+    rules read (git, gh, curl, wget, a T3 name, a heavy command, a package runner) and holds no heredoc."""
+    from agent_guards import config
+    settings, problem = config.load('ruleGuard')
+    if problem:   # the guard says so in its answer
+        return False
+    ev = json.loads(_text(data))
+    if not isinstance(ev, dict):
+        return False
+    if ev.get('tool_name') not in {'Bash', 'Monitor'}:
+        return True
+    cmd = (ev.get('tool_input') or {}).get('command')
+    if not isinstance(cmd, str):
+        return True
+    words = set(RULE_WORDS) | set(settings['t3Names']) | {r['words'][0] for r in settings['heavyCommands']}
+    plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
+    found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
+    return '<<' not in plain and not found.search(plain)
+
+
 FAST = {'actions-disable-guard': actions_disable, 'capacity-pipe-guard': capacity_pipe,
-        'memory-index-guard': memory_index, 'leak-guard': leak}
+        'memory-index-guard': memory_index, 'leak-guard': leak, 'rule-guard': rule}
 
 
 class Late(BaseException):

@@ -1,0 +1,5 @@
+- Change: agent-guards kit: a new hook, `rule-guard`, refuses six written rules that cost a lot when broken once: a CI-skip marker in a commit message, `git stash` that changes the stash, a T3 CLI that is not the running server's, a write to an upstream repo, a whole-repo knip or test run, and an unquoted heredoc with backticks. Each refusal says the fix.
+- Why: these were only lines in the agents' instructions, and each was broken at least once (one local whole-repo knip run filled a machine).
+- Setting: the machine file's `agent-guards.ruleGuard` (`off`, `upstreamRepos`, `t3Names`, `t3Binaries`, `heavyCommands`)
+- Default: on with the kit; no upstream repo and no T3 binary set (every T3 CLI run is refused until one is)
+- PR: [#1220](https://github.com/scuttletoby/t3code/issues/1220)
