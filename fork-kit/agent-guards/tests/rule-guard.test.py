@@ -39,6 +39,17 @@ REFUSED = [
     ('ciSkip', "gh pr merge 12 --squash -b 'body [skip ci]'"),
     ('ciSkip', "bash -c \"git commit -m 'x [skip ci]'\""),
     ('ciSkip', "sudo -u someone git commit -m 'x [skip ci]'"),
+    ('ciSkip', 'git commit -m "x [skip"\' ci]\''),                   # the marker split across quotes
+    ('ciSkip', "git commit -m x --trailer 'skip-checks: true'"),
+    ('ciSkip', 'git commit -m x --trailer=skip-checks:true'),
+    ('ciSkip', "git commit --mess 'x [skip ci]'"),                     # git takes a unique prefix of an option
+    ('ciSkip', "git commit --me='x [skip ci]'"),
+    # a message file written in the same command: its new text, not what is (or is not) on disk yet
+    ('ciSkip', "cat > /nonexistent-rule-guard/m <<'EOF'\nx [skip ci]\nEOF\ngit commit -F /nonexistent-rule-guard/m"),
+    ('ciSkip', "printf 'x [no ci]\\n' > /nonexistent-rule-guard/m && git commit --file=/nonexistent-rule-guard/m"),
+    ('ciSkip', "echo 'x [skip ci]' | tee /nonexistent-rule-guard/m >/dev/null; git commit -F /nonexistent-rule-guard/m"
+     ),
+    ('ciSkip', "git -c alias.ci=commit ci -m 'x [skip ci]'"),
     ('gitStash', 'git stash'),
     ('gitStash', 'git stash -u'),
     ('gitStash', 'git stash push -m wip'),
@@ -52,6 +63,18 @@ REFUSED = [
     ('gitStash', "bash -c 'git stash'"),
     ('gitStash', 'out=$(git stash)'),
     ('gitStash', 'env A=b timeout 30 git stash'),
+    ('gitStash', 'git stash -m list'),                 # a push with the message "list"
+    ('gitStash', 'git ls-files -m | xargs git stash push --'),
+    ('gitStash', 'xargs -I{} git stash push {} < files.txt'),
+    ('gitStash', "find . -name '*.ts' -exec git stash push {} \\;"),
+    ('gitStash', 'find . -execdir git stash push {} +'),
+    ('gitStash', 'git -c alias.st=stash st'),
+    ('gitStash', "git -c 'alias.wip=!git stash' wip"),
+    ('gitStash', '(( x <<= 1 ))\ngit stash'),        # arithmetic, not a heredoc that eats the next line
+    ('gitStash', 'echo $((1 << 3))\ngit stash'),
+    ('gitStash', 'for ((i = 1; i << 2; i++)); do :; done\ngit stash'),
+    ('gitStash', "ssh host 'cd repo && git stash'"),
+    ('gitStash', 'ssh -p 22 host git stash'),
     ('t3Cli', 't3 serve'),
     ('t3Cli', 't3'),
     ('t3Cli', '/usr/local/bin/t3 pair'),
@@ -78,6 +101,13 @@ REFUSED = [
     ('heavy', 'vp check'),
     ('heavy', 'cd ~/work/x && vp i && vp test run'),
     ('heavy', 'nice -n 10 vp run -r test'),
+    ('heavy', 'pnpm knip'),
+    ('heavy', 'pnpm run knip'),
+    ('heavy', 'pnpm run knip:check'),
+    ('heavy', 'npm run knip'),
+    ('heavy', 'vp run -r --cache --concurrency-limit 4 typecheck'),   # flags between the row's words
+    ('heavy', 'vp run --cache -r test'),
+    ('heavy', 'vp test --reporter dot run'),
     ('heredoc', 'cat > /tmp/brief.md <<EOF\nRun `vp test run <file>` first.\nEOF'),
     ('heredoc', 'cat > /tmp/brief.md <<-EOF\n\tRun `ls`.\n\tEOF'),
     ('heredoc', 'tee /tmp/b.md >/dev/null <<END\nthe `x` word\nEND'),
@@ -134,6 +164,19 @@ PASSED = [
     'gh pr merge 12 --squash --subject "x"',
     'git push origin HEAD',
     'gh pr create -R example-up/repo --title x --body y',   # no upstream repo set: that rule does nothing
+    'git stash --help',
+    'git stash -h',
+    'git stash list --oneline',
+    "git commit -m x --trailer 'Co-authored-by: a <a@example.com>'",
+    '(( x <<= 1 ))\necho `date`',
+    'echo $((1 << 3))\necho `date`',
+    "ssh host 'cd repo && vp test run'",                    # runs on another machine: heavy and t3Cli do not apply
+    'ssh host t3 serve',
+    "ssh -i key host 'npx knip'",
+    'vp run -r --filter @t3tools/web test',
+    'vp run --filter @t3tools/web -r typecheck',
+    'vp test src/x.test.ts run',
+    'vp run typecheck',                                     # /tmp holds no package.json: no script to look up
 ]
 
 
@@ -164,6 +207,17 @@ class Rules(unittest.TestCase):
                     with self.subTest(cmd=cmd, want=want):
                         self.assertEqual(G.decide(cmd, d) is not None, want)
             self.assertIsNone(G.decide('git commit -F missing.txt', d))   # nothing to read: no marker found
+            with open(os.path.join(d, 'msg.txt'), 'w') as f:
+                f.write('subject [skip ci]\n')
+            for cmd in ('cat msg.txt | git commit -F -', 'git commit -F - < msg.txt', 'cat < msg.txt | git commit -F -',
+                        'git commit -F /dev/stdin <msg.txt'):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNotNone(G.decide(cmd, d), cmd)
+            # an old file at a reused path: the text the command writes there is what counts
+            for cmd in ("printf 'clean\\n' > msg.txt && git commit -F msg.txt",
+                        "cat > msg.txt <<'EOF'\nclean\nEOF\ngit commit -F msg.txt"):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(G.decide(cmd, d), cmd)
 
     def test_the_marker_is_named_and_the_reason_says_quoting_does_not_help(self):
         why = G.decide("git commit -m 'x [Skip CI]'")
@@ -215,6 +269,8 @@ class Configured(unittest.TestCase):
             git(repo, 'remote', 'add', 'upstream', f'https://github.com/{UP}')
         git(cls.resolved, 'config', 'remote.origin.gh-resolved', 'base')
         git(cls.both, 'config', 'branch.work.remote', 'upstream')
+        git(cls.both, 'config', 'alias.pu', 'push upstream')
+        git(cls.alone, 'config', 'alias.sv', 'stash')
         cls.machine = fx.machine_file(cls.tmp, {'ruleGuard': {
             'upstreamRepos': ['example-up/*'], 't3Binaries': [cls.t3],
             'heavyCommands': [{'words': ['pnpm', 'test'], 'scopedBy': [], 'why': 'the whole suite'}]}})
@@ -272,9 +328,61 @@ class Configured(unittest.TestCase):
         self.assertFalse(self.up('git push upstream HEAD', self.resolved))
 
     def test_curl_sending_to_the_upstream_api_is_refused(self):
-        self.assertTrue(self.up(f'curl -X POST https://api.github.com/repos/{UP}/issues -d @x.json', self.tmp))
-        self.assertTrue(self.up(f'curl --json @x https://api.github.com/repos/{UP}/issues', self.tmp))
-        self.assertFalse(self.up(f'curl -d @x https://api.github.com/repos/{FORK}/issues', self.tmp))
+        api = f'https://api.github.com/repos/{UP}/issues'
+        for cmd in (f'curl -X POST {api} -d @x.json', f'curl --json @x {api}', f"curl -sd '{{}}' {api}",
+                    f'curl -sSXPOST {api}', f'curl -sSX POST {api}', f'curl -sSLd @x {api}', f'curl -sF a=b {api}'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.tmp), cmd)
+        for cmd in (f'curl -d @x https://api.github.com/repos/{FORK}/issues', f'curl -sSL {api}', f'curl -sXGET {api}',
+                    f'curl -sSo out.json {api}', f'curl -sH "Accept: x" {api}'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.tmp), cmd)
+
+    def test_an_explicit_get_is_a_read_whatever_fields_follow(self):
+        """gh sends -f/-F fields as the query string when the method is GET: fields only change the default."""
+        for cmd in (f'gh api -X GET repos/{UP}/issues -f state=all -f per_page=100',
+                    f'gh api --method GET repos/{UP}/pulls -F per_page=100',
+                    f'gh api --method=get repos/{UP}/pulls -f x=y',
+                    f'gh api -XGET repos/{UP}/issues --raw-field state=open',
+                    f'gh api repos/{UP}/issues -X GET -f a=b'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.alone), cmd)
+        for cmd in (f'gh api repos/{UP}/issues -f title=x', f'gh api -X POST repos/{UP}/issues',
+                    f'gh api -X GET repos/{UP}/issues -X POST -f a=b', f'gh api --input body.json repos/{UP}/issues'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.alone), cmd)
+
+    def test_gh_label_clone_writes_into_the_repo_named(self):
+        self.assertTrue(self.up(f'gh label clone {FORK} -R {UP}', self.alone))
+        self.assertFalse(self.up(f'gh label clone {UP} -R {FORK}', self.alone))
+
+    def test_a_push_through_an_unknown_folder_is_judged_not_skipped(self):
+        """`git -C "$WT" push ..`: the folder is not known (a variable). It used to crash the hook (a NUL in the path
+        handed to git), which let the whole command run unchecked. Now the remotes it can see are used, and a push to
+        a remote named upstream is refused where it sees none."""
+        self.assertTrue(self.up('git -C "$WT" push upstream HEAD', self.both))
+        self.assertTrue(self.up('git -C "$WT" push upstream HEAD', self.tmp))     # no clone here: the name says it
+        self.assertTrue(self.up('cd "$WT" && git push upstream HEAD', self.tmp))
+        self.assertTrue(self.up('git -C "$WT" pu HEAD', self.both))              # an alias of the clone it sees
+        self.assertFalse(self.up('git -C "$WT" push origin HEAD', self.both))
+        self.assertFalse(self.up('git -C "$WT" push origin HEAD', self.tmp))
+        self.assertFalse(self.up('git -C "$WT" push', self.alone))
+        why = self.g.decide('git -C "$WT" push origin HEAD && git stash', self.both)
+        self.assertIn('git stash', why)
+        self.assertIsNone(self.g.git_config('/tmp/x\x00y'))   # never raises
+
+    def test_an_error_judging_one_part_does_not_skip_the_others(self):
+        with mock.patch.object(self.g, 'push_upstream', side_effect=RuntimeError('boom')):
+            self.assertIn('git stash', self.g.decide('git push origin HEAD && git stash', self.both))
+            self.assertIn('CI-skip', self.g.decide("git push origin && git commit -m 'x [skip ci]'", self.both))
+            with self.assertRaisesRegex(RuntimeError, 'boom'):   # nothing refused, a part unchecked: fail open, loudly
+                self.g.decide('git push origin HEAD && ls', self.both)
+
+    def test_a_git_alias_is_read_as_what_it_runs(self):
+        self.assertTrue(self.up('git pu HEAD', self.both))
+        self.assertIn('git stash', self.g.decide('git sv', self.alone))
+        self.assertIsNone(self.g.decide('git sv list', self.alone))
+        self.assertIsNone(self.g.decide('git pu HEAD', self.alone))   # no such alias there
 
     def test_the_servers_own_t3_passes_and_any_other_is_refused(self):
         self.assertIsNone(self.g.decide(f'{self.t3} pair', self.tmp))
@@ -312,6 +420,56 @@ class Configured(unittest.TestCase):
                     self.assertIsNotNone(g.decide(still), part)
                 else:   # the bad row is left out, so no heavy row at all
                     self.assertEqual(g.SETTINGS['heavyCommands'], [])
+
+
+class Scripts(unittest.TestCase):
+    """`vp run NAME` (and pnpm, npm, bun, yarn) runs a package.json script: judged as the command it runs, in the
+    nearest package.json from the folder it runs in. The repo's root `test`, `typecheck` and `tc` are whole-repo
+    runs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='rule-guard-scripts-')
+        cls.pkg = os.path.join(cls.tmp, 'packages', 'a')
+        os.makedirs(os.path.join(cls.pkg, 'src'))
+        typecheck = 'vp run -r --cache --concurrency-limit 4 typecheck'
+        for where, scripts in ((cls.tmp, {'test': 'vp run -r test', 'typecheck': typecheck, 'tc': typecheck,
+                                          'test:cached': 'node scripts/test-cached.ts', 'fmt': 'vp fmt',
+                                          'all': 'vp fmt && vp run tc', 'loop': 'vp run loop2', 'loop2': 'vp run loop',
+                                          'lint': 'vp lint'}),
+                               (cls.pkg, {'test': 'vitest run src/a.test.ts',
+                                          'typecheck': 'effect-tsgo tsrs --noEmit'})):
+            with open(os.path.join(where, 'package.json'), 'w') as f:
+                json.dump({'name': 'x', 'scripts': scripts}, f)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_a_root_script_that_runs_the_whole_repo_is_refused(self):
+        for cmd in ('vp run test', 'vp run typecheck', 'vp run tc', 'vp run all', 'pnpm test', 'pnpm run tc',
+                    'pnpm tc', 'npm test', 'npm run typecheck', 'npm run-script tc', 'bun run test', 'yarn tc',
+                    'yarn run test', 'cd packages && vp run test', 'cd packages/a && cd ../.. && vp run tc'):
+            with self.subTest(cmd=cmd):
+                why = G.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('whole', why)
+                self.assertIn('package.json', why)
+        self.assertIn('vp run -r test', G.decide('vp run test', self.tmp))   # names what the script runs
+
+    def test_other_scripts_and_a_package_folder_pass(self):
+        for cmd, cwd in (('vp run test:cached', self.tmp), ('vp run fmt', self.tmp), ('vp run lint', self.tmp),
+                         ('vp run nope', self.tmp), ('vp run loop', self.tmp), ('vp run test apps/x.test.ts', self.tmp),
+                         ('vp run --filter @x/a test', self.tmp), ('pnpm install', self.tmp), ('npm ci', self.tmp),
+                         ('vp run test', self.pkg), ('vp run typecheck', self.pkg), ('pnpm test', self.pkg),
+                         ('cd packages/a && vp run tc', self.tmp), ('vp run tc', os.path.join(self.pkg, 'src'))):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_heavy_off_passes_scripts_too(self):
+        machine = fx.machine_file(tempfile.mkdtemp(dir=self.tmp), {'ruleGuard': {'off': ['heavy']}})
+        self.assertIsNone(fx.load_hook('rule-guard', machine).decide('vp run test', self.tmp))
+        fx.use_machine(fx.NO_MACHINE)
 
 
 class Hook(unittest.TestCase):
@@ -353,6 +511,18 @@ class Hook(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn('Refused by rule-guard', r.stderr)
             self.assertIn('built-in defaults used', r.stderr)
+
+    def test_an_unknown_folder_for_git_does_not_crash_the_hook(self):
+        """The hidden-text mark in `git -C "$WT"` used to reach subprocess (ValueError: embedded null byte): the hook
+        failed open for the whole command and said so on every call."""
+        with tempfile.TemporaryDirectory() as d:
+            machine = fx.machine_file(d, {'ruleGuard': {'upstreamRepos': [UP]}})
+            r = self.run_it('git -C "$WT" push origin HEAD && git stash', machine=machine)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn('git stash', r.stderr)
+            self.assertNotIn('failed', r.stderr)
+            r = self.run_it('git -C "$WT" push origin HEAD', machine=machine)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_a_long_command_answers_quickly(self):
         cmd = 'echo ' + 'x ' * 200000 + '&& git stash'
