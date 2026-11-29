@@ -506,17 +506,15 @@
         "...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)",
         "import * as ForkHandoffMenu from \"./fork/handoff/handoffMenu\"; // Fork (HO5)",
         "readonly forkHandoff?: ForkHandoffMenu.HandoffMenuState; // Fork (HO5)",
-        "...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)"
+        "...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)",
+        "import * as ForkMcpMenu from \"./fork/mcpProfile/threadMcpProfile.logic\"; // Fork (MCP profile)",
+        "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
+        "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
+        "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
       ],
       "announced": {
         "since": "2026-11-29",
-        "added": [
-          "| typeof ForkHandoffMenu.HAND_OFF_NOW; // Fork (HO5)",
-          "import * as ForkMcpMenu from \"./fork/mcpProfile/threadMcpProfile.logic\"; // Fork (MCP profile)",
-          "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
-          "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
-          "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
-        ]
+        "added": ["| typeof ForkHandoffMenu.HAND_OFF_NOW; // Fork (HO5)"]
       }
     },
     "apps/web/src/hooks/useThreadActionMenu.ts": {
@@ -559,17 +557,12 @@
         "const forkHandoff = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)",
         "forkHandoff, // Fork (HO5)",
         "case ForkHandoffMenu.HAND_OFF_NOW: // Fork (HO5)",
-        "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import * as ForkMcp from \"./fork/mcpProfile/threadMcpProfileMenu\"; // Fork (MCP profile)",
-          "const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)",
-          "forkMcpProfile, // Fork (MCP profile)",
-          "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
-        ]
-      }
+        "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
+        "import * as ForkMcp from \"./fork/mcpProfile/threadMcpProfileMenu\"; // Fork (MCP profile)",
+        "const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)",
+        "forkMcpProfile, // Fork (MCP profile)",
+        "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
+      ]
     },
     "apps/web/src/components/chat/ChatHeader.tsx": {
       "why": "The thread header shows the thread's role badge, Assistant or Orchestrator (calm sidebar, #878 CAL3): one import and one element after upstream's linked-environment badge, hidden while the title is renamed; the badge and its rule are in fork/calmSidebar/ForkThreadRoleBadge.tsx.",
