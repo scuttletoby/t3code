@@ -13,6 +13,18 @@ nothing.
 
 ## After ci/v14
 
+### deploy: the general deploy flow, project adapters (#856)
+
+New action: [`deploy`](actions/deploy/README.md). It runs build, migrate, install, smoke test and tag for one version
+from a project's config of adapter commands. A failed migrate, install or smoke test always runs the project's
+rollback; a failed build changes nothing; a failed tag keeps the version. Before a step that changes the live system
+starts, a journal in `state-dir` marks its rollback pending, so a run that is killed or cancelled half-way is rolled
+back by the next run (or a `mode: recover` step) before anything new starts, and a rollback that fails is tried again
+first and blocks new deploys. A flock keeps two deploys of one live system apart (exit 75). A config key or step this
+release does not know, and a journal it cannot read, run nothing.
+
+**Upgrade:** none (nothing used it before).
+
 ### git-clean: allows the `index.sparse` that checkout's own `sparse-checkout disable` writes (#1259)
 
 `git_clean.py check` refused `index.sparse` in `.git/config.worktree`, which git 2.43 (Ubuntu 24.04) writes when
