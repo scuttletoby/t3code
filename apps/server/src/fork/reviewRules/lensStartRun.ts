@@ -34,6 +34,8 @@ export interface RawPost {
   readonly edited: boolean | null;
   /** isMinimized; null: not read. */
   readonly hidden: boolean | null;
+  /** The GraphQL node id (to hide it); absent or null: not read. */
+  readonly nodeId?: string | null;
 }
 
 export interface PullRead {
@@ -42,6 +44,8 @@ export interface PullRead {
   readonly head: string;
   readonly base: string;
   readonly headBranch: string;
+  /** isDraft; absent: not read (lens_arm reads that as a draft). */
+  readonly draft?: boolean;
   readonly posts: ReadonlyArray<RawPost>;
 }
 
@@ -145,6 +149,8 @@ export interface QueueConfig {
   readonly lensAssociations: ReadonlyArray<string>;
   readonly overridePrefix: string;
   readonly overrideAssociation: string;
+  /** `merge_method` (lens_arm turns auto-merge on with it); null: missing or not one the queue takes. */
+  readonly mergeMethod: "merge" | "squash" | "rebase" | null;
   readonly review: ReviewBlock | null;
 }
 
@@ -202,6 +208,10 @@ export function parseQueueConfig(text: string): QueueConfig | string {
     lensAssociations: raw.lens_author_associations,
     overridePrefix: override.prefix,
     overrideAssociation: override.author_association,
+    mergeMethod:
+      raw.merge_method === "merge" || raw.merge_method === "squash" || raw.merge_method === "rebase"
+        ? raw.merge_method
+        : null,
     review: review === undefined ? null : (review as unknown as ReviewBlock),
   };
 }

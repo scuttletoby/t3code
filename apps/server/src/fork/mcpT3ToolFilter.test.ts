@@ -62,6 +62,7 @@ import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
 import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
+import * as LensArm from "./reviewRules/lensArmTool.ts";
 import * as LensReport from "./reviewRules/lensReport.ts";
 import * as LensStartVisibility from "./reviewRules/lensStartVisibility.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
@@ -663,10 +664,11 @@ describe("the assistant's tools: read, start and message only (#980)", () => {
   );
 });
 
-describe("lens_start and lens_report: off means off (review rules, fork issue #888)", () => {
+describe("lens_start, lens_report and lens_arm: off means off (review rules, fork issue #888)", () => {
   const LENSES = [
     { name: "lens_start", off: LensStartVisibility.LENS_START_OFF, input: { pr: 7 } },
     { name: "lens_report", off: LensReport.LENS_REPORT_OFF, input: { pr: 7, body: "x" } },
+    { name: "lens_arm", off: LensArm.LENS_ARM_OFF, input: { pr: 7 } },
   ] as const;
   const found = (reply: RpcReply) =>
     (
