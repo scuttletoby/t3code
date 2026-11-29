@@ -1,4 +1,4 @@
-// Fork (calm sidebar CAL6, owner decision #140): who may pass the orchestrator role, to which
+// Fork (calm sidebar CAL6, an owner decision): who may pass the orchestrator role, to which
 // thread, and the compare-and-set save through the real settings file. The tool on the MCP server
 // is in mcp/toolkits/waits/rolePass.test.ts.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -32,7 +32,10 @@ import { type ThreadRoleTarget, ThreadRoleTargets } from "./threadRoleTargets.ts
 
 const id = (value: string) => value as ThreadId;
 const P1 = "project-1" as ProjectId;
-const roles = (assistant: string | null, orchestrators: Record<string, string> = {}): ThreadRoles => ({
+const roles = (
+  assistant: string | null,
+  orchestrators: Record<string, string> = {},
+): ThreadRoles => ({
   assistant: assistant === null ? null : id(assistant),
   orchestrators: orchestrators as ThreadRoles["orchestrators"],
 });
@@ -42,6 +45,7 @@ const thread = (name: string, over: Partial<RolePassThread> = {}): RolePassThrea
   projectId: P1,
   listed: true,
   delegated: false,
+  fenced: false,
   archived: false,
   ...over,
 });
@@ -95,6 +99,19 @@ describe("role_pass decision", () => {
       thread("orch", { archived: true }),
       thread("orch", { listed: false }),
       thread("orch", { delegated: true }),
+      thread("orch", { fenced: true }),
+    ]) {
+      assert.match(reasonOf(decide(current, NEXT, caller)), /not its project's orchestrator/u);
+    }
+  });
+
+  it("refuses a caller that cannot hold a role before telling it who holds the role", () => {
+    // Naming the holder must not answer `already` to a sub-agent, side chat or fenced thread.
+    const current = roles(null, { [P1]: "next" });
+    for (const caller of [
+      thread("child", { listed: false }),
+      thread("linked", { fenced: true }),
+      thread("old", { archived: true }),
     ]) {
       assert.match(reasonOf(decide(current, NEXT, caller)), /not its project's orchestrator/u);
     }
@@ -105,6 +122,8 @@ describe("role_pass decision", () => {
     const current = roles(null, { [P1]: "next" });
     assert.strictEqual(decide(current, null, ORCH, id("next")).type, "refused");
     assert.strictEqual(decide(current, thread("next", { archived: true })).type, "refused");
+    // A thread that is also the assistant shows as the assistant, so it holds no orchestrator role.
+    assert.strictEqual(decide(roles("next", { [P1]: "next" }), NEXT).type, "refused");
   });
 
   it("refuses each target that cannot hold the role", () => {
@@ -114,15 +133,13 @@ describe("role_pass decision", () => {
       [thread("next", { projectId: "project-2" as ProjectId }), /another project/u],
       [thread("next", { listed: false }), /sub-agent or side chat/u],
       [thread("next", { delegated: true }), /delegated from a linked machine/u],
+      [thread("next", { fenced: true }), /linked machine paired below full access/u],
       [thread("next", { archived: true }), /archived/u],
     ];
     for (const [target, reason] of cases) {
       assert.match(reasonOf(decide(current, target, ORCH, id("next"))), reason);
     }
-    assert.match(
-      reasonOf(decide(roles("next", { [P1]: "orch" }), NEXT)),
-      /is the assistant/u,
-    );
+    assert.match(reasonOf(decide(roles("next", { [P1]: "orch" }), NEXT)), /is the assistant/u);
   });
 
   it("patches only the project's orchestrator entry", () => {
@@ -132,14 +149,29 @@ describe("role_pass decision", () => {
   });
 });
 
+const top = (projectId: string): ThreadRoleTarget => ({
+  projectId,
+  listed: true,
+  delegated: false,
+  fenced: false,
+  archived: false,
+});
+const THREADS: Record<string, ThreadRoleTarget | null> = {
+  orch: top(P1),
+  next: top(P1),
+  "person-pick": top(P1),
+};
+const targetsOf = (threads: Record<string, ThreadRoleTarget | null>) =>
+  Layer.succeed(
+    ThreadRoleTargets,
+    ThreadRoleTargets.of({ find: (threadId) => Effect.succeed(threads[threadId] ?? null) }),
+  );
+
 const PASS = { projectId: P1, from: id("orch"), to: id("next") };
-const problem = (
-  current: ThreadRoles,
-  next: ThreadRoles,
-  pass: typeof PASS | null = PASS,
-) =>
+const problem = (current: ThreadRoles, next: ThreadRoles, pass: typeof PASS | null = PASS) =>
   threadRolePassSaveProblem({ threadRoles: current }, { threadRoles: next }).pipe(
     Effect.provideService(ThreadRolePassSave, pass),
+    Effect.provide(targetsOf(THREADS)),
   );
 
 describe("role_pass save check", () => {
@@ -172,6 +204,45 @@ describe("role_pass save check", () => {
     }),
   );
 
+  it.effect("refuses a pass once a person made the caller or the target the assistant", () =>
+    Effect.gen(function* () {
+      for (const assistant of ["next", "orch"]) {
+        const current = roles(assistant, { [P1]: "orch" });
+        assert.match(
+          (yield* problem(current, roles(assistant, { [P1]: "next" }))) ?? "",
+          /made the assistant before this pass was saved/u,
+        );
+      }
+    }),
+  );
+
+  it.effect("reads both threads again: one archived or gone meanwhile stops the pass", () =>
+    Effect.gen(function* () {
+      const current = roles(null, { [P1]: "orch" });
+      const next = roles(null, { [P1]: "next" });
+      for (const changed of [
+        { orch: { ...top(P1), archived: true } },
+        { next: { ...top(P1), archived: true } },
+        { next: { ...top(P1), fenced: true } },
+        { next: null },
+      ]) {
+        const reason = yield* threadRolePassSaveProblem(
+          { threadRoles: current },
+          { threadRoles: next },
+        ).pipe(
+          Effect.provideService(ThreadRolePassSave, PASS),
+          Effect.provide(targetsOf({ ...THREADS, ...changed })),
+        );
+        assert.match(reason ?? "", /can no longer hold the role/u);
+      }
+      const unchecked = yield* threadRolePassSaveProblem(
+        { threadRoles: current },
+        { threadRoles: next },
+      ).pipe(Effect.provideService(ThreadRolePassSave, PASS));
+      assert.match(unchecked ?? "", /cannot be checked here/u);
+    }),
+  );
+
   it.effect("refuses a pass that changes anything but its one entry", () =>
     Effect.gen(function* () {
       const current = roles(null, { [P1]: "orch", "project-2": "other" });
@@ -187,19 +258,7 @@ describe("role_pass save check", () => {
   );
 });
 
-const top = (projectId: string): ThreadRoleTarget => ({ projectId, listed: true, delegated: false });
-const targets = Layer.succeed(
-  ThreadRoleTargets,
-  ThreadRoleTargets.of({
-    find: (threadId) =>
-      Effect.succeed(
-        ({ orch: top(P1), next: top(P1), "person-pick": top(P1) } as Record<
-          string,
-          ThreadRoleTarget
-        >)[threadId] ?? null,
-      ),
-  }),
-);
+const targets = targetsOf(THREADS);
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "role_pass saves through the settings file",
@@ -237,7 +296,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
     it.effect("moves only the project's entry and keeps the other roles", () =>
       Effect.gen(function* () {
         const saved = yield* passOver({
-          threadRoles: { assistant: "assistant", orchestrators: { [P1]: "orch", "project-2": "x" } },
+          threadRoles: {
+            assistant: "assistant",
+            orchestrators: { [P1]: "orch", "project-2": "x" },
+          },
         });
         assert.deepStrictEqual<unknown>(saved.threadRoles, {
           assistant: "assistant",

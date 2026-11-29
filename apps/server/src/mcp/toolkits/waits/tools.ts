@@ -174,7 +174,7 @@ const LensReportTool = Tool.make("lens_report", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
-// Fork (calm sidebar CAL6, owner decision #140): a project's orchestrator passes its role on without
+// Fork (calm sidebar CAL6, an owner decision): a project's orchestrator passes its role on without
 // a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
 const RolePassTool = Tool.make("role_pass", {
   description:

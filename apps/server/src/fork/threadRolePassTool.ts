@@ -1,12 +1,11 @@
 /**
- * Fork (calm sidebar CAL6, owner decision #140): the `role_pass` tool's schemas and handler,
- * registered in the waits toolkit in the `orchestration` group (fork/mcpProfile.ts). The calling
- * thread, its project's orchestrator, passes that role to another top-level thread of the project,
- * for example the thread that replaces it. The rules and the compare-and-set save are in
- * threadRolePass.ts.
+ * Fork (calm sidebar CAL6): the `role_pass` tool's schemas and handler (waits toolkit,
+ * `orchestration` group). The calling thread passes its orchestrator role to another top-level
+ * thread of its project; the rules and the compare-and-set save are in threadRolePass.ts.
  */
 import {
   isListedThreadLineage,
+  linkOriginIsFenced,
   type OrchestrationV2ThreadShell,
   ServerSettingsError,
   ThreadId,
@@ -16,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { callingThread } from "../mcp/toolkits/waits/callingThread.ts";
+import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import { unavailable } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -47,6 +47,7 @@ const asRolePassThread = (thread: OrchestrationV2ThreadShell): RolePassThread =>
   listed: isListedThreadLineage(thread.lineage),
   // `!= null` as upstream's `isDelegatedAppThread` (threadRoleTargetsLayer.ts).
   delegated: thread.delegatedFrom != null,
+  fenced: thread.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin),
   archived: thread.archivedAt !== null,
 });
 
@@ -58,15 +59,20 @@ const refused = (to: ThreadId, reason: string): RolePassToolResult => ({
   next: `Nothing changed: ${reason}. Do not retry the same call; tell the person if the role should move.`,
 });
 
+const isForkSettingsWriteError = Schema.is(ForkSettingsWriteError);
+
 /** The refusal text of a save the settings check refused, else `undefined`. */
 const saveRefusal = (error: ServerSettingsError): string | undefined =>
-  error.cause instanceof ForkSettingsWriteError ? error.cause.problem : undefined;
+  isForkSettingsWriteError(error.cause) ? error.cause.problem : undefined;
 
 /** `role_pass` for the calling thread. */
 export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePassToolInput) {
-  const { caller, threads } = yield* callingThread(
+  const calling = yield* callingThread(
     "role_pass passes the calling thread's orchestrator role. This MCP client is not running inside a T3 thread.",
   );
+  // Fenced linked work never changes this environment's settings (mcp/linkOrigin.ts).
+  yield* assertNotLinked(calling, "change this environment's thread roles");
+  const { caller, threads } = calling;
   const settings = yield* ServerSettings.ServerSettingsService;
   const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
   const target =
@@ -91,10 +97,12 @@ export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePas
   }
   const saved = yield* settings.updateSettings(rolePassPatch(decision)).pipe(
     Effect.provideService(ThreadRolePassSave, decision),
-    Effect.map(() => undefined),
-    Effect.catchTag("ServerSettingsError", (error) => {
-      const reason = saveRefusal(error);
-      return reason === undefined ? Effect.fail(unavailable()) : Effect.succeed(reason);
+    Effect.asVoid,
+    Effect.catchTags({
+      ServerSettingsError: (error) => {
+        const reason = saveRefusal(error);
+        return reason === undefined ? Effect.fail(unavailable()) : Effect.succeed(reason);
+      },
     }),
   );
   if (saved !== undefined) return refused(input.threadId, saved);

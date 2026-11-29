@@ -1,5 +1,5 @@
 /**
- * Fork (calm sidebar CAL6, owner decision #140): the `role_pass` tool as the server registers it,
+ * Fork (calm sidebar CAL6, an owner decision): the `role_pass` tool as the server registers it,
  * over the test settings service and its save checks. The rules are tested in
  * fork/threadRolePass.test.ts; these tests show the tool passes only the calling thread's own role,
  * keeps a person's pick made while it runs, and fails closed where threads cannot be checked.
@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
 
+import { rolePassCall } from "../../../fork/threadRolePassTool.ts";
 import { ThreadRoleTargets } from "../../../fork/threadRoleTargets.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
@@ -33,6 +34,8 @@ const NEXT = ThreadId.make("thread:next");
 const PERSON_PICK = ThreadId.make("thread:person-pick");
 const CHILD = ThreadId.make("thread:child");
 const OTHER_PROJECT = ThreadId.make("thread:other-project");
+const FENCED = ThreadId.make("thread:fenced");
+const FULL_LINK = ThreadId.make("thread:full-access-link");
 
 const shells: Record<string, OrchestrationV2ThreadShell> = {
   [ORCH]: McpToolAccessTestkit.liveThreadShell(ORCH),
@@ -46,13 +49,31 @@ const shells: Record<string, OrchestrationV2ThreadShell> = {
     ...McpToolAccessTestkit.liveThreadShell(OTHER_PROJECT),
     projectId: ProjectId.make("project:other"),
   },
+  // A top-level thread a linked machine paired below full access launched (no `delegatedFrom`).
+  [FENCED]: {
+    ...McpToolAccessTestkit.liveThreadShell(FENCED),
+    linkOrigin: { sessionId: "link-session", label: "Laptop", access: "approval-required" },
+  },
+  [FULL_LINK]: {
+    ...McpToolAccessTestkit.liveThreadShell(FULL_LINK),
+    linkOrigin: { sessionId: "full-session", label: "Desk", access: "full-access" },
+  },
 };
 
-const scopeOf = (threadId: ThreadId | undefined): McpInvocationContext.McpInvocationScope => ({
+/** Threads a test archives while the tool runs: both readers below see it. */
+const archived = new Set<string>();
+const shellOf = (threadId: ThreadId): OrchestrationV2ThreadShell | null => {
+  const shell = shells[threadId];
+  if (shell === undefined) return null;
+  return archived.has(threadId) ? { ...shell, archivedAt: "2026-11-29T00:00:00.000Z" } : shell;
+};
+
+/** The MCP scope of a call from `threadId`, or from a client outside any T3 thread (`null`). */
+const scopeOf = (threadId: ThreadId | null): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("role-pass-environment"),
   requestNamespace: "role-pass-session",
   thread:
-    threadId === undefined
+    threadId === null
       ? undefined
       : {
           threadId,
@@ -81,17 +102,24 @@ const targetsLayer = Layer.succeed(
   ThreadRoleTargets,
   ThreadRoleTargets.of({
     find: (threadId) =>
-      Effect.succeed(
-        shells[threadId] === undefined
+      Effect.sync(() => {
+        const shell = shellOf(threadId);
+        return shell === null
           ? null
-          : { projectId: shells[threadId].projectId, listed: true, delegated: false },
-      ),
+          : {
+              projectId: shell.projectId,
+              listed: shell.lineage.parentThreadId === null,
+              delegated: false,
+              fenced: shell.linkOrigin !== undefined && shell.linkOrigin.access !== "full-access",
+              archived: shell.archivedAt !== null,
+            };
+      }),
   }),
 );
 
 /**
  * The fork's tools over test settings where `ORCH` is the project's orchestrator. `onRead` runs when
- * the tool reads a thread other than the caller, so a test can save as a person in between.
+ * the tool reads a thread other than the caller, so a test can act as a person in between.
  */
 const toolsLayer = (
   options: {
@@ -99,10 +127,14 @@ const toolsLayer = (
       settings: ServerSettingsService["Service"],
       threadId: ThreadId,
     ) => Effect.Effect<void>;
+    /** The project's orchestrator when the test starts. */
+    readonly orchestrator?: ThreadId;
   } = {},
 ) => {
+  archived.clear();
+  const holder = options.orchestrator ?? ORCH;
   const settingsLayer = ServerSettingsService.layerTest({
-    threadRoles: { assistant: null, orchestrators: { [PROJECT]: ORCH } },
+    threadRoles: { assistant: null, orchestrators: { [PROJECT]: holder } },
   });
   return McpHttpServer.layerForkTools.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -115,10 +147,12 @@ const toolsLayer = (
             return ThreadManagement.ThreadManagementService.of({
               getThreadShell: (threadId: ThreadId) =>
                 Effect.gen(function* () {
-                  if (threadId !== ORCH && options.onRead !== undefined) {
+                  // The tool gets the thread as it was; `onRead` then changes things behind it.
+                  const shell = shellOf(threadId);
+                  if (threadId !== holder && options.onRead !== undefined) {
                     yield* options.onRead(settings, threadId);
                   }
-                  return shells[threadId] ?? null;
+                  return shell;
                 }),
             } as unknown as ThreadManagement.ThreadManagementService["Service"]);
           }),
@@ -133,7 +167,7 @@ const toolsLayer = (
   );
 };
 
-const call = (args: Record<string, unknown>, caller: ThreadId | undefined = ORCH) =>
+const call = (args: Record<string, unknown>, caller: ThreadId | null = ORCH) =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     return yield* server
@@ -237,11 +271,91 @@ describe("role_pass (calm sidebar CAL6)", () => {
     }).pipe(Effect.provide(toolsLayer())),
   );
 
-  it.effect("refuses an MCP client outside a T3 thread", () =>
+  it.effect(
+    "refuses an MCP client outside a T3 thread: the tool is hidden and its handler refuses",
+    () =>
+      Effect.gen(function* () {
+        // Through the server: an outside client is not offered the tool at all.
+        const hidden = yield* call({ threadId: NEXT }, null).pipe(Effect.flip);
+        assert.match(String(hidden), /role_pass/u);
+        // The handler itself, should the tool ever be offered: no calling thread, no pass.
+        const refused = yield* rolePassCall({ threadId: NEXT }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scopeOf(null)),
+          Effect.flip,
+        );
+        assert.strictEqual(refused._tag, "OrchestratorMcpFailure");
+        assert.match(refused.message, /not running inside a T3 thread/u);
+        assert.strictEqual(yield* orchestratorNow, ORCH);
+      }).pipe(Effect.provide(Layer.merge(toolsLayer(), targetsLayer))),
+  );
+
+  it.effect("keeps a person's assistant pick of the target made while the tool was reading", () =>
     Effect.gen(function* () {
-      const result = yield* call({ threadId: NEXT }, undefined);
-      assert.isTrue(result.isError === true);
+      const refused = answered(yield* call({ threadId: NEXT }));
+      assert.strictEqual(refused.state, "refused");
+      assert.match(refused.refused ?? "", /made the assistant before this pass was saved/u);
+      const roles = (yield* (yield* ServerSettingsService).getSettings).threadRoles;
+      assert.deepStrictEqual<unknown>(roles, {
+        assistant: NEXT,
+        orchestrators: { [PROJECT]: ORCH },
+      });
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          toolsLayer({
+            onRead: (settings) =>
+              settings
+                .updateSettings({ threadRoles: { assistant: NEXT } })
+                .pipe(Effect.provide(targetsLayer), Effect.orDie, Effect.asVoid),
+          }),
+          targetsLayer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { who: "target", archive: NEXT },
+    { who: "caller", archive: ORCH },
+  ])("refuses when a person archives the $who while the tool was reading", ({ archive }) =>
+    Effect.gen(function* () {
+      const refused = answered(yield* call({ threadId: NEXT }));
+      assert.strictEqual(refused.state, "refused");
+      assert.match(refused.refused ?? "", /can no longer hold the role/u);
       assert.strictEqual(yield* orchestratorNow, ORCH);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          toolsLayer({
+            onRead: () =>
+              Effect.sync(() => {
+                archived.add(archive);
+              }),
+          }),
+          targetsLayer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("refuses a target a linked machine below full access started", () =>
+    Effect.gen(function* () {
+      const refused = answered(yield* call({ threadId: FENCED }));
+      assert.strictEqual(refused.state, "refused");
+      assert.match(refused.refused ?? "", /linked machine paired below full access/u);
+      assert.strictEqual(yield* orchestratorNow, ORCH);
+      // A full-access link is not fenced: its thread can take the role.
+      assert.strictEqual(answered(yield* call({ threadId: FULL_LINK })).state, "passed");
+      assert.strictEqual(yield* orchestratorNow, FULL_LINK);
     }).pipe(Effect.provide(Layer.merge(toolsLayer(), targetsLayer))),
+  );
+
+  it.effect("refuses a caller a linked machine below full access started, even as holder", () =>
+    Effect.gen(function* () {
+      const result = yield* call({ threadId: NEXT }, FENCED);
+      assert.isTrue(result.isError === true);
+      assert.match(JSON.stringify(result.content), /linked environment/u);
+      assert.strictEqual(yield* orchestratorNow, FENCED);
+    }).pipe(Effect.provide(Layer.merge(toolsLayer({ orchestrator: FENCED }), targetsLayer))),
   );
 });

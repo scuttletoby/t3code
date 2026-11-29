@@ -1498,11 +1498,14 @@ one exception the owner chose ([#140](https://github.com/scuttletoby/t3code/issu
 own role to another top-level thread of its project without a click, for example to the thread
 that replaces it. The T3 tool is in the `orchestration` group of MCP profiles. Only the thread the
 pointer names may call it, and only while the calm sidebar would read that pointer as its role (the
-thread is not archived, a sub-agent or a delegated task). The new thread must be a top-level, not
-archived thread of the same project and not the assistant. Afterwards the caller holds no role. The
-save changes only that project's entry, and it is compare-and-set: it is refused, with nothing
-written, unless the settings read inside the settings writer's lock still name the caller, so a
-person who moved the role a moment earlier keeps their pick. A repeat after a pass answers `already`.
+thread is not archived, a sub-agent, a delegated task, or work a linked machine paired below full
+access started: fenced link work never changes settings). The new thread must be a top-level, not
+archived thread of the same project, not the assistant and not fenced link work. Afterwards the
+caller holds no role. The save changes only that project's entry, and it is compare-and-set: inside
+the settings writer's lock it is refused, with nothing written, unless the settings still name the
+caller, neither thread is now the assistant, and both threads, read again, can still hold the role.
+So a person who moved the role, picked the assistant or archived either thread a moment earlier
+keeps their change. A repeat after a pass answers `already`.
 The assistant role cannot be passed: it also sets the assistant's tool limits, which a pass would
 lift from the old thread. Code: `apps/server/src/fork/threadRolePass.ts`.
 
