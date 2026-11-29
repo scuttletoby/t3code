@@ -57,7 +57,8 @@ without printing it).
   "model": "claude-opus-5-5",
   "effort": "high",
   "role": "worker",
-  "isolation": "worktree"
+  "isolation": "worktree",
+  "capacityMb": 3072
 }
 ```
 
@@ -76,6 +77,19 @@ without printing it).
   used is in the started record (`account`) and the log line ("started `<id>` on `<machine>` as `<account>`").
   On a machine with an `accounts` map (Config), each account is first replaced by the account it runs as there,
   so an item that names an account only the server has still runs on the other machines, as their account.
+- `capacityMb` (optional, a whole number above 0): the memory this item needs, when it is more than its kind's rule
+  asks for (a writer that runs a browser test or Gradle: 3072 where writers are checked at 1536). On each machine the
+  filler asks that machine's capacity rule for the item's kind (`capacity.<kind>`, Config) with this number in
+  place of the kind's when it is larger, never a smaller one (an item at 256 is still checked at the rule's 1536):
+  the command's last argument is replaced when the rule says it is the MB number (a `t3-capacity` command, or
+  `"mbArg": true`; `["t3-capacity", "1536"]` is run as `t3-capacity 3072`), and a `free` rule's `availableMb`
+  becomes this number (`swapfreeMb` stays). Until
+  that passes the item stays queued, and the log says so once ("waiting `<id>`: no machine has room (waiting for
+  3072 MB on `<machine>`: ...)"), so the child never starts on the smaller check only to wait inside for memory. A rule
+  with neither (no MB last argument, and no `free`) never passes for such an item ("its capacity
+  rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
+  item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
+  read (logged once, kept). Items without it are checked with the kind's rule as before.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
   your whole brief." (`taskTemplate` changes it).
 
@@ -381,7 +395,14 @@ checkout:
 - `kinds` (default: every kind): the item kinds this machine takes. An item of another kind skips it ("`<machine>`
   takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
-  `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used).
+  `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used). End the
+  command in the kind's MB number (`["t3-capacity", "1536"]`) so an item's larger `capacityMb` can take its place
+  (Queue). A `t3-capacity` command's last argument is taken as MB; for another command set `"mbArg": true` (and
+  `"mbArg": false` turns it off). Any other trailing number (`--timeout 30`) is never replaced. `free` must be an
+  object and its `availableMb` and `swapfreeMb` whole numbers of MB, 0 or more (`1024.0` counts as 1024, as for
+  `capacityMb`); anything else (`"1024"`, `"1k"`, `1536.5`, `true`) refuses the config when it loads. A value that
+  still is not a whole number when the check runs is not guessed at: the check is not run and the item waits
+  ("`<machine>` capacity unreadable (free.availableMb ...)").
 - `usage`: `maxUsedPercent` (95), `maxAgeMinutes` (90), `cacheDir` (`~/.t3/caches`), `remoteAccounts`
   `{environmentId: {account: meterName}}`, read from `guardConfig` when given. A machine is skipped for an
   account whose meter (`<cacheDir>/<meter>.json` `usageLimits`) has a window at or above `maxUsedPercent`, or was
@@ -456,6 +477,15 @@ checkout:
   A marker from before account lists holds the item with its string and is asked again as it was. A request file
   without `accounts` has no held account. A lens-watch `account` is checked like an item's: a bad one refuses
   the watch file (logged once, kept).
+- **An item's own capacity (`capacityMb`):** the check runs on every run before anything is written for the item
+  (no marker, no request file), so a run that stops half-way leaves nothing behind, and a run that finds the same
+  answer logs nothing new. Once the start is asked, the item's start goes on as any other (a retry from a
+  left-over marker is not checked again). Old queue and backlog items have no `capacityMb` and old configs need no
+  change: both are checked exactly as before; a rule that does not end in a number only matters to items that set it.
+  One edge, once, during the update: a marker left by an older filler for an item with `capacityMb` was checked at
+  the kind's smaller number, and its retry goes on without the larger check. A config whose `free` numbers are not
+  whole numbers (a quoted `"1024"`, a fraction) now fails to load with a message naming the field; before, a quoted
+  number was read and a fraction was cut down to its whole part.
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
