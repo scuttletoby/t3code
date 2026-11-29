@@ -34,7 +34,7 @@ interface Pinned {
 export type RemoteWorktreeSpread = { readonly isolation?: "shared" };
 
 /** How long the commit check there may wait for the fetch of the commit (it is one commit). */
-export const PINNED_FETCH_TIMEOUT = Duration.seconds(60);
+const PINNED_FETCH_TIMEOUT = Duration.seconds(60);
 
 /** A full commit id (SHA-1 or SHA-256): only these are fetched, never a branch or a revision. */
 const FULL_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
