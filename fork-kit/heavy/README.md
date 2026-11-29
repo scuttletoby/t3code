@@ -736,7 +736,11 @@ Two thin callers come with it:
   too, so no turn comes from the future); no cache folder: no hold, with a note. The line is kept in the same file
   (`turns` and `waiting` beside `busy`, still version 1: an older kit reads its hold from it and drops the line,
   which then starts again); a line that cannot be read (broken, too long) is a file that cannot be read: it holds
-  and gives no turn.
+  and gives no turn. Its times are wall-clock times, and beside them it keeps the boot clock (`clock`: this boot's
+  id, `CLOCK_BOOTTIME` and the wall time of the write), so a wall clock that stepped since then (seen: 7.5 s back
+  under load) moves every time in the file by that step: a step back no longer drops another question's NOT OK,
+  and a step forward no longer ends holds early. Without it (an older kit's file, another boot's, no boot clock
+  here) the wall clock alone counts, and any question's time in the future starts again now.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
   its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
@@ -1036,7 +1040,7 @@ case, and its reader against every `capacity-readings.json` case, of `packages/s
 TypeScript tests read); each number of the rule, changed by +1 and changed by -1, turns a vector red. `python3 -I -B fork-kit/heavy/tests/facts.test.py`: `heavy facts`, `t3-capacity` and
 `agent-slots` on a fake `/proc` and `/sys` (`HEAVY_FACTS_ROOT`), a temporary queue, home and cache, and fake slow
 or failing `heavy` scripts. The test-only settings (`HEAVY_FACTS_ROOT`, `T3_CAPACITY_HEAVY`, `AGENT_SLOTS_HEAVY`,
-`AGENT_SLOTS_ALIVE`, `HEAVY_HOLD_CALLER`, `HEAVY_HOLD_NOW_MS`: the hold's clock, and heavy's `HEAVY_CHECK_HEAVY`: the `heavy facts` its capacity check asks) are read only while `HEAVY_TESTING=1` is set too, so one that leaks into a real caller's
+`AGENT_SLOTS_ALIVE`, `HEAVY_HOLD_CALLER`, `HEAVY_HOLD_NOW_MS`: the hold's clock, never for the live hold file in the default cache folder, and heavy's `HEAVY_CHECK_HEAVY`: the `heavy facts` its capacity check asks) are read only while `HEAVY_TESTING=1` is set too, so one that leaks into a real caller's
 environment changes nothing. Its red checks take out of a copy of `lib/heavy_facts.py` the agent-scope count,
 unknown kinds as jobs and the folder's trailing `/`, and show the test for each then fails.
 
