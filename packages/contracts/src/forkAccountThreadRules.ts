@@ -8,12 +8,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-export const ACCOUNT_THREAD_RULES = ["follow", "pin", "pause"] as const;
+const ACCOUNT_THREAD_RULES = ["follow", "pin", "pause"] as const;
 export const AccountThreadRule = Schema.Literals(ACCOUNT_THREAD_RULES);
 export type AccountThreadRule = typeof AccountThreadRule.Type;
 
 /** The rule of a thread without an entry: the account order moves it, as before the setting. */
-export const ACCOUNT_THREAD_RULE_DEFAULT: AccountThreadRule = "follow";
+const ACCOUNT_THREAD_RULE_DEFAULT: AccountThreadRule = "follow";
 
 /**
  * The most thread rules the settings hold. A save that would go over is refused (remove old rules

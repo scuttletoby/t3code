@@ -1175,6 +1175,8 @@ describe("__fork-report settings", () => {
       "pointers only: the calm sidebar shows them, and the assistant pointer only narrows (that thread gets at most the profile assistant)",
     assistant: "only offers Make assistant; the assistant is the threadRoles.assistant thread",
     lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
+    accountThreadRules:
+      "rules per thread; only narrows accountOrder (counted): a pinned or paused thread is not moved",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {
