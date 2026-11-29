@@ -1,6 +1,7 @@
 /**
  * Fork (handoff HO6, issue 877): the model policy decides a handoff's new session model. Inside the
- * rows it is kept; `enforce` replaces one outside them with the first row on the same instance.
+ * rows it is kept; `enforce` first drops an option it cannot check (keeping the model), else
+ * replaces one outside them with the first row on the same instance.
  * Docs: docs/fork/handoff.md ("The new session's model").
  */
 import {
@@ -11,6 +12,7 @@ import {
   modelPolicyPickEfforts,
   type ModelPolicyRow,
   modelPolicyStance,
+  modelPolicyUncheckedOptionIds,
   type ModelSelection,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -28,10 +30,26 @@ export interface HandoffModelPlan {
 
 const ULTRACODE = "ultracode";
 
+/** "high, ultracode", or "none": a selection's effort as the policy reads it. */
+const effortOf = (providers: ReadonlyArray<ServerProvider>, selection: ModelSelection) => {
+  const efforts = modelPolicyPickEfforts(pickOfSelection(providers, selection, true));
+  return efforts.length === 0 ? "none" : efforts.join(", ");
+};
+
 /** "claude-opus-5-5 effort high", as the note names a selection. */
 const described = (providers: ReadonlyArray<ServerProvider>, selection: ModelSelection) => {
-  const efforts = modelPolicyPickEfforts(pickOfSelection(providers, selection, true));
-  return `${selection.model} ${efforts.length === 0 ? "with no effort" : `effort ${efforts.join(", ")}`}`;
+  const effort = effortOf(providers, selection);
+  return `${selection.model} ${effort === "none" ? "with no effort" : `effort ${effort}`}`;
+};
+
+/** The selection without these options (none left: no options field). */
+const withoutOptions = (
+  selection: ModelSelection,
+  dropped: ReadonlySet<string>,
+): ModelSelection => {
+  const { options, ...rest } = selection;
+  const left = (options ?? []).filter((option) => !dropped.has(option.id));
+  return left.length === 0 ? rest : { ...rest, options: left };
 };
 
 /** The instance lists the model (its slug, or an alias as the pickers accept it). */
@@ -48,8 +66,9 @@ const namesOf = (provider: ServerProvider, model: string) =>
 
 /**
  * The selections a row can run as on the instance, most likely first; each is checked against the
- * rows before it is used. The same model keeps its other options; another model gets only its
- * effort (another model's options may not apply to it).
+ * rows before it is used. The same model keeps its other options (`current` has the ones the policy
+ * cannot check dropped already); another model gets only its effort (another model's options may
+ * not apply to it).
  */
 function candidatesOf(
   providers: ReadonlyArray<ServerProvider>,
@@ -60,14 +79,7 @@ function candidatesOf(
 ): ReadonlyArray<ModelSelection> {
   const base = { instanceId: current.instanceId, model: row.model };
   if (row.efforts === undefined) {
-    return [
-      sameModel
-        ? {
-            ...base,
-            ...(current.options === undefined ? {} : { options: current.options }),
-          }
-        : base,
-    ];
+    return [sameModel ? { ...current, model: row.model } : base];
   }
   const effort = row.defaultEffort ?? row.efforts[0];
   const effortId =
@@ -143,16 +155,41 @@ export function handoffModelPlan(input: {
   const names = provider === undefined ? new Set<string>() : namesOf(provider, selection.model);
   const same = (row: ModelPolicyRow) =>
     provider !== undefined && [...namesOf(provider, row.model)].some((name) => names.has(name));
+  // Outside only by an option the policy cannot check: the same model without it comes first.
+  const droppedIds = modelPolicyUncheckedOptionIds(pickOfSelection(providers, selection, true));
+  const checkable = withoutOptions(selection, new Set(droppedIds));
+  const dropped =
+    droppedIds.length === 0
+      ? ""
+      : `, dropped ${droppedIds.join(", ")}: the policy cannot check ${droppedIds.length === 1 ? "it" : "them"}`;
+  const inside = (candidate: ModelSelection) =>
+    checkModelPolicyPick(stance.allow, pickOfSelection(providers, candidate, true)).inside;
+  if (provider !== undefined && droppedIds.length > 0 && inside(checkable)) {
+    return {
+      selection: checkable,
+      switched: true,
+      note: `${outside}, so this session kept ${selection.model}${dropped}.`,
+    };
+  }
   const ordered = [...rows.filter(same), ...rows.filter((row) => !same(row))];
   for (const row of ordered) {
-    for (const candidate of candidatesOf(providers, provider!, selection, row, same(row))) {
-      if (checkModelPolicyPick(stance.allow, pickOfSelection(providers, candidate, true)).inside) {
+    for (const candidate of candidatesOf(providers, provider!, checkable, row, same(row))) {
+      if (!inside(candidate)) continue;
+      if (same(row)) {
+        const from = effortOf(providers, selection);
+        const to = effortOf(providers, candidate);
+        const effort = from === to ? "" : `, effort ${from} -> ${to}`;
         return {
           selection: candidate,
           switched: true,
-          note: `${outside}, so this session runs on ${described(providers, candidate)}, the first allowed model on ${selection.instanceId}.`,
+          note: `${outside}, so this session kept ${candidate.model}${effort}${dropped}.`,
         };
       }
+      return {
+        selection: candidate,
+        switched: true,
+        note: `${outside}, so this session runs on ${described(providers, candidate)}, the first allowed model on ${selection.instanceId}.`,
+      };
     }
   }
   return kept(

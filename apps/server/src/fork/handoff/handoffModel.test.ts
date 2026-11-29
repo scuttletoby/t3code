@@ -13,10 +13,12 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 
+import { withUltracodeToggle } from "../../provider/ClaudeModelCatalog.ts";
 import { handoffModelPlan } from "./handoffModel.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
 const CODEX = ProviderDriverKind.make("codex");
+const OPENCODE = ProviderDriverKind.make("opencode");
 const MAIN = ProviderInstanceId.make("claude_main");
 const OPUS = "claude-opus-5-5";
 const FABLE = "claude-fable-5-2";
@@ -92,9 +94,62 @@ describe("handoffModelPlan", () => {
     assert.deepStrictEqual(plan.selection, sel(OPUS, "xhigh"));
     assert.strictEqual(plan.switched, true);
     assert.include(plan.note ?? "", `${OPUS} effort low is outside the allowed models`);
+    assert.include(plan.note ?? "", `so this session kept ${OPUS}, effort low -> xhigh.`);
+    assert.notInclude(plan.note ?? "", "the first allowed model");
+  });
+
+  it("enforce: an agent option the policy cannot check is dropped, and the model is kept", () => {
+    // The code lens's probe: an OpenCode thread on `a` with an agent picked.
+    const oc = ProviderInstanceId.make("opencode_main");
+    const ocProviders = [provider(oc, ["a", "b"], OPENCODE)];
+    const ocRow = (model: string) =>
+      ({ driver: OPENCODE, model, efforts: ["high"] }) as ModelPolicyRow;
+    for (const allow of [[ocRow("a"), ocRow("b")], [ocRow("b"), ocRow("a")], [ocRow("a")]]) {
+      const plan = handoffModelPlan({
+        policy: enforce(...allow),
+        providers: ocProviders,
+        selection: {
+          instanceId: oc,
+          model: "a",
+          options: [
+            { id: "variant", value: "high" },
+            { id: "agent", value: "build" },
+          ],
+        },
+      });
+      assert.deepStrictEqual(plan.selection, {
+        instanceId: oc,
+        model: "a",
+        options: [{ id: "variant", value: "high" }],
+      });
+      assert.strictEqual(plan.switched, true);
+      assert.include(plan.note ?? "", "the option agent picks an agent or a mode");
+      assert.include(
+        plan.note ?? "",
+        "so this session kept a, dropped agent: the policy cannot check it.",
+      );
+      assert.notInclude(plan.note ?? "", "no allowed model runs on");
+    }
+  });
+
+  it("enforce: an option the model list does not describe is dropped, the effort fixed too", () => {
+    const plan = handoffModelPlan({
+      policy: enforce(row(FABLE, ["high"]), row(OPUS, ["high"])),
+      providers,
+      selection: {
+        instanceId: MAIN,
+        model: OPUS,
+        options: [
+          { id: "effort", value: "low" },
+          { id: "_t3/session-mode", value: "plan" },
+          { id: "depth", value: "deep" },
+        ],
+      },
+    });
+    assert.deepStrictEqual(plan.selection, sel(OPUS, "high"));
     assert.include(
       plan.note ?? "",
-      `so this session runs on ${OPUS} effort xhigh, the first allowed model on ${MAIN}.`,
+      `so this session kept ${OPUS}, effort low -> high, dropped _t3/session-mode, depth: the policy cannot check them.`,
     );
   });
 
@@ -193,5 +248,47 @@ describe("handoffModelPlan", () => {
         { id: "ultracode", value: true },
       ],
     });
+  });
+
+  it("another effort turns ultracode off for a model that has it on by default", () => {
+    // The catalog as the Claude driver builds it from a manifest whose effort default is ultracode.
+    const ultracodeByDefault = {
+      ...provider(MAIN, [OPUS]),
+      models: [
+        {
+          slug: OPUS,
+          name: OPUS,
+          isCustom: false,
+          capabilities: withUltracodeToggle({
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                currentValue: "ultracode",
+                options: ["medium", "high", "xhigh", "ultracode"].map((id) => ({ id, label: id })),
+              },
+            ],
+          }),
+        },
+      ],
+    } as unknown as ServerProvider;
+    const plan = handoffModelPlan({
+      policy: enforce(row(OPUS, ["high"])),
+      providers: [ultracodeByDefault],
+      selection: sel(OPUS, "medium"),
+    });
+    assert.deepStrictEqual(plan.selection, {
+      instanceId: MAIN,
+      model: OPUS,
+      options: [
+        { id: "effort", value: "high" },
+        { id: "ultracode", value: false },
+      ],
+    });
+    assert.include(
+      plan.note ?? "",
+      `so this session kept ${OPUS}, effort ultracode, medium -> high.`,
+    );
   });
 });

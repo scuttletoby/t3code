@@ -54,10 +54,15 @@ decides an agent's pick for a new thread (`handoffModel.ts`):
 
 - **Off** (the default): nothing changes.
 - **Inside the rows:** the model and its options are kept as they are.
-- **`enforce`, outside the rows:** the new session runs on the first row that runs on the same
-  provider instance (its driver, a model the instance lists): a row for the same model first, then
-  the rows in their order. A row with efforts runs at its `defaultEffort`, else its first effort; the
-  same model keeps its other options, another model gets only the effort. The handoff message says
+- **`enforce`, outside the rows:** an option the policy cannot check (one that picks an agent or a
+  mode, such as OpenCode's `agent`, Kiro's `mode` or `_t3/session-mode`, or one the model list does
+  not describe) is dropped first: when the same model without it is inside, the session stays on
+  that model ("kept <model>, dropped agent: the policy cannot check it"). Otherwise the new session
+  runs on the first row that runs on the same provider instance (its driver, a model the instance
+  lists): a row for the same model first, then the rows in their order. A row with efforts runs at
+  its `defaultEffort`, else its first effort (with ultracode off when the model turns it on by
+  default and the effort is not ultracode); the same model keeps its other checkable options
+  ("kept <model>, effort low -> high"), another model gets only the effort. The handoff message says
   which model it switched to ("Model policy: ..."), and the log has "handoff: the model policy picks
   the new session's model". The policy has no default model per role yet, so the rows' order is the
   choice: put the model long threads should run on first.
