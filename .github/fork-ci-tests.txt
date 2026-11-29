@@ -133,12 +133,14 @@ fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/claude-login/tests/claude-login.test.py unittest
 fork-kit/claude-login/tests/install.test.py unittest
 fork-kit/claude-settings/tests/settings.test.py unittest
+fork-kit/cleaner/tests/clones.test.py unittest
 fork-kit/cleaner/tests/compress.test.py ~15s unittest
 fork-kit/cleaner/tests/daily.test.py ~19s unittest
 fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
 fork-kit/cleaner/tests/engine.test.py unittest
 fork-kit/cleaner/tests/guard.test.py ~12s unittest
 fork-kit/cleaner/tests/install.test.py ~11s unittest
+fork-kit/cleaner/tests/pack.test.py unittest
 fork-kit/cleaner/tests/report.test.py unittest
 fork-kit/cleaner/tests/scratch.test.py unittest
 fork-kit/cleaner/tests/worktrees.test.py ~43s unittest
