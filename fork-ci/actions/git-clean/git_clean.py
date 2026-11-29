@@ -62,6 +62,9 @@ ALLOWED = tuple((re.compile(k), v if v == CREDENTIALS else re.compile(v)) for k,
     (r'extensions\.worktreeconfig', BOOL),
     (r'extensions\.partialclone', r'origin'),
     (r'gc\.auto', r'0'),
+    # Fork CI's tests make each repository from .github/scripts/fork-ci-git-template, whose config turns git's auto
+    # maintenance off. Off only: a switch that runs nothing.
+    (r'maintenance\.auto|receive\.autogc', r'(?i:false|no|off|0)'),
     (r'remote\.origin\.url', URL),
     (r'remote\.origin\.fetch', r'\+?refs/[^\s:]+:refs/[^\s:]+'),
     (r'remote\.origin\.promisor', BOOL),
