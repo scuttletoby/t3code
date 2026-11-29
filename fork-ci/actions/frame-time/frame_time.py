@@ -7,19 +7,20 @@ scene's p99 frame time got slower than the config allows or is over its budget.
       [--summary FILE] [--out FILE] [--github-output FILE]
 
 Exit 0: every configured scene was judged and none is slower or over budget. Exit 1: a scene is slower, over its
-budget, not measured (missing, or fewer samples than min_samples) or cannot be compared (no baseline and no budget).
-Exit 2: nothing could be judged: a file is missing or not in the format, the files were measured on different
-machines (or name none), or the config is bad. A run that measured nothing never passes.
+budget or not measured (missing, or fewer samples than min_samples). Exit 2: nothing could be judged: a file is
+missing, not in the format or given twice, the files were measured on different machines (or name none), a scene
+has no usable baseline (missing, or fewer samples than min_samples) and is not budget_only, or the config or the
+arguments are bad. A run that measured nothing never passes.
 Several files on one side are runs of the same build: their samples are pooled per scene, each run's first
 warmup_frames frames of a scene dropped first. p99 is the nearest-rank value (no interpolation).
 """
-import argparse, json, math, os, re, sys
+import argparse, hashlib, json, math, os, re, sys
 
 FORMAT_VERSION = 1
 PERCENTILE = 99
 DEFAULTS = {'max_slower_pct': 3.0, 'min_slower_ms': 0.1, 'min_samples': 1000, 'warmup_frames': 0, 'budget_ms': None}
 CONFIG_KEYS = {'version', 'scenes', *DEFAULTS}
-SCENE_KEYS = {'budget_ms'}
+SCENE_KEYS = {'budget_ms', 'budget_only'}
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')   # scene names and machine keys reach a Markdown table
 MACHINE_VALUE_RE = re.compile(r'[^\x00-\x1f|`<>]{1,200}')
 
@@ -29,7 +30,12 @@ class Unjudged(Exception):
 
 
 def number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:   # an int too big for a float
+        return False
 
 
 def no_constant(c):
@@ -78,7 +84,12 @@ def load_config(path):
         budget = s.get('budget_ms', cfg['budget_ms'])
         if budget is not None and (not number(budget) or budget <= 0):
             raise Unjudged(f'config: scene {name}: budget_ms must be a number above 0')
-        cfg['scenes'][name] = {'budget_ms': budget}
+        budget_only = s.get('budget_only', False)
+        if not isinstance(budget_only, bool):
+            raise Unjudged(f'config: scene {name}: budget_only must be true or false')
+        if budget_only and budget is None:
+            raise Unjudged(f'config: scene {name}: budget_only needs a budget_ms')
+        cfg['scenes'][name] = {'budget_ms': budget, 'budget_only': budget_only}
     return cfg
 
 
@@ -105,6 +116,36 @@ def load_run(path, what):
             raise Unjudged(f'{what} `{path}`: scene {name}: frame_ms must be a list of numbers above 0')
         out[name] = frames
     return machine, out
+
+
+def distinct(sides):
+    """Refuse a file given twice (the same path, or a link to it) or two files with the same content, on one side
+    or across both: pooled twice it counts one run twice; on both sides it compares a build with itself."""
+    seen = {}
+    for what, paths in sides:
+        for p in paths:
+            try:
+                real = os.path.realpath(p)
+                with open(real, 'rb') as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                continue   # load_json says what is wrong with it
+            for key, why in ((real, 'given twice'), (digest, 'the same content')):
+                if key in seen:
+                    raise Unjudged(f'{what} `{p}` and {seen[key][0]} `{seen[key][1]}` are {why}: '
+                                   'each file must be a separate run')
+                seen[key] = (what, p)
+
+
+def no_baseline(cfg, base):
+    """'scene: why' for each scene with no usable baseline that may not be judged by its budget alone."""
+    need = cfg['min_samples']
+    return [f'{name}: {baseline_gap(base.get(name), need)}' for name, sc in cfg['scenes'].items()
+            if len(base.get(name) or []) < need and not sc['budget_only']]
+
+
+def baseline_gap(b, need):
+    return f'the baseline has {len(b)} frames after warmup, needs {need}' if b else 'not in the baseline'
 
 
 def pooled(paths, what, warmup):
@@ -134,7 +175,8 @@ def p99(frames):
 
 def judge(cfg, base, res):
     """[(scene, verdict, base_p99 or None, pr_p99 or None, note)]. Verdicts: ok, faster, slower, over-budget,
-    not-measured, no-baseline; only ok and faster pass."""
+    not-measured; only ok and faster pass. A scene without a usable baseline is budget_only (no_baseline refused the
+    others first)."""
     rows, need = [], cfg['min_samples']
     for name, sc in cfg['scenes'].items():
         budget = sc['budget_ms']
@@ -147,13 +189,11 @@ def judge(cfg, base, res):
         pr = p99(frames)
         b = base.get(name)
         b99 = p99(b) if b and len(b) >= need else None
-        bnote = '' if b99 is not None else (f'baseline has {len(b)} frames after warmup, needs {need}' if b
-                                            else 'not in the baseline')
         if budget is not None and pr > budget:
             rows.append((name, 'over-budget', b99, pr, f'p99 {pr:.2f} ms is over the budget {budget:g} ms'))
         elif b99 is None:
-            rows.append((name, 'ok', None, pr, f'{bnote}: judged by its budget {budget:g} ms only')
-                        if budget is not None else (name, 'no-baseline', None, pr, f'{bnote}, and no budget_ms'))
+            rows.append((name, 'ok', None, pr, f'{baseline_gap(b, need)}: budget-only in the config, '
+                                               f'judged by its budget {budget:g} ms only'))
         else:
             delta, margin = pr - b99, b99 * cfg['max_slower_pct'] / 100
             if delta > margin and delta > cfg['min_slower_ms']:
@@ -197,22 +237,43 @@ def append(path, text):
             f.write(text)
 
 
+class Parser(argparse.ArgumentParser):
+    """An argument error is an error like any other: result=error in --github-output (if it can be found)."""
+    github_output = None
+
+    def error(self, message):
+        write_outputs(self.github_output, 'error', f'bad arguments: {message}')
+        super().error(message)
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    argv = sys.argv[1:] if argv is None else list(argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument('--github-output')
+    ap = Parser(description=__doc__.split('\n\n')[0])
+    ap.github_output = pre.parse_known_args(argv)[0].github_output
     ap.add_argument('--config', required=True)
     ap.add_argument('--baseline', action='append', required=True, help='a baseline run file (repeatable)')
     ap.add_argument('--results', action='append', required=True, help='a run file of this change (repeatable)')
     ap.add_argument('--summary', help='append the report here (the job summary: $GITHUB_STEP_SUMMARY)')
     ap.add_argument('--out', help='also write the report here')
     ap.add_argument('--github-output', help='append result= and reason= here ($GITHUB_OUTPUT)')
-    a = ap.parse_args(argv)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return e.code
     try:
         cfg = load_config(a.config)
+        distinct([('baseline', a.baseline), ('results', a.results)])
         bm, base = pooled(a.baseline, 'baseline', cfg['warmup_frames'])
         rm, res = pooled(a.results, 'results', cfg['warmup_frames'])
         if bm != rm:
             raise Unjudged(f'the baseline and the results were measured on different machines ({machine_diff(bm, rm)}):'
                            ' measure both on the same one')
+        missing = no_baseline(cfg, base)
+        if missing:
+            raise Unjudged(f'no usable baseline for {"; ".join(missing)} (mark a scene budget_only to judge it by'
+                           ' its budget alone)')
     except Unjudged as e:
         print(f'::error::frame-time: {e}')
         write_outputs(a.github_output, 'error', str(e))

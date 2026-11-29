@@ -3,7 +3,7 @@
 a missing, short or uncomparable scene never passes, and files from two machines or in a bad format judge nothing.
 Run: python3 fork-ci/actions/frame-time/frame_time.test.py
 """
-import contextlib, io, json, os, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
 
 import yaml
 
@@ -37,7 +37,8 @@ class Files(unittest.TestCase):
         return self.p(name)
 
     def run_file(self, name, scenes, machine=MACHINE):
-        return self.write(name, {'version': 1, 'machine': machine,
+        # 'run' (ignored by the format) keeps two runs with the same frames from being the same file content
+        return self.write(name, {'version': 1, 'run': name, 'machine': machine,
                                  'scenes': {k: {'frame_ms': v} for k, v in scenes.items()}})
 
     def config(self, scenes=None, **keys):
@@ -116,19 +117,22 @@ class Gate(Files):
         self.assertEqual(code, 1)
         self.assertIn('city: not-measured (999 frames after warmup, needs 1000)', out['reason'])
 
-    def test_a_scene_without_a_baseline_is_judged_by_its_budget_or_not_at_all(self):
+    def test_a_budget_only_scene_without_a_baseline_is_judged_by_its_budget_and_says_so(self):
         base = self.run_file('b.json', {'forest': frames(7.0)})
         res = self.run_file('r.json', {'forest': frames(7.0), 'new': frames(6.0)})
-        code, _, out = self.gate(base, res, self.config({'forest': {}, 'new': {}}))
-        self.assertEqual(code, 1)
-        self.assertIn('new: no-baseline (not in the baseline, and no budget_ms)', out['reason'])
-        code, text, _ = self.gate(base, res, self.config({'forest': {}, 'new': {'budget_ms': 6.94}}))
+        code, text, out = self.gate(base, res, self.config({'forest': {}, 'new': {'budget_ms': 6.94,
+                                                                                  'budget_only': True}}))
         self.assertEqual(code, 0, text)
-        self.assertIn('not in the baseline: judged by its budget 6.94 ms only', text)
-        short = self.run_file('b2.json', {'forest': frames(7.0), 'new': frames(5.0, n=500)})
-        code, _, out = self.gate(short, res, self.config({'forest': {}, 'new': {}}))
-        self.assertIn('new: no-baseline (baseline has 500 frames after warmup, needs 1000, and no budget_ms)',
-                      out['reason'])
+        self.assertIn('not in the baseline: budget-only in the config, judged by its budget 6.94 ms only', text)
+        code, _, out = self.gate(base, res, self.config({'forest': {}, 'new': {'budget_ms': 5.5,
+                                                                               'budget_only': True}}))
+        self.assertEqual(code, 1)
+        self.assertIn('new: over-budget', out['reason'])
+        # budget-only does not skip a usable baseline: a slower scene still fails
+        code, _, out = self.gate(self.run_file('b2.json', {'forest': frames(7.0), 'new': frames(5.0)}), res,
+                                 self.config({'forest': {}, 'new': {'budget_ms': 6.94, 'budget_only': True}}))
+        self.assertEqual(code, 1)
+        self.assertIn('new: slower', out['reason'])
 
     def test_runs_are_pooled_and_each_runs_warmup_dropped(self):
         # two runs of 600 frames, each starting with 100 slow warmup frames: 1000 frames once those are dropped
@@ -193,6 +197,53 @@ class Unjudged(Files):
                 self.assertUnjudged(good, self.write('r.json', data), word=word)
         self.assertUnjudged(good, self.p('missing.json'), word='is missing')
 
+    def test_a_short_or_missing_baseline_scene_judges_nothing_even_within_its_budget(self):
+        # the lens repro: base 50 frames at 2 ms, change 1000 at 5 ms (+150 %), budget 10 ms
+        cfg = self.config({'a': {}}, budget_ms=10)
+        res = self.run_file('r.json', {'a': [5.0] * 1000})
+        self.assertUnjudged(self.run_file('b.json', {'a': [2.0] * 50}), res, cfg,
+                            word='a: the baseline has 50 frames after warmup, needs 1000')
+        self.assertUnjudged(self.run_file('b.json', {}), res, cfg, word='a: not in the baseline')
+        # without a budget too, and every such scene is named
+        cfg = self.config({'a': {}, 'b': {}, 'c': {}})
+        self.assertUnjudged(self.run_file('b.json', {'b': frames(7.0)}),
+                            self.run_file('r.json', {'a': frames(7.0), 'b': frames(7.0), 'c': frames(7.0)}), cfg,
+                            word='a: not in the baseline; c: not in the baseline')
+
+    def test_a_number_too_big_for_a_float_judges_nothing(self):
+        good = self.run_file('b.json', {'forest': frames(7.0)})
+        huge = '1' + '0' * 400
+        self.assertUnjudged(good, self.write('r.json', '{"version": 1, "machine": {"id": "x"}, "scenes": '
+                                                       '{"forest": {"frame_ms": [%s]}}}' % huge),
+                            word='frame_ms must be a list of numbers above 0')
+        self.assertUnjudged(good, good, self.write('config.json', '{"version": 1, "scenes": {"forest": {}}, '
+                                                                  '"budget_ms": %s}' % huge), word='budget_ms')
+
+    def test_the_same_file_twice_judges_nothing(self):
+        b = self.run_file('b.json', {'forest': frames(7.0)})
+        r = self.run_file('r.json', {'forest': frames(7.5)})
+        copy = self.p('b-copy.json')
+        shutil.copyfile(b, copy)
+        link = self.p('b-link.json')
+        os.symlink(b, link)
+        for base, res, word in [([b, b], r, 'given twice'), ([b, link], r, 'given twice'),
+                                ([b, copy], r, 'the same content'), (b, [r, r], 'given twice'),
+                                (b, b, 'given twice'), (b, copy, 'the same content'),
+                                ([b, os.path.join(self.d, '.', 'b.json')], r, 'given twice')]:
+            with self.subTest(base=base, res=res):
+                self.assertUnjudged(base, res, word=word)
+
+    def test_bad_arguments_write_result_error(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = F.main(['--config', self.config(), '--results', self.run_file('r.json', {'forest': frames(7)}),
+                           '--github-output', self.p('gh-out')])
+        self.assertEqual(code, 2)
+        with open(self.p('gh-out'), encoding='utf-8') as f:
+            outputs = dict(line.split('=', 1) for line in f.read().splitlines())
+        self.assertEqual(outputs['result'], 'error')
+        self.assertIn('--baseline', outputs['reason'])
+
     def test_a_bad_config_judges_nothing(self):
         b = self.run_file('b.json', {'forest': frames(7.0)})
         r = self.run_file('r.json', {'forest': frames(7.0)})
@@ -203,7 +254,10 @@ class Unjudged(Files):
                           ({'version': 1, 'scenes': {'forest': {'budget_ms': 0}}}, 'above 0'),
                           ({'version': 1, 'scenes': {'forest': {}}, 'min_samples': 50}, 'at least 100'),
                           ({'version': 1, 'scenes': {'forest': {}}, 'max_slower_pct': -1}, '0 to 100'),
-                          ({'version': 1, 'scenes': {'forest': {}}, 'warmup_frames': 1.5}, 'warmup_frames')]:
+                          ({'version': 1, 'scenes': {'forest': {}}, 'warmup_frames': 1.5}, 'warmup_frames'),
+                          ({'version': 1, 'scenes': {'forest': {'budget_only': True}}}, 'budget_only needs a budget_ms'),
+                          ({'version': 1, 'scenes': {'forest': {'budget_ms': 7, 'budget_only': 1}}},
+                           'budget_only must be true or false')]:
             with self.subTest(word=word):
                 self.assertUnjudged(b, r, self.write('config.json', cfg), word=word)
 
@@ -245,6 +299,12 @@ class Step(Files):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('::error::frame-time: forest: slower', r.stdout)
 
+
+    def test_the_step_with_every_baseline_line_blank_writes_result_error(self):
+        r = self.run_step(BASELINE='\n\n')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        with open(self.p('gh-out'), encoding='utf-8') as f:
+            self.assertIn('result=error\n', f.read())
 
 if __name__ == '__main__':
     unittest.main()

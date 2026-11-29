@@ -28,7 +28,8 @@ runs:
   using: composite
   steps:
     # Only this action's folder runs; the files it reads are data. Exit 1: a scene slower, over budget or not
-    # measured; exit 2: nothing could be judged (a bad file or config, two machines).
+    # measured; exit 2: nothing could be judged (a bad file, config or argument, a file given twice, two machines,
+    # a scene with no usable baseline that is not budget_only).
     - id: judge
       shell: bash
       env:

@@ -17,8 +17,14 @@ project's benchmark step (on its GPU runner); this action reads what that step w
 - **Budgets.** A scene's `budget_ms` (or the config's, for every scene) is a hard line: a p99 over it fails, whatever
   the baseline says. 144 FPS is 6.94 ms.
 - **Nothing measured never passes.** A configured scene that is not in the results, or has fewer than `min_samples`
-  frames after warmup, fails (`not-measured`). A scene with no usable baseline (a new scene the base build does not
-  have) is judged by its budget alone, and fails (`no-baseline`) when it has none.
+  frames after warmup, fails (`not-measured`). A scene with no usable baseline (not in the baseline, or fewer than
+  `min_samples` frames there: a crashed or cut-off base run) judges nothing (exit 2, the scenes named), even when it
+  is within its budget, unless its config marks it `budget_only` (a new scene the base build does not have): then it
+  is judged by its budget alone and the report says so. A `budget_only` scene the baseline did measure is compared
+  with it as usual.
+- **Each file once.** The same file given twice, on one side or as both baseline and results (by its real path, or
+  two files with the same content), judges nothing: pooled twice it counts one run twice, and on both sides it
+  compares a build with itself.
 - **Several runs.** Each `baseline` and `results` line is one run of that build; their samples are pooled per scene,
   each run's first `warmup_frames` frames of a scene dropped first. Interleave the runs (base, change, base, change)
   so a machine that warms up or throttles hurts both sides alike.
@@ -78,14 +84,19 @@ The config is read from the checkout, so a pull request that loosens a margin or
 
 `frame_ms` is every frame's time in milliseconds, in the order measured (so warmup frames come first). Scene names
 and machine keys are letters, digits, `.`, `_` and `-`; machine values are short lines of text. A scene measured
-but not in the config is listed in the report and not judged.
+but not in the config is listed in the report and not judged. Other top-level keys (a run id, a timestamp) are
+ignored.
 
 - **Config** (`version` and `scenes` are required; each other key has the default shown):
 
 ```json
 {
   "version": 1,
-  "scenes": { "forest": { "budget_ms": 6.94 }, "city": {} },
+  "scenes": {
+    "forest": { "budget_ms": 6.94 },
+    "city": {},
+    "harbour": { "budget_ms": 8, "budget_only": true }
+  },
   "max_slower_pct": 3,
   "min_slower_ms": 0.1,
   "min_samples": 1000,
@@ -94,8 +105,9 @@ but not in the config is listed in the report and not judged.
 }
 ```
 
-`min_samples` is at least 100 (a p99 needs frames above it). A key this release does not know is an error: move the
-pin first.
+`min_samples` is at least 100 (a p99 needs frames above it). `budget_only` (default `false`) needs a budget (the
+scene's or the config's) and only matters while the baseline has no usable frames of that scene. A key this release
+does not know is an error: move the pin first.
 
 ## Tests
 
