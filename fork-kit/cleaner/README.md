@@ -241,36 +241,38 @@ For each repository listed in the machine file: the folders directly in `root` t
 clone **of that GitHub repository** (by the `origin` URL in the folder's own git config). Other folders in the same
 `root` are not looked at. One goes only when all of this holds:
 
-| Kept as                        | When                                                                                                                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `locked`                       | `git worktree lock` was used on it                                                                                                          |
-| `no branch`                    | HEAD is detached                                                                                                                            |
-| `no commit`                    | its branch has no commit: deleted under the worktree, or never had one                                                                      |
-| `open PR`                      | an open pull request has its branch                                                                                                         |
-| `base branch`                  | it is GitHub's default branch (`git ls-remote --symref`), or a pull request merges into its branch                                          |
-| `no commits of its own`        | its branch was only made, rebased or reset onto the base (fork-kit/common/branch_work.py, shared with the gardener)                         |
-| `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                               |
-| `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                   |
-| `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                       |
-| `branch not listed`            | `branches` is set and the branch matches none of its patterns                                                                               |
-| `used under 24 h ago`          | in the last `usedHours` (24 or more): a file in it, its HEAD reflog, `HEAD`, `index`, `ORIG_HEAD`, `FETCH_HEAD` or `COMMIT_EDITMSG` changed |
-| `uncommitted or untracked`     | `git status` shows anything                                                                                                                 |
-| `ignored files`                | a file git ignores is in it that is not build output (see `regenerable`)                                                                    |
-| `hidden from git status`       | a file is marked skip-worktree or assume-unchanged                                                                                          |
-| `unfinished git operation`     | a merge, rebase, cherry-pick, revert or bisect is under way, or `index.lock`                                                                |
-| `refs of its own`              | it has `refs/worktree/*`, `refs/bisect/*` or `refs/rewritten/*`                                                                             |
-| `commits only in its reflog`   | worktree: a commit made with no branch checked out, that no branch ever held                                                                |
-| `worktrees hang off it`        | clone: git still lists a worktree whose folder is there (anywhere), or locked                                                               |
-| `stash entries`                | clone: `git stash list` is not empty                                                                                                        |
-| `commits GitHub does not have` | clone: a commit on any branch, tag or reflog that no ref on GitHub (`git ls-remote`) or listed pull request holds                           |
-| `tags GitHub does not have`    | clone: a tag GitHub does not have with the same name and object                                                                             |
-| `origin on this machine`       | clone: a URL git really uses for `origin` (after `insteadOf`) is a folder or host on this machine                                           |
-| `git: unpushed commits`, ...   | a submodule repository in its git folder (also after `git submodule deinit`) holds work that is only here                                   |
-| `another git folder inside`    | a nested clone or submodule                                                                                                                 |
-| `in use`, `KEEP file`, ...     | every refusal of the list above                                                                                                             |
-| `could not read`               | git or GitHub gave no full answer; an unreadable merge time or folder; a moved worktree                                                     |
-| `orphaned worktree`            | its `.git` file names a git folder that is gone (main repository removed): kept, but no error (exit 0)                                      |
-| `unknown parent`               | tmp: its git folder is not there but may be elsewhere (see [`tmp`](#tmp)): kept, but no error (exit 0)                                      |
+| Kept as                        | When                                                                                                                                                                   |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `locked`                       | `git worktree lock` was used on it                                                                                                                                     |
+| `no branch`                    | HEAD is detached                                                                                                                                                       |
+| `no commit`                    | its branch has no commit: deleted under the worktree, or never had one                                                                                                 |
+| `open PR`                      | an open pull request has its branch                                                                                                                                    |
+| `base branch`                  | it is GitHub's default branch (`git ls-remote --symref`), or a pull request merges into its branch                                                                     |
+| `no commits of its own`        | its branch was only made, rebased or moved here, and its tip is in the base or no ended PR's head (fork-kit/common/branch_work.py)                                     |
+| `reflog cannot tell`           | as above, but its reflog cannot tell: cut short by expiry, or a reset to `HEAD@{n}` or onto a name like the base (`feature/main`)                                      |
+| `reflog cannot tell`           | as `no commits of its own`, but the reflog cannot tell: cut short by expiry, a reset to `HEAD@{n}`, or a reset onto a branch only named like the base (`feature/main`) |
+| `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                                                          |
+| `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                                              |
+| `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                                                  |
+| `branch not listed`            | `branches` is set and the branch matches none of its patterns                                                                                                          |
+| `used under 24 h ago`          | in the last `usedHours` (24 or more): a file in it, its HEAD reflog, `HEAD`, `index`, `ORIG_HEAD`, `FETCH_HEAD` or `COMMIT_EDITMSG` changed                            |
+| `uncommitted or untracked`     | `git status` shows anything                                                                                                                                            |
+| `ignored files`                | a file git ignores is in it that is not build output (see `regenerable`)                                                                                               |
+| `hidden from git status`       | a file is marked skip-worktree or assume-unchanged                                                                                                                     |
+| `unfinished git operation`     | a merge, rebase, cherry-pick, revert or bisect is under way, or `index.lock`                                                                                           |
+| `refs of its own`              | it has `refs/worktree/*`, `refs/bisect/*` or `refs/rewritten/*`                                                                                                        |
+| `commits only in its reflog`   | worktree: a commit made with no branch checked out, that no branch ever held                                                                                           |
+| `worktrees hang off it`        | clone: git still lists a worktree whose folder is there (anywhere), or locked                                                                                          |
+| `stash entries`                | clone: `git stash list` is not empty                                                                                                                                   |
+| `commits GitHub does not have` | clone: a commit on any branch, tag or reflog that no ref on GitHub (`git ls-remote`) or listed pull request holds                                                      |
+| `tags GitHub does not have`    | clone: a tag GitHub does not have with the same name and object                                                                                                        |
+| `origin on this machine`       | clone: a URL git really uses for `origin` (after `insteadOf`) is a folder or host on this machine                                                                      |
+| `git: unpushed commits`, ...   | a submodule repository in its git folder (also after `git submodule deinit`) holds work that is only here                                                              |
+| `another git folder inside`    | a nested clone or submodule                                                                                                                                            |
+| `in use`, `KEEP file`, ...     | every refusal of the list above                                                                                                                                        |
+| `could not read`               | git or GitHub gave no full answer; an unreadable merge time or folder; a moved worktree                                                                                |
+| `orphaned worktree`            | its `.git` file names a git folder that is gone (main repository removed): kept, but no error (exit 0)                                                                 |
+| `unknown parent`               | tmp: its git folder is not there but may be elsewhere (see [`tmp`](#tmp)): kept, but no error (exit 0)                                                                 |
 
 A pull request closed without a merge finishes its branch's worktree as a merged one does (#982): GitHub keeps
 its head (`refs/pull/<n>/head`), and the branch stays in the clone, so the same checks show nothing is only there.
