@@ -230,6 +230,30 @@ class Worktrees(Check):
         self.git(os.path.join(trees, 't'), 'reset', '-q', '--hard', self.git(self.root, 'rev-parse', 'HEAD').strip())
         self.assertEqual([f['id'] for f in self.run_check('worktrees', {'staleDays': 14})], ['worktrees.merged'])
 
+    def test_a_reflog_cut_short_says_it_cannot_tell(self):
+        """#1342 state lens: expiry drops the oldest reflog entries first, so a branch whose commits went into main
+        long ago and that was reset back one commit reads as a lone `reset: moving to HEAD~1`. Still unused (report
+        only, as before), but the note says the reflog cannot tell and does not call its oldest entry its making."""
+        trees = os.path.join(self.tmp, 'trees')
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00', GIT_AUTHOR_DATE='2026-09-01T12:00:00+00:00')
+        tree = os.path.join(trees, 'c')
+        self.git(self.root, 'worktree', 'add', '-q', '-b', 'cut', tree)
+        for name in ('x', 'y'):
+            with open(os.path.join(tree, f'{name}.txt'), 'w') as f:
+                f.write(name)
+            subprocess.run(['git', '-C', tree, 'add', '.'], check=True, env=old)
+            subprocess.run(['git', '-C', tree, 'commit', '-q', '-m', name], check=True, env=old)
+        self.git(self.root, 'merge', '-q', '--ff-only', 'cut')
+        subprocess.run(['git', '-C', tree, 'reset', '-q', '--hard', 'HEAD~1'], check=True, env=old)
+        for _ in range(3):
+            self.git(tree, 'reflog', 'delete', 'refs/heads/cut@{1}')
+        self.assertEqual(self.git(self.root, 'reflog', 'show', '--format=%gs', 'refs/heads/cut').strip(),
+                         'reset: moving to HEAD~1')
+        self.assertEqual([(f['id'], f['text']) for f in self.run_check('worktrees', {'staleDays': 14})],
+                         [('worktrees.unused', 'worktree of branch cut: unused, no commits of its own in its reflog, '
+                           'which cannot tell (its reflog no longer goes back to where the branch was made: expired), '
+                           'oldest entry 83 days ago')])
+
     def test_no_removal_hint_while_a_worktree_has_uncommitted_files(self):
         """An unused worktree with files in it is no finding (it may be work just started); a merged one with files
         in it gets a hint to save them, never `git worktree remove`."""
@@ -1273,7 +1297,7 @@ MUTATIONS = {
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (
-        'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', days)",
+        'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', why)",
         "return ('merged', f'merged into {base}')", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
     'a rebase is no commit of its own': (
         'common/branch_work.py', '    if any(WORK.match(s.strip()) for s in subjects):',
@@ -1285,6 +1309,9 @@ MUTATIONS = {
     'worktrees: an unused worktree with files in it is no finding': (
         'checks/worktrees', "if no_commits(why) and not dirty(t['worktree']):", 'if no_commits(why):',
         'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
+    'worktrees: a reflog that cannot tell says so': (
+        'checks/worktrees', '    if doubt:\n        return (', '    if False:\n        return (',
+        'Worktrees.test_a_reflog_cut_short_says_it_cannot_tell'),
     'worktrees: names in hints are quoted': (
         'checks/worktrees', 'q = shlex.quote\n', 'q = str\n', 'Worktrees.test_fix_hints_quote_names'),
     'an upstream that is the base branch is no work of its own': (

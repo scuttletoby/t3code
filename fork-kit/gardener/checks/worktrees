@@ -65,16 +65,19 @@ def base_of(repo):
 
 def own_work(repo, branch, base_branch):
     """(True, None) when the branch has commits of its own (branch_work.own_commits; no reflog at all counts as
-    work, as before: an expired reflog cannot tell). Else (False, days since it was made, or None when unknown)."""
+    work, as before: an expired reflog cannot tell; no pull request heads: this check reads no GitHub). Else
+    (False, (days since its oldest reflog entry or None when unknown, why its reflog cannot tell or ''))."""
     up = git(repo, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').stdout.strip()
     p = git(repo, 'reflog', 'show', '--date=unix', '--format=%gd%x09%gs', f'refs/heads/{branch}', ok=(0, 128))
     entries = [ln.split('\t', 1) for ln in p.stdout.splitlines() if '\t' in ln]
-    if branch_work.own_commits([subject for _, subject in entries], up, base_branch) is not False:
+    subjects = [subject for _, subject in entries]
+    if branch_work.own_commits(subjects, up, base_branch) is not False:
         return True, None
+    doubt = branch_work.no_work_doubt(subjects, base_branch)
     m = re.search(r'@\{(\d+)\}', entries[-1][0]) if entries else None          # the oldest entry is last
     if not m:
-        return False, None
-    return False, (today - datetime.datetime.fromtimestamp(int(m.group(1)), datetime.timezone.utc).date()).days
+        return False, (None, doubt)
+    return False, ((today - datetime.datetime.fromtimestamp(int(m.group(1)), datetime.timezone.utc).date()).days, doubt)
 
 
 def dirty(path):
@@ -87,17 +90,27 @@ def dirty(path):
 
 
 def status(repo, branch, base, base_branch, gone):
-    """('merged', why), ('empty', days since made or None) or (None, None)."""
+    """('merged', why), ('empty', (days, doubt) as own_work gives them) or (None, None)."""
     if branch in gone:
         return 'merged', 'its upstream branch is gone'
     if base and git(repo, 'merge-base', '--is-ancestor', f'refs/heads/{branch}', base, ok=(0, 1)).returncode == 0:
-        has, days = own_work(repo, branch, base_branch)
-        return ('merged', f'merged into {base}') if has else ('empty', days)
+        has, why = own_work(repo, branch, base_branch)
+        return ('merged', f'merged into {base}') if has else ('empty', why)
     return None, None
 
 
-def no_commits(days):
-    return days is None or days > stale_days
+def no_commits(why):
+    return why[0] is None or why[0] > stale_days
+
+
+def no_commits_text(why):
+    """'no commits of its own, made N days ago'; when its reflog cannot tell (branch_work.no_work_doubt), that
+    reason, and the oldest entry's age, not its making."""
+    days, doubt = why
+    if doubt:
+        return (f'no commits of its own in its reflog, which cannot tell ({doubt})'
+                + (f', oldest entry {days} days ago' if days is not None else ''))
+    return 'no commits of its own' + (f', made {days} days ago' if days is not None else '')
 
 
 for r in opt.get('repos') or [root]:
@@ -148,8 +161,8 @@ for r in opt.get('repos') or [root]:
             continue
         if kind == 'empty':
             if no_commits(why) and not dirty(t['worktree']):
-                emit('worktrees.unused', 'info', f'worktree of branch {branch}: unused, no commits of its own'
-                     + (f', made {why} days ago' if why is not None else '') + lock, t['worktree'],
+                emit('worktrees.unused', 'info', f'worktree of branch {branch}: unused, {no_commits_text(why)}{lock}',
+                     t['worktree'],
                      'use it, or remove it if the work is dropped')
             continue
         p = git(repo, 'log', '-1', '--format=%ct', f'refs/heads/{branch}', ok=(0, 128))
@@ -176,6 +189,5 @@ for r in opt.get('repos') or [root]:
         if kind == 'merged':
             emit('branches.merged', 'info', f'branch {branch}: {why}', r, f'git -C {qp(r)} branch -d {q(branch)}')
         elif kind == 'empty' and no_commits(why):
-            emit('branches.no-commits', 'info', f'branch {branch}: no commits of its own'
-                 + (f', made {why} days ago' if why is not None else ''), r,
+            emit('branches.no-commits', 'info', f'branch {branch}: {no_commits_text(why)}', r,
                  f'git -C {qp(r)} branch -d {q(branch)} (if it is not needed)')
