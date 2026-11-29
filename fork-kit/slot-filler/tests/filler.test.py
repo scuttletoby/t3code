@@ -1739,11 +1739,11 @@ class AnyMachine(Base):
     def test_a_machine_takes_only_its_kinds(self):
         self.cfg['machines']['local']['maxAgents'] = 0
         self.cfg['machines']['north']['kinds'] = ['lens']
-        self.item('w1')
-        self.item('l1', kind='lens')
+        self.item('w1', mtime=1000)                               # w1 goes first: local is not yet marked full
+        self.item('l1', kind='lens', mtime=1001)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1'])
-        self.assertTrue(any('waiting w1: no machine has room (local full; north takes no writer items)'
+        self.assertTrue(any('waiting w1: no machine has room (local full (0/0 agents); north takes no writer items)'
                             in l for l in self.log_lines()))
 
     def test_a_rendered_lens_runs_on_a_linked_machine_with_the_rules_inline(self):
