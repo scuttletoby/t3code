@@ -141,12 +141,20 @@ python3 -I fork-kit/labels/labels.py stale --repo owner/name --apply            
   minutes (`PENDING`), and left over after (the label was taken off by hand, or a claim or release stopped half-way):
   the next claim deletes it. **Two runs at once** each write their comment and read again; the older comment wins,
   and the other run takes its comment back and gets 3 before it touches the label. If the label cannot be put on,
-  the comment is taken back.
+  the comment is taken back. (A label write that errors but was applied, such as a timeout, still takes the
+  comment back: the label is then left with no comment, a person's to every check, until `release` without `--run`.)
+- **A label put on by hand over a left-over claim comment** (a release stopped between its two writes, then a person
+  labels it) is a person's: when the timeline's last `labeled` event for `status:in-progress` is more than 10 minutes
+  after the oldest claim comment, another run's claim is refused as a person's and `stale` leaves it. (A run stalled
+  more than 10 minutes between its comment and its label reads the same way to other runs; its own claim and
+  `release --run` still work.)
 - **release** takes the label off, then the comments, so a claim that reads in between sees only a comment with no
   label. With `--run`, only that run's claim: another run's is left (exit 3), and so is a label with no claim comment
   (whose it is cannot be told). Without `--run` it takes off whatever is there. Nothing to take off is no error.
 - **stale** releases each claim whose comment is older than `--hours` and whose issue no open pull request mentions
   (GitHub's cross-reference events). A `status:in-progress` with no claim comment was put on by a person and stays.
+  It releases with the run and the comment it judged: a claim made since (the old run released, a run claimed
+  again) is left and counted as "changed since the read".
 
 Each of them reads before it writes, so a run stopped half-way is finished by the next.
 

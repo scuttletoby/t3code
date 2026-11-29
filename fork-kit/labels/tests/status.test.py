@@ -29,18 +29,20 @@ def issue(number, *names, state='open', pull=False, sub=0, blockers=None, commen
     """blockers: None for no links, else [(number, state)]; comments: [(run or body, hours ago, association)]."""
     return {'number': number, 'state': state, 'pull': pull, 'labels': list(names), 'subIssues': sub,
             'blockers': [{'number': n, 'state': s, 'repo': R} for n, s in (blockers or [])],
-            'links': blockers is not None, 'comments': [], 'prs': list(prs), 'seed': list(comments)}
+            'links': blockers is not None, 'comments': [], 'prs': list(prs), 'seed': list(comments), 'labeled': []}
 
 
 class FakeGh:
     """`have` the repository's label names. `fail`: (method, path part, stderr) fails that kind of write, or `stop
-    after <n>` fails every write after the n-th. `after_write(fake, method, path)` runs after each write (another
-    run writing at the same moment)."""
+    after <n>` fails every write after the n-th. `after_write(fake, method, path)` runs after each write and
+    `after_read(fake, path)` after each read (another run writing at the same moment). Each label put on is a
+    timeline `labeled` event at NOW; seeded labels have none (as before GitHub kept them)."""
 
-    def __init__(self, issues, have=None, fail=None, after_write=None):
+    def __init__(self, issues, have=None, fail=None, after_write=None, after_read=None):
         self.issues = {i['number']: copy.deepcopy(i) for i in issues}
         self.have = list(have if have is not None else [l['name'] for l in labels.load_config(FORK_CONFIG)['labels']])
-        self.fail, self.after_write, self.writes, self.reads, self.next_id = fail, after_write, [], [], 100
+        self.fail, self.after_write, self.after_read = fail, after_write, after_read
+        self.writes, self.reads, self.next_id = [], [], 100
         for i in self.issues.values():
             for text, ago, association in i.pop('seed'):
                 self.comment(i['number'], text if '<!--' in text else labels.claim_text(text), NOW - ago * HOUR,
@@ -51,6 +53,10 @@ class FakeGh:
         self.issues[number]['comments'].append({'id': self.next_id, 'body': body, 'at': stamp(at),
                                                 'association': association, 'bot': bot})
         return self.next_id
+
+    def label_by_hand(self, number, name, at=NOW):
+        self.issues[number]['labels'].append(name)
+        self.issues[number]['labeled'].append({'label': name, 'at': stamp(at)})
 
     def __call__(self, *args, input=None):
         args = list(args)
@@ -70,6 +76,12 @@ class FakeGh:
             return r
         path = args[args.index('--paginate') + 1 if '--paginate' in args else 1].split('?')[0]
         self.reads.append(path)
+        r = self.read(path, done, lines)
+        if self.after_read:
+            self.after_read(self, path)
+        return r
+
+    def read(self, path, done, lines):
         parts = path.split('/')[3:]
         if parts == ['labels']:
             return lines({'name': n, 'color': 'aaaaaa', 'description': ''} for n in self.have)
@@ -86,8 +98,8 @@ class FakeGh:
         if parts[2:] == ['comments']:
             return lines(sorted(i['comments'], key=lambda c: c['id']))
         if parts[2:] == ['timeline']:
-            return lines({'number': n, 'url': f'https://github.com/{R}/pull/{n}'} for n in i['prs'])
-        raise AssertionError(f'unexpected read {args}')
+            return lines([{'pr': n, 'url': f'https://github.com/{R}/pull/{n}'} for n in i['prs']] + i['labeled'])
+        raise AssertionError(f'unexpected read {path}')
 
     def write(self, method, parts, body, done):
         if parts[:2] == ['issues', 'comments'] and method == 'DELETE':
@@ -101,7 +113,9 @@ class FakeGh:
         if parts[2:] == ['comments'] and method == 'POST':
             self.comment(i['number'], body['body'])
         elif parts[2:] == ['labels'] and method == 'POST':
-            i['labels'] += [n for n in body['labels'] if n not in i['labels']]
+            new = [n for n in body['labels'] if n not in i['labels']]
+            i['labels'] += new
+            i['labeled'] += [{'label': n, 'at': stamp(NOW)} for n in new]   # GitHub: no event for one already on
         elif parts[2] == 'labels' and method == 'DELETE':
             name = urllib.parse.unquote(parts[3])
             if name not in i['labels']:
@@ -356,6 +370,23 @@ class Release(unittest.TestCase):
                 self.assertEqual(gh.runs(1), [holder or 'thread-c'])
                 self.assertEqual(gh.issues[1]['labels'], ['status:in-progress'])
 
+    def test_a_label_put_on_by_hand_over_a_half_released_claims_comment_is_a_persons(self):
+        gh = FakeGh([issue(1, comments=[('thread-a', 30, 'OWNER')])])
+        gh.issues[1]['comments'][0]['at'] = stamp(NOW - 30 * HOUR)
+        gh.label_by_hand(1, 'status:in-progress', NOW - 30 * HOUR + 5)   # thread-a's claim, 30 h ago
+        gh.fail = 'stop after 1'   # its release takes the label off, then stops: the comment is left
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 1)
+        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-a'], []))
+        gh.fail = None
+        gh.label_by_hand(1, 'status:in-progress')   # a person, now
+        gh.writes.clear()
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')
+        self.assertEqual((code, gh.writes), (3, []))
+        self.assertIn("a person's", lines[0])
+        self.assertIn("#1: in progress, put on by hand after an old claim comment (a person's); left",
+                      run(gh, 'stale', '--repo', R, '--apply')[1])
+        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], ['status:in-progress']))
+
 
 class Stale(unittest.TestCase):
     def fleet(self):
@@ -380,6 +411,24 @@ class Stale(unittest.TestCase):
         gh.writes.clear()
         self.assertIn('0 stale claims', run(gh, 'stale', '--repo', R, '--apply')[1][-1])
         self.assertEqual(gh.writes, [])
+
+    def test_a_claim_made_after_the_judgement_is_left(self):
+        """Between stale's read and its release the old run releases and a run claims (another run, or the same run
+        again with a new comment): that claim is new, not the one judged stale, and stays."""
+        for again in ('new-run', 'old-run'):
+            with self.subTest(again=again):
+                codes = []
+
+                def hook(fake, path):
+                    if path.endswith('/1/timeline'):
+                        fake.after_read = None
+                        codes.append(run(fake, 'release', '--repo', R, '--issue', '1', '--run', 'old-run')[0])
+                        codes.append(run(fake, 'claim', '--repo', R, '--issue', '1', '--run', again)[0])
+                gh = FakeGh([issue(1, 'status:in-progress', comments=[('old-run', 30, 'OWNER')])], after_read=hook)
+                code, lines = run(gh, 'stale', '--repo', R, '--apply')
+                self.assertEqual((code, codes), (0, [0, 0]))
+                self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), (['status:in-progress'], [again]))
+                self.assertIn('1 stale claim; 0 released, 1 changed since the read and left', lines[-1])
 
     def test_hours_is_the_limit(self):
         gh = self.fleet()

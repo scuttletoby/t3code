@@ -521,10 +521,14 @@ def claim(gh, repo, number, run, out, now):
         raise RuntimeError(f'{repo}#{number} is not an open issue')
     if CLAIMED in {n.lower() for n in issue['labels']}:
         if not held:
-            out(f'{repo}#{number}: in progress with no claim comment (a person\'s); left')
+            # A person's, or a run that wrote its comment after our comment read and its label before our issue read.
+            out(f'{repo}#{number}: in progress with no claim comment (a person\'s, or a run claiming right now); left')
             return 3
         if held[0]['run'] != run:
-            out(f'{repo}#{number}: claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
+            if _persons_label(timeline(gh, repo, number), held):
+                out(f'{repo}#{number}: in progress, put on by hand after an old claim comment (a person\'s); left')
+            else:
+                out(f'{repo}#{number}: claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
             return 3
         return _trim(gh, repo, number, run, held, out)
     for c in held:
@@ -542,6 +546,8 @@ def claim(gh, repo, number, run, out, now):
     try:
         _change_labels(gh, repo, number, [CLAIMED], [])
     except RuntimeError:
+        # A write that errored but was applied (a timeout) leaves the label with no comment: a person's to every
+        # check, taken off only by `release` without --run (README).
         for c in held:
             if c['run'] == run:
                 _delete_comment(gh, repo, c['id'])   # no half claim; a stop here leaves a comment that goes stale
@@ -576,14 +582,18 @@ def _delete_comment(gh, repo, comment_id):
         raise RuntimeError(f'could not delete comment {comment_id} in {repo}: {(r.stderr or "").strip()[:300]}')
 
 
-def release(gh, repo, number, run, out):
+def release(gh, repo, number, run, out, judged=None):
     """Take a claim off: the label, then the claim comments (a claim that reads in between sees a comment with no
     label, which is a claim no more). With a run, only that run's claim: another run's is left
     (exit 3, after taking back any comment of this run), and so is a label with no claim comment (whose it is cannot be
-    told). Nothing to take off is no error, so a run's end can release whatever happened before."""
+    told). Nothing to take off is no error, so a run's end can release whatever happened before. `judged` (stale) is
+    the claim comment id judged stale: a claim with another oldest comment is newer and is left (exit 3)."""
     if run is not None and not RUN.match(run):
         raise RuntimeError(f'--run {run!r}: letters, digits and ._:/#- only, at most 200')
     held = claims(gh, repo, number)
+    if judged is not None and (not held or held[0]['id'] != judged):
+        out(f'{repo}#{number}: the claim changed since it was judged stale; left')
+        return 3
     if run is not None and held and held[0]['run'] != run:
         for c in held:
             if c['run'] == run:
@@ -600,24 +610,34 @@ def release(gh, repo, number, run, out):
     if released:
         out(f'{repo}#{number}: released')
     elif CLAIMED in have:
-        out(f'{repo}#{number}: in progress with no claim comment (a person\'s); left')
+        out(f'{repo}#{number}: in progress with no claim comment (a person\'s, or a run claiming right now); left')
     else:
         out(f'{repo}#{number}: ' + ('claim comments taken off' if held else 'not claimed'))
     return 0
 
 
-def open_pull_requests_for(gh, repo, number):
-    """Open pull requests that mention the issue (GitHub's cross-reference events), in any repository."""
+def timeline(gh, repo, number):
+    """The issue's timeline, two kinds of rows: {pr, url} for each open pull request that mentions it (GitHub's
+    cross-reference events, any repository) and {label, at} for each label put on."""
     return _api_lines(gh, f'repos/{repo}/issues/{number}/timeline?per_page=100',
-                      '.[] | select(.event == "cross-referenced") | .source.issue'
-                      ' | select(.pull_request != null and .state == "open") | {number, url: .html_url} | @json')
+                      '.[] | if .event == "cross-referenced" then (.source.issue'
+                      ' | select(.pull_request != null and .state == "open") | {pr: .number, url: .html_url})'
+                      ' elif .event == "labeled" then {label: .label.name, at: .created_at} else empty end | @json')
+
+
+def _persons_label(rows, held):
+    """True when `status:in-progress` last went on more than PENDING after the oldest claim comment: a claim puts it
+    on seconds after its comment, so this is a person's label over a comment left by a release stopped half-way.
+    With no `labeled` event (older than GitHub's record) the comment holds, as before."""
+    on = [_when(r['at']) for r in rows if (r.get('label') or '').lower() == CLAIMED]
+    return bool(on) and max(on) - _when(held[0]['at']) > PENDING
 
 
 def stale(gh, repo, hours, now, apply, out):
     """Release each claim older than `hours` whose issue no open pull request mentions. A `status:in-progress` with
     no claim comment is a person's: left alone."""
     issues = [i for i in status_issues(gh, repo) if not i['pull'] and CLAIMED in {n.lower() for n in i['labels']}]
-    todo = []
+    todo = []   # (number, run, comment id) judged stale
     for issue in issues:
         held = claims(gh, repo, issue['number'])
         if not held:
@@ -626,17 +646,24 @@ def stale(gh, repo, hours, now, apply, out):
         age = (now - _when(held[0]['at'])) / 3600
         if age < hours:
             continue
-        prs = open_pull_requests_for(gh, repo, issue['number'])
+        rows = timeline(gh, repo, issue['number'])
+        if _persons_label(rows, held):
+            out(f'#{issue["number"]}: in progress, put on by hand after an old claim comment (a person\'s); left')
+            continue
+        prs = [r for r in rows if 'pr' in r]
         if prs:
-            out(f'#{issue["number"]}: claim {age:.0f} h old, open pull request #{prs[0]["number"]}; kept')
+            out(f'#{issue["number"]}: claim {age:.0f} h old, open pull request #{prs[0]["pr"]}; kept')
             continue
         out(f'#{issue["number"]}: claim of {held[0]["run"]} is {age:.0f} h old with no open pull request; release')
-        todo.append(issue['number'])
+        todo.append((issue['number'], held[0]['run'], held[0]['id']))
+    changed = 0
     if apply:
-        for number in todo:
-            release(gh, repo, number, None, lambda _line: None)
+        for number, run, comment_id in todo:
+            # With the run and the comment judged: a claim made since (the old run released, a run claimed) is left.
+            changed += release(gh, repo, number, run, lambda _line: None, judged=comment_id) == 3
     out(f'{repo}: {len(todo)} stale claim{"s" if len(todo) != 1 else ""}'
-        + (f'; {len(todo)} released' if apply else '; dry run, nothing changed (--apply writes)'))
+        + (f'; {len(todo) - changed} released' + (f', {changed} changed since the read and left' if changed else '')
+           if apply else '; dry run, nothing changed (--apply writes)'))
     return len(todo)
 
 
