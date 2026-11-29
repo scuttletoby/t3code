@@ -1162,6 +1162,7 @@ describe("__fork-report settings", () => {
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
     waitChecks: "named commands; only waitFor (counted) runs them",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
+    antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",
     mcpProfile: "MCP profiles: nothing applies a profile yet",
     mcpSubagentProfile: "MCP profiles: nothing applies a profile yet",
