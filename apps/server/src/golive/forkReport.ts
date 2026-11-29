@@ -108,6 +108,8 @@ export interface ForkReport {
       readonly activityProbe: "on" | "off";
       /** Stopping a finished delegated child's idle provider process. */
       readonly stopFinishedChildren: "on" | "off";
+      /** Watching a pull request a delegated child links, for its parent. */
+      readonly childPullRequestWatch: "on" | "off";
     };
     readonly featuresOn: ReadonlyArray<string>;
     /**
@@ -549,6 +551,7 @@ function readSettings(
     modelPolicy: settings.modelPolicy.mode,
     activityProbe: onOff("activityProbe"),
     stopFinishedChildren: onOff("stopFinishedChildren"),
+    childPullRequestWatch: onOff("childPullRequestWatch"),
   } as const;
   return {
     settings: {
