@@ -19,7 +19,7 @@ const PLACED_WORKTREE_PINS_FILE = "placed-worktree-pins.json";
 
 const VERSION = 1;
 
-/** A retry comes within minutes; a pin older than this is dropped at the next write. */
+/** A retry comes within minutes; a pin older than this is not used, and goes at the next write. */
 const KEEP = Duration.days(7);
 
 interface PinRecord {
@@ -56,6 +56,23 @@ const decodePins = (text: string): ReadonlyMap<string, PinRecord> | string => {
     }
   }
   return pins;
+};
+
+/**
+ * The pins recorded within `KEEP` of `now` (one with a time that cannot be read is dropped). Read
+ * the same way by `get` and `pin`, so an expired pin is never sent even before the next write.
+ */
+const unexpired = (
+  pins: ReadonlyMap<string, PinRecord>,
+  now: DateTime.Utc,
+): Map<string, PinRecord> => {
+  const oldest = DateTime.subtractDuration(now, KEEP);
+  return new Map(
+    [...pins].filter(([, entry]) => {
+      const at = DateTime.make(entry.recordedAt);
+      return Option.isSome(at) && DateTime.isGreaterThanOrEqualTo(at.value, oldest);
+    }),
+  );
 };
 
 const encodePins = (pins: ReadonlyMap<string, PinRecord>): string =>
@@ -110,21 +127,17 @@ export const makePlacedWorktreePins: Effect.Effect<PlacedWorktreePins | undefine
       Effect.map((pins) => (typeof pins === "string" ? new Map<string, PinRecord>() : pins)),
     );
     return {
-      get: (key) => read.pipe(Effect.map((pins) => pins.get(key)?.commitSha)),
+      get: Effect.fn("PlacedWorktreePins.get")(function* (key: string) {
+        const now = yield* DateTime.now;
+        return unexpired(yield* read, now).get(key)?.commitSha;
+      }),
       pin: (key, commitSha) =>
         lock.withPermits(1)(
           Effect.gen(function* () {
-            const pins = yield* read;
-            const first = pins.get(key)?.commitSha;
-            if (first !== undefined) return first;
             const now = yield* DateTime.now;
-            const oldest = DateTime.subtractDuration(now, KEEP);
-            const kept = new Map(
-              [...pins].filter(([, entry]) => {
-                const at = DateTime.make(entry.recordedAt);
-                return Option.isSome(at) && DateTime.isGreaterThanOrEqualTo(at.value, oldest);
-              }),
-            );
+            const kept = unexpired(yield* read, now);
+            const first = kept.get(key)?.commitSha;
+            if (first !== undefined) return first;
             kept.set(key, { commitSha, recordedAt: DateTime.formatIso(now) });
             yield* writeFileStringAtomically({ filePath, contents: encodePins(kept) }).pipe(
               Effect.provideService(FileSystem.FileSystem, fs),
