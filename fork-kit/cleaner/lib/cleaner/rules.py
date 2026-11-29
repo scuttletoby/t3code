@@ -904,6 +904,50 @@ def tree_kind(path):
     return 'clone' if stat.S_ISDIR(dot.st_mode) else 'worktree' if stat.S_ISREG(dot.st_mode) else None
 
 
+def ended_refusal(cfg, facts, path, head, here, ended, out):
+    """Why a worktree or clone whose branch some merged or closed pull request (`ended`: [(row, word)]) has stays;
+    None when one of them finishes it, with `out['why']` naming it. `here`: the listed heads this folder has."""
+    holding = []
+    for row, word in ended:
+        oid = row['headRefOid']
+        if oid != head:
+            if oid not in here:
+                continue                # GitHub's head is a commit this folder does not have: nothing to compare
+            if git_code(path, 'merge-base', '--is-ancestor', head, oid) != 0:
+                continue
+        holding.append((row, word))
+    if not holding:
+        word = 'merged' if any(w == 'merged' for _, w in ended) else 'closed'
+        return Refusal(f'commits not in the {word} PR', f'HEAD is not in {numbers([r for r, _ in ended])}')
+    times = [merged_seconds(row, 'mergedAt' if word == 'merged' else 'closedAt') for row, word in holding]
+    if None in times:
+        late = [(r, w) for (r, w), t in zip(holding, times) if t is None]
+        what = 'merge' if late[0][1] == 'merged' else 'close'
+        return Refusal('could not read', f'GitHub (no {what} time for {numbers([r for r, _ in late])})')
+    rows, word = [r for r, _ in holding], holding[times.index(max(times))][1]
+    age = facts.now - max(times)
+    if age < cfg.merged_hours * 3600:
+        return Refusal(f'{word} under {cfg.merged_hours} h ago', f'{numbers(rows)} {word} {int(max(age, 0) // 3600)} h ago')
+    out['why'] = f'{numbers(rows)} {word} {days_text(int(age // DAY))} ago, nothing in it that is only here'
+    return None
+
+
+def pushed_refusal(path, branch, head, default):
+    """`pushedToDefault` (#855): why a branch no pull request ended stays, or None when GitHub's default branch holds
+    its HEAD right now. GitHub's answer is live (`git ls-remote`): the clone's remote-tracking ref may be stale, and a
+    commit this folder does not have cannot be compared (a fetch brings it)."""
+    main = remote_refs(path, 'origin', '--heads').get('refs/heads/' + default)
+    if main is None:
+        raise Unreadable(f'ls-remote: origin has no branch {default}')
+    if main not in present(path, [main]):
+        return Refusal('not in the default branch', f'no pull request has {branch}, and {default} on GitHub '
+                       f'({main[:10]}) is a commit this folder does not have (git fetch)')
+    if git_code(path, 'merge-base', '--is-ancestor', head, main) != 0:
+        return Refusal('not in the default branch', f'no pull request has {branch}, and {head[:10]} is not in '
+                       f'{default} on GitHub')
+    return None
+
+
 def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     """Why a worktree or clone of the listed repository stays; None when it may go. Raises Unreadable when git
     cannot answer. `out` gets the pull request it is finished by ('why') and the look at its files ('look')."""
@@ -950,36 +994,25 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     if branch_work.own_commits(subjects, upstream, default) is False:
         return Refusal('no commits of its own', f'{branch} was only made (or rebased) here: nothing of it is in a pull '
                        'request')
+    here = present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']])
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.
     ended = [(row, word) for word in ('merged', 'closed') for row in prs[word]
              if row['headRefName'] == branch and not row['isCrossRepository']]
     if not ended:
-        return Refusal('no merged PR', f'no merged or closed pull request of this repository has the branch {branch}')
-    here = present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']])
-    holding = []
-    for row, word in ended:
-        oid = row['headRefOid']
-        if oid != head:
-            if oid not in here:
-                continue                # GitHub's head is a commit this folder does not have: nothing to compare
-            if git_code(path, 'merge-base', '--is-ancestor', head, oid) != 0:
-                continue
-        holding.append((row, word))
-    if not holding:
-        word = 'merged' if any(w == 'merged' for _, w in ended) else 'closed'
-        return Refusal(f'commits not in the {word} PR', f'HEAD is not in {numbers([r for r, _ in ended])}')
-    times = [merged_seconds(row, 'mergedAt' if word == 'merged' else 'closedAt') for row, word in holding]
-    if None in times:
-        late = [(r, w) for (r, w), t in zip(holding, times) if t is None]
-        what = 'merge' if late[0][1] == 'merged' else 'close'
-        return Refusal('could not read', f'GitHub (no {what} time for {numbers([r for r, _ in late])})')
-    rows, word = [r for r, _ in holding], holding[times.index(max(times))][1]
-    age = facts.now - max(times)
-    if age < cfg.merged_hours * 3600:
-        return Refusal(f'{word} under {cfg.merged_hours} h ago', f'{numbers(rows)} {word} {int(max(age, 0) // 3600)} h ago')
-    out['why'] = f'{numbers(rows)} {word} {days_text(int(age // DAY))} ago, nothing in it that is only here'
+        # `pushedToDefault`: in this repository work also lands on the default branch by a push, with no pull
+        # request at all (#855). Such a branch is finished when GitHub's default branch holds its HEAD right now.
+        if not repo.pushed_to_default:
+            return Refusal('no merged PR', f'no merged or closed pull request of this repository has the branch {branch}')
+        refusal = pushed_refusal(path, branch, head, default)
+        if refusal is not None:
+            return refusal
+        out['why'] = f'its HEAD is in {default} on GitHub (pushed there, no pull request), nothing in it that is only here'
+    else:
+        refusal = ended_refusal(cfg, facts, path, head, here, ended, out)
+        if refusal is not None:
+            return refusal
 
     changed, ignored = [], []
     fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching').split('\0')

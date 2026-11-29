@@ -591,6 +591,74 @@ class Branches(Case):
                 self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'branches': bad}]})
 
 
+class PushedToDefault(Case):
+    """`pushedToDefault` (#855): a repository whose work also lands on its default branch by a push, with no pull
+    request. A worktree whose branch no pull request has is finished when GitHub's default branch holds its HEAD right
+    now; every other refusal still holds."""
+
+    def pushed_cfg(self, on=True):
+        repo = {'root': self.trees, 'github': fx.REPO}
+        if on is not None:
+            repo['pushedToDefault'] = on
+        return self.cfg(worktrees={'repos': [repo]})
+
+    def pushed(self, name='fix-1'):
+        """A worktree whose one commit was pushed straight to main: no pull request has its branch."""
+        clone = self.path('trees', 'base') if os.path.isdir(self.path('trees', 'base')) else self.clone('base')
+        tree = self.worktree(clone, name)
+        self.commit(tree)
+        self.git(tree, 'push', '-q', 'origin', 'HEAD:main')
+        return tree
+
+    def test_a_worktree_pushed_to_the_default_branch_goes_with_the_key(self):
+        tree = self.pushed()
+        self.assertKept(self.plan(self.pushed_cfg(on=None)), tree, 'no merged PR')     # off by default
+        self.assertKept(self.plan(self.pushed_cfg(on=False)), tree, 'no merged PR')
+        cfg = self.pushed_cfg()
+        item = self.assertDeletes(self.plan(cfg), tree, 'worktrees')
+        self.assertIn('its HEAD is in main on GitHub', item.why)
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.exists(tree))
+        self.assertEqual(self.git(self.path('trees', 'base'), 'rev-parse', '--verify', 'refs/heads/fix-1'),
+                         self.git(self.origin(), 'rev-parse', 'main'))
+        with self.assertRaises(machine_file.MachineFileError):
+            self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'pushedToDefault': 'yes'}]})
+
+    def test_a_head_the_default_branch_does_not_hold_keeps_it(self):
+        tree = self.pushed()
+        self.commit(tree, 'later.txt')                          # a commit main on GitHub does not have
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
+        self.push(tree)                                         # on GitHub, but under its own branch only
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
+
+    def test_githubs_default_branch_is_read_live_and_must_be_here(self):
+        """The clone's origin/main may be stale: GitHub's main right now decides, and a commit of it this folder does
+        not have cannot be compared, so it keeps the worktree until a fetch brings it."""
+        tree = self.pushed()
+        other = self.clone('other', into=self.mkdir('elsewhere'))
+        self.commit(other, 'theirs.txt')
+        self.git(other, 'push', '-q', 'origin', 'main')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', '(git fetch)')
+        self.git(tree, 'fetch', '-q', 'origin')
+        self.assertDeletes(self.plan(self.pushed_cfg()), tree)
+        self.git(other, 'push', '-q', '--force', 'origin', 'HEAD~2:main')   # main moved back past it on GitHub
+        self.assertEqual(self.git(tree, 'rev-parse', 'origin/main'), self.head(other))   # the stale ref still holds it
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
+
+    def test_every_other_refusal_still_holds(self):
+        tree = self.pushed()
+        self.file(os.path.join(tree, 'notes.txt'), 'not committed\n')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'uncommitted or untracked')
+        os.remove(os.path.join(tree, 'notes.txt'))
+        self.pr(tree, 8, state='open')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'open PR', '#8')
+        self.open.clear()
+        made = self.worktree(self.path('trees', 'base'), 'fix-2')             # only made: no work of its own
+        self.assertKept(self.plan(self.pushed_cfg()), made, 'no commits of its own')
+        self.assertDeletes(self.plan(self.pushed_cfg()), tree)
+
+
 class MergedBranches(Case):
     """`mergedBranches` (#519): a local branch of a clone in the root, named by a `branches` pattern, whose pull
     request merged and whose worktree is gone already. It goes only when its tip is in the merged pull request's head
@@ -1124,6 +1192,12 @@ MUTATIONS = {
     'orphaned worktree': ('rules', "gone = orphaned_worktree(path) if kind == 'worktree' else None", 'gone = None',
                           Worktrees, 'test_a_worktree_whose_main_repository_is_gone_is_kept_as_orphaned'),
     'no merged PR': ('rules', 'if not ended:', 'if False:', Worktrees, 'test_no_merged_pull_request_keeps_it'),
+    'pushedToDefault: off by default': ('rules', 'if not repo.pushed_to_default:', 'if False:', PushedToDefault,
+                                        'test_a_worktree_pushed_to_the_default_branch_goes_with_the_key'),
+    'pushedToDefault: HEAD in the default branch': ('rules', "if git_code(path, 'merge-base', '--is-ancestor', head, main) != 0:",
+                                                    'if False:', PushedToDefault, 'test_a_head_the_default_branch_does_not_hold_keeps_it'),
+    'pushedToDefault: read live, commit here': ('rules', 'if main not in present(path, [main]):', 'if False:', PushedToDefault,
+                                                'test_githubs_default_branch_is_read_live_and_must_be_here'),
     'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default) is False:',
                               'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
