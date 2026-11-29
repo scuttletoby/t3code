@@ -181,7 +181,7 @@ describe("HostToolsSettings", () => {
     setup({ computers: { pc: "maybe" }, projects: ["project-game"] });
     {
       await using screen = await render(<HostToolsSettings />);
-      await expect.element(screen.getByRole("alert")).toHaveTextContent("cannot be read");
+      await expect.element(screen.getByRole("alert")).toMatchTextContent("cannot be read");
       await expect.element(screen.getByText(/"maybe"/)).toBeInTheDocument();
       await expect
         .element(screen.getByRole("switch", { name: "Game may use host tools" }))
