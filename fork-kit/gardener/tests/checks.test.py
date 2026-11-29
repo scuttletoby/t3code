@@ -199,8 +199,43 @@ class Worktrees(Check):
         found = self.run_check('worktrees', {'staleDays': 14})
         self.assertEqual(sorted((f['id'], f['text']) for f in found),
                          [('branches.no-commits', 'branch old-branch: no commits of its own, made 83 days ago'),
-                          ('worktrees.no-commits',
-                           'worktree of branch old-start: no commits of its own, made 83 days ago')])
+                          ('worktrees.unused',
+                           'worktree of branch old-start: unused, no commits of its own, made 83 days ago')])
+
+    def test_a_worktree_only_rebased_onto_main_is_not_merged(self):
+        """Gardener #1265: a worktree whose branch was made and then rebased onto main has its tip in main and a
+        reflog of more than its creation, but no commit of its own: not merged (the cleaner keeps it too), and with
+        nothing in it and made long ago, only a note."""
+        trees = os.path.join(self.tmp, 'trees')
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00')
+        subprocess.run(['git', '-C', self.root, 'worktree', 'add', '-q', '-b', 'rebased', os.path.join(trees, 'r')],
+                       check=True, capture_output=True, env=old)
+        self.write('later.txt', 'later')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'later')
+        self.git(os.path.join(trees, 'r'), 'rebase', '-q', 'main')
+        self.assertIn('rebase', self.git(self.root, 'reflog', 'show', '--format=%gs', 'refs/heads/rebased'))
+        self.assertEqual([(f['id'], f['text']) for f in self.run_check('worktrees', {'staleDays': 14})],
+                         [('worktrees.unused', 'worktree of branch rebased: unused, no commits of its own, made 83 '
+                           'days ago')])
+
+    def test_no_removal_hint_while_a_worktree_has_uncommitted_files(self):
+        """An unused worktree with files in it is no finding (it may be work just started); a merged one with files
+        in it gets a hint to save them, never `git worktree remove`."""
+        trees = os.path.join(self.tmp, 'trees')
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00')
+        subprocess.run(['git', '-C', self.root, 'worktree', 'add', '-q', '-b', 'started', os.path.join(trees, 's')],
+                       check=True, capture_output=True, env=old)
+        with open(os.path.join(trees, 's', 'draft.txt'), 'w') as f:
+            f.write('new work')
+        self.merged('done')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'd'), 'done')
+        with open(os.path.join(trees, 'd', 'one.txt'), 'a') as f:
+            f.write('changed')
+        found = self.run_check('worktrees', {'staleDays': 14})
+        self.assertEqual([f['id'] for f in found], ['worktrees.merged'])
+        self.assertIn('uncommitted or untracked files', found[0]['text'])
+        self.assertNotIn('git ', found[0]['fix'])
 
     def test_a_worktree_made_from_origin_main_is_not_merged_until_pushed(self):
         """`git worktree add -b NAME PATH origin/main` (how agents start work) sets origin/main as the branch's
@@ -354,9 +389,8 @@ class InstallDrift(Check):
 
     def test_a_prefix_option_is_not_read(self):
         """The folder everything is read under is for tests only, so it is an env var, not a check option."""
-        self.env = {}
-        found = self.run_check('install-drift', {'etc': '/etc', 'prefix': self.prefix,
-                                                 'kits': ['gardener-test-no-such-kit']})
+        self.env = {}                                     # kit-a's record is only under the prefix
+        found = self.run_check('install-drift', {'etc': '/etc', 'prefix': self.prefix, 'kits': ['kit-a']})
         self.assertEqual(self.ids(found), ['install-drift.no-record'])
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
         self.assertEqual(self.run_check('install-drift', self.opts(kits=['kit-a'])), [])
@@ -422,6 +456,34 @@ class MachineTools(Check):
         self.file('/usr/local/libexec/editor-build')
         self.file(self.HOME + '/.local/bin/helper')
         self.assertEqual(self.run_check('machine-tools', {'tools': tools, 'scan': []}), [])
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(self.prefix + path), exist_ok=True)
+        with open(self.prefix + path, 'w') as f:
+            f.write(text)
+
+    def test_a_copy_of_a_committed_file_has_a_source(self):
+        """Gardener #1265: a unit or program copied by hand from a file committed in a "sources" folder has that
+        file's review and history: no finding. A copy whose content drifted from the file it is named like is a
+        warning of its own; one that matches nothing stays no-source. Without "sources", all three are no-source."""
+        units = self.HOME + '/src/tools/units'
+        self.write(units + '/runner.service', '[Service]\nExecStart=/bin/true\n')
+        self.write(units + '/guard.service', '[Service]\nExecStart=/bin/false\n')
+        self.git(self.prefix + self.checkout, 'add', 'units')
+        self.git(self.prefix + self.checkout, 'commit', '-q', '-m', 'units')
+        self.write(self.HOME + '/src/tools/units/runner.service', '[Service]\nExecStart=/bin/changed-not-committed\n')
+        self.write('/etc/systemd/system/runner-2.service', '[Service]\nExecStart=/bin/true\n')      # renamed copy
+        self.write('/etc/systemd/system/guard.service', '[Service]\nExecStart=/bin/old\n')          # drifted
+        self.write('/etc/systemd/system/hand.service', '[Service]\nExecStart=/bin/hand\n')
+        scan = {'scan': ['/etc/systemd/system']}
+        self.assertEqual(self.found(**scan), [('machine-tools.no-source', f'/etc/systemd/system/{n}.service')
+                                              for n in ('guard', 'hand', 'runner-2')])
+        self.assertEqual(self.found(sources=['~/src/tools/units'], **scan),
+                         [('machine-tools.drift', '/etc/systemd/system/guard.service'),
+                          ('machine-tools.no-source', '/etc/systemd/system/hand.service')])
+        self.assertIn(('machine-tools.source-unreadable', self.HOME + '/src/none'),
+                      self.found(sources=[self.HOME + '/src/none'], **scan))
+        self.run_check('machine-tools', {'sources': 'x'}, code=1)
 
     def test_every_entry_needs_a_source(self):
         self.link(self.HOME + '/.local/bin/from-repo', self.checkout + '/bin/committed')
@@ -742,6 +804,27 @@ class ReviewTiers(Check):
         self.assertIn('less review than critical asks: needs lens state; 2 lens(es), found 1', got['#1']['text'])
         self.assertEqual(got['#4']['text'], 'merged with no review: needs lens code; 1 lens(es), found 0 (normal)')
 
+    def test_lens_names_are_topics_when_lens_names_is_topics(self):
+        """Gardener #1265: a project whose lens names are topics (its rule counts reviewers, not names) sets lensNames
+        "topics": no name is required, and min_lenses counts distinct reviews, a lens and its reviewer. Two reviewers
+        of one lens are two; one reviewer's second round is one. Without the option the gate's names are required."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+
+        def by(name, who):
+            return post(f'Lens: {name} · reviewer: {who} · read at {SHA}\n\nNo findings.')
+        gh = self.fake_gh([[
+            pr(1, ['ci/run.sh'], [by('merge-path', 'Opus 5.5 high'), by('merge-path', 'Neon high')]),
+            pr(2, ['ci/run.sh'], [by('code', 'Opus 5.5 high'), by('code', '**Opus 5.5 High** (round 2)')]),
+            pr(3, ['src/a.ts'], [by('state', 'Opus 5.5 medium')]),
+            pr(4, ['src/a.ts']),
+        ]])
+        got = self.by_pr(self.check(gh, {'lensNames': 'topics'}))
+        self.assertEqual(sorted(got), ['#2', '#4'])
+        self.assertIn('less review than critical asks: needs 2 review(s), found 1', got['#2']['text'])
+        self.assertEqual(got['#4']['text'], 'merged with no review: needs 1 review(s), found 0 (normal)')
+        got = self.by_pr(self.check(self.fake_gh([[]]), {}))           # the same cached facts, names required
+        self.assertEqual(sorted(got), ['#1', '#2', '#3', '#4'])
+
     def test_too_many_files_is_judged_critical_by_the_review_block_too(self):
         self.repo(queue=dict(QUEUE, review=REVIEW))
         got = self.by_pr(self.check(self.fake_gh([[pr(1, ['src/a.ts'], [lens_post('code')], files_total=300)]]), {}))
@@ -766,6 +849,7 @@ class ReviewTiers(Check):
                           ({'tiers': TIERS, 'repo': 'other-owner/secret'}, 'there is no "repo" option'),
                           ({'tiers': TIERS, 'repo': 'example-owner/app'}, 'there is no "repo" option'),
                           ({'tiers': TIERS, 'queueConfig': 'gone.json'}, 'not in the project root'),
+                          ({'tiers': TIERS, 'lensNames': 'names'}, 'lensNames must be'),
                           ({'tiers': dict(TIERS, registry=dict(TIERS['registry'], file='gone.json'))},
                            'not in the project root')):
             with self.subTest(why=why):
@@ -920,12 +1004,16 @@ class ReviewTiers(Check):
         cases = {'empty file': '', 'not JSON': '{', 'a list': '[]', 'no version': {'prs': {}},
                  'an older version': {'version': 0, 'key': key, 'prs': {}, 'from': '2026-11-17',
                                       'searchedDay': '2026-11-23'},
-                 'an entry without the new keys': {'version': 1, 'key': key, 'prs': {'1': good}, 'from': '2026-11-17',
+                 'a version 1 cache (no reviewers)': {
+                     'version': 1, 'key': key, 'from': '2026-11-17', 'searchedDay': '2026-11-23',
+                     'prs': {'1': dict(good, lenses=['code'], lensesAfter=[], override=False, waived=False,
+                                       approvals=0)}},
+                 'an entry without the new keys': {'version': 2, 'key': key, 'prs': {'1': good}, 'from': '2026-11-17',
                                                    'searchedDay': '2026-11-23'},
-                 'another key': {'version': 1, 'key': 'x', 'prs': {}, 'from': '2026-11-17',
+                 'another key': {'version': 2, 'key': 'x', 'prs': {}, 'from': '2026-11-17',
                                  'searchedDay': '2026-11-23'},
-                 'no search day': {'version': 1, 'key': key, 'prs': {}, 'from': '2026-11-17'},
-                 'a day in the future': {'version': 1, 'key': key, 'prs': {}, 'from': '2026-11-17',
+                 'no search day': {'version': 2, 'key': key, 'prs': {}, 'from': '2026-11-17'},
+                 'a day in the future': {'version': 2, 'key': key, 'prs': {}, 'from': '2026-11-17',
                                          'searchedDay': '2026-12-01'}}
         for why, data in cases.items():
             with self.subTest(why=why):
@@ -938,7 +1026,7 @@ class ReviewTiers(Check):
                 with open(self.cache_file()) as f:
                     fresh = json.load(f)
                 self.assertEqual((fresh['version'], fresh['key'], fresh['searchedDay'], sorted(fresh['prs'])),
-                                 (1, key, '2026-11-23', ['5']))
+                                 (2, key, '2026-11-23', ['5']))
 
     def test_a_newer_cache_is_not_used_and_not_overwritten(self):
         os.makedirs(self.cache)
@@ -1122,6 +1210,13 @@ MUTATIONS = {
     'review-tiers: a review after the merge settles it': (
         'checks/review-tiers', "        if f['lensesAfter'] and not verdict(", "        if False and not verdict(",
         'ReviewTiers.test_a_review_after_the_merge_settles_the_warning_as_the_hint_says'),
+    'review-tiers: topics count reviews, not names': (
+        'checks/review-tiers', "if reviews is None else []\n", "\n",
+        'ReviewTiers.test_lens_names_are_topics_when_lens_names_is_topics'),
+    'review-tiers: two reviewers of one lens are two reviews': (
+        'checks/review-tiers', "            out.add(f'{lens.lens_key(header[0])}\\t{reviewer_key(first)}')",
+        "            out.add(lens.lens_key(header[0]))",
+        'ReviewTiers.test_lens_names_are_topics_when_lens_names_is_topics'),
     'review-tiers: no lens at all is told apart': (
         'checks/review-tiers', "emit('review-tiers.skipped' if none else 'review-tiers.short',",
         "emit('review-tiers.short',", 'ReviewTiers.test_no_lens_at_all_is_told_apart_from_a_kind_missing'),
@@ -1154,10 +1249,20 @@ MUTATIONS = {
     'a branch with no work of its own is not merged': (
         'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', days)",
         "return ('merged', f'merged into {base}')", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
+    'a rebase is no commit of its own': (
+        'common/branch_work.py', '    return any(WORK.match(s.strip()) for s in subjects)',
+        "    return any(not s.startswith('branch: Created from') for s in subjects)",
+        'Worktrees.test_a_worktree_only_rebased_onto_main_is_not_merged'),
+    'worktrees: no removal hint while a merged worktree has files in it': (
+        'checks/worktrees', "            if dirty(t['worktree']):\n", '            if False:\n',
+        'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
+    'worktrees: an unused worktree with files in it is no finding': (
+        'checks/worktrees', "if no_commits(why) and not dirty(t['worktree']):", 'if no_commits(why):',
+        'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
     'worktrees: names in hints are quoted': (
         'checks/worktrees', 'q = shlex.quote\n', 'q = str\n', 'Worktrees.test_fix_hints_quote_names'),
     'an upstream that is the base branch is no work of its own': (
-        'checks/worktrees', "    if up and up_branch not in (base_branch, 'HEAD'):", '    if up:',
+        'common/branch_work.py', "    if upstream and up not in (base_branch, 'HEAD'):", '    if upstream:',
         'Worktrees.test_a_worktree_made_from_origin_main_is_not_merged_until_pushed'),
     'worktrees: a ~/ path stays expandable in hints': (
         'checks/worktrees', "    return '~/' + q(p[2:]) if p.startswith('~/') and len(p) > 2 else q(p)",
@@ -1193,6 +1298,12 @@ MUTATIONS = {
         'checks/machine-tools', "        emit('machine-tools.no-source', 'warn',",
         "        continue\n        emit('machine-tools.no-source', 'warn',",
         'MachineTools.test_every_entry_needs_a_source'),
+    'machine-tools: a copy of a committed file has a source': (
+        'checks/machine-tools', '        if same:\n            continue', '        if False:\n            continue',
+        'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),
+    'machine-tools: a copy that drifted is told apart': (
+        'checks/machine-tools', '        if named:\n', '        if False:\n',
+        'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),
     'install-drift: no prefix option': (
         'checks/install-drift', "prefix = os.environ.get('GARDENER_TEST_PREFIX', '')",
         "prefix = opt.get('prefix') or os.environ.get('GARDENER_TEST_PREFIX', '')",
