@@ -170,6 +170,8 @@
     "src/fork/peerLinkRevoke.requests.test.ts": 7.7,
     "src/fork/peerLinkRevoke.test.ts": 8.1,
     "src/fork/personOnlySettings.test.ts": 4.7,
+    "src/fork/placedWorktree.remote.test.ts": 3.5,
+    "src/fork/placedWorktree.test.ts": 21,
     "src/fork/placementSettingsFile.test.ts": 4.4,
     "src/fork/processRunnerFork.closedStdin.test.ts": 0.7,
     "src/fork/pullRequestWatchSlot.test.ts": 5.8,

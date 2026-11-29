@@ -43,6 +43,7 @@ import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import * as DelegateMcpProfile from "./delegateMcpProfile.ts";
 import * as LaunchMcpProfile from "./launchMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
+import * as PlacedWorktree from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -84,6 +85,8 @@ export interface BeforeWorkspaceInput {
     | (OrchestratorMcpTarget & { readonly role?: OrchestratorMcpDelegateTaskInput["role"] })
     | undefined;
   readonly runtimeMode: OrchestratorMcpDelegateTaskInput["runtimeMode"];
+  /** The task's isolation: placement advice is only for a worktree child (a shared one stays). */
+  readonly isolation?: OrchestratorMcpDelegateTaskInput["isolation"] | undefined;
   /**
    * The parent's folder, as the target lookup reads it, or none. The checks read the providers
    * themselves, after the lookup, with the models the folder's own provider config adds.
@@ -167,6 +170,16 @@ export interface DelegateChecks {
   readonly remoteTarget: <Target extends OrchestratorMcpTarget>(
     target: Target,
   ) => Effect.Effect<Target, OrchestratorMcpFailure>;
+  /**
+   * A remote `delegate_task` with `isolation: "worktree"` while placement is on: the parent's
+   * pushed commit pinned for the launch there, or `parent_not_pushed` (`placedWorktree.ts`). A
+   * retry (the same clientRequestId) gets the first call's pin, unchecked. Spread over the call's
+   * input; nothing otherwise.
+   */
+  readonly remoteWorktree: (
+    scope: { readonly thread: { readonly threadId: ThreadId }; readonly requestNamespace: string },
+    input: Pick<OrchestratorMcpDelegateTaskInput, "isolation" | "clientRequestId">,
+  ) => Effect.Effect<PlacedWorktree.RemoteWorktreeSpread, OrchestratorMcpFailure>;
   /**
    * A remote task's status: what its thread on the linked machine waits on, read from that
    * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`.
@@ -318,6 +331,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
+  const remoteWorktree = yield* PlacedWorktree.makeRemoteWorktree();
   const profileById = yield* makeThreadMcpProfilesById;
   const assistantMarks = yield* makeAssistantThreadMarks;
   /**
@@ -660,12 +674,14 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * Placement advice (`placement.mode` advise, row P6) on the final target, last, after the note of
    * the checks that may move the task. It moves nothing; its text joins the note. A settings read,
-   * a runtime mode or a provider list that cannot be read gives no advice; the task goes on.
+   * a runtime mode or a provider list that cannot be read gives no advice; the task goes on. Only a
+   * worktree child is placed (the owner chose pushed worktree children only), so a shared one gets none, and nothing is read.
    */
   const withPlacementAdvice = Effect.fn("DelegateChecks.withPlacementAdvice")(function* (
     input: BeforeWorkspaceInput,
     result: BeforeWorkspaceResult,
   ) {
+    if (input.isolation !== "worktree") return result;
     const settings = yield* serverSettings.getSettings.pipe(Effect.option);
     if (Option.isNone(settings) || (yield* readPlacementForThisOs(settings.value)).mode === "off") {
       return result;
@@ -800,6 +816,11 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             Effect.map((target) => ({ target })),
           );
     },
+    remoteWorktree: (scope, input) =>
+      remoteWorktree(
+        { threadId: scope.thread.threadId, requestNamespace: scope.requestNamespace },
+        input,
+      ),
     remoteTarget: (target) =>
       (remoteTarget(target) === target
         ? Effect.succeed(target)
