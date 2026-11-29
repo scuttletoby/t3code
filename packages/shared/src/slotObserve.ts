@@ -4,6 +4,7 @@
  * `SlotObserver.ts`) passes the facts it read; nothing here reads a clock or the machine.
  */
 import type { SlotRuleObservation } from "@t3tools/contracts/waitFor";
+import * as Effect from "effect/Effect";
 
 import {
   capacityDecision,
@@ -134,6 +135,27 @@ export function readAgentUnit(
     }
   }
   return { name, kind: null };
+}
+
+/**
+ * The kinds the slot gate gave threads' agents (`AgentScopeShape.markKind`), for the unit names of
+ * their scopes (`agentUnitName`). process/agentScope.ts keeps one per service: only an agent's own
+ * scope (a thread's, not shared) carries its kind, as a shared one serves threads of any kind.
+ */
+export function makeAgentUnitKinds() {
+  const kindByThread = new Map<string, string>();
+  return {
+    markKind: (threadId: string, kind: string | undefined): Effect.Effect<void> =>
+      Effect.sync(() => {
+        if (kind === undefined) kindByThread.delete(threadId);
+        else kindByThread.set(threadId, kind);
+      }),
+    unitName: (name: string, threadId: string | undefined, shared: boolean | undefined): string =>
+      agentUnitName(
+        name,
+        threadId === undefined || shared === true ? undefined : kindByThread.get(threadId),
+      ),
+  };
 }
 
 /** Swap with less free than this (percent of swap) that is also filling trips the fallback. */

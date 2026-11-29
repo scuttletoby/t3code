@@ -1,3 +1,5 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
 import agentLearning from "./capacity/agent-learning.json" with { type: "json" };
@@ -8,6 +10,7 @@ import {
   AGENT_RUNS_TO_LOWER,
   type AgentPeaks,
   agentUnitName,
+  makeAgentUnitKinds,
   ENFORCE_START,
   enforceCeilings,
   enforceCosts,
@@ -391,6 +394,24 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
       });
     }
   });
+
+  effectIt.effect("names a kind only in a thread's own scope, until the gate forgets it", () =>
+    Effect.gen(function* () {
+      const kinds = makeAgentUnitKinds();
+      yield* kinds.markKind("w", WRITER_KIND);
+      expect(kinds.unitName("claude", "w", undefined)).toBe("claude-writer");
+      expect(kinds.unitName("claude", "w", false)).toBe("claude-writer");
+      // A shared scope serves threads of any kind; no thread, no kind; a terminal is never an agent.
+      expect(kinds.unitName("claude", "w", true)).toBe("claude");
+      expect(kinds.unitName("claude", undefined, undefined)).toBe("claude");
+      expect(kinds.unitName("terminal", "w", undefined)).toBe("terminal");
+      expect(kinds.unitName("claude", "other", undefined)).toBe("claude");
+      yield* kinds.markKind("w", undefined);
+      expect(kinds.unitName("claude", "w", undefined)).toBe("claude");
+      // Each service keeps its own.
+      expect(makeAgentUnitKinds().unitName("claude", "w", undefined)).toBe("claude");
+    }),
+  );
 
   it("agrees with the host kit on every case of agent-learning.json", () => {
     expect(agentLearning.format).toBe("agent-learning/1");

@@ -11,7 +11,7 @@ import {
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
-import { agentUnitName, readAgentUnit } from "@t3tools/shared/slotObserve";
+import { makeAgentUnitKinds } from "@t3tools/shared/slotObserve";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -264,8 +264,7 @@ export const make = Effect.gen(function* () {
 
   // `shared` scopes serve other threads too: tracked only for OOM diagnosis on old systemd.
   const scopeByThread = new Map<string, { unit: string; oomKilled: boolean; shared: boolean }>();
-  /** The capacity kind the slot gate gave each thread's agent (`markKind`): its unit name tells it. */
-  const kindByThread = new Map<string, string>();
+  const unitKinds = makeAgentUnitKinds(); // Fork (dynamic slots D5): see markKind
 
   const readScope = Effect.fn("agentScope.readScope")(function* (systemctl: string, unit: string) {
     const shown = yield* run(systemctl, [
@@ -454,7 +453,7 @@ export const make = Effect.gen(function* () {
     return {
       slice: sliceControlGroup,
       scopes: entries.flatMap((unit) => {
-        const agent = readAgentUnit(unit)?.name;
+        const agent = /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
         return agent === undefined
           ? []
           : [{ path: path.join(ownedControlGroup, unit), threadId: threadByUnit.get(unit), agent }];
@@ -483,14 +482,12 @@ export const make = Effect.gen(function* () {
       const scope = yield* systemd;
       if (scope === undefined) return agentScopeCommand({ command: resolved, args, shell });
       yield* scope.applyMemoryLimits;
+      name = unitKinds.unitName(name, threadId, shared); // Fork (D5): an own scope names its kind
+      const unit = `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.scope`;
       // A continuing shared scope cannot attribute a tool's OOM to one thread.
       // Clear the launch thread's previous scope instead.
       const continuing = shared === true && scope.supportsOomPolicy;
       const owned = threadId !== undefined && !continuing;
-      // Only an agent's own scope carries its kind: a shared one serves threads of any kind.
-      const kind =
-        threadId !== undefined && owned && shared !== true ? kindByThread.get(threadId) : undefined;
-      const unit = `t3code-${agentUnitName(name, kind)}-${NodeCrypto.randomUUID().slice(0, 8)}.scope`;
       if (threadId !== undefined)
         yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
       const systemdScope: AgentSystemdScope = {
@@ -523,11 +520,7 @@ export const make = Effect.gen(function* () {
     kill,
     controlGroups,
     clear,
-    markKind: (threadId, kind) =>
-      Effect.sync(() => {
-        if (kind === undefined) kindByThread.delete(threadId);
-        else kindByThread.set(threadId, kind);
-      }),
+    markKind: unitKinds.markKind,
     ownScope: (threadId) =>
       Effect.sync(() => {
         const tracked = scopeByThread.get(threadId);
