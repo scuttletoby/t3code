@@ -822,7 +822,12 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
     },
     "idle": {
       "folders": [
-        { "root": "~/example-project/plugins/*/run", "holds": ["server.properties"], "depth": 5, "days": 14 },
+        {
+          "root": "~/example-project/plugins/*/run",
+          "holds": ["server.properties"],
+          "depth": 5,
+          "days": 14
+        },
         { "root": "~/example-updater/backups", "names": ["copy-*"], "days": 7, "keepNewest": 2 }
       ]
     },
