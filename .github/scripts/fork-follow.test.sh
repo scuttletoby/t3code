@@ -446,7 +446,8 @@ work git push -q --force origin "$stage_cand:refs/heads/fork-follow/candidate"
 stage_ok=1
 while IFS= read -r step; do
   read -ra argv <<< "$step"
-  work "${argv[@]}" || stage_ok=0
+  # git written out: the agent guard refuses a script line whose command word is read at run time (#1131)
+  [[ "${argv[0]}" == git ]] && work git "${argv[@]:1}" || stage_ok=0
 done <<< "$(sed -n 's/^`\(git [^`]*\)`$/\1/p' "$root/report.md")"
 check "plan: the stage report's steps move main to the candidate and keep the old series as a tag" \
   eval '((stage_ok)) && [[ "$(series)" == "$stage_cand" ]] && git -C "$root/gh/me/t3code.git" rev-parse -q --verify "refs/tags/fork-follow/pre-v0.1.11-${old_run:0:12}" > /dev/null'
@@ -523,9 +524,12 @@ fork_commit() { # fork_commit MESSAGE CMD...: one fork commit made by CMD, pushe
   (cd "$root/work" && eval "${*:2}" && git add -A && git commit -q -m "$1" && git push -q origin main) > /dev/null 2>&1
 }
 fork_remove() { # fork_remove FILE...: a fork patch that lists and deletes upstream workflow files
-  local f cmd=""
-  for f in "$@"; do cmd+="echo .github/workflows/$f >> .github/fork-removed-workflows.txt && rm -f .github/workflows/$f && "; done
-  fork_commit "fork: delete $*" "${cmd}true"
+  local f
+  (
+    cd "$root/work" || exit 1
+    for f in "$@"; do echo ".github/workflows/$f" >> .github/fork-removed-workflows.txt && rm -f ".github/workflows/$f" || exit 1; done
+    git add -A && git commit -q -m "fork: delete $*" && git push -q origin main
+  ) > /dev/null 2>&1
 }
 # --- plan: every stop of the rebase is named, and the report quotes git safely (#475) ---------
 # A git that does what FORK_TEST_GIT names and is git otherwise: skip the prefetch (no-prefetch),
@@ -833,7 +837,7 @@ check "plan: the list of removed workflows is missing -> refused, nothing planne
   eval '[[ -z "$(out action)" ]] && has "has no .github/fork-removed-workflows.txt" "$root/report.md"'
 for bad in "ci.yml" ".github/workflows/fork-follow.yml" ".github/workflows/a b.yml" "../ci.yml"; do
   new_fork v0.1.10
-  fork_commit "fork: bad list" "echo '$bad' >> .github/fork-removed-workflows.txt"
+  fork_commit "fork: bad list" 'echo "$bad" >> .github/fork-removed-workflows.txt'
   plan
   check "plan: a list line '$bad' -> refused, nothing planned" \
     eval '[[ -z "$(out action)" ]] && has "not an upstream workflow path" "$root/report.md"'
@@ -864,20 +868,21 @@ check "plan: upstream renames a listed file -> refused, naming the new name, reb
   eval '[[ -z "$(out action)" ]] && has "ci-renamed.yml" "$root/report.md" && hasnt "plan stopped at" "$root/report.md" && [[ ! -d "$root/work/.git/rebase-merge" ]]'
 
 # A new upstream workflow that someone outside the fork can start is refused unless listed.
-for case in "pull_request_target|printf 'on:\n  pull_request_target:\n    types: [opened]\n'" \
-  "workflow_run|printf 'name: x\non:\n  workflow_run:\n    workflows: [CI]\n'" \
-  "issues|printf 'on: [push, issues]\n'" \
-  "issue_comment|printf 'on: issue_comment # comments\n'" \
-  "pull_request_review|printf 'on:\n  pull_request_review:\n    types: [submitted]\n'" \
-  "pull_request_review_comment|printf 'on: [pull_request_review_comment]\n'" \
-  "gollum|printf 'on: gollum\n'" \
-  "on push|printf 'on: push\njobs:\n  a:\n    if: github.event_name == \"pull_request_target\"\n'" \
-  "could not be read|printf 'on: {workflow_run: {workflows: [CI]}}\n'" \
-  "could not be read|printf 'name: \"x\non: push\n\"\non : issues\n'" \
-  "could not be read|printf 'jobs: {}\n'"; do
+# Each case: the reason the report names | the workflow text (a printf format, so \n is a line break).
+for case in "pull_request_target|on:\n  pull_request_target:\n    types: [opened]\n" \
+  "workflow_run|name: x\non:\n  workflow_run:\n    workflows: [CI]\n" \
+  "issues|on: [push, issues]\n" \
+  "issue_comment|on: issue_comment # comments\n" \
+  "pull_request_review|on:\n  pull_request_review:\n    types: [submitted]\n" \
+  "pull_request_review_comment|on: [pull_request_review_comment]\n" \
+  "gollum|on: gollum\n" \
+  "on push|on: push\njobs:\n  a:\n    if: github.event_name == \"pull_request_target\"\n" \
+  "could not be read|on: {workflow_run: {workflows: [CI]}}\n" \
+  "could not be read|name: \"x\non: push\n\"\non : issues\n" \
+  "could not be read|jobs: {}\n"; do
   want="${case%%|*}"
   new_upstream
-  up_release v0.1.11 "${case#*|} > .github/workflows/outside.yml"
+  up_release v0.1.11 'printf "${case#*|}" > .github/workflows/outside.yml'
   new_fork v0.1.10
   plan
   check "plan: upstream adds a workflow ($want) -> refused, naming it" \
