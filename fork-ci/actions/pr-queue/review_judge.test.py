@@ -639,11 +639,12 @@ NOT_GATE = ('.github/fork-ci-tests.txt',)
 # report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
 # other kits run machines and agents (placement-facts: example scripts a machine runs for its facts; slot-filler:
 # starts queued agent tasks into free slots; labels: makes the issue labels and sets them from links and claims, the
-# conveyor's two by name only), and the merge gate reads none of them.
+# conveyor's two by name only; claude-settings: merges one config's keys into each user's Claude Code settings.json),
+# and the merge gate reads none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'claude-login', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heavy',
-              'homelab', 'labels', 'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler',
-              'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk',
+              'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents', 'placement-facts',
+              'schedule-kick', 'slot-filler', 'update-policy')
 
 
 class ForkConfig(unittest.TestCase):
