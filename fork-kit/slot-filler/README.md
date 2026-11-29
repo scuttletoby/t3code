@@ -66,12 +66,16 @@ without printing it).
   `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
   field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
   items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
-- `machines`: allowed machines, in order of preference (default: every machine in the config, in config order).
-  `account`, `model`, `effort` default from the config's `defaults`.
+- `machines`: allowed machines, in order of preference (default: every machine in the config that takes the
+  item's kind, in config order). Leave it out unless the work really needs one machine: an item pinned to one
+  machine waits for that machine while the others sit idle. `account`, `model`, `effort` default from the
+  config's `defaults`.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_second", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
   used is in the started record (`account`) and the log line ("started `<id>` on `<machine>` as `<account>`").
+  On a machine with an `accounts` map (Config), each account is first replaced by the account it runs as there,
+  so an item that names an account only the server has still runs on the other machines, as their account.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
   your whole brief." (`taskTemplate` changes it).
 
@@ -80,9 +84,9 @@ A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThre
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
-(`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and "Read `<lensRules>` fully and follow
-it") and queues one `lens` item pinned to that head, with role `review`. A new head is a new round; at most
-`maxRounds` rounds per lens. Delete the watch file when the PR is done.
+(`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
+lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
+`review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
 
 ## Red PRs
 
@@ -224,7 +228,17 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
         }
       }
     },
-    "spare": { "environmentId": "<linked environment id>", "maxAgents": 6, "maxWriters": 3 },
+    "spare": {
+      "environmentId": "<linked environment id>",
+      "maxAgents": 6,
+      "maxWriters": 3,
+      "accounts": { "claudeAgent_second": "claudeAgent", "antigravity": null },
+      "kinds": ["lens", "other"],
+      "inlinePreamble": {
+        "lens": "/abs/path/remote-lens-rules.md",
+        "default": "/abs/path/remote-rules.md"
+      }
+    },
     "wsl": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
@@ -266,7 +280,29 @@ checkout:
   `"isolation": "worktree"` is refused when it is read (logged once, kept) if one of the machines it names, or
   every machine when it names none, has this false. When it names no machines, it runs only where this is true.
 - `inlineBrief` (default: true when the machine has an `environmentId`): the brief's text goes in the task
-  text, since another machine cannot read this machine's files (at most 100,000 characters, else refused).
+  text, since another machine cannot read this machine's files (at most 100,000 characters, else refused). An
+  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute or `~/` path that
+  is a file here under one of them, such as a rules file it says to read) is refused on that machine ("names files
+  only this machine has"), and the item goes to the next allowed machine: put that file's text in the brief
+  instead. Files every machine has (`/usr/bin/env`, `/bin/sh`), paths that are not files here (a folder to clone
+  into) and URLs are fine. This check is for a new start only: a start asked again from a left-over in-flight
+  marker is never refused for its brief or a missing preamble (its first try may have made the task; the same
+  request id finds it), and still goes only to the marker's machine. A machine where an item's brief is refused
+  does not count that item as waiting work for the idle alarm.
+- `inlinePreamble` (`{kind or "default": file}`): a file of this machine whose text goes before an inlined brief
+  of that kind, e.g. the rules for a lens on a linked machine (no `t3-capacity` there, where to clone). A missing
+  file refuses the start on that machine, logged once; the item is kept.
+- `accounts` (`{account: account or null}`): which account an item's account runs as on this machine. An item
+  (or `defaults`) that names `claudeAgent_second`, an account only the server has, runs as `claudeAgent` on a
+  machine mapping it so; `null` means it never runs there (e.g. a provider not signed in there): that account is
+  skipped, and an item with no account left waits with "no account of `<id>` runs on `<machine>`". An account the
+  map does not name runs as it is. The map is followed to its end: with `{"A": "B", "B": null}` an item asking
+  for A never runs there, and an account mapped to itself ends there; a cycle (`{"A": "B", "B": "A"}`) refuses
+  the config ("has a cycle: A -> B -> A"). The usage meter is the mapped account's, and the started record and log
+  line name it. A machine where no account of an item runs does not count that item as waiting work for the idle
+  alarm.
+- `kinds` (default: every kind): the item kinds this machine takes. An item of another kind skips it ("`<machine>`
+  takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
   `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used).
 - `usage`: `maxUsedPercent` (95), `maxAgeMinutes` (90), `cacheDir` (`~/.t3/caches`), `remoteAccounts`
@@ -282,6 +318,8 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
+  machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
@@ -335,6 +373,13 @@ checkout:
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Old lens briefs and pinned items:** a lens brief rendered before the rules went inline says "Read `<lensRules>`":
+  on a linked machine that is a file only the server has (when `lensRules` is under `serverOnlyPaths`, e.g. the
+  home folder), so a new start is refused there and runs on the server, as before. Queue items that name `"machines": ["<server>"]` stay pinned: the filler never widens what an item
+  names; drop `machines` from them to let them run anywhere. A config without `accounts`, `kinds`,
+  `inlinePreamble` or `serverOnlyPaths` works as before, except that an inlined brief naming a file under the home,
+  queue or state folder is refused on a linked machine (it could not read it there). An in-flight marker left by
+  an older filler is asked again as before, whatever its brief names.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
 - **Parent thread gone:** the run stops, logs it and starts nothing.
