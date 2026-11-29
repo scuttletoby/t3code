@@ -508,6 +508,7 @@ class Filler:
         except (OSError, ValueError):
             self.notes = {}
         self.notes_seen = set()
+        self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
@@ -2000,9 +2001,12 @@ class Filler:
                   f'asking again there with request {rid}, no other machine meanwhile; {then}')
         return 'unknown'
 
-    def stopped_line(self, iid, intent, mk):
+    def stopped_line(self, iid, intent, mk, daily=False):
         st = intent['stopped']
-        return (f'stopped asking for {iid} on {intent["machine"]}: its retry was refused {st.get("code")}: '
+        day = self.w.now().date().isoformat()
+        still = (f' (still stopped since {st.get("at")}, as of {day})'
+                 if daily and str(st.get('at') or '')[:10] != day else '')
+        return (f'stopped asking for {iid} on {intent["machine"]}{still}: its retry was refused {st.get("code")}: '
                 f'{str(st.get("message"))[:200]}; the server checks that before it looks request '
                 f'{intent["requestId"]} up, so its first try may have started it: check that machine\'s children, '
                 f'then delete {mk} (the item then starts again with the same request id)')
@@ -2043,15 +2047,23 @@ class Filler:
         except FileNotFoundError:
             pass
 
-    def pinned(self):
-        """Left-over starts still without a clear answer: {item id: machine}."""
+    def pinned(self, stopped=None):
+        """Left-over starts still without a clear answer: {item id: machine}. stopped=False leaves out the stopped
+        ones, stopped=True gives only those (as {item id: (machine, its stopped record, marker path)})."""
         out = {}
         if os.path.isdir(self.inflight_dir):
             for n in os.listdir(self.inflight_dir):
+                path = os.path.join(self.inflight_dir, n)
                 try:
-                    out[n[:-5]] = read_json(os.path.join(self.inflight_dir, n))['machine']
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
+                    intent = read_json(path)
+                    machine = intent['machine']
+                    st = intent.get('stopped')
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if stopped is None:
+                    out[n[:-5]] = machine
+                elif stopped is isinstance(st, dict):
+                    out[n[:-5]] = (machine, st, path) if stopped else machine
         return out
 
     def recover(self):
@@ -2088,8 +2100,8 @@ class Filler:
                          'gone (if it had started, T3 shows it)')
                 continue
             if isinstance(intent.get('stopped'), dict):
-                self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path))
-                continue        # kept, pinned to its machine, until someone looks
+                self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path, daily=True))
+                continue        # kept, pinned to its machine, until someone looks: logged again once a day
             if machine in self.offline:
                 continue        # kept for when it is back: the read_offline line says why
             if (intent.get('parentThreadId') or self.cfg['parentThreadId']) == self.cfg['parentThreadId']:
@@ -2217,6 +2229,10 @@ class Filler:
         for it, _, key, src, keep in items:
             if machines <= full | set(self.offline):
                 break
+            if it['id'] in self.stopped:
+                m, _, p = self.stopped[it['id']]
+                self.note(key, f'waiting {it["id"]}: its start on {m} is stopped until someone deletes {p}')
+                continue      # never starts by itself: it is no work waiting for an idle machine
             if it['id'] in pinned:
                 self.note(key, f'waiting {it["id"]}: its start on {pinned[it["id"]]} has no clear answer yet; asked '
                           'again only there')
@@ -2333,6 +2349,12 @@ class Filler:
             why.append(r)
         return '; '.join(why) or f'no account runs on {name} (its "accounts" map)'
 
+    def stopped_text(self):
+        """The stopped markers, for the idle alarm: each waits for a person and is never asked again."""
+        st = sorted(self.pinned(stopped=True).items())
+        return (' stopped (a person looks): ' + '; '.join(
+            f'{i} on {m}, retry refused {s.get("code")}; delete {p}' for i, (m, s, p) in st) + '.') if st else ''
+
     def read_idle(self):
         try:
             st = read_json(self.idle_path)
@@ -2378,7 +2400,8 @@ class Filler:
                      if waits else '; queue+backlog empty for those machines')
             text = ('[slot filler] slots idle: ' + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}'
                                                              for n in ripe)
-                    + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')[:NOTIFY_MAX]
+                    + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.'
+                    + self.stopped_text())[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
             rid = f'idle-alarm:{int(now.timestamp())}'
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one
@@ -2417,7 +2440,10 @@ class Filler:
             self.note('autostep/error', f'autostep: stopped this sweep: {type(e).__name__}: {str(e)[:200]}')
         counts = self.count(children)
         pinned = self.pinned()
-        for name in pinned.values():   # an unclear start may hold a slot there that T3 does not show yet
+        self.stopped = self.pinned(stopped=True)
+        # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
+        # has answered it, so a task its first try made is a live child in T3 and is counted there.
+        for name in self.pinned(stopped=False).values():
             counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
         queue = self.collect_queue()
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
@@ -2492,9 +2518,12 @@ def status(cfg, world=None, out=None):
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
-    inflight = sorted(f.pinned().items())
+    inflight = sorted(f.pinned(stopped=False).items())
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)
+    for iid, (m, s, p) in sorted(f.pinned(stopped=True).items()):
+        print(f'stopped: {iid} on {m}: its retry was refused {s.get("code")}: {str(s.get("message"))[:200]}; '
+              f'check {m}\'s children, then delete {p} (it then starts again with the same request id)', file=out)
     _, passes, every = f.alarm_cfg()
     st = f.read_idle()
     idle = st.get('machines') if isinstance(st.get('machines'), dict) else {}
