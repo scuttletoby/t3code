@@ -53,25 +53,17 @@
     },
     "packages/contracts/src/issue.ts": {
       "why": "Waiting on you counts an owner decision only from the repository's owner, a member or a collaborator, as the owner-questions action does (fork file packages/contracts/src/forkOwnerQuestions.ts). An issue comment carries GitHub's author association in one optional field, read by the fork's own query (fork file packages/source-control-github/src/server/forkIssueCommentAuthors.ts); a tracker that does not say leaves it out. Drop this seam when upstream's comments carry an author association.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions"
-        ]
-      }
+      "added": [
+        "authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions"
+      ]
     },
     "packages/source-control-github/src/server/GitHubIssueTracker.ts": {
       "why": "An issue's decision comments get GitHub's author association (owner questions' author check): getIssue hands its comments to the fork file forkIssueCommentAuthors.ts, which reads GitHub's REST comment list once more only for an issue with a comment the rule reads as a decision, and gives a failed read's decisions null (decides nothing). Upstream's issue query asks for no association; asking GraphQL for it would add its enum to the shared generated schema file, which stays upstream's. Drop this seam when upstream's issue read carries an author association.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "import * as ForkIssueCommentAuthors from \"./forkIssueCommentAuthors.ts\"; // Fork: owner questions",
-          "const forkCommentAuthors = yield* ForkIssueCommentAuthors.make; // Fork: owner questions",
-          "comments: yield* forkCommentAuthors(input, detail.comments), // Fork: owner questions"
-        ]
-      }
+      "added": [
+        "import * as ForkIssueCommentAuthors from \"./forkIssueCommentAuthors.ts\"; // Fork: owner questions",
+        "const forkCommentAuthors = yield* ForkIssueCommentAuthors.make; // Fork: owner questions",
+        "comments: yield* forkCommentAuthors(input, detail.comments), // Fork: owner questions"
+      ]
     },
     "packages/client-runtime/package.json": {
       "why": "The calm sidebar's shared logic (fork file src/state/threadRoles.ts) is exported for the web and phone lists with one line, added with the web sidebar that first imports it. One line, since the four-line form's closing brace is a line upstream already has.",
@@ -238,16 +230,12 @@
     },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
       "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
-          "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
-          "// reads the press, and Chrome then ends the drag under the held button.",
-          "await focusAt(editor, end);"
-        ]
-      }
+      "added": [
+        "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
+        "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
+        "// reads the press, and Chrome then ends the drag under the held button.",
+        "await focusAt(editor, end);"
+      ]
     },
     "apps/web/src/components/ChatView.browser.test.tsx": {
       "why": "#474: upstream's test \"an interrupted image-only first send of a new thread says it may not have been sent\" presses Enter once the pasted image's tile shows. The tile shows while the image still compresses, and the composer refuses a send then (\"Still compressing a pasted image\"), so on a loaded runner the launch never came and the test went red. The fork line waits until the tile's preview button is enabled, which is when the image is ready. Drop this seam when upstream's test waits for the ready image itself.",
@@ -750,35 +738,41 @@
       ]
     },
     "packages/contracts/src/rpc.ts": {
-      "why": "The work panel (fork issue 1136) reads one fork RPC, `fork.workPanel`, defined in the fork file forkWorkPanel.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket.",
+      "why": "The work panel (fork issue 1136) reads one fork RPC, `fork.workPanel`, defined in the fork file forkWorkPanel.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The thread menu's MCP profile (fork issue 875, the follow-up of PR 6) reads one fork RPC, `fork.mcpProfileFacts`, defined in the fork file forkMcpProfileFacts.ts: one import and one entry in upstream's RPC group, as the two reads above.",
       "added": [
         "import { WsForkWorkPanelRpc } from \"./forkWorkPanel.ts\"; // Fork (work panel)",
         "WsForkWorkPanelRpc, // Fork (work panel)",
         "import { WsForkFleetUsageRpc } from \"./forkFleetUsage.ts\"; // Fork (fleet usage)",
-        "WsForkFleetUsageRpc, // Fork (fleet usage)"
+        "WsForkFleetUsageRpc, // Fork (fleet usage)",
+        "import { WsForkMcpProfileFactsRpc } from \"./forkMcpProfileFacts.ts\"; // Fork (MCP profile facts)",
+        "WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)"
       ]
     },
     "apps/server/src/auth/RpcAuthorization.ts": {
-      "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the work panel's `fork.workPanel` (fork issue 1136) is a read, like upstream's host resources read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read.",
+      "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the work panel's `fork.workPanel` (fork issue 1136) is a read, like upstream's host resources read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a read of thread facts, like the work panel's.",
       "added": [
         "\"fork.workPanel\": AuthOrchestrationReadScope, // Fork (work panel)",
-        "\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)"
+        "\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)",
+        "\"fork.mcpProfileFacts\": AuthOrchestrationReadScope, // Fork (MCP profile facts)"
       ]
     },
     "apps/server/src/observability/RpcInstrumentation.ts": {
-      "why": "Every RPC in the group names its span category: the work panel's `fork.workPanel` (fork issue 1136) is a server read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read.",
+      "why": "Every RPC in the group names its span category: the work panel's `fork.workPanel` (fork issue 1136) is a server read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a server read.",
       "added": [
         "\"fork.workPanel\": \"server\", // Fork (work panel)",
-        "\"fork.fleetUsage\": \"server\", // Fork (fleet usage)"
+        "\"fork.fleetUsage\": \"server\", // Fork (fleet usage)",
+        "\"fork.mcpProfileFacts\": \"server\", // Fork (MCP profile facts)"
       ]
     },
     "apps/server/src/ws.ts": {
-      "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change.",
+      "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change.",
       "added": [
         "import * as ForkWorkPanel from \"./fork/workPanel/workPanel.ts\"; // Fork (work panel)",
         "\"fork.workPanel\": (input) => ForkWorkPanel.read(input), // Fork (work panel)",
         "import * as ForkFleetUsage from \"./fork/fleetUsage/fleetUsage.ts\"; // Fork (fleet usage)",
-        "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)"
+        "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)",
+        "import * as ForkMcpProfileFacts from \"./fork/mcpProfileFacts.ts\"; // Fork (MCP profile facts)",
+        "\"fork.mcpProfileFacts\": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)"
       ]
     },
     "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
@@ -803,12 +797,18 @@
       ]
     },
     "apps/server/src/vcs/GitVcsDriverCore.ts": {
-      "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) swaps its refreshed copy in through index.lock. Upstream's FiberMap (#44779) stops it before a removal; a checkpoint restore (GitVcsDriver.ts) runs in another service and must stop it too, so the driver also records each refresh fiber in fork/worktreeIndexRefreshes.ts, which restoreCheckpoint stops and waits for. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream's restore stops the refresh itself.",
+      "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) swaps its refreshed copy in through index.lock. Upstream's FiberMap (#44779) stops it before a removal; a checkpoint restore (GitVcsDriver.ts) runs in another service and must stop it too, so the driver also records each refresh fiber in fork/worktreeIndexRefreshes.ts, which restoreCheckpoint stops and waits for. The fork's tracking and FiberMap.run are one uninterruptible step (FiberMap.run still starts the refresh interruptible), so a cancelled launch cannot leave a refresh no checkpoint restore stops. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream's restore stops the refresh itself.",
       "added": [
         "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
         "const forkIndexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: checkpoint restores stop it",
         "Effect.tap((fiber) => forkIndexRefreshes.track(worktreePath, fiber)), // Fork: restores stop it"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
+        ]
+      }
     },
     "apps/web/src/components/CommandPaletteContent.tsx": {
       "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
