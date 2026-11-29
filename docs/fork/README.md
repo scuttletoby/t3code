@@ -483,7 +483,7 @@ once-per-head record.
   defaults to the armed sweep's 12; `labels` to `{ready: "fork:merge-ready", blocked:
   "fork:merge-blocked", skip: ["do-not-touch"]}`, and `do-not-touch` always stays in `skip`;
   `reviewers` to `{critical: ["opus", "neon"], normal: ["opus"], light: ["opus"]}`, reviewer tags,
-  two or more for `critical`) answers `200` `{state: "ok", sweptAt, cut, steps: [{number, url,
+  two or more for `critical`) answers `200` `{state: "ok", contract: 2, sweptAt, cut, steps: [{number, url,
   title, head, step}]}`, or `{state: "refused", code, message}` with `400` (a bad body) or `502`
   (GitHub refused or gave part of an answer: nothing is judged then). `cut`: more than 200 open pull
   requests, or a node GitHub gave that is no pull request read whole: the list is not whole.

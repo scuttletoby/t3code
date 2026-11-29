@@ -46,6 +46,11 @@ const LABEL = /^[^\n\r]{1,50}$/u;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const CONFIG_PATH = /^(?!\/)(?!.*\.\.)[A-Za-z0-9_.\-/]{1,200}$/u;
 const TAG = /^[A-Za-z0-9][A-Za-z0-9-]{0,30}$/u;
+/**
+ * The answer's contract: 2 has `pairs`, `unlabel`, `unblock` and per-reviewer lenses. A caller that
+ * knows another refuses the answer whole (an older judge labelled heads this one does not).
+ */
+export const STEPS_CONTRACT = 2;
 /** Answers kept at most (one per request); the oldest go first. */
 const CACHE_MAX = 32;
 /** Own-change keys kept (by repository, base and commit), and how long: main can be rewritten. */
@@ -195,7 +200,7 @@ const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (auth: Auth, worl
     }
     const { at, steps, cut } = answer.success;
     const sweptAt = DateTime.formatIso(DateTime.makeUnsafe(at));
-    return json(200, { state: "ok", sweptAt, cut, steps });
+    return json(200, { state: "ok", contract: STEPS_CONTRACT, sweptAt, cut, steps });
   });
 });
 

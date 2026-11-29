@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import { DEFAULT_LABELS, DEFAULT_REVIEWERS } from "./prSteps.ts";
 import { buildListRequest, parseDetailAnswer, parseListAnswer } from "./prStepsGitHub.ts";
 import { StepsError, sweepSteps, type StepsWorld } from "./prStepsSweep.ts";
-import { ownChangeKey, readStepsRequest } from "./prStepsRoute.ts";
+import { STEPS_CONTRACT, ownChangeKey, readStepsRequest } from "./prStepsRoute.ts";
 
 const HEAD = "a".repeat(40);
 const NOW = Date.parse("2026-11-29T12:00:00Z");
@@ -409,6 +409,10 @@ describe("pull request steps: reads that are not whole", () => {
 });
 
 describe("pull request steps: the request's reviewers and labels", () => {
+  it("names the answer's contract, which the slot filler checks before it acts on a row", () => {
+    expect(STEPS_CONTRACT).toBe(2);
+  });
+
   it("refuses a critical reviewer list of fewer than two, and bad tags", () => {
     const reviewers = (critical: unknown) =>
       readStepsRequest({
