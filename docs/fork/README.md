@@ -623,7 +623,9 @@ pick" with route `Agent` or `Skill`. A check that fails refuses the call; while 
 the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
 in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
 query, with an error that asks to remove `onFailure: "block"` from the hooks (a person cannot; turn
-the policy off or update Claude Code). With the policy off it is left out. The hook is fixed
+the policy off or update Claude Code). Settings (Models agents may use) names each enabled Claude
+instance on the selected machines whose Claude Code, as its provider check read it, is older than
+that while a policy is on. With the policy off it is left out. The hook is fixed
 when the Claude process opens: a process started before this version runs without it until T3
 opens a new one (a new profile, a restart). Workflow `agent()` calls are not read here (the script
 is code); the model guard reads them. On the MCP routes, a pick is inside when it
@@ -1129,6 +1131,14 @@ that. While a read never ends, delegations that need the count are refused even 
 readers are free, until it ends or the server restarts. Delegations go through the gate one at a
 time, so with a stuck store queued callers wait about 5 s each in turn (the third one about 15 s)
 and are then refused.
+
+Programs on this machine read the same count from `agent-slots.json` beside the home's
+`server-runtime.json` (`apps/server/src/fork/agentSlotsCountFile.ts`): `{"version": 1, "pid",
+"writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
+20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
+machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
+fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
+of counting processes.
 
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is

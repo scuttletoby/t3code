@@ -1,7 +1,8 @@
 /**
  * Fork: the clean pause, with states from the real pacer and plans from `handoffAccountPlan`.
- * State cases: a replayed ask writes nothing; a held turn holds its later calls; a stale reading
- * never holds; a hold of an earlier turn does not hold a new one.
+ * State cases: a replayed ask writes nothing; a held turn holds its later calls, even after its rule
+ * becomes `pin`; a stale reading never holds; a hold of an earlier turn does not hold a new one;
+ * the thread's state and plan come from one snapshot, for the thread's own account.
  */
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -23,7 +24,6 @@ import {
   cleanPauseResumeDue,
   cleanPauseResumeMessage,
 } from "./cleanPause.ts";
-import { handoffAccountPlan } from "./handoff/handoffAccount.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
 const MAIN = ProviderInstanceId.make("claude_main");
@@ -100,27 +100,25 @@ const BASH = { id: "call-1", name: "Bash" };
 const EDIT = { id: "call-2", name: "Edit" };
 const READ = { id: "call-3", name: "Read" };
 
-/** One ask, with the thread on MAIN and the order [MAIN, SECOND]. */
+/** One ask, with the thread on MAIN (unless `instanceId` says) and the order [MAIN, SECOND]. */
 const ask = (
   providers: ReadonlyArray<ServerProvider>,
   over: Partial<CleanPauseInput> & { readonly order?: ReadonlyArray<ProviderInstanceId> } = {},
 ) => {
-  const stateOf = stateIn(providers);
   const { order = [MAIN, SECOND], ...rest } = over;
+  const instanceId = rest.instanceId ?? MAIN;
   return cleanPauseDecision({
     threadId: THREAD,
     turnId: TURN,
-    instanceId: MAIN,
+    instanceId,
     rule: undefined,
-    state: stateOf(MAIN),
-    plan: handoffAccountPlan({
+    accounts: {
       order,
-      threadInstanceId: MAIN,
-      selection: { instanceId: MAIN, model: MODEL },
+      selection: { instanceId, model: MODEL },
       providers,
-      stateOf,
+      stateOf: stateIn(providers),
       blocked: new Set(),
-    }),
+    },
     tool: BASH,
     hold: undefined,
     now: NOW,
@@ -206,6 +204,31 @@ describe("cleanPauseDecision", () => {
     assert.deepStrictEqual(holdOf(ask(open, { tool: READ, hold: held })).alsoHeld, [EDIT, READ]);
   });
 
+  it("a held turn stays held after its rule becomes pin; the pin applies from the next turn", () => {
+    const held = holdOf(ask(SPENT_WITH_ROOM));
+    const pinned = ask(SPENT_WITH_ROOM, { rule: "pin", tool: EDIT, hold: held });
+    assert.isTrue(pinned.kind === "hold" && pinned.write);
+    assert.deepStrictEqual(holdOf(pinned), { ...held, alsoHeld: [EDIT] });
+    const nextTurn = TurnId.make("turn-2");
+    assert.deepStrictEqual(ask(SPENT_WITH_ROOM, { rule: "pin", turnId: nextTurn, hold: held }), {
+      kind: "run",
+    });
+  });
+
+  it("the state and the plan are read from one snapshot, for the thread's own account", () => {
+    // SECOND is spent and MAIN has room: a thread on MAIN runs, though a plan for SECOND is due.
+    const secondSpent = [provider(MAIN, [weekly(10)]), provider(SECOND, [weekly(100)])];
+    assert.deepStrictEqual(ask(secondSpent), { kind: "run" });
+    // A thread on SECOND is held, to move to MAIN, which the same snapshot reads open.
+    const hold = holdOf(ask(secondSpent, { instanceId: SECOND }));
+    assert.strictEqual(hold.instanceId, SECOND);
+    assert.strictEqual(hold.to, MAIN);
+    assert.strictEqual(
+      hold.reason,
+      "claude_second is at its limit (Weekly 100% used), so the thread moves to claude_main, which has room",
+    );
+  });
+
   it("a hold of an earlier turn does not hold a new turn", () => {
     const earlier = holdOf(ask(SPENT_WITH_ROOM));
     const open = [provider(MAIN, [weekly(10)]), provider(SECOND, [weekly(10)])];
@@ -266,23 +289,61 @@ describe("cleanPauseResumeDue", () => {
 });
 
 describe("cleanPauseResumeMessage", () => {
+  const OPEN: AccountState = { kind: "open" };
+  const UNKNOWN: AccountState = { kind: "unknown", reason: "notRead" };
+  const MOVE_WHY =
+    "Paused before tool Bash; it did not run. Why: claude_main is at its limit (Weekly 100% used), so the thread moves to claude_second, which has room.";
+  const PAUSE_WHY =
+    "Why: claude_main is at its limit (Weekly 100% used) and the thread's rule is pause (accountThreadRules).";
+  const CHECK = "Check where the work stands and run the call again if it is still needed.";
+
   it("a moved thread is told which call did not run, why, and where it runs now", () => {
     const hold = holdOf(ask(SPENT_WITH_ROOM));
     assert.strictEqual(
-      cleanPauseResumeMessage(hold, SECOND),
-      "Paused before tool Bash; it did not run. Why: claude_main is at its limit (Weekly 100% used), so the thread moves to claude_second, which has room. The thread now runs on claude_second. Check where the work stands and run the call again if it is still needed.",
+      cleanPauseResumeMessage(hold, { runsOn: SECOND, state: OPEN }),
+      `${MOVE_WHY} The thread now runs on claude_second. ${CHECK}`,
+    );
+  });
+
+  it("a move that did not happen says so, and what T3 reads of the account it stayed on", () => {
+    const hold = holdOf(ask(SPENT_WITH_ROOM));
+    const stayed =
+      "The move to claude_second did not happen, so the thread runs on claude_main again";
+    assert.strictEqual(
+      cleanPauseResumeMessage(hold, { runsOn: MAIN, state: OPEN }),
+      `${MOVE_WHY} ${stayed} now that it has room. ${CHECK}`,
+    );
+    assert.strictEqual(
+      cleanPauseResumeMessage(hold, { runsOn: MAIN, state: UNKNOWN }),
+      `${MOVE_WHY} ${stayed}; T3 has no current reading of its usage. ${CHECK}`,
+    );
+    assert.strictEqual(
+      cleanPauseResumeMessage(hold, { runsOn: MAIN, state: stateIn(SPENT_WITH_ROOM)(MAIN) }),
+      `${MOVE_WHY} ${stayed}, though it still reads at its limit (Weekly 100% used). ${CHECK}`,
     );
   });
 
   it("a waited thread names the later calls held with the first", () => {
     const hold = { ...holdOf(ask(SPENT_WITH_ROOM, { rule: "pause" })), alsoHeld: [EDIT, READ] };
     assert.strictEqual(
-      cleanPauseResumeMessage(hold, MAIN),
-      "Paused before tool Bash; it did not run. Nor did the 2 calls after it in that turn (Edit, Read). Why: claude_main is at its limit (Weekly 100% used) and the thread's rule is pause (accountThreadRules). The thread waited, and runs on claude_main again now that it has room. Check where the work stands and run the call again if it is still needed.",
+      cleanPauseResumeMessage(hold, { runsOn: MAIN, state: OPEN }),
+      `Paused before tool Bash; it did not run. Nor did the 2 calls after it in that turn (Edit, Read). ${PAUSE_WHY} The thread waited, and runs on claude_main again now that it has room. ${CHECK}`,
     );
     assert.include(
-      cleanPauseResumeMessage({ ...hold, alsoHeld: [EDIT] }, MAIN),
+      cleanPauseResumeMessage({ ...hold, alsoHeld: [EDIT] }, { runsOn: MAIN, state: OPEN }),
       "Nor did the call after it in that turn (Edit).",
+    );
+  });
+
+  it("a wait resumed on no current reading names the reset it waited past, not room", () => {
+    const hold = holdOf(ask(SPENT_WITH_ROOM, { rule: "pause" }));
+    assert.strictEqual(
+      cleanPauseResumeMessage(hold, { runsOn: MAIN, state: UNKNOWN }),
+      `Paused before tool Bash; it did not run. ${PAUSE_WHY} The thread waited past claude_main's reset at ${WEEKLY_RESET}, and runs on claude_main again; T3 has no current reading of its usage. ${CHECK}`,
+    );
+    assert.strictEqual(
+      cleanPauseResumeMessage({ ...hold, until: null }, { runsOn: MAIN, state: UNKNOWN }),
+      `Paused before tool Bash; it did not run. ${PAUSE_WHY} The thread waited, and runs on claude_main again; T3 has no current reading of its usage. ${CHECK}`,
     );
   });
 });
