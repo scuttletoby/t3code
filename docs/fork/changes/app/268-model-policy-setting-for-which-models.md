@@ -2,4 +2,4 @@
 - Why: Agents should use the models the person chose for each kind of work.
 - Setting: `server.modelPolicy`
 - Default: off
-- PR: [#268](https://github.com/scuttletoby/t3code/pull/268), [#731](https://github.com/scuttletoby/t3code/issues/731), [#128](https://github.com/scuttletoby/t3code/issues/128)
+- PR: [#268](https://github.com/scuttletoby/t3code/pull/268), [#731](https://github.com/scuttletoby/t3code/issues/731), [#128](https://github.com/scuttletoby/t3code/issues/128), [#1299](https://github.com/scuttletoby/t3code/pull/1299)
