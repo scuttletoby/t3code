@@ -15,7 +15,7 @@ import { unavailable } from "../../threadAccess.ts";
 import { callingThread as threadOfCaller } from "./callingThread.ts";
 
 export const HandoffNowToolResult = Schema.Struct({
-  outcome: Schema.Literals(["queued", "started", "off", "skipped"]),
+  outcome: Schema.Literals(["queued", "started", "already", "off", "skipped"]),
   /** Why nothing starts, for `skipped` (the service's skip reason). */
   reason: Schema.optionalKey(Schema.String),
   message: Schema.String,
@@ -59,6 +59,12 @@ function handoffNowResult(answer: HandoffRequestAnswer): HandoffNowToolResult {
       return {
         outcome: "started",
         message: "This thread hands off to a fresh session once it is quiet.",
+      };
+    case "already":
+      return {
+        outcome: "already",
+        message:
+          "A handoff of this thread is already under way (a person pressed Hand off now, or it was asked for before); nothing more starts. It goes ahead once the thread is quiet.",
       };
     case "off":
       return { outcome: "off", message: OFF_MESSAGE };

@@ -174,12 +174,14 @@ export type HandoffAskAnswer =
 /**
  * The answer to an agent's `handoff_now` for its own thread: `queued` hands the thread off once the
  * calling turn ends and the thread is quiet; `started` (no turn running) once it is quiet; `skip`
- * and `off` start nothing.
+ * and `off` start nothing; `already` (no turn running, a handoff for the last run under way) starts
+ * no second one and keeps a person's press waiting out a busy thread.
  */
 export type HandoffRequestAnswer =
   | { readonly kind: "off" }
   | { readonly kind: "queued" }
   | { readonly kind: "started" }
+  | { readonly kind: "already" }
   | { readonly kind: "skip"; readonly reason: HandoffSkipReason };
 
 /** A thread's handoff for the thread menu and the "handoff waiting on" chip. */
@@ -227,7 +229,11 @@ export const make = Effect.gen(function* () {
   >();
   const handingOff = new Map<ThreadId, { readonly loop: object; readonly runId: string }>();
   // The run a person's press (or an agent's request) is handing off, from the press until its loop ends.
-  const pressed = new Map<ThreadId, { readonly loop: object; readonly runId: string }>();
+  // `waits`: a busy thread is waited for, not dropped (an agent asked, first or while a press ran).
+  const pressed = new Map<
+    ThreadId,
+    { readonly loop: object; readonly runId: string; waits: boolean }
+  >();
   // The running turn whose agent asked to hand its thread off (`handoff_now`), until that run ends.
   // In memory: a restart drops it.
   const requested = new Map<ThreadId, string>();
@@ -710,7 +716,11 @@ export const make = Effect.gen(function* () {
       let runId = sourceRunId;
       // An agent's request decides as a press does, but a busy thread is waited for, not dropped.
       let trigger: HandoffTrigger = firstTrigger === "requested" ? "asked" : firstTrigger;
-      const waitsWhenBusy = firstTrigger === "requested";
+      // An agent's request made while a person's press runs joins it: read at each wait, not once.
+      const waitsWhenBusy = () => {
+        const mark = pressed.get(threadId);
+        return mark?.loop === waiting && mark.waits;
+      };
       let slotWaitLogged = false;
       // The `command` source's result for one handoff (its ids and command): a slot wait reuses it.
       let commandRun:
@@ -795,7 +805,7 @@ export const make = Effect.gen(function* () {
           // A person's press is not queued: busy again before it sent, the press ends and the
           // loop goes on as the turn end's it replaced (its wait, then its idle handoff). The
           // person may ask again.
-          if (trigger === "asked" && !waitsWhenBusy) {
+          if (trigger === "asked" && !waitsWhenBusy()) {
             trigger = "turn-end";
             if (pressed.get(threadId)?.loop === waiting) pressed.delete(threadId);
             continue;
@@ -954,7 +964,11 @@ export const make = Effect.gen(function* () {
     const waiting: Waiting = { key: undefined };
     const marked = Effect.sync(() => {
       if (trigger === "asked" || trigger === "requested") {
-        pressed.set(threadId, { loop: waiting, runId: sourceRunId });
+        pressed.set(threadId, {
+          loop: waiting,
+          runId: sourceRunId,
+          waits: trigger === "requested",
+        });
       }
     });
     // `FiberMap.run` puts a fiber in the map only at its first pause. Pause before the first read
@@ -1054,13 +1068,19 @@ export const make = Effect.gen(function* () {
       requested.set(threadId, asked.activeRunId);
       return { kind: "queued" } as const satisfies HandoffRequestAnswer;
     }
-    if (!ownsRun(threadId, asked.runId)) {
-      yield* FiberMap.run(
-        timers,
-        threadId,
-        handOffWhenDue(threadId, asked.runId as RunId, "requested"),
-      );
+    if (ownsRun(threadId, asked.runId)) {
+      // A handoff for this run is under way already (a person's press, an earlier request, or one
+      // sending now): start no second one. A press then waits out a busy thread as a request does,
+      // so the agent's request is not dropped with it.
+      const mark = pressed.get(threadId);
+      if (mark?.runId === asked.runId) mark.waits = true;
+      return { kind: "already" } as const satisfies HandoffRequestAnswer;
     }
+    yield* FiberMap.run(
+      timers,
+      threadId,
+      handOffWhenDue(threadId, asked.runId as RunId, "requested"),
+    );
     return { kind: "started" } as const satisfies HandoffRequestAnswer;
   });
 

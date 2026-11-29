@@ -2749,6 +2749,31 @@ describe("HandoffService, agent source", () => {
       }),
     );
 
+    // A press with no turn running owns the run: a request then starts no second loop, says so,
+    // and keeps the press from ending when the thread turns busy (else it dropped without a word).
+    it.effect("a request while a person's press runs: answers already, and waits out busy", () =>
+      Effect.gen(function* () {
+        const state = { data: small(), settings: asking };
+        const { sent, events, ask, request, threadState } = yield* harness(state);
+        expect(yield* ask()).toEqual({ kind: "started" });
+        expect(yield* request()).toEqual({ kind: "already" });
+        // Busy before the press sent: a press alone ends here, and the turn end's loop it falls
+        // back to skips a thread under the size backstop.
+        yield* pass(2000);
+        state.data = { ...small(), runtimeRequests: pending };
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* pass(5 * HANDOFF_SETTLE_MS);
+        expect(sent).toEqual([]);
+        expect((yield* threadState()).waitingOn).toEqual([{ kind: "request-pending" }]);
+        state.data = small();
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* pass(HANDOFF_SETTLE_MS + 2000);
+        expect(messages(sent)).toMatchObject([{ messageId: handoffMessageId }]);
+        yield* pass(HANDOFF_SETTLE_MS * 2);
+        expect(messages(sent)).toHaveLength(1);
+      }),
+    );
+
     it.effect.each([
       { name: "off for the thread", settings: {}, usedTokens: 50_000, answer: { kind: "off" } },
       {

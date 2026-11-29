@@ -87,6 +87,9 @@ MCP credential, and only where a person turned handoff on for that thread. The t
   its way in, background work) is waited for, and hands off once it is quiet; the "Handoff waiting
   on …" chip shows what it waits on. Calling it again in the same turn asks for the same handoff.
 - `started`: no turn was running; the thread hands off once it is quiet.
+- `already`: no turn was running and a handoff of the thread is under way (a person's press, or an
+  earlier request); no second one starts. A press then waits out a busy thread as a request does,
+  instead of ending, so the agent's request is not dropped.
 - `off`: handoff is off for the thread, or its handoff model cannot run (see "A handoff that cannot
   run"); nothing happens.
 - `skipped` with a reason: under 20,000 tokens (`too-small`), in or just after a handoff

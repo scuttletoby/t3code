@@ -111,6 +111,7 @@ describe("handoff_now tool", () => {
       says: "once this turn ends and the thread is quiet",
     },
     { answer: { kind: "started" }, outcome: "started", says: "once it is quiet" },
+    { answer: { kind: "already" }, outcome: "already", says: "already under way" },
     { answer: { kind: "off" }, outcome: "off", says: "Only a person can turn handoff on" },
     {
       answer: { kind: "skip", reason: "too-small" },
