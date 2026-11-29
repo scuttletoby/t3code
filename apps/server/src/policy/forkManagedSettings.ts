@@ -10,6 +10,7 @@ const WHOLE_ONLY = [
   "accountThreadRules",
   "assistant",
   "handoff",
+  "hostTools",
   "lanes",
   "mcpCarriedProfiles",
   "mcpProfile",
