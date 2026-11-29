@@ -420,8 +420,8 @@ class ProcessGroups(Base):
         self.deploy('v1')
         p, out = self.deploy('v2')
         self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
-        self.assertIn('smoke exited 0 and left processes running in its process group; they were stopped',
-                      out['reason'])
+        self.assertIn('smoke exited 0 and left processes running (in its session, or with its DEPLOY_STEP_ID); they'
+                      ' were stopped', out['reason'])
         self.assertFalse(self.alive(int(self.read_ctl('left.pid'))))
         self.assertEqual(self.live_state(), ('v1', 'v1'))
 
@@ -436,7 +436,7 @@ class ProcessGroups(Base):
         self.assertTrue(self.alive(child))   # the step outlived the run that started it
         p, out = self.deploy(None, 'recover')   # at once, as an `if: cancelled()` step would
         self.assertEqual((p.returncode, out['result'], out['version']), (0, 'rolled-back', 'v2'), p.stdout)
-        self.assertIn("an earlier run's install of v2 was still running; its process group was stopped", p.stdout)
+        self.assertIn("an earlier run's install of v2 was still running; its processes were stopped", p.stdout)
         self.assertNotIn('child alive at rollback', self.full_lines())
         self.assertFalse(self.alive(child))
         time.sleep(0.3)
@@ -460,26 +460,57 @@ class ProcessGroups(Base):
         time.sleep(0.3)
         self.assertEqual(self.live_state(), ('v3', 'v3'))
 
-    def test_a_group_the_journal_names_that_is_not_the_steps_is_left_alone_and_nothing_runs(self):
-        other = subprocess.Popen(['sleep', '60'], start_new_session=True)
-        self.addCleanup(other.wait)
-        self.addCleanup(other.kill)
+    def recorded(self, sid, start, **more):
         pending = {'version': 'v2', 'to': 'v1', 'reason': 'a run was stopped during install of v2'}
+        session = {'sid': sid, 'id': '0' * 32, 'boot': deploy.boot_id(), 'ns': deploy.pid_namespace(), 'start': start}
+        session.update(more)
         data = {'version': 1, 'last_good': 'v1', 'good_before': None, 'pending_rollback': pending,
-                'run': {'version': 'v2', 'step': 'install', 'since': 0,
-                        'group': {'pgid': other.pid, 'id': '0' * 32, 'boot': deploy.boot_id()}}}
+                'run': {'version': 'v2', 'step': 'install', 'since': 0, 'session': session}}
         self.write_journal(data)
-        p, out = self.deploy(None, 'recover')
-        self.assertEqual((p.returncode, out['result']), (73, 'step-running'), p.stdout)
-        self.assertIn('none of its processes carries', out['reason'])
-        self.assertEqual(self.lines(), [])
-        self.assertEqual(self.journal(), data)
-        self.assertIsNone(other.poll())   # not ours to stop
-        data['run']['group']['boot'] = 'another-boot'   # the machine restarted: that group is not the step
+        return data
+
+    def test_a_session_the_journal_names_that_cannot_be_confirmed_stops_every_run_and_says_the_way_out(self):
+        # The session's leader is gone and its one process left does not carry the step's id (a cleared environment).
+        sh = subprocess.Popen(['sh', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], start_new_session=True,
+                              stdout=subprocess.PIPE, text=True)
+        left = int(sh.communicate()[0])
+        self.addCleanup(lambda: self.alive(left) and os.kill(left, signal.SIGKILL))
+        data = self.recorded(sh.pid, 12345)
+        for _ in range(2):   # the same on every run until a person acts
+            p, out = self.deploy(None, 'recover')
+            self.assertEqual((p.returncode, out['result']), (73, 'step-running'), p.stdout)
+            self.assertIn('its leader is gone and none of them carries', out['reason'])
+            self.assertIn('when they are not, set "run" to null in the journal; then run again', out['reason'])
+            self.assertEqual(self.lines(), [])
+            self.assertEqual(self.journal(), data)
+            self.assertTrue(self.alive(left))   # not ours to stop
+        data['run'] = None   # the documented way out, once a person has checked
         self.write_journal(data)
         p, out = self.deploy(None, 'recover')
         self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+        self.assertTrue(self.alive(left))
+
+    def test_a_recorded_session_id_reused_by_another_process_is_not_the_step(self):
+        other = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        start = deploy.Procs.info(other.pid)[3]
+        self.recorded(other.pid, start + 1)   # the number is the step's session id, the start time is not its leader's
+        p, out = self.deploy(None, 'recover')
+        self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+        self.assertNotIn('was still running', p.stdout)
         self.assertIsNone(other.poll())
+
+    def test_a_session_recorded_in_another_boot_or_pid_namespace_is_ignored(self):
+        other = subprocess.Popen(['sh', '-c', 'sleep 60 & wait'], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        for where in ({'boot': 'another-boot'}, {'ns': 'pid:[1]'}):
+            with self.subTest(where):
+                self.recorded(other.pid, 0, **where)
+                p, out = self.deploy(None, 'recover')
+                self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+                self.assertIsNone(other.poll())
 
     def test_a_signal_stops_a_steps_child_that_ignores_sigterm_too(self):
         self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" || {WRITER}'})
@@ -503,6 +534,105 @@ class ProcessGroups(Base):
         self.assertIsNone(runner.child)
 
 
+class Sessions(Base):
+    """A step's processes are its session's and every process that carries its DEPLOY_STEP_ID, not only its process
+    group: GNU `timeout` and `set -m` move work to a new group, and a setsid'd helper to a new session."""
+
+    def test_work_under_gnu_timeout_in_a_timed_out_step_is_stopped_before_the_rollback(self):
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" ||'
+                     f' {{ timeout 30 {WRITER}; true; }}', 'rollback': CHECKED_ROLLBACK}, timeouts={'install': 1})
+        self.deploy('v1')
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertNotIn('child alive at rollback', self.full_lines())
+        self.assertFalse(self.alive(int(self.read_ctl('child.pid'))))
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_work_under_gnu_timeout_of_a_sigkilled_run_is_stopped_by_recover_before_the_rollback(self):
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" ||'
+                     f' {{ timeout 30 {WRITER}; echo installed; }}', 'rollback': CHECKED_ROLLBACK})
+        self.deploy('v1')
+        proc = self.start('v2')
+        self.wait_for('install-started', proc)
+        self.kill9(proc)
+        child = int(self.read_ctl('child.pid'))
+        p, out = self.deploy(None, 'recover')
+        self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+        self.assertIn("an earlier run's install of v2 was still running; its processes were stopped", p.stdout)
+        self.assertNotIn('child alive at rollback', self.full_lines())
+        self.assertFalse(self.alive(child))
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_process_a_step_leaves_in_another_group_of_its_session_fails_the_step_and_is_stopped(self):
+        for left in ('(timeout 30 sleep 30 & echo $! > "$CTL/left.pid")',
+                     'set -m; sleep 30 & echo $! > "$CTL/left.pid"',
+                     # in another group and without the id: still the step's, by its session
+                     'set -m; env -u DEPLOY_STEP_ID sleep 30 & echo $! > "$CTL/left.pid"'):
+            with self.subTest(left):
+                self.config({**STEPS, 'smoke': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] || {{ {left}; true; }}'})
+                self.deploy('v1')
+                p, out = self.deploy('v2')
+                self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+                self.assertIn('left processes running (in its session', out['reason'])
+                self.assertFalse(self.alive(int(self.read_ctl('left.pid'))))
+
+    def test_a_setsid_helper_that_keeps_the_step_id_is_stopped_before_the_rollback(self):
+        helper = ('setsid sh -c \'echo $$ > "$CTL/child.pid"; sleep 2; echo "$DEPLOY_VERSION" > "$LIVE/schema"\''
+                  ' </dev/null >/dev/null 2>&1 &')
+        self.config({**STEPS, 'migrate': f'{LOGLINE}; echo "$DEPLOY_VERSION" > "$LIVE/schema";'
+                     f' [ "$DEPLOY_VERSION" = v1 ] || {{ {helper} sleep 30; }}'}, timeouts={'migrate': 1})
+        self.deploy('v1')
+        p, out = self.deploy('v2')
+        self.assertEqual((p.returncode, out['result']), (1, 'rolled-back'), p.stdout)
+        self.assertFalse(self.alive(int(self.read_ctl('child.pid'))))
+        time.sleep(2.5)   # past the helper's own write
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_setsid_helper_of_a_sigkilled_run_is_stopped_by_recover_after_its_leader_is_gone(self):
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" ||'
+                     f' {{ echo $$ > "$CTL/leader.pid"; setsid {WRITER} </dev/null >/dev/null 2>&1 & sleep 60; }}',
+                     'rollback': CHECKED_ROLLBACK})
+        self.deploy('v1')
+        proc = self.start('v2')
+        self.wait_for('install-started', proc)
+        self.kill9(proc)
+        os.killpg(int(self.read_ctl('leader.pid')), signal.SIGKILL)   # the step's own session ends; the helper runs on
+        child = int(self.read_ctl('child.pid'))
+        self.assertTrue(self.alive(child))
+        p, out = self.deploy(None, 'recover')
+        self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+        self.assertIn('its processes were stopped', p.stdout)
+        self.assertNotIn('child alive at rollback', self.full_lines())
+        self.assertFalse(self.alive(child))
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_killed_runs_step_whose_leader_cleared_its_environment_is_confirmed_by_its_start_time(self):
+        clear = (f'exec env -i sh -c \'trap "" TERM; touch {self.ctl}/install-started; while [ -d {self.ctl} ]; do'
+                 f' echo v2 > {self.live}/app; sleep 0.05; done\'')
+        self.config({**STEPS, 'install': f'{LOGLINE}; [ "$DEPLOY_VERSION" = v1 ] && echo v1 > "$LIVE/app" || {clear}'})
+        self.deploy('v1')
+        proc = self.start('v2')
+        self.wait_for('install-started', proc)
+        self.kill9(proc)
+        p, out = self.deploy(None, 'recover')
+        self.assertEqual((p.returncode, out['result']), (0, 'rolled-back'), p.stdout)
+        self.assertIn('its processes were stopped', p.stdout)
+        time.sleep(0.3)
+        self.assertEqual(self.live_state(), ('v1', 'v1'))
+
+    def test_a_service_started_without_the_step_id_is_not_the_steps(self):
+        service = ('setsid env -u DEPLOY_STEP_ID sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$CTL/service.pid"')
+        self.config({**STEPS, 'install': f'{STEPS["install"]}; {service}'})
+        p, out = self.deploy('v1')
+        pid = int(self.read_ctl('service.pid'))
+        self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertEqual((p.returncode, out['result']), (0, 'deployed'), p.stdout)
+        self.assertTrue(self.alive(pid))
+
+
 class JournalWrites(Base):
     def setUp(self):
         super().setUp()
@@ -510,7 +640,8 @@ class JournalWrites(Base):
             self.skipTest('root writes to a read-only folder')
         # The step makes the state folder read-only (a full disk) before it fails, when $CTL/ro-<step> exists.
         ro = 'if [ -e "$CTL/ro-$DEPLOY_STEP" ]; then chmod a-w "$DEPLOY_STATE_DIR"; fi'
-        self.config({**STEPS, 'install': f'{LOGLINE}; echo "$DEPLOY_VERSION" > "$LIVE/app"; {ro}; {FAIL}'})
+        self.ro_install = f'{LOGLINE}; echo "$DEPLOY_VERSION" > "$LIVE/app"; {ro}; {FAIL}'
+        self.config({**STEPS, 'install': self.ro_install})
         self.addCleanup(lambda: os.path.isdir(self.state) and os.chmod(self.state, 0o755))
 
     def test_a_failed_journal_write_after_a_failed_install_still_rolls_back_in_that_run(self):
@@ -563,6 +694,27 @@ class JournalWrites(Base):
         self.assertEqual((p.returncode, out['result']), (0, 'deployed'), p.stdout)
         self.assertEqual(self.live_state(), ('v3', 'v3'))
 
+    def test_a_service_a_rollback_starts_while_the_journal_cannot_be_written_never_holds_the_lock(self):
+        service = ('setsid env -u DEPLOY_STEP_ID sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$CTL/service.pid";'
+                   ' { readlink /proc/$$/fd/* || true; } > "$CTL/rollback-fds"')
+        self.config({**STEPS, 'install': self.ro_install, 'rollback': f'{STEPS["rollback"]}; {service}'})
+        self.deploy('v1')
+        self.ctl_file('ro-install')
+        self.ctl_file('fail-install')
+        p, out = self.deploy('v2')
+        pid = int(self.read_ctl('service.pid'))
+        self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertEqual((p.returncode, out['result']), (74, 'journal-failed'), p.stdout)
+        self.assertNotIn('deploy.lock', self.read_ctl('rollback-fds'))   # the command itself never gets the lock
+        os.chmod(self.state, 0o755)
+        self.ctl_clear('ro-install')
+        self.ctl_clear('fail-install')
+        p, out = self.deploy('v3')
+        self.assertEqual((p.returncode, out['result']), (0, 'deployed'), p.stdout)   # not busy
+        self.assertTrue(self.alive(pid))   # and the service was not touched
+        again = int(self.read_ctl('service.pid'))   # the rollback ran again first and started its own
+        self.addCleanup(lambda: self.alive(again) and os.kill(again, signal.SIGKILL))
+
     def test_a_journal_write_fsyncs_the_folder_after_the_rename(self):
         os.makedirs(self.state)
         calls = []
@@ -607,7 +759,8 @@ class Refusals(Base):
                  'no version': '{"last_good": "v1"}', 'bad pending': '{"version": 1, "pending_rollback": "v2"}',
                  'a version of true': '{"version": true}',
                  'a pending rollback with no target': '{"version": 1, "pending_rollback": {"version": "v2"}}',
-                 'a run with a bad group': '{"version": 1, "run": {"step": "install", "group": {"pgid": "1"}}}',
+                 'a run with a bad session': '{"version": 1, "run": {"step": "install", "session": {"sid": "1"}}}',
+                 'a run with an unknown record': '{"version": 1, "run": {"step": "install", "group": {"pgid": 9}}}',
                  'a list': '[1]'}
         os.makedirs(self.state)
         for name, text in cases.items():

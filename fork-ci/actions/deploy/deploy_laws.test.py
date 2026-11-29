@@ -18,6 +18,18 @@ The laws:
   L7 a rollback never goes back to the version it rolls back (a failed redeploy goes back to the good one before)
   L8 no step (rollback or new) starts while a process of an earlier step may still run
   L9 a journal-failed call whose journal still has a rollback pending ran that rollback in the same call
+
+A second part plays a step's processes against the real stop code (stop_step, ShellRunner.stop_earlier) with a fake
+process table and a fake clock: processes in the step's group, in another group of its session (GNU `timeout`,
+`set -m`), in a session of their own that keep the step's id (a setsid'd helper), services started without the id,
+processes with a cleared environment or of another user (`sudo`), ones that ignore SIGTERM, end slowly, start a new
+process when signalled or never end, unrelated processes, and a session id another process took after the step's
+session was gone. A step's processes are its session's and those that carry its DEPLOY_STEP_ID:
+  L10 a stop of a step ends only when none of its processes is left, or says the step is still running (exit 73),
+      and says that only while one of them is left
+  L11 a stop signals no process that is not the step's (a service started without its id, another session, one
+      that took the step's session id)
+  L12 a later run goes ahead past an earlier run's step only when none of that step's processes is left
 """
 import os, sys, unittest
 
@@ -122,8 +134,8 @@ class FakeRunner:
                 world.app = world.schema = previous
         return change
 
-    def stop_earlier(self, group):
-        found = [g for g in self.world.groups if g.pgid == group['pgid'] and g.alive]
+    def stop_earlier(self, record):
+        found = [g for g in self.world.groups if g.pgid == record['sid'] and g.alive]
         if not found:
             return False
         if self.earlier_stuck:
@@ -142,7 +154,8 @@ class FakeRunner:
                               f'{name} {v} started while {still[0].step} (group {still[0].pgid}) still ran')
         pgid = 100 + len(world.groups)
         if started is not None:
-            started({'pgid': pgid, 'id': f'step-{pgid}', 'boot': 'boot'})   # a kill or a failed write: never ran
+            # a kill or a failed write: never ran
+            started({'sid': pgid, 'id': f'step-{pgid}', 'boot': 'boot', 'ns': 'ns', 'start': pgid})
         world.calls.append((name, v))
         if name == 'rollback':
             if self.settling and v != version:
@@ -345,6 +358,228 @@ class Laws(unittest.TestCase):
             cover.check()
         self.assertGreater(played, 0)
 
+
+
+# --------------------------------------------------------------------------------- the step's processes (L10-L12)
+
+PROC_SEED, PROC_TRIES = 857, 400
+LEADER = 500
+KINDS = ('group',) * 3 + ('timeout',) * 3 + ('setsid',) * 2 + ('service', 'cleared', 'regrouped', 'sudo', 'other') * 1
+ENDS = ('dies',) * 4 + ('slow',) * 2 + ('ignores', 'spawns', 'never')
+PROC_MUST_SEE = ('stopped', 'still running', 'nothing left', 'confirmed by its leader', 'confirmed by its id',
+                 'not confirmed', 'a reused session id', 'a setsid helper stopped', 'a timeout child stopped',
+                 'a regrouped child without the id stopped')
+
+
+class FakeProc:
+    def __init__(self, pid, pgid, sid, start, token, ours, end, other_user=False):
+        self.pid, self.pgid, self.sid, self.start, self.token, self.ours = pid, pgid, sid, start, token, ours
+        self.end, self.other_user, self.state, self.dies_at, self.spawned = end, other_user, 'S', None, False
+
+
+class FakeTable:
+    """/proc and signals for deploy.Procs' methods, with a clock that moves only when the code sleeps."""
+
+    def __init__(self, seen):
+        self.t, self.procs, self.next_pid, self.seen = 0.0, {}, 600, seen
+
+    def add(self, proc):
+        self.procs[proc.pid] = proc
+        return proc
+
+    def new_pid(self):
+        self.next_pid += 1
+        return self.next_pid
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+        for p in list(self.procs.values()):
+            if p.state != 'Z' and p.dies_at is not None and p.dies_at <= self.t:
+                self.die(p)
+
+    def die(self, p):
+        if p.pid == LEADER and getattr(self, 'leader_unreaped', False):
+            p.state = 'Z'   # the tool has not reaped it: its pid stays taken
+        else:
+            del self.procs[p.pid]
+
+    def info(self, pid):
+        p = self.procs.get(pid)
+        return None if p is None else (p.state, p.pgid, p.sid, p.start)
+
+    def scan(self):
+        return {pid: self.info(pid) for pid in self.procs}
+
+    def carries(self, pid, token):
+        p = self.procs.get(pid)
+        return p is not None and p.state != 'Z' and not p.other_user and p.token == token
+
+    def group_exists(self, pgid):
+        return any(p.pgid == pgid for p in self.procs.values())
+
+    def signal(self, pid, sig, still_ours):
+        p = self.procs.get(pid)
+        if p is None or p.state == 'Z' or not still_ours(pid):
+            return
+        if not p.ours:
+            raise laws.Broken('L11 a stop signals only the step\'s processes',
+                              f'signal {sig} to pid {pid} (session {p.sid}, group {p.pgid}), not the step\'s')
+        if p.other_user:
+            return   # EPERM
+        if sig == deploy.signal.SIGKILL:
+            if p.end != 'never':
+                self.die(p)
+        elif sig == deploy.signal.SIGTERM:
+            if p.end == 'dies':
+                self.die(p)
+            elif p.end == 'slow' and p.dies_at is None:
+                p.dies_at = self.t + p.slow
+            elif p.end == 'spawns' and not p.spawned:   # it starts one more before it ends
+                p.spawned = True
+                child = self.add(FakeProc(self.new_pid(), p.pgid, p.sid, self.t + 1, p.token, True, 'ignores'))
+                child.slow = 0
+                self.die(p)
+
+
+def build_world(steps, seen):
+    """steps: ('mode', where, leader), then ('proc', kind, end, slow) per process. where: 'run' (this run's step;
+    its leader is not reaped) or 'earlier' (a killed run's step). leader: 'runs', 'gone' or 'reused'."""
+    mode = next((s for s in steps if s[0] == 'mode'), ('mode', 'run', 'runs'))
+    _, where, leader = mode
+    if where == 'run' and leader != 'runs':
+        leader = 'exited'   # this run's leader is a zombie until the step is over
+    table = FakeTable(seen)
+    table.leader_unreaped = where == 'run'
+    token, start = 'step-token', 1000
+    if leader in ('runs', 'exited'):
+        p = table.add(FakeProc(LEADER, LEADER, LEADER, start, token, True, 'dies'))
+        if leader == 'exited':
+            p.state = 'Z'
+    for s in steps:
+        if s[0] != 'proc':
+            continue
+        _, kind, end, slow = s
+        pid = table.new_pid()
+        sid = pgid = LEADER
+        tok, ours, other = token, True, False
+        if kind == 'timeout':
+            pgid = pid
+        elif kind == 'setsid':
+            sid = pgid = pid
+        elif kind == 'service':
+            sid, pgid, tok, ours = pid, pid, None, False
+        elif kind == 'cleared':
+            tok = None
+        elif kind == 'regrouped':   # set -m or timeout, then env -u DEPLOY_STEP_ID: only its session says it is ours
+            pgid, tok = pid, None
+        elif kind == 'sudo':
+            other = True
+        elif kind == 'other':
+            sid, pgid, tok, ours = 900, 900, None, False
+        proc = table.add(FakeProc(pid, pgid, sid, start + 1 + len(table.procs), tok, ours, end, other))
+        proc.slow, proc.kind = slow, kind
+    if leader == 'reused':
+        # The step's session is gone, so another process may take its number (the kernel frees a session id only
+        # when no process has it as its pid, group or session).
+        if not any(p.ours and LEADER in (p.sid, p.pgid) for p in table.procs.values()):
+            seen.add('a reused session id')
+            other = table.add(FakeProc(LEADER, LEADER, LEADER, start + 50, None, False, 'dies'))
+            table.add(FakeProc(table.new_pid(), LEADER, LEADER, start + 60, None, False, 'dies'))
+            other.slow = 0
+    return table, where, {'sid': LEADER, 'id': token, 'start': start}
+
+
+def ours_left(table):
+    return [p for p in table.procs.values() if p.ours and p.state != 'Z']
+
+
+def play_procs(steps, seen):
+    table, where, step = build_world(steps, seen)
+    for p in ours_left(table):
+        if getattr(p, 'kind', '') == 'setsid':
+            seen.add('a setsid helper')
+        if getattr(p, 'kind', '') == 'timeout':
+            seen.add('a timeout child')
+    had = {getattr(p, 'kind', '') for p in ours_left(table)}
+    runner = deploy.ShellRunner(procs=table)
+    try:
+        if where == 'run':
+            deploy.stop_step(table, step)
+            went_on = True
+        else:
+            record = dict(step, boot='', ns='')
+            if table.info(LEADER) is not None and table.info(LEADER)[3] == step['start']:
+                seen.add('confirmed by its leader')
+            elif any(p.token == step['id'] and not p.other_user for p in ours_left(table)):
+                seen.add('confirmed by its id')
+            went_on = True
+            runner.stop_earlier(record)
+    except deploy.StepStillRunning as e:
+        if not ours_left(table):
+            raise laws.Broken('L10 still running only while a process of the step is left', str(e))
+        seen.add('not confirmed' if 'not stopped from here' in str(e) else 'still running')
+        return
+    left = ours_left(table)
+    if left:
+        law = ('L10 a stop ends only when none of the step\'s processes is left' if where == 'run'
+               else 'L12 a later run goes ahead only when none of the earlier step\'s processes is left')
+        raise laws.Broken(law, f'left: {[(p.pid, p.kind if hasattr(p, "kind") else "leader", p.end) for p in left]}')
+    seen.add('stopped' if had - {''} else 'nothing left')
+    if 'setsid' in had:
+        seen.add('a setsid helper stopped')
+    if 'timeout' in had:
+        seen.add('a timeout child stopped')
+    if 'regrouped' in had:
+        seen.add('a regrouped child without the id stopped')
+
+
+def generate_procs(rng):
+    steps = [('mode', rng.choice(('run', 'earlier')), rng.choice(('runs', 'gone', 'reused')))]
+    for _ in range(rng.randint(0, 5)):
+        steps.append(('proc', rng.choice(KINDS), rng.choice(ENDS), round(rng.uniform(0, 2 * deploy.KILL_GRACE), 2)))
+    return steps
+
+
+class ProcessLaws(unittest.TestCase):
+    def setUp(self):
+        grace, wait = deploy.KILL_GRACE, deploy.KILL_WAIT
+        deploy.KILL_GRACE, deploy.KILL_WAIT = 1.0, 0.5   # fake time: shorter only to keep the plays few
+        self.addCleanup(setattr, deploy, 'KILL_GRACE', grace)
+        self.addCleanup(setattr, deploy, 'KILL_WAIT', wait)
+
+    def test_fixed_histories(self):
+        fixed = {
+            # GNU timeout moved the work to its own group; the step timed out (the code lens's script A).
+            'a timeout child that ignores SIGTERM': [('mode', 'run', 'runs'), ('proc', 'timeout', 'ignores', 0)],
+            # A killed run's step with work under timeout (script C), and the leader still running.
+            'a killed run\'s timeout child': [('mode', 'earlier', 'runs'), ('proc', 'timeout', 'slow', 1.5)],
+            # A setsid'd helper that keeps the step's id, after the step's own session ended (state lens's C).
+            'a setsid helper outlives its session': [('mode', 'earlier', 'gone'), ('proc', 'setsid', 'ignores', 0)],
+            # A service started without the id, and an unrelated session that took the step's session id.
+            'a service and a reused session id': [('mode', 'earlier', 'reused'), ('proc', 'service', 'dies', 0),
+                                                  ('proc', 'setsid', 'dies', 0)],
+            # Only a process with a cleared environment is left, and the leader is gone: exit 73, not a go-ahead.
+            'a cleared environment, leader gone': [('mode', 'earlier', 'gone'), ('proc', 'cleared', 'dies', 0)],
+            # Work in another group of the session that dropped the id: found by its session alone.
+            'a regrouped child without the id': [('mode', 'run', 'runs'), ('proc', 'regrouped', 'slow', 0.5)],
+        }
+        for name, steps in fixed.items():
+            with self.subTest(name):
+                play_procs(steps, set())
+
+    def test_generated_histories(self):
+        seen = set()
+        played = laws.check('deploy-processes', generate_procs, lambda steps: play_procs(steps, seen),
+                            seed=PROC_SEED, tries=PROC_TRIES, rerun=f'python3 -I -B {os.path.relpath(__file__)}')
+        if not any(os.environ.get(k) for k in ('LAWS_SEED', 'LAWS_TRIES', 'LAWS_TRY')):
+            cover = laws.Coverage(PROC_MUST_SEE)
+            for kind in seen:
+                cover.saw(kind)
+            cover.check()
+        self.assertGreater(played, 0)
 
 if __name__ == '__main__':
     unittest.main()

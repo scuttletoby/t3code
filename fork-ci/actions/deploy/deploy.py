@@ -3,8 +3,8 @@
 commands. A failed migrate, install or smoke test always runs the project's rollback; a run killed after it began to
 change the live system leaves a pending rollback in its journal, and the next run (or `recover`) runs it before it
 does anything else. No step, and no rollback, starts while a process of an earlier step may still run: a step is over
-only when its whole process group is gone, and the journal records each step's group, so a later run stops what a
-killed run left running before it rolls back. Standard library only, Linux. Usage: README.md next to this file.
+only when none of its processes is left (its session's, and any that carry its DEPLOY_STEP_ID), and the journal
+records each step's session, so a later run stops what a killed run left running before it rolls back. Standard library only, Linux. Usage: README.md next to this file.
 
   python3 -I deploy.py run --config FILE --state-dir DIR --version V [--github-output]
   python3 -I deploy.py recover --config FILE --state-dir DIR [--github-output]
@@ -41,16 +41,18 @@ STEPS = REQUIRED + OPTIONAL
 CONFIG_KEYS = {'version', 'steps', 'timeouts'}
 MAX_TIMEOUT = 86400
 VERSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}')
-# Every process of a step gets this in its environment: how a later run knows a process group is that step's.
+# Every process of a step gets this in its environment: how this run and a later one know a process is that step's.
 STEP_ID_ENV = 'DEPLOY_STEP_ID'
-# A step's process group that must stop (a timeout, a signal to this tool, processes left after the step's command
-# ended, or an earlier run's step still running) gets SIGTERM, then SIGKILL this many seconds later.
+# A step's processes that must stop (a timeout, a signal to this tool, processes left after the step's command ended,
+# or an earlier run's step still running) gets SIGTERM, then SIGKILL this many seconds later.
 try:
     KILL_GRACE = min(max(float(os.environ.get('FORK_CI_DEPLOY_KILL_GRACE', '30')), 0.1), 30.0)   # shorter in tests
 except ValueError:
     KILL_GRACE = 30.0
-KILL_WAIT = 10.0   # after SIGKILL, how long the group may take to be gone before the step counts as still running
+# After SIGKILL, how long the step's processes may take to be gone before the step counts as still running.
+KILL_WAIT = 10.0
 POLL = 0.02
+STOP_POLL = 0.05   # between scans of /proc while a step is stopped
 
 EXIT_FAILED, EXIT_USAGE, EXIT_STATE, EXIT_RUNNING, EXIT_JOURNAL, EXIT_BUSY = 1, 2, 71, 73, 74, 75
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -65,8 +67,8 @@ class BadState(Exception):
 
 
 class StepStillRunning(Exception):
-    """A step's process group did not end after SIGKILL, or an earlier run's step may still be running and cannot be
-    confirmed as that step: nothing more may run (exit 73). The journal keeps the group, so the next run checks
+    """A step's processes did not end after SIGKILL, or an earlier run's step may still be running and cannot be
+    confirmed as that step: nothing more may run (exit 73). The journal keeps the session, so the next run checks
     again."""
 
 
@@ -146,14 +148,19 @@ def check_version(version):
 
 def empty_journal():
     # last_good: the last version that passed its smoke test; good_before: the one before it (where a failed redeploy
-    # of last_good goes back to); run: the step a run is in, with its process group; pending_rollback: {version, to,
+    # of last_good goes back to); run: the step a run is in, with its session; pending_rollback: {version, to,
     # reason[, rollback_failed]}, `to` being the version the rollback goes back to.
     return {'version': JOURNAL_VERSION, 'last_good': None, 'good_before': None, 'run': None, 'pending_rollback': None}
 
 
-def _is_group(value):
-    return (isinstance(value, dict) and type(value.get('pgid')) is int and value['pgid'] > 1
-            and isinstance(value.get('id'), str) and isinstance(value.get('boot'), str))
+RUN_KEYS = {'version', 'step', 'since', 'session'}
+SESSION_KEYS = {'sid', 'id', 'boot', 'ns', 'start'}
+
+
+def _is_session(value):
+    return (isinstance(value, dict) and set(value) == SESSION_KEYS and type(value['sid']) is int and value['sid'] > 1
+            and isinstance(value['id'], str) and isinstance(value['boot'], str) and isinstance(value['ns'], str)
+            and type(value['start']) is int and value['start'] >= 0)
 
 
 def _fsync_folder(folder):
@@ -209,8 +216,9 @@ class Store:
             if journal[key] is not None and not isinstance(journal[key], str):
                 raise BadState(f'journal {self.path}: {key} is not a version')
         run = journal['run']
-        if run is not None and not (isinstance(run, dict) and ('group' not in run or _is_group(run['group']))):
-            raise BadState(f'journal {self.path}: run is not an object with a process group')
+        if run is not None and not (isinstance(run, dict) and not set(run) - RUN_KEYS
+                                    and ('session' not in run or _is_session(run['session']))):
+            raise BadState(f'journal {self.path}: run is not an object with a step\'s session')
         return journal
 
     def save(self, journal):
@@ -240,7 +248,11 @@ class Store:
             raise SaveFailed(e, True) from e
 
 
-# -------------------------------------------------------------------------------------------- process groups
+# ------------------------------------------------------------------------------------------- a step's processes
+#
+# A step's processes are its session's (each step starts in a new session, and only setsid leaves one: GNU `timeout`,
+# `set -m` and the like change the process group, not the session) and every process that carries the step's
+# DEPLOY_STEP_ID (which a setsid'd helper keeps). A step is over only when none of them is left.
 
 def boot_id():
     try:
@@ -250,114 +262,192 @@ def boot_id():
         return ''
 
 
-def _members(pgid):
-    """{pid: state} of the processes of group pgid that /proc shows."""
-    found = {}
+def pid_namespace():
+    """This process's PID namespace ('' when unknown): a runner restarted in a new container starts its pids again."""
     try:
-        names = os.listdir('/proc')
+        return os.readlink('/proc/self/ns/pid')
     except OSError:
-        return found
-    for name in names:
-        if not name.isdigit():
-            continue
+        return ''
+
+
+class Procs:
+    """The live process table (/proc) and signals. The law test passes a fake one with the same methods."""
+
+    clock = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
+    @staticmethod
+    def info(pid):
+        """(state, pgid, sid, start) of one process, or None when /proc does not show it."""
         try:
-            with open(f'/proc/{name}/stat', 'rb') as f:
+            with open(f'/proc/{pid}/stat', 'rb') as f:
                 data = f.read()
-            fields = data[data.rindex(b')') + 2:].split()   # state, ppid, pgrp, ...
-            if int(fields[2]) == pgid:
-                found[int(name)] = fields[0].decode('ascii', 'replace')
+            fields = data[data.rindex(b')') + 2:].split()   # field 3 (state) on; 5 pgrp, 6 session, 22 starttime
+            return fields[0].decode('ascii', 'replace'), int(fields[2]), int(fields[3]), int(fields[19])
         except (OSError, ValueError, IndexError):
-            continue
-    return found
+            return None
 
+    def scan(self):
+        """{pid: (state, pgid, sid, start)} of every process /proc shows."""
+        found = {}
+        try:
+            names = os.listdir('/proc')
+        except OSError:
+            return found
+        for name in names:
+            if name.isdigit():
+                info = self.info(int(name))
+                if info is not None:
+                    found[int(name)] = info
+        return found
 
-def group_alive(pgid):
-    """Whether a process of group pgid may still run. Zombies do not count (they run nothing); a group the kernel
-    finds but /proc does not show (other users' processes, hidden) counts as alive."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    states = _members(pgid).values()
-    return not states or any(s not in 'ZXx' for s in states)
-
-
-def _signal_group(pgid, sig):
-    try:
-        os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def _wait_gone(pgid, seconds):
-    end = time.monotonic() + seconds
-    while group_alive(pgid):
-        if time.monotonic() >= end:
+    @staticmethod
+    def carries(pid, token):
+        try:
+            with open(f'/proc/{pid}/environ', 'rb') as f:
+                return f'{STEP_ID_ENV}={token}'.encode() in f.read().split(b'\0')
+        except OSError:
             return False
-        time.sleep(POLL)
-    return True
+
+    @staticmethod
+    def group_exists(pgid):
+        """Whether the kernel has a process in group pgid (one /proc may hide, as another user's under hidepid)."""
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    @staticmethod
+    def signal(pid, sig, still_ours):
+        """Sends sig to pid only while still_ours(pid) holds, through a pidfd, so a pid reused after the check is
+        never hit."""
+        fd = None
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return
+        except (AttributeError, OSError):
+            pass   # no pidfd (an old kernel): a plain kill after the check
+        try:
+            if not still_ours(pid):
+                return
+            if fd is None:
+                os.kill(pid, sig)
+            else:
+                signal.pidfd_send_signal(fd, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
-def stop_group(pgid):
-    """SIGTERM (and SIGCONT, so a stopped process sees it) to every process of the group, SIGKILL after KILL_GRACE,
-    and back only once no process of it is left; StepStillRunning when it is still there KILL_WAIT after SIGKILL."""
-    if not group_alive(pgid):
-        return
-    _signal_group(pgid, signal.SIGTERM)
-    _signal_group(pgid, signal.SIGCONT)
-    if _wait_gone(pgid, KILL_GRACE):
-        return
-    _signal_group(pgid, signal.SIGKILL)
-    if not _wait_gone(pgid, KILL_WAIT):
-        raise StepStillRunning(f'process group {pgid} is still there {KILL_WAIT:g} s after SIGKILL')
-
-
-def _carries(pid, token):
-    try:
-        with open(f'/proc/{pid}/environ', 'rb') as f:
-            return f'{STEP_ID_ENV}={token}'.encode() in f.read().split(b'\0')
-    except OSError:
+def _ours(procs, step, pid, info, table):
+    """Whether process pid (info from /proc) is the step's: in its session, or carrying its id. Its session counts
+    only while the session's id is not another process's pid: a process whose pid is the session id but whose start
+    time is not the leader's means the step's session is gone (the kernel reuses that number only then)."""
+    if info is None or info[0] in 'ZXx':   # zombies run nothing
         return False
+    if info[2] == step['sid']:
+        leader = table.get(step['sid'])
+        if leader is None or not step.get('start') or leader[3] == step['start']:
+            return True
+    return procs.carries(pid, step['id'])
+
+
+def step_processes(procs, step):
+    """The step's running processes ({pid: info}), and whether one the kernel has but /proc hides may be left."""
+    table = procs.scan()
+    live = {pid: info for pid, info in table.items() if _ours(procs, step, pid, info, table)}
+    hidden = (not live and not any(info[1] == step['sid'] or info[2] == step['sid'] for info in table.values())
+              and procs.group_exists(step['sid']))
+    return live, hidden
+
+
+def step_alive(procs, step):
+    live, hidden = step_processes(procs, step)
+    return bool(live) or hidden
+
+
+def stop_step(procs, step):
+    """SIGTERM (and SIGCONT, so a stopped process sees it) to every process of the step, and to each new one as it
+    appears, SIGKILL to all of them after KILL_GRACE, and back only once none is left; StepStillRunning when one is
+    still there KILL_WAIT after SIGKILL. Signals go to each process by pid (there is no kill of a session)."""
+    def still_ours(pid):   # only the leader's entry of the table is needed
+        return _ours(procs, step, pid, procs.info(pid), {step['sid']: procs.info(step['sid'])})
+
+    sent = set()
+    for sigs, seconds in (((signal.SIGTERM, signal.SIGCONT), KILL_GRACE), ((signal.SIGKILL,), KILL_WAIT)):
+        end = procs.clock() + seconds
+        while True:
+            live, hidden = step_processes(procs, step)
+            if not live and not hidden:
+                return
+            for pid in live:
+                if sigs[0] == signal.SIGKILL or pid not in sent:
+                    for sig in sigs:
+                        procs.signal(pid, sig, still_ours)
+                    sent.add(pid)
+            if procs.clock() >= end:
+                break
+            procs.sleep(STOP_POLL)
+    raise StepStillRunning(f'processes of session {step["sid"]} (or with its {STEP_ID_ENV}) are still there'
+                           f' {KILL_WAIT:g} s after SIGKILL')
+
+
+WAY_OUT = (f'check those processes (ps -s SID, and grep -l the {STEP_ID_ENV} in /proc/*/environ); stop them if they'
+           ' are that step; when they are not, set "run" to null in the journal; then run again')
 
 
 class ShellRunner:
-    """Runs one adapter command as `bash -eo pipefail -c COMMAND` in the current folder, in its own session and
-    process group. The command waits behind a gate (a pipe) until `started(group)` has recorded the group in the
-    journal, so no step runs unrecorded: if this tool dies first, the gate reads end-of-file and the command never
-    starts. A step is over only when no process of its group is left. The group leader is not reaped before then, so
-    its pid (the group's id) cannot be reused while the group is checked."""
+    """Runs one adapter command as `bash -eo pipefail -c COMMAND` in the current folder, in a new session. The command
+    waits behind a gate (a pipe) until `started(record)` has recorded the session in the journal, so no step runs
+    unrecorded: if this tool dies first, the gate reads end-of-file and the command never starts. A step is over only
+    when none of its processes is left. The session leader is not reaped before then, so its pid (the session's id)
+    cannot be reused while the step is checked. No step's command ever gets the deploy lock's fd."""
 
-    def __init__(self, lock_fd=None):
-        self.child = None
+    def __init__(self, lock_fd=None, procs=None):
+        self.child = self.step = self.token = None
         self.lock_fd = lock_fd
+        self.procs = Procs() if procs is None else procs
 
     def stop_child(self):
-        """A signal to this tool: stops the running step's whole group (StepStillRunning when it will not end)."""
+        """A signal to this tool: stops the running step (StepStillRunning when it will not end)."""
         child = self.child
         if child is None:
             return
-        stop_group(child.pid)
+        step = self.step
+        if step is None or step['sid'] != child.pid:   # a signal just after the session started
+            step = {'sid': child.pid, 'id': self.token, 'start': 0}
+        stop_step(self.procs, step)
         child.wait()
         self.child = None
 
-    def stop_earlier(self, group):
-        """An earlier run's step whose group the journal recorded: stops it when it is still running. True when it
-        was. StepStillRunning when the group is there but none of its processes can be confirmed as that step (its
-        id is gone from their environment, or they are another user's), or it will not end."""
-        now = boot_id()
-        if group['boot'] and now and group['boot'] != now:
+    def stop_earlier(self, record):
+        """An earlier run's step whose session the journal recorded: stops it when it still runs. True when it did.
+        StepStillRunning when processes of that session are there but none can be confirmed as that step (its leader
+        is gone and none carries its id: they cleared their environment, or are another user's), or it will not
+        end."""
+        now_boot, now_ns = boot_id(), pid_namespace()
+        if record['boot'] and now_boot and record['boot'] != now_boot:
             return False   # the machine restarted since: that step's processes are gone
-        pgid = group['pgid']
-        if not group_alive(pgid):
+        if record['ns'] and now_ns and record['ns'] != now_ns:
+            return False   # another PID namespace (a restarted container): its pids say nothing here
+        step = {'sid': record['sid'], 'id': record['id'], 'start': record['start']}
+        live, hidden = step_processes(self.procs, step)
+        if not live and not hidden:
             return False
-        live = [pid for pid, state in _members(pgid).items() if state not in 'ZXx']
-        if not any(_carries(pid, group['id']) for pid in live):
-            raise StepStillRunning(f'process group {pgid} of an earlier run\'s step is still there, but none of its'
-                                   f' processes carries that step\'s {STEP_ID_ENV}, so it is not stopped from here:'
-                                   ' check those processes, stop them if they are that step, then run again')
-        stop_group(pgid)
+        leader = live.get(step['sid'])
+        confirmed = ((leader is not None and step['start'] and leader[2] == step['sid'] and leader[3] == step['start'])
+                     or any(self.procs.carries(pid, step['id']) for pid in live))
+        if not confirmed:
+            raise StepStillRunning(f'processes of session {step["sid"]} of an earlier run\'s step are still there,'
+                                   f' but its leader is gone and none of them carries that step\'s {STEP_ID_ENV}, so'
+                                   f' they are not stopped from here: {WAY_OUT.replace("SID", str(step["sid"]))}')
+        stop_step(self.procs, step)
         return True
 
     def _leader_exited(self, pid):
@@ -368,25 +458,32 @@ class ShellRunner:
         return info is not None
 
     def run(self, name, command, env, timeout, started=None, hold_lock=False):
-        """(ok, why): why is one line when ok is False. `started(group)` runs after the group exists and before the
-        command starts; when it raises, the command never runs. `hold_lock`: the step's processes keep the deploy
-        lock open, so a killed tool's step still holds it (for a rollback whose group the journal could not record)."""
-        token = secrets.token_hex(16)
+        """(ok, why): why is one line when ok is False. `started(record)` runs after the session exists and before
+        the command starts; when it raises, the command never runs. `hold_lock`: the session leader keeps the deploy
+        lock open while the command runs (as its child, without the lock's fd), so a killed tool's rollback still
+        holds it (for a rollback whose session the journal could not record); a service it starts never does."""
+        token = self.token = secrets.token_hex(16)
         gate_r, gate_w = os.pipe()
-        fds = (gate_r,) + ((self.lock_fd,) if hold_lock and self.lock_fd is not None else ())
-        gate = (f'IFS= read -r -u {gate_r} go; exec {gate_r}<&-; [ "$go" = go ] || exit 125;'
-                ' exec bash -eo pipefail -c "$1"')
+        hold = hold_lock and self.lock_fd is not None
+        gate = f'IFS= read -r -u {gate_r} go; exec {gate_r}<&-; [ "$go" = go ] || exit 125;'
+        if hold:   # the leader waits for the command (a signal's trap runs after it) and keeps the lock till then
+            gate += f' trap : TERM INT HUP; bash -eo pipefail -c "$1" {self.lock_fd}<&-; exit $?'
+        else:
+            gate += ' exec bash -eo pipefail -c "$1"'
         try:
             try:
                 self.child = subprocess.Popen(['bash', '-c', gate, 'deploy-step', command],
                                               env=dict(env, **{STEP_ID_ENV: token}), start_new_session=True,
-                                              pass_fds=fds)
+                                              pass_fds=(gate_r, self.lock_fd) if hold else (gate_r,))
             finally:
                 os.close(gate_r)
             child = self.child
+            info = self.procs.info(child.pid)
+            self.step = {'sid': child.pid, 'id': token, 'start': info[3] if info else 0}
             try:
                 if started is not None:
-                    started({'pgid': child.pid, 'id': token, 'boot': boot_id()})
+                    started({'sid': child.pid, 'id': token, 'boot': boot_id(), 'ns': pid_namespace(),
+                             'start': self.step['start']})
             except BaseException:
                 os.close(gate_w)
                 gate_w = None
@@ -403,14 +500,14 @@ class ShellRunner:
         end = None if timeout is None else time.monotonic() + timeout
         while not self._leader_exited(child.pid):
             if end is not None and time.monotonic() >= end:
-                stop_group(child.pid)
+                stop_step(self.procs, self.step)
                 child.wait()
                 self.child = None
                 return False, f'{name} ran over its timeout of {timeout} s and was stopped'
             time.sleep(POLL)
-        left = group_alive(child.pid)
+        left = step_alive(self.procs, self.step)
         if left:
-            stop_group(child.pid)
+            stop_step(self.procs, self.step)
         code = child.wait()
         self.child = None
         if code == 0:
@@ -420,8 +517,8 @@ class ShellRunner:
         else:
             why = f'{name} exited {code}'
         if left:
-            return False, (f'{why or name + " exited 0"} and left processes running in its process group; they were'
-                           ' stopped')
+            return False, (f'{why or name + " exited 0"} and left processes running (in its session, or with its'
+                           f' {STEP_ID_ENV}); they were stopped')
         return code == 0, why
 
 
@@ -460,12 +557,12 @@ class Deployer:
         return env
 
     def _step(self, journal, name, version, previous, reason=''):
-        """Runs the step once the journal (with any pending rollback) records it and its process group."""
+        """Runs the step once the journal (with any pending rollback) records it and its session."""
         journal['run'] = {'version': version, 'step': name, 'since': int(self.now())}
         self.log(f'deploy: {name} {version}' + (f' ({reason})' if reason else ''))
 
-        def started(group):
-            journal['run']['group'] = group
+        def started(record):
+            journal['run']['session'] = record
             self._save(journal)
 
         return self.runner.run(name, self.config['steps'][name], self._env(name, version, previous, reason),
@@ -499,13 +596,13 @@ class Deployer:
         return ok, why
 
     def _settle(self, journal):
-        """What a run that ended without clearing its journal left: its step's process group is stopped if it still
+        """What a run that ended without clearing its journal left: its step's processes are stopped if they still
         runs, then a pending rollback is run first. Returns None when nothing is left, else a result that stops this
         run."""
         left = journal['run']
-        if left is not None and left.get('group') and self.runner.stop_earlier(left['group']):
+        if left is not None and left.get('session') and self.runner.stop_earlier(left['session']):
             self.log(f'deploy: an earlier run\'s {left.get("step")} of {left.get("version")} was still running; its'
-                     ' process group was stopped')
+                     ' processes were stopped')
         if left is not None and left.get('step') == 'tag':
             self.log(f'deploy: an earlier run was stopped while it tagged {left.get("version")}; its smoke test had'
                      ' passed, so it stays live; tag it by hand if the tag is missing')
@@ -593,8 +690,8 @@ class Deployer:
 
     def _journal_failed(self, error, version):
         """A journal write failed. The journal on disk is what the next run acts on, so when it has a rollback
-        pending that has not run since, it runs now (its processes hold the lock, in case its group cannot be
-        recorded either); then one more write is tried. Exit 74."""
+        pending that has not run since, it runs now (its session leader holds the lock, in case its session cannot
+        be recorded either); then one more write is tried. Exit 74."""
         known = copy.deepcopy(self.disk)
         pending = known['pending_rollback']
         head = f'the journal in {self.store.folder} cannot be written ({error})'
@@ -604,8 +701,8 @@ class Deployer:
             self.log(f'deploy: {head}; rolling back {pending["version"]} now')
             known['run'] = {'version': pending['version'], 'step': 'rollback', 'since': int(self.now())}
 
-            def started(group):
-                known['run']['group'] = group
+            def started(record):
+                known['run']['session'] = record
                 try:
                     self.store.save(known)
                 except SaveFailed:
@@ -645,8 +742,8 @@ def write_outputs(res):
 
 
 def take_lock(folder):
-    """The flock that keeps two deploys of one state folder apart; None when another run holds it. A step whose
-    group the journal could not record keeps it (ShellRunner hold_lock)."""
+    """The flock that keeps two deploys of one state folder apart; None when another run holds it. The session
+    leader of a rollback whose session the journal could not record keeps it (ShellRunner hold_lock)."""
     fd = os.open(os.path.join(folder, LOCK), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

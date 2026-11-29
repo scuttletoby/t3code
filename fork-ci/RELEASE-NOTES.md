@@ -21,10 +21,13 @@ rollback; a failed build changes nothing; a failed tag keeps the version. Before
 starts, a journal in `state-dir` marks its rollback pending, so a run that is killed or cancelled half-way is rolled
 back by the next run (or a `mode: recover` step) before anything new starts, and a rollback that fails is tried again
 first and blocks new deploys. No rollback and no step starts while a process of an earlier step may still run: a
-step is over only when its whole process group is gone (SIGTERM, then SIGKILL after 30 s, on a timeout or a signal),
-and the journal records each step's group before its command starts, so the run after a SIGKILLed one (or `recover`)
-stops that group first; a group it cannot confirm as the step's is exit 73 with nothing run. A journal that cannot be
-written still runs the rollback it asks for, then exits 74. A failed redeploy of the live version goes back to the
+step's processes are its session's (also work that GNU `timeout` or `set -m` moves to another process group) and
+every process that carries its `DEPLOY_STEP_ID` (also a `setsid` helper), and a step is over only when none is left
+(SIGTERM, then SIGKILL after 30 s, on a timeout or a signal). The journal records each step's session (leader start
+time, boot, PID namespace) before its command starts, so the run after a SIGKILLed one (or `recover`) stops those
+processes first; processes it cannot confirm as the step's are exit 73 with nothing run, and the README says the way
+out. A journal that cannot be written still runs the rollback it asks for, then exits 74; only that rollback's
+session leader holds the deploy lock, never its command or a service it starts. A failed redeploy of the live version goes back to the
 good one before it. A flock keeps two deploys of one live system apart (exit 75). A config key or step this release
 does not know, and a journal it cannot read, run nothing.
 
