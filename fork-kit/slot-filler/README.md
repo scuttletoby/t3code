@@ -29,6 +29,9 @@ uses):
 - `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
   `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
   was settled by hand.
+- `GET /api/fork/delegate/links` answers `{links: [{environmentId, label, status}]}`: each linked machine as
+  `t3_environment_links` lists it (`reachable`, `unreachable` or `expired`). The filler asks it once per run when
+  a machine has an `environmentId` (see [Offline machines](#offline-machines)).
 
 Both need a session token with the scopes `orchestration:read` and `orchestration:operate` (`POST`), or
 `orchestration:read` (`GET`). Issue one with the running server's binary:
@@ -102,6 +105,17 @@ account, usage and capacity rules apply, with the same request ids, markers and 
 the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
 like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the
 backlog.
+
+## Offline machines
+
+A run skips a machine, asking nothing there, when it is parked by hand (`"offline": true` in its entry), when T3
+lists its link as `unreachable` or `expired`, or when an in-flight start still names a machine that is gone from
+`machines`. Its in-flight starts stay put and are never started on another machine meanwhile; when it is back, the
+first run asks there again with the same request id, which finds a start that happened. The log has one line when
+a machine goes offline (`<machine> offline: <why>; ...`) and one when it comes back (`<machine> back online`),
+kept in `stateDir/offline.json`. An offline machine counts no free slots: it is left out of the idle alarm, and
+`slot-filler status` prints it as offline. A T3 without the links route is logged once ("link status unknown"),
+and every machine is then asked as before.
 
 ## Idle alarm
 
@@ -185,6 +199,8 @@ checkout:
 ```
 
 - A machine without `environmentId` is the server's own machine.
+- `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
+  [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projectId`: the project the child runs in, sent as `target.projectId`. A linked machine needs it; without it,
   T3 refuses the start ("Pass target.projectId").
 - `worktreeIsolation` (default: false when the machine has an `environmentId`, else true): whether T3 can give a
@@ -220,7 +236,11 @@ checkout:
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not
   know) may hide a start there. The marker then stays on that machine, it counts as a slot there, and the item is
   asked again only there (same request id, after its backoff) until that machine answers with a task or a clear
-  refusal. Only then is another machine tried.
+  refusal. Only then is another machine tried. An `orchestration_error` whose message is the tool's own refusal
+  as JSON (servers before the fix for an idle parent sent `parent_not_active` this way) counts as that inner code.
+  The log names the case: `parent idle` (the orchestrator thread had no run to start it under; the machine was not
+  asked) or `machine unreachable` (the linked machine did not answer). A machine T3 already lists as offline is
+  not asked at all ([Offline machines](#offline-machines)).
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
