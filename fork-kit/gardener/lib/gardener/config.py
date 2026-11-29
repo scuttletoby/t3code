@@ -4,7 +4,7 @@
     "stateDir": "~/.local/state/gardener",
     "gh": "gh",
     "projects": [{
-      "name": "example", "repo": "OWNER/REPO", "reportRepo": "OWNER/REPO", "root": "/srv/example/repo",
+      "name": "example", "repo": "OWNER/REPO", "reportRepo": "OWNER/REPO", "root": "/srv/example/repo", "pull": true,
       "schedule": "04:00", "quietHours": "02:00-07:00", "timeZone": "Europe/London",
       "model": {"endpoint": "http://127.0.0.1:8080/v1", "model": "example-model"},
       "checks": [{"name": "context-budget", "options": {...}},
@@ -145,12 +145,15 @@ def project(obj, where):
         'repo': (str, '', _repo),
         'reportRepo': (str, '', _repo),
         'root': (str, '', _path_or_empty),
+        'pull': (bool, False, None),
         'schedule': (str, '', _time_or_empty),
         'quietHours': (str, '', _quiet),
         'timeZone': (str, '', _zone),
         'model': (dict, None, None),
         'checks': (list, REQ, None),
     }, where)
+    if p['pull'] and not p['root']:
+        raise MachineFileError(f'{where}.pull: needs "root" (the git checkout to bring up to date)')
     p['model'] = model(p['model'], f'{where}.model') if p['model'] is not None else None
     p['checks'] = [check(c, f'{where}.checks[{i}]') for i, c in enumerate(p['checks'])]
     ids = [c['id'] for c in p['checks']]
