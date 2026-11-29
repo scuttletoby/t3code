@@ -1,5 +1,6 @@
 import { ServerSettings } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { useSyncExternalStore } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -15,9 +16,24 @@ const state = vi.hoisted(() => ({
   os: "linux" as string,
   linked: new Map<string, string>(),
   update: vi.fn((_patch: unknown, _options?: UpdateOptions) => {}),
+  version: 0,
+  listeners: new Set<() => void>(),
 }));
 
+/** A route change: the scope's machines change and every component using it renders again. */
+function routeTo(environmentIds: Array<string>) {
+  state.environmentIds = environmentIds;
+  state.version += 1;
+  for (const listener of state.listeners) listener();
+}
+
+const subscribe = (listener: () => void) => {
+  state.listeners.add(listener);
+  return () => state.listeners.delete(listener);
+};
+
 function scope() {
+  useSyncExternalStore(subscribe, () => state.version);
   const environments = state.environmentIds.map((environmentId) => ({
     environmentId,
     label: environmentId,
@@ -178,8 +194,7 @@ describe("PlacementSettings", () => {
 
     // Typed in env-a, still focused; the route moves to env-b (same empty labels), no blur.
     await userEvent.type(screen.getByRole("textbox", { name: "Placement labels" }), "gpu");
-    state.environmentIds = ["env-b"];
-    await screen.rerender(<PlacementSettings isProjectScope={false} />);
+    routeTo(["env-b"]);
     await expect.element(screen.getByRole("textbox", { name: "Placement labels" })).toHaveValue("");
     await userEvent.click(screen.getByRole("textbox", { name: "Placement labels" }));
     await userEvent.tab();

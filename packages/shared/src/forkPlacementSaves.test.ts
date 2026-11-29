@@ -106,9 +106,9 @@ describe("saving placement from two windows", () => {
       "placement.weights would hold 257 entries, more than the 256 allowed",
     );
     // A change of a stored machine's weight still saves.
-    expect(save(full, { placement: { weights: { m0: "prefer" } } }).placement.weights.m0).toBe(
-      "prefer",
-    );
+    expect(
+      save(full, { placement: { weights: { m0: "prefer" } } }).placement.weights,
+    ).toMatchObject({ m0: "prefer" });
   });
 });
 

@@ -162,7 +162,7 @@ describe("placement panel: weights", () => {
     const stored = decode({ placement: { weights: { m1: "prefer" } } });
     // This window still shows no weights when it sets m2.
     const saved = applyServerSettingsPatch(stored, {
-      placement: placementWeightPatch("m2", "less"),
+      placement: { weights: placementWeightPatch("m2", "less") },
     });
     expect(saved.placement.weights).toEqual({ m1: "prefer", m2: "less" });
   });
