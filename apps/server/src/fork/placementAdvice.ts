@@ -1,7 +1,8 @@
 /**
  * Fork (placement P6, `advise`): where a `delegate_task` worktree child would run, as text for the
- * reply; it places nothing. The seat is not given `isolation` (P7 passes it). `packages/shared` has
- * no `./forkPlacement` export, so the engine is imported by relative path.
+ * reply; it places nothing. Only a worktree child gets it: the seat is given `isolation` (P7), and
+ * a shared child stays in this checkout. `packages/shared` has no `./forkPlacement` export, so the
+ * engine is imported by relative path.
  */
 import {
   type EnvironmentId,
@@ -73,8 +74,6 @@ export const NOTE_LINKS_OFF =
   "Linked environments is off here, so no linked machine was asked; only this machine was checked.";
 export const NOTE_LINKS_MISSING =
   "This server has no link services, so no linked machine was asked; only this machine was checked.";
-export const NOTE_SHARED_STAYS =
-  "A shared child (no isolation) stays here: it works in this checkout.";
 export const NOTE_ENFORCE_NOT_BUILT = "placement.mode is enforce, which is not built yet:";
 
 /** `t3_environment_read` there; its answer is decoded by `factsFromAnswer`, not by this schema. */
@@ -152,7 +151,7 @@ export const adviceText = (
       result.verdicts.length > 0
         ? `No machine fits. ${verdictsText(names, result.verdicts, slow)}`
         : result.reason;
-    return `${NOTE_PREFIX} ${mode}no machine fits a worktree child, so placing would refuse it. ${reason}${scope} ${NOTE_SHARED_STAYS}`;
+    return `${NOTE_PREFIX} ${mode}no machine fits a worktree child, so placing would refuse it. ${reason}${scope}`;
   }
   const best = result.verdicts.find((verdict) => verdict.environmentId === result.environmentId);
   const where = best?.here === true ? "here" : `on ${nameOf(names, result.environmentId)}`;
@@ -169,7 +168,7 @@ export const adviceText = (
   const why = result.why.startsWith(`${result.environmentId} `)
     ? `${nameOf(names, result.environmentId)}${result.why.slice(result.environmentId.length)}`
     : result.why;
-  return `${NOTE_PREFIX} ${mode}a worktree child would run ${where}. ${why}${order}${leftOut}${scope} ${NOTE_SHARED_STAYS}`;
+  return `${NOTE_PREFIX} ${mode}a worktree child would run ${where}. ${why}${order}${leftOut}${scope}`;
 };
 
 /**

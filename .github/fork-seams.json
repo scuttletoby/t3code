@@ -218,15 +218,10 @@
         "import * as RemoteMcpProfile from \"../fork/remoteMcpProfile.ts\"; // Fork: MCP profile carry",
         "const carryMcpProfile = yield* RemoteMcpProfile.makeCarry(links); // Fork: MCP profile carry",
         "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId, input); // Fork: before the launch",
-        "...carried, // Fork: the parent's MCP profile"
-      ],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
-          "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
-        ]
-      }
+        "...carried, // Fork: the parent's MCP profile",
+        "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
+        "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
+      ]
     },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
       "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
@@ -375,22 +370,17 @@
       ]
     },
     "apps/server/src/mcp/toolkits/project/handlers.ts": {
-      "why": "t3_thread_launch from a thread whose MCP profile is narrower than \"all\" is refused when the new thread would get more than the launcher's profile (fork/launchMcpProfile.ts, #681); a launch that starts a run takes a slot from the agent slot gate, or is refused slots_full (fork/agentSlotRoutes.ts, #706); a delegated task a linked machine sends first passes this machine's usage pacing gate, and the launch runs with the model selection it gives back, its effort lowered by usagePacingLowerEffort (fork/linkedLaunchPacing.ts, #1081). An agent's t3_thread_launch (from a calling thread) is checked against the model policy once its model is known, before the slot gate: refused in enforce when the launch names no model, a model in no row, or an effort off its row (fork/modelPolicyCheck.ts, #731). Placement P7 (#883): a delegated task a linked machine sends with a worktree at a full commit id this checkout does not have fetches that commit from this checkout's own remote first (fork/placedWorktree.ts), so upstream's base check finds it; a failed fetch leaves that check to refuse it.",
+      "why": "t3_thread_launch from a thread whose MCP profile is narrower than \"all\" is refused when the new thread would get more than the launcher's profile (fork/launchMcpProfile.ts, #681); a launch that starts a run takes a slot from the agent slot gate, or is refused slots_full (fork/agentSlotRoutes.ts, #706); a delegated task a linked machine sends first passes this machine's usage pacing gate, and the launch runs with the model selection it gives back, its effort lowered by usagePacingLowerEffort (fork/linkedLaunchPacing.ts, #1081). An agent's t3_thread_launch (from a calling thread) is checked against the model policy once its model is known, before the slot gate: refused in enforce when the launch names no model, a model in no row, or an effort off its row (fork/modelPolicyCheck.ts, #731). Placement P7 (#883): a delegated task a linked machine sends (a call from its peer link, read from the call's McpInvocationContext; never the input's delegatedFrom alone), while placement is on here, with a worktree at a full commit id this checkout does not have fetches that commit from this checkout's own primary remote first (fork/placedWorktree.ts, in a quarantine: no tmp_pack left, no FETCH_HEAD written), so upstream's base check finds it; an unborn checkout, or a fetch that fails or takes over 60 seconds, refuses the launch naming the commit and the remote, with no thread made.",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkLaunchMcpProfile(caller, { threadId, projectId }); // Fork: MCP profile launch",
         "import { launchGate } from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots, linked pacing",
         "...(yield* launchGate(caller, threadId, modelSelection, replaying, input, attachments)), // Fork: agent slots, linked pacing",
         "import * as ModelPolicyCheck from \"../../../fork/modelPolicyCheck.ts\"; // Fork: model policy",
-        "yield* ModelPolicyCheck.checkLaunch(caller, modelSelection, input, replaying); // Fork: model policy"
-      ],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "import * as PlacedWorktree from \"../../../fork/placedWorktree.ts\"; // Fork: placement P7",
-          "yield* PlacedWorktree.fetchPinnedBase({ projectId, strategy, input, replaying }); // Fork: placement P7"
-        ]
-      }
+        "yield* ModelPolicyCheck.checkLaunch(caller, modelSelection, input, replaying); // Fork: model policy",
+        "import * as PlacedWorktree from \"../../../fork/placedWorktree.ts\"; // Fork: placement P7",
+        "yield* PlacedWorktree.fetchPinnedBase({ projectId, strategy, input, replaying }); // Fork: placement P7"
+      ]
     },
     "apps/server/src/scheduledTasks/ScheduledTaskService.ts": {
       "why": "A scheduled run (on its schedule, run now, webhook) takes a slot from the agent slot gate delegate_task uses; refused, a run on its schedule stays due and is tried again at the next poll, run now fails, a webhook delivery waits for a slot (a direct one is stored for the stored-delivery worker on its first refusal, so a restart keeps it; one whose task is saved while it waits is not started on its old copy, and the stored-delivery worker keeps its row and runs it again on the task as saved, #719); a run that fails before its dispatch ends frees its slot (fork/agentSlotRoutes.ts, #706). A save records the MCP profile of the thread that made it, and refuses a narrower thread's change that would let the task's runs get more than its own profile; a run that starts a new thread is refused when that thread would get more than the recorded profile (fork/scheduledTaskMcpProfile.ts, #699). The stored-delivery worker names its own delivery to keepStored, and a delivery it removes before its run (payload not prepared, prompt too long) leaves its place in line at once rather than at the sweep (fork/agentSlotRoutes.ts, #941). A run refused by the model policy backstop records the refusal's text, not the launch error that wraps it (fork/modelPolicyBackstop.ts, #876 M4).",
@@ -631,18 +621,13 @@
         "\"slots_full\",",
         "import * as ForkOrchestratorMcp from \"./forkOrchestratorMcp.ts\"; // Fork: its result fields",
         "...ForkOrchestratorMcp.ForkDelegateTaskResultFields,",
-        "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile"
-      ],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "// Fork: a worktree child for a linked machine whose parent commit is not on its remote.",
-          "\"parent_not_pushed\","
-        ]
-      }
+        "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile",
+        "// Fork: a worktree child for a linked machine whose parent commit is not on its remote.",
+        "\"parent_not_pushed\","
+      ]
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
-      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its remote (else parent_not_pushed), and the child there gets a worktree at that commit.",
+      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its primary remote (else parent_not_pushed), and the child there gets a worktree at that commit; a retry with the same clientRequestId gets the first call's commit, unchecked (recorded per key in the state folder).",
       "added": [
         "import * as DelegateChecks from \"../fork/delegateChecks.ts\";",
         "// Fork: the fork's delegation checks (pacing, slots, a child's own options) at their seats.",
@@ -680,15 +665,10 @@
         "target: resolvedTarget,",
         "});",
         "DelegateChecks.promptEndsWait(result) || // Fork: a secret request ends a wait",
-        "request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded"
-      ],
-      "announced": {
-        "since": "2026-11-28",
-        "added": [
-          "isolation: input.isolation, // Fork: placement advises only a worktree child",
-          "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child"
-        ]
-      }
+        "request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded",
+        "isolation: input.isolation, // Fork: placement advises only a worktree child",
+        "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child"
+      ]
     },
     "apps/server/src/peer/PeerLinks.ts": {
       "why": "#959: a link the peer turned away ends here as an expired one (fork/peerLinkRevoke.ts makeLinkRevokes). recordRevoked moves expires_at to now, only for the linked_at the refused call resolved, so a link made again since keeps its end. A renewal that answers a call made before the refusal (recordExpiry) skips the ended link's linked_at, so it cannot bring that link back; a link made again renews as before. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
