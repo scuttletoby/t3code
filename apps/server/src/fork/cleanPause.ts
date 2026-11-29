@@ -1,12 +1,12 @@
 /**
- * Fork: the account order's clean pause. A tool call of a thread on a spent account is held before
- * it starts (`follow`: only when the plan moves the thread; `pause`: until its account has room;
- * `pin`: never). Pure: the caller asks before a call starts, keeps the hold, stops and resumes.
+ * Fork: the account order's clean pause. A spent thread's tool call is held before it starts
+ * (`follow`: only when the plan moves the thread; `pause`: until its account has room; `pin`:
+ * never). A held turn holds its later calls, even if the rule becomes `pin` mid-turn. Pure.
  */
 import type { ProviderInstanceId, ThreadId, TurnId } from "@t3tools/contracts";
 
 import { type AccountState, describeSpent } from "../usage/accountOrder.ts";
-import type { HandoffAccountPlan } from "./handoff/handoffAccount.ts";
+import { type HandoffAccountInput, handoffAccountPlan } from "./handoff/handoffAccount.ts";
 
 /** The owner's per-thread rule for the account order (`accountThreadRules`); none: `follow`. */
 export type CleanPauseRule = "follow" | "pin" | "pause";
@@ -44,16 +44,21 @@ export interface CleanPauseInput {
   /** The account the thread's session runs on now. */
   readonly instanceId: ProviderInstanceId;
   readonly rule: CleanPauseRule | undefined;
-  /** That account's state (`accountStateOf`). */
-  readonly state: AccountState;
-  /** The thread's account plan (`handoffAccountPlan`); null when no order applies. */
-  readonly plan: HandoffAccountPlan | null;
+  /**
+   * One usage snapshot of the accounts, as the handoff's account plan reads it. The thread's
+   * state and its plan are both read from it, for `instanceId`, so a hold never rests on a plan
+   * built from another reading or for another account.
+   */
+  readonly accounts: CleanPauseAccounts;
   /** The call about to start. */
   readonly tool: CleanPauseToolCall;
   /** The thread's kept hold, if any (of this turn or an earlier one). */
   readonly hold: CleanPauseHold | undefined;
   readonly now: string;
 }
+
+/** `handoffAccountPlan`'s input less the thread's account, which is the ask's `instanceId`. */
+export type CleanPauseAccounts = Omit<HandoffAccountInput, "threadInstanceId">;
 
 export type CleanPauseDecision =
   | { readonly kind: "run" }
@@ -91,7 +96,10 @@ function refusalOf(hold: CleanPauseHold): string {
   return `T3 held this tool call before it started (clean pause): ${hold.reason}. It did not run. ${next}`;
 }
 
-/** Whether `tool` runs now, or is held before it starts. */
+/**
+ * Whether `tool` runs now, or is held before it starts. A turn already held stays held for every
+ * later call, even when the account reads open again or the rule became `pin` since.
+ */
 export function cleanPauseDecision(input: CleanPauseInput): CleanPauseDecision {
   const kept = input.hold;
   if (kept !== undefined && kept.threadId === input.threadId && kept.turnId === input.turnId) {
@@ -102,9 +110,10 @@ export function cleanPauseDecision(input: CleanPauseInput): CleanPauseDecision {
     return { kind: "hold", hold, write: !known, refusal: refusalOf(hold) };
   }
   if (input.rule === "pin") return RUN;
+  const state = input.accounts.stateOf(input.instanceId);
   // Only a spent reading holds: a call is never stopped on a missing or stale one.
-  if (input.state.kind !== "spent") return RUN;
-  const spent = `${input.instanceId} is at its limit (${describeSpent(input.state.windows)})`;
+  if (state.kind !== "spent") return RUN;
+  const spent = `${input.instanceId} is at its limit (${describeSpent(state.windows)})`;
   const base = {
     id: cleanPauseHoldId(input.threadId, input.turnId),
     threadId: input.threadId,
@@ -120,13 +129,13 @@ export function cleanPauseDecision(input: CleanPauseInput): CleanPauseDecision {
       ...base,
       next: "wait",
       to: null,
-      until: latestReset(input.state),
+      until: latestReset(state),
       reason: `${spent} and the thread's rule is pause (accountThreadRules)`,
     };
   } else {
     // `follow`: hold only when the plan moves the thread now. With nowhere to go, holding gains
     // nothing; the turn runs on and a limit failure is handled as before.
-    const plan = input.plan;
+    const plan = handoffAccountPlan({ ...input.accounts, threadInstanceId: input.instanceId });
     if (plan === null || !plan.due) return RUN;
     const to = plan.selection.instanceId;
     if (to === input.instanceId) return RUN;
@@ -164,15 +173,36 @@ export function cleanPauseResumeDue(
   }
 }
 
-/** The first line of the turn that resumes a held thread, on `runsOn`. */
-export function cleanPauseResumeMessage(hold: CleanPauseHold, runsOn: ProviderInstanceId): string {
+/** Where a held thread resumes: the account its new turn runs on, and that account's state then. */
+export interface CleanPauseResume {
+  readonly runsOn: ProviderInstanceId;
+  readonly state: AccountState;
+}
+
+/** The last sentence: where the thread runs now, from what was planned and what T3 reads. */
+function resumedWhere(hold: CleanPauseHold, { runsOn, state }: CleanPauseResume): string {
+  if (runsOn !== hold.instanceId) return `The thread now runs on ${runsOn}.`;
+  const lead =
+    hold.next === "move"
+      ? `The move to ${hold.to} did not happen, so the thread runs on ${runsOn} again`
+      : hold.until !== null && state.kind === "unknown"
+        ? `The thread waited past ${runsOn}'s reset at ${hold.until}, and runs on ${runsOn} again`
+        : `The thread waited, and runs on ${runsOn} again`;
+  switch (state.kind) {
+    case "open":
+      return `${lead} now that it has room.`;
+    case "unknown":
+      return `${lead}; T3 has no current reading of its usage.`;
+    case "spent":
+      return `${lead}, though it still reads at its limit (${describeSpent(state.windows)}).`;
+  }
+}
+
+/** The first line of the turn that resumes a held thread. */
+export function cleanPauseResumeMessage(hold: CleanPauseHold, resume: CleanPauseResume): string {
   const later =
     hold.alsoHeld.length === 0
       ? ""
       : ` Nor did the ${hold.alsoHeld.length === 1 ? "call" : `${hold.alsoHeld.length} calls`} after it in that turn (${hold.alsoHeld.map((call) => call.name).join(", ")}).`;
-  const where =
-    runsOn === hold.instanceId
-      ? `The thread waited, and runs on ${runsOn} again now that it has room.`
-      : `The thread now runs on ${runsOn}.`;
-  return `Paused before tool ${hold.tool.name}; it did not run.${later} Why: ${hold.reason}. ${where} Check where the work stands and run the call again if it is still needed.`;
+  return `Paused before tool ${hold.tool.name}; it did not run.${later} Why: ${hold.reason}. ${resumedWhere(hold, resume)} Check where the work stands and run the call again if it is still needed.`;
 }
