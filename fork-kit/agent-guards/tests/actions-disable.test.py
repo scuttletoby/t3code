@@ -4621,5 +4621,84 @@ class Pr1261Round3Test(Case):
         self.assertIsNone(self.decide('x=ls; "$x" workflow disable 1'))
         self.assertIsNotNone(self.decide('x=ls; x[0]=gh; "$x" workflow disable 1'))
 
+
+class Pr1261Round4Test(Case):
+    """Fix round 4 on #1261 (#1131): bash reads NAME[ .. ]=v and NAME[ .. ]+=v as ONE assignment word when it stands
+    before the command word, the brackets matched across blanks, tabs, line breaks and quotes: `x=ls; x[ 0 ]=pr;
+    echo "$x"` prints pr. The guard split it at the blanks into a command `x[` with two arguments, so x kept only
+    `ls`. Every BLANK_SETS form passed on fb86b4a34: red there."""
+    BLANK_SETS = ['x[ 0 ]={v}', 'x[ 0 ]+={v}', 'x[0 ]={v}', 'x[\t0]={v}', 'x[ 0\t]={v}', 'x[\n0]={v}',
+                  'x[ "0" ]={v}', "x[ '0' ]={v}", 'x[ $(echo 0) ]={v}', 'x[ a[0] ]={v}', 'x[ 0 ]=$(printf {v})',
+                  'k=0; x[ $k ]={v}', 'y=1 x[ 0 ]={v}', '2>/dev/null x[ 0 ]={v}', 'x[ 0 ]={v} >/dev/null',
+                  'if x[ 0 ]={v}; then :; fi', 'true && x[ 0 ]={v}', '{{ x[ 0 ]={v}; }}', '! x[ 0 ]={v}',
+                  'for i in 1; do x[ 0 ]={v}; done', 'case a in a) x[ 0 ]={v};; esac', '( x[ 0 ]={v}; )']
+    # bash 5.2 splits these at the blanks (`declare: x[: not a valid identifier`); read as an element all the same,
+    # the safe side: the name reads as unknown, never as its earlier value
+    SETTER_SETS = ['declare x[ 0 ]={v}', 'local x[ 0 ]={v}', 'export x[ 0 ]={v}', 'typeset x[ 0 ]={v}',
+                   'readonly x[ 0 ]={v}', 'declare -a x[ 0 ]={v}']
+    # the builtins that name an element in one word (quoted); these already read the name as unknown: pinned
+    NAMED_SETS = [': ${{x[ 0 ]={v}}}', ': "${{x[ 0 ]:={v}}}"', ': "${{x[ a[0] ]:={v}}}"', "read 'x[ 0 ]' <<< {v}",
+                  "read -r 'x[ a[0] ]' <<< {v}", "printf -v 'x[ 0 ]' %s {v}", "unset 'x[ 0 ]'"]
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_the_probe_forms_are_refused(self):
+        self.check(['x=ls; x[ 0 ]=pr; gh "$x" view 1', 'x=ls; x[ 0 ]=$(printf pr); gh "$x" view 1',
+                    'x=ls; x[ 0 ]+=pr; gh "$x" view 1', 'x=ls; x[0 ]=pr; gh "$x" view 1',
+                    'x=ls; x[\t0]=pr; gh "$x" view 1'], True)
+
+    def test_a_blank_subscript_gives_the_name_a_made_value(self):
+        cmds = []
+        for form in self.BLANK_SETS + self.SETTER_SETS + self.NAMED_SETS:
+            set_pr, set_gh = form.format(v='pr'), form.format(v='gh')
+            cmds += [f'x=ls; {set_pr}; gh "$x" view 1', f'x=ls; {set_pr}; gh $x view 1',
+                     f'x=pr; {form.format(v="workflow")}; gh "$x" disable 1',
+                     f'x=ls; {set_gh}; "$x" workflow disable 1',
+                     f'f() {{ {set_pr}; }}; x=ls; f; gh "$x" view 1']
+        self.check(cmds, True)
+
+    def test_in_a_script_from_an_earlier_call_and_a_function_body(self):
+        for k, form in enumerate(self.BLANK_SETS + self.SETTER_SETS + self.NAMED_SETS):
+            self.write(f'e{k}.sh', f'#!/bin/bash\nx=ls\n{form.format(v="pr")}\ngh "$x" view 1\n')
+            self.write(f'f{k}.sh', f'#!/bin/bash\nf() {{\n  x=ls\n  {form.format(v="pr")}\n  gh "$x" view 1\n}}\nf\n')
+            self.check([f'bash e{k}.sh', f'bash f{k}.sh'], True)
+
+    def test_the_word_ends_where_bash_ends_it(self):
+        # the joined word stops at its closing bracket's word end: the command after it is still read, and a
+        # `;` or `&&` inside the brackets is the subscript's, not a new command (bash runs no gh there)
+        self.check(['x[ 0 ]=1 gh workflow disable 1', 'x[ 0 ]=1; gh workflow disable 1',
+                    'x[ 0 ]+=1 gh workflow disable 1', 'x[ a[0] ]=1 gh workflow disable 1',
+                    'x[ 0 ]=1 y[ 1 ]=2 gh workflow disable 1', 'x[ 0 ] =1; gh workflow disable 1'], True)
+        self.check(["x[ ';gh pr close 1;' ]=1; gh pr list", 'x[ 1 ]=1 && gh pr list',
+                    'ids[ 1 ]=12; gh pr view "${ids[ 1 ]}"',
+                    'x[ 0 ]=12; gh pr view 1', 'echo x[ 0 ]=pr; gh pr view 1', 'gh pr view 1 --jq ".x[ 0 ]"'], False)
+        # after the command word bash splits as before: `x[` is an argument, not the start of an assignment
+        self.check(['x=ls; echo x[ 0 ]=pr; gh "$x" view 1', 'x=ls; command x[ 0 ]=pr; gh "$x" view 1'], False)
+
+    def test_each_form_answers_as_its_blank_free_form(self):
+        # the blanks change nothing but the word: `x[ 0 ]=v` gets the answer `x[0]=v` gets, for each tail
+        tails = ['gh "$x" view 1', '"$x" pr view 1', '"$x" workflow disable 1', 'gh pr view "$x"', 'gh pr list']
+        for v in ('pr', 'gh', '12', '$(printf gh)'):
+            for tail in tails:
+                for blank, tight in (('x[ 0 ]', 'x[0]'), ('x[0 ]', 'x[0]'), ('x[ "0" ]', 'x["0"]')):
+                    for op in ('=', '+='):
+                        a, b = f'x=ls; {blank}{op}{v}; {tail}', f'x=ls; {tight}{op}{v}; {tail}'
+                        with self.subTest(a=a):
+                            self.assertEqual(self.decide(a) is None, self.decide(b) is None, (a, b))
+
+    def test_no_state_between_calls(self):
+        # the guard keeps no state: a later call with a plain x=ls reads x as ls again
+        self.assertIsNotNone(self.decide('x=ls; x[ 0 ]=pr; gh "$x" view 1'))
+        self.assertIsNone(self.decide('x=ls; gh "$x" view 1'))
+        self.assertIsNotNone(self.decide('x=ls; x[ 0 ]=pr; gh "$x" view 1'))
+
+
 if __name__ == '__main__':
     unittest.main()

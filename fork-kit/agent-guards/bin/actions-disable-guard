@@ -392,6 +392,7 @@ class Lex:
         self.cur, self.word, self.redir, self.pending, self.depth = self.new(), None, None, [], 0
         self.at, self.test, self.arrays = 0, False, set()   # test: inside [[ .. ]]; arrays: subs that are NAME=( .. )
         self.groups = []   # the ( .. ) and { ..; } groups around the current command, by id
+        self.subscript = 0   # NAME[ .. ]= before the command word: blanks and operators before here are the word's
         if run:
             self.run()
 
@@ -485,6 +486,12 @@ class Lex:
         t, n, i = self.t, self.n, 0
         while i < n:
             self.at = i
+            if self.word is None and i >= self.subscript:
+                self.subscript = self.element_end(i)
+            if i < self.subscript and t[i] in ' \t\n;&|<>()#':   # x[ 0 ]=v: one word, as bash reads it
+                self.lit(t[i])
+                i += 1
+                continue
             m = ORD.match(t, i)
             if m:
                 self.lit(m.group())
@@ -585,6 +592,62 @@ class Lex:
                 i += 1
         self.end_cmd()
 
+    def assigns_here(self):
+        """Whether a word here may be an assignment, as bash's parser decides it (assignment_acceptable): before the
+        command word, after reserved words, assignments and redirections only; also after declare, local, export,
+        typeset or readonly, which bash 5.2 splits at the blanks: read as one element word all the same, so the
+        name reads as unknown (the safe side), never as its earlier value."""
+        if self.redir is not None or self.test:
+            return False
+        for w in self.cur['words']:
+            x = word_text(w)
+            if x in SETTERS and not w[0][2]:
+                return True
+            if not (x in RESERVED and x != 'for' and not w[0][2]) and not split_assign(w) and not indexed_name(w):
+                return False
+        return True
+
+    def element_end(self, i):
+        """Where the word NAME[ .. ] that starts at i ends its subscript (the index after the `]`), when a shell
+        reads it as one word there: bash matches the brackets across blanks, line breaks, quotes, $(..), ${..} and
+        `..` (parse_matched_pair), so `x[ 0 ]=v` sets x. Else 0. An unclosed bracket is no such word (bash stops
+        with a syntax error there)."""
+        m = NAME.match(self.t, i)
+        if not m or self.t[m.end():m.end() + 1] != '[' or not self.assigns_here():
+            return 0
+        t, n, depth, j = self.t, self.n, 0, m.end()
+        while j < n:
+            c = t[j]
+            if c == '\\':
+                j += 2
+            elif c == "'":
+                k = t.find("'", j + 1)
+                j = n if k < 0 else k + 1
+            elif c == '"':
+                j += 1
+                while j < n and t[j] != '"':
+                    j += 2 if t[j] == '\\' else 1
+                j += 1
+            elif c == '$' and t[j + 1:j + 2] in ('(', '{'):
+                j = self.close(j + 1, t[j + 1], ')' if t[j + 1] == '(' else '}') + 1
+            elif c == '$' and t[j + 1:j + 2] == "'":   # $'..': a backslash escapes its quote
+                j += 2
+                while j < n and t[j] != "'":
+                    j += 2 if t[j] == '\\' else 1
+                j += 1
+            elif c == '`':
+                j += 1
+                while j < n and t[j] != '`':
+                    j += 2 if t[j] == '\\' else 1
+                j += 1
+            else:
+                depth += c == '['
+                depth -= c == ']'
+                if depth == 0:
+                    return j + 1
+                j += 1
+        return 0
+
     def dquote(self, i):
         t, n = self.t, self.n
         self.lit('', True)
@@ -632,7 +695,8 @@ class Lex:
                 self.piece('H' if q and body[0] == '*' else 'M', '$' + body, q)
             else:   # ${X:-y}, ${X/a/b}, ${#X}, ${!X}: unknown text; ${X:=y} also sets X
                 m = NAME.match(body)
-                if m and re.match(r'(?:\[[^\]]*\])?:?=', body[m.end():]):   # also ${a[0]:=y}
+                k = m and (Lex(body, run=False).element_end(0) or m.end())   # also ${a[0]:=y}, ${a[ b[0] ]=y}
+                if m and re.match(r':?=', body[k:]):
                     self.taint.add(m.group())
                 self.subs += Lex(body).subs
                 self.piece('H', '', q)
