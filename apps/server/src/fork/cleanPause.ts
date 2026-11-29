@@ -66,7 +66,7 @@ export type CleanPauseDecision =
       readonly refusal: string;
     };
 
-export const cleanPauseHoldId = (threadId: ThreadId, turnId: TurnId) =>
+const cleanPauseHoldId = (threadId: ThreadId, turnId: TurnId) =>
   `clean-pause:${threadId}:${turnId}`;
 
 const RUN: CleanPauseDecision = { kind: "run" };
