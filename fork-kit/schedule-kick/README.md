@@ -229,6 +229,11 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
 - **Warnings.** A stale or case-only `off` name, and the held workflows, are in the status's `warnings` (`ok` stays
   true). `schedule-kick status --keep-on` prints them, and so does `schedule-kick check` (from the last pass's
   status file; check itself makes no call).
+- **The daily report.** The [gardener](../gardener/README.md#checks)'s `workflows-off` check with `keepOnStatus`
+  reads this status file once a day: a keeper that stopped (an old, future-dated or missing status), a pass that
+  failed as a whole (with its error), each entry's errors, pauses
+  and warnings, a repository with no entry, and the workflows off on purpose (with their reason) all go to the
+  project's report issue.
 - **State.** Runs again: the held list and the `told` marks are in `keep-on.json`, so nothing is announced twice.
   Stops half-way: the `pending` mark was written before the enable, so the next pass tells the owner. A held
   list that was not written yet means the next pass is a first pass again and only reports. Old, broken or missing
