@@ -107,7 +107,7 @@ fork-ci/actions/nightly-lock/nightly_lock.test.py ~16s unittest
 fork-ci/actions/owner-questions/owner_questions.test.py unittest
 fork-ci/actions/pinned/pinned.test.py unittest
 fork-ci/actions/pr-queue/lens.test.py unittest
-fork-ci/actions/pr-queue/pr_queue.test.py ~42s unittest
+fork-ci/actions/pr-queue/pr_queue.test.py ~89s unittest
 fork-ci/actions/pr-queue/pr_queue_laws.test.py ~23s unittest
 fork-ci/actions/pr-queue/review_config.test.py unittest
 fork-ci/actions/pr-queue/review_glob.test.py unittest
