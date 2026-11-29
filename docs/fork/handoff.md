@@ -62,7 +62,10 @@ default), a handoff runs as before.
 - When the thread's own account is at its limit and the new session would start on another one
   with room, the end of a turn hands off now, below the size backstop too (the reason `account`).
   The old session writes its handoff on its own account first, as for every handoff; that write
-  turn is short.
+  turn is short. The send reads the order again: when no account in it has room by then (its
+  usage went stale or spent during the write turn), or the thread's own account has room again,
+  nothing is sent unless the thread reached the size backstop meanwhile. The old session carries
+  on and a later turn end decides again; a fresh session on the spent account is not started.
 - An account whose usage is not current (stale, its reset passed, never read) is never moved to,
   and a thread whose own usage is not current is not handed off for its account.
 - With no account in the order able to take it, a size or idle handoff starts where it would have,
@@ -300,10 +303,11 @@ The new session's first message has these parts:
        with T3's own reason, which tells it from a person's Stop) and waits up to a minute more
        for it to end; or its reply has no marker on the first line, is over 32 KB in UTF-8, is
        empty, or is only the marker.
-     - **Bounded.** At the size backstop, when the last write turn or handoff of the thread is a
-       write turn T3 had to stop, the next handoff skips the write turn and sends parts 1, 3 and
-       4 at once, so a slow provider cannot keep a thread growing behind write turn after write
-       turn. At the idle trigger a write turn runs again.
+     - **Bounded.** At the size backstop and for the account (the reason `account`), when the
+       last write turn or handoff of the thread is a write turn T3 had to stop, the next handoff
+       skips the write turn and sends parts 1, 3 and 4 at once, so a slow provider cannot keep a
+       thread growing behind write turn after write turn, nor spend more of a spent account. At
+       the idle trigger and at a person's press a write turn runs again.
      - **Not lost.** The write turn's handoff is sent by whichever loop finds it as the thread's
        latest run: a late update of the source run (a child settling, say), or a restart while
        it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the
