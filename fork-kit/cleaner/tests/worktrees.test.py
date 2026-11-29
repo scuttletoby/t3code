@@ -94,7 +94,8 @@ class Worktrees(Case):
         clone = self.clone('base')
         tree = self.worktree(clone, 'fix-2')
         self.pr(tree, 8)
-        self.assertKept(self.planned(), tree, 'no commits of its own')
+        kept = self.assertKept(self.planned(), tree, 'no commits of its own')
+        self.assertTrue(kept.detail.endswith('and its tip is in main'), kept.detail)   # #1360: say which case
         self.commit(clone, 'later.txt')
         self.git(tree, 'rebase', '-q', 'main')
         self.merged[0]['headRefOid'] = self.head(tree)
@@ -152,7 +153,8 @@ class Worktrees(Case):
         self.git(clone, 'checkout', '-q', '--detach')
         self.git(clone, 'branch', '-q', '-D', 'main')
         self.git(clone, 'update-ref', '-d', 'refs/remotes/origin/main')
-        self.assertKept(self.planned(), tree, 'no commits of its own')
+        kept = self.assertKept(self.planned(), tree, 'no commits of its own', 'there is no main here to compare its tip with')
+        self.assertNotIn('its tip is in', kept.detail)          # #1360 code lens: git compared nothing
 
     def test_a_reflog_cut_short_keeps_it_and_says_so(self):
         """#1342 state lens: expiry drops reflog entries oldest first, so a branch whose commits were made long ago
