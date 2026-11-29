@@ -430,8 +430,12 @@ named = set()
 for name in app_jobs + ["changes"]:
     text = yaml.safe_dump(jobs[name], width=10_000)
     named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./-]*)", text)}
+# A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.
+named = {f for n in named for f in ([t for t in tracked if t.startswith(n.lstrip("/") + "/")] or [n.lstrip("/")])}
+check("workflow: a folder an app job names counts as the files in it",
+      ".github/scripts/fork-ci-git-template/config" in named, ", ".join(sorted(named)))
 # A runbook an error message points to (.md) is not read by the job.
-named = {n.lstrip("/") for n in named if not n.endswith(".md")}
+named = {n for n in named if not n.endswith(".md")}
 bad = sorted(p for p, v in owned(sorted(named)).items() if v)
 check("workflow: no file an app job or `changes` names is fork-owned", not bad and len(named) > 5,
       f"owned: {', '.join(bad)}; named: {', '.join(sorted(named))}")

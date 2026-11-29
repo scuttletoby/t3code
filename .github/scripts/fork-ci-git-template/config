@@ -1,0 +1,10 @@
+# The git template of the fork's tests (GIT_TEMPLATE_DIR: .github/scripts/fork-ci-tests.cjs, fork-tests.yml's Test
+# step). Every repository a test makes starts with this config: no auto maintenance or gc, also when a push to it runs
+# receive-pack (which starts without the caller's GIT_CONFIG_*). A detached auto maintenance took
+# objects/maintenance.lock while the test removed the repository. Plain `[section] key = value` lines only.
+[maintenance]
+	auto = false
+[gc]
+	auto = 0
+[receive]
+	autogc = false
