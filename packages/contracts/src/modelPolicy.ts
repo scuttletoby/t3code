@@ -162,6 +162,12 @@ const MODEL_POLICY_DRIVER_EFFORT_IDS: Readonly<Record<string, string>> = {
   opencode: "variant",
   pi: "thinking",
 };
+/** The option id a built-in driver reads its effort from, or `undefined` for a driver not listed. */
+export function modelPolicyDriverEffortId(driver: string): string | undefined {
+  return Object.hasOwn(MODEL_POLICY_DRIVER_EFFORT_IDS, driver)
+    ? MODEL_POLICY_DRIVER_EFFORT_IDS[driver]
+    : undefined;
+}
 /**
  * OpenCode's "Default" variant choice, which sends no variant (upstream's `DEFAULT_VARIANT_CHOICE_ID`
  * in packages/shared/src/model.ts; a server test keeps the two in step). For an OpenCode pick it is
