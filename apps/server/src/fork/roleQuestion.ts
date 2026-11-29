@@ -1,0 +1,219 @@
+/**
+ * Fork: in a thread that holds a role now, a question call is kept as an open owner question and
+ * returns "not answered yet" at once; the answer comes later as a message. A role thread has no
+ * parent to answer it (`t3_pending_request`), so its question held the whole turn. Pure.
+ */
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- the record id must be a deterministic digest.
+import * as NodeCrypto from "node:crypto";
+
+import {
+  type OrchestrationV2UserInputQuestion,
+  type ProviderUserInputAnswers,
+  type ThreadId,
+  threadRoleProblem,
+  type ThreadRoles,
+  type ThreadRoleSubject,
+} from "@t3tools/contracts";
+
+export type RoleQuestionRole = "assistant" | "orchestrator";
+
+/** The thread asking, as the role rule reads it. */
+export type RoleQuestionThread = ThreadRoleSubject & { readonly id: ThreadId };
+
+/**
+ * The role `thread` holds now: its pointer in `roles` and the calm sidebar's one rule
+ * ({@link threadRoleProblem}: not deleted, archived, a sub-agent, a delegated task or moved). The
+ * assistant pointer is read first, as the setting lists it.
+ */
+export function roleHeldBy(
+  roles: ThreadRoles | null | undefined,
+  thread: RoleQuestionThread | null | undefined,
+): RoleQuestionRole | null {
+  if (roles == null || thread == null) return null;
+  if (roles.assistant === thread.id && threadRoleProblem(thread, null) === null) {
+    return "assistant";
+  }
+  const orchestrators: Readonly<Record<string, ThreadId>> = roles.orchestrators ?? {};
+  const orchestrator = orchestrators[thread.projectId];
+  if (orchestrator === thread.id && threadRoleProblem(thread, thread.projectId) === null) {
+    return "orchestrator";
+  }
+  return null;
+}
+
+/** One question call kept for the owner. */
+export interface OpenOwnerQuestion {
+  /** One per thread and tool call: a call seen twice (a replay, a restart) is one record. */
+  readonly id: string;
+  readonly threadId: ThreadId;
+  readonly role: RoleQuestionRole;
+  /** The provider's id of the tool call that asked. */
+  readonly toolCallId: string;
+  readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+  readonly askedAt: string;
+}
+
+export type OwnerQuestionRecord =
+  | (OpenOwnerQuestion & { readonly status: "open" })
+  | (OpenOwnerQuestion & {
+      readonly status: "answered";
+      readonly answers: ProviderUserInputAnswers;
+      readonly answeredAt: string;
+    })
+  | (OpenOwnerQuestion & {
+      readonly status: "withdrawn";
+      readonly reason: OwnerQuestionWithdrawReason;
+      readonly withdrawnAt: string;
+    });
+
+/** Why a record takes no answer: its thread is gone, or the owner dismissed it. */
+export type OwnerQuestionWithdrawReason = "thread_gone" | "dismissed";
+
+/** The record id for a thread's tool call: the same call always gives the same id. */
+export function ownerQuestionId(threadId: ThreadId, toolCallId: string): string {
+  const digest = NodeCrypto.createHash("sha256")
+    .update(`${threadId}\u0000${toolCallId}`)
+    .digest("hex");
+  return `owner-question:${digest.slice(0, 32)}`;
+}
+
+export interface RoleQuestionInput {
+  /** The fork setting; off is upstream's behaviour. */
+  readonly enabled: boolean;
+  readonly roles: ThreadRoles | null | undefined;
+  readonly thread: RoleQuestionThread | null | undefined;
+  readonly toolCallId: string;
+  readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+  readonly askedAt: string;
+}
+
+export type RoleQuestionPlan =
+  /** Upstream's behaviour: the call waits for the answer. */
+  | { readonly type: "wait" }
+  /** Keep `record`, and return `reply` to the agent at once as the call's result. */
+  | { readonly type: "keep"; readonly record: OwnerQuestionRecord; readonly reply: string };
+
+const WAIT: RoleQuestionPlan = { type: "wait" };
+
+/** What the agent reads as the question call's result. */
+function roleQuestionReply(record: OpenOwnerQuestion): string {
+  const what = record.questions.length === 1 ? "Your question is" : "Your questions are";
+  return [
+    `Not answered yet. ${what} kept as an open owner question (${record.id}), so this ${record.role} thread does not wait for the owner.`,
+    "Their answer arrives later as a message in this thread.",
+    "Do not ask it again. Carry on with work that does not need the answer, or end your turn.",
+  ].join(" ");
+}
+
+/**
+ * Whether a question call waits (upstream) or is kept for the owner. Kept only when the setting is
+ * on, the thread holds a role now, the call has a tool call id and at least one question: a call
+ * with nothing to answer waits as upstream does, so nothing new can lose it.
+ */
+export function planRoleQuestion(input: RoleQuestionInput): RoleQuestionPlan {
+  if (!input.enabled) return WAIT;
+  if (input.toolCallId.trim().length === 0 || input.questions.length === 0) return WAIT;
+  const role = roleHeldBy(input.roles, input.thread);
+  if (role === null || input.thread == null) return WAIT;
+  const record: OwnerQuestionRecord = {
+    id: ownerQuestionId(input.thread.id, input.toolCallId),
+    threadId: input.thread.id,
+    role,
+    toolCallId: input.toolCallId,
+    questions: input.questions,
+    askedAt: input.askedAt,
+    status: "open",
+  };
+  return { type: "keep", record, reply: roleQuestionReply(record) };
+}
+
+const answerText = (answer: unknown): string | null => {
+  const values = Array.isArray(answer) ? answer : [answer];
+  const texts = values
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+  return texts.length === 0 ? null : texts.join(", ");
+};
+
+export type OwnerQuestionAnswerRefusal =
+  /** Answered already: the first answer stands, and its message went once. */
+  | "answered"
+  /** Withdrawn: its thread is gone, or the owner dismissed it. */
+  | "withdrawn"
+  /** No question has a non-blank answer. */
+  | "empty"
+  /** An answer names no question of the record. */
+  | "unknown_question";
+
+export type OwnerQuestionAnswerPlan =
+  | {
+      readonly type: "answered";
+      readonly record: OwnerQuestionRecord & { readonly status: "answered" };
+      /** The message the thread gets, once. */
+      readonly message: string;
+    }
+  | { readonly type: "refused"; readonly reason: OwnerQuestionAnswerRefusal };
+
+/**
+ * The owner's answer to an open record: the answered record and the one message its thread gets.
+ * A question left blank reads "(no answer)", as long as one question has an answer.
+ */
+export function answerOwnerQuestion(
+  record: OwnerQuestionRecord,
+  answers: ProviderUserInputAnswers,
+  answeredAt: string,
+): OwnerQuestionAnswerPlan {
+  if (record.status === "answered") return { type: "refused", reason: "answered" };
+  if (record.status === "withdrawn") return { type: "refused", reason: "withdrawn" };
+  const known = new Set(record.questions.map((question) => question.id));
+  if (Object.keys(answers).some((id) => !known.has(id))) {
+    return { type: "refused", reason: "unknown_question" };
+  }
+  const lines = record.questions.map((question) => ({
+    question,
+    text: answerText(answers[question.id]),
+  }));
+  if (lines.every((line) => line.text === null)) return { type: "refused", reason: "empty" };
+  const message = [
+    `The owner answered the question you asked at ${record.askedAt} (${record.id}):`,
+    ...lines.map(({ question, text }) => `- ${question.question} ${text ?? "(no answer)"}`),
+  ].join("\n");
+  const { id, threadId, role, toolCallId, questions, askedAt } = record;
+  return {
+    type: "answered",
+    record: {
+      id,
+      threadId,
+      role,
+      toolCallId,
+      questions,
+      askedAt,
+      status: "answered",
+      answers,
+      answeredAt,
+    },
+    message,
+  };
+}
+
+/** An open record that takes no answer any more; an answered or withdrawn one stays as it is. */
+export function withdrawOwnerQuestion(
+  record: OwnerQuestionRecord,
+  reason: OwnerQuestionWithdrawReason,
+  withdrawnAt: string,
+): OwnerQuestionRecord {
+  if (record.status !== "open") return record;
+  const { id, threadId, role, toolCallId, questions, askedAt } = record;
+  return {
+    id,
+    threadId,
+    role,
+    toolCallId,
+    questions,
+    askedAt,
+    status: "withdrawn",
+    reason,
+    withdrawnAt,
+  };
+}
