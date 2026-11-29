@@ -40,6 +40,7 @@ import {
   writeStore,
 } from "../../../playtest/PlaytestService.testkit.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -97,6 +98,7 @@ const toolsLayer = (
         }),
         // The other fork tools' services; these tests never call them.
         Layer.mock(ProjectService)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(Waits)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
