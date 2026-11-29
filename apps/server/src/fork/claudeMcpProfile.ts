@@ -48,7 +48,10 @@ import {
   mcpStarterPickWithin,
   resolveMcpProfile,
 } from "./mcpProfile.ts";
-import { makeClaudeAgentModelPolicyHook } from "./claudeAgentModelPolicy.ts";
+import {
+  type ClaudeAgentModelPolicyHooks,
+  makeClaudeAgentModelPolicyHook,
+} from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
 import {
   assistantThreadMarksUnreadable,
@@ -913,17 +916,24 @@ export const makeThreadMcpProfilesById = Effect.gen(function* () {
   });
 });
 
-/** A plan with the model policy's Agent and Skill tool hook first among its PreToolUse hooks. */
+/**
+ * A plan with the model policy's hooks first: its Agent and Skill tool hook among the PreToolUse
+ * hooks, and its slash command hook among the UserPromptExpansion hooks.
+ */
 const withAgentModelPolicy = (
   plan: ClaudeMcpProfilePlan,
-  agentPolicy: HookCallbackMatcher,
+  agentPolicy: ClaudeAgentModelPolicyHooks,
 ): ClaudeMcpProfilePlan => ({
   ...plan,
   options: {
     ...plan.options,
     hooks: {
       ...plan.options.hooks,
-      PreToolUse: [agentPolicy, ...(plan.options.hooks?.PreToolUse ?? [])],
+      PreToolUse: [agentPolicy.PreToolUse, ...(plan.options.hooks?.PreToolUse ?? [])],
+      UserPromptExpansion: [
+        agentPolicy.UserPromptExpansion,
+        ...(plan.options.hooks?.UserPromptExpansion ?? []),
+      ],
     },
   },
 });
