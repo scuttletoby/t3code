@@ -124,6 +124,7 @@ const scopesOf = (world: World): AgentScopeShape => ({
   oomKilled: () => Effect.succeed(false),
   stop: () => Effect.void,
   kill: () => Effect.succeed(false),
+  controlGroups: Effect.undefined,
   clear: () => Effect.void,
   ...(world.noScopes === true
     ? {}
