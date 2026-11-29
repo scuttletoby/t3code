@@ -184,7 +184,8 @@ All report only, and none needs root. Options as in each script's header.
   - a plain copy of a file committed at HEAD in one of the `sources` folders (folders in git checkouts, default
     none; matched by content, git's own object id, so a renamed copy counts and an edited one does not).
 
-  A file named like a committed file in `sources` but with other content is `drift` (warn): a copy that drifted. A
+  A file named like a file committed at the top of a `sources` folder (its path there is the name) but with other
+  content is `drift` (warn): a copy that drifted. A file of that name deeper in the folder is another file. A
   `sources` folder git cannot read is a `source-unreadable` note and gives no source.
   Anything else is one warning per entry:
   - `no-source`: put there by hand, with no review, tests or history;
