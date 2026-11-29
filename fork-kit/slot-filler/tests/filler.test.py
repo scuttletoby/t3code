@@ -2565,6 +2565,74 @@ class AnyMachine(Base):
         self.assertTrue(os.path.exists(fresh))                        # may be a write still going on: kept
         self.assertTrue(any('removed a half-written marker ghost.json.tmp-4242' in l for l in self.log_lines()))
 
+    def test_an_id_that_looks_like_a_tmp_name_keeps_its_marker(self):
+        # Ids may hold ".": the marker of pr-1.json.tmp-7 is inflight/pr-1.json.tmp-7.json. Once old (an unclear
+        # start still waiting) it is a real marker: it holds its slot and is asked again, never cleaned as a tmp.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        iid = 'pr-1.json.tmp-7'
+        self.item(iid, machines=['north'])
+        self.lose_post_once()
+        self.run_filler()
+        d = os.path.join(self.state, 'inflight')
+        mk, tmp = os.path.join(d, iid + '.json'), os.path.join(d, iid + '.json.tmp-99')
+        shutil.copy(mk, tmp)                                          # a stopped write of that same marker
+        t = time.time() - sf.TMP_STALE_S - 60
+        for path in (mk, tmp):
+            os.utime(path, (t, t))
+        f = sf.Filler(self.cfg, self.w)
+        f.clean_tmp()
+        self.assertTrue(os.path.exists(mk))                           # a marker: kept
+        self.assertFalse(os.path.exists(tmp))                         # its old tmp: removed
+        self.assertEqual(f.pinned(), {iid: 'north'})
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertTrue(any(f'asking again for {iid} on north' in l for l in self.log_lines()))
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertFalse(any(f'removed a half-written marker {iid}.json ' in l or l.endswith(f'marker {iid}.json')
+                             for l in self.log_lines()))
+
+    def test_the_idle_alarm_points_below_only_when_a_repeat_is_shown(self):
+        # One repeat is always kept room for after the idle line, before the stopped markers. When even that does
+        # not fit, the alarm says the repeats were cut and where they are named, never "below".
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        d = os.path.dirname(mk)
+        with open(mk) as fh:
+            intent = json.load(fh)
+        for i in range(40):
+            iid = f'stopped-item-with-a-long-name-{i:02d}'
+            with open(os.path.join(d, iid + '.json'), 'w') as fh:
+                json.dump(dict(intent, item=dict(intent['item'], id=iid)), fh)
+        long_wait = 'its last run is still live ' + 'x' * 400               # longer than any stopped entry
+        for repeats, shown in (([('backlog/r0.json', [], long_wait), ('backlog/r1.json', [], long_wait)], True),
+                               ([('backlog/' + 'r' * 1400 + '.json', [], long_wait)], False)):
+            with self.subTest(shown=shown):
+                self.w.api.notified.clear()
+                try:
+                    os.remove(os.path.join(self.state, 'idle.json'))
+                except FileNotFoundError:
+                    pass
+                f = sf.Filler(self.cfg, self.w)
+                f.waiting_repeats = repeats
+                for _ in range(3):
+                    f.idle_check({}, {})
+                self.assertEqual(len(self.w.api.notified), 1)
+                text = self.w.api.notified[0][2]
+                self.assertLessEqual(len(text), sf.NOTIFY_MAX)
+                self.assertIn('Queue work (queue/ or backlog/ of the slot filler) or lower their caps.', text)
+                self.assertIn('41 stopped (a person looks): ', text)
+                if shown:
+                    self.assertIn('(repeats waiting below)', text)
+                    self.assertIn(f' Repeats waiting: backlog/r0.json {long_wait}', text)  # the first one, whole
+                    self.assertLess(text.index('41 stopped'), text.index('Repeats waiting'))
+                else:
+                    self.assertNotIn('below', text)
+                    self.assertNotIn('Repeats waiting', text)
+                    self.assertIn('nothing else ready for those machines (1 repeating item waits, cut here: the '
+                                  'slot filler log names it)', text)
+
     def test_the_idle_alarm_puts_what_a_person_does_first_when_cut(self):
         # Many stopped markers and long repeat waits: the message is cut, never the idle line or the action, and
         # each stopped marker it names is whole; the rest are counted.
@@ -3239,8 +3307,8 @@ MUTATIONS = {
         "keep = queued | backlog_ids | set(pinned)", "keep = queued | backlog_ids",
         'Backlog.test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires'),
     'the alarm names waiting repeats': (
-        "                     if waits else '; queue+backlog empty for those machines')",
-        "                     if False else '; queue+backlog empty for those machines')",
+        "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits\n",
+        "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if False\n",
         'IdleAlarm.test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap'),
     'the alarm waits for its runs': (
         "        ripe = [n for n, v in idle.items() if v['passes'] >= passes]\n",
@@ -3291,8 +3359,8 @@ MUTATIONS = {
         "    inflight = sorted(f.pinned().items())\n",
         'AnyMachine.test_status_shows_a_stopped_marker_with_its_reason_and_file'),
     'the idle alarm names stopped markers': (
-        "            text += self.stopped_text(NOTIFY_MAX - len(text))\n",
-        "",
+        "                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)\n",
+        "                return text\n",
         'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
     'a half-written marker is no marker': (
         "        return self.queue_files(self.inflight_dir)\n",
@@ -3305,10 +3373,19 @@ MUTATIONS = {
         "time.time() - os.stat(path).st_mtime > TMP_STALE_S:", "True:",
         'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
     'the stopped markers come before the waiting repeats': (
-        "            text = (text + (' Repeats waiting: ' + '; '.join(waits) + '.' if waits else ''))[:NOTIFY_MAX]\n",
-        "            text = (text[:text.find('caps.') + 5] + (' Repeats waiting: ' + '; '.join(waits) + '.' if waits"
-        " else '') + text[text.find('caps.') + 5:])[:NOTIFY_MAX]\n",
+        "                text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]\n",
+        "                text = (text[:text.find('caps.') + 5] + ' Repeats waiting: ' + '; '.join(waits) + '.'"
+        " + text[text.find('caps.') + 5:])[:NOTIFY_MAX]\n",
         'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),
+    'a marker whose id looks like a tmp name is no tmp': (
+        "if TMP_RE.search(n) and", "if '.json.tmp' in n and",
+        'AnyMachine.test_an_id_that_looks_like_a_tmp_name_keeps_its_marker'),
+    'room is kept for the first waiting repeat': (
+        "else '; queue+backlog empty for those machines', len(first))", "else '; queue+backlog empty for those machines', 0)",
+        'AnyMachine.test_the_idle_alarm_points_below_only_when_a_repeat_is_shown'),
+    '"repeats waiting below" only when one is shown': (
+        "            if waits and len(text) + len(first) <= NOTIFY_MAX:\n", "            if waits:\n",
+        'AnyMachine.test_the_idle_alarm_points_below_only_when_a_repeat_is_shown'),
     'each stopped marker named is whole': (
         "            if len(text) <= room or k == 0:\n", "            if True:\n",
         'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),

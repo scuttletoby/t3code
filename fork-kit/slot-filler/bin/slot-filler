@@ -70,6 +70,7 @@ AGE_RE = re.compile(r'is \d+ min old')
 IDLE_PASSES = 3
 IDLE_EVERY_S = 15 * 60
 NOTIFY_MAX = 1500
+TMP_RE = re.compile(r'\.json\.tmp-\d+$')   # the name write_json gives a JSON file it has not renamed yet
 TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is from a stopped write: removed
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
@@ -2079,7 +2080,9 @@ class Filler:
         for n in sorted(names):
             path = os.path.join(self.inflight_dir, n)
             try:
-                if '.json.tmp' in n and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
+                # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
+                # pr-1.json.tmp-7.json (ends in .json) is never one.
+                if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
                     os.remove(path)
                     self.log(f'removed a half-written marker {n} (a write a stop cut short)')
             except OSError:
@@ -2425,14 +2428,24 @@ class Filler:
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
             waits = [f'{f} {why}' for f, machines, why in self.waiting_repeats
                      if not machines or set(machines) & set(ripe)]
-            empty = ('; nothing else ready for those machines (repeats waiting below)'
-                     if waits else '; queue+backlog empty for those machines')
             # What a person acts on first, the stopped markers next (cut whole), the waiting repeats last (cut).
-            text = ('[slot filler] slots idle: ' + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}'
-                                                             for n in ripe)
-                    + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
-            text += self.stopped_text(NOTIFY_MAX - len(text))
-            text = (text + (' Repeats waiting: ' + '; '.join(waits) + '.' if waits else ''))[:NOTIFY_MAX]
+            # Room is kept for the first repeat, so "below" is said only when one is shown whole.
+
+            def alarm(empty, keep=0):
+                text = ('[slot filler] slots idle: '
+                        + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}' for n in ripe)
+                        + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
+                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)
+            first = f' Repeats waiting: {waits[0]}.' if waits else ''
+            text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits
+                         else '; queue+backlog empty for those machines', len(first))
+            if waits and len(text) + len(first) <= NOTIFY_MAX:
+                text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]
+            elif waits:
+                one = len(waits) == 1
+                text = alarm(f'; nothing else ready for those machines ({len(waits)} repeating '
+                             f'{"item waits" if one else "items wait"}, cut here: the slot filler log names '
+                             f'{"it" if one else "them"})')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
             rid = f'idle-alarm:{int(now.timestamp())}'
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one

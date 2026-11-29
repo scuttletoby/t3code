@@ -258,7 +258,9 @@ only waits for its gap or its last run, the message says so instead ("nothing el
 (repeats waiting below)") and lists them last ("Repeats waiting: backlog/<id>.json repeats every N min, next after
 T."). The message is at most 1500 chars, in the order a person acts on it: the idle machines and what to do first,
 then the stopped markers ("N stopped (a person looks): ..."; each one named is whole, the rest are counted:
-`slot-filler status` lists them all), then the waiting repeats, which are cut first. It sends again at most every
+`slot-filler status` lists them all), then the waiting repeats, which are cut first. Room is kept for the first
+repeat, so "below" is said only when one is shown whole; when even that does not fit, the message says "N repeating
+items wait, cut here: the slot filler log names them" instead. It sends again at most every
 `idleAlarm.everyMinutes` (15) while that lasts, and logs every alarm, delivered or not ("idle alarm NOT
 delivered (...)": a T3 without the notify route, or no slot to wake the parent). A busy run, or full slots,
 restarts the count. `"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`.
@@ -413,7 +415,8 @@ checkout:
 - **Stops half-way:** each queue item gets one request id, kept in `stateDir/requests/<id>.json` and reused on
   every run until the item started or left the queue. Before asking T3 it writes `stateDir/inflight/<id>.json`
   with that id (written whole or not at all: a stop inside the write leaves only `<id>.json.tmp-<pid>`, which no
-  reader counts as a marker and a later run removes once it is 5 minutes old). The next run asks again with the
+  reader counts as a marker and a later run removes once it is 5 minutes old; only that exact name, so the marker
+  of an id such as `pr-1.json.tmp-7`, `pr-1.json.tmp-7.json`, is never removed). The next run asks again with the
   same id, and T3 looks it up before any refusal: it answers with the task it already started (even if the parent
   is idle or the slots are full by now), or starts it now. So a start is never lost and never doubled. Only `request_rejected` (T3 refused that id for good) gets a new id;
   its backoff count stays.
