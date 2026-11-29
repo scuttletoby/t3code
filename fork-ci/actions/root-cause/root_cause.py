@@ -8,29 +8,39 @@ code block or an HTML comment do not count, and neither do links to another repo
 
 For a bug fix, the body must have:
   - a Cause part (`Cause:` or `Root cause:`, bold allowed, or a heading with that name) that is not empty
-    (`cause`) and points at a place in the code as `path/file.ext:line` or a GitHub link ending in `#L<line>`
-    (`cause location`);
+    (`cause`) and points at a real place in the code (`cause location`): `path/file.ext:line`, or a GitHub link to
+    this repository ending in `#L<line>`, whose path is a file the pull request changes or a file at its head (a
+    shorter path that ends one counts) and whose line is within that file;
   - a Regression test part (`Regression test:` or a heading) that is not empty (`regression test`), names a test
-    file (`test file`) and names one this pull request adds or changes (`test not changed`).
+    file, as a path or a GitHub link to this repository (`test file`), and names one this pull request adds or
+    changes, not one it deletes (`test not changed`).
 A part runs from its label to the next heading or bold label; text in code blocks and HTML comments is skipped, so a
 quoted or commented template does not count.
 
 Nothing is stored: every run reads the pull request, its linked issues and its changed files as they are now, so an
-edited body or label is judged afresh. Only fixed part names, issue numbers and label names leave this script; no
-body text reaches the log, the summary or an output.
+edited body or label is judged afresh. A label change on a linked issue starts no pull request event, so `--issue N`
+(run on that issue's `labeled`/`unlabeled` event) re-runs the newest finished run of this workflow for each open pull
+request whose body links issue N. Only fixed part names, issue numbers and label names leave this script; no body
+text reaches the log, the summary or an output.
 
-  python3 -I root_cause.py --repo OWNER/NAME --pr N [--mode report|require|off] [--labels bug,type:bug]
-      [--title REGEX]
+  python3 -I root_cause.py --repo OWNER/NAME (--pr N | --issue N) [--mode report|require|off]
+      [--labels bug,type:bug] [--title REGEX]
 Writes status=not-a-fix|ok|lacking|could-not-read, missing=<JSON array of part names> and issues=<JSON array of the
-bug issues' numbers> to $GITHUB_OUTPUT. report (the default) never fails; require exits 1 when the status is lacking
-or could-not-read (and on bad arguments or an unforeseen error); off checks nothing.
+bug issues' numbers> to $GITHUB_OUTPUT (with --issue: status=rerun|could-not-read and rerun=<JSON array of the pull
+requests whose run was re-run>). report (the default) never fails; require exits 1 when the status is lacking or
+could-not-read (and on bad arguments or an unforeseen error); off checks nothing.
 """
 import argparse, json, os, re, subprocess, sys
+from urllib.parse import quote, unquote
 
 MODES = ('report', 'require', 'off')
 DEFAULT_LABELS = 'bug,type:bug'
 DEFAULT_TITLE = r'\bflak(?:y|e|es|iness)\b'
 MAX_ISSUES = 20
+MAX_LOCATIONS = 10   # the Cause places looked at
+MAX_READS = 10   # the files read to count their lines
+MAX_RERUNS = 20   # the pull requests re-run for one issue's label change
+WORKFLOW_REF = re.compile(r'^[^/]+/[^/]+/(?:[^@]*/)?(?P<file>[^/@]+\.ya?ml)@')
 NOT_FOUND = re.compile(r'\(HTTP 404\)')
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 
@@ -50,7 +60,9 @@ BOLD_LABEL = re.compile(r'^ {0,3}(?:\*\*|__)(?P<label>[^*_:\n]{1,60}?)(?::(?:\*\
 PLAIN_LABEL = re.compile(r'^ {0,3}(?P<label>[A-Za-z][A-Za-z ]{0,30}?)\s*:\s*(?P<rest>.*)$')
 
 PATH = r'(?:[\w.-]+/)*[\w-][\w.-]*\.[A-Za-z0-9]{1,10}'
-LOCATION = re.compile(rf'(?<![\w/.-]){PATH}:[0-9]+\b|/blob/[^\s)#]+#L[0-9]+')
+BLOB = re.compile(r'https://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/blob/(?P<rest>[^\s)#?`<>\]]+)'
+                  r'(?:#L(?P<line>[0-9]+))?')   # rest: the ref, then the path (a ref may hold a slash)
+LOCATION = re.compile(rf'{BLOB.pattern}|(?<![\w/.-])(?P<path>{PATH}):(?P<n>[0-9]+)\b')
 FILE = re.compile(rf'(?<![\w/.-]){PATH}(?![\w/])')
 TEST_SEGMENT = re.compile(r'^(?:tests?|__tests__|specs?)$', re.IGNORECASE)
 TEST_WORD = re.compile(r'(?:^|[._-])(?:tests?|spec)[._-]', re.IGNORECASE)   # x.test.ts, test_x.py, x_test.go
@@ -116,26 +128,53 @@ def is_test_file(path):
     return any(TEST_SEGMENT.match(d) for d in dirs) or bool(TEST_SUFFIX.search(base) or TEST_WORD.search(base))
 
 
-def test_files(text):
-    return [f for f in (m.group(0) for m in FILE.finditer(text)) if is_test_file(f)]
+def names(name, link):
+    """A test of a repository path: does the body's `name` (a path, or a link's ref and path) name it?"""
+    if link:
+        return lambda p: name.endswith('/' + p)
+    name = re.sub(r'^(?:\./)+', '', name)
+    return lambda p: p == name or p.endswith('/' + name)
 
 
-def missing(body, changed):
-    """The part names the body lacks, in a fixed order. `changed` is the pull request's changed paths (a list)."""
+def _ours(m, repo):
+    return m.group('repo').lower() == repo.lower()
+
+
+def test_files(text, repo):
+    """The test files the text names: [(name, is a link)]. A link to another repository names none."""
+    links = [(unquote(m.group('rest')), True) for m in BLOB.finditer(text) if _ours(m, repo)]
+    plain = [(f, False) for f in (m.group(0) for m in FILE.finditer(BLOB.sub(' ', text)))]
+    return [(n, link) for n, link in links + plain if is_test_file(n)]
+
+
+def locations(text, repo):
+    """The places the text points at: [(name, line, is a link)], at most MAX_LOCATIONS."""
+    out = []
+    for m in LOCATION.finditer(text):
+        if m.group('path'):
+            out.append((m.group('path'), int(m.group('n')), False))
+        elif m.group('line') and _ours(m, repo):
+            out.append((unquote(m.group('rest')), int(m.group('line')), True))
+    return out[:MAX_LOCATIONS]
+
+
+def missing(body, changed, repo, located):
+    """The part names the body lacks, in a fixed order. `changed` is the paths the pull request adds or changes
+    (not the ones it deletes); `located(name, line, link)` says whether a place is a real line of a real file."""
     found, out = parts(body), []
     cause = '\n'.join(found.get('cause', []))
     if not cause.strip():
         out.append('cause')
-    elif not LOCATION.search(cause):
+    elif not any(located(*place) for place in locations(cause, repo)):
         out.append('cause location')
     test = '\n'.join(found.get('test', []))
     if not test.strip():
         out.append('regression test')
         return out
-    named = test_files(test)
+    named = test_files(test, repo)
     if not named:
         out.append('test file')
-    elif not any(p == n or p.endswith('/' + n.lstrip('./')) for n in named for p in changed):
+    elif not any(names(n, link)(p) for n, link in named for p in changed):
         out.append('test not changed')
     return out
 
@@ -164,19 +203,75 @@ def is_bug(issue, labels, title):
 
 
 def gh_run(*args):
-    return subprocess.run(['gh', *args], text=True, capture_output=True)
+    return subprocess.run(['gh', *args], text=True, errors='replace', capture_output=True)
 
 
-def _api(gh, path, jq=None, paginate=False):
-    r = gh('api', *(['--paginate'] if paginate else []), path, *(['--jq', jq] if jq else []))
+def _call(gh, path, *args):
+    r = gh('api', *args, path)
     if r.returncode:
         if NOT_FOUND.search(r.stderr or ''):
             return None
         raise Unclear(f'gh api {path} failed: {(r.stderr or "").strip()[:200]}')
+    return r
+
+
+def _api(gh, path, jq=None, paginate=False):
+    r = _call(gh, path, *(['--paginate'] if paginate else []), *(['--jq', jq] if jq else []))
+    if r is None:
+        return None
     try:
         return [json.loads(x) for x in r.stdout.splitlines() if x.strip()] if paginate else json.loads(r.stdout)
     except ValueError as e:
         raise Unclear(f'gh api {path}: not JSON ({e})') from e
+
+
+class Places:
+    """Says whether a Cause place is a real line: its path is a file the pull request changes (as it is at the head
+    or was on the base) or a file in the head commit's tree, and its line is within that file. Files are read lazily, the
+    tree once and only when no changed file fits, and at most MAX_READS files in all."""
+
+    def __init__(self, gh, repo, head, base, files):
+        self.gh, self.repo, self.head, self.lines, self.tree, self.reads = gh, repo, head, {}, None, 0
+        self.changed = []
+        for f in files:
+            removed = f.get('status') == 'removed'
+            self.changed.append((f['filename'], base if removed else head))
+            if f.get('status') in ('modified', 'changed'):
+                self.changed.append((f['filename'], base))   # the cause is often a line of the old code
+            if f.get('previous_filename'):
+                self.changed.append((f['previous_filename'], base))
+
+    def _tree(self):
+        if self.tree is None:
+            data = _api(self.gh, f'repos/{self.repo}/git/trees/{self.head}?recursive=1')
+            if not isinstance(data, dict):
+                raise Unclear('the head commit\'s tree was not found')
+            # A truncated tree may lack the path: then a plain path is also read as it is written.
+            self.tree = ([(e['path'], self.head) for e in data.get('tree') or [] if e.get('type') == 'blob'],
+                         bool(data.get('truncated')))
+        return self.tree
+
+    def _count(self, path, ref):
+        if (path, ref) not in self.lines:
+            if self.reads >= MAX_READS:
+                return 0
+            self.reads += 1
+            r = _call(self.gh, f'repos/{self.repo}/contents/{quote(path)}?ref={ref}',
+                      '-H', 'Accept: application/vnd.github.raw')
+            text = '' if r is None else r.stdout or ''
+            self.lines[(path, ref)] = text.count('\n') + (1 if text and not text.endswith('\n') else 0)
+        return self.lines[(path, ref)]
+
+    def __call__(self, name, line, link):
+        fits = names(name, link)
+        if line < 1:
+            return False
+        if any(fits(p) and line <= self._count(p, ref) for p, ref in self.changed):
+            return True
+        tree, truncated = self._tree()
+        if any(fits(p) and line <= self._count(p, ref) for p, ref in tree):
+            return True
+        return truncated and not link and line <= self._count(re.sub(r'^(?:\./)+', '', name), self.head)
 
 
 def judge(gh, repo, pr, labels, title):
@@ -199,9 +294,41 @@ def judge(gh, repo, pr, labels, title):
             bugs.append((n, why))
     if not bugs:
         return 'not-a-fix', [], []
-    changed = _api(gh, f'repos/{repo}/pulls/{pr}/files?per_page=100', '.[] | .filename | @json', paginate=True)
-    lacks = missing(body, [str(p) for p in changed or []])
+    head, base = (data.get('head') or {}).get('sha'), (data.get('base') or {}).get('sha')
+    if not head or not base:
+        raise Unclear('the pull request names no head or base commit')
+    files = _api(gh, f'repos/{repo}/pulls/{pr}/files?per_page=100',
+                 '.[] | {filename, status, previous_filename} | @json', paginate=True) or []
+    if not all(isinstance(f, dict) and isinstance(f.get('filename'), str) for f in files):
+        raise Unclear('the changed files are not a list of files')
+    kept = [f['filename'] for f in files if f.get('status') != 'removed']
+    lacks = missing(body, kept, repo, Places(gh, repo, head, base, files))
     return ('lacking' if lacks else 'ok'), lacks, bugs
+
+
+def rerun(gh, repo, issue, workflow_ref):
+    """Re-runs this workflow's newest finished pull_request run for each open pull request that links `issue`, so a
+    label added to or removed from a linked issue is judged on that pull request's own check. Returns their numbers."""
+    m = WORKFLOW_REF.match(workflow_ref or '')
+    if not m:
+        raise Unclear('GITHUB_WORKFLOW_REF names no workflow file')
+    pulls = _api(gh, f'repos/{repo}/pulls?state=open&per_page=100',
+                 '.[] | {number, body, sha: .head.sha} | @json', paginate=True) or []
+    done = []
+    for p in pulls:
+        if len(done) >= MAX_RERUNS:
+            break
+        if not isinstance(p, dict) or not p.get('sha') or issue not in linked(p.get('body') or '', repo):
+            continue
+        runs = _api(gh, f'repos/{repo}/actions/workflows/{m.group("file")}/runs?event=pull_request'
+                        f'&head_sha={p.get("sha")}&per_page=1')
+        newest = ((runs or {}).get('workflow_runs') or [None])[0]
+        if not isinstance(newest, dict) or newest.get('status') != 'completed':
+            continue   # no run yet, or one still to come or running: it reads the labels as they are then
+        if _call(gh, f'repos/{repo}/actions/runs/{newest.get("id")}/rerun', '-X', 'POST') is None:
+            raise Unclear(f'the run of #{p.get("number")} could not be re-run')
+        done.append(int(p['number']))
+    return done
 
 
 def escape(text):
@@ -244,14 +371,15 @@ def cli(argv=None, env=None, gh=None, out=print):
     strict = _wants_require(argv)
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--repo', required=True)
-    p.add_argument('--pr', required=True)
+    p.add_argument('--pr', default='')
+    p.add_argument('--issue', default='')
     p.add_argument('--mode', default='report')
     p.add_argument('--labels', default=DEFAULT_LABELS)
     p.add_argument('--title', default=DEFAULT_TITLE)
     try:
         a = p.parse_args(argv)
-        if a.mode not in MODES or not REPOSITORY.match(a.repo) or not a.pr.isdigit():
-            raise ValueError('mode, repo or pr')
+        if a.mode not in MODES or not REPOSITORY.match(a.repo) or bool(a.pr) == bool(a.issue) or not (a.pr or a.issue).isdigit():
+            raise ValueError('mode, repo, pr or issue')
         title = re.compile(a.title, re.IGNORECASE)
     except (SystemExit, ValueError, re.error):
         out(f'::{"error" if strict else "warning"}::root-cause: bad arguments; nothing was checked')
@@ -259,6 +387,9 @@ def cli(argv=None, env=None, gh=None, out=print):
     if a.mode == 'off':
         out('root-cause: off')
         return 0
+    level = 'error' if a.mode == 'require' else 'warning'
+    if a.issue:
+        return cli_rerun(a, env, gh, out, level)
     labels = {x.strip().lower() for x in a.labels.split(',') if x.strip()}
     status, lacks, bugs, reason = 'could-not-read', [], [], ''
     try:
@@ -267,7 +398,6 @@ def cli(argv=None, env=None, gh=None, out=print):
         reason = str(e)
     except Exception as e:   # noqa: BLE001 - an unforeseen error is a "could not read", never a quiet pass
         reason = f'unexpected error: {type(e).__name__}: {e}'
-    level = 'error' if a.mode == 'require' else 'warning'
     if status == 'could-not-read':
         out(f'::{level}::root-cause: could not read #{a.pr}: {escape(reason)}')
     elif status == 'lacking':
@@ -281,6 +411,24 @@ def cli(argv=None, env=None, gh=None, out=print):
     except OSError as e:
         out(f'::{level}::root-cause: could not write the outputs: {escape(e)}')
     return 1 if a.mode == 'require' and status in ('lacking', 'could-not-read') else 0
+
+
+def cli_rerun(a, env, gh, out, level):
+    status, done, reason = 'could-not-read', [], ''
+    try:
+        done, status = rerun(gh, a.repo, int(a.issue), env.get('GITHUB_WORKFLOW_REF')), 'rerun'
+    except Unclear as e:
+        reason = str(e)
+    except Exception as e:   # noqa: BLE001 - as in cli
+        reason = f'unexpected error: {type(e).__name__}: {e}'
+    if status == 'could-not-read':
+        out(f'::{level}::root-cause: could not re-run the checks for issue #{a.issue}: {escape(reason)}')
+    out(f'root-cause: issue #{a.issue} changed; re-ran ' + (', '.join(f'#{n}' for n in done) or 'none'))
+    try:
+        append(env.get('GITHUB_OUTPUT'), f'status={status}\nrerun={json.dumps(done)}\n')
+    except OSError as e:
+        out(f'::{level}::root-cause: could not write the outputs: {escape(e)}')
+    return 1 if a.mode == 'require' and status == 'could-not-read' else 0
 
 
 if __name__ == '__main__':

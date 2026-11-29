@@ -3,6 +3,7 @@ case runs the script's cli against a fake `gh` that serves a pull request, its l
 Run: python3 fork-ci/actions/root-cause/root_cause.test.py
 """
 import json, os, re, sys, tempfile, unittest
+from urllib.parse import unquote
 
 import yaml
 
@@ -30,12 +31,20 @@ class Result:
         self.returncode, self.stdout, self.stderr = code, stdout, stderr
 
 
+TREE = {'apps/server/src/cache.ts': 50, 'apps/server/src/cache.test.ts': 30, 'apps/x.ts': 60, 'a.py': 5, 'a.ts': 10}
+WORKFLOW = 'o/r/.github/workflows/root-cause.yml@refs/heads/main'
+
+
 class FakeGh:
-    """Serves repos/o/r/pulls/7, its files and the issues given; records every call."""
+    """Serves repos/o/r/pulls/7 (head h1, base b0), its files, the issues given, the head tree (`tree`: path -> line
+    count; `hidden` files are readable but missing from a truncated tree), the base files (`base`), the open pull
+    requests (`open_pulls`) and their workflow runs (`runs`: head sha -> run); records every call."""
 
     def __init__(self, body, issues=None, files=('apps/server/src/cache.ts', 'apps/server/src/cache.test.ts'),
-                 pr_labels=(), fail=()):
+                 pr_labels=(), fail=(), tree=None, base=None, hidden=None, open_pulls=(), runs=None):
         self.body, self.issues, self.files, self.pr_labels, self.fail = body, issues or {}, files, pr_labels, fail
+        self.tree, self.base = dict(TREE if tree is None else tree), dict(TREE if base is None else base)
+        self.hidden, self.open_pulls, self.runs = hidden or {}, open_pulls, runs or {}
         self.calls = []
 
     def __call__(self, *args):
@@ -44,14 +53,39 @@ class FakeGh:
         if any(f in path for f in self.fail):
             return Result(1, stderr='gh: Server Error (HTTP 502)')
         if path == f'repos/{REPO}/pulls/7':
-            return Result(stdout=json.dumps({'body': self.body, 'labels': [{'name': n} for n in self.pr_labels]}))
+            return Result(stdout=json.dumps({'body': self.body, 'labels': [{'name': n} for n in self.pr_labels],
+                                             'head': {'sha': 'h1'}, 'base': {'sha': 'b0'}}))
         if path.startswith(f'repos/{REPO}/pulls/7/files'):
             assert '--paginate' in args
-            return Result(stdout=''.join(json.dumps(f) + '\n' for f in self.files))
+            files = [f if isinstance(f, dict) else {'filename': f, 'status': 'modified'} for f in self.files]
+            return Result(stdout=''.join(json.dumps({'previous_filename': None, **f}) + '\n' for f in files))
+        if path == f'repos/{REPO}/git/trees/h1?recursive=1':
+            return Result(stdout=json.dumps({'tree': [{'path': p, 'type': 'blob'} for p in self.tree]
+                                             + [{'path': 'apps', 'type': 'tree'}], 'truncated': bool(self.hidden)}))
+        m = re.fullmatch(rf'repos/{REPO}/contents/(.+)\?ref=(h1|b0)', path)
+        if m:
+            assert args[1:3] == ('-H', 'Accept: application/vnd.github.raw'), args
+            files = {**self.tree, **self.hidden} if m.group(2) == 'h1' else self.base
+            n = files.get(unquote(m.group(1)))
+            return Result(stdout='x\n' * (n - 1) + 'last') if n else Result(1, stderr='gh: Not Found (HTTP 404)')
+        if path == f'repos/{REPO}/pulls?state=open&per_page=100':
+            assert '--paginate' in args
+            return Result(stdout=''.join(json.dumps(p) + '\n' for p in self.open_pulls))
+        m = re.fullmatch(rf'repos/{REPO}/actions/workflows/root-cause\.yml/runs\?event=pull_request&head_sha=(\w+)'
+                         r'&per_page=1', path)
+        if m:
+            return Result(stdout=json.dumps({'workflow_runs': [self.runs[m.group(1)]] if m.group(1) in self.runs
+                                             else []}))
+        m = re.fullmatch(rf'repos/{REPO}/actions/runs/([0-9]+)/rerun', path)
+        if m and '-X' in args and any(r['id'] == int(m.group(1)) for r in self.runs.values()):
+            return Result(stdout='')
         m = re.fullmatch(rf'repos/{REPO}/issues/([0-9]+)', path)
         if m and int(m.group(1)) in self.issues:
             return Result(stdout=json.dumps(self.issues[int(m.group(1))]))
         return Result(1, stderr='gh: Not Found (HTTP 404)')
+
+    def reads(self, part):
+        return [c for c in self.calls if any(part in a for a in c)]
 
 
 def bug(title='Cache serves another branch', *labels):
@@ -65,11 +99,11 @@ def read(path):
         return f.read()
 
 
-def run(gh, *extra):
+def run(gh, *extra, target=('--pr', '7'), env=None):
     with tempfile.TemporaryDirectory() as d:
-        env = {'GITHUB_OUTPUT': os.path.join(d, 'out'), 'GITHUB_STEP_SUMMARY': os.path.join(d, 'sum')}
+        env = {'GITHUB_OUTPUT': os.path.join(d, 'out'), 'GITHUB_STEP_SUMMARY': os.path.join(d, 'sum'), **(env or {})}
         lines = []
-        code = rc.cli(['--repo', REPO, '--pr', '7', *extra], env=env, gh=gh, out=lines.append)
+        code = rc.cli(['--repo', REPO, *target, *extra], env=env, gh=gh, out=lines.append)
         outputs = dict(line.partition('=')[::2] for line in read(env['GITHUB_OUTPUT']).splitlines())
         summary = read(env['GITHUB_STEP_SUMMARY'])
     return code, outputs, lines, summary
@@ -184,6 +218,121 @@ class WhatABugFixBodyMustSay(unittest.TestCase):
             self.assertFalse(rc.is_test_file(p), p)
 
 
+class WhereTheCauseIs(unittest.TestCase):
+    """A Cause place counts only when its path is a changed file or a file at the head, and its line is in it."""
+
+    def check(self, cause, test='`apps/server/src/cache.test.ts`', **kw):
+        kw.setdefault('files', ('apps/server/src/cache.ts', 'apps/server/src/cache.test.ts'))
+        gh = FakeGh(f'Fixes #5\n\n**Cause:** {cause}\n\n**Regression test:** {test}', {5: bug()}, **kw)
+        code, out, _, _ = run(gh, '--mode', 'require')
+        return gh, out['status'], json.loads(out.get('missing') or '[]')
+
+    def test_a_place_that_is_no_line_of_a_file_here_is_no_location(self):
+        for cause in ('the retry hit example.com:443 too often.', 'broke in v1.2:3 somehow.', 'see `nowhere/fake.ts:1`.',
+                      'at `apps/server/src/cache.ts:51` (past its end)', 'at `cache.ts:0`',
+                      'https://github.com/other/r/blob/main/apps/x.ts#L1', 'https://github.com/o/r/blob/main/apps/no.ts#L1',
+                      'https://github.com/o/r/blob/main/apps/x.ts (no line)', 'at `server/cache.ts:4` (not a path end)'):
+            with self.subTest(cause=cause):
+                self.assertEqual(self.check(cause)[1:], ('lacking', ['cause location']))
+
+    def test_a_real_line_of_a_changed_file_or_a_file_at_the_head_is_a_location(self):
+        gone = ({'filename': 'old.ts', 'status': 'removed'},
+                {'filename': 'new.ts', 'status': 'renamed', 'previous_filename': 'was.ts'}, 'apps/server/src/cache.test.ts')
+        for cause, kw in (
+                ('at `cache.ts:42`, a shorter path', {}), ('at `src/cache.ts:50`, its last line', {}),
+                ('at a.py:5, a file the pull request does not change', {}), ('at `./a.ts:10`', {}),
+                ('see https://github.com/o/r/blob/fork/x/apps/x.ts#L60 (a ref with a slash)', {}),
+                ('the old line `cache.ts:70`', {'base': {**TREE, 'apps/server/src/cache.ts': 80}}),
+                ('in the deleted `old.ts:3`', {'files': gone, 'base': {'old.ts': 5, 'was.ts': 2}}),
+                ('in `was.ts:2`, before its rename', {'files': gone, 'base': {'old.ts': 5, 'was.ts': 2}}),
+                ('nowhere.ts:1, then `apps/x.ts:3`', {})):
+            with self.subTest(cause=cause):
+                self.assertEqual(self.check(cause, **kw)[1:], ('ok', []))
+
+    def test_the_tree_is_read_only_when_no_changed_file_fits(self):
+        gh = self.check('at `cache.ts:42`')[0]
+        self.assertEqual(gh.reads('git/trees'), [])
+        self.assertEqual(len(gh.reads('contents/')), 1)
+        gh = self.check('at `a.py:5`')[0]
+        self.assertEqual(len(gh.reads('git/trees')), 1)
+
+    def test_a_truncated_tree_reads_the_path_as_written(self):
+        self.assertEqual(self.check('at `deep/file.go:3`', hidden={'deep/file.go': 9})[1:], ('ok', []))
+        self.assertEqual(self.check('at `file.go:3`', hidden={'deep/file.go': 9})[1:], ('lacking', ['cause location']))
+
+    def test_a_failed_read_of_a_file_or_the_tree_is_could_not_read(self):
+        for part, cause in (('contents/', 'at `cache.ts:42`'), ('git/trees', 'at `a.py:5`')):
+            with self.subTest(part=part):
+                self.assertEqual(self.check(cause, fail=(part,))[1], 'could-not-read')
+
+    def test_reads_are_capped(self):
+        cause = ', '.join(f'`f{i}.ts:1`' for i in range(30))
+        gh, status, lacks = self.check(cause, tree={f'f{i}.ts': 0 for i in range(30)})
+        self.assertEqual((status, lacks), ('lacking', ['cause location']))
+        self.assertEqual(len(gh.reads('contents/')), rc.MAX_READS)
+
+
+class WhichTestCounts(unittest.TestCase):
+    def check(self, test, files=('apps/server/src/cache.ts', 'apps/server/src/cache.test.ts')):
+        body = f'Fixes #5\n\n**Cause:** at `cache.ts:42`.\n\n**Regression test:** {test}'
+        _, out, _, _ = run(FakeGh(body, {5: bug()}, files=files), '--mode', 'require')
+        return out['status'], json.loads(out['missing'])
+
+    def test_a_test_file_the_pull_request_deletes_does_not_count(self):
+        files = ('apps/server/src/cache.ts', {'filename': 'apps/server/src/cache.test.ts', 'status': 'removed'})
+        self.assertEqual(self.check('`apps/server/src/cache.test.ts`', files), ('lacking', ['test not changed']))
+        files = ('apps/server/src/cache.ts', {'filename': 'apps/server/src/cache.test.ts', 'status': 'added'})
+        self.assertEqual(self.check('`apps/server/src/cache.test.ts`', files), ('ok', []))
+
+    def test_a_github_link_to_the_changed_test_file_counts(self):
+        for test in ('https://github.com/o/r/blob/main/apps/server/src/cache.test.ts',
+                     '[the test](https://github.com/o/r/blob/abc123/apps/server/src/cache.test.ts#L5)',
+                     'https://github.com/o/r/blob/fork/x/apps/server/src/cache.test.ts'):
+            with self.subTest(test=test):
+                self.assertEqual(self.check(test), ('ok', []))
+        self.assertEqual(self.check('https://github.com/o/r/blob/main/apps/web/other.test.ts'),
+                         ('lacking', ['test not changed']))
+        self.assertEqual(self.check('https://github.com/other/r/blob/main/apps/server/src/cache.test.ts'),
+                         ('lacking', ['test file']))
+
+
+class ALinkedIssuesLabelChange(unittest.TestCase):
+    """--issue N: an issue's label changed; re-run the newest finished check of each open pull request linking it."""
+
+    PULLS = ({'number': 7, 'body': 'Fixes #5', 'sha': 'h7'}, {'number': 8, 'body': 'See #5', 'sha': 'h8'},
+             {'number': 9, 'body': 'Part of #4, #5', 'sha': 'h9'}, {'number': 10, 'body': 'Fixes #5', 'sha': 'h10'},
+             {'number': 11, 'body': 'Fixes #5', 'sha': 'h11'}, {'number': 12, 'body': '<!-- Fixes #5 -->', 'sha': 'h12'})
+    RUNS = {'h7': {'id': 70, 'status': 'completed'}, 'h8': {'id': 80, 'status': 'completed'},
+            'h9': {'id': 90, 'status': 'completed'}, 'h10': {'id': 100, 'status': 'in_progress'},
+            'h12': {'id': 120, 'status': 'completed'}}
+
+    def test_each_open_pull_request_that_links_the_issue_is_re_run(self):
+        gh = FakeGh('', open_pulls=self.PULLS, runs=self.RUNS)
+        code, out, lines, _ = run(gh, '--mode', 'require', target=('--issue', '5'), env={'GITHUB_WORKFLOW_REF': WORKFLOW})
+        self.assertEqual((code, out['status'], out['rerun']), (0, 'rerun', '[7, 9]'))
+        self.assertEqual([c[-1] for c in gh.reads('/rerun')], ['repos/o/r/actions/runs/70/rerun',
+                                                              'repos/o/r/actions/runs/90/rerun'])
+        self.assertIn('root-cause: issue #5 changed; re-ran #7, #9', lines)
+        self.assertEqual(gh.reads('pulls/7'), [], 'no pull request is checked here')
+
+    def test_no_workflow_file_or_a_failed_re_run_is_could_not_read(self):
+        for env, fail in (({}, ()), ({'GITHUB_WORKFLOW_REF': 'o/r@main'}, ()),
+                          ({'GITHUB_WORKFLOW_REF': WORKFLOW}, ('/rerun',))):
+            for mode, code in (('require', 1), ('report', 0)):
+                with self.subTest(env=env, fail=fail, mode=mode):
+                    gh = FakeGh('', open_pulls=self.PULLS[:1], runs=self.RUNS, fail=fail)
+                    got, out, lines, _ = run(gh, '--mode', mode, target=('--issue', '5'), env=env)
+                    self.assertEqual((got, out['status'], out['rerun']), (code, 'could-not-read', '[]'))
+                    self.assertTrue(any(line.startswith('::') and 'could not re-run' in line for line in lines))
+
+    def test_a_pull_request_or_an_issue_but_not_both(self):
+        for target in (('--pr', '7', '--issue', '5'), (), ('--issue', 'x'), ('--pr', '', '--issue', '')):
+            with self.subTest(target=target):
+                gh = FakeGh('Fixes #5', {5: bug()})
+                self.assertEqual(run(gh, '--mode', 'require', target=target)[0], 1)
+                self.assertEqual(gh.calls, [])
+
+
 class ModesAndOutputs(unittest.TestCase):
     def test_report_mode_warns_and_never_fails(self):
         code, out, lines, _ = run(FakeGh('Fixes #5', {5: bug()}))
@@ -212,14 +361,17 @@ class ModesAndOutputs(unittest.TestCase):
         self.assertTrue(all(line.count('::') <= 2 for line in lines))
 
     def test_the_action_passes_every_input_to_the_script(self):
-        action = yaml.safe_load(open(os.path.join(HERE, 'action.yml'), encoding='utf-8'))
+        with open(os.path.join(HERE, 'action.yml'), encoding='utf-8') as f:
+            action = yaml.safe_load(f)
         step = action['runs']['steps'][0]
-        for name in ('mode', 'labels', 'title', 'pr', 'repo'):
+        for name in ('mode', 'labels', 'title', 'pr', 'issue', 'repo'):
             env = next(k for k, v in step['env'].items() if v == f'${{{{ inputs.{name} }}}}')
             self.assertIn(f'"${env}"', step['run'], name)
         self.assertEqual(step['env']['GH_TOKEN'], '${{ inputs.token }}')
         self.assertEqual(action['inputs']['title']['default'], rc.DEFAULT_TITLE)
         self.assertEqual(action['inputs']['labels']['default'], rc.DEFAULT_LABELS)
+        self.assertIn("github.event_name == 'issues'", action['inputs']['issue']['default'])
+        self.assertEqual(set(action['outputs']), {'status', 'missing', 'issues', 'rerun'})
 
 
 if __name__ == '__main__':
