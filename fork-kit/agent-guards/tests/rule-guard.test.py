@@ -63,6 +63,7 @@ REFUSED = [
     ('gitStash', "bash -c 'git stash'"),
     ('gitStash', 'out=$(git stash)'),
     ('gitStash', 'env A=b timeout 30 git stash'),
+    ('gitStash', 'env --unset A --chdir /tmp git stash'),   # env's long flags that take a value
     ('gitStash', 'git stash -m list'),                 # a push with the message "list"
     ('gitStash', 'git ls-files -m | xargs git stash push --'),
     ('gitStash', 'xargs -I{} git stash push {} < files.txt'),
@@ -108,6 +109,10 @@ REFUSED = [
     ('heavy', 'vp run -r --cache --concurrency-limit 4 typecheck'),   # flags between the row's words
     ('heavy', 'vp run --cache -r test'),
     ('heavy', 'vp test --reporter dot run'),
+    ('heavy', 'vp test --reporter verbose'),                         # a flag's value is no filter
+    ('heavy', 'vp run -r test --reporter verbose'),
+    ('heavy', 'vp test run --config vitest.config.ts --reporter dot'),
+    ('heavy', 'knip --reporter json'),
     ('heredoc', 'cat > /tmp/brief.md <<EOF\nRun `vp test run <file>` first.\nEOF'),
     ('heredoc', 'cat > /tmp/brief.md <<-EOF\n\tRun `ls`.\n\tEOF'),
     ('heredoc', 'tee /tmp/b.md >/dev/null <<END\nthe `x` word\nEND'),
@@ -177,6 +182,14 @@ PASSED = [
     'vp run --filter @t3tools/web -r typecheck',
     'vp test src/x.test.ts run',
     'vp run typecheck',                                     # /tmp holds no package.json: no script to look up
+    'vp test --help',                                       # help runs nothing
+    'vp check --help',
+    'vp test -h',
+    'knip --help',
+    'vp run -r test --help',
+    'vp test --reporter verbose src/x.test.ts',
+    'vp test --coverage src/x.test.ts',                     # a flag with no value: the file after it narrows
+    'vp check --fix apps/web/src/x.ts',
 ]
 
 
@@ -262,6 +275,8 @@ class Configured(unittest.TestCase):
         # a fork clone with an upstream remote (gh picks "upstream" when no -R is given), one with gh-resolved set to
         # the fork, and a clone of the fork alone
         cls.both, cls.resolved, cls.alone = (os.path.join(cls.tmp, n) for n in ('both', 'resolved', 'alone'))
+        cls.bare = os.path.join(cls.tmp, 'bare')   # a fresh clone with no remotes
+        git(cls.tmp, 'init', '-q', '-b', 'work', cls.bare)
         for repo in (cls.both, cls.resolved, cls.alone):
             git(cls.tmp, 'init', '-q', '-b', 'work', repo)
             git(repo, 'remote', 'add', 'origin', f'git@github.com:{FORK}.git')
@@ -371,6 +386,208 @@ class Configured(unittest.TestCase):
         self.assertIn('git stash', why)
         self.assertIsNone(self.g.git_config('/tmp/x\x00y'))   # never raises
 
+    def test_a_git_dir_or_work_tree_it_cannot_see_is_an_unknown_folder(self):
+        """`--git-dir`, `--work-tree`, GIT_DIR and GIT_WORK_TREE to a variable are a folder it cannot see, as `git -C
+        "$VAR"` is; one it can see is where the remotes are read."""
+        for cmd in ('git --git-dir="$G" push upstream HEAD', 'git --git-dir "$G" push upstream HEAD',
+                    'git --work-tree="$G" push upstream HEAD', 'git --work-tree "$G" push upstream HEAD',
+                    'GIT_DIR="$G" git push upstream HEAD', 'GIT_WORK_TREE="$G" git push upstream HEAD',
+                    'env GIT_DIR="$G/.git" git push upstream HEAD'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.tmp), cmd)
+        for cmd in ('git --git-dir="$G" push origin HEAD', 'GIT_DIR="$G" git push origin HEAD'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.tmp), cmd)
+        self.assertTrue(self.up(f'git --git-dir={self.both}/.git push', self.tmp))   # its branch's remote is upstream
+        self.assertTrue(self.up('GIT_DIR=both/.git git push', self.tmp))
+        self.assertFalse(self.up(f'git --git-dir={self.alone}/.git push', self.both))
+        self.assertFalse(self.up(f'GIT_DIR={self.alone}/.git git push', self.both))
+
+    def test_gh_in_a_folder_it_cannot_see_with_no_clone_to_go_on_is_refused(self):
+        """`cd "$WT" && gh pr create ..` from a folder that is no clone: gh picks a repo from $WT's remotes, which the
+        guard cannot read. Naming the repo passes; in a clone it can see, that clone's remotes are used (worktrees of
+        one clone share them)."""
+        for cwd in (self.tmp, None):
+            for cmd in ('cd "$WT" && gh pr create -t x -b y', 'cd "$WT" && gh issue comment 5 -b x',
+                        'cd "$WT" && gh api repos/{owner}/{repo}/issues -f title=x', 'pushd "$WT" && gh pr merge 3'):
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    self.assertTrue(self.up(cmd, cwd), cmd)
+        for cmd, cwd in ((f'cd "$WT" && gh pr create -R {FORK} -t x -b y', self.tmp),
+                         (f'cd "$WT" && GH_REPO={FORK} gh pr create -t x -b y', self.tmp),
+                         ('cd "$WT" && gh pr view 5', self.tmp), ('cd "$WT" && gh pr create -t x -b y', self.alone),
+                         ('gh pr create -t x -b y', self.tmp)):   # a folder it sees that is no clone: gh stops itself
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        self.assertTrue(self.up('cd "$WT" && gh pr create -t x -b y', self.both))
+
+    def test_gh_repo_set_by_export_earlier_in_the_command_names_the_repo(self):
+        """The refusal's own advice, given as `export GH_REPO=..` before the gh command, counts as naming the repo;
+        `unset GH_REPO` takes it back."""
+        for cmd, cwd in ((f'export GH_REPO={FORK}; cd "$WT" && gh pr create -t x', self.tmp),
+                         (f'export GH_REPO={FORK} && gh pr create -t x -b y', self.both),
+                         (f'export A=1 GH_REPO={FORK}\ncd "$WT"\ngh issue comment 5 -b x', None)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        for cmd, cwd in ((f'export GH_REPO={UP}; gh pr create -t x -b y', self.alone),
+                         (f'export GH_REPO={FORK}; unset GH_REPO; cd "$WT" && gh pr create -t x', self.tmp),
+                         (f'export GH_REPO={FORK}; unset GH_REPO; gh pr create -t x', self.both)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertTrue(self.up(cmd, cwd), cmd)
+        with mock.patch.dict(os.environ, {'GH_REPO': FORK}):   # the agent's own environment, unset in the call
+            self.assertFalse(self.up('gh pr create -t x', self.both))
+            self.assertTrue(self.up('unset GH_REPO; gh pr create -t x', self.both))
+
+    def test_an_export_that_may_not_reach_gh_names_no_repo(self):
+        """Only an export that runs for sure in gh's own shell before it counts: one in a subshell, `$(..)`, a child
+        shell, a pipe, the background, a branch gh is not in, after a loop, a function body or behind `&&`/`||` before
+        a `;` may not reach gh, so it can only make the guard stricter (GH_REPO unknown: refused with no -R)."""
+        x, e = 'gh pr create -t x -b y', f'export GH_REPO={FORK}'
+        for cmd in (f'({e}); {x}', f'if false; then {e}; fi; {x}', f'false && {e}; {x}', f'bash -c "{e}"; {x}',
+                    f'{e} | cat; {x}', f'cat f | {e}; {x}', f'{e} & {x}', f'true || {e} && {x}', f'false && {e} || {x}',
+                    f'echo $({e}); {x}', f'echo `{e}`; {x}', f'for i in 1; do {e}; done; {x}',
+                    f'while false; do {e}; done\n{x}', f'case a in b) {e};; esac; {x}', f'false && {{ {e}; }}; {x}',
+                    f'{{ {e}; }} | cat; {x}', f'f() {{ {e}; }}; {x}', f'function f {{ {e}; }}; {x}',
+                    f'GH_REPO={FORK}; {x}', f"bash <<'EOF'\n{e}\nEOF\n{x}", f'export A=1; {x}; {e}',
+                    f'if x; then {e}; else {x}; fi', f'case a in b) {e};; c) {x};; esac', f'if {e}; then {x}; fi',
+                    f'{e}; for i in a b; do {x}; unset GH_REPO; done',   # the next pass
+                    f'{e}; f() {{ {x}; }}; unset GH_REPO; f'):   # a body runs with what is set when it is called
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.both), cmd)
+        for cmd, cwd in ((f'({e}; {x})', self.both), (f'{{ {e}; }}; {x}', self.both), (f'{{ {e}; }} && {x}', self.both),
+                         (f'cd "$WT" && {e} && gh pr create -t x', self.tmp), (f'{e}; cd "$WT" && {x}', self.tmp),
+                         (f'eval "{e}"; {x}', self.both), (f'bash -c "{e}; {x}"', self.both),
+                         (f'echo $({e}; {x})', self.both), (f'(cd "$WT" && {e} && {x})', self.tmp),
+                         (f'if true; then gh pr create -R {FORK} -t x; fi', self.both)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        for cmd in (f'if x; then {e}; {x}; fi', f'for i in a b; do {e}; {x}; done', f'case a in b) {e}; {x};; esac',
+                    f'f() ({e}; {x}); f', f'{e}; if true; then {x}; fi', f'{e}; while read n; do {x}; done'):
+            with self.subTest(cmd=cmd):   # in the same branch or body, after the export: it reaches gh
+                self.assertFalse(self.up(cmd, self.both), cmd)
+        why = self.g.decide(f'false && {e}; {x}', self.both)
+        self.assertIn('may not reach', why)
+        self.assertIn('-R OWNER/FORK', why)
+        with mock.patch.dict(os.environ, {'GH_REPO': FORK}):   # an unset that may not run, or env -u: refused too
+            for cmd in (f'if false; then unset GH_REPO; fi; {x}', f'false && unset GH_REPO; {x}', f'env -u GH_REPO {x}',
+                        f'env --unset=GH_REPO {x}', f'env --unset GH_REPO {x}', f'env -iu A {x}',
+                        f'env -uGH_REPO {x}', f'env -i PATH=/bin {x}', f'export -n GH_REPO; {x}',
+                        f'{{ unset GH_REPO; }}; {x}', f'eval unset GH_REPO; {x}'):
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(self.up(cmd, self.both), cmd)
+            for cmd in (f'(unset GH_REPO); {x}', f'bash -c "unset GH_REPO"; {x}', f'env -u A {x}'):
+                with self.subTest(cmd=cmd):   # it does not reach gh, and the agent's GH_REPO names the fork
+                    self.assertFalse(self.up(cmd, self.both), cmd)
+
+    def test_a_subshell_or_child_shell_cd_stays_there(self):
+        """`(cd DIR)` and `bash -c 'cd DIR'` leave the folder of the commands after them as it was."""
+        for cmd in (f'(cd {self.alone}); gh pr create -t x', f'bash -c "cd {self.alone}"; gh pr create -t x',
+                    f'echo $(cd {self.alone}); gh pr create -t x'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.both), cmd)
+        self.assertFalse(self.up(f'(cd {self.alone} && gh pr create -t x)', self.both))
+
+    def test_a_gh_repo_this_guard_cannot_read_is_refused(self):
+        """GH_REPO from a variable or `$(..)`: the repo gh writes cannot be told. Naming it with -R passes."""
+        for cmd in ('export GH_REPO=$X; gh pr create -t x -b y', 'GH_REPO=$X gh pr create -t x -b y',
+                    'GH_REPO="$(cat f)" gh issue comment 1 -b x', f'GH_REPO={FORK.split("/")[0]}/$N gh pr merge 3',
+                    'env GH_REPO=$X gh pr create -t x', 'export GH_REPO=$X && cd "$WT" && gh pr create -t x'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.alone), cmd)
+        self.assertIn('cannot read', self.g.decide('GH_REPO=$X gh pr create -t x', self.alone))
+        for cmd in (f'GH_REPO=$X gh pr create -R {FORK} -t x', 'GH_REPO=$X gh pr view 5',
+                    f'GH_REPO=$X gh api repos/{FORK}/issues -f a=b', 'GH_REPO=$X gh pr create --help'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.alone), cmd)
+
+    def test_a_secret_or_variable_of_the_upstream_org_is_refused(self):
+        """`--org` naming an owner of ruleGuard.upstreamRepos writes upstream's org; `--repos` naming an upstream repo
+        on a user's or an org's secret counts as naming that repo."""
+        for cmd in ('gh secret set X -o example-up', 'gh variable set X --org example-up --body y',
+                    'gh secret set X --org=EXAMPLE-UP -b y', 'gh secret delete X -oexample-up',
+                    'gh variable delete X --org example-up', f'gh secret set X --org other --repos {UP}',
+                    f'gh secret set X --user --repos=x/y,{UP}', 'gh variable set V --org example-up -r a,b',
+                    f'gh secret set X --user -r {UP}', 'gh secret set X --org "$ORG" -b y'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.alone), cmd)
+        for cmd in ('gh secret set X --org example-fork -b y', f'gh secret set X --user --repos {FORK}',
+                    'gh secret set X --org other --repos repo,other-repo', 'gh secret list --org example-up',
+                    'gh variable set V -b --org'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.alone), cmd)
+
+    def test_help_as_the_value_of_a_flag_is_no_help(self):
+        """gh hands the word after a flag that takes a value to that flag (gh's own flag tables), so `--help` there
+        asks for no help and the command runs; after a switch it is help. `-h` is `--homepage` for gh repo edit."""
+        for cmd in (f'gh issue comment 1 -R {UP} --body-file --help', f'gh pr create -R {UP} -l --help',
+                    f'gh pr create -R {UP} -T --help', f'gh api repos/{UP}/issues -X POST -H --help',
+                    f'gh pr close 5 -R {UP} --comment --help', f'gh repo edit {UP} -h https://x.example',
+                    f'gh pr merge 5 -R {UP} -A --help', f'gh label create x -R {UP} -d --help',
+                    f'gh pr edit 5 -R {UP} --add-label --help', f'gh pr create -R {UP} --head -h'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.alone), cmd)
+        for cmd in (f'gh pr comment 5 -R {UP} -e --help', f'gh pr create -R {UP} -d --help',
+                    f'gh pr review 5 -R {UP} --comment --help', f'gh repo edit {UP} --help',
+                    f'gh pr merge 5 -R {UP} -d -h', f'gh api repos/{UP}/issues -i --help'):
+            with self.subTest(cmd=cmd):   # after a switch it is help
+                self.assertFalse(self.up(cmd, self.alone), cmd)
+
+    def test_the_word_after_a_switch_is_read_as_gh_reads_it(self):
+        """`-m` (pr merge --merge), `-f` (pr create --fill, label create --force) and `--comment` (pr review) take no
+        value there: the -R after them names the repo."""
+        for cmd in (f'gh pr merge 5 -m -R {UP}', f'gh pr create -f -R {UP}', f'gh label create x -f -R {UP}',
+                    f'gh pr review 5 --comment -R {UP} -b x', f'gh pr merge 5 -m https://github.com/{UP}/pull/5'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.alone), cmd)
+        self.assertFalse(self.up(f'gh pr comment 5 -b -R{UP} -R {FORK}', self.alone))   # -b's text, then the fork
+
+    def test_a_gh_secret_or_variable_of_a_user_or_org_names_no_repo(self):
+        """`gh secret|variable` with `--user` or `--org` targets no repo: nothing for gh to pick."""
+        for cmd in ('cd "$WT" && gh secret set FOO --user', 'cd "$WT" && gh secret set FOO -u',
+                    'cd "$WT" && gh secret set FOO --org example-org', 'cd "$WT" && gh secret set FOO -o example-org',
+                    'cd "$WT" && gh secret set FOO --org=example-org', 'cd "$WT" && gh secret delete FOO --org x',
+                    'cd "$WT" && gh variable set V --org example-org -b 1', 'cd "$WT" && gh variable delete V -ox'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, self.tmp), cmd)
+        self.assertFalse(self.up('gh secret set FOO --user', self.both))
+        for cmd in ('cd "$WT" && gh secret set FOO', 'cd "$WT" && gh secret set FOO --env prod',
+                    'cd "$WT" && gh variable set V -b --org'):   # --org as -b's value: still the repo's variable
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, self.tmp), cmd)
+        self.assertTrue(self.up('gh secret set FOO', self.both))
+
+    def test_gh_help_passes_everywhere(self):
+        for cmd, cwd in (('gh pr create --help', self.both), ('gh pr comment -h', self.both),
+                         ('gh pr comment 5 --help', self.both), (f'gh api repos/{UP}/issues -X POST --help', self.both),
+                         ('cd "$WT" && gh pr create --help', self.tmp), ('cd "$WT" && gh issue comment -h', None)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertFalse(self.up(cmd, cwd), cmd)
+        for cmd in ('gh pr comment 5 -b --help', 'gh pr comment 5 --body -h', 'gh pr comment 5 -b x -- --help'):
+            with self.subTest(cmd=cmd):   # text given to a flag, or a word after `--`: no help asked for
+                self.assertTrue(self.up(cmd, self.both), cmd)
+        self.assertTrue(self.up(f'gh pr comment -b x -- https://github.com/{UP}/pull/1', self.alone))
+
+    def test_the_reason_for_an_unseen_gh_pick_says_why_it_cannot_be_told(self):
+        """No remote to go on, no clone, or no folder given: each said as it is."""
+        cmd = 'cd "$WT" && gh pr create -t x'
+        why = self.g.decide(cmd, self.bare)
+        self.assertIn('with no GitHub remote to go on', why)
+        self.assertNotIn('no clone', why)
+        self.assertIn('from a folder that is no clone', self.g.decide(cmd, self.tmp))
+        why = self.g.decide(cmd, None)
+        self.assertIn('given no folder', why)
+        self.assertNotIn('no clone', why)
+        self.assertFalse(self.up('gh pr create -t x', self.bare))   # a clone it sees, no remote: gh stops itself
+
+    def test_with_no_cwd_an_absolute_git_dir_or_folder_is_used(self):
+        for cmd in (f'git --git-dir={self.both}/.git push upstream HEAD', f'git --git-dir {self.both}/.git push',
+                    f'GIT_DIR={self.both}/.git git push', f'git -C {self.both} push', f'git -C {self.both} pu HEAD'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.up(cmd, None), cmd)
+        for cmd in (f'git --git-dir={self.alone}/.git push', f'git -C {self.alone} push upstream HEAD',
+                    'git --git-dir=both/.git push', 'git -C both push'):   # relative with no folder: nothing to read
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.up(cmd, None), cmd)
+
     def test_an_error_judging_one_part_does_not_skip_the_others(self):
         with mock.patch.object(self.g, 'push_upstream', side_effect=RuntimeError('boom')):
             self.assertIn('git stash', self.g.decide('git push origin HEAD && git stash', self.both))
@@ -441,6 +658,8 @@ class Scripts(unittest.TestCase):
                                           'typecheck': 'effect-tsgo tsrs --noEmit'})):
             with open(os.path.join(where, 'package.json'), 'w') as f:
                 json.dump({'name': 'x', 'scripts': scripts}, f)
+        with open(os.path.join(cls.tmp, 'pnpm-workspace.yaml'), 'w') as f:
+            f.write('packages:\n  - packages/*\n')
 
     @classmethod
     def tearDownClass(cls):
@@ -465,6 +684,48 @@ class Scripts(unittest.TestCase):
                          ('cd packages/a && vp run tc', self.tmp), ('vp run tc', os.path.join(self.pkg, 'src'))):
             with self.subTest(cmd=cmd, cwd=cwd):
                 self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_runner_flags_before_the_script_name_do_not_hide_it(self):
+        for cmd in ('vp run --concurrency-limit 4 test', 'vp run --concurrency-limit=4 tc', 'vp run --if-present test',
+                    'vp run --log grouped typecheck', 'vp run -v test', 'pnpm -w test', 'pnpm -s test',
+                    'pnpm --silent test', 'pnpm -s run test', 'npm -s test', 'npm --silent test',
+                    'npm --silent run test', 'yarn -s tc'):
+            with self.subTest(cmd=cmd):
+                why = G.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('package.json', why)
+        # -w (--workspace-root) of vp and pnpm runs the workspace root's script, from any folder in it
+        for cmd in ('pnpm -w test', 'vp run -w tc', 'pnpm --workspace-root run typecheck'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(G.decide(cmd, self.pkg), cmd)
+        for cmd, cwd in (('vp run --concurrency-limit 4 test', self.pkg), ('pnpm -s test', self.pkg),
+                         ('pnpm -s install', self.tmp), ('npm -w packages/a test', self.tmp),
+                         ('npm --workspace=packages/a test', self.tmp), ('pnpm -C packages/a test', self.tmp),
+                         ('pnpm -F x test', self.tmp), ('vp run --concurrency-limit 4 fmt', self.tmp),
+                         ('vp run --help', self.tmp), ('pnpm -s', self.tmp)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_after_a_cd_it_cannot_follow_a_script_is_the_workspace_roots(self):
+        """`cd "$VAR"`: the folder is unknown, so the script is looked up at the root of the workspace it sees (refuse
+        the whole-suite scripts), not in the folder it saw last."""
+        for cmd, cwd in (('cd "$ROOT" && vp run test', self.pkg), ('cd "$X" && pnpm tc', self.pkg),
+                         ('pushd "$X" && npm test', os.path.join(self.pkg, 'src')),
+                         ('cd "$PKG" && vp run test', self.tmp)):
+            with self.subTest(cmd=cmd, cwd=cwd):
+                self.assertIsNotNone(G.decide(cmd, cwd), cmd)
+        with tempfile.TemporaryDirectory() as bare:   # no package.json above: nothing to look up
+            for cmd, cwd in (('cd "$PKG" && vp run fmt', self.pkg), ('cd "$WT" && vp run test', bare),
+                             ('cd "$PKG" && vp run test src/a.test.ts', self.tmp)):
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    self.assertIsNone(G.decide(cmd, cwd), cmd)
+
+    def test_the_reason_after_a_cd_it_cannot_follow_names_a_one_package_run(self):
+        why = G.decide('cd "$WT/packages/a" && vp run test', self.pkg)
+        self.assertIn('cannot know', why)
+        self.assertIn('`vp run --filter PKG test`', why)
+        self.assertIn('literal path', why)
+        self.assertNotIn('--filter PKG', G.decide('vp run test', self.tmp))   # a folder it knows: no such advice
 
     def test_heavy_off_passes_scripts_too(self):
         machine = fx.machine_file(tempfile.mkdtemp(dir=self.tmp), {'ruleGuard': {'off': ['heavy']}})
