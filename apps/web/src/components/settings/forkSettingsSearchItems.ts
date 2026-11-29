@@ -327,6 +327,13 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "assistant-look",
+    title: "Assistant chat view",
+    to: FORK_PAGE,
+    searchTerms: ["assistant chat view assistantChatView texting bubbles face look"],
+    environmentOnly: true,
+  },
+  {
     id: "owner-questions-page",
     title: "Issues opens Waiting on you",
     to: FORK_PAGE,
