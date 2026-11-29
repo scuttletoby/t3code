@@ -13,6 +13,15 @@ nothing.
 
 ## After ci/v14
 
+### frame-time: a p99 frame-time gate per scene (#863)
+
+New action: [`frame-time`](actions/frame-time/README.md). It reads a benchmark step's frame times (one JSON file per
+run, pooled per scene) for the base build and the change, measured on the same machine, and fails when a scene's p99
+frame time is more than `max_slower_pct` percent and more than `min_slower_ms` slower than the base, is over its
+`budget_ms`, or was not measured (missing, or fewer than `min_samples` frames). Files from two machines, in a bad
+format or given twice, and a scene the baseline has no usable frames of (unless the config marks it `budget_only`),
+judge nothing (exit 2).
+
 ### deploy: the general deploy flow, project adapters (#856)
 
 New action: [`deploy`](actions/deploy/README.md). It runs build, migrate, install, smoke test and tag for one version
