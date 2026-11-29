@@ -30,6 +30,15 @@ import * as ProjectEnrichmentService from "../../project/ProjectEnrichmentServic
 import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
+import * as LensArmOverrides from "./lensArmOverrides.ts";
+import {
+  drivenByAnotherAgent,
+  requiredCheckNames,
+  requiredCheckRulesets,
+  runLensArm,
+  type LensArmRequest,
+  type LensArmWorld,
+} from "./lensArmRun.ts";
 import { planLensReport } from "./lensReport.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -146,7 +155,11 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
 const GH_TIMEOUT = Duration.seconds(60);
 const MAX_PAGES = 20;
 const POST_FIELDS =
-  "body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
+  "id body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
+
+/** What one GraphQL read says of the pull request itself; two reads that differ here are not one read. */
+const pullFacts = (pr: Record<string, unknown>) =>
+  JSON.stringify([pr.state, pr.isDraft, pr.headRefOid, pr.baseRefName, pr.headRefName]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -162,6 +175,7 @@ const postOf = (node: Record<string, unknown>, when: unknown): RawPost => {
     association: typeof node.authorAssociation === "string" ? node.authorAssociation : null,
     edited: typeof node.includesCreatedEdit === "boolean" ? node.includesCreatedEdit : null,
     hidden: typeof node.isMinimized === "boolean" ? node.isMinimized : null,
+    nodeId: typeof node.id === "string" ? node.id : null,
   };
 };
 
@@ -197,6 +211,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
   const children = yield* LensChildren.make(config.stateDir);
+  const postedOverrides = yield* LensArmOverrides.make(config.stateDir);
 
   const run = (cwd: string, command: string, args: ReadonlyArray<string>, stdin?: string) =>
     runner
@@ -261,7 +276,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           message: `#${number} has more than ${MAX_PAGES * 100} ${key}: not all read`,
         });
       }
-      const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){state headRefOid baseRefName headRefName ${connection.replace("$AFTER", "after:$after")}}}}`;
+      const query = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){state isDraft headRefOid baseRefName headRefName ${connection.replace("$AFTER", "after:$after")}}}}`;
       const out: ProcessRunner.ProcessRunOutput = yield* gh(cwd, [
         "api",
         "graphql",
@@ -298,6 +313,11 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       if (pr === null || conn === null || !Array.isArray(conn.nodes)) {
         return yield* new LensReadError({
           message: `page ${page + 1} of #${number}'s ${key} is missing from GitHub's answer: not all read`,
+        });
+      }
+      if (pull !== null && pullFacts(pull) !== pullFacts(pr)) {
+        return yield* new LensReadError({
+          message: `#${number} changed while its ${key} were read (state, draft, head or base): not one read`,
         });
       }
       pull = pr;
@@ -363,6 +383,18 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         number,
         `reviews(first:100,$AFTER){pageInfo{hasNextPage endCursor} nodes{state submittedAt ${POST_FIELDS} comments(first:100){totalCount nodes{state createdAt publishedAt ${POST_FIELDS}}}}}`,
       );
+      // Two queries: both must read the same pull request, or the posts are not of one moment (a review read
+      // after a push, a draft flag of before), and the read fails rather than plan on part of it.
+      if (reviews.pull === null) {
+        return yield* new LensReadError({
+          message: `#${number}'s reviews could not be read: GitHub no longer finds the pull request`,
+        });
+      }
+      if (pullFacts(reviews.pull) !== pullFacts(comments.pull)) {
+        return yield* new LensReadError({
+          message: `#${number} changed between reading its comments and its reviews (state, draft, head or base): read it again`,
+        });
+      }
       const reviewPosts: RawPost[] = [];
       const inlinePosts: RawPost[] = [];
       for (const review of reviews.nodes) {
@@ -391,6 +423,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         head: String(pr.headRefOid ?? ""),
         base: String(pr.baseRefName ?? ""),
         headBranch: String(pr.headRefName ?? ""),
+        ...(typeof pr.isDraft === "boolean" ? { draft: pr.isDraft } : {}),
         posts: [
           ...comments.nodes.map((node) => postOf(node, node.createdAt)),
           ...reviewPosts,
@@ -606,7 +639,10 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     ),
   };
 
-  /** One report at a time: a repeat sent while the first is posting finds that post, never posts twice. */
+  /**
+   * One post at a time, lens_report's and lens_arm's alike: a repeat sent while the first is posting finds that
+   * post, never posts twice, and no lens report goes up between lens_arm's read and its override.
+   */
   const reportLock = yield* Semaphore.make(1);
   const noStart = () =>
     Effect.succeed<StartAnswer>({ type: "refused", code: "orchestration_error", message: "none" });
@@ -682,12 +718,152 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       );
   });
 
+  /**
+   * lens_arm for an orchestrator (lensArmRun.ts): the same reads as lens_start; the override goes up as a new issue
+   * comment, and auto-merge is turned on with gh, pinned to the head the second plan read.
+   */
+  const arm = Effect.fn("LensStartServer.arm")(function* (
+    args: LensArmRequest & { readonly threadId: ThreadId; readonly projectId: ProjectId },
+  ) {
+    const world = yield* worldFor({
+      threadId: args.threadId,
+      projectId: args.projectId,
+      start: noStart,
+    });
+    const repo = world.repo;
+    const armWorld: LensArmWorld = {
+      rules: world.rules,
+      repo,
+      readPull: world.readPull,
+      readFile: world.readFile,
+      readChanges: world.readChanges,
+      // From the calling thread's own record, never a list of children: a lens delegate_task started, a lens's
+      // own sub-agent and a child no list kept are refused alike. A thread not found is refused too.
+      callerDelegated: threads.getThreadShell(args.threadId).pipe(
+        Effect.map((shell) => shell === null || drivenByAnotherAgent(shell)),
+        Effect.orElseSucceed(() => true),
+      ),
+      poster: Effect.gen(function* () {
+        const out = yield* gh(world.cwd, ["api", "user", "--jq", ".login"]);
+        if (out.code !== 0) {
+          return yield* new LensReadError({
+            message: `gh could not say which login T3 posts as: ${out.stderr.trim().slice(0, 300)}`,
+          });
+        }
+        return out.stdout.trim() || null;
+      }),
+      requiredChecks: Effect.fn("LensStartServer.requiredChecks")(function* (branch: string) {
+        const encoded = branch.split("/").map(encodeURIComponent).join("/");
+        // The rules GitHub enforces on the branch (rulesets), and its classic branch protection.
+        const rules = yield* ghJson(world.cwd, [
+          "api",
+          `repos/${repo}/rules/branches/${encoded}?per_page=100`,
+        ]);
+        if (Array.isArray(rules) && rules.length >= 100) {
+          return yield* new LensReadError({
+            message: `${branch} has 100 or more rules: not all read`,
+          });
+        }
+        // Who may bypass each ruleset that requires checks: T3 posts and arms as its gh login, an admin. One GitHub
+        // does not show (404, as an organization's may be) is read as one T3's login may bypass.
+        const rulesets = new Map<number, unknown>();
+        for (const id of requiredCheckRulesets(rules)) {
+          const out = yield* gh(world.cwd, ["api", `repos/${repo}/rulesets/${id}`]);
+          if (out.code === 0) {
+            rulesets.set(id, yield* decodeJson(out.stdout).pipe(Effect.orElseSucceed(() => null)));
+          } else if (!/\(HTTP 404\)|Not Found/u.test(out.stderr)) {
+            return yield* new LensReadError({
+              message: `GitHub could not say who may bypass ruleset ${id}: ${out.stderr.trim().slice(0, 300)}`,
+            });
+          }
+        }
+        const branchRead = yield* ghJson(world.cwd, ["api", `repos/${repo}/branches/${encoded}`]);
+        return requiredCheckNames(rules, branchRead, rulesets);
+      }),
+      postComment: Effect.fn("LensStartServer.armPost")(function* (pr: number, body: string) {
+        const posted = yield* ghJson(
+          world.cwd,
+          ["api", "--method", "POST", `repos/${repo}/issues/${pr}/comments`, "--input", "-"],
+          yield* encodeCommentBody({ body }),
+        );
+        return {
+          id: isRecord(posted) && typeof posted.id === "number" ? posted.id : null,
+          nodeId: isRecord(posted) && typeof posted.node_id === "string" ? posted.node_id : null,
+          url: isRecord(posted) && typeof posted.html_url === "string" ? posted.html_url : null,
+        };
+      }),
+      readComment: Effect.fn("LensStartServer.readComment")(function* (id: number) {
+        const out = yield* gh(world.cwd, [
+          "api",
+          `repos/${repo}/issues/comments/${id}`,
+          "--jq",
+          ".node_id",
+        ]);
+        if (out.code === 0) return { nodeId: out.stdout.trim() || null };
+        if (/\(HTTP 404\)|Not Found/u.test(out.stderr)) return null;
+        return yield* new LensReadError({
+          message: `GitHub could not say whether T3's override is still there: ${out.stderr.trim().slice(0, 300)}`,
+        });
+      }),
+      hideComment: Effect.fn("LensStartServer.hideComment")(function* (nodeId: string) {
+        const answer = yield* ghJson(world.cwd, [
+          "api",
+          "graphql",
+          "-f",
+          "query=mutation($id:ID!){minimizeComment(input:{subjectId:$id,classifier:OUTDATED}){minimizedComment{isMinimized}}}",
+          "-f",
+          `id=${nodeId}`,
+        ]);
+        const data = isRecord(answer) && isRecord(answer.data) ? answer.data : {};
+        const minimize = isRecord(data.minimizeComment) ? data.minimizeComment : {};
+        const comment = isRecord(minimize.minimizedComment) ? minimize.minimizedComment : {};
+        if (comment.isMinimized !== true) {
+          return yield* new LensReadError({ message: "GitHub did not hide the comment" });
+        }
+      }),
+      postedOverrides,
+      autoMerge: Effect.fn("LensStartServer.autoMerge")(function* ({
+        pr,
+        head,
+        method,
+      }: Parameters<LensArmWorld["autoMerge"]>[0]) {
+        // As pr_queue.arm: --match-head-commit, so GitHub refuses a head that moved meanwhile; never
+        // --delete-branch (GitHub would close the pull requests stacked on this one).
+        const out = yield* gh(world.cwd, [
+          "pr",
+          "merge",
+          String(pr),
+          "--repo",
+          repo ?? "",
+          "--auto",
+          `--${method}`,
+          "--match-head-commit",
+          head,
+        ]);
+        return out.code === 0
+          ? ({ type: "on" } as const)
+          : ({
+              type: "refused",
+              reason: out.stderr.trim().slice(0, 300) || `gh exited ${out.code}`,
+            } as const);
+      }),
+    };
+    return yield* reportLock.withPermits(1)(
+      runLensArm(armWorld, {
+        pr: args.pr,
+        ...(args.head === undefined ? {} : { head: args.head }),
+        ...(args.why === undefined ? {} : { why: args.why }),
+      }),
+    );
+  });
+
   return {
     worldFor,
     startInRequest,
     startForWait,
     action,
     report,
+    arm,
     waitForCiAction: "lens_start" as const,
   };
 });

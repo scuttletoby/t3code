@@ -40,6 +40,7 @@ import { WorktreeToolkit } from "../mcp/toolkits/worktree/tools.ts";
 import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import { MCP_T3_TOOL_NOT_ALLOWED, mcpT3ToolGroup, mcpT3ToolNarrowGroups } from "./mcpProfile.ts";
 import { installFillerDelegateServer } from "./fillerDelegate.ts";
+import { LENS_ARM_OFF, LENS_ARM_TOOL } from "./reviewRules/lensArmTool.ts";
 import { LENS_REPORT_OFF, LENS_REPORT_TOOL } from "./reviewRules/lensReport.ts";
 import { installLensStartServer } from "./reviewRules/lensStartServer.ts";
 import {
@@ -184,7 +185,7 @@ const HOLD_TIMED_OUT =
   "T3 is still working out this thread's MCP profile for the turn that just started, or that check stopped; the profile applies again once it ends or the thread's next turn starts. Try again in a moment.";
 
 /** Fork (review rules): the tools listed and callable only where the thread's project has review rules on. */
-const LENS_TOOLS: ReadonlySet<string> = new Set([LENS_START_TOOL, LENS_REPORT_TOOL]);
+const LENS_TOOLS: ReadonlySet<string> = new Set([LENS_START_TOOL, LENS_REPORT_TOOL, LENS_ARM_TOOL]);
 
 /** Recent refused sets, by thread, with when each stops being reused. */
 const refused = new Map<string, { readonly set: T3ToolSet; readonly until: number }>();
@@ -265,11 +266,16 @@ const makeVisible = Effect.gen(function* () {
       if (method === "tools/list") return false;
       return yield* new T3ToolOutsideProfile({ message: t3ToolRefusal(set, target) });
     }
-    // Fork (review rules): lens_start and lens_report only where the thread's project has review rules on.
+    // Fork (review rules): lens_start, lens_report and lens_arm only where the thread's project has review rules on.
     if (!LENS_TOOLS.has(target) || (yield* lensStartOn(thread.threadId))) return true;
     if (method === "tools/list") return false;
     return yield* new T3ToolOutsideProfile({
-      message: target === LENS_REPORT_TOOL ? LENS_REPORT_OFF : LENS_START_OFF,
+      message:
+        target === LENS_REPORT_TOOL
+          ? LENS_REPORT_OFF
+          : target === LENS_ARM_TOOL
+            ? LENS_ARM_OFF
+            : LENS_START_OFF,
     });
   });
 });
