@@ -2,6 +2,7 @@
 """t3-capacity: may one more piece of work start here? A thin caller of `heavy facts` (lib/heavy_facts.py).
 
   t3-capacity [--kind KIND] [--long] [MB]
+  t3-capacity --reservations
   t3-capacity -h | --help
 
 MB alone (default 3072): do MB fit the free budget at pressure level "ok". --kind: does the capacity rule admit one
@@ -12,7 +13,12 @@ Output: ONE line (#1150), so nobody needs to pipe it to see the answer:
   OK: free=<MB>MB need=<MB>MB available=<MB>MB swapfree=<MB>MB disk=<GB>GB
   NOT OK: <why> (free=<MB>MB need=<MB>MB available=<MB>MB swapfree=<MB>MB disk=<GB>GB)
 with ` held=<MB>MB` after available= when reservations (reserve.d) hold memory back from this caller (--long names
-them), and ` notes=<n>` at the end when heavy facts has notes (--long shows them). It reads the reservations itself,
+them), ` notes=<n>` when heavy facts has notes (--long shows them), and last ` reservations=<name>:<MB>MB/until-<end>`
+(`<name>:own/until-<end>` for the caller's own; comma-separated) naming every reservation of reserve.d that holds
+now with its end, so whoever reads the answer is reminded of it. Every reservation ends (lib/heavy_facts.py
+line_end: its until=, its ttl=, else 7 days after its file was last written); one past its end holds nothing, and
+each such line gets one line on stderr, `t3-capacity: reservation <file>:<line> expired: ...: delete the line`, so
+the reminder shows even with stdout sent to /dev/null. It reads the reservations itself,
 so it needs no wrapper; a wrapper that prints a line of its own before it makes the output two lines. The
 available= and swapfree= values are the ones of the long output's first line, so a reader that takes them from the
 first line with available= in it reads the same numbers.
@@ -23,15 +29,19 @@ first line with available= in it reads the same numbers.
            reserved counts each once; tier full, machine (no user manager: machine-wide numbers) or basic (never OK);
            disk: free GB on the work filesystem, `disk=<GB>GB<<floor>GB` when under the floor (NOT OK, #982),
            `disk=?` when it cannot be read (NOT OK))
-  then     reservations: <name>:<MB>MB(using <MB>,holding <MB>) or <name>:own (a reservation of the caller's folder;
-           holding is what is left after its use and the debts of agents and jobs working in it, ", owed <MB>")
-           note: <text>, fits: <kind>=<n> ..., and last "NOT OK: <why>" or "OK".
+  then     reservations: <name>:<MB>MB(using <MB>,holding <MB>,until <end>) or <name>:own(until <end>) (a
+           reservation of the caller's folder; holding is what is left after its use and the debts of agents and
+           jobs working in it, ", owed <MB>"; a machine-file hold has no until)
+           note: <text> (an expired reservation is a note), fits: <kind>=<n> ..., and last "NOT OK: <why>" or "OK".
 Exit 0 OK, 1 NOT OK (busy, or heavy facts did not answer within 5 s: never OK), 2 a wrong call. A NOT OK holds 20 s
 for the same question (kind and MB): an OK read within that time is "NOT OK: held: ..." (#861; heavy facts'
 cache folder keeps it in t3-capacity-hold.json). Held or NOT OK, the caller (its cgroup: one agent, one place)
 keeps a place in that question's line, and a held question lets the first in line in once it has waited 20 s,
 one turn per 20 s (README: the line of waiters), so many askers at a check that flips never starve. A NOT OK with stdout
 not a terminal also says on stderr that a pipe would hide the exit status.
+--reservations: every line of this user's reserve.d as one JSON object (lib/heavy_facts.py reservation_listing:
+state active, expired, ignored or unreadable, with its end); reads only, no capacity reading. Exit 0, 1 when it
+cannot read them. The gardener's `reservations` check reads it for the daily reminder.
 """
 import os, stat, sys
 
@@ -52,6 +62,8 @@ def facts_module():
 
 def main(argv):
     kind, need, long, rest = None, None, False, list(argv)
+    if rest == ['--reservations']:
+        return reservations()
     while rest:
         a = rest.pop(0)
         if a in ('-h', '--help'):
@@ -80,6 +92,8 @@ def main(argv):
         verdict = 'busy' if verdict == 'free' else verdict
     if not long:
         print(short_line(verdict, why, d, need, disk))
+        for n in expired(d):
+            print(f't3-capacity: {n}', file=sys.stderr)
     elif d is None:
         print(f'available=0MB swapfree=0MB load=0/0cores need={need or 0}MB facts=unavailable {disk}')
         print(f'NOT OK: {why} (not free)')
@@ -94,8 +108,8 @@ def main(argv):
         lines = []
         if d['reservations']:
             lines.append('reservations: ' + ' '.join(
-                f'{r["name"]}:own' if r['own'] else
-                f'{r["name"]}:{r["mb"]}MB(using {r["useMb"]},holding {held(r)}{owed(r)})'
+                f'{r["name"]}:own{until(r, "(until ", ")")}' if r['own'] else
+                f'{r["name"]}:{r["mb"]}MB(using {r["useMb"]},holding {held(r)}{owed(r)}{until(r, ",until ", "")})'
                 for r in d['reservations']))
         lines += [f'note: {n}' for n in d['notes']]
         lines.append('fits: ' + ' '.join(f'{k}={n}' for k, n in d['fits'].items()))
@@ -116,8 +130,50 @@ def short_line(verdict, why, d, need, disk):
     nums = (f'free={m["freeMb"]}MB need={need if need is not None else m["costMb"]}MB '
             f'available={max(0, (m["availableMb"] or 0) - (m["holdMb"] or 0))}MB'
             + (f' held={m["holdMb"]}MB' if m['holdMb'] else '') + f' swapfree={m["swapFreeMb"]}MB {disk}'
-            + (f' notes={len(d["notes"])}' if d['notes'] else ''))
+            + (f' notes={len(d["notes"])}' if d['notes'] else '') + named(d))
     return f'OK: {nums}' if verdict == 'free' else f'NOT OK: {why} ({nums})'
+
+
+SHORT_NAMED = 6     # at most this many reservations on the one line; more are "+<n>"
+
+
+def named(d):
+    """` reservations=...` for the one line: each reservation of reserve.d holding now, with its end (a reminder:
+    a reservation nobody sees stays for good). Machine-file holds have no end and are not named here."""
+    rs = [r for r in d.get('reservations') or [] if r.get('until')]
+    if not rs:
+        return ''
+    out = [f'{r["name"]}:{"own" if r["own"] else str(r["mb"]) + "MB"}/until-{r["until"]}' for r in rs[:SHORT_NAMED]]
+    return ' reservations=' + ','.join(out + ([f'+{len(rs) - SHORT_NAMED}'] if len(rs) > SHORT_NAMED else []))
+
+
+def until(r, before, after):
+    return f'{before}{r["until"]}{after}' if r.get('until') else ''
+
+
+def expired(d):
+    """The notes about reservations past their end (heavy_facts.EXPIRED_RE): each one gets a line of its own."""
+    if d is None:
+        return []
+    try:
+        pattern = facts_module().EXPIRED_RE
+    except Exception:
+        return []
+    return [n for n in d.get('notes') or [] if pattern.match(n)]
+
+
+def reservations():
+    """`t3-capacity --reservations`: the listing as one JSON line; exit 1 (a line on stderr) when it cannot."""
+    try:
+        hf = facts_module()
+        import datetime, json
+        at = hf.test_env('T3_CAPACITY_NOW')
+        now = datetime.datetime.fromisoformat(at) if at else None
+        print(json.dumps(hf.reservation_listing(now), sort_keys=True))
+        return 0
+    except Exception as e:
+        print(f't3-capacity: the reservations cannot be listed ({e.__class__.__name__}: {e})', file=sys.stderr)
+        return 1
 
 
 def disk_answer():
@@ -160,7 +216,8 @@ def owed(r):
 
 
 def usage():
-    print('usage: t3-capacity [--kind KIND] [--long] [MB]  (t3-capacity --help says more)', file=sys.stderr)
+    print('usage: t3-capacity [--kind KIND] [--long] [MB] | --reservations  (t3-capacity --help says more)',
+          file=sys.stderr)
     return 2
 
 

@@ -58,6 +58,7 @@ def read_json(path):
 
 
 hf = load_module('heavy_facts', FACTS)
+rv = load_module('reservation_vectors', os.path.join(KIT, 'tests', 'reservation_vectors.py'))
 hq = load_module('heavy_queue', os.path.join(KIT, 'lib', 'heavy_queue.py'))
 cr = hf.cr
 RULE = cr.shipped_rule()
@@ -852,7 +853,7 @@ class Reservations(Case):
         path = self.reserve_line(f'1536 {folder}/ ttl=2h', age_s=2 * 3600 + 1)
         d = self.facts('--mb', '64', '--fresh')[1]
         self.assertEqual(d['memory']['holdMb'], 0)
-        self.assertTrue(any('r.conf:1 ended: its ttl=' in n for n in d['notes']), d['notes'])
+        self.assertTrue(any(n.startswith('reservation r.conf:1 expired: its ttl=') for n in d['notes']), d['notes'])
         os.utime(path, (NOW.timestamp() - 60,) * 2)     # renewed (touched) a minute ago
         self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['holdMb'], 1536)
         os.utime(path, (NOW.timestamp() + 3600,) * 2)   # written "in the future" (a clock that went back): holds
@@ -893,8 +894,12 @@ class Reservations(Case):
         for line in (f'1536 {folder}/ ttl=soon', f'1536 {folder}/ idle=-1m', f'1536 {folder}/ # the game',
                      f'1536 {folder}/ ttl=', f'1536 {folder}/ owner=me'):
             with self.subTest(line=line):
-                self.reserve_line(line, age_s=86400 * 30)
+                self.reserve_line(line, age_s=86400)
                 self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['holdMb'], 1536)
+                self.reserve_line(line, age_s=86400 * 8)    # but every line ends: a bad one at the default end
+                d = self.facts('--mb', '64', '--fresh')[1]
+                self.assertEqual(d['memory']['holdMb'], 0)
+                self.assertEqual(sum(bool(hf.EXPIRED_RE.match(n)) for n in d['notes']), 1, d['notes'])
 
     def test_idle_is_not_applied_to_a_reservation_whose_processes_cannot_be_seen(self):
         # another person's reservation (the machine tier): a caller that is not root cannot see their working
@@ -907,6 +912,96 @@ class Reservations(Case):
         self.assertEqual(hf.release_idle([r], NOW.timestamp()), [])
         self.assertEqual(r['mb'], 1536)
 
+
+
+class ReservationVectors(Case):
+    """tests/reservation-vectors.json, the rules of a reservation line (one source with the gardener's reservations
+    check): every case through the gate (heavy facts: what it holds, its expired notes) and the listing."""
+
+    def setUp(self):
+        super().setUp()
+        self.doc = rv.load()
+        self.now = rv.now(self.doc)
+        self.vwork = os.path.join(self.tmp, 'vwork')      # not the caller's folder: its own reservations would not hold
+
+    def write(self, case):
+        folder = tempfile.mkdtemp(dir=self.tmp, prefix='reserve-')
+        rv.write_case(case, folder, self.now, self.vwork, os.path.join(self.tmp, 'gone'))
+        return folder
+
+    def test_the_vectors_know_the_kit_s_default(self):
+        self.assertEqual(self.doc['defaultDays'], hf.RESERVE_DEFAULT_DAYS)
+        self.assertGreaterEqual(len(self.doc['cases']), 15)
+
+    def test_every_case_through_the_gate(self):
+        for case in self.doc['cases']:
+            with self.subTest(case=case['name']):
+                want = case['expect']
+                folder = self.write(case)
+                code, d = self.facts('--mb', '64', '--fresh', now=self.now, env={'T3_CAPACITY_RESERVE_DIR': folder})
+                self.assertIsNotNone(d, case['name'])
+                self.assertEqual(d['memory']['holdMb'], want['holdsMb'], d['notes'])
+                self.assertEqual(sum(bool(hf.EXPIRED_RE.match(n)) for n in d['notes']), want['expired'], d['notes'])
+                rest = [n for n in d['notes'] if not hf.EXPIRED_RE.match(n) and ' ignored (' not in n
+                        and 'cannot be read' not in n]
+                if 'notes' in want:
+                    self.assertEqual(len(rest), len(want['notes']), rest)
+                    for got, part in zip(rest, want['notes']):
+                        self.assertIn(part, got)
+                held = [r for r in d['reservations'] if r.get('until')]
+                self.assertEqual(sum(r['mb'] for r in held), want['holdsMb'])
+
+    def test_every_case_through_the_listing(self):
+        for case in self.doc['cases']:
+            with self.subTest(case=case['name']):
+                want = case['expect']
+                folder = self.write(case)
+                with mock.patch.dict(os.environ, {'T3_CAPACITY_RESERVE_DIR': folder}):
+                    got = hf.reservation_listing(self.now)
+                self.assertEqual((got['v'], got['dir'], got['defaultDays']), (1, folder, hf.RESERVE_DEFAULT_DAYS))
+                self.assertEqual(datetime.datetime.fromisoformat(got['at']), self.now)
+                self.assertEqual(len(got['entries']), len(want['entries']), got['entries'])
+                for e, w in zip(got['entries'], want['entries']):
+                    self.assertEqual(rv.entry_part(e, w), w)
+                    if e['state'] in ('active', 'expired'):     # an end that reads back, and on the right side of now
+                        ends = datetime.datetime.fromisoformat(e['endsAt'])
+                        self.assertEqual(e['state'] == 'active', ends > self.now, e)
+
+    def test_an_expired_line_says_so_once_and_names_how_to_end_it(self):
+        case = next(c for c in self.doc['cases'] if c['name'] == 'old format, written 8 days ago')
+        folder = self.write(case)
+        d = self.facts('--mb', '64', '--fresh', now=self.now, env={'T3_CAPACITY_RESERVE_DIR': folder})[1]
+        self.assertEqual(len(d['notes']), 1, d['notes'])
+        self.assertRegex(d['notes'][0], r'^reservation r\.conf:1 expired: it has no until=, so it ended '
+                                        r'2026-11-27T12:00Z, 7 days after .*delete the line')
+
+    def test_a_reservations_folder_that_cannot_be_read_holds_nothing_and_says_so(self):
+        if os.geteuid() == 0:
+            self.skipTest('root reads every folder')
+        folder = os.path.join(self.tmp, 'shut')
+        os.makedirs(folder)
+        with open(os.path.join(folder, 'r.conf'), 'w') as f:
+            f.write(f'1536 {self.vwork}/\n')
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        code, d = self.facts('--mb', '64', '--fresh', env={'T3_CAPACITY_RESERVE_DIR': folder})
+        self.assertEqual(code, 0)
+        self.assertEqual(d['memory']['holdMb'], 0)
+        self.assertTrue(any('reservations folder cannot be read' in n for n in d['notes']), d['notes'])
+        with mock.patch.dict(os.environ, {'T3_CAPACITY_RESERVE_DIR': folder}):
+            got = hf.reservation_listing(self.now)
+        self.assertEqual([e['state'] for e in got['entries']], ['unreadable'])
+
+    def test_an_end_before_1970_or_past_a_date_never_breaks_the_reading(self):
+        for line, state in (('1 /x until=0001-01-01', 'expired'), ('1 /x until=9999-12-31T23:59Z', 'active'),
+                            ('1 /x ttl=99999999999999999999999d', 'active'), ('1 /x until=2026-02-30', 'active'),
+                            ('1 /x until=2026-11-28T25:00Z', 'active'), ('1 /x until=', 'active')):
+            with self.subTest(line=line):
+                folder = self.write({'files': {'r.conf': {'text': line + '\n', 'ageHours': 1}}})
+                with mock.patch.dict(os.environ, {'T3_CAPACITY_RESERVE_DIR': folder}):
+                    got = hf.reservation_listing(self.now)
+                self.assertEqual([e['state'] for e in got['entries']], [state], got)
+                datetime.datetime.fromisoformat(got['entries'][0]['endsAt'])
 
 
 class Holds(Case):
@@ -2156,15 +2251,91 @@ print(hf.hold('a:1', 'busy', None, {folder!r}))
             f.write(f'2000 {other}/\n')
         code, out, _ = self.cli([T3CAP, '--long', '64'])
         self.assertIn('available=10288MB', out.splitlines()[0])
-        self.assertEqual(out.splitlines()[1], 'reservations: game:2000MB(using 0,holding 2000)')
+        self.assertRegex(out.splitlines()[1],
+                         r'^reservations: game:2000MB\(using 0,holding 2000,until \d{4}-\d\d-\d\dT\d\d:\d\dZ\)$')
         code, out, _ = self.cli([T3CAP, '64'])      # #1151: the one line says what they hold, still one line
         self.assertEqual(len(out.splitlines()), 1, out)
         self.assertIn(' available=10288MB held=2000MB swapfree=', out)
         os.makedirs(other)
         code, out, _ = self.cli([T3CAP, '--long', '64'], cwd=other)
-        self.assertEqual(out.splitlines()[1], 'reservations: game:own')
+        self.assertRegex(out.splitlines()[1], r'^reservations: game:own\(until \S+\)$')
         self.assertIn('available=12288MB', out.splitlines()[0])
         self.assertNotIn('held=', self.cli([T3CAP, '64'], cwd=other)[1])
+
+    def test_the_one_line_names_each_reservation_with_its_end(self):
+        # owner 2026-11-28: a reservation stayed 13 days and nobody was reminded: every answer names it and its end
+        other = os.path.join(self.tmp, 'other')
+        with open(os.path.join(self.m.reserve, 'game.conf'), 'w') as f:
+            f.write(f'2000 {other}/ until=2099-01-31\n')
+        code, out, _ = self.cli([T3CAP, '64'])
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertTrue(out.rstrip().endswith(' reservations=game:2000MB/until-2099-01-31'), out)
+        os.makedirs(other)
+        self.assertTrue(self.cli([T3CAP, '64'], cwd=other)[1].rstrip().endswith(
+            ' reservations=game:own/until-2099-01-31'))
+        many = os.path.join(self.tmp, 'many.d')         # another folder: another cache key (5 s), read anew
+        os.makedirs(many)
+        with open(os.path.join(many, 'many.conf'), 'w') as f:
+            f.write(''.join(f'1 {self.tmp}/f{i}/\n' for i in range(10)))
+        out = self.cli([T3CAP, '64'], T3_CAPACITY_RESERVE_DIR=many)[1]
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertRegex(out.rstrip(), r' reservations=(many:1MB/until-[^ ,]+,){6}\+4\)?$')   # NOT OK: in (...)
+
+    def test_an_expired_reservation_holds_nothing_and_says_so_on_stderr(self):
+        other = os.path.join(self.tmp, 'other')
+        path = os.path.join(self.m.reserve, 'game.conf')
+        with open(path, 'w') as f:
+            f.write(f'2000 {other}/\n')                     # the old format: no until=
+        old = time.time() - 8 * 86400
+        os.utime(path, (old, old))
+        with open(os.devnull, 'w') as f:                    # the usual gate: stdout to /dev/null, stderr still seen
+            p = subprocess.run([T3CAP, '64'], stdout=f, stderr=subprocess.PIPE, text=True, timeout=30,
+                               cwd=self.work, env=self.m.env(PWD=self.work))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = [line for line in p.stderr.splitlines() if 'expired' in line]
+        self.assertEqual(len(lines), 1, p.stderr)
+        self.assertRegex(lines[0], r'^t3-capacity: reservation game\.conf:1 expired: .*delete the line')
+        code, out, err = self.cli([T3CAP, '--long', '64'])
+        self.assertIn('available=12288MB', out.splitlines()[0])
+        self.assertFalse(out.splitlines()[1].startswith('reservations:'), out)
+        self.assertIn('reservation game.conf:1 expired', out + err)
+        self.assertNotIn('held=', self.cli([T3CAP, '64'])[1])
+
+    def test_reservations_lists_them_as_one_json_object(self):
+        other = os.path.join(self.tmp, 'other')
+        with open(os.path.join(self.m.reserve, 'game.conf'), 'w') as f:
+            f.write(f'2000 {other}/ until=2026-12-01\nnot a line\n')
+        code, out, err = self.cli([T3CAP, '--reservations'], T3_CAPACITY_NOW='2026-11-30T12:00:00+00:00')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        d = json.loads(out)
+        self.assertEqual((d['v'], d['dir'], d['at']), (1, self.m.reserve, '2026-11-30T12:00:00+00:00'))
+        self.assertEqual([(e['line'], e['state']) for e in d['entries']], [(1, 'active'), (2, 'ignored')])
+        self.assertEqual(d['entries'][0]['folderMissing'], True)
+        d = json.loads(self.cli([T3CAP, '--reservations'], T3_CAPACITY_NOW='2026-12-02T00:00:00+00:00')[1])
+        self.assertEqual(d['entries'][0]['state'], 'expired')
+        # the test clock is read only under HEAVY_TESTING=1: a leaked one changes nothing a real caller sees
+        d = json.loads(self.cli([T3CAP, '--reservations'], HEAVY_TESTING='', T3_CAPACITY_NOW='2000-01-01')[1])
+        self.assertNotEqual(d['at'][:4], '2000')
+        self.assertEqual(self.cli([T3CAP, '--reservations'], T3_CAPACITY_NOW='not a time')[0], 1)
+        self.assertEqual(self.cli([T3CAP, '--reservations', '64'])[0], 2)
+        shutil.rmtree(self.m.reserve)                       # no folder at all: nothing listed, still an answer
+        code, out, _ = self.cli([T3CAP, '--reservations'])
+        self.assertEqual((code, json.loads(out)['entries']), (0, []))
+
+    def test_two_runs_at_once_read_the_same_reservations(self):
+        other = os.path.join(self.tmp, 'other')
+        with open(os.path.join(self.m.reserve, 'game.conf'), 'w') as f:
+            f.write(f'2000 {other}/\n')
+        env = self.m.env(PWD=self.work)
+        procs = [subprocess.Popen([T3CAP, '64'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  cwd=self.work, env=env) for _ in range(4)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        for p, (out, err) in zip(procs, outs):
+            self.assertEqual(p.returncode, 0, err)
+            self.assertIn(' held=2000MB ', out)
+            self.assertRegex(out.rstrip(), r' reservations=game:2000MB/until-\S+$')
+        self.assertEqual(os.listdir(self.m.reserve), ['game.conf'], 'reading never writes there')
 
     def test_reserved_and_available_count_each_once(self):
         # #923: available= already has the reservations' hold taken off; reserved= is only what agents and jobs may
@@ -2181,7 +2352,8 @@ print(hf.hold('a:1', 'busy', None, {folder!r}))
         self.assertRegex(first, self.FIRST)
         self.assertIn(f' reserved={owed}MB ', first)
         self.assertIn(f'available={12288 - (1536 - 300 - owed)}MB ', first)
-        self.assertEqual(second, f'reservations: game:1536MB(using 300,holding {1536 - 300 - owed},owed {owed})')
+        self.assertRegex(second, re.escape(f'reservations: game:1536MB(using 300,holding {1536 - 300 - owed},owed '
+                                           f'{owed},until ') + r'\S+\)$')
 
     def test_available_counts_every_reservation_even_those_trimmed_from_the_answer(self):
         with open(os.path.join(self.m.reserve, 'many.conf'), 'w') as f:
@@ -2629,6 +2801,23 @@ class RedCheck(Case):
                      'test_one_unknown_kind_owes_the_job_default_not_a_writer'):
             self.assertGreater(self.failing(Kinds, name, mod), 0, name)
             self.assertEqual(self.failing(Kinds, name, hf), 0, name)
+
+    def test_without_the_end_of_every_reservation_the_vector_tests_fail(self):
+        # owner 2026-11-28: a reservation without until= held for 13 days; a bad until= dropped the line at once
+        for line, instead, name in (
+                ("        ends.append((mtime + RESERVE_DEFAULT_DAYS * 86400, 'default', False))\n",
+                 "        ends.append((LAST_END_S, 'default', False))\n", 'test_every_case_through_the_gate'),
+                ("            notes.append(f'{key}= not read ({e}): it ends as without it')\n",
+                 "            raise\n", 'test_every_case_through_the_gate'),
+                ("            if end <= now_s:\n", "            if False:\n", 'test_every_case_through_the_gate'),
+                ("        end, date_only = LAST_END_S, False\n", "        pass\n", 'test_every_case_through_the_listing'),
+                ("fileTimeFuture=future and how != 'until',", "fileTimeFuture=False,",
+                 'test_every_case_through_the_listing'),
+                ("folderMissing=listed and not os.path.isdir(words[1]),", "folderMissing=False,",
+                 'test_every_case_through_the_listing')):
+            mod = self.broken(line, instead)
+            self.assertGreater(self.failing(ReservationVectors, name, mod), 0, line)
+            self.assertEqual(self.failing(ReservationVectors, name, hf), 0, name)
 
     def test_without_the_trailing_slash_the_folder_tests_fail(self):
         for line, instead, name in (
