@@ -1,7 +1,7 @@
 /**
  * Fork (prompt mirror): the mirror's read-only cards as composer banners in the parent thread, never
  * a value. A question or approval that upstream already shows answerable here (a task on a machine
- * this app is connected to) is left to upstream's card; the mirror covers the rest.
+ * this app is connected to now) is left to upstream's card; the mirror covers the rest.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type {
@@ -55,23 +55,45 @@ export interface ShownChild {
 const childKey = (environmentId: string, threadId: string): string =>
   `${environmentId}\u0000${threadId}`;
 
+/** What upstream shows answerable in this parent now. */
+export interface UpstreamShows {
+  /**
+   * Upstream's children asking this parent. Upstream builds them from every machine's last thread
+   * list, a machine this app is not connected to (dropped, or cached at start-up) included.
+   */
+  readonly children: ReadonlyArray<ShownChild>;
+  /** The environments this app is connected to now: only there are upstream's cards answerable. */
+  readonly connected: ReadonlySet<EnvironmentId>;
+  /**
+   * Upstream hides its "Subagent waiting" banner: the parent itself waits on the owner, or a run
+   * stop is unresponsive. Its child approval cards still show; a child's question shows nowhere.
+   */
+  readonly childQuestionsHidden: boolean;
+}
+
 /**
- * The cards upstream does not already show: an open question or approval of a task whose thread is
- * among upstream's children asking this parent (`shown`, read from this app's own connections) is
- * answered on upstream's card, so the mirror drops its read-only copy. Secrets, pairing codes and
- * cards that are not known always stay: upstream shows none of them in the parent.
+ * Drops the open questions and approvals upstream answers here: its children asking this parent, on
+ * machines this app is connected to (a question only while upstream's banner shows). Secrets,
+ * pairing codes and cards that are not known always stay: upstream shows none of them here.
  */
 export function entriesNotShownHere(
   entries: ReadonlyArray<MirrorEntry>,
   parentEnvironmentId: EnvironmentId,
-  shown: ReadonlyArray<ShownChild>,
+  upstream: UpstreamShows,
 ): ReadonlyArray<MirrorEntry> {
-  if (shown.length === 0) return entries;
-  const keys = new Set(shown.map((child) => childKey(child.environmentId, child.id)));
+  const keys = new Set(
+    upstream.children
+      .filter((child) => upstream.connected.has(child.environmentId))
+      .map((child) => childKey(child.environmentId, child.id)),
+  );
+  if (keys.size === 0) return entries;
   const kept = entries.filter(
     (entry) =>
       isNotKnown(entry) ||
-      (entry.kind !== "question" && entry.kind !== "approval") ||
+      !(
+        entry.kind === "approval" ||
+        (entry.kind === "question" && !upstream.childQuestionsHidden)
+      ) ||
       !keys.has(childKey(entry.machine?.environmentId ?? parentEnvironmentId, entry.childThreadId)),
   );
   return kept.length === entries.length ? entries : kept;

@@ -197,6 +197,16 @@ describe("cards upstream already shows in the parent", () => {
   const PARENT_ENV = "env-a" as EnvironmentId;
   const linked = (patch: Parameters<typeof entry>[0] = {}) =>
     entry({ machine: { environmentId: "env-b", label: "Build box" }, ...patch });
+  /** Upstream lists `children`; this app is connected to `connected` (both machines by default). */
+  const upstream = (
+    children: ReadonlyArray<ReturnType<typeof child>>,
+    connected: ReadonlyArray<string> = ["env-a", "env-b"],
+    childQuestionsHidden = false,
+  ) => ({
+    children,
+    connected: new Set(connected) as unknown as ReadonlySet<EnvironmentId>,
+    childQuestionsHidden,
+  });
 
   it("drops a question or approval whose task's thread upstream lists as asking this parent", () => {
     const here = entry();
@@ -204,21 +214,59 @@ describe("cards upstream already shows in the parent", () => {
     const other = linked({ taskId: "task-3", childThreadId: "thread-other", promptId: "req-3" });
     // On main: every card stays, so the owner sees a read-only copy beside upstream's answerable one.
     expect(
-      entriesNotShownHere([here, there, other], PARENT_ENV, [
-        child("env-a", "thread-child"),
-        child("env-b", "thread-child"),
-      ]),
+      entriesNotShownHere(
+        [here, there, other],
+        PARENT_ENV,
+        upstream([child("env-a", "thread-child"), child("env-b", "thread-child")]),
+      ),
     ).toEqual([other]);
   });
 
   it("matches the task's own machine: the same thread id on another environment is not it", () => {
     const there = linked();
-    expect(entriesNotShownHere([there], PARENT_ENV, [child("env-a", "thread-child")])).toEqual([
-      there,
-    ]);
-    expect(entriesNotShownHere([entry()], PARENT_ENV, [child("env-b", "thread-child")])).toEqual([
-      entry(),
-    ]);
+    expect(
+      entriesNotShownHere([there], PARENT_ENV, upstream([child("env-a", "thread-child")])),
+    ).toEqual([there]);
+    expect(
+      entriesNotShownHere([entry()], PARENT_ENV, upstream([child("env-b", "thread-child")])),
+    ).toEqual([entry()]);
+  });
+
+  it("keeps the card of a machine this app is not connected to, though upstream still lists it", () => {
+    // Upstream keeps a machine's last thread list when its connection drops, and loads a cached
+    // one at start-up before it connects: the child still asks there, but nothing answers it here.
+    const question = linked({ taskId: "task-2", promptId: "q-1", kind: "question", label: null });
+    const entries = [linked(), question];
+    const listed = [child("env-b", "thread-child")];
+    // On the round-0 head: both dropped, so the owner saw only upstream's stale card.
+    for (const connected of [["env-a"], []]) {
+      const kept = entriesNotShownHere(entries, PARENT_ENV, upstream(listed, connected));
+      expect(kept).toBe(entries);
+      for (const item of cards(kept, connected)) {
+        expect(item.description).toBe(
+          "This app is not connected to Build box, so it is answered there, in the task's own thread. Connect Build box to this app to answer it here.",
+        );
+      }
+    }
+    // Connected again: upstream's card answers them, so the mirror's go.
+    expect(entriesNotShownHere(entries, PARENT_ENV, upstream(listed))).toEqual([]);
+    // A task on the parent's own machine, which this app is not connected to now, stays too.
+    expect(
+      entriesNotShownHere([entry()], PARENT_ENV, upstream([child("env-a", "thread-child")], [])),
+    ).toEqual([entry()]);
+  });
+
+  it("keeps a child's question while upstream hides its banner; approvals still go", () => {
+    // The parent waits on the owner, or a run stop is unresponsive: upstream shows no "Subagent
+    // waiting" banner then, but its child approval cards still show.
+    const question = linked({ taskId: "task-2", promptId: "q-1", kind: "question", label: null });
+    const approval = linked();
+    const listed = [child("env-b", "thread-child")];
+    // On the round-0 head: the question was dropped, so it showed nowhere in the parent.
+    expect(
+      entriesNotShownHere([approval, question], PARENT_ENV, upstream(listed, undefined, true)),
+    ).toEqual([question]);
+    expect(entriesNotShownHere([approval, question], PARENT_ENV, upstream(listed))).toEqual([]);
   });
 
   it("keeps secrets, pairing codes and cards that are not known: upstream shows none of them", () => {
@@ -227,13 +275,20 @@ describe("cards upstream already shows in the parent", () => {
       linked({ kind: "pairing", promptId: "p-1", label: "Pair" }),
       linked({ status: "unknown", kind: null, promptId: null, label: null, reason: "unreachable" }),
     ];
-    expect(entriesNotShownHere(kept, PARENT_ENV, [child("env-b", "thread-child")])).toEqual(kept);
+    expect(
+      entriesNotShownHere(kept, PARENT_ENV, upstream([child("env-b", "thread-child")])),
+    ).toEqual(kept);
   });
 
   it("keeps the same list when nothing is dropped", () => {
     const entries = [entry()];
-    expect(entriesNotShownHere(entries, PARENT_ENV, [])).toBe(entries);
-    expect(entriesNotShownHere(entries, PARENT_ENV, [child("env-a", "thread-x")])).toBe(entries);
+    expect(entriesNotShownHere(entries, PARENT_ENV, upstream([]))).toBe(entries);
+    expect(entriesNotShownHere(entries, PARENT_ENV, upstream([child("env-a", "thread-x")]))).toBe(
+      entries,
+    );
+    expect(entriesNotShownHere([], PARENT_ENV, upstream([child("env-a", "thread-child")]))).toEqual(
+      [],
+    );
   });
 });
 
