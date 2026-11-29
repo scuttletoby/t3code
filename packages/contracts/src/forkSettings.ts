@@ -316,7 +316,8 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "reviewRules",
   // A project's needs replace the server's whole.
   "placementNeeds",
-  // A project's order replaces the server's whole; an empty one moves nothing by order there.
+  // A project's order replaces the server's whole, not per provider (a Claude-only one leaves its
+  // Codex tasks with no order); an empty one moves nothing by order there.
   "accountOrder",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 

@@ -362,8 +362,25 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
     order === undefined
       ? "no other account of this provider"
       : "no other account in the account order";
+  // An id the server has no account for still keeps the task in the order: name it, so the reply
+  // says why the order holds a task this provider's own accounts could have taken.
+  const gone =
+    order === undefined
+      ? []
+      : order.filter((id) => !input.providers.some((provider) => provider.instanceId === id));
+  const goneNote =
+    gone.length === 0
+      ? ""
+      : ` (the account order also names ${gone.join(", ")}, which this server has no account for)`;
   const noRoom =
-    cannot.length === 0 ? `${accounts} has room` : `${accounts} can run it (${cannot.join("; ")})`;
+    (cannot.length === 0
+      ? `${accounts} has room`
+      : `${accounts} can run it (${cannot.join("; ")})`) + goneNote;
+  // A named instance could still name an account outside the order on purpose: say the list is short.
+  const orderOnly =
+    input.pinned && order !== undefined
+      ? " Only accounts in the account order are named here; one outside it may still have room."
+      : "";
   // A named instance with room elsewhere is the caller's to change, not an effort to lower.
   const step =
     standing.hard || roomOn !== undefined
@@ -376,7 +393,7 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
   if (step !== undefined && step.from === step.to) {
     return {
       action: "pass",
-      note: `${lead}: ${ahead} and ${noRoom}. The usagePacingLowerEffort setting lets ${step.optionId} ${step.from} run.${wouldScan.length === 0 ? "" : ` ${enforceWould("run it as asked")}`}`,
+      note: `${lead}: ${ahead} and ${noRoom}. The usagePacingLowerEffort setting lets ${step.optionId} ${step.from} run.${orderOnly}${wouldScan.length === 0 ? "" : ` ${enforceWould("run it as asked")}`}`,
     };
   }
   if (step !== undefined) {
@@ -384,12 +401,12 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
     return advising
       ? {
           action: "pass",
-          note: `${lead}: ${ahead} and ${noRoom}. ${enforceWould(`run this task at ${change}`)}`,
+          note: `${lead}: ${ahead} and ${noRoom}.${orderOnly} ${enforceWould(`run this task at ${change}`)}`,
         }
       : {
           action: "lowerEffort",
           step,
-          note: `${lead}: ${ahead} and ${noRoom}, so this task runs at ${change}.`,
+          note: `${lead}: ${ahead} and ${noRoom}, so this task runs at ${change}.${orderOnly}`,
         };
   }
 
@@ -405,11 +422,6 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
     notBefore === null
       ? "Its reset time is not known; ask again later."
       : `With nothing more spent it clears at ${notBefore} at the earliest; ask again then.`;
-  // A named instance could still name an account outside the order on purpose: say the list is short.
-  const orderOnly =
-    input.pinned && order !== undefined
-      ? " Only accounts in the account order are named here; one outside it may still have room."
-      : "";
   const elsewhere =
     (roomOn === undefined
       ? `${noRoom[0]!.toUpperCase()}${noRoom.slice(1)}.`
