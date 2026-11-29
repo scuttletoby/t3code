@@ -632,7 +632,7 @@ class Lex:
                 self.piece('H' if q and body[0] == '*' else 'M', '$' + body, q)
             else:   # ${X:-y}, ${X/a/b}, ${#X}, ${!X}: unknown text; ${X:=y} also sets X
                 m = NAME.match(body)
-                if m and re.match(r':?=', body[m.end():]):
+                if m and re.match(r'(?:\[[^\]]*\])?:?=', body[m.end():]):   # also ${a[0]:=y}
                     self.taint.add(m.group())
                 self.subs += Lex(body).subs
                 self.piece('H', '', q)
@@ -762,6 +762,21 @@ def split_assign(w, any_quoting=False):
     return None
 
 
+INDEXED = re.compile(r'([A-Za-z_]\w*)\[.*?\]\+?=', re.S)
+ELEMENT = re.compile(r'([A-Za-z_]\w*)\[.*\]', re.S)
+
+
+def indexed_name(w, any_quoting=False, sets=True):
+    """The NAME of an element word: NAME[k]=v or NAME[k]+=v (sets, also a[$k]=v and m["x"]=v), or NAME[k] alone
+    (not sets: what `printf -v a[0]` or `read m[x]` names), else None. Its value counts as made, as x=$(..) makes
+    it: $NAME is ${NAME[0]}, and the subscript, an associative array or a later element may change what it is."""
+    if not w or w[0][0] != 'L' or (not any_quoting and w[0][2]):
+        return None
+    text = ''.join(p[1] if p[0] == 'L' else HID for p in w)
+    m = INDEXED.match(text) if sets else ELEMENT.fullmatch(text)
+    return m.group(1) if m else None
+
+
 def runs_unseen_code(texts):
     """Whether eval, source, `.` or trap is the command (or a wrapper before it), not one of its arguments:
     `git add .` and `--jq .` set no variables."""
@@ -774,15 +789,16 @@ def variables(cmds, taint):
     """What the text says about its variables. vals: name -> every value it gets anywhere in the text, as (from a
     `for`, pieces). Not by order: a name set twice has two values and both are tried, so a harmless first value
     hides nothing. Any word that looks like NAME=value counts (also after `then`, `do`, `env`). Names set from
-    data (read, +=, arrays, unset) are left out, so they read as hidden. open: other code may set any name (eval,
-    source, trap, declare -n), so every name is also tried as hidden. standalone: names set for the commands that
-    follow (`X=y`, `export X=y`), not only for one command (`X=y cmd`)."""
+    data (read, +=, arrays, an element a[k]=v, unset) are left out, so they read as hidden. open: other code may
+    set any name (eval, source, trap, declare -n), so every name is also tried as hidden. standalone: names set for
+    the commands that follow (`X=y`, `export X=y`), not only for one command (`X=y cmd`)."""
     vals, taint, open_world, standalone = {}, set(taint), False, set()
     for c in cmds:
         ws = c['words']
         texts = [word_text(w) for w in ws]
         setter = any(x in SETTERS for x in texts)
         found = [a for a in (split_assign(w, setter) for w in ws) if a]
+        taint.update(x for x in (indexed_name(w, setter) for w in ws) if x)   # a[0]=v, m[x]=v, a[$k]+=v
         for name, plus, value in found:
             vals.setdefault(name, []).append((False, value))
             if plus:
@@ -798,6 +814,7 @@ def variables(cmds, taint):
                     taint.add(name)
             if x in TAINTERS and (x != 'printf' or '-v' in texts):
                 taint.update(y for y in texts[n + 1:] if y and NAME.fullmatch(y))
+                taint.update(y for y in (indexed_name(w, True, False) for w in ws[n + 1:]) if y)   # read a[0]
         if runs_unseen_code(texts) or \
                 (setter and any(x and re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', x) for x in texts)):
             open_world = True

@@ -4542,5 +4542,84 @@ printf 'token: %s characters\n' "${#token}"
         self.assertIsNone(self.decide('bash later.sh'))
 
 
+
+class Pr1261Round3Test(Case):
+    """Fix round 3 on #1261 (#1131): a value an element assignment gives a name (a[0]=v, m[x]=v, a[$k]=v, a[0]+=v,
+    `declare a[0]=v`, `printf -v a[0]`, `read a[0]`, ${a[0]=v}, ${a[0]:=v}) is made, as x=$(..) makes it, in the
+    command, a script from an earlier call and a function body. $a is ${a[0]}, so `x=ls; x[0]=gh; "$x" ..` runs gh
+    while the guard read only `ls`. Every ELEMENT_SETS form passed on 3cbe3a149 (and on main): red there."""
+    M = '$(printf gh)'
+    # each sets $x (element 0) to {v}
+    ELEMENT_SETS = ['x[0]={v}', 'declare -A x; x[0]={v}', 'k=0; x[$k]={v}', 'x[0]+={v}', 'declare x[0]={v}',
+                    'declare "x[0]={v}"', 'printf -v x[0] %s {v}', 'printf -v "x[0]" %s {v}', 'read -r x[0] <<< {v}',
+                    ': "${{x[0]={v}}}"']
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('args.txt', 'workflow disable\n', 0o644)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_an_element_gives_the_name_a_made_value(self):
+        cmds = []
+        for form in self.ELEMENT_SETS:
+            for v in ('gh', self.M):
+                cmds += [f'x=ls; {form.format(v=v)}; "$x" workflow disable 1',
+                         f'x=ls; {form.format(v=v)}; $x workflow disable 1',
+                         f'f() {{ {form.format(v=v)}; }}; x=ls; f; "$x" workflow disable 1']
+            cmds.append(f'x=pr; {form.format(v="workflow")}; gh "$x" disable 1')
+        cmds.append('x=; : ${x[0]:=workflow}; gh "$x" disable 1')
+        self.check(cmds, True)
+
+    def test_in_a_script_from_an_earlier_call_and_a_function_body(self):
+        for k, (form, v) in enumerate((('x[0]={v}', 'gh'), ('x[0]={v}', self.M), ('declare -A x; x[0]={v}', self.M),
+                                       ('x[0]+={v}', 'gh'), ('printf -v x[0] %s {v}', 'gh'))):
+            self.write(f'e{k}.sh', f'#!/bin/bash\nx=ls\n{form.format(v=v)}\n"$x" workflow disable 1\n')
+            self.write(f'f{k}.sh', f'#!/bin/bash\nf() {{ x=pr; {form.format(v="workflow")}; gh "$x" disable 1; }}\nf\n')
+            self.check([f'bash e{k}.sh', f'bash f{k}.sh'], True)
+
+    def test_the_owner_forms_answer_as_their_plain_form(self):
+        # the owner-side read's four forms (a98a63aeb refused them only because it read `a[0]=..` as a command
+        # word with a glob in it): each runs gh with `pr view` written out, so it gets the answer of the same line
+        # with a plain x=$(..); with `workflow disable` written out, all are refused
+        P = self.M
+        pairs = [(f'a[0]={P}\n"${{a[0]}}" W\n', f'x={P}\n"$x" W\n'),
+                 (f'declare -A m; m[x]={P}\n"${{m[x]}}" W\n', f'x={P}\n"$x" W\n'),
+                 (f'x=; x+={P}\n"$x" W\n', f'x={P}\n"$x" W\n')]
+        for words in ('pr view 1', 'workflow disable 1'):
+            for k, (form, plain) in enumerate(pairs):
+                self.write(f'o{k}.sh', '#!/bin/bash\n' + form.replace('W', words))
+                self.write(f'p{k}.sh', '#!/bin/bash\n' + plain.replace('W', words))
+                with self.subTest(form=form, words=words):
+                    self.assertEqual(self.decide(f'bash o{k}.sh') is None, self.decide(f'bash p{k}.sh') is None)
+            top = f'a[0]={P}; "${{a[0]}}" {words}'
+            with self.subTest(top=top):
+                self.assertEqual(self.decide(top) is None, self.decide(f'x={P}; "$x" {words}') is None)
+        self.check([f'a[0]={P}; "${{a[0]}}" workflow disable 1',
+                    f'declare -A m; m[x]={P}; "${{m[x]}}" workflow disable 1', f'x=; x+={P}; "$x" workflow disable 1',
+                    f'a[0]={P}; "${{a[@]}}" pr view 1', f'a[0]={P}; ${{a[0]}} pr view 1', f'a[0]={P}; $a pr view 1',
+                    f'a[0]=$(printf pr); gh "${{a[0]}}" view 1', 'k=0; a[$k]=$(printf pr); gh "${a[0]}" view 1',
+                    'a+=( $(printf pr) ); gh "${a[@]}" view 1',
+                    f'x+={P}; $x pr view 1'], True)
+
+    def test_literal_elements_answer_as_the_plain_form(self):
+        # a[0]=gh; "${a[0]}" pr view 1 passes, as x=gh; $x pr view 1 does; harmless element uses still pass
+        self.assertIsNone(self.decide('x=gh; $x pr view 1'))
+        self.check(['a[0]=gh; "${a[0]}" pr view 1', 'declare -A m; m[x]=gh; "${m[x]}" pr view 1',
+                    'x=; x+=gh; "$x" pr view 1', 'a[0]=12; gh pr view "${a[0]}"', 'm[k]=12; gh pr view "$m"',
+                    'printf -v n[0] %s 12; gh pr view "$n"', 'for i in 1 2; do ids[$i]=$i; done; gh pr list'], False)
+        self.write('l.sh', '#!/bin/bash\na[0]=gh\n"${a[0]}" pr view 1\nids[1]=12\ngh pr view "${ids[1]}"\n')
+        self.check(['bash l.sh'], False)
+
+    def test_no_state_between_calls(self):
+        # the taint is per text: a later call with a plain x=ls reads x as ls again
+        self.assertIsNotNone(self.decide('x=ls; x[0]=gh; "$x" workflow disable 1'))
+        self.assertIsNone(self.decide('x=ls; "$x" workflow disable 1'))
+        self.assertIsNotNone(self.decide('x=ls; x[0]=gh; "$x" workflow disable 1'))
+
 if __name__ == '__main__':
     unittest.main()
