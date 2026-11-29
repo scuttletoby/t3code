@@ -199,13 +199,20 @@ def own_cgroup():
     return cgroup_of('self')
 
 
+def heavy_scope_of(cgroup, slice_cg):
+    """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
+    lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneRule checks they agree; plain heavy
+    loads no kit module, so this copy stays."""
+    if not cgroup or not slice_cg:
+        return None
+    parent, _, leaf = cgroup.rpartition('/')
+    return leaf if parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope') else None
+
+
 def in_heavy_scope(slice_cg):
-    """True inside a scope a heavy made in this slice (not a service or another tool's scope in the slice)."""
-    own = own_cgroup()
-    if not slice_cg or not own:
-        return False
-    parent, _, leaf = own.rpartition('/')
-    return parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope')
+    """True inside a scope a heavy made in this slice (not a service or another tool's scope in the slice, not a
+    cgroup below a scope)."""
+    return heavy_scope_of(own_cgroup(), slice_cg) is not None
 
 
 def unit_name(cmd, keep):
