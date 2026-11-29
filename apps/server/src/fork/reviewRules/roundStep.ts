@@ -9,11 +9,17 @@ import type { FindingKind } from "./findings.ts";
 /** The head's CI result as the queue reads it (`fork-ci-result`). */
 export type RoundCi = "green" | "red" | "pending";
 
+/** A CI result and the commit it is of: only a result of the head the step judges counts. */
+export interface RoundCiResult {
+  readonly sha: string;
+  readonly result: RoundCi;
+}
+
 export interface RoundStepInput extends Omit<LensArmInput, "pr"> {
   /** The pull request, and the head the caller expects (lens_arm's call, never with a `why`). */
   readonly pr: { readonly number: number; readonly head?: string };
-  /** The head's CI result; null: not read. */
-  readonly ci: RoundCi | null;
+  /** The CI result the caller read, with its commit; null: not read. A result of another commit is not read. */
+  readonly ci: RoundCiResult | null;
 }
 
 export type RoundFinding = readonly [lens: string, kind: FindingKind, line: string];
@@ -45,13 +51,17 @@ export type RoundStep =
       readonly pr: number;
       readonly head: string;
       readonly round: number;
+      /** This head's CI result; null: not read, or the result read is of another commit. */
       readonly ci: RoundCi | null;
     }
   | {
       readonly kind: "owner";
       readonly pr: number;
       readonly head: string | null;
-      /** Once per head. */
+      /**
+       * Once per head and reason (`review-round-owner:<pr>:<head>:<class>:<hash of the reason>`, past the cap with no
+       * hash): a second, different reason on one head wakes the owner again, the same reason does not.
+       */
       readonly key: string;
       readonly reason: string;
     }
@@ -76,6 +86,25 @@ const CALLER_CODES: ReadonlySet<LensArmCode> = new Set([
 
 const short = (sha: string) => sha.slice(0, 12);
 
+/** Why the owner is woken: past the cap, a report the gate does not count, one it cannot judge, the last round, or a refusal. */
+type OwnerClass = "cap" | "uncounted" | "unjudged" | "last" | "refused";
+
+/** FNV-1a of `text`, 8 hex digits: a short, stable name for one owner reason in its key. */
+function reasonHash(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+/** One finding as a line: its own text when it already starts with its kind (`major: x`), else the kind first. */
+const findingText = ([lens, kind, line]: RoundFinding): string =>
+  new RegExp(`^[\\W_]*${kind}\\b`, "iu").test(line)
+    ? `lens ${lens}: ${line}`
+    : `lens ${lens}, ${kind}: ${line}`;
+
 /** The writer's one message for a round's open findings. */
 function fixMessage(
   pr: number,
@@ -86,7 +115,7 @@ function fixMessage(
   return [
     `Review round ${judged.round} of ${judged.cap} on #${pr} (head ${short(head)}): every lens read this head and ` +
       `found ${findings.length === 1 ? "one blocker or major" : `${findings.length} blockers or majors`}.`,
-    ...findings.map(([lens, kind, line]) => `- lens ${lens}, ${kind}: ${line}`),
+    ...findings.map((finding) => `- ${findingText(finding)}`),
     "Fix them all in one push, then stop: the lenses read the new head. A finding you think is wrong: say why in a " +
       "pull request comment instead of changing the code.",
   ].join("\n");
@@ -101,34 +130,40 @@ export function planRoundStep(input: RoundStepInput): RoundStep {
   };
   const plan = planLensArm({ ...input, pr: call });
   if (plan.kind === "arm") {
-    return input.ci === "green"
+    // Only a CI result of this head counts: a result of another commit is not read.
+    const ci =
+      input.ci !== null && input.ci.sha.toLowerCase() === plan.head ? input.ci.result : null;
+    return ci === "green"
       ? { kind: "arm", pr, head: plan.head, round: plan.round }
-      : { kind: "ci", pr, head: plan.head, round: plan.round, ci: input.ci };
+      : { kind: "ci", pr, head: plan.head, round: plan.round, ci };
   }
   if (CALLER_CODES.has(plan.code)) {
     return { kind: "refused", pr, code: plan.code, reason: plan.reason };
   }
   const head = input.pull?.head.toLowerCase() ?? null;
-  const owner = (reason: string): RoundStep => ({
+  const owner = (why: OwnerClass, reason: string): RoundStep => ({
     kind: "owner",
     pr,
     head,
-    key: `review-round-owner:${pr}:${head}`,
+    key: `review-round-owner:${pr}:${head}:${why}${why === "cap" ? "" : `:${reasonHash(reason)}`}`,
     reason,
   });
   const judged = plan.judged;
   // A refusal lens_arm did not judge (a comment the gate cannot read, a quick check that holds the head): a person.
-  if (judged === undefined || head === null) return owner(plan.reason);
-  if (judged.overCap) return owner(plan.reason);
+  if (judged === undefined || head === null) return owner("refused", plan.reason);
+  if (judged.overCap) return owner("cap", plan.reason);
+  // A report of this head the gate does not count (edited, hidden, no full sha): waiting never settles it.
+  if (judged.uncounted.length > 0) return owner("uncounted", judged.uncounted.join("; "));
   if (judged.unread.length > 0) {
     return { kind: "wait", pr, head, round: judged.round, lenses: judged.unread };
   }
-  if (judged.unjudged.length > 0) return owner(judged.unjudged.join("; "));
-  if (judged.findings.length === 0) return owner(plan.reason);
+  if (judged.unjudged.length > 0) return owner("unjudged", judged.unjudged.join("; "));
+  if (judged.findings.length === 0) return owner("unjudged", plan.reason);
   if (judged.round >= judged.cap) {
     return owner(
+      "last",
       `review round ${judged.round} of ${judged.cap} is not safe, and no round is left: ` +
-        judged.findings.map(([lens, kind, line]) => `lens ${lens}, ${kind}: ${line}`).join("; "),
+        judged.findings.map(findingText).join("; "),
     );
   }
   return {

@@ -220,9 +220,17 @@ describe("lens_arm arms only a head the gate passes", () => {
       unread: [],
       findings: [["code", "major", "major: the write is lost on retry"]],
       unjudged: [],
+      uncounted: [],
     });
     const older = arm({ posts: [post("code", B)] });
     assert.deepStrictEqual(older.kind === "refused" && older.judged?.unread, ["code"]);
+    assert.deepStrictEqual(older.kind === "refused" && older.judged?.uncounted, []);
+    const edited = arm({ posts: [{ ...post("code", A), edited: true }] });
+    assert.deepStrictEqual(edited.kind === "refused" && edited.judged?.unread, ["code"]);
+    assert.match(
+      edited.kind === "refused" ? (edited.judged?.uncounted.join() ?? "") : "",
+      /^lens code's newest comment \S+ of this head is edited, so the gate does not count it/u,
+    );
     const vouched = arm({ posts, why: "it is fine" });
     assert.isTrue(vouched.kind === "refused" && vouched.judged === undefined);
   });

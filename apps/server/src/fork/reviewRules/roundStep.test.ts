@@ -44,12 +44,14 @@ function step(
   over: {
     posts?: LensStartPost[];
     ci?: RoundCi | null;
+    /** The commit the CI result is of (default: the head A). */
+    ciSha?: string;
     review?: ReviewBlock;
     pull?: Partial<LensArmPullRequest>;
     base?: Partial<LensArmBase>;
   } & Partial<Pick<RoundStepInput, "rules">> = {},
 ): RoundStep {
-  const { posts = [], ci = "green", review = TWO, pull, base, rules = ON } = over;
+  const { posts = [], ci = "green", ciSha = A, review = TWO, pull, base, rules = ON } = over;
   return planRoundStep({
     rules,
     repo: REPO,
@@ -67,7 +69,7 @@ function step(
       ...pull,
     },
     base: { review, prompts: {}, requiredLenses: [], mergeMethod: "squash", ...base },
-    ci,
+    ci: ci === null ? null : { sha: ciSha, result: ci },
   });
 }
 
@@ -89,7 +91,8 @@ describe("the review round step: what comes after the lenses of a head", () => {
       },
     );
     assert.match(s.message, /^Review round 1 of 2 on #7 \(head a{12}\)/u);
-    assert.include(s.message, "- lens code, major: major: the write is lost on retry");
+    assert.include(s.message, "\n- lens code: major: the write is lost on retry\n");
+    assert.notInclude(s.message, "major: major:");
     assert.include(s.message, "Fix them all in one push");
   });
 
@@ -133,10 +136,10 @@ describe("the review round step: what comes after the lenses of a head", () => {
     });
     kindOf(s, "owner");
     if (s.kind !== "owner") return;
-    assert.strictEqual(s.key, `review-round-owner:7:${A}`);
+    assert.match(s.key, new RegExp(`^review-round-owner:7:${A}:last:`, "u"));
     assert.match(
       s.reason,
-      /round 2 of 2 is not safe, and no round is left: lens code, major: major: still lost/u,
+      /round 2 of 2 is not safe, and no round is left: lens code: major: still lost$/u,
     );
   });
 
@@ -154,6 +157,86 @@ describe("the review round step: what comes after the lenses of a head", () => {
     for (const ci of ["pending", "red", null] as const) {
       assert.deepStrictEqual(step({ posts, ci }), { kind: "ci", pr: 7, head: A, round: 2, ci });
     }
+  });
+
+  it("a CI result of another commit is not this head's: wait for CI, never arm", () => {
+    const posts = [post("code", B, MAJOR("x")), post("code r2", A)];
+    assert.deepStrictEqual(step({ posts, ciSha: B }), {
+      kind: "ci",
+      pr: 7,
+      head: A,
+      round: 2,
+      ci: null,
+    });
+    assert.deepStrictEqual(step({ posts, ciSha: A.toUpperCase() }), {
+      kind: "arm",
+      pr: 7,
+      head: A,
+      round: 2,
+    });
+  });
+
+  it("each owner reason of one head has its own key; the same reason again keeps it", () => {
+    const first = [post("code", B, MAJOR("x")), post("code r2", A, "state: fine\nlooks good")];
+    const unjudged = step({ posts: first });
+    const again = step({ posts: first });
+    const last = step({ posts: [...first, post("code r2", A, MAJOR("still lost"))] });
+    const other = step({ posts: [...first, post("code r2", A, MAJOR("the lock leaks"))] });
+    for (const s of [unjudged, again, last, other]) kindOf(s, "owner");
+    if (
+      unjudged.kind !== "owner" ||
+      again.kind !== "owner" ||
+      last.kind !== "owner" ||
+      other.kind !== "owner"
+    )
+      return;
+    assert.match(unjudged.key, new RegExp(`^review-round-owner:7:${A}:unjudged:[0-9a-f]{8}$`, "u"));
+    assert.strictEqual(again.key, unjudged.key);
+    assert.notStrictEqual(last.key, unjudged.key);
+    assert.notStrictEqual(other.key, last.key);
+  });
+
+  describe("a report of this head the gate does not count: the owner, never a wait", () => {
+    it("edited, hidden or with its flags unread", () => {
+      for (const flag of [{ edited: true }, { hidden: true }, { unread: true }]) {
+        const s = step({ posts: [{ ...post("code", A, MAJOR("x")), ...flag }] });
+        kindOf(s, "owner");
+        if (s.kind !== "owner") continue;
+        assert.match(
+          s.reason,
+          /lens code's newest comment .* of this head .*the gate does not count it/u,
+        );
+        assert.match(s.key, new RegExp(`^review-round-owner:7:${A}:uncounted:`, "u"));
+      }
+    });
+
+    it("a short sha of this head, or no sha at all", () => {
+      kindOf(step({ posts: [post("code", A.slice(0, 12))] }), "owner");
+      kindOf(step({ posts: [raw(`lens: code · reviewer: x\n${CLEAN}`)] }), "owner");
+    });
+
+    it("an edited report of an older head still waits for this head's report", () => {
+      const s = step({ posts: [{ ...post("code", B, MAJOR("x")), edited: true }] });
+      assert.deepStrictEqual(s, { kind: "wait", pr: 7, head: A, round: 1, lenses: ["code"] });
+    });
+
+    it("the second reviewer's edited or hidden report of this head", () => {
+      const rules = effectiveReviewRules({
+        preset: "recommended",
+        secondReviewers: {
+          critical: { driver: ProviderDriverKind.make("codex"), model: "gpt-5.5", effort: "high" },
+        },
+      });
+      for (const flag of [{ edited: true }, { hidden: true }]) {
+        const s = step({
+          rules,
+          pull: { changes: CRITICAL },
+          posts: [post("data-1", A), post("data-2", A), { ...post("second-review", A), ...flag }],
+        });
+        kindOf(s, "owner");
+        if (s.kind === "owner") assert.match(s.reason, /lens second-review's newest comment/u);
+      }
+    });
   });
 
   it("a report with no findings section cannot be judged: the owner, not a fix message", () => {

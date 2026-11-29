@@ -12,6 +12,8 @@ import * as Schema from "effect/Schema";
 
 import { fold, readFindings, type FindingKind } from "./findings.ts";
 import {
+  EDITED,
+  HIDDEN,
   NO_HEADER,
   fenceStep,
   lensEntries,
@@ -159,6 +161,49 @@ export interface LensArmJudged {
   readonly findings: ReadonlyArray<readonly [string, FindingKind, string]>;
   /** Why a report cannot be judged (it reads nothing, has no findings section) or the reads split one change. */
   readonly unjudged: ReadonlyArray<string>;
+  /**
+   * Why a lens in `unread` posted a report of this head (or of no commit) that the gate does not count: edited,
+   * hidden, its flags unread, or no full sha. Waiting does not settle it: that lens must post again.
+   */
+  readonly uncounted: ReadonlyArray<string>;
+}
+
+/**
+ * Why a lens's newest entry is a report of `head` the gate does not count, or null: it is counted, or it names
+ * another commit (a lens that has not read this head yet). An entry that names no commit at all is taken as this head's.
+ */
+function uncountedWhy(
+  name: string,
+  entry: {
+    readonly at: PostAt;
+    readonly sha: string | null;
+    readonly why: string | null;
+    readonly body: string;
+  },
+  posts: ReadonlyArray<LensStartPost>,
+  head: string,
+  sameChange: (read: string) => boolean,
+): string | null {
+  if (entry.why === null && entry.sha !== null && SHA.test(entry.sha)) return null;
+  const read = lensHeader(entry.body)?.[1] ?? null;
+  const here =
+    read === null ||
+    (SHA.test(read)
+      ? read === head || sameChange(read)
+      : read.length >= 7 && head.startsWith(read));
+  if (!here) return null;
+  const how =
+    entry.why === EDITED
+      ? "is edited"
+      : entry.why === HIDDEN
+        ? "is hidden"
+        : entry.why !== null
+          ? "has edit and hidden flags that were not read"
+          : "names no full sha";
+  return (
+    `lens ${name}'s newest comment ${posts[entry.at[1]]!.where} of this head ${how}, so the gate does not count ` +
+    "it: that lens posts a new report"
+  );
 }
 
 /**
@@ -341,6 +386,7 @@ function judge(
   readonly rounds: Rounds;
   readonly unread: ReadonlyArray<string>;
   readonly split: string | null;
+  readonly uncounted: ReadonlyArray<string>;
   readonly passes: boolean;
 } {
   const sameChange = pull.sameChange ?? (() => false);
@@ -357,14 +403,20 @@ function judge(
     const sha = reads.get(key)?.sha;
     return sha !== head && !(sha && sameChange(sha));
   };
-  const unread = passes
+  const missed: ReadonlyArray<readonly [string, string]> = passes
     ? []
     : [
-        ...[...required].filter(([key]) => off(key)).map(([, name]) => name),
+        ...[...required].filter(([key]) => off(key)),
         ...[...reads]
           .filter(([key]) => !required.has(key) && off(key))
-          .map(([key, read]) => read.name ?? key),
+          .map(([key, read]) => [key, read.name ?? key] as const),
       ];
+  const unread = missed.map(([, name]) => name);
+  const { entries } = lensEntries(posts, overridePrefix, isOverride);
+  const uncounted = missed.flatMap(([key, name]) => {
+    const entry = entries.get(key);
+    return (entry && uncountedWhy(name, entry, posts, head, sameChange)) ?? [];
+  });
   // Each lens reads this head's change, but not one commit: the gate needs one.
   const split =
     passes || unread.length > 0
@@ -374,7 +426,7 @@ function judge(
           .map(([key, read]) => `${read.name ?? key} reads ${read.sha?.slice(0, 12)}`)
           .join(", ") +
         "), and the gate needs every lens comment to name one head";
-  return { rounds, unread, split, passes: passes && rounds.problems.length === 0 };
+  return { rounds, unread, split, uncounted, passes: passes && rounds.problems.length === 0 };
 }
 
 /** A judged head as the round step reads it. */
@@ -386,6 +438,7 @@ function judgedOf(block: ReviewBlock, now: ReturnType<typeof judge>): LensArmJud
     unread: now.unread,
     findings: now.rounds.findings,
     unjudged: [...unjudgedProblems(now.rounds), ...(now.split === null ? [] : [now.split])],
+    uncounted: now.uncounted,
   };
 }
 
@@ -676,11 +729,24 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
           // The gate judges every lens comment, so a posted second reviewer may be counted there already.
           const key = lensKey(REVIEW_SECOND_LENS);
           const found = problem[0] === "findings" ? readFindings(entry!.body)[0] : [];
+          const uncounted =
+            entry &&
+            uncountedWhy(
+              REVIEW_SECOND_LENS,
+              entry,
+              pull.posts,
+              head,
+              pull.sameChange ?? (() => false),
+            );
+          const counted =
+            uncounted === null || uncounted === undefined || all.uncounted.includes(uncounted)
+              ? all
+              : { ...all, uncounted: [...all.uncounted, uncounted] };
           judged =
             problem[0] === "unread"
-              ? all.unread.some((name) => lensKey(name) === key)
-                ? all
-                : { ...all, unread: [...all.unread, REVIEW_SECOND_LENS] }
+              ? counted.unread.some((name) => lensKey(name) === key)
+                ? counted
+                : { ...counted, unread: [...counted.unread, REVIEW_SECOND_LENS] }
               : found.length === 0
                 ? { ...all, unjudged: [...all.unjudged, problem[1]] }
                 : all.findings.some(([lens]) => lens === key)
