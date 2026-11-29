@@ -1,7 +1,7 @@
 """free/v1, "is this machine free?" (FREE.md beside this file): runs a free script and judges its answer.
 
-One parser for every Python consumer (the desk launcher's `fits`, the desk kit's check); free-fixtures.json beside
-it holds the cases every parser, in any language, must agree on.
+One parser for every Python consumer (the desk launcher's `fits`, the desk kit's check);
+packages/shared/src/capacity/free-fixtures.json holds the cases every parser, in any language, must agree on.
 
   python3 -I free_contract.py ask [--need-mb MB] /absolute/script
       one line on stdout (free / busy: REASON / not available: REASON);

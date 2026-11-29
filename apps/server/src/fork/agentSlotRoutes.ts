@@ -121,7 +121,13 @@ const reasonThere = (decision: FullDecision) =>
     : decision.rule === "account"
       ? `${slotRunningText(decision, ` there on account ${decision.instanceId}`)}, and the limit is ${decision.max}`
       : decision.rule === "capacity"
-        ? capacityRefusalReason(decision.capacity, decision.used, decision.max, "that machine")
+        ? capacityRefusalReason(
+            decision.capacity,
+            decision.used,
+            decision.max,
+            "that machine",
+            decision.detail,
+          )
         : `only ${decision.used} MB of memory is free there, and a new agent needs at least ${decision.max} MB`;
 
 /** Why, in one clause, for a reader on this machine (a scheduled task's history, run now, logs). */
