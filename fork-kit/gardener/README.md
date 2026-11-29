@@ -92,11 +92,15 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 Paths starting with `~/` are in the home of the user that runs the gardener.
 
 `pull`: for a root that is a clone kept only for the gardener (nothing else brings it up to date), so the checks
-read the repository as it is now. Fast-forward only and without a prompt: a root with local commits, a change git
-would have to merge over, no upstream branch, a lock file or a remote that wants a login is left as it is, and the
-report gets one warning `gardener.root-not-pulled` (what git said goes to the local report only); the checks still
-run, on the root as it was. A dry run never pulls. The service's umask makes files the pull writes private to the
-user, so give `pull` a clone of its own, not a checkout people work in.
+read the repository as it is now. A root with uncommitted changes to tracked files (`git status --porcelain
+--untracked-files=no`) is never pulled: not even moved under edits a new commit does not touch. Untracked files do
+not count (a fast-forward never changes them, and git refuses one that would). Then `git pull --ff-only --no-rebase
+--no-autostash` with `merge.autoStash` and `rebase.autoStash` off, whatever the user's git config says, and without
+a prompt. A root that is not a folder or not a git checkout, a dirty root, local commits, a change git would have to
+merge over, no upstream branch, a lock file or a remote that wants a login: the root is left as it is, and the
+report gets one warning `gardener.root-not-pulled` (what git said, and the reason, go to the local report only);
+the checks still run, on the root as it was. A dry run never pulls. The service's umask makes files the pull writes
+private to the user, so give `pull` a clone of its own, not a checkout people work in.
 
 ## Checks
 
