@@ -50,12 +50,20 @@ with placeholder names:
     }
   ],
   "heads": [{ "repo": "OWNER/REPO", "workflow": "tests.yml", "graceMinutes": 10, "maxPerPass": 3 }],
-  "keepOn": [{ "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"] }]
+  "keepOn": [
+    { "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"] },
+    {
+      "repo": "OWNER/OTHER",
+      "every": true,
+      "off": { "release.yml": "upstream's release; this fork never publishes" },
+      "maxPerPass": 3
+    }
+  ]
 }
 ```
 
 `entries`, `heads` and `keepOn` are each optional, but a config needs at least one entry in one of them. `heads`
-and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and [Keep-on](#keep-on-turn-named-workflows-back-on).
+and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and [Keep-on](#keep-on-turn-workflows-back-on).
 
 - `cron` is a copy of the workflow's own `schedule` line. Each field takes a number, `*`, `A-B`, `*/N`, `A-B/N`
   or a comma list of those. Anything else (names such as `MON`, `@daily`, `?`, `L`, six fields, `5/15`) is
@@ -164,7 +172,7 @@ the tick. With `ghAs` the App needs Actions write and read access to pull reques
 
 Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) plus at most `maxPerPass` dispatches.
 
-## Keep-on: turn named workflows back on
+## Keep-on: turn workflows back on
 
 `schedule-kick keep-on` (its own timer, every 15 seconds) makes one workflow-list call per `keepOn` entry and turns
 back on (`PUT .../enable`) each workflow the entry names that is `disabled_manually` or `disabled_inactivity`. Each
@@ -178,6 +186,54 @@ per re-enable. `schedule-kick status --keep-on` prints the last pass. Runs again
 two passes at once: the second does nothing (its own lock). Stopped after a re-enable, before the state is written:
 the next pass finds it on. A broken state file reads as empty. A rate limit pauses keep-on until GitHub's reset
 (or `retry-after`); a low budget seen later in the same pass never shortens that pause.
+
+Each re-enable line also says what GitHub's state tells about who switched it off: `disabled_manually` is a person or
+a token (the repository's API does not say which; the owner's security log does, `action:workflows.disable_workflow`),
+`disabled_inactivity` is GitHub itself, after 60 days without activity in the repository.
+
+**Every workflow of a repository.** An entry with `"every": true` and an `off` object, in place of `workflows`, keeps
+every workflow of the repository on except the ones `off` names, each with the reason it is meant to be off (1 to 200
+characters, at most 100 names). `off` is required: `{}` is the owner's word that none is meant to be off. `off` names
+match the repository's file names without case (`ci.yml` covers `CI.yml`); a name that matches only without case, or
+matches no workflow (renamed or deleted), is a warning. A workflow in `off` is left as it is (keep-on never switches
+one off; one that is on reads `listed as off but active` in the status). A workflow GitHub lists as `deleted` is
+skipped. The entry reads one page of the list (100 workflows): a full page is an error, since it cannot tell it saw
+them all. The status names a list error as `OWNER/REPO (every workflow)`.
+
+- **The first pass only reports.** The first pass of an `every` entry (no `OWNER/REPO *` record in `keep-on.json`
+  yet) turns nothing on. It records the workflows it would turn on as `held`, shows each as `held` in the status, and
+  sends one alert-channel message that lists them. Later passes turn on only workflows that go off after the first
+  pass. A held workflow stays held until it is in `off` (then it is left off), it comes on by other means (then it is
+  kept on from then on), or the owner runs `schedule-kick keep-on --accept OWNER/REPO`. That command clears the held
+  list, so the next pass turns the held workflows on. `--accept` before any first pass does nothing and exits 1.
+  A workflow a named entry kept on (it has a re-enable counter in `keep-on.json` from before the move to `every`) is
+  not held: the first pass turns it on as usual.
+  Before switching an entry to `every`, list each workflow that is off today on purpose (`gh workflow list --all -R
+  OWNER/REPO`), including the ones whose file is gone but that GitHub still lists. Then read the held list of the
+  first pass, put what is meant to be off in `off`, and `--accept` the rest.
+- **At most `maxPerPass` a pass** (an `every` entry's key, 1 to 20, default 3). A pass that would turn on more turns
+  on none of them: the entry is an error (exit 1), they show as `held`, and one alert names them (at most once an
+  hour while it lasts). Put the ones meant to be off in `off`, or raise `maxPerPass` for a pass. More than 20 (say,
+  after `--accept` of a long held list) cannot pass in one: turn them on by hand (`gh workflow enable`), or put some in
+  `off` for now and take them out a few at a time; `--accept` says so.
+- **The owner hears of each first re-enable.** The first re-enable of each workflow also sends an alert-channel
+  message ("if it is meant to be off, add it to off with the reason"). Later ones are journal lines, as for named
+  entries. `keep-on.json` marks the workflow `pending` before the enable call and `told` only once a message went
+  out. A failed send, or a pass that stops after the enable, is told by a later pass. A workflow with re-enables
+  from a named entry (no `told` field) counts as told, since it was named to be kept on.
+- **Alerts never hold up the enables.** A pass sends its alert-channel messages (errors, the held list, first
+  re-enables) only after every entry's enables are done and written. Each target tries a message at most once an
+  hour, sent or not, so a machine without an alert channel logs one line an hour, not one a pass. A pass stops
+  sending at its first failed send; the rest wait for the next pass. An alert command that hangs until systemd stops
+  the pass has its try written first, so it too waits an hour.
+- **Warnings.** A stale or case-only `off` name, and the held workflows, are in the status's `warnings` (`ok` stays
+  true). `schedule-kick status --keep-on` prints them, and so does `schedule-kick check` (from the last pass's
+  status file; check itself makes no call).
+- **State.** Runs again: the held list and the `told` marks are in `keep-on.json`, so nothing is announced twice.
+  Stops half-way: the `pending` mark was written before the enable, so the next pass tells the owner. A held
+  list that was not written yet means the next pass is a first pass again and only reports. Old, broken or missing
+  state: read as empty, so the next pass is a first pass. It turns nothing on and lists what is off, the safe side
+  of a lost held list.
 
 ## Late schedule runs
 
