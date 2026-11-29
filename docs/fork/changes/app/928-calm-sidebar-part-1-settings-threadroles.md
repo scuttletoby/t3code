@@ -2,4 +2,4 @@
 - Why: A short sidebar: the threads that matter on top, the rest folded.
 - Setting: `server.threadRoles`, `client.calmSidebarEnabled`
 - Default: off
-- PR: [#928](https://github.com/scuttletoby/t3code/pull/928), [#1122](https://github.com/scuttletoby/t3code/pull/1122)
+- PR: [#928](https://github.com/scuttletoby/t3code/pull/928), [#1122](https://github.com/scuttletoby/t3code/pull/1122), [#1258](https://github.com/scuttletoby/t3code/pull/1258)
