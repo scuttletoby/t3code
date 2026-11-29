@@ -39,7 +39,12 @@ import {
   type LensArmRequest,
   type LensArmWorld,
 } from "./lensArmRun.ts";
-import { parseHeadCheckRuns, parseWorkflowRun, READING_PAUSE } from "./lensArmRerun.ts";
+import {
+  parseHeadCheckRuns,
+  parseLatestJobs,
+  parseWorkflowRuns,
+  READING_PAUSE,
+} from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -879,26 +884,46 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         }
         return runs;
       }),
-      workflowRun: Effect.fn("LensStartServer.workflowRun")(function* (id: number) {
-        const run = yield* ghJson(
+      workflowRunsOn: Effect.fn("LensStartServer.workflowRunsOn")(function* (sha: string) {
+        const answer = yield* ghJson(
           world.cwd,
-          ["api", `repos/${repo}/actions/runs/${id}`],
+          ["api", `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`],
           undefined,
           RERUN_GH_TIMEOUT,
         );
-        const jobs = yield* ghJson(
+        const runs = parseWorkflowRuns(answer);
+        if (runs === null) {
+          return yield* new LensReadError({
+            message: `GitHub's list of the workflow runs on ${sha.slice(0, 7)} was not one whole page`,
+          });
+        }
+        return runs;
+      }),
+      latestJobs: Effect.fn("LensStartServer.latestJobs")(function* (id: number) {
+        const answer = yield* ghJson(
           world.cwd,
           ["api", `repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`],
           undefined,
           RERUN_GH_TIMEOUT,
         );
-        const read = parseWorkflowRun(run, jobs);
-        if (read === null) {
+        const jobs = parseLatestJobs(answer);
+        if (jobs === null) {
           return yield* new LensReadError({
-            message: `GitHub's workflow run ${id}, or its latest jobs, was not one whole answer`,
+            message: `GitHub's latest jobs of workflow run ${id} were not one whole page`,
           });
         }
-        return read;
+        return jobs;
+      }),
+      // The head only, one REST call with the step's timeout (readPull pages every post at GH_TIMEOUT).
+      pullHead: Effect.fn("LensStartServer.pullHead")(function* (number: number) {
+        const answer = yield* ghJson(
+          world.cwd,
+          ["api", `repos/${repo}/pulls/${number}`],
+          undefined,
+          RERUN_GH_TIMEOUT,
+        );
+        const head = isRecord(answer) && isRecord(answer.head) ? answer.head.sha : null;
+        return typeof head === "string" ? head : null;
       }),
       rerunJob: Effect.fn("LensStartServer.rerunJob")(function* (job: number) {
         const out = yield* gh(
