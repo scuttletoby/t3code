@@ -936,7 +936,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
       // A wait that could only ever end in this error is refused, and nothing is stored.
       if (judgement.type === "failed" && judgement.permanent) {
         return yield* failure(
-          target.kind === "unit" ? "not_supported" : "invalid",
+          judgement.code ?? (target.kind === "unit" ? "not_supported" : "invalid"),
           judgement.message,
         );
       }
