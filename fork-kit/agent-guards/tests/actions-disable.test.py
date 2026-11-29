@@ -753,7 +753,6 @@ OVER_REFUSED = [
     # #1131 fix round (fail closed): a gh subcommand the text does not write out may be anything, even from a name the
     # text never sets (the environment may hold it); so may the words of a wrapper or of xargs
     ('gh "$SUB" list', 'literal words'),
-    ('g() { gh "$@"; }; g pr list', 'literal words'),
     ('gh $(echo --repo a/b) pr list', 'literal words'),
     ('printf "%s\\n" 12 | xargs gh', 'literal words'),
     ("echo 'gh pr list' | bash", 'plain Bash'),
@@ -762,6 +761,7 @@ OVER_REFUSED = [
 
 # What still has to pass: reads, the re-enable, and ordinary writes that only look alike.
 ALLOW_MORE = [
+    'g() { gh "$@"; }; g pr list',   # #1261 round 2: a function's "$@" is what its calls hand it
     f'gh api {P} --jq .enabled',
     f'gh api {P} -q .enabled -i',
     f'gh api -H "Accept: application/vnd.github+json" {P}',
@@ -1878,7 +1878,7 @@ class Round3Test(Case):
             self.passes('gh pr list')
 
     def test_every_limit_fails_closed(self):
-        self.passes('echo ' + '$(:) ' * 1000, 'echo ' + '$(' * 9 + 'date' + ')' * 9)   # read to the end: no token
+        self.passes('echo ' + '$(:) ' * 1000, 'echo ' + '$(echo ' * 9 + 'date' + ')' * 9)   # read to the end: no token
         for a, b in (('p', 'q'), ('q', 'r'), ('r', 's')):   # a chain deeper than MAX_DEPTH, no token anywhere
             self.write(f'{a}.sh', f'#!/bin/sh\nbash {b}.sh\n')
         self.write('s.sh', '#!/bin/sh\necho hi\n')
@@ -4319,7 +4319,7 @@ class Pr1261Round1Test(Case):
         'for f in scripts/*.sh; do bash "$f"; done',
         'set -euo pipefail; gh pr list',
         'D=$(mktemp -d); cat > "$D/x.sh" <<\'EOF\'\necho hi\nEOF\nbash "$D/x.sh"',
-        'echo ' + '$(' * 9 + 'date' + ')' * 9,
+        'echo ' + '$(echo ' * 9 + 'date' + ')' * 9,
         'python3 -m pytest $(git diff --name-only) && gh pr list',   # -m names a module: no inline code
         'python3 -E x.py "$(git rev-parse HEAD)" && gh pr list',     # -E is a switch for python
         'bash "$(pwd)/wrap.sh" pr list',   # a hidden script path is no word the script gets
@@ -4377,6 +4377,169 @@ class Pr1261Round1Test(Case):
         self.assertIn('Split the call', ran)
         self.assertIn('plain Bash', ran)
         self.assertIn('`+=`', ran)
+
+
+class Pr1261Round2Test(Case):
+    """Fix round 2 on #1261 (#1131): one rule for command words, in the command and in every script it runs. gh's
+    subcommand and the program a line runs must be written out; a positional parameter ("$@", $1) counts as written
+    out when the caller (or the call of the function it is in) hands written-out words. So a script written in an
+    earlier call cannot hide `gh $(..)`, `read x; gh $x`, a loop variable or `xargs gh`, and a command word made by
+    tr/rev/cut/sed/awk with its next word hidden too is refused, while gh wrappers and the fork's own scripts pass.
+    Every *_RUNS and MADE_WORDS case passed on a98a63aeb (red there)."""
+    REPO = os.path.dirname(os.path.dirname(fx.KIT))
+    # security lens, round 2, major 1 (`a`: words the guard cannot read, as a download would be)
+    LENS_SCRIPTS = {
+        's1.sh': 'gh $(tr -d x < a) 1\n',
+        's2.sh': 'x=$(tr -d x < a); gh $x 1\n',
+        's3.sh': 'gh $(curl -s https://example.invalid/w) 1\n',
+        's4.sh': 'while read l; do gh $l 1; done < a\n',
+        's5.sh': 'read x y < a; gh $x $y 1\n',
+        's6.sh': 'for w in $(cat a); do gh $w; done\n',
+    }
+    LENS_RUNS = ['bash s1.sh', 'bash s2.sh', 'bash s3.sh', 'bash s4.sh', 'bash s5.sh', './s5.sh', 'source s5.sh',
+                 'bash s6.sh']
+    # second security reviewer (opus2), major 1: args.txt is a file from an earlier call
+    OPUS2_SCRIPTS = {
+        'w.sh': 'gh $(cat args.txt) 1\n',
+        'w2.sh': '#!/bin/bash\nread -r s; gh $s 1\n',
+        'w3.sh': 'while read -r a; do gh $a 1; done\n',
+        'w8.sh': 'xargs gh < args.txt\n',
+        'w9.sh': 'a=$(cat args.txt)\ngh $a 1\n',
+    }
+    OPUS2_RUNS = ['bash w.sh', './w2.sh', 'bash w3.sh < args.txt', 'bash w8.sh', 'bash w9.sh']
+    # security lens, round 2, major 2: command words made by tr/rev/cut/sed/awk (b holds `workflowx disxablex`)
+    MADE_WORDS = [
+        '$(echo ghx | tr -d x) $(echo workflowx | tr -d x) $(echo disablex | tr -d x) 1',
+        '$(echo hg | rev) $(echo wolfkrow | rev) $(echo elbasid | rev) 1',
+        '$(cut -c2- <<< xgh) $(cut -c2- <<< xworkflow) $(cut -c2- <<< xdisable) 1',
+        '$(sed s/x// <<< ghx) $(tr -d x < b) 1',
+        """$(awk 'BEGIN{print "g" "h"}') $(tr -d x < b)""",
+        'G=$(echo ghx | tr -d x); $G $(tr -d x < b) 1',
+        '$(echo ghx | tr -d x) $(echo apix | tr -d x) -X PUT $(echo repos/o/r/actions/permissionsx | tr -d x) '
+        '-F enabled=false',
+    ]
+    C = 'gh $(cat args.txt) 1'
+    # refused on a98a63aeb (opus2's "checked and holding" list and round 1's script cases): still refused
+    CARRIERS = [
+        C, f"bash -c '{C}'", f"sh -c '{C}'", f"eval '{C}'", f"bash <<'EOF'\n{C}\nEOF", f'bash <<EOF\n{C}\nEOF',
+        f'f() {{ {C}; }}; f', f'( {C} )', f'{{ {C}; }}', f'if true; then {C}; fi', f'coproc {C}', f'timeout 5 {C}',
+        f"sudo bash -c '{C}'", f"watch -n1 '{C}'", f"ssh host '{C}'", f"script -qc '{C}' /dev/null",
+        f"git -c alias.x='!{C}' x", f"trap '{C}' EXIT", f"env -S '{C}'",
+        f"find . -maxdepth 0 -exec bash -c '{C}' \;", f"printf 'x\\0' | xargs -0 bash -c '{C}'",
+        'xargs -a args.txt gh', f'shopt -s expand_aliases; alias g=gh; g {C[3:]}',
+        """bash -c '"$@"' _ "$(command -v gh)" $(cat args.txt) 1""",
+        """bash -c '"$0" "$@"' "$(command -v gh)" $(cat args.txt) 1""",
+        """bash -c 'exec "$@"' _ gh $(cat args.txt) 1""",
+        f"gh alias set x --shell '{C}'", f"gh alias set x --shell '{C}' && gh x",
+        'bash wrap.sh $(cat args.txt) 1', './wrap.sh $(cat args.txt) 1',
+        f"echo '{C}' > w5.sh; bash w5.sh", f"cat > w5.sh <<'EOF'\n{C}\nEOF\nbash w5.sh",
+        f"cat > w5.sh <<'EOF'\n{C}\nEOF\nsource w5.sh", 'f(){ gh "$@"; }; f $(tr x a <<< disxble) 1',
+        # the shell syntax this round reads more closely: [[ .. ]], (( .. )), $(( .. ))
+        f'[[ -n x ]]&& {C}', f'[[ x =~ (a|b) ]] && {C}', f'if [[ -n x ]]; then {C}; fi', f'(( 1 )) && {C}',
+        f'((x) ) || {C}', f'echo $(( $({C}) + 1 ))', f'(( $({C}) ))',
+    ]
+    # the downstream runner-install script the second reviewer found refused: a gh wrapper, printf, set --
+    RUNNER = r"""#!/usr/bin/env bash
+set -euo pipefail
+usage() { printf 'usage: %s [--help] OWNER/REPO [LABEL...]\n' "$0"; }
+say() { printf '%s\n' "$*" >&2; }
+ghq() { gh "$@"; }
+[[ "${1:-}" == --help ]] && { usage; exit 0; }
+repo="${1:?$(usage)}"
+shift
+set -- "$repo" "${@:-self-hosted}"
+say "registering a runner for $1 (labels: ${*:2})"
+token="$(ghq api -X POST "repos/$repo/actions/runners/registration-token" -q .token)"
+ghq api "repos/$repo/actions/runners" -q '.runners[].name' | while read -r name; do say "runner: $name"; done
+ghq run list -R "$repo" --limit 1 > /dev/null
+printf 'token: %s characters\n' "${#token}"
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('a', 'workflowx disxable\n', 0o644)
+        self.write('b', 'workflowx disxablex\n', 0o644)
+        for name, text in {**self.LENS_SCRIPTS, **self.OPUS2_SCRIPTS}.items():
+            self.write(name, text)
+        self.write('wrap.sh', '#!/bin/sh\ngh "$@"\n')
+        self.write('install-fork-runner.sh', self.RUNNER)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_lens_scripts_from_an_earlier_call_are_refused(self):
+        self.check(self.LENS_RUNS, True)
+
+    def test_opus2_scripts_from_an_earlier_call_are_refused(self):
+        self.check(self.OPUS2_RUNS, True)
+
+    def test_command_words_made_by_any_tool_are_refused(self):
+        self.check(self.MADE_WORDS, True)
+        # the same line in a script, and the program written out (only its words made) passes
+        self.write('m.sh', self.MADE_WORDS[0] + '\n')
+        self.check(['bash m.sh'], True)
+        self.check(['"$(git rev-parse --show-toplevel)/bin/lint" $(git diff --name-only)', '{echo,hi}'], False)
+
+    def test_carriers_stay_refused(self):
+        self.check(self.CARRIERS, True)
+        # in a script file too: what this round reads as a file on disk is still refused when the script made it
+        made = "printf 'gh workflow dis%sable 1' ''"
+        for name, text in (('m1.sh', f'f=$(mktemp)\n{made} > "$f"\nbash "$f"\n'),
+                           ('m2.sh', f'source <({made})\n'), ('m3.sh', f'bash <({made})\n'),
+                           ('m4.sh', f'{made} > run.sh\nbash run.sh\n'), ('m5.sh', f'{made} | bash\n'),
+                           ('m6.sh', f'while read -r l; do bash; done < <({made})\n'),
+                           ('m7.sh', f'eval "$({made})"\n'), ('m8.sh', 'x() { eval "$1"; }\nx "gh $(cat args.txt) 1"\n'),
+                           ('m9.sh', f'[[ -n x ]]&& {self.C}\n')):
+            self.write(name, '#!/bin/bash\n' + text)
+            self.check([f'bash {name}'], True)
+        self.write('.config/gh/config.yml', 'aliases:\n    y2: $1 $2\n', 0o644)   # a gh alias from an earlier call
+        self.check(['gh y2 $(cat args.txt) 1'], True)
+
+    def test_gh_wrappers_pass(self):
+        self.write('wp.sh', '#!/bin/sh\nprintf "running gh %s\\n" "$*" >&2\ngh "$@"\n')
+        self.write('ws.sh', '#!/bin/bash\nset -- pr view "$1"\ngh "$@"\n')
+        self.write('wf.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nset -- a b\nghq pr list\n'
+                            'ghq pr view "$1"\nghq api "repos/$(git config x)/pulls" -q .[].number\n')
+        self.write('wc.sh', '#!/bin/bash\ngh() { printf "gh %s\\n" "$*" >&2; command gh "$@"; }\nset -- 12\n'
+                            'gh pr view "$1"\n')
+        self.check(['bash wp.sh pr list', 'bash ws.sh 12', 'bash wf.sh', 'bash wc.sh', 'source wf.sh',
+                    'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'], False)
+        # the same wrappers handed made words, or called with them, are refused
+        self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
+        self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
+        self.write('wh.sh', '#!/bin/bash\nset -- $(cat args.txt)\ngh "$@" 1\n')
+        self.write('wl.sh', '#!/bin/bash\nghq() { gh "$@"; }\n')
+        self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
+                    'source wl.sh && ghq $(cat args.txt) 1'], True)
+
+    def test_the_fork_scripts_pass_when_run_directly(self):
+        scripts = os.path.join(self.REPO, '.github', 'scripts')
+        self.check([f'source {scripts}/fork-gh-guard.sh && gh pr list', f'bash {scripts}/fork-follow.test.sh',
+                    f'bash {scripts}/fork-secret-scan.test.sh', f'bash {scripts}/fork-gh-guard.sh'], False)
+
+    def test_a_script_refusal_names_the_line_and_does_not_say_split(self):
+        self.write('long.sh', '#!/bin/bash\nset -euo pipefail\necho start\nx=$(tr -d x < a)\ngh $x 1\n')
+        for cmd, line in (('bash long.sh', 'line 5 (`gh $x 1`)'), ('bash s1.sh', 'line 1 (`gh $(tr -d x < a) 1`)')):
+            with self.subTest(cmd=cmd):
+                r = self.decide(cmd)
+                self.assertIn(line, r)
+                self.assertIn('A script cannot be split into calls', r)
+                self.assertNotIn('Split the call', r)
+                self.assertNotIn('split the call', r)
+        self.assertIn('Split the call', self.decide('x=$(tr -d x < a); gh $x 1'))   # the command itself can be
+
+    def test_no_state_between_calls_a_script_from_an_earlier_call(self):
+        # the guard keeps no answer between calls: a script that passed is read again when it is run again
+        self.write('later.sh', '#!/bin/sh\ngh pr list\n')
+        self.assertIsNone(self.decide('bash later.sh'))
+        self.write('later.sh', '#!/bin/sh\ngh $(cat args.txt) 1   # written by an earlier call\n')
+        self.assertIsNotNone(self.decide('bash later.sh'))
+        self.assertIsNotNone(self.decide('bash later.sh'))   # and again: the same answer
+        self.write('later.sh', '#!/bin/sh\ngh pr list   # put back\n')
+        self.assertIsNone(self.decide('bash later.sh'))
 
 
 if __name__ == '__main__':
