@@ -411,6 +411,93 @@
       "expect": true
     },
     {
+      "//": "an unlabelled question decided only by a stranger: waiting",
+      "rule": "default",
+      "labelled": false,
+      "comments": [
+        {
+          "body": "Owner decision: closed, not needed",
+          "authorAssociation": "NONE",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [],
+      "expect": false
+    },
+    {
+      "//": "a decision whose author could not be read (null): waiting",
+      "rule": "default",
+      "labelled": false,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": null,
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [],
+      "expect": false
+    },
+    {
+      "//": "a tracker that does not say who wrote the decision (no authorAssociation key): the words count",
+      "rule": "default",
+      "labelled": true,
+      "comments": [{ "body": "Owner decision: A", "createdAt": "2026-11-20T10:00:00Z" }],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": false,
+          "createdAt": "2026-11-01T00:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
+      "//": "a bot's label after a stranger's decision: still waiting",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-11-20T10:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": true,
+          "createdAt": "2026-11-20T10:00:05Z"
+        }
+      ],
+      "expect": false
+    },
+    {
+      "//": "the owner's decision and a stranger's later one, a bot's label between: answered",
+      "rule": "default",
+      "labelled": true,
+      "comments": [
+        {
+          "body": "Owner decision: A",
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-11-20T10:00:00Z"
+        },
+        {
+          "body": "Owner decision: B",
+          "authorAssociation": "NONE",
+          "createdAt": "2026-11-22T00:00:00Z"
+        }
+      ],
+      "labelEvents": [
+        {
+          "label": "status:needs-owner-decision",
+          "byBot": true,
+          "createdAt": "2026-11-21T00:00:00Z"
+        }
+      ],
+      "expect": true
+    },
+    {
       "//": "a renamed rule's own label asks again",
       "rule": "renamed",
       "labelled": true,
