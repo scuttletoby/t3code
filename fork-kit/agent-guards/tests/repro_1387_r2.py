@@ -6,7 +6,8 @@ it off. Prints one line per repro: what the guard did (PASS / REFUSE), what it s
   bash fork-kit/agent-guards/tests/repro-1387-r2.sh        (exit 1 when a line is not as it should be)
 
 `want` is REFUSE where bash runs a script that makes the refused call, PASS where every file is harmless. A line
-marked `kept` is a refusal the round-2 decisions keep on purpose (a `cd` the guard cannot follow). A line marked
+marked `kept` is a refusal the round-2 decisions keep on purpose (a `cd` the guard cannot follow), or one #1404's
+rule for text into a shell keeps (a stage it does not work out, a file named by a $X). A line marked
 `not covered` passes and is on the guard's "Not covered" list. Imported by actions-disable.test.py
 (Issue1387Round2Test), which asserts the same lines."""
 import os, sys, tempfile, time
@@ -71,7 +72,8 @@ REPROS = [
     ('code', 'bash -O nocaseglob -c "bash O*.SH"', 'REFUSE'),
     # ---- code lens, major: everyday commands with a big folder (81 000 entries) on the path
     ('code', 'node x.js "$(cat BIG/out_$N.json)"', 'PASS'),
-    ('code', 'cat BIG/out_$N.json | python3 -', 'PASS'),
+    ('code', 'cat BIG/out_$N.json | python3 -', 'REFUSE', {}, '',
+     'kept (#1404): a file named at run time ($N) feeds python3 its program, the pipe rule refuses it unread'),
     ('code', 'python3 -c "print(1)" "$(cat BIG/a_$N)"', 'PASS'),
     ('code', 'bash "BIG/run_$N.sh"', 'PASS'),
     ('code', 'bash BIG/run-$(date +%s).sh', 'PASS'),
@@ -148,7 +150,8 @@ REPROS = [
     ('security', 'cp o*.sh sub/ && bash sub/off.sh', 'REFUSE', {'sub/keep': ''}),
     ('security', 'dd if=off.sh of=q && bash q', 'REFUSE'),
     ('security', 'dd of=q < o*.sh && bash q', 'REFUSE'),
-    ('security', 'dd if=o*.sh of=q && bash q', 'PASS', {}, '', 'bash globs the whole word if=o*.sh: no such file'),
+    ('security', 'dd if=o*.sh of=q && bash q', 'REFUSE', {}, '',
+     'kept (#1404): dd is no stage the pipe rule works out (bash globs the whole word if=o*.sh: no such file)'),
     ('security', 'cp ok*.sh q.sh && bash q.sh', 'PASS'),
     ('security', 'cp o*.sh backup/', 'PASS', {'backup/keep': ''}, '', 'copied, never run'),
     # ---- security lens, major: new false refusals of everyday scripts
