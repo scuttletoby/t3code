@@ -586,6 +586,10 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
+- **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
+  through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
+  free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
+  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/README.md, `server.agentSlots`, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
@@ -682,13 +686,36 @@ Two thin callers come with it:
   an older copy, for one, counts no reservations). **A NOT OK holds 20 s** for the same question (kind and MB): an
   OK read within that time is `NOT OK: held: ...`, so a check that flips between OK and NOT OK within seconds never
   lets work start just before it turns NOT OK again (the time starts at each NOT OK read from the machine; a held
-  answer does not extend it). heavy's own check before a job holds the same way (Capacity first, above). It is kept
+  answer does not extend it, and askers who read one cached NOT OK start it from that reading, not each from its
+  own now). A caller working in a reservation's folder (that reservation does not hold it back, so it reads more
+  free memory) has its own question: a NOT OK read outside it does not hold it. **The line of waiters:** with many
+  askers one of them read nearly every dip, so a question whose free memory hovered at its need stayed held for
+  good (VM106 11-28: `t3-capacity 3072` NOT OK for 10-20+ minutes with ~7 GB available), and the first to ask
+  after 20 s without one got in, not the one waiting longest. Each caller that is held or told NOT OK now keeps a
+  place in that question's line, named by its cgroup (one agent's commands all run in its `t3code-*.scope`, so an
+  agent has one place however often it asks; a place is kept 30 minutes after its last ask). Callers that share
+  one cgroup (commands not run in their own `t3code-*.scope`, such as those of one shared service unit) share one
+  place: one turn ends the wait of all of them, so none starves, but their order among themselves is not kept. A
+  held question still
+  lets one waiter in, at most once per 20 s: the first in line of those that asked in the last 90 s (one that is
+  away blocks nobody and keeps its place), once it has waited 20 s itself, on a reading that is free now and at
+  least 5 s after the last NOT OK (never the dip's reading or the one next to it: the ask and the reading both,
+  since a cached reading can be 5 s older than the ask). Its OK says why in a note
+  (`held, but this caller's turn: ...`) and is its one turn: asked again, it is at the back. A held caller's
+  reason names its place (`place 2 of 5 in line, waited 40 s`). A turn that cannot be written is not given, a
+  caller without a cgroup to name it or past a full line (64 places) is held as before, and a question that is not
+  held is OK for everyone, as before. heavy's own check before a job holds the same way (Capacity first, above). It is kept
   in `t3-capacity-hold.json` in heavy facts' cache folder, read and written under `t3-capacity-hold.lock` (two NOT
-  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note); one that
+  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note, and no
+  turn, so two callers never both take one: the one whose turn it is asks again); one that
   cannot be read (broken, another owner's, a link, open to others) holds 20 s from when it last changed and is
   written again, and when it cannot be written either (a folder it may not write) it holds no longer than that; a
   time in the future (the clock went back) holds and starts again, and where it cannot start again (nothing can be
-  written) it does not hold, with a note, so no hold lasts past 20 s; no cache folder: no hold, with a note.
+  written) it does not hold, with a note, so no hold lasts past 20 s (a place's times and a turn's start again
+  too, so no turn comes from the future); no cache folder: no hold, with a note. The line is kept in the same file
+  (`turns` and `waiting` beside `busy`, still version 1: an older kit reads its hold from it and drops the line,
+  which then starts again); a line that cannot be read (broken, too long) is a file that cannot be read: it holds
+  and gives no turn.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
   its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
@@ -826,7 +853,7 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/run/user/<uid>/heavy-facts-*.json`                       | `heavy facts`' 5 s cache (tmpfs), one per version and settings            |
 | `/tmp/heavy-facts-<uid>/heavy-facts-*.json`                | the same, for a user without `/run/user/<uid>` (no user manager)          |
 | `~/.cache/heavy-facts-<host>-<machine>/heavy-facts-*.json` | the same, when the temporary one is taken or cannot be written            |
-| `<that folder>/t3-capacity-hold.json`                      | `t3-capacity`'s 20 s hold of a NOT OK                                     |
+| `<that folder>/t3-capacity-hold.json`                      | `t3-capacity`'s 20 s hold of a NOT OK and its line of waiters             |
 | `~/.config/t3-capacity/reserve.d/*.conf`                   | each user's reservations for `heavy facts` and its callers                |
 
 ## Install (owner, as root)
@@ -905,7 +932,10 @@ picked, so a fresh install needs no sizes:
   one is made again. The old `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity` keep working until the links
   step, which copies each to its kept folder before its link replaces it in one rename. The sweep's units are
   written only after that, so a timer never runs before the release it needs is in use. Running the same line again
-  finishes the job.
+  finishes the job, and removes a temporary link (`<path>.new-link`) a stopped run left. Uninstall puts each kept
+  copy back over the kit's link in one rename (never a moment without the command), then removes what a stopped run
+  left: a `.restore` copy, a `.new-link`, a half-kept `heavy-kept/*.tmp`, and `heavy-kept/` once it is empty or its
+  copy is back.
 - **Rollback:** the timer's service runs `/usr/local/libexec/heavy/current/lib/heavy_sweep.py` (the sweep of the
   release in use, never an older `heavy` without the `sweep` verb), and only when that file exists. Before going
   back to a release without the sweep, run the newer installer with `--no-sweep-timer`; if you did not, the
@@ -918,14 +948,18 @@ picked, so a fresh install needs no sizes:
 - **Rollback past the memory queue:** remove the `queue` key from the machine file's `heavy` section first. A
   release from before the queue does not know it: its sweep refuses the whole machine file and says which key. That
   release cannot be changed from here, so the order is the guard: key out, then the older release.
-- **Rollback past the `t3-capacity` link:** an older installer leaves `/usr/local/bin/t3-capacity` as it is, a link
-  to `current/bin/t3-capacity`; every release since `heavy facts` has that file. Before going back further, run
-  `heavy-install uninstall` (it puts the old copy back). The old copy is kept in `/usr/local/libexec/heavy-kept/`,
-  outside `/usr/local/libexec/heavy` and `/etc/heavy`, because an older installer's uninstall deletes those two
-  folders whole (and puts the newest file of `replaced/` back as `heavy`). That older uninstall does not know the
-  `t3-capacity` link, so it leaves it broken (every `t3-capacity N && …` gate then fails): run this release's
-  `sbin/heavy-install uninstall` from its source folder, as root, which removes the broken link and puts the kept
-  copy back, or install again.
+- **Rollback past the `t3-capacity` link:** the link names `current/bin/t3-capacity`, the form every installer from
+  ci/v23 on knows as its own, so a rollback to any of them switches `t3-capacity` together with `heavy`, with no note
+  (#1095). The trade-off is a rollback to ci/v20 or older, which has no `bin/t3-capacity`: its install switches
+  `current` and the link then points at a missing file (every `t3-capacity N && …` gate fails). So before installing
+  ci/v20 or older, run this release's `heavy-install uninstall` first: it puts the host's old copy back (from
+  `/usr/local/libexec/heavy-kept/`) or, where there was none, removes the link, and the older release then leaves
+  `/usr/local/bin/t3-capacity` alone. If the older install ran first, either line mends it: this release's install
+  (rolling forward) or its uninstall. The old copy is kept in `/usr/local/libexec/heavy-kept/`, outside
+  `/usr/local/libexec/heavy` and `/etc/heavy`, because an older installer's uninstall deletes those two folders whole
+  (and puts the newest file of `replaced/` back as `heavy`). An uninstall from ci/v22 or older does not know the
+  `t3-capacity` link, so it leaves it broken: run this release's `sbin/heavy-install uninstall` from its source folder, as root,
+  which removes the broken link and puts the kept copy back, or install again.
 - **Old state:** a plain-file `/usr/local/bin/heavy` (the one-line wrapper from before) is kept and put back by
   uninstall; a plain `/usr/local/bin/t3-capacity` (a host's own copy) is left alone, or with `--replace-t3-capacity`
   kept and put back by uninstall. A link at `t3-capacity` that points elsewhere is left alone (refused with
