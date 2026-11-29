@@ -391,16 +391,80 @@ class LauncherTest(unittest.TestCase):
         with open(hook, 'a') as f:
             f.write('# changed after install\n')
         self.assertIn(b'"command": "pnpm test"', self.via(hook, event('pnpm test')).stdout)
-        # and the real thing: py_compile's checked hash .pyc of the file as it is now is taken (its code is named
-        # after the file it was compiled from; the source compiled here is named after the path the hook was given)
+        # and the real thing: py_compile's checked hash .pyc of the file as it is now is taken (its code is named,
+        # as the source compiled without it is, after the path the hook was given: #1143)
         py_compile.compile(hook, cfile=pyc, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
         os.chmod(pyc, 0o644)   # as the installer does (py_compile takes the source's mode, which follows the umask)
         link = os.path.join(self.tmp, 'links', 'actions-disable-guard')
         os.makedirs(os.path.dirname(link))
         os.symlink(hook, link)
-        self.assertEqual(fast.hook_code(link).co_filename, hook)
+        self.assertEqual(fast.hook_code(link).co_filename, link)
         os.unlink(pyc)
         self.assertEqual(fast.hook_code(link).co_filename, link)
+
+    def test_bytecode_made_in_the_installers_temporary_folder_is_named_after_the_hook(self):
+        """#1143: the installer compiles the copy in a temporary folder and then renames it, so the .pyc holds a
+        folder that is gone. The code that runs, and every function in it (what a traceback shows), is named after
+        the path the hook was given, as the source compiled without a .pyc is."""
+        text = 'def inner():\n    raise RuntimeError("x")\n\ninner()\n'
+        build = self.stand_in('actions-disable-guard', text, folder='.install-tmp/bin')
+        py_compile.compile(build, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        os.chmod(importlib.util.cache_from_source(build), 0o644)
+        shutil.move(os.path.join(self.tmp, '.install-tmp'), os.path.join(self.tmp, 'versions', 'abc'))
+        hook = os.path.join(self.tmp, 'versions', 'abc', 'bin', 'actions-disable-guard')
+        link = os.path.join(self.tmp, 'usr-local-bin', 'actions-disable-guard')
+        os.makedirs(os.path.dirname(link))
+        os.symlink(hook, link)
+        code = fast.hook_code(link)
+        names = {c.co_filename for c in [code] + [k for k in code.co_consts if isinstance(k, types.CodeType)]}
+        self.assertEqual(names, {link})
+        r = self.via(link, event('pnpm test'))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f'File "{link}", line 2, in inner'.encode(), r.stderr)
+        self.assertNotIn(b'.install-tmp', r.stderr)
+
+    def test_an_alarm_right_after_a_read_loses_nothing(self):
+        """#1143: the FAST_BUDGET alarm firing just after os.read returned, before the bytes were kept, lost them:
+        the hook then read the event without that part. Here the alarm's handler runs right after every read of fd 0
+        (its worst moment): the hook still gets the whole event, byte for byte."""
+        runner = fx.FAST_RUNNER.replace('sys.exit(fast.main(', '''real = fast.os.read
+def read(fd, n):
+    b = real(fd, n)
+    if fd == 0 and b:
+        fast._late()   # what the alarm does when it fires right here
+    return b
+fast.os.read = read
+sys.exit(fast.main(''')
+        hook = self.stand_in('actions-disable-guard')
+        for data in (event('pnpm test'), event('pnpm test ' + 'x' * 200000)):
+            with self.subTest(len(data)):
+                argv = [sys.executable, '-I', '-B', '-c', runner, fx.LIB, fx.NO_MACHINE, str(os.geteuid()), hook]
+                r = subprocess.run(argv, input=data, capture_output=True, env=self.env, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(repr(data.decode()).encode(), r.stdout)
+
+    def test_a_stdin_select_cannot_wait_on_goes_to_the_hook_whole(self):
+        """#1143 fix round: where select() cannot wait on fd 0, the fast path read under the alarm, so the same race
+        was back there (an alarm right after a read lost its bytes). It now reads nothing more and hands the hook
+        all of stdin, which the hook reads on its own clock."""
+        runner = fx.FAST_RUNNER.replace('sys.exit(fast.main(', '''def no_select(*a):
+    raise OSError('select() cannot wait on this fd')
+fast.select.select = no_select
+real = fast.os.read
+def read(fd, n):
+    b = real(fd, n)
+    if fd == 0 and b:
+        fast._late()   # what the alarm does when it fires right here
+    return b
+fast.os.read = read
+sys.exit(fast.main(''')
+        hook = self.stand_in('actions-disable-guard')
+        for data in (event('pnpm test'), event('pnpm test ' + 'x' * 200000)):
+            with self.subTest(len(data)):
+                argv = [sys.executable, '-I', '-B', '-c', runner, fx.LIB, fx.NO_MACHINE, str(os.geteuid()), hook]
+                r = subprocess.run(argv, input=data, capture_output=True, env=self.env, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(repr(data.decode()).encode(), r.stdout)
 
     def installed(self, name):
         """The installed layout: versions/<sha>/bin/<hook> with the installer's .pyc (crafted: its code prints

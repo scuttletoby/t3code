@@ -18,8 +18,12 @@ Options:
            of the gardener's user
   ignore   [glob] entry names that need no source (default: snapd's generated units and __pycache__)
   etc      "/etc": the folder of the kits' etc folders
+  sources  [folder] in git checkouts ("/..." or "~/...", default []): a plain file whose content is that of a file
+           committed there (at HEAD, matched by git's own object id) is a copy of it, which has review and history:
+           no finding. A file named like a committed file there but with other content is a copy that drifted
+           (machine-tools.drift, warn). A folder git cannot read is a note and gives no source (fails closed)
 """
-import fnmatch, glob, os, subprocess, sys
+import fnmatch, glob, hashlib, os, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
@@ -36,6 +40,8 @@ etc = '/etc' if opt.get('etc') is None else opt['etc']
 tools = [] if opt.get('tools') is None else opt['tools']     # the type is checked before any default: {} is no list
 scan = SCAN if opt.get('scan') is None else opt['scan']
 ignore = IGNORE if opt.get('ignore') is None else opt['ignore']
+sources = [] if opt.get('sources') is None else opt['sources']
+MAX_COPY = 8 << 20      # a larger file is never hashed (no program or unit is that big)
 
 
 def a_path(p):
@@ -49,6 +55,8 @@ if not isinstance(tools, list) or not all(isinstance(t, dict) and a_path(t.get('
     raise SystemExit('machine-tools: "tools" must be a list of {"path": "/..." or "~/...", "source": ...}')
 if not isinstance(scan, list) or not all(a_path(x) for x in scan):
     raise SystemExit('machine-tools: "scan" must be a list of folders, each "/..." or "~/..."')
+if not isinstance(sources, list) or not all(a_path(x) for x in sources):
+    raise SystemExit('machine-tools: "sources" must be a list of folders, each "/..." or "~/..."')
 if not isinstance(ignore, list) or not all(isinstance(x, str) and x for x in ignore):
     raise SystemExit('machine-tools: "ignore" must be a list of strings')
 if not isinstance(etc, str) or not etc.startswith('/'):
@@ -146,6 +154,59 @@ def in_git(target):
     return folder, 'tracked' if os.path.relpath(target, folder) in files else 'untracked'
 
 
+def read_sources():
+    """({(format, object id): folder/path}, {name: [folder/path]}) of the files committed at HEAD under each
+    "sources" folder. A folder git cannot read is a note and adds nothing."""
+    ids, names = {}, {}
+    for folder in dict.fromkeys(logical(x) for x in sources):
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0')
+        try:
+            fmt = subprocess.run(['git', '-C', prefix + folder, 'rev-parse', '--show-object-format'],
+                                 capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
+            tree = subprocess.run(['git', '-C', prefix + folder, 'ls-tree', '-r', '-z', 'HEAD'], capture_output=True,
+                                  timeout=120, stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.SubprocessError) as e:
+            fmt = tree = None
+            why = str(e)
+        else:
+            why = None if fmt.returncode == 0 and tree.returncode == 0 else \
+                (os.fsdecode(tree.stderr or b'').strip() or fmt.stderr.strip() or 'git failed').splitlines()[0]
+        if why:
+            emit('machine-tools.source-unreadable', 'info', f'the sources folder {folder} cannot be read by git '
+                 f'({why[:200]}): no entry counts as a copy of it', folder, 'fix the checkout, or drop it from '
+                 '"sources"')
+            continue
+        for row in filter(None, os.fsdecode(tree.stdout).split('\0')):
+            meta, _, rel = row.partition('\t')
+            parts = meta.split()
+            if len(parts) == 3 and parts[1] == 'blob' and parts[0] != '120000':     # a file, not a link
+                where = os.path.join(folder, rel)
+                ids.setdefault((fmt.stdout.strip(), parts[2]), where)
+                names.setdefault(os.path.basename(rel), []).append(where)
+    return ids, names
+
+
+copies, copy_names = read_sources() if sources else ({}, {})
+
+
+def copy_of(target):
+    """(the committed file `target` is a copy of, None) or (None, [same-named committed files])."""
+    try:
+        if os.path.islink(prefix + target) or not os.path.isfile(prefix + target) \
+                or not 0 < os.path.getsize(prefix + target) <= MAX_COPY:
+            return None, []
+        with open(prefix + target, 'rb') as f:
+            data = f.read(MAX_COPY + 1)
+    except OSError:
+        return None, []
+    head = b'blob %d\0' % len(data)
+    for fmt in {f for f, _ in copies}:
+        oid = (hashlib.sha256 if fmt == 'sha256' else hashlib.sha1)(head + data).hexdigest()
+        if (fmt, oid) in copies:
+            return copies[(fmt, oid)], []
+    return None, copy_names.get(os.path.basename(target), [])
+
+
 for folder in dict.fromkeys(logical(x) for x in scan):
     try:
         names = sorted(os.listdir(prefix + folder))
@@ -190,6 +251,14 @@ for folder in dict.fromkeys(logical(x) for x in scan):
                  'whether it is committed is not known, so it counts as no source', path,
                  'repair the checkout (a worktree whose main checkout is gone, an empty .git folder, another user\'s '
                  'checkout) or remove it; or move the entry into a kit or a project\'s repository')
+            continue
+        same, named = copy_of(target)
+        if same:
+            continue                # a copy of a committed file: its review and history are there
+        if named:
+            emit('machine-tools.drift', 'warn', f'{what} differs from the committed file it is named like '
+                 f'({named[0]}{f" and {len(named) - 1} more" if len(named) > 1 else ""}): a copy that drifted',
+                 path, 'install it again from the committed file (or commit what it has that the file lacks)')
             continue
         kind = 'folder' if os.path.isdir(prefix + path) else 'link' if is_link else 'file'
         emit('machine-tools.no-source', 'warn', f'{path} ({kind}) has no source: no kit installed it and it is not '
