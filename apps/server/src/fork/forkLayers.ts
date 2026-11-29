@@ -18,6 +18,7 @@ import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
+import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
@@ -68,8 +69,11 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
   // fork.workPanel: the thread side panel's shared GitHub runs read and this machine's capacity,
-  // which reads this one slot gate (fork issue 1136).
-  WorkPanel.layer.pipe(Layer.provideMerge(SlotGate.layer)),
+  // which reads this one slot gate (fork issue 1136). The gate's count is also written beside
+  // server-runtime.json for the agent-slots hook (agentSlotsCountFile.ts, fork issue 849).
+  Layer.mergeAll(WorkPanel.layer, AgentSlotsCountFile.layer).pipe(
+    Layer.provideMerge(SlotGate.layer),
+  ),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   // The lane store tells run records which lane a run worked for (issue 1156; off by default).
