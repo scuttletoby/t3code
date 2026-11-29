@@ -741,6 +741,8 @@ class Filler:
             if not a['lensRules'] or not os.path.isfile(a['lensRules']):
                 return None, 'the lens rules file (autostep.lensRules or lensRules) is missing'
             reviewers = a['reviewers'].get(step.get('weight')) or a['reviewers']['normal']
+            if not step.get('lenses'):
+                return None, 'the step names no lens'
             out = []
             for lens in step.get('lenses') or []:
                 if not TAG_RE.match(str(lens)):
