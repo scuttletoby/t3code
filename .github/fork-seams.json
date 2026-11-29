@@ -308,15 +308,7 @@
         "Effect.tap(({ querySession }) => checkMcpProfile(querySession)),",
         "import * as BackgroundWait from \"../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
         "yield* BackgroundWait.remember(input.nativeThreadId, message); // Fork: background wait (F7)"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { claudeAgentMayAccept } from \"../../fork/claudeAcceptMark.ts\"; // Fork: accept mark (#808)",
-          "readonly agentMayAccept?: true; // Fork: only the thread's mode asked (#808)",
-          "...(claudeAgentMayAccept(input) ? { agentMayAccept: true as const } : {}), // Fork: #808"
-        ]
-      }
+      ]
     },
     "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts": {
       "why": "MCP profiles part 5: each Codex thread gets its profile's outside MCP servers switched off in its own per-thread config (mcp_servers.<name>.enabled = false for every server Codex's config/read lists for the thread's folder that the profile leaves out, launch-argument servers included; T3's own entries stay), and a turn is refused, saying why and the fix, when the thread's live servers (mcpServerStatus/list) still include one outside its profile. The adapter's app-server client factory is wrapped by apps/server/src/fork/codexMcpProfile.ts; the overrides travel per request, so other threads on the shared app-server keep their own sets. Additions only; tested in apps/server/src/fork/codexMcpProfile.test.ts.",
@@ -377,14 +369,7 @@
         "mcpProfile: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)), // Fork: the parent's MCP profile",
         "import { isAssistantSender, withAssistantNote } from \"./forkAssistantSender.ts\"; // Fork",
         "if (isAssistantSender(message)) return withAssistantNote(message, text); // Fork: assistant"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "agentMayAccept: Schema.optional(Schema.Literal(true)), // Fork: the adapter's accept mark (#808)",
-          "agentMayAccept: Schema.optional(Schema.Literal(true)), // Fork: the adapter's accept mark (#808)"
-        ]
-      }
+      ]
     },
     "apps/server/src/orchestration-v2/ProjectionStore.ts": {
       "why": "#350: a completed quiet handoff run (the fork's relay of a finished run to the agent that handed off) reads as upstream's stopped run (latestRunStopRequested) in both thread shell reads, the JavaScript one and the SQL one, so the browser's turn notice and the relay stay quiet through upstream's own gates. The rule is in apps/server/src/fork/handoff/handoffShell.ts; tested in apps/server/src/fork/handoff/handoffShell.test.ts. Drop it if upstream gets its own quiet mark for a run.",
