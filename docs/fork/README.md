@@ -2029,7 +2029,8 @@ off, and the group as closed. With it on, the home list shows:
 - upstream's rows without the role threads and, while the group is closed, without the folded ones.
   Only the threads above upstream's shelves fold: the Working, Snoozed and Settled shelves stay as
   upstream draws them, with upstream's own "Show more" footer. The thread open in the side column is
-  never folded.
+  never folded. A role thread listed in an open shelf moves to the top and leaves that shelf's count
+  (a shelf left with none loses its header), as the web puts role rows on top.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
