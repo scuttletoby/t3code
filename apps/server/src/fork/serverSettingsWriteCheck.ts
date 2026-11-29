@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { Effect } from "effect";
 
 import { handoffCommandSaveProblem } from "./handoff/handoffCommandSaveCheck.ts";
+import { threadRolePassSaveProblem } from "./threadRolePass.ts";
 import { threadRolesSaveProblem } from "./threadRoleTargets.ts";
 
 /** Fails when saving `next` over `current` would bring in a fork setting or interval that cannot apply. */
@@ -32,6 +33,8 @@ export const check = Effect.fn("ForkSettingsWrite.check")(function* (
     (yield* handoffCommandSaveProblem(current, next, platform).pipe(
       Effect.provide(NodeServices.layer),
     )) ??
+    // A role pass (role_pass) only over settings that still name its thread (fork/threadRolePass.ts).
+    (yield* threadRolePassSaveProblem(current, next)) ??
     // Reads the threads a new role pointer names, so it runs last (fork/threadRoleTargets.ts).
     (yield* threadRolesSaveProblem(current, next));
   if (problem === undefined) return;
