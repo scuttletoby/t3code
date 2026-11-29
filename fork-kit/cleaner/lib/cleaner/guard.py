@@ -44,6 +44,7 @@ class Look:
         self.linked = set()         # the inodes in `seen` of files with several hard links
         self.checked = None         # agent-scratch: when the last liveness check began (rules.clock); see _clear
         self.orphans = []           # tmp: (where, its gone git folder) of each orphaned worktree passed over in it
+        self.gits = []              # 'path': each folder in it that holds a git folder or is a bare repository
 
 
 def changed(st):
@@ -525,6 +526,7 @@ def _check(cfg, facts, path, kind, look, orphans):
                 stack.append((entry.path, names and not quiet, plain and not is_git))
 
     if kind == 'path':
+        look.gits = [where for where, _ in gits]
         for where, bare in gits:
             gone = None if bare else orphaned_worktree(where)
             if gone is not None:

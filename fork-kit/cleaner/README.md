@@ -403,8 +403,14 @@ of the machine file says:
   link). `["server.properties"]` takes a test server and never the plugin's own source folder beside it;
 - `days`: days nothing in the entry changed (7 or more): the newest content or inode time of the entry and of
   everything in it, as for `tmp`;
-- `keepNewest`: how many of the entries it takes, the newest by their own time, always stay (default 0). An entry
-  that could not be read counts as the oldest and is never taken, so it never pushes another out of the newest.
+- `keepNewest`: how many of the entries it takes, the newest by what they hold, always stay (default 0). The
+  ranking uses the content time of the newest file in each entry (never through a link), not folder or inode
+  times: a delete that stopped part-way changes its folders, and `chmod`, `chown` or a move out and back its inode
+  times, and none of those makes an old entry one of the newest. A folder with no file in it ranks below those with
+  files. An entry that could not be read ranks last and is never taken, so it never pushes another out of the
+  newest. An entry a delete started on and did not end (the journal of deletes in progress, written before each
+  delete, so it holds across a crash and a restart) takes no place among the newest: the engine keeps it as half
+  deleted, and one that holds such a path is kept as `half deleted` too.
 
 The first entry whose root and names take an entry is the one that counts. Every refusal of the guard holds for each
 entry (`KEEP`, credential names such as `forwarding.secret`, in use by a process or a systemd unit). A `KEEP` file in the root
@@ -413,10 +419,14 @@ or in a folder above it keeps all of it, as for compress-cold.
 A root may be inside a git work tree (a project's test servers sit in its clone): an entry there goes only when, for
 that work tree and every other one above it, `git ls-files` names no file in it and `git status
 --untracked-files=all` shows nothing in it: no file is tracked, changed or not ignored. Anything else keeps it as
-`git folder`. A git folder inside the entry itself is judged as always (its own refusals hold).
+`git folder`. An entry that is or holds a git clone, a worktree or a bare repository is never taken (`git folder`):
+clones are the worktrees rule's, which asks git itself and keeps the ignored files a clone cannot make again (its
+worlds, its local settings).
 
 The plan says `would delete <path> (<size>, idle: not changed for N days (<root entry>: D days; its K newest
-stay))`. Everything is read again just before the delete: the root, the ranking, the folders above and the entry.
+stay))`. Just before the delete that entry is read again, not the rest of its folder: its name, what it holds and
+its times, the journal, the folders above, git and the guard, and the newest that stay at the plan must still be
+there as they were (same inode, not half deleted); otherwise it waits for the next plan.
 
 ### `agent-scratch`
 

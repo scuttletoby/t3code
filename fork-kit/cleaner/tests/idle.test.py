@@ -1,13 +1,15 @@
 """The `idle` rule (lib/cleaner/idle.py) and its keys (config.py). Every folder lives in the test's own temporary
 folder. The state cases: a second run (nothing left to do), an entry that changes or becomes one of the newest
-between the plan and its delete (the last check keeps it), an entry inside a git work tree (only what git ignores
-goes), a KEEP file above, and a machine file without the section (the rule looks at nothing). A delete stopped
-half-way is the engine's journal (engine.test.py): the rule's entries are plain paths. RedCheck breaks each rule in
-a copy of the code and shows its test then fails.
+between the plan and its delete (the last check keeps it, and reads only that entry), an entry inside a git work tree
+(only what git ignores goes), an entry that is or holds a clone (never taken), a KEEP file above, and a machine file
+without the section (the rule looks at nothing). A delete stopped half-way (a failure or a killed run, then a new
+run) and an entry whose folder or inode times alone changed (chmod, a move out and back) take no place among the
+newest that stay. RedCheck breaks each rule in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/cleaner/tests/idle.test.py
 """
 import os, sys, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cleaner_fixture as fx  # noqa: E402
@@ -153,6 +155,162 @@ class Idle(Case):
         self.assertEqual(code, 0, lines)
         self.assertTrue(os.path.isdir(old))
 
+    def backups(self, *days):
+        """copy-1, copy-2, ... in `backups`, each a folder of two files, `days` days old each."""
+        made = []
+        for n, old in enumerate(days, 1):
+            d = self.mkdir('backups', f'copy-{n}')
+            self.file(os.path.join(d, 'a.bin'))
+            self.file(os.path.join(d, 'b.bin'))
+            made.append(self.age(d, old))
+        return made
+
+    def intact(self, made):
+        return [os.path.basename(d) for d in made
+                if os.path.isfile(os.path.join(d, 'a.bin')) and os.path.isfile(os.path.join(d, 'b.bin'))]
+
+    def test_a_delete_stopped_part_way_takes_no_place_among_the_newest(self):
+        real = self.c.rules.delete
+        for stop, by_hand in ((OSError(5, 'Input/output error'), False), (SystemExit(9), False),
+                              (OSError(5, 'Input/output error'), True)):
+            with self.subTest(stop=repr(stop), journal_line_deleted=by_hand):
+                self.fresh_backups()
+                made = self.backups(40, 30, 20, 10)
+                cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 2})
+
+                def dies(item):
+                    if item.path == made[0]:
+                        os.unlink(os.path.join(item.path, 'a.bin'))     # the delete stops after one file
+                        raise stop
+                    real(item)
+                with mock.patch.object(self.c.rules, 'delete', dies):
+                    try:
+                        self.run_cleaner(cfg)
+                    except SystemExit:
+                        pass                    # the run was killed: its journal line stays, a new run starts
+                left = ['copy-1', 'copy-3', 'copy-4'] if isinstance(stop, OSError) else ['copy-1', 'copy-2', 'copy-3', 'copy-4']
+                self.assertEqual([os.path.basename(d) for d in made if os.path.lexists(d)], left)
+                self.assertEqual(self.intact(made), left[1:])
+                if by_hand:                     # a person deletes its line to have it judged again
+                    self.c.engine.write_journal(cfg, [])
+                self.run_cleaner(cfg)
+                self.run_cleaner(cfg)
+                self.assertEqual(self.intact(made), ['copy-3', 'copy-4'])
+
+    def fresh_backups(self):
+        import shutil
+        shutil.rmtree(self.path('backups'), ignore_errors=True)
+        cfg = self.idle_cfg()
+        os.makedirs(os.path.dirname(cfg.journal_file), exist_ok=True)
+        self.c.engine.write_journal(cfg, [])
+
+    def test_a_half_deleted_entry_in_the_journal_takes_no_place_among_the_newest(self):
+        made = self.backups(40, 30, 20)
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 2})
+        self.assertDeletes(self.plan(cfg), made[0])
+        os.makedirs(os.path.dirname(cfg.journal_file), exist_ok=True)
+        half = [{'kind': 'path', 'path': made[1], 'rule': 'idle', 'at': 'then'}]
+        self.c.engine.write_journal(cfg, half)
+        plan = self.plan(cfg)
+        for path in made:                   # copy-1 is one of the two whole copies that stay now
+            self.assertEqual([i for i in plan.items if i.path == path], [])
+        inside = os.path.join(made[2], 'b.bin')     # a delete of another rule stopped inside one
+        self.c.engine.write_journal(cfg, half + [{'kind': 'path', 'path': inside, 'rule': 'tmp', 'at': 'then'}])
+        plan = self.plan(cfg)
+        self.assertKept(plan, made[2], 'half deleted', inside)
+        self.assertEqual([i for i in plan.items if i.path in made], [])
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 1, lines)    # half deleted: a person has to look
+        self.assertTrue(all(os.path.isdir(d) for d in made))
+        # Between the plan and the delete: a delete started on the entry itself, or on one of the newest that stay.
+        self.c.engine.write_journal(cfg, [])
+        item = self.assertDeletes(self.plan(cfg), made[0])
+        facts = self.facts(cfg)
+        for half, code in ((made[0], 'half deleted'), (os.path.join(made[0], 'a.bin'), 'half deleted'),
+                           (made[1], 'not a candidate')):
+            with self.subTest(half=half):
+                self.c.engine.write_journal(cfg, [{'kind': 'path', 'path': half, 'rule': 'idle', 'at': 'then'}])
+                self.assertEqual(self.c.rules.recheck(cfg, facts, item).code, code)
+        self.c.engine.write_journal(cfg, [])
+        self.assertIsNone(self.c.rules.recheck(cfg, facts, item))
+
+    def test_a_folder_with_no_file_in_it_ranks_below_one_with_files(self):
+        old = self.server('backups', 'copy-1', days=40)
+        empty = self.age(self.mkdir('backups', 'copy-2', 'world'), 20)      # its files are gone, its folders newer
+        self.age(os.path.dirname(empty), 20)
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 1})
+        plan = self.plan(cfg)
+        self.assertDeletes(plan, os.path.dirname(empty), 'idle')
+        self.assertNotCandidate(plan, old)
+
+    def test_a_folder_or_inode_time_alone_never_makes_an_entry_newer(self):
+        for how in ('chmod', 'move'):
+            with self.subTest(how=how):
+                self.fresh_backups()
+                made = self.backups(40, 30, 20, 10)
+                cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 2})
+                bumped = set()      # the inode times a real chmod -R or rename sets to now (the fixture's are mtime)
+                if how == 'chmod':
+                    for top, dirs, files in os.walk(made[0]):
+                        for n in [''] + dirs + files:
+                            os.chmod(os.path.join(top, n), 0o700 if n in dirs or not n else 0o600)
+                            bumped.add(os.lstat(os.path.join(top, n)).st_ino)
+                else:
+                    os.rename(made[0], self.path('copy-1.away'))
+                    os.rename(self.path('copy-1.away'), made[0])
+                    bumped.add(os.lstat(made[0]).st_ino)
+                now = self.now
+                inode = lambda st: now if st.st_ino in bumped else st.st_mtime
+                with mock.patch.object(self.c.guard, 'changed', inode):
+                    plan = self.plan(cfg)
+                    self.assertDeletes(plan, made[1], 'idle')
+                    for path in made[2:]:
+                        self.assertNotCandidate(plan, path)
+                    self.run_cleaner(cfg)
+                self.assertEqual(self.intact(made), ['copy-1', 'copy-3', 'copy-4'])   # copy-1: changed now, so not yet
+
+    def test_an_entry_that_is_or_holds_a_clone_is_never_taken(self):
+        root = self.mkdir('projects')
+        clone = self.clone('game', into=root)                   # clean, everything pushed
+        self.file(os.path.join(clone, 'local', 'world', 'level.dat'), 'a world git ignores')
+        shelf = self.mkdir('projects', 'shelf')
+        deep = self.clone('old', into=shelf)
+        self.file(os.path.join(deep, 'local', 'server.properties'), 'motd=test')
+        bare = self.mkdir('projects', 'mirror.git')
+        self.git(bare, 'init', '-q', '--bare')
+        plain = self.server('projects', 'plain', days=40)
+        for d in (clone, shelf, bare):
+            self.age(d, 40)
+        for folder in ({'root': root, 'days': 7}, {'root': root, 'days': 7, 'holds': ['server.properties']}):
+            with self.subTest(folder=folder):
+                plan = self.plan(self.idle_cfg(folder))
+                self.assertDeletes(plan, plain, 'idle')
+                self.assertKept(plan, shelf, 'git folder', 'old')
+                if not folder.get('holds'):
+                    self.assertKept(plan, clone, 'git folder', "worktrees rule's")
+                    self.assertKept(plan, bare, 'git folder')
+        self.run_cleaner(self.idle_cfg({'root': root, 'days': 7}))
+        self.assertTrue(all(os.path.isdir(d) for d in (clone, deep, bare)))
+        self.assertTrue(os.path.isfile(os.path.join(clone, 'local', 'world', 'level.dat')))
+        self.assertFalse(os.path.lexists(plain))
+
+    def test_the_last_check_reads_only_that_entry(self):
+        made = self.backups(40, 30, 20, 10)
+        cfg = self.idle_cfg({'root': self.path('backups'), 'days': 7, 'keepNewest': 2})
+        item = self.assertDeletes(self.plan(cfg), made[0])
+        facts = self.facts(cfg)
+        read, scandir, listdir = [], os.scandir, os.listdir
+        def scan(path='.'):
+            read.append(os.fspath(path))
+            return scandir(path)
+        def names(path='.'):
+            read.append(os.fspath(path))
+            return listdir(path)
+        with mock.patch.object(os, 'scandir', scan), mock.patch.object(os, 'listdir', names):
+            self.assertIsNone(self.c.rules.recheck(cfg, facts, item))
+        self.assertEqual(sorted({p for p in read if not p.startswith(made[0])}), [])
+        self.assertIn(made[0], read)
+
     def test_its_folders_are_checked_when_the_config_is_read(self):
         self.mkdir('plugins', 'a', '.local')
         self.mkdir('home', 'work')
@@ -188,8 +346,33 @@ MUTATIONS = {
     'idle: newest stay': ('idle', 'entries[folder.keep:]', 'entries', Idle, 'test_its_newest_stay_and_names_pick_the_group'),
     'idle: the first entry': ('idle', '    for folder in cfg.idle_folders:', '    for folder in reversed(cfg.idle_folders):',
                               Idle, 'test_a_folder_entry_that_comes_first_takes_the_name'),
-    'idle: unread is the oldest': ('idle', "UNREAD = float('-inf')", "UNREAD = float('inf')", Idle,
-                                   'test_an_entry_that_cannot_be_read_never_pushes_another_out_of_the_newest'),
+    'idle: unread is the oldest': ('idle', 'FILES, NO_FILES, UNREAD_RANK = 2, 1, 0', 'FILES, NO_FILES, UNREAD_RANK = 2, 1, 3',
+                                   Idle, 'test_an_entry_that_cannot_be_read_never_pushes_another_out_of_the_newest'),
+    'idle: ranked by content': ('idle', 'rank = (FILES, content) if content is not None else (NO_FILES, 0.0)',
+                                'rank = (FILES, top)', Idle, 'test_a_folder_or_inode_time_alone_never_makes_an_entry_newer'),
+    'idle: a stopped delete ranks by content': ('idle', 'rank = (FILES, content) if content is not None else (NO_FILES, 0.0)',
+                                                'rank = (FILES, top)', Idle,
+                                                'test_a_delete_stopped_part_way_takes_no_place_among_the_newest'),
+    'idle: no file ranks below': ('idle', 'rank = (FILES, content) if content is not None else (NO_FILES, 0.0)',
+                                  'rank = (FILES, content) if content is not None else (FILES, top)', Idle,
+                                  'test_a_folder_with_no_file_in_it_ranks_below_one_with_files'),
+    'idle: content is files only': ('idle', '                elif newest is None or est.st_mtime > newest:',
+                                    '                if newest is None or est.st_mtime > newest:', Idle,
+                                    'test_a_folder_with_no_file_in_it_ranks_below_one_with_files'),
+    'idle: half deleted takes no place': ('idle', '            continue            # half deleted: the engine names it',
+                                          '            pass            # half deleted: the engine names it', Idle,
+                                          'test_a_half_deleted_entry_in_the_journal_takes_no_place_among_the_newest'),
+    'idle: holding a half delete': ('idle', '        inside = started_in(path, started)\n', '        inside = None\n', Idle,
+                                    'test_a_half_deleted_entry_in_the_journal_takes_no_place_among_the_newest'),
+    'idle: the last check reads the journal': ('idle', '    inside = item.path if item.path in started else started_in(item.path, started)',
+                                               '    inside = None', Idle,
+                                               'test_a_half_deleted_entry_in_the_journal_takes_no_place_among_the_newest'),
+    'idle: the newest that stay are not half deleted': ('idle', 'if path in started or st is None or', 'if st is None or', Idle,
+                                                        'test_a_half_deleted_entry_in_the_journal_takes_no_place_among_the_newest'),
+    'idle: clones are never taken': ('idle', 'if look.refusal is None and look.gits:', 'if False:', Idle,
+                                     'test_an_entry_that_is_or_holds_a_clone_is_never_taken'),
+    'idle: the guard names the git folders': ('guard', '        look.gits = [where for where, _ in gits]\n', '', Idle,
+                                              'test_an_entry_that_is_or_holds_a_clone_is_never_taken'),
     'idle: the hard refusals': ('idle', "look = guard.examine(cfg, facts, path, 'path')", 'look = guard.Look(size=1, newest=0.0)',
                                 Idle, 'test_the_hard_refusals_hold_here_too'),
     'idle: KEEP above': ('idle', 'refusal = guard.above_refusal(root, mounts, gits=gits)', 'refusal = None', Idle,
@@ -202,9 +385,8 @@ MUTATIONS = {
                                      Idle, 'test_in_a_git_work_tree_only_what_git_ignores_goes'),
     'idle: the last check': ('rules', '    if item.rule == idle.RULE:\n        return idle.recheck(cfg, facts, item)\n', '',
                              Idle, 'test_the_last_check_reads_it_all_again'),
-    'idle: the last check ranks again': ("idle", "    found = [(folder, top) for path, folder, top in taken if path == item.path]",
-                                         "    found = [(f, guard.changed(os.lstat(item.path))) for f in cfg.idle_folders]",
-                                         Idle, 'test_the_last_check_reads_it_all_again'),
+    'idle: the newest that stay are still there': ('idle', '    for path, ident in stay:\n', '    for path, ident in ():\n',
+                                                   Idle, 'test_the_last_check_reads_it_all_again'),
     'idle: the floor': ('config', "'days': (int, machine_file.REQUIRED, _at_least(MIN_IDLE_DAYS)),",
                         "'days': (int, machine_file.REQUIRED, None),", Idle, 'test_its_folders_are_checked_when_the_config_is_read'),
     # The home folder and the folders above it hold must-keep paths too: that check stands behind the home check.

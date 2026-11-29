@@ -8,8 +8,17 @@ always stay (`keepNewest`).
 A folder of the rule may be inside a git work tree (a project's test servers sit in its clone): an entry there goes
 only when git has no file in it at all that is tracked, changed or not ignored, for that work tree and every other
 one above it. A KEEP file in a folder above, or in the folder itself, keeps every entry, as for compress-cold
-(guard.above_refusal). Every refusal of the guard holds for each entry (guard.examine), and the engine reads all of
-it again just before the delete (`recheck`)."""
+(guard.above_refusal). Every refusal of the guard holds for each entry (guard.examine). An entry that is or holds a
+git clone, a worktree or a bare repository is never taken: a clone is the worktrees rule's, which asks git itself and
+keeps a clone's ignored files that cannot be made again (worlds, local settings).
+
+The newest that stay (`keepNewest`) are ranked by what the entries hold (`content_time`: the content time of the
+newest file in each), never by folder or inode times, which a delete that stopped part-way, chmod or chown, or a move
+out and back change. An entry a delete started on and did not end (the engine's journal, written before each delete,
+so it holds across a crash or a restart) takes no place among them, and the engine keeps it as half deleted.
+
+The engine checks each entry again just before its delete (`recheck`): that entry, the folders above it, and that the
+newest which stay at the plan are still there as they were; not the whole folder again."""
 import os, stat
 
 from . import guard
@@ -20,7 +29,8 @@ from .guard import Refusal
 RULE = 'idle'
 DAY = 86400
 NEVER = ('.*',)         # a hidden entry is somebody's settings or a tool's own state, never an idle folder
-UNREAD = float('-inf')  # the time of an entry that could not be read: it never pushes another out of the newest
+UNREAD = float('-inf')  # the time of an entry that could not be read: it is never taken
+FILES, NO_FILES, UNREAD_RANK = 2, 1, 0  # the ranking of the newest: by content time, then a folder with no file, then unread
 
 
 def folder_of(cfg, root, name):
@@ -52,33 +62,76 @@ def holding(path, names, depth):
     return False
 
 
-def candidates(cfg, root, names):
-    """(taken, unread). `taken`: (path, folder entry, its own time) of each entry of `root` the rule takes by its
-    name and what it holds, less the `keepNewest` newest of each folder entry (by the entry's own time; one that
-    could not be read is never taken and counts as the oldest, so the newest it might be keeps every other one that
-    is newer). `unread`: (path, refusal) of those that could not be read."""
-    found, unread = {}, []
+def content_time(path, st):
+    """When what the entry `path` (its lstat `st`) holds last changed, to rank its newest: its content time when it is
+    not a folder, else the latest content time of anything in it that is not a folder (never through a link); None
+    for a folder with no file in it. Folder times and inode times do not count: a delete that stopped part-way changes
+    its folders, and chmod, chown or a move out and back its inode times, not its files. Raises OSError when a folder
+    in it cannot be read."""
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_mtime
+    newest, stack = None, [path]
+    while stack:
+        with os.scandir(stack.pop()) as it:
+            for entry in it:
+                est = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(entry.path)
+                elif newest is None or est.st_mtime > newest:
+                    newest = est.st_mtime
+    return newest
+
+
+def in_progress(cfg):
+    """The paths a delete started on and did not end (the engine's journal). Raises Unreadable."""
+    from .engine import read_journal
+    return frozenset(entry['path'] for entry in read_journal(cfg) if entry['kind'] != 'volume')
+
+
+def started_in(path, started):
+    """A path of `started` inside the entry `path` (not the entry itself); None when there is none."""
+    return next((s for s in sorted(started) if s.startswith(path + '/')), None)
+
+
+def candidates(cfg, root, names, started):
+    """(taken, kept). `taken`: (path, folder entry, its own time, the newest that stay) of each entry of `root` the
+    rule takes by its name and what it holds, less the `keepNewest` newest of each folder entry, ranked by
+    `content_time` (a folder with no file in it below one with files); the newest that stay are (path, (device,
+    inode)) each, None for one that could not be read. An entry in `started` (a delete started on it and did not end)
+    takes no place among the newest and is not taken: the engine keeps it. One that could not be read is never taken
+    and ranks below the others, so it never pushes another out of the newest. `kept`: (path, refusal) of those that
+    could not be read or that hold a path in `started`."""
+    found, kept = {}, []
     for name in names:
         folder = folder_of(cfg, root, name)
         if folder is None:
             continue
         path = os.path.join(root, name)
+        if path in started:
+            continue            # half deleted: the engine names it, and it holds no whole copy
+        inside = started_in(path, started)
+        if inside is not None:
+            kept.append((path, Refusal('half deleted', f'{inside} in it: an earlier run stopped while deleting it')))
+            continue
         try:
             st = os.lstat(path)
             if folder.holds and not (stat.S_ISDIR(st.st_mode) and holding(path, folder.holds, folder.depth)):
                 continue
-            top = guard.changed(st)
+            top, ident = guard.changed(st), (st.st_dev, st.st_ino)
+            content = content_time(path, st) if folder.keep else None
+            rank = (FILES, content) if content is not None else (NO_FILES, 0.0)
         except FileNotFoundError:
             continue            # gone, or changing now: not taken this time
         except OSError as ex:
-            unread.append((path, Refusal('could not read', f'{ex.filename or path}: {ex.strerror}')))
-            top = UNREAD
-        found.setdefault(id(folder), (folder, []))[1].append((top, name, path))
+            kept.append((path, Refusal('could not read', f'{ex.filename or path}: {ex.strerror}')))
+            top, ident, rank = UNREAD, None, (UNREAD_RANK, 0.0)
+        found.setdefault(id(folder), (folder, []))[1].append((rank, name, path, top, ident))
     taken = []
     for folder, entries in found.values():
         entries.sort(reverse=True)
-        taken += [(path, folder, top) for top, _, path in entries[folder.keep:] if top != UNREAD]
-    return sorted(taken, key=lambda t: t[0]), unread
+        stay = tuple((path, ident) for _, _, path, _, ident in entries[:folder.keep])
+        taken += [(path, folder, top, stay) for _, _, path, top, _ in entries[folder.keep:] if top != UNREAD]
+    return sorted(taken, key=lambda t: t[0]), kept
 
 
 def above(facts, root):
@@ -130,6 +183,10 @@ def judge(cfg, facts, path, folder, top, gits):
     if refusal is not None:
         return '', guard.Look(refusal)
     look = guard.examine(cfg, facts, path, 'path')
+    if look.refusal is None and look.gits:
+        shown = ', '.join('it' if where == path else os.path.relpath(where, path) for where in sorted(look.gits)[:3])
+        look.refusal = Refusal('git folder', f'{shown}: a git clone, worktree or repository is the worktrees rule\'s, '
+                                             'never this rule\'s (it would take the files git ignores in it)')
     age = facts.now - max(top, look.newest)     # a refusal stops the look early: then the entry's own time counts
     if age < folder.days * DAY:
         return None
@@ -139,22 +196,28 @@ def judge(cfg, facts, path, folder, top, gits):
 
 def plan_idle(cfg, facts, plan, measure):
     from .rules import Item, Kept, _entries
+    try:
+        started = in_progress(cfg)
+    except Unreadable as ex:
+        plan.kept += [Kept(root, RULE, 'could not read', f'the journal of deletes in progress ({ex}): an entry may be '
+                           'half deleted') for root in sorted(cfg.idle_roots)]
+        return
     for root in sorted(cfg.idle_roots):
         names, problem = _entries(root)
         if problem:
             plan.kept.append(Kept(root, RULE, problem.code, problem.detail))
             continue
-        taken, unread = candidates(cfg, root, names or ())
-        for path, refusal in unread:
+        taken, kept = candidates(cfg, root, names or (), started)
+        for path, refusal in kept:
             plan.kept.append(Kept(path, RULE, refusal.code, refusal.detail))
-        taken = [(path, folder, top) for path, folder, top in taken if facts.now - top >= folder.days * DAY]
+        taken = [t for t in taken if facts.now - t[2] >= t[1].days * DAY]
         if not taken:
             continue
         refusal, gits = above(facts, root)
         if refusal is not None:
             plan.kept.append(Kept(root, RULE, refusal.code, refusal.detail, guard.measure(root) if measure else None))
             continue
-        for path, folder, top in taken:
+        for path, folder, top, stay in taken:
             answer = judge(cfg, facts, path, folder, top, gits)
             if answer is None:
                 continue
@@ -163,30 +226,56 @@ def plan_idle(cfg, facts, plan, measure):
                 plan.kept.append(Kept(path, RULE, look.refusal.code, look.refusal.detail,
                                       guard.measure(path) if measure else None))
             else:
-                plan.items.append(Item('path', path, RULE, why, look.size, look))
+                item = Item('path', path, RULE, why, look.size, look)
+                item.stay = stay        # the newest that stay, as the plan ranked them: the last check needs them
+                plan.items.append(item)
+
+
+GONE = Refusal('not a candidate', 'it changed, or the rule no longer takes it')
 
 
 def recheck(cfg, facts, item):
-    """Everything about one entry read again, the newest of its folder too: None when it may still go."""
-    from .rules import _entries
-    root = os.path.dirname(item.path)
-    if root not in cfg.idle_roots:
+    """One entry read again just before its delete, and not the rest of its folder: its name, what it holds, its
+    time, that no delete is in progress on it, that the newest which stay at the plan (`item.stay`) are still there
+    as they were and none is half deleted, the folders above it, git and the guard. None when it may still go."""
+    root, name = os.path.split(item.path)
+    folder = folder_of(cfg, root, name) if root in cfg.idle_roots else None
+    if folder is None:
         return Refusal('not a candidate', 'not in a folder of the idle rule in the machine file')
-    names, problem = _entries(root)
-    if problem:
-        return problem
-    taken, unread = candidates(cfg, root, names or ())
-    for path, refusal in unread:
-        if path == item.path:
-            return refusal
-    found = [(folder, top) for path, folder, top in taken if path == item.path]
-    if not found or facts.now - found[0][1] < found[0][0].days * DAY:
-        return Refusal('not a candidate', 'it changed, or the rule no longer takes it')
+    stay = getattr(item, 'stay', None)
+    if stay is None or len(stay) != folder.keep:
+        return Refusal('not a candidate', f'the plan did not rank it among {folder.keep} newest that stay')
+    try:
+        started = in_progress(cfg)
+    except Unreadable as ex:
+        return Refusal('could not read', f'the journal of deletes in progress ({ex})')
+    inside = item.path if item.path in started else started_in(item.path, started)
+    if inside is not None:
+        return Refusal('half deleted', f'{inside}: an earlier delete stopped part-way')
+    for path, ident in stay:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            st = None
+        if path in started or st is None or (ident is not None and (st.st_dev, st.st_ino) != ident):
+            return Refusal('not a candidate', f'{path}, one of the {folder.keep} newest that stay, is gone, changed '
+                                              'or half deleted: the next plan ranks them again')
+    try:
+        st = os.lstat(item.path)
+        if folder.holds and not (stat.S_ISDIR(st.st_mode) and holding(item.path, folder.holds, folder.depth)):
+            return GONE
+        top = guard.changed(st)
+    except FileNotFoundError:
+        return GONE
+    except OSError as ex:
+        return Refusal('could not read', f'{ex.filename or item.path}: {ex.strerror}')
+    if facts.now - top < folder.days * DAY:
+        return GONE
     refusal, gits = above(facts, root)
     if refusal is not None:
         return refusal
-    answer = judge(cfg, facts, item.path, found[0][0], found[0][1], gits)
+    answer = judge(cfg, facts, item.path, folder, top, gits)
     if answer is None:
-        return Refusal('not a candidate', 'it changed, or the rule no longer takes it')
+        return GONE
     item.look = answer[1]
     return answer[1].refusal
