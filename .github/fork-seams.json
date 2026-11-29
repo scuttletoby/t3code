@@ -413,14 +413,22 @@
       ]
     },
     "apps/server/src/mcp/toolkits/orchestrator/handlers.ts": {
-      "why": "schedule_task from a thread whose MCP profile is narrower than \"all\" is refused when the task's runs would start a thread with more than the caller's profile, on create and on a change to a task whose runs start new threads (fork/launchMcpProfile.ts, #693). A change from such a thread to the prompt or thread of a task bound to a wider thread is refused there too, before the service uses up a webhook secretRef (#699). An agent's t3_thread_send that would start a run in an idle thread takes a slot from the agent slot gate, or is refused slots_full and nothing is sent; into a running thread it only queues and takes no slot (fork/agentSlotRoutes.ts, #711).",
+      "why": "schedule_task from a thread whose MCP profile is narrower than \"all\" is refused when the task's runs would start a thread with more than the caller's profile, on create and on a change to a task whose runs start new threads (fork/launchMcpProfile.ts, #693). A change from such a thread to the prompt or thread of a task bound to a wider thread is refused there too, before the service uses up a webhook secretRef (#699). An agent's t3_thread_send that would start a run in an idle thread takes a slot from the agent slot gate, or is refused slots_full and nothing is sent; into a running thread it only queues and takes no slot (fork/agentSlotRoutes.ts, #711). Placement P8 (#883): with placement.mode enforce, delegate_task for a worktree child that names no machine goes through fork/placementEnforce.ts first: it picks the machine by the placement rules (most free room first, full-access links only, the parent commit pushed), stores the pick for the call so a retry goes to the same machine, sends the task there through the service's own delegate_task with target.environmentId set, and moves to the next candidate only on a typed refusal that started nothing (slots_full, usage_pacing_hold); a pick of this machine, or placement not enforcing, returns nothing and upstream's call runs as before.",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkScheduleMcpProfile(input); // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkEditMcpProfile(scheduledTaskId, bindToCurrentThread, prompt); // Fork: MCP profile launch",
         "import * as AgentSlotRoutes from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
         "yield* AgentSlotRoutes.checkSendSlot(scope.thread?.threadId, input.threadId); // Fork: agent slots"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "import * as PlacementEnforce from \"../../../fork/placementEnforce.ts\"; // Fork: placement P8",
+          "const placed = yield* PlacementEnforce.delegate(scope, input, service.delegateTask); // Fork: placement P8",
+          "if (placed !== undefined) return placed; // Fork: placement P8 chose the machine"
+        ]
+      }
     },
     "apps/server/src/mcp/toolkits/orchestrator/tools.ts": {
       "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Still announced, not spent: the taskId alias of taskIds. Advertising it grows upstream's tool-list budget (agentContextBudget.json stays upstream's), and McpHttpServer refuses an argument it does not advertise. Additions only.",
