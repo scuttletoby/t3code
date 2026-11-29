@@ -148,7 +148,7 @@ fork-kit/cleaner/tests/worktrees.test.py ~43s unittest
 fork-kit/common/tests/alert.test.py unittest
 fork-kit/common/tests/branch_work.test.py unittest
 fork-kit/common/tests/free_contract.test.py ~6s unittest
-fork-kit/common/tests/kit_install.test.py ~130s unittest
+fork-kit/common/tests/kit_install.test.py ~95s unittest
 fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest

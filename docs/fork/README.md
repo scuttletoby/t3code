@@ -244,8 +244,9 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
-- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
-  account order yet, neither a project's nor the server's.
+- `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
+  read an order. Remote handoffs and `create_threads` read no account order yet, neither a
+  project's nor the server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -497,23 +498,42 @@ caller's `required-lenses` input. It posts one at a time with lens_report.
 Once armed, lens_arm re-runs the config's `head_check` where it is red on that head: a run that
 read the posts before T3's override or the last lens stays red until it runs again, and a comment
 does not run a head check that is a job of the project's own CI. It reads every run of that check
-on the head (`GET commits/<head>/check-runs`) and each one's workflow run (`GET actions/runs/<id>`
-and its `jobs?filter=latest`). Only the newest workflow run of each workflow counts, and in it the
-jobs of its latest attempt, each by its own job id: a head that two workflows check gets both
-re-run, but an older run of one workflow is never re-run (it would judge an old base and config
-again), even when it is red and the newer one passed. A run still reading the posts is waited for
-(10 s apart) and re-run if it ends red; one still running after that is named in the answer ("call
-lens_arm again"). Each red one that is a GitHub Actions job is re-run (`POST
-actions/jobs/<id>/rerun`), only after the pull request is read again and its head is still the
-armed one. GitHub re-runs no job while its workflow run still runs other jobs: such a run is named
-with "call lens_arm again after workflow run <id> ends". A red run another App made (the gate App)
-is named and left: the gate judges the head again on a comment, review or dispatch. A run queued
-again by an earlier call is not re-run twice, and nothing here changes the armed answer: a read or
-re-run that fails is a note in it, next to the runs re-run before it. Only the arm itself holds the
-lock it shares with lens_report; the re-run step after it holds none. The step starts no wait or gh
-call (15 s timeout each) once the call is 35 s old, so the call answers within a client's tool
-timeout, with a "call lens_arm again" note for what it left. Not yet: waiting for the other checks
-(GitHub's auto-merge waits for them).
+on the head (`GET commits/<head>/check-runs`). When one of them is a red Actions job, it reads the
+head's workflow runs in one list (`GET actions/runs?head_sha=<head>`), and the latest jobs
+(`jobs?filter=latest`) of only each workflow's newest run that has a red run of the check and has
+ended (one still going is not read: GitHub re-runs none of its jobs until it ends). Only the newest
+workflow run of each workflow counts, and in it the jobs of its latest attempt, each by its own job
+id: a head that two workflows check gets both re-run, but an older run of one workflow is never
+re-run (it would judge an old base and config again), even when it is red and the newer one passed,
+or when the newer one has no job yet (queued, or waiting in a concurrency group). A newer run that
+ended with no run of the check (cancelled while queued, a startup failure) never judges the head,
+so it does not count and the older red run is re-run. The list is one page of 100: a head with
+more than 100 workflow runs (every workflow's count) re-runs nothing, with a note that says so. A run
+still reading the posts is waited for (10 s apart) and re-run if it ends red; one still running
+after that is named in the answer ("call lens_arm again"). Each red one that is a GitHub Actions
+job is re-run (`POST actions/jobs/<id>/rerun`), only after the pull request's head is read again
+(`GET pulls/<n>`, once, before the first POST) and is still the armed one, and the head's workflow
+runs are listed again right before each POST: a red run whose workflow got a newer run meanwhile is
+named and left (a re-run would judge the old base, and with `cancel-in-progress` would cancel the
+newer run); a newer run that is listed only then counts even when it has ended, since T3 has not
+read its check runs (the next call does). A red run whose workflow run is on another attempt than in
+the first list (a re-run by hand, or another call) is left too: its latest jobs were read for the
+old attempt. A workflow run whose latest jobs hold none of the check runs T3 read (a new attempt
+started and ended after the check runs were read) is left the same way, not its older red job. The
+note for a newer run says whether it still runs ("once it ends"), started and ended while T3 planned
+("call lens_arm again now"), or had ended with no run of the check and runs again now. GitHub re-runs
+no job while its workflow run still runs other jobs: such a run is named with "call lens_arm again
+after workflow run <id> ends". A red run another App made (the gate App) is named and left: the
+gate judges the head again on a comment, review or dispatch. A run queued again by an earlier call
+is not re-run twice, and nothing here changes the armed answer: a read or re-run that fails is a
+note in it, next to the runs re-run before it. When the latest jobs of one workflow run cannot be
+read, only that workflow run's red runs are left, with a note naming it. Only the arm itself holds
+the lock it shares with lens_report; the re-run step after it holds none. The step starts no wait
+or gh call once the call is 35 s old, the first read included, and each of its gh calls is one call
+with a 15 s timeout, so the step ends within 50 s of the call's start; an arm that itself takes
+longer (a slow GitHub, or a wait behind lens_report) leaves the step nothing to start, and the call
+answers then. Either way the answer has a "call lens_arm again" note for what it left. Not yet:
+waiting for the other checks (GitHub's auto-merge waits for them).
 
 ### Slot filler route (`/api/fork/delegate`)
 
@@ -1646,6 +1666,24 @@ of the selected environment, each marked when it gives no role now (missing, del
 sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
 The sidebar, this list and the assistant's `t3_thread_roles` read one rule
 (`packages/contracts/src/threadRoles.ts`).
+
+**Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
+here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's
+assistant (the agent in T3 thread ...) sent this message, not the user" in place of upstream's
+"agent in T3 thread" note ([#879](https://github.com/scuttletoby/t3code/issues/879)). It follows the
+same rule: an archived, deleted, missing or nested `assistant` thread gives upstream's note, and an
+unarchive gives the assistant's back. The server follows the setting and that thread's archive,
+unarchive and delete as they happen: for each pointer it reads where the thread's events stand, then
+the thread, then streams the thread's events from that point, so a change between the read and the
+start of the stream is not missed (at boot either). If it cannot read the thread, it gives
+upstream's note until the thread's next event; if it cannot read where the events stand, until
+`assistant` changes. If it loses the thread events, or the follow stops on an error, it gives
+upstream's note until it restarts. A message from a linked machine never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
+stored with the message. So in a later handoff transcript, an old message is labelled by who holds
+the role then: after `assistant` moves, the old assistant's earlier messages read as upstream's
+note, and the new assistant's earlier messages read as the assistant's. Both notes say "not the
+user", so no message gains the user's trust. Storing the note with each message would need a new
+field in upstream's message record, so the fork leaves it.
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
