@@ -244,6 +244,40 @@ describe("planLimitReport", () => {
     );
   });
 
+  it("compares against the known reset once one is told over a no-reset hold", () => {
+    // One parent and account; the caller stores each plan's record by id.
+    const store = new Map<string, LimitReportRecord>();
+    const apply = (next: LimitStop) => {
+      const plan = planLimitReport({ stop: next, records: [...store.values()], nowMs });
+      if (plan.kind !== "deliver") store.set(plan.record.id, plan.record);
+      return plan.kind === "quiet" ? `quiet:${plan.changed}` : plan.kind;
+    };
+    const known = "2026-11-29T10:30:00.000Z";
+    const a = stop({ id: "node:a", failure: { class: "usage_limit", resetAt: null } });
+    const b = stop({
+      id: "node:b",
+      failure: { class: "usage_limit", resetAt: known },
+      stoppedAt: "2026-11-29T10:01:00.000Z",
+    });
+    const c = stop({
+      id: "node:c",
+      failure: { class: "usage_limit", resetAt: known },
+      stoppedAt: "2026-11-29T10:02:00.000Z",
+    });
+    assert.deepEqual(
+      [apply(a), apply(b), apply(c), apply(b), apply(a)],
+      ["report", "report", "quiet:true", "quiet:false", "quiet:false"],
+    );
+  });
+
+  it("uses a valid reset time when the stop time does not parse", () => {
+    const record = reported(
+      planLimitReport({ stop: stop({ stoppedAt: "not a time" }), records: [], nowMs }),
+    );
+    assert.equal(record.resetKnown, true);
+    assert.equal(record.quietUntil, resetAt);
+  });
+
   it("names a task with no title by its id", () => {
     const plan = planLimitReport({ stop: stop({ title: null }), records: [], nowMs });
     assert.include(

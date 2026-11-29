@@ -88,12 +88,18 @@ const recordId = (parentThreadId: ThreadId, accountKey: string, quietUntil: stri
     .digest("hex")
     .slice(0, 24);
 
-/** A usable reset: a time after the stop. An earlier one belongs to the window before. */
-const usableReset = (stop: LimitStop): number | null => {
+/**
+ * A usable reset: a time after the stop (after `nowMs` when the stop time does not parse). An
+ * earlier one belongs to the window before.
+ */
+const usableReset = (stop: LimitStop, nowMs: number): number | null => {
   const reset = millis(stop.failure?.resetAt);
-  const stopped = millis(stop.stoppedAt);
-  return reset !== null && stopped !== null && reset > stopped ? reset : null;
+  const stopped = millis(stop.stoppedAt) ?? nowMs;
+  return reset !== null && reset > stopped ? reset : null;
 };
+
+const seenIn = (record: LimitReportRecord, taskId: NodeId) =>
+  record.reportedTaskId === taskId || record.quietTaskIds.includes(taskId);
 
 /** The records that still keep stops quiet at `nowMs`; the rest can be dropped. */
 export function openLimitReports(
@@ -131,21 +137,29 @@ export function planLimitReport(input: {
   const { stop } = input;
   if (stop.failure?.class !== "usage_limit") return { kind: "deliver" };
   const parentThreadId = stop.task.threadId;
-  const reset = usableReset(stop);
+  const reset = usableReset(stop, input.nowMs);
   const open = openLimitReports(input.records, input.nowMs).filter(
     (record) => record.parentThreadId === parentThreadId && record.accountKey === stop.accountKey,
   );
-  // The latest told window first: it is the one the parent reads now.
+  // The window the parent reads now: a told reset time over the no-reset hold (once the parent
+  // knows the reset, the hold is no longer what later stops are compared to), then the latest.
   const told = open.toSorted(
-    (left, right) => (millis(right.quietUntil) ?? 0) - (millis(left.quietUntil) ?? 0),
+    (left, right) =>
+      Number(right.resetKnown) - Number(left.resetKnown) ||
+      (millis(right.quietUntil) ?? 0) - (millis(left.quietUntil) ?? 0),
   )[0];
   if (told !== undefined) {
-    const seen = told.reportedTaskId === stop.task.id || told.quietTaskIds.includes(stop.task.id);
+    // A replay of a stop already in another open record (say the no-reset hold) is quiet too.
+    const seenElsewhere = open.find((record) => seenIn(record, stop.task.id));
+    const seen = seenIn(told, stop.task.id);
     // A known reset later than the told window is news (a longer window ran out, say weekly).
     const later =
       reset !== null &&
       (!told.resetKnown || reset > (millis(told.quietUntil) ?? 0) + SAME_RESET_SLACK_MS);
     if (seen && !later) return { kind: "quiet", record: told, changed: false };
+    if (seenElsewhere !== undefined && !later) {
+      return { kind: "quiet", record: seenElsewhere, changed: false };
+    }
     if (!later) {
       return {
         kind: "quiet",
