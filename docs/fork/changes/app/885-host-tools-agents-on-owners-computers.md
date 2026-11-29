@@ -1,0 +1,5 @@
+- Change: Host tools, built in stages and not wired yet: the per-OS path layer and the policy core that decides each read (secrets never, the profile's config areas and other users' profiles only after the owner's ask).
+- Why: Agents can later read files and run named commands on the owner's other computers without reaching secrets or anything the owner did not allow.
+- Setting: none
+- Default: off
+- PR: [#885](https://github.com/scuttletoby/t3code/issues/885)
