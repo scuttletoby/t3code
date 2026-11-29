@@ -22,6 +22,7 @@ import type { AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -2335,6 +2336,7 @@ describe("SlotGate enforce mode (the default)", () => {
   );
 
   describe("the host kit (dynamic slots D8)", () => {
+    const KIT_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
     const WRITER_MB = CAPACITY_RULE.kinds[WRITER_KIND]!.startMb;
     const LIGHT_MB = CAPACITY_RULE.kinds[LIGHT_KIND]!.startMb;
     /** A kit that answers `answers` in turn (the last one again after), noting each ask. */
@@ -2348,6 +2350,7 @@ describe("SlotGate enforce mode (the default)", () => {
               asked.push(input);
               return answers[Math.min(asked.length, answers.length) - 1]!;
             }),
+          locate: Effect.succeed({ type: "present", path: KIT_PATH }),
         }),
       );
       return { asked, layer };
@@ -2523,6 +2526,95 @@ describe("SlotGate enforce mode (the default)", () => {
         if (second.type === "refuse")
           assert.include(second.message, "only 190 MB of memory is free");
         assert.strictEqual(kit.asked.length, 1);
+      }),
+    );
+
+    it.effect("the work panel's kit line: no kit service reads as absent, not asked", () =>
+      Effect.gen(function* () {
+        const status = yield* run(
+          enforceWorld(12_000),
+          {},
+          SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitStatus)),
+        );
+        assert.deepStrictEqual(status, { kit: "absent", path: null, asks: false, last: null });
+      }),
+    );
+
+    it.effect(
+      "the work panel's kit line: the kit's place, whether it is asked, and its last answer",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying(BUSY, { type: "unavailable", reason: "heavy facts: exit 1" });
+          const [before, afterBusy, afterNone, pastWindow, busyAt, noneAt] = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const before = yield* gate.kitStatus;
+              yield* warmUp;
+              yield* ask();
+              const busyAt = yield* Clock.currentTimeMillis;
+              const afterBusy = yield* gate.kitStatus;
+              yield* TestClock.adjust(Duration.seconds(1));
+              yield* release(yield* ask(LIGHT_KIND));
+              const noneAt = yield* Clock.currentTimeMillis;
+              const afterNone = yield* gate.kitStatus;
+              yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              const pastWindow = yield* gate.kitStatus;
+              return [before, afterBusy, afterNone, pastWindow, busyAt, noneAt] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          // Found and asked in enforce, before any ask too.
+          assert.deepStrictEqual(before, {
+            kit: "present",
+            path: KIT_PATH,
+            asks: true,
+            last: null,
+          });
+          assert.deepStrictEqual(afterBusy.last, {
+            at: busyAt,
+            kind: WRITER_KIND,
+            answer: "busy",
+            reason: BUSY.reason,
+          });
+          assert.isUndefined(afterBusy.retryAt);
+          // No answer: the reason, and when the kit is asked again.
+          assert.deepStrictEqual(afterNone.last, {
+            at: noneAt,
+            kind: LIGHT_KIND,
+            answer: "unavailable",
+            reason: "heavy facts: exit 1",
+          });
+          assert.strictEqual(
+            afterNone.retryAt,
+            noneAt + Duration.toMillis(SlotGate.KIT_RETRY_AFTER),
+          );
+          // Past the window: no back-off shown, the last answer kept.
+          assert.isUndefined(pastWindow.retryAt);
+          assert.deepStrictEqual(pastWindow.last, afterNone.last);
+        }),
+    );
+
+    it.effect("the work panel's kit line: observe and fixed do not ask the kit", () =>
+      Effect.gen(function* () {
+        for (const agentSlots of [{ mode: "observe" }, { mode: "fixed", maxPerMachine: 5 }]) {
+          const status = yield* run(
+            enforceWorld(12_000),
+            { agentSlots } as DeepPartial<ServerSettingsValue>,
+            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitStatus)),
+            null,
+            kitSaying(BUSY).layer,
+          );
+          assert.deepStrictEqual(
+            status,
+            { kit: "present", path: KIT_PATH, asks: false, last: null },
+            agentSlots.mode,
+          );
+        }
       }),
     );
 
