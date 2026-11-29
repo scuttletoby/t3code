@@ -22,11 +22,14 @@ import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts"
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
+import * as FleetUsage from "./fleetUsage/fleetUsage.ts";
 import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
+import * as LaneStore from "./lanes/LaneStore.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
+import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
@@ -59,7 +62,7 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff service (beside upstream's idle compaction worker), run records, result
  * reminder, finished children's session stop, the `threadRoles` save check's thread lookup, the
- * facts read's `factsCommand` runs, and the work panel's shared runs read.
+ * facts read's `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -68,11 +71,16 @@ export const layerRuntimeServices = Layer.mergeAll(
   WorkPanel.layer.pipe(Layer.provideMerge(SlotGate.layer)),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
-  RunRecorder.layer,
+  // The lane store tells run records which lane a run worked for (issue 1156; off by default).
+  RunRecorder.layer.pipe(Layer.provide(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
   ThreadRoleTargets.layer,
   FactsCommands.layer,
+  // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
+  FleetUsage.layer,
+  // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
+  ModelPolicyRoutesMarker.layer,
 );
 
 /**

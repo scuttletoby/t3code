@@ -57,10 +57,23 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   linear: ["name", "fn", "parts", "expect", "ms"],
   py_unicode: null,
   unicode: ["name", "body", "findings", "section", "unassigned", "refused"],
+  // Run by reviewConfig.test.ts: the port of review_config.parse_review's refusals.
+  review_configs: ["name", "review", "refused"],
   // Run by lensStart.test.ts: lens_start's copy of lens_reads, review_rounds and verdict.
-  reads: ["name", "posts", "head", "same", "override_authors", "required", "expect"],
+  reads: [
+    "name",
+    "posts",
+    "head",
+    "same",
+    "override_authors",
+    "required",
+    "expect",
+    "override_prefix",
+  ],
   // Run by lensReport.test.ts: the comment lens_report writes, and what the gate reads of it.
   written: ["name", "lens", "reviewer", "head", "body", "comment", "refused", "expect"],
+  // Run by lensStartRun.test.ts: parseQueueConfig takes a `review.rounds` value exactly when review_config does.
+  round_configs: ["name", "rounds", "reads"],
   rounds: [
     "name",
     "config",
@@ -417,6 +430,24 @@ describe("the T3 side's own edges", () => {
       ReviewPlanError,
     );
     assert.throws(() => planReview(noCatchAll, [], V.config_path), ReviewPlanError);
+  });
+
+  it("a round that requires the approach lens but names none is refused, never read as no lens", () => {
+    const bad = { ...basic, rounds: { approach_at: 2, max: 2 } } as unknown as ReviewBlock;
+    const plan = planReview(bad, [["M", "src/x.ts"]], V.config_path);
+    const rounds = judgeRounds(
+      bad,
+      [
+        ["code", "a"],
+        ["code r2", "b"],
+      ],
+      {
+        code: [REPORT, `${HEAD}blocker: none\nmajor: none`],
+      },
+    );
+    assert.isTrue(rounds.approach);
+    assert.throws(() => requiredLenses(bad, plan, rounds), ReviewPlanError);
+    assert.throws(() => roundsText(bad, rounds), ReviewPlanError);
   });
 
   it("adds the approach lens by key, once", () => {

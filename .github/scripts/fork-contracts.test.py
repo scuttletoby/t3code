@@ -4588,8 +4588,9 @@ MAY_SKIP = {
     "fork-ci/actions/head-check/review_guide.test.py": ["ReleaseTags." + t for t in (
         "test_override_authors_is_first_in_the_release_after_the_one_the_notes_name",
         "test_the_path_rules_are_first_in_the_release_the_guide_names")],
-    # Runs an older release's installer, found by its ci/vN tag; CI's checkout fetches none.
+    # Run older releases' installers, found by their ci/vN tags; CI's checkout fetches none.
     "fork-kit/heavy/tests/install.test.py": [
+        "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",
         "Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity"],
 }
 check("records: the tests a part run may skip are exactly the pinned ones, each by name (MAY_SKIP)",
@@ -5687,9 +5688,9 @@ check("checks-edited: with #1134's first version a base change goes red and a bo
 # The fork keeps its kit settings under its own name, so the general kit's tests do not name them (#957 item 5).
 
 
-def review_plan(*args):
+def review_plan(*args, changed=b"M\0fork-kit/review/SKILL.md\0"):
     changes = work / "review-kit-changes.bin"
-    changes.write_bytes(b"M\0fork-kit/review/SKILL.md\0")
+    changes.write_bytes(changed)
     r = subprocess.run([sys.executable, "-I", "-B", str(root / "fork-kit/review/lib/review_kit.py"), "plan", "--root",
                         str(root), *args, "--changes", str(changes)], capture_output=True, text=True, timeout=120)
     return r.returncode, r.stdout, r.stderr
@@ -5701,6 +5702,17 @@ check("review-kit: the fork's settings point the kit at the fork's queue config,
 code, out, err = review_plan()
 check("review-kit: without --settings the plan names the fork's settings file",
       code == 0 and "pass --settings .github/fork-review-kit.json" in out, out + err)
+# The 2026-11-28 lens effort eval: medium is at parity on normal code only; critical code keeps high.
+code, out, err = review_plan("--settings", ".github/fork-review-kit.json", changed=b"M\0apps/server/src/index.ts\0")
+check("review-kit: a normal change's code lens runs on Opus 5.5 medium",
+      code == 0 and "weight: normal" in out
+      and "  code: prompt .github/fork-lens-code.md; runner claude-opus-5-5 medium\n" in out, out + err)
+code, out, err = review_plan("--settings", ".github/fork-review-kit.json",
+                             changed=b"M\0fork-ci/README.md\0M\0apps/server/src/index.ts\0")
+check("review-kit: every lens of a critical change, its code lens too, runs on Opus 5.5 high",
+      code == 0 and "weight: critical" in out and "medium" not in out
+      and all(f"  {n}: prompt .github/fork-lens-{n}.md; runner claude-opus-5-5 high\n" in out
+              for n in ("merge-path", "state", "code")), out + err)
 
 shutil.rmtree(work, ignore_errors=True)
 if failures:

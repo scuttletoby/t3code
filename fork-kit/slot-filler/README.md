@@ -2,7 +2,8 @@
 
 Fills free agent slots from a queue folder, by code: a timer runs `slot-filler` every minute, it counts the live
 children of one parent (orchestrator) thread per machine from T3 itself, and starts the highest-priority ready
-items until every machine is full. Part of fork issue #870 ("orchestrator logic as software, not prose").
+items until every machine is full. Slots that no queue item fits take standing work from a backlog folder, and
+slots that stay idle with nothing ready for them make the filler tell the parent. Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 One file, Python 3 standard library only: `bin/slot-filler`. Tests: `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
@@ -22,9 +23,15 @@ uses):
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
+- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
+  wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
+  or `{state: "refused", code, message}`. The idle alarm uses it.
 - `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
   `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
   was settled by hand.
+- `GET /api/fork/delegate/links` answers `{links: [{environmentId, label, status}]}`: each linked machine as
+  `t3_environment_links` lists it (`reachable`, `unreachable` or `expired`). The filler asks it once per run when
+  a machine has an `environmentId` (see [Offline machines](#offline-machines)).
 
 Both need a session token with the scopes `orchestration:read` and `orchestration:operate` (`POST`), or
 `orchestration:read` (`GET`). Issue one with the running server's binary:
@@ -75,6 +82,59 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 it") and queues one `lens` item pinned to that head, with role `review`. A new head is a new round; at most
 `maxRounds` rounds per lens. Delete the watch file when the PR is done.
 
+## Backlog
+
+`<backlogDir>/<id>.json` (default: `backlog/` next to the queue folder): standing items in the queue's format, plus
+
+- `repeat`: minutes. A repeating item stays in the folder and runs again: each run gets the id `<id>.r<n>`
+  (its record `started/<id>.r<n>.json`), and a new run starts only when the last one is no longer live in T3 and
+  `repeat` minutes have passed since it started. A last run started under another parent (before a handover) is
+  looked up under that parent; when that thread is gone or archived, its runs count as ended. Only the newest 5
+  run records per item are kept in `started/`. Without `repeat` the item is a one-off: it moves to
+  `started/<id>.json` like a queue item.
+- `expires`: an ISO UTC time; after it the item is not started (logged once, kept: delete it).
+
+Queue items always go first: the backlog only fills the slots that are still free after every ready queue item
+that fits was started. A ready queue item that a machine backs off for (after a refusal: 1 to 15 minutes) keeps
+one slot there from the backlog meanwhile ("keeping a slot on X for Y"), but only after a refusal that clears on
+its own (`parent_not_active`, `provider_unavailable`, `thread_not_sendable`, `request_rejected`) or an unclear
+answer. One refused for a reason about the item itself (`model_unavailable`, `capability_denied`,
+`invalid_request`, ...) keeps none ("not keeping a slot on X for Y", logged once): fix or remove it. One refused
+for an account's usage (`usage_pacing_hold`, in this run or an earlier one) keeps none either. Within the backlog the order is the queue's (priority, then age). The same machine,
+account, usage and capacity rules apply, with the same request ids, markers and atomic move. A backlog item with
+the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
+like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the
+backlog.
+
+## Offline machines
+
+A run skips a machine, asking nothing there, when it is parked by hand (`"offline": true` in its entry), when T3
+lists its link as `unreachable` or `expired`, or when an in-flight start still names a machine that is gone from
+`machines`. Its in-flight starts stay put and are never started on another machine meanwhile; when it is back, the
+first run asks there again with the same request id, which finds a start that happened. The log has one line when
+a machine goes offline (`<machine> offline: <why>; ...`) and one when it comes back (`<machine> back online`),
+kept in `stateDir/offline.json`. An offline machine counts no free slots: it is left out of the idle alarm, and
+`slot-filler status` prints it as offline. A T3 without the links route is logged once ("link status unknown"),
+and every machine is then asked as before.
+
+## Idle alarm
+
+A machine is idle on a run when it has a free agent slot, its capacity check passes, at least one account
+(`defaults.account`, or `claudeAgent`) passes the usage rules there, and no ready queue or backlog item fits it (a
+ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or
+other slots are free). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message
+through `POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents
+(`<free>/<max>` writers) free since T; ...; queue+backlog empty for those machines." When a repeating backlog item
+only waits for its gap or its last run, the message names it instead ("nothing else ready for those machines
+(repeats waiting: backlog/<id>.json repeats every N min, next after T)"). It sends again at most every
+`idleAlarm.everyMinutes` (15) while that lasts, and logs every alarm, delivered or not ("idle alarm NOT
+delivered (...)": a T3 without the notify route, or no slot to wake the parent). A busy run, or full slots,
+restarts the count. `"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`.
+
+`slot-filler status` (read only) prints each machine's live agents and writers from T3, its free slots, the
+queue, backlog and in-flight counts, and an `idle:` line per idle machine (free slots, since when, the runs counted,
+the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
+
 ## Config
 
 `--config` (default `~/.config/slot-filler/config.json`, or `$SLOT_FILLER_CONFIG`):
@@ -82,6 +142,8 @@ it") and queues one `lens` item pinned to that head, with role `review`. A new h
 ```json
 {
   "queueDir": "~/queue",
+  "backlogDir": "~/backlog",
+  "idleAlarm": { "enabled": true, "passes": 3, "everyMinutes": 15 },
   "stateDir": "~/.local/state/slot-filler",
   "log": "~/.local/state/slot-filler/filler.log",
   "parentThreadId": "<orchestrator thread id>",
@@ -137,6 +199,8 @@ checkout:
 ```
 
 - A machine without `environmentId` is the server's own machine.
+- `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
+  [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projectId`: the project the child runs in, sent as `target.projectId`. A linked machine needs it; without it,
   T3 refuses the start ("Pass target.projectId").
 - `worktreeIsolation` (default: false when the machine has an `environmentId`, else true): whether T3 can give a
@@ -172,7 +236,11 @@ checkout:
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not
   know) may hide a start there. The marker then stays on that machine, it counts as a slot there, and the item is
   asked again only there (same request id, after its backoff) until that machine answers with a task or a clear
-  refusal. Only then is another machine tried.
+  refusal. Only then is another machine tried. An `orchestration_error` whose message is the tool's own refusal
+  as JSON (servers before the fix for an idle parent sent `parent_not_active` this way) counts as that inner code.
+  The log names the case: `parent idle` (the orchestrator thread had no run to start it under; the machine was not
+  asked) or `machine unreachable` (the linked machine did not answer). A machine T3 already lists as offline is
+  not asked at all ([Offline machines](#offline-machines)).
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
@@ -207,7 +275,17 @@ checkout:
 - **Parent handed over:** a parent settled by hand is taken as handed over to a new orchestrator. The run stops
   before it asks anything (left-over starts too) with "set parentThreadId to the orchestrator that runs now".
 - **Empty, broken or incomplete queue file:** refused with the reason, logged once, and kept.
-- **Missing queue folder, empty queue:** nothing to do.
+- **Missing queue folder, empty queue:** nothing to do. A missing backlog folder (an old config without
+  `backlogDir`) is an empty backlog; the filler never makes it.
+- **A start in flight whose item expires or clashes:** its request file (and so its backoff) stays while its marker
+  does, so it is asked again after the backoff, not every minute.
+- **Backlog item killed half-way:** its marker records where it came from (`from`, and `keep` for a repeating
+  item). The next run asks again with the same request id and only finishes the move, so a one-off never starts
+  twice; a repeating item's run id `<id>.r<n>` is fixed until that run's record is written.
+- **Idle alarm runs again or stops half-way:** the time of an alarm is written to `idle.json` before the message
+  is sent, so a stop never sends a second one within 15 minutes (a stop before the send loses that one alarm; the
+  next comes 15 minutes later). Each alarm has its own request id (`idle-alarm:<time>`), so T3 sends it once.
+  `idle.json` is written only when it changes (the count stops at `passes`), so long idle runs write nothing.
 - **Recovery starts even if caps are now full:** the route's own slot gate still refuses it.
 
 ## Install

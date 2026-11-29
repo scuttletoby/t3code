@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
 
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
@@ -46,10 +46,20 @@ class FakeApi:
         self.settled = False    # the parent was settled by hand
         self.down = False
         self.crash_after_start = False
+        self.notified = []      # (parent, requestId, text) of every message sent
+        self.notify_refuse = None   # None: sent; 'gone': this T3 has no notify route; else a refusal code
+        self.others = {}        # another parent's children (an old parent after a handover)
+        self.gone = set()       # parents that are gone or archived (404 parent_missing)
+        self.link_status = {}   # environmentId -> 'unreachable' | 'expired' (others: reachable); None: no route
+        self.links_asked = 0
 
     def children(self, parent):
         if self.down:
             raise sf.ApiError('GET /api/fork/delegate: connection refused')
+        if parent in self.gone:
+            raise sf.ApiError(f'parent thread {parent}: parent_missing', 'parent_missing')
+        if parent in self.others:
+            return {'children': list(self.others[parent]), 'parentSettled': True}
         return {'children': list(self.live), 'parentSettled': self.settled}
 
     def start(self, body):
@@ -79,6 +89,21 @@ class FakeApi:
             self.crash_after_start = False
             raise Crash()
         return {'state': 'started', 'taskId': self.by_request[rid], 'childThreadId': 'thread-' + self.by_request[rid]}
+
+
+    def links(self):
+        self.links_asked += 1
+        if self.down or self.link_status is None:
+            raise sf.ApiError('GET /api/fork/delegate/links: HTTP 404')
+        return dict({'env-north': 'reachable'}, **self.link_status)
+
+    def notify(self, parent, request_id, text):
+        if self.down or self.notify_refuse == 'gone':
+            raise sf.ApiError('POST /api/fork/delegate/notify: HTTP 404')
+        if self.notify_refuse:
+            return {'state': 'refused', 'code': self.notify_refuse, 'message': 'no slot to wake the parent'}
+        self.notified.append((parent, request_id, text))
+        return {'state': 'sent'}
 
 
 class FakeWorld:
@@ -154,11 +179,12 @@ class Base(unittest.TestCase):
         with open(os.path.join(self.caches, name + '.json'), 'w') as f:
             json.dump({'usageLimits': {'checkedAt': checked, 'windows': win}}, f)
 
-    def item(self, iid, kind='writer', priority=0, mtime=None, **extra):
+    def item(self, iid, kind='writer', priority=0, mtime=None, folder=None, **extra):
         brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
         it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief, 'priority': priority}
         it.update(extra)
-        path = os.path.join(self.q, iid + '.json')
+        os.makedirs(folder or self.q, exist_ok=True)
+        path = os.path.join(folder or self.q, iid + '.json')
         with open(path, 'w') as f:
             json.dump(it, f)
         if mtime is not None:
@@ -820,6 +846,33 @@ class StopsHalfWay(Base):
                          ['env-north', 'env-north', None])
         self.assertEqual(self.started_ids(), ['w1'])
 
+    def test_an_idle_parent_wrapped_by_an_older_server_is_a_clear_refusal_named_parent_idle(self):
+        # 11-28: an older server sent parent_not_active wrapped in orchestration_error, so the item stayed pinned
+        # as "it may have started there" and the log read like a machine fault.
+        self.cfg['machines']['north']['maxAgents'] = 2
+        inner = json.dumps({'_tag': 'OrchestratorMcpFailure', 'code': 'parent_not_active',
+                            'message': 'Delegated tasks require an active run owned by this MCP provider session.'})
+        self.w.api.refuse_next = [('orchestration_error', inner)]
+        self.item('w1', kind='other', machines=['north', 'local'])
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])        # nothing pinned
+        self.assertTrue(any('refused w1 on north: parent_not_active: parent idle' in l for l in self.log_lines()),
+                        self.log_lines())
+        self.assertFalse(any('no clear answer' in l or 'unreachable' in l for l in self.log_lines()))
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts],
+                         ['env-north', None])                                        # moved on to local
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_machine_that_did_not_answer_is_named_unreachable(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 2
+        self.w.api.refuse_next = [('orchestration_error', 'rift WSL did not answer at https://rift:3773.')]
+        self.item('w1')
+        self.run_filler()
+        self.assertTrue(any('no clear answer for w1 on north: orchestration_error: machine unreachable: rift WSL '
+                            'did not answer' in l for l in self.log_lines()), self.log_lines())
+        self.assertFalse(any('parent idle' in l for l in self.log_lines()))
+
     def test_a_settled_parent_stops_before_a_left_over_start_is_asked(self):
         self.item('w1')
         real = self.w.api.start
@@ -924,6 +977,102 @@ class StopsHalfWay(Base):
         finally:
             os.close(fd)
         self.assertEqual(self.w.api.starts, [])
+
+
+class OfflineMachines(Base):
+    """A machine T3 already lists as unreachable, parked by hand, or gone from the config: nothing is asked
+    there, its in-flight starts wait for it (never started elsewhere), and the log says so once each way."""
+
+    def to_north(self):
+        return [b for b in self.w.api.starts if b['task']['target'].get('environmentId') == 'env-north']
+
+    def pin_to_north(self, iid='w1'):
+        """A start on north with no clear answer (it stopped answering): the marker pins it there."""
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.w.api.refuse_next = [('orchestration_error', 'north did not answer at https://north:3773.')]
+        self.item(iid, kind='other', machines=['north', 'local'])
+        self.run_filler()
+        self.assertEqual(len(self.to_north()), 1)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, 'inflight'))), [iid + '.json'])
+        self.cfg['machines']['local']['maxAgents'] = 3
+
+    def offline_lines(self):
+        return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
+
+    def test_an_unreachable_machine_is_not_asked_and_logged_once_each_way(self):
+        self.pin_to_north()
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.item('w2', kind='other', machines=['north'])
+        for minutes in (2, 5, 20, 60):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.to_north()), 1)                             # never asked again meanwhile
+        self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)   # the marker stays
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts], ['env-north'])
+        self.assertEqual(self.started_ids(), [])                              # w1 never started elsewhere
+        self.assertEqual(len(self.offline_lines()), 1, self.offline_lines())
+        self.assertIn('north offline: unreachable', self.offline_lines()[0])
+        # Back: the left-over start is looked up there by its request id, which resolves it; then w2 starts.
+        rid = json.load(open(os.path.join(self.state, 'inflight', 'w1.json')))['requestId']
+        self.w.api.by_request[rid] = 'remote-task'
+        self.w.api.link_status = {}
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=90)
+        self.meter('claude-north', 40, age_min=-85)                         # a fresh reading by then
+        self.run_filler()
+        self.assertEqual(self.to_north()[1]['requestId'], rid)
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertEqual(json.load(open(os.path.join(self.q, 'started', 'w1.json')))['taskId'], 'remote-task')
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+        self.assertEqual(len(self.offline_lines()), 2)
+        self.assertIn('north back online', self.offline_lines()[1])
+
+    def test_an_offline_machine_is_left_out_of_the_idle_alarm(self):
+        self.cfg['idleAlarm'] = {'passes': 1}
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])
+        self.assertEqual(json.load(open(os.path.join(self.state, 'idle.json')))['machines'], {})
+        self.w.api.link_status = {}
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('north', self.w.api.notified[0][2])
+
+    def test_a_machine_parked_by_hand_is_skipped_without_asking_t3(self):
+        self.cfg['machines']['north']['offline'] = True
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', kind='other', machines=['north'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.w.api.links_asked, 0)        # no linked machine left to ask about
+        self.assertEqual(len(self.offline_lines()), 1)
+        self.assertIn('north offline: parked by hand', self.offline_lines()[0])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('north: offline (last run): parked by hand', out.getvalue())
+        self.assertNotIn('north: 0/2 agents', out.getvalue())
+
+    def test_a_machine_gone_from_the_config_keeps_its_starts_and_does_not_crash(self):
+        self.pin_to_north()
+        del self.cfg['machines']['north']
+        self.item('w2', kind='other', machines=['local'])
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(len(self.to_north()), 1)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, 'inflight'))), ['w1.json'])   # kept
+        self.assertEqual(self.started_ids(), ['w2'])                          # w2 ran on local; w1 waits
+        self.assertEqual(len(self.offline_lines()), 1)
+        self.assertIn('north offline: not in the config', self.offline_lines()[0])
+
+    def test_a_t3_without_the_links_route_asks_every_machine_as_before(self):
+        self.w.api.link_status = None
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', kind='other', machines=['north'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(sum('link status unknown' in l for l in self.log_lines()), 1)
 
 
 class Quiet(Base):
@@ -1061,6 +1210,370 @@ class Lenses(Base):
         self.assertEqual(self.started_ids(), [])
 
 
+class Backlog(Base):
+    """Standing work in backlog/ next to the queue folder: started only into slots no ready queue item fits."""
+
+    def setUp(self):
+        super().setUp()
+        self.backlog = os.path.join(self.tmp, 'backlog')
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local']['maxAgents'] = 1
+
+    def standing(self, iid, **extra):
+        return self.item(iid, folder=self.backlog, **extra)
+
+    def settle_all(self):
+        for c in self.w.api.live:
+            c['status'], c['live'] = 'completed', False
+
+    def test_queue_items_go_before_backlog_items(self):
+        self.standing('b1', priority=99)
+        self.item('w1', priority=0)
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1'])
+        self.assertTrue(os.path.exists(os.path.join(self.backlog, 'b1.json')))
+        self.settle_all()                                   # w1 is done: its slot is free, the queue is empty
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1', 'w1'])
+        rec = json.load(open(os.path.join(self.q, 'started', 'b1.json')))
+        self.assertEqual(rec['backlog'], 'b1')
+        self.assertFalse(os.path.exists(os.path.join(self.backlog, 'b1.json')))   # a one-off moves like a queue item
+        self.assertTrue(any('started b1 from the backlog on local' in l for l in self.log_lines()))
+
+    def test_a_queue_item_that_cannot_run_does_not_hold_back_the_backlog(self):
+        self.item('w1', machines=['north'])                 # north has no slots: the queue has nothing for local
+        self.item('w2', readyWhen={'type': 'pr-merged', 'pr': 7})
+        self.w.prs[7] = {'state': 'OPEN', 'headRefOid': HEAD, 'checks': []}
+        self.standing('b1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_a_backlog_item_killed_half_way_is_never_started_twice(self):
+        self.standing('b1')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()                                   # asks again with the same request id: the same task
+        self.settle_all()
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started_ids(), ['b1'])
+        self.assertFalse(os.path.exists(os.path.join(self.backlog, 'b1.json')))
+
+    def test_a_repeating_item_runs_again_only_after_its_last_run_and_gap(self):
+        self.standing('r', repeat=30)
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.run_filler()                                   # killed half-way: finished, not started again
+        self.assertEqual((len(self.w.api.by_request), self.started_ids()), (1, ['r.r1']))
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.run_filler()                                   # room, but r.r1 is still live
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertTrue(any('waiting backlog/r.json: its last run r.r1 is still live' in l for l in self.log_lines()))
+        self.settle_all()
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=29)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertTrue(any('repeats every 30 min, next after 2026-11-21T12:30:00Z' in l for l in self.log_lines()))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1', 'r.r2'])
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 2)
+        self.assertTrue(os.path.exists(os.path.join(self.backlog, 'r.json')))     # standing: it stays
+
+    def test_expired_broken_and_clashing_backlog_items_are_refused_and_kept(self):
+        self.standing('old', expires='2026-11-21T11:00:00Z')
+        self.standing('bad', repeat=-1)
+        self.standing('badexp', expires='tomorrow')
+        self.standing('w1')
+        self.item('w1', machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        lines = self.log_lines()
+        for frag in ('not starting backlog/old.json: it expired at 2026-11-21T11:00:00Z',
+                     'refused backlog/bad.json: "repeat" must be', 'refused backlog/badexp.json: "expires" must be',
+                     'refused backlog/w1.json: the queue has an item with the same id'):
+            self.assertTrue(any(frag in l for l in lines), frag)
+        self.assertEqual(sorted(os.listdir(self.backlog)), ['bad.json', 'badexp.json', 'old.json', 'w1.json'])
+        self.run_filler()
+        self.assertEqual(self.log_lines(), lines)           # once, not every run
+        self.standing('later', expires='2026-11-22T00:00:00Z')
+        self.run_filler()
+        self.assertIn('later', self.started_ids())
+
+    def test_an_old_config_without_a_backlog_folder_or_alarm_settings_works(self):
+        cfg = {k: v for k, v in self.cfg.items() if k not in ('backlogDir', 'idleAlarm')}
+        path = self.write('old-cfg.json', json.dumps(cfg))
+        loaded = sf.load_config(path)
+        self.assertEqual(loaded['backlogDir'], self.backlog)                       # next to the queue folder
+        self.assertFalse(os.path.exists(self.backlog))
+        self.item('w1')
+        self.assertEqual(sf.run_once(loaded, self.w), 0)
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertFalse(os.path.exists(self.backlog))                             # never made by the filler
+
+    def test_a_repeat_still_live_under_the_old_parent_is_not_run_again_after_a_handover(self):
+        self.standing('r', repeat=30)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1'])
+        old = self.w.api.live
+        self.w.api.live, self.w.api.others = [], {'thread-orch': old}   # r.r1 runs on under the old parent
+        self.cfg['parentThreadId'] = 'thread-new'
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1'])
+        self.assertTrue(any('waiting backlog/r.json: its last run r.r1 is still live' in l for l in self.log_lines()))
+        self.settle_all()
+        for c in old:
+            c['status'], c['live'] = 'completed', False
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1', 'r.r2'])
+
+    def test_a_repeat_whose_old_parent_is_gone_runs_again(self):
+        self.standing('r', repeat=30)
+        self.run_filler()
+        self.w.api.live, self.w.api.gone = [], {'thread-orch'}          # the old parent was archived
+        self.cfg['parentThreadId'] = 'thread-new'
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['r.r1', 'r.r2'])
+
+    def test_a_queue_item_backing_off_keeps_its_slot_from_the_backlog(self):
+        self.item('w1')
+        self.standing('b1')
+        self.w.api.refuse_next = [('parent_not_active', 'no run')]
+        self.run_filler()                                   # w1 refused: 60 s backoff on local
+        self.assertEqual(self.started_ids(), [])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()                                   # still backing off: the slot stays w1's
+        self.assertEqual(self.started_ids(), [])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=61)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_queue_item_refused_for_good_keeps_no_slot_and_says_so_once(self):
+        self.item('w1')
+        self.standing('b1')
+        self.standing('b2', priority=-1)
+        self.w.api.refuse_next = [('model_unavailable', 'no such model')]
+        self.run_filler()                                   # w1 refused for a reason that never clears
+        self.assertEqual(self.started_ids(), ['b1'])        # the backlog takes the slot in the same run
+        self.settle_all()
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()                                   # w1 still backs off: no slot kept for it
+        self.assertEqual(self.started_ids(), ['b1', 'b2'])
+        lines = [l for l in self.log_lines() if 'not keeping a slot on local for w1: refused model_unavailable' in l]
+        self.assertEqual(len(lines), 1)
+        self.assertFalse(any('keeping a slot on local for w1' in l and 'not' not in l for l in self.log_lines()))
+
+    def test_a_queue_item_refused_for_usage_keeps_no_slot_in_the_same_run(self):
+        self.meter('claude-anne', 40)
+        self.item('w1', account=['claude-anne'])
+        self.standing('b1')
+        self.w.api.refuse_next = [('usage_pacing_hold', 'claude-anne is ahead of pace')]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1'])        # only the account backs off; the slot is free
+        self.assertFalse(any('keeping a slot' in l for l in self.log_lines()))   # neither kept nor "not kept"
+
+    def test_a_queue_item_named_like_a_repeat_run_is_refused_not_overwritten(self):
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.standing('r', repeat=30)
+        self.item('r.r1')
+        self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)
+        rec = json.load(open(os.path.join(self.q, 'started', 'r.r1.json')))
+        self.assertNotIn('backlog', rec)                    # the queue item's record is not overwritten
+        self.assertTrue(any('refused backlog/r.json: another item is named like its runs (r.r1)' in l
+                            for l in self.log_lines()))
+
+    def test_old_runs_of_a_repeating_item_are_pruned(self):
+        self.standing('r', repeat=0)
+        for i in range(8):
+            self.w.now = lambda i=i: NOW + datetime.timedelta(minutes=i)
+            self.run_filler()
+            self.settle_all()
+        self.assertEqual(self.started_ids(), ['r.r4', 'r.r5', 'r.r6', 'r.r7', 'r.r8'])   # the last 5 runs
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=9)
+        self.run_filler()
+        self.assertIn('r.r9', self.started_ids())
+
+    def test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires(self):
+        self.standing('b1', expires='2026-11-21T12:00:30Z')
+        self.w.api.refuse_next = [('orchestration_error', 'the machine stopped answering')]
+        self.run_filler()                                   # unclear: the marker stays, backoff until 12:01:00
+        asked = len(self.w.api.starts)
+        for s in (40, 45, 50):                              # expired now, the backoff still holds
+            self.w.now = lambda s=s: NOW + datetime.timedelta(seconds=s)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.starts), asked)
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=61)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), asked + 1)
+        self.assertEqual(self.w.api.starts[-1]['requestId'], self.w.api.starts[0]['requestId'])
+
+
+class IdleAlarm(Base):
+    """Free slots with nothing ready for them: one message to the parent after 3 runs in a row, at most every 15
+    minutes; never when the slots are full or no account has usage left there."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+
+    def at(self, minutes):
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=minutes)
+
+    def runs(self, n, start=0.0):
+        for i in range(n):
+            self.at(start + i)
+            self.assertEqual(self.run_filler(), 0)
+
+    def alarm_lines(self):
+        return [l for l in self.log_lines() if 'idle alarm' in l]
+
+    def test_three_idle_runs_send_one_message_then_at_most_every_15_minutes(self):
+        self.runs(2)
+        self.assertEqual(self.w.api.notified, [])
+        self.runs(1, start=2)
+        self.assertEqual(len(self.w.api.notified), 1)
+        parent, rid, text = self.w.api.notified[0]
+        self.assertEqual(parent, 'thread-orch')
+        self.assertTrue(rid.startswith('idle-alarm:'))
+        self.assertIn('slots idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z', text)
+        self.assertIn('queue+backlog empty for those machines', text)
+        self.assertNotIn('north', text)
+        self.runs(14, start=3)                              # still idle: no second message inside 15 minutes
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.runs(1, start=17)
+        self.assertEqual(len(self.w.api.notified), 2)
+        self.assertEqual(len(self.alarm_lines()), 2)        # every alarm is logged
+        self.assertTrue(all('idle alarm sent to thread-orch' in l for l in self.alarm_lines()))
+
+    def test_a_busy_run_restarts_the_count(self):
+        self.runs(2)
+        self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
+                           for i in range(3)]
+        self.runs(1, start=2)                               # full now
+        self.assertEqual(sf.read_json(os.path.join(self.state, 'idle.json'))['machines'], {})
+        self.w.api.live = []
+        self.runs(2, start=3)
+        self.assertEqual(self.w.api.notified, [])
+        self.runs(1, start=5)
+        self.assertEqual(len(self.w.api.notified), 1)
+
+    def test_never_when_the_slots_are_full(self):
+        self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
+                           for i in range(3)]
+        self.runs(6)
+        self.assertEqual(self.w.api.notified, [])
+        self.assertEqual(self.alarm_lines(), [])
+
+    def test_never_when_the_usage_guard_would_refuse_every_account(self):
+        self.cfg['defaults']['account'] = ['claude-anne', 'claudeAgent']
+        self.meter('claude-anne', 99)
+        self.meter('claudeAgent', 96)
+        self.runs(6)
+        self.assertEqual(self.w.api.notified, [])
+        self.meter('claudeAgent', 10, age_min=200)          # an old reading refuses too
+        self.runs(4, start=6)
+        self.assertEqual(self.w.api.notified, [])
+        self.meter('claude-anne', 10)                       # one account has usage: idle slots are a bug again
+        self.runs(3, start=10)
+        self.assertEqual(len(self.w.api.notified), 1)
+
+    def test_a_ready_item_that_fits_is_waiting_not_idle_but_only_writers_with_no_writer_slot_is(self):
+        self.cfg['machines']['local']['capacity'] = {}
+        self.meter('claudeAgent', 99)                       # the item is ready and fits, its account is full
+        self.cfg['defaults']['account'] = ['claudeAgent', 'claude-anne']
+        self.meter('claude-anne', 99)
+        self.item('w1', account='claudeAgent')
+        self.runs(5)
+        self.assertEqual(self.w.api.notified, [])
+        os.remove(os.path.join(self.q, 'w1.json'))
+        self.meter('claudeAgent', 10)
+        self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
+                           for i in range(2)]           # 2 writers: the last slot takes only a lens or other
+        self.item('w2')
+        self.runs(3, start=5)
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('local 1/3 agents (0/2 writers) free', self.w.api.notified[0][2])
+
+    def test_a_t3_without_the_route_is_logged_and_the_run_goes_on(self):
+        self.w.api.notify_refuse = 'gone'
+        self.runs(3)
+        self.assertEqual(len(self.alarm_lines()), 1)
+        self.assertIn('idle alarm NOT delivered (POST /api/fork/delegate/notify: HTTP 404', self.alarm_lines()[0])
+        self.runs(5, start=3)                               # the 15 minutes hold for an undelivered alarm too
+        self.assertEqual(len(self.alarm_lines()), 1)
+        self.w.api.notify_refuse = 'slots_full'
+        self.runs(1, start=17)
+        self.assertEqual(len(self.alarm_lines()), 2)
+        self.assertIn('idle alarm NOT delivered (slots_full', self.alarm_lines()[-1])
+        self.item('w1')
+        self.runs(1, start=18)
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_stop_during_the_alarm_never_sends_a_second_one_within_15_minutes(self):
+        self.runs(2)
+        sent = self.w.api.notify
+        def crash(*a):
+            sent(*a)
+            raise Crash()
+        self.w.api.notify = crash
+        self.at(2)
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.w.api.notify = sent
+        self.runs(10, start=3)
+        self.assertEqual(len(self.w.api.notified), 1)
+
+    def test_idle_runs_go_quiet_and_status_shows_the_idle_line(self):
+        self.runs(3)
+        before, lines = self.snapshot(), self.log_lines()
+        self.runs(3, start=3)                               # the count stops at 3: nothing written
+        self.assertEqual((self.snapshot(), self.log_lines()), (before, lines))
+        import io
+        out = io.StringIO()
+        self.assertEqual(sf.status(self.cfg, self.w, out), 0)
+        text = out.getvalue()
+        self.assertIn('local: 0/3 agents, 0/2 writers live (T3); 3 agent / 2 writer slots free', text)
+        self.assertIn('queue: 0 item(s); backlog: 0 item(s)', text)
+        self.assertIn('idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z, 3/3 runs with nothing '
+                      'ready for it; last alarm 2026-11-21T12:02:00Z', text)
+        self.assertEqual(self.snapshot(), before)           # status writes nothing
+        self.w.api.down = True
+        out = io.StringIO()
+        self.assertEqual(sf.status(self.cfg, self.w, out), 1)
+        self.assertIn('T3: no answer', out.getvalue())
+        self.assertIn('idle: local', out.getvalue())
+
+    def test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap(self):
+        self.item('r', folder=os.path.join(self.tmp, 'backlog'), repeat=60)
+        self.runs(1)                                        # r.r1 starts at 12:00
+        for c in self.w.api.live:
+            c['status'], c['live'] = 'completed', False
+        self.runs(3, start=1)
+        self.assertEqual(len(self.w.api.notified), 1)
+        text = self.w.api.notified[0][2]
+        self.assertNotIn('queue+backlog empty', text)
+        self.assertIn('backlog/r.json repeats every 60 min, next after 2026-11-21T13:00:00Z', text)
+
+    def test_status_from_the_command_line(self):
+        self.cfg['server'] = {'url': 'http://127.0.0.1:9', 'tokenFile': self.write('tok', 'x'), 'timeoutSeconds': 2}
+        os.chmod(self.cfg['server']['tokenFile'], 0o600)
+        path = self.write('cfg.json', json.dumps(self.cfg))
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'status', '--config', path], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('T3: no answer', r.stdout)
+        self.assertIn('idle: none (last run); no alarm sent yet', r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'idle.json')))
+
+
 MUTATIONS = {
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
@@ -1132,6 +1645,85 @@ MUTATIONS = {
     'a usage refusal holds only that account': (
         "        usage = bool(account) and code.startswith('usage_')\n", "        usage = False\n",
         'AccountFallback.test_a_pacing_hold_on_the_first_moves_to_the_second_while_its_meter_is_low'),
+    'queue items go first': (
+        "        backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,\n"
+        "        self.hold(backing, counts)                                   # also while they back off\n"
+        "        self.fill(backlog, counts, pinned, full, wanted)",
+        "        self.fill(backlog, counts, pinned, full, wanted)     # swapped\n"
+        "        backing = self.fill(queue, counts, pinned, full, wanted)\n"
+        "        self.hold(backing, counts)",
+        'Backlog.test_queue_items_go_before_backlog_items'),
+    'a repeat waits for its live run': (
+        "                if last is not None and self.run_live(last):\n",
+        "                if False:\n",
+        'Backlog.test_a_repeating_item_runs_again_only_after_its_last_run_and_gap'),
+    'a one-off backlog item moves to started': (
+        "                run, keep = dict(it, backlog=bid), False\n", "                run, keep = dict(it, backlog=bid), True\n",
+        'Backlog.test_a_backlog_item_killed_half_way_is_never_started_twice'),
+    'a repeat under an old parent is looked up there': (
+        "        if parent == self.cfg['parentThreadId']:\n            return rec.get('taskId') in self.live_tasks\n",
+        "        if True:\n            return rec.get('taskId') in self.live_tasks\n",
+        'Backlog.test_a_repeat_still_live_under_the_old_parent_is_not_run_again_after_a_handover'),
+    'a gone old parent shows no live runs': (
+        "                if e.code != 'parent_missing':\n", "                if True:\n",
+        'Backlog.test_a_repeat_whose_old_parent_is_gone_runs_again'),
+    'a backing-off queue item keeps its slot': (
+        "        self.hold(backing, counts)                                   # also while they back off\n", "",
+        'Backlog.test_a_queue_item_backing_off_keeps_its_slot_from_the_backlog'),
+    'a refusal that never clears keeps no slot': (
+        "        return code not in DEFINITE or code in CLEARS\n", "        return True\n",
+        'Backlog.test_a_queue_item_refused_for_good_keeps_no_slot_and_says_so_once'),
+    'a usage refusal keeps no slot': (
+        "        if code and code.startswith('usage_'):\n            return None                   # quiet",
+        "        if False:\n            return None                   # quiet",
+        'Backlog.test_a_queue_item_refused_for_usage_keeps_no_slot_in_the_same_run'),
+    'repeat run ids may not clash': (
+        "            if clash:\n", "            if False:\n",
+        'Backlog.test_a_queue_item_named_like_a_repeat_run_is_refused_not_overwritten'),
+    'old runs are pruned': (
+        "            self.prune_runs(it['backlog'])\n", "            pass\n",
+        'Backlog.test_old_runs_of_a_repeating_item_are_pruned'),
+    'an in-flight start keeps its backoff': (
+        "keep = queued | backlog_ids | set(pinned)", "keep = queued | backlog_ids",
+        'Backlog.test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires'),
+    'the alarm names waiting repeats': (
+        "                     if waits else '; queue+backlog empty for those machines')",
+        "                     if False else '; queue+backlog empty for those machines')",
+        'IdleAlarm.test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap'),
+    'the alarm waits for its runs': (
+        "        ripe = [n for n, v in idle.items() if v['passes'] >= passes]\n",
+        "        ripe = list(idle)\n",
+        'IdleAlarm.test_three_idle_runs_send_one_message_then_at_most_every_15_minutes'),
+    'the alarm debounce': (
+        "0 <= now.timestamp() - last < every", "False",
+        'IdleAlarm.test_three_idle_runs_send_one_message_then_at_most_every_15_minutes'),
+    'no alarm without usage': (
+        "            if self.capacity(name, 'other') or self.startable(name):\n",
+        "            if self.capacity(name, 'other'):\n",
+        'IdleAlarm.test_never_when_the_usage_guard_would_refuse_every_account'),
+    'no alarm when full': (
+        "            if free_a == 0:\n                continue\n", "",
+        'IdleAlarm.test_never_when_the_slots_are_full'),
+    'a wrapped refusal from an older server is read': (
+        "    if code == 'orchestration_error' and isinstance(msg, str):\n",
+        "    if False:\n",
+        'StopsHalfWay.test_an_idle_parent_wrapped_by_an_older_server_is_a_clear_refusal_named_parent_idle'),
+    'the log names a machine that did not answer': (
+        "    if UNREACHABLE_RE.search(msg or ''):\n", "    if False:\n",
+        'StopsHalfWay.test_a_machine_that_did_not_answer_is_named_unreachable'),
+    'an offline machine is not asked': (
+        "            if machine in self.offline:\n                continue", "            if False:\n                continue",
+        'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
+    'offline is logged once each way': (
+        "        if off != before:\n            write_json(self.offline_path, off)\n", "",
+        'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
+    'an offline machine is not idle': (
+        "            if name in self.offline:\n                continue                                    # offline",
+        "            if False:\n                continue                                    # offline",
+        'OfflineMachines.test_an_offline_machine_is_left_out_of_the_idle_alarm'),
+    'a machine gone from the config is skipped': (
+        "            if name not in machines:\n                off[name]", "            if False:\n                off[name]",
+        'OfflineMachines.test_a_machine_gone_from_the_config_keeps_its_starts_and_does_not_crash'),
     'lens rounds': (
         "if len(rounds) >= int(lw.get('maxRounds', 2)):", "if False:",
         'Lenses.test_a_new_head_is_a_new_round_and_rounds_stop_at_the_limit'),

@@ -43,6 +43,7 @@
 # A present test that is not listed fails. A listed file that is not present yet
 # is a note; one that was present and then deleted fails.
 .github/scripts/fork-ci-tests.test.cjs ~24s
+.github/scripts/fork-ci-cache-keys.test.cjs
 .github/scripts/fork-checks-ran.test.py unittest
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
@@ -68,7 +69,7 @@
 .github/scripts/fork-changes-list.test.cjs
 .github/scripts/fork-release-workflow.test.py ok lines
 .github/scripts/fork-release.test.sh ~5s
-.github/scripts/fork-release-downloads.test.py ~8s unittest
+.github/scripts/fork-release-downloads.test.py ~10s unittest
 .github/scripts/fork-run-alert.test.sh
 .github/scripts/fork-reusable-permissions.test.py ok lines
 .github/scripts/fork-schema-check.test.cjs ~6s
@@ -76,9 +77,11 @@
 .github/scripts/fork-server-shards.test.cjs
 .github/scripts/fork-temp-files.test.sh
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
+.github/scripts/fork-setup-copy-check.test.cjs
 .github/scripts/fork-test-seconds.test.cjs
 .github/scripts/fork-test-shards.test.cjs
 .github/scripts/fork-tests-drift.test.cjs
+.github/scripts/fork-typecheck-failures.test.py unittest
 .github/scripts/fork-upstream-files-check.test.cjs
 .github/scripts/fork-vitest-gc-check.test.cjs
 .github/scripts/fork-workflow-triggers.test.cjs
@@ -111,7 +114,7 @@ fork-ci/actions/test-select/trace-check.test.py unittest
 fork-ci/actions/weakened-tests/weakened_tests.test.py unittest
 fork-ci/lanes/lanes.test.py unittest
 fork-ci/laws/laws.test.py unittest
-fork-kit/agent-guards/tests/actions-disable.test.py ~45s unittest
+fork-kit/agent-guards/tests/actions-disable.test.py ~60s unittest
 fork-kit/agent-guards/tests/agent-slots.test.py unittest
 fork-kit/agent-guards/tests/batch-nudge.test.py unittest
 fork-kit/agent-guards/tests/bg-guard.test.py unittest
@@ -129,6 +132,7 @@ fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/claude-login/tests/claude-login.test.py unittest
 fork-kit/claude-login/tests/install.test.py unittest
+fork-kit/claude-settings/tests/settings.test.py unittest
 fork-kit/cleaner/tests/compress.test.py ~15s unittest
 fork-kit/cleaner/tests/daily.test.py ~19s unittest
 fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
@@ -148,6 +152,7 @@ fork-kit/gardener/tests/checks.test.py unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
+fork-kit/labels/tests/labels.test.py unittest
 fork-kit/golive/tests/back.test.py ~100s unittest
 fork-kit/golive/tests/check.test.py unittest
 fork-kit/golive/tests/contract.test.py unittest
@@ -167,7 +172,7 @@ fork-kit/gh-apps/tests/wrapper.test.py unittest
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
 fork-kit/heavy/tests/capacity_rule.test.py ~5s unittest
 fork-kit/heavy/tests/facts.test.py ~62s unittest
-fork-kit/heavy/tests/install.test.py ~8s unittest
+fork-kit/heavy/tests/install.test.py ~14s unittest
 fork-kit/heavy/tests/measure.test.py ~10s unittest
 fork-kit/heavy/tests/queue.test.py ~18s unittest
 fork-kit/heavy/tests/sweep.test.py ~37s unittest
@@ -175,7 +180,7 @@ fork-kit/heavy/tests/sweep.test.py ~37s unittest
 fork-kit/heavy/tests/heavy.test.py run by .github/workflows/fork-tests.yml unittest
 fork-kit/homelab/tests/check.test.py unittest
 fork-kit/homelab/tests/lease.test.py unittest
-fork-kit/model-guard/tests/guard.test.py unittest
+fork-kit/model-guard/tests/guard.test.py ~14s unittest
 fork-kit/model-guard/tests/install.test.py ~21s unittest
 fork-kit/pc-agents/tests/check.test.py ~32s unittest
 fork-kit/pc-agents/tests/linux.test.py ~60s unittest
