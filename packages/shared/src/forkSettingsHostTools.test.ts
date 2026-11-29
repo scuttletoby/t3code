@@ -2,7 +2,12 @@
 
 // Fork (issue 885, host tools): a save's `hostTools` replaces the value whole, also over a kept
 // unreadable one, and a save of another setting leaves the kept text (every computer off) alone.
-import { ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
+// A save's `hostToolsOutsideInput` changes one mark per thread, so no save drops another's mark.
+import {
+  HOST_TOOLS_OUTSIDE_INPUT_MAX,
+  ServerSettings,
+  ServerSettingsPatch,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -47,5 +52,33 @@ describe("hostTools patch", () => {
     expect(next.hostTools).toEqual({ computers: {}, projects: ["project-a"] });
     expect(encodeServer(next).hostTools).toEqual({ computers: {}, projects: ["project-a"] });
     expect(forkSettingsWriteProblem(current, next)).toBeUndefined();
+  });
+});
+
+describe("hostToolsOutsideInput patch", () => {
+  it("keeps the marks of two saves for different threads, and removes one by null", () => {
+    const first = save(decodeServer({}), { hostToolsOutsideInput: { "thread-1": true } });
+    const second = save(first, { hostToolsOutsideInput: { "thread-2": true } });
+    expect(second.hostToolsOutsideInput).toEqual({ "thread-1": true, "thread-2": true });
+    const third = save(second, { hostToolsOutsideInput: { "thread-1": null } });
+    expect(third.hostToolsOutsideInput).toEqual({ "thread-2": true });
+    expect(forkSettingsWriteProblem(second, third)).toBeUndefined();
+  });
+
+  it("keeps every mark through a save of another setting", () => {
+    const current = decodeServer({ hostToolsOutsideInput: { "thread-1": true } });
+    const next = save(current, { activityProbe: true });
+    expect(encodeServer(next).hostToolsOutsideInput).toEqual({ "thread-1": true });
+  });
+
+  it("refuses a save past the most marks, never dropping one to make room", () => {
+    const full = decodeServer({
+      hostToolsOutsideInput: Object.fromEntries(
+        Array.from({ length: HOST_TOOLS_OUTSIDE_INPUT_MAX }, (_, i) => [`thread-${i}`, true]),
+      ),
+    });
+    const next = save(full, { hostToolsOutsideInput: { "thread-new": true } });
+    expect(Object.keys(next.hostToolsOutsideInput)).toHaveLength(HOST_TOOLS_OUTSIDE_INPUT_MAX + 1);
+    expect(forkSettingsWriteProblem(full, next)).toMatch(/hostToolsOutsideInput/);
   });
 });

@@ -74,6 +74,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
 | [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
@@ -1900,6 +1901,36 @@ then a bad setting, then the computer, then the project.
     "computers": { "<environment id>": { "offUntil": "2026-12-01T08:00:00Z" } },
     "projects": ["<project id>"]
   }
+}
+```
+
+### `server.hostToolsOutsideInput`
+
+Threads marked **outside input** ([#885](https://github.com/scuttletoby/t3code/issues/885), design
+[host-tools.md](host-tools.md) §4.3 rule 9): threads that mostly read outside text (outside
+contributions, public issues, web research). Such a thread gets the host tools that only read
+(`host_status`, `host_list`, `host_stat`, `host_read`, `host_search`, `host_observe`) and no tool that
+writes or acts. So does every thread it started, at any depth: a marked thread cannot get the write
+tools back by delegating. No host tool exists yet, so nothing reads the setting yet; the thread-menu
+pick and marks set by a launcher come later.
+
+The value maps a thread id to `true`; `"*"` marks every thread. Only the person can change it. A
+save changes one mark per thread: `true` marks it, `null` removes the mark, and a save for one thread
+never touches another's mark, so two windows marking different threads keep both. A save that names
+an id with spaces at the ends, a blank id, or a value other than `true` or `null` is refused, and so
+is a save past 500 marks (remove old marks first; none is dropped to make room).
+
+A value written another way in the file reads so that no thread loses its mark, with a warning: an
+id with spaces at the ends is read trimmed, a mark whose value is not `true` (`false` included) reads
+as marked, and a list of ids reads as those ids. A value that names no thread it can trust (`null`,
+text, a number, a list with an item that is not text) reads as every thread. The next save writes
+the marks it was read as. `hostToolsAccess` checks it last, after the project: a write tool is
+refused (`outsideInput`) when the call names no thread or the calling thread or one of its parents
+is marked.
+
+```json
+{
+  "hostToolsOutsideInput": { "<thread id>": true }
 }
 ```
 

@@ -1,5 +1,5 @@
-- Change: Host tools, built in stages and not wired yet: the per-OS path layer and the policy core that decides each read (secrets never, the profile's config areas and other users' profiles only after the owner's ask), and the agent machine's `hostTools` setting: which linked computers are off (or off until a time) and which projects may use host tools (none by default).
+- Change: Host tools, built in stages and not wired yet: the per-OS path layer and the policy core that decides each read (secrets never, the profile's config areas and other users' profiles only after the owner's ask), and the agent machine's `hostTools` setting: which linked computers are off (or off until a time) and which projects may use host tools (none by default), and which threads are marked outside input (they and the threads they start get the read tools at most).
 - Why: Agents can later read files and run named commands on the owner's other computers without reaching secrets or anything the owner did not allow.
-- Setting: `server.hostTools`
+- Setting: `server.hostTools`, `server.hostToolsOutsideInput`
 - Default: off
 - PR: [#885](https://github.com/scuttletoby/t3code/issues/885)

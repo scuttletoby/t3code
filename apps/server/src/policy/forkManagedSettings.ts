@@ -10,6 +10,7 @@ const WHOLE_ONLY = [
   "assistant",
   "handoff",
   "hostTools",
+  "hostToolsOutsideInput",
   "lanes",
   "mcpCarriedProfiles",
   "mcpProfile",
