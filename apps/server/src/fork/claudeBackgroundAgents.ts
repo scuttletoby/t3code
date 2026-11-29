@@ -1,10 +1,12 @@
 /**
  * Fork: Claude orchestrators start long native sub-agents in the background; their completion wakes
- * the thread. Sent with a prompt (UserPromptSubmit), as Claude Code drops an SDK SessionStart
- * hook's context and the system prompt is upstream's. Top-level threads only: a delegated child
- * keeps upstream's foreground-only rule, as its woken run never reports to its parent.
+ * the thread (a UserPromptSubmit hook: Claude Code drops SessionStart context). A delegated child
+ * keeps upstream's foreground-only rule, enforced by a PreToolUse refusal: its woken run never
+ * reports to its parent (issue 1050).
  */ import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
 import { isDelegatedAppThread } from "@t3tools/contracts";
+
+import { CLAUDE_AGENT_TOOLS } from "./claudeAgentModelPolicy.ts";
 
 import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
 
@@ -49,23 +51,54 @@ const guidanceHooks = () => {
   return { onPrompt, onCompact };
 };
 
+/** Why a delegated child's background Agent call is refused; Claude reads it and tries again. */
+export const CHILD_BACKGROUND_AGENT_REFUSAL =
+  "T3 refused this background Agent call: in a delegated task, a background sub-agent's result never reaches the task's parent (the run its finish wakes ends without a report, so the task stalls). Start it again with `run_in_background:false` and wait for its result in this turn, or use `delegate_task` for a child that runs on its own.";
+
+/** Refuses an Agent call with `run_in_background: true`; any other call goes on unchanged. */
+const childForegroundAgents: HookCallbackMatcher = {
+  matcher: `^(${CLAUDE_AGENT_TOOLS.join("|")})$`,
+  hooks: [
+    async (input) => {
+      if (input.hook_event_name !== "PreToolUse") return {};
+      const toolInput = input.tool_input as { readonly run_in_background?: unknown } | null;
+      const background = toolInput?.run_in_background;
+      if (background !== true && background !== "true") return {};
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason: CHILD_BACKGROUND_AGENT_REFUSAL,
+        },
+      };
+    },
+  ],
+};
+
 /**
  * The plan with the guidance added, when the query carries T3's MCP server (the adapter adds T3's
  * orchestration text only then), keeps Claude's built-in tools (its Agent) and is a top-level
- * thread: a local subagent or a task another machine delegated keeps upstream's rule.
+ * thread. A local subagent or a task another machine delegated keeps upstream's rule instead, and
+ * gets the hook that refuses its background Agent call.
  */
 export const withBackgroundAgentGuidance = (
   plan: ClaudeMcpProfilePlan,
   thread: Pick<LineageThread, "lineage" | "delegatedFrom">,
   overrides: { readonly mcpServers?: Readonly<Record<string, unknown>> | undefined },
 ): ClaudeMcpProfilePlan => {
-  if (
-    overrides.mcpServers === undefined ||
-    plan.builtinTools === "none" ||
-    isDelegatedAppThread(thread)
-  ) {
-    return plan;
+  if (plan.builtinTools === "none") return plan;
+  if (isDelegatedAppThread(thread)) {
+    // With or without T3's server: the stall comes from the wake, not from T3's text.
+    const hooks = plan.options.hooks;
+    return {
+      ...plan,
+      options: {
+        ...plan.options,
+        hooks: { ...hooks, PreToolUse: [...(hooks?.PreToolUse ?? []), childForegroundAgents] },
+      },
+    };
   }
+  if (overrides.mcpServers === undefined) return plan;
   const { onPrompt, onCompact } = guidanceHooks();
   const hooks = plan.options.hooks;
   return {
