@@ -123,6 +123,18 @@
       "verdict": "unavailable"
     },
     {
+      "name": "a version written as a float",
+      "exit": 0,
+      "stdout": "{\"v\": 1.0, \"free\": true, \"at\": \"2026-11-15T05:00:00Z\"}",
+      "verdict": "unavailable"
+    },
+    {
+      "name": "a version written with an exponent",
+      "exit": 0,
+      "stdout": "{\"v\": 1e0, \"free\": true, \"at\": \"2026-11-15T05:00:00Z\"}",
+      "verdict": "unavailable"
+    },
+    {
       "name": "no time",
       "exit": 0,
       "stdout": "{\"v\": 1, \"free\": true}",
