@@ -52,7 +52,7 @@ class Alert(unittest.TestCase):
     def test_a_section_is_read_with_its_defaults(self):
         self.write({'alert': {'command': ['/usr/local/bin/notify', '--topic', 'machine']}})
         self.assertEqual(self.read(), {'command': ['/usr/local/bin/notify', '--topic', 'machine'],
-                                       'timeoutSeconds': 60})
+                                       'timeoutSeconds': 60, 'readsFiles': []})
         self.write({'alert': {'command': ['/usr/local/bin/notify'], 'timeoutSeconds': 120}})
         self.assertEqual(self.read()['timeoutSeconds'], 120)
 
@@ -67,7 +67,9 @@ class Alert(unittest.TestCase):
                            ({'command': '/usr/local/bin/notify'}, 'must be list'),
                            ({'command': ['/usr/bin/notify', '--token', FAKE_TOKEN]}, 'token'),
                            ({'command': ['/usr/bin/curl', '-H', 'Authorization: Bearer ' + 'aB3' * 12]},
-                            'root-only file')):
+                            'root-only file'),
+                           ({'command': ['/x'], 'readsFiles': ['key']}, 'absolute paths'),
+                           ({'command': ['/x'], 'readsFiles': '/etc/key'}, 'must be list')):
             with self.subTest(bad=bad), self.assertRaises(machine_file.MachineFileError) as e:
                 self.write({'alert': bad})
                 self.read()
@@ -90,6 +92,40 @@ class Alert(unittest.TestCase):
             with self.subTest(event=bad), self.assertRaises(ValueError):
                 self.alert.environment('update-policy', bad)
 
+    def files(self, secret_mode):
+        folder = os.path.dirname(self.path)
+        program, secret = os.path.join(folder, 'notify'), os.path.join(folder, 'notify.key')
+        for path, mode in ((program, 0o755), (secret, secret_mode)):
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('#!/bin/sh\n')
+            os.chmod(path, mode)
+        return {'command': [program], 'timeoutSeconds': 60, 'readsFiles': [secret]}, program, secret
+
+    def test_a_user_run_kit_is_told_what_it_cannot_use(self):
+        # update-policy runs as root and reads a root-only secret; a kit run by a user cannot, and must say so
+        # before the alert it needs fails at 3 am.
+        section, program, secret = self.files(0o600)
+        self.assertEqual(self.alert.user_problems(section), [])
+        denied = lambda path, mode: path != secret          # noqa: E731 - the secret is root's
+        [problem] = self.alert.user_problems(section, access=denied, uid=1000)
+        self.assertIn(f'{secret}: this user (uid 1000) cannot read it', problem)
+        self.assertIn('owned by that user, mode 600', problem)
+        [problem] = self.alert.user_problems(section, access=lambda path, mode: path != program, uid=1000)
+        self.assertEqual(problem, f'{program}: this user (uid 1000) cannot run it')
+
+    def test_an_installer_finds_a_root_only_secret_or_program(self):
+        section, program, secret = self.files(0o600)
+        me = os.getuid()
+        [problem] = self.alert.root_only_problems(section, root_uid=me)
+        self.assertIn(f'{secret}: only root can read it', problem)
+        self.assertEqual(self.alert.root_only_problems(section, root_uid=me + 1), [])   # owned by the kit's user
+        os.chmod(secret, 0o640)
+        self.assertEqual(self.alert.root_only_problems(section, root_uid=me), [])       # a group can read it
+        os.chmod(program, 0o700)
+        self.assertEqual(self.alert.root_only_problems(section, root_uid=me), [f'{program}: only root can run it'])
+        os.unlink(secret)
+        self.assertIn(f'{secret}: No such file', self.alert.root_only_problems(section, root_uid=me + 1)[0])
+
     def test_the_example_machine_file_has_a_channel_that_parses(self):
         with open(os.path.join(COMMON, 'machine.example.json'), encoding='utf-8') as f:
             example = json.load(f)
@@ -110,6 +146,15 @@ MUTATIONS = {
     'the program is an absolute path': (
         "    return None if os.path.isabs(value[0]) else", "    return None if True else",
         'test_a_broken_section_is_refused_never_taken_for_no_channel'),
+    'a user is told the secret it cannot read': (
+        "        if not access(path, os.R_OK):", "        if False:",
+        'test_a_user_run_kit_is_told_what_it_cannot_use'),
+    'a user is told the command it cannot run': (
+        "    if not access(program, os.X_OK):", "    if False:",
+        'test_a_user_run_kit_is_told_what_it_cannot_use'),
+    'an installer finds a root-only file': (
+        "        if st.st_uid == root_uid and not st.st_mode & bits:", "        if False:",
+        'test_an_installer_finds_a_root_only_secret_or_program'),
     'the event is checked': (
         "    if not EVENT_RE.match(event or ''):", "    if False:",
         'test_the_environment_is_plain_and_names_the_kit_event_and_host'),
