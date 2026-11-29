@@ -219,7 +219,10 @@ describe("OrchestratorEffortNotice.check", () => {
         } as unknown as OrchestrationV2DomainEvent),
       ).toBe("ignored");
       // An orchestrator pointer whose thread is archived holds no role now.
-      world.state.shells.set(ORCH, shell(ORCH, { archivedAt: DateTime.makeUnsafe("2026-11-29T12:00:00.000Z") }));
+      world.state.shells.set(
+        ORCH,
+        shell(ORCH, { archivedAt: DateTime.makeUnsafe("2026-11-29T12:00:00.000Z") }),
+      );
       expect(yield* world.start(notice, ORCH, NO_EFFORT)).toBe("notOrchestrator");
       expect(world.notices()).toEqual([]);
     }),
