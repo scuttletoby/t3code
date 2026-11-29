@@ -11,6 +11,7 @@ import {
   ciRunnersText,
   type FleetMachine,
   fleetTotal,
+  hostKitText,
   machineAnswerOf,
   machineCapacity,
   memoryTotalText,
@@ -59,6 +60,82 @@ describe("machineCapacity", () => {
       expect(part).toMatchObject({ state: "unknown", reason });
       expect(part.used).toBeUndefined();
     }
+  });
+});
+
+describe("the host kit line (dynamic slots D8)", () => {
+  const PATH = "/usr/local/libexec/heavy/current/bin/heavy";
+  const MIN = 60_000;
+  it.each([
+    ["no kit looked for (not Linux): no line", { kit: "absent", path: null }, null],
+    [
+      "not installed",
+      { kit: "absent", path: PATH },
+      "Host kit: not installed; the slot gate's own rule decides.",
+    ],
+    [
+      "a path others may change: never run, with why",
+      { kit: "unsafe", path: PATH, problem: "/usr/local may be changed by others" },
+      "Host kit: never run, /usr/local may be changed by others; the slot gate's own rule decides.",
+    ],
+    [
+      "installed, but agent slots are not in enforce mode",
+      { kit: "present", path: PATH, asks: false },
+      "Host kit: installed, not asked (agent slots are not in enforce mode).",
+    ],
+    [
+      "asked, but no start asked it yet",
+      { kit: "present", path: PATH, asks: true },
+      "Host kit: asked before each start the slot gate allows. Not asked yet.",
+    ],
+    [
+      "its last answer free, aged by the server's clock",
+      {
+        kit: "present",
+        path: PATH,
+        asks: true,
+        last: { at: 0, kind: "agent-light", answer: "free" },
+      },
+      "Host kit: asked before each start the slot gate allows. Last answer: free 3 min ago (agent-light).",
+    ],
+    [
+      "busy, with the kit's reason",
+      {
+        kit: "present",
+        path: PATH,
+        asks: true,
+        last: { at: 0, kind: "agent-writer", answer: "busy", reason: "agent-writer: budget" },
+      },
+      "Host kit: asked before each start the slot gate allows. Last answer: busy 3 min ago (agent-writer): agent-writer: budget.",
+    ],
+    [
+      "no answer, with why and the back-off",
+      {
+        kit: "present",
+        path: PATH,
+        asks: true,
+        last: { at: 0, kind: "agent-writer", answer: "unavailable", reason: "heavy facts: exit 1" },
+        retryAt: 3 * MIN + 20_000,
+      },
+      "Host kit: asked before each start the slot gate allows. Last answer: no answer 3 min ago (heavy facts: exit 1); the gate's own rule decided. Not asked again for a few seconds.",
+    ],
+  ] as const)("%s", (_name, kit, text) => {
+    expect(hostKitText({ asks: false, last: null, ...kit }, 3 * MIN)).toBe(text);
+  });
+
+  it("a machine's view carries the line; an old server's answer has none", () => {
+    const withKit = answer({ used: 1, total: 4 });
+    const kit = { kit: "absent", path: PATH, asks: false, last: null } as const;
+    const view = machineCapacity(
+      machine("m", {
+        kind: "answered",
+        answer: { ...withKit, capacity: { ...withKit.capacity, hostKit: kit } },
+      }),
+      0,
+    );
+    expect(view.hostKit).toBe("Host kit: not installed; the slot gate's own rule decides.");
+    const old = machineCapacity(machine("m", { kind: "answered", answer: withKit }), 0);
+    expect(old.hostKit).toBeNull();
   });
 });
 
