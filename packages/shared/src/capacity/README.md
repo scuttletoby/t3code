@@ -9,6 +9,10 @@ runner [../capacityVectors.ts](../capacityVectors.ts)) and the host kit's Python
 (`fork-kit/heavy/lib/capacity_rule.py`), which runs the same vectors from this folder (its installer copies the
 three files).
 
+[free-fixtures.json](free-fixtures.json) holds the cases every free/v1 reader (`fork-kit/common/FREE.md`, the answer
+of `heavy facts`) must judge the same way: the kit's `fork-kit/common/free_contract.py` and the server's
+`apps/server/src/slots/freeAnswer.ts` both run them. Tests only: no installer copies it.
+
 ## The rule
 
 ```
