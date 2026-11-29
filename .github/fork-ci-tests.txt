@@ -96,6 +96,7 @@ fork-ci/actions/doc-check/doc_check.test.py unittest
 fork-ci/actions/docs-scope/docs-scope.test.py ~12s unittest
 fork-ci/actions/fleet-route/fleet_route.test.py unittest
 fork-ci/actions/fleet-watch/fleet_watch.test.py unittest
+fork-ci/actions/frame-time/frame_time.test.py unittest
 fork-ci/actions/git-clean/git_clean.test.py ~8s unittest
 fork-ci/actions/gradle-cache/gradle_cache.test.py unittest
 fork-ci/actions/handoff-put/handoff.test.py ~16s unittest
