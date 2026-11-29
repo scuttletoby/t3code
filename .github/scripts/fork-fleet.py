@@ -1222,9 +1222,12 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
             once(state, (j['id'], 'memory'), f'{tag}: waits for {memory[key]} MB on pool {pool["name"]}')
             continue
         try:
+            # The work folder sits in the job's home (the launcher's $dir/home), as on GitHub-hosted runners
+            # (/home/runner/work): actions/cache keeps a ~ path relative to the workspace, so an entry saved there
+            # comes back into this job's home, not one folder above it.
             got = gh.call('actions/runners/generate-jitconfig', 'POST',
                           {'name': name, 'runner_group_id': RUNNER_GROUP, 'labels': list(j['labels']),
-                           'work_folder': '_work'})
+                           'work_folder': 'home/_work'})
         except urllib.error.HTTPError as e:
             if e.code != 409:
                 raise

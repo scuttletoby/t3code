@@ -859,13 +859,18 @@ already have:
 
 - `git`, `curl`, `unzip`, `python3` (3.8 or later, at `/usr/bin/python3`),
   `pkg-config` and a C/C++ toolchain;
+- `node` on the `PATH` (any current LTS, such as the distribution's `nodejs`):
+  some steps run a Node.js script before the setup action, as Test's shard
+  picker does (GitHub-hosted runners have it built in);
 - `libsecret-1-dev` (Build and Test check `pkg-config --exists libsecret-1`);
 - `xvfb` (Build checks for `xvfb-run`);
 - Chromium's system libraries for the browser tests
   (`npx playwright install-deps chromium`, once, as an admin).
 
 Bun, Node and Rust are installed per job by the setup actions, into the job's
-own home, which goes with its copy. Leave a few tens of GB of disk for
+own home, which goes with its copy. The Vite+ cache entry is for GitHub-hosted
+runners only (it links into `/home/runner`), so a fleet job installs Vite+
+from npm. Leave a few tens of GB of disk for
 `/var/lib/fork-fleet/runners`.
 
 #### Seeds (warm caches for a desk pool)

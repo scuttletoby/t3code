@@ -982,7 +982,7 @@ class Dispatch(unittest.TestCase):
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
         self.dispatch()
         self.assertEqual(self.jits(), [{'name': self.name(11), 'runner_group_id': 1, 'labels': job_labels(WAITING, 'lint'),
-                                        'work_folder': '_work'}])
+                                        'work_folder': 'home/_work'}])
         jit = f'SklUc2VjcmV0{self.gh.runners[0]["id"]}=='
         self.assertEqual(self.fake[WAITING].started,
                          [(self.name(11), f'ACTIONS_RUNNER_INPUT_JITCONFIG={jit}\nFORK_FLEET_RUN=5\nFORK_FLEET_ATTEMPT=1\n')])
