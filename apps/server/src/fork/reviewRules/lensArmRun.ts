@@ -1,7 +1,8 @@
 /**
  * Fork: one `lens_arm` call (review rules T5 part 2): plan, post T3's override once, read back, plan again, arm only
  * from that second plan, and only where a required head check binds T3's login. A plan that refuses a head, or a post
- * T3 cannot confirm, hides T3's own override for it; a failed hide is `failed`, retried by the next refusal.
+ * T3 cannot confirm, hides T3's own override for it; a failed hide is `failed`, retried by the next refusal. Once
+ * armed, the head check's red runs on that head are re-run (T5 part 3, lensArmRerun.ts).
  */
 import {
   isDelegatedAppThread,
@@ -13,6 +14,12 @@ import * as Effect from "effect/Effect";
 
 import { planLensArm, type LensArmCode, type LensArmPlan, type MergeMethod } from "./lensArm.ts";
 import type { LensArmRecordError, PostedOverrides } from "./lensArmOverrides.ts";
+import {
+  headChecksSentence,
+  rerunRedHeadChecks,
+  type HeadCheckWorld,
+  type HeadChecksDone,
+} from "./lensArmRerun.ts";
 import { sameLogin } from "./lensStart.ts";
 import {
   LensReadError,
@@ -36,7 +43,7 @@ export interface PostedComment {
   readonly url: string | null;
 }
 
-export interface LensArmWorld {
+export interface LensArmWorld extends HeadCheckWorld {
   readonly rules: EffectiveReviewRules;
   /** owner/name of the calling thread's project; null: it has none. */
   readonly repo: string | null;
@@ -114,6 +121,8 @@ export interface LensArmResult {
   readonly mergeMethod: MergeMethod | null;
   readonly round: number | null;
   readonly notes: ReadonlyArray<string>;
+  /** Armed: the head check's red runs on the head that T3 re-ran, and what it left; null: not armed. */
+  readonly headChecks: HeadChecksDone | null;
   readonly next: string;
 }
 
@@ -439,6 +448,7 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
     mergeMethod: null,
     round: null,
     notes: [],
+    headChecks: null,
     ...rest,
   });
 
@@ -711,16 +721,25 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
           "Call lens_arm again once that is fixed: an override already posted is not posted twice.",
       });
     }
+    // A head check that read the posts before the override or the last lens stays red until it runs again.
+    const headChecks = yield* rerunRedHeadChecks(world, {
+      pr: request.pr,
+      head: plan.head,
+      check: config.headCheck,
+    });
     return result("armed", {
       head: plan.head,
       override,
       mergeMethod: plan.mergeMethod,
       round: plan.round,
       notes: plan.notes,
+      headChecks,
       next:
         `Auto-merge (${plan.mergeMethod}) is on for #${request.pr}, armed at ${short(plan.head)}: GitHub merges ` +
         `it when the required checks pass. A later push leaves auto-merge on; the required ${config.headCheck} ` +
-        "holds that head until its lenses read it. Wait on the pull request, not on this call.",
+        "holds that head until its lenses read it." +
+        headChecksSentence(headChecks, config.headCheck) +
+        " Wait on the pull request, not on this call.",
     });
   }).pipe(
     Effect.catchTags({

@@ -490,9 +490,20 @@ refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot
 (`poster`): its override would count as a person's decision or not at all. Only a top-level thread
 in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
 linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
-caller's `required-lenses` input. It posts one at a time with lens_report. Not yet: waiting for
-the head's checks, and re-running a head check that went red before the override was posted (T5
-part 3).
+caller's `required-lenses` input. It posts one at a time with lens_report.
+
+Once armed, lens_arm re-runs the config's `head_check` where it is red on that head: a run that
+read the posts before T3's override or the last lens stays red until it runs again, and a comment
+does not run a head check that is a job of the project's own CI. It reads every run of that check
+on the head (`GET commits/<head>/check-runs`), and takes the newest of each workflow run, so a head
+that two workflows check gets both re-run, never only the newest. A run still reading the posts is
+waited for (six more reads, 10 s apart) and re-run if it ends red; one still running after that is
+named in the answer ("call lens_arm again"). Each red one that is a GitHub Actions job is re-run
+(`POST actions/jobs/<id>/rerun`), only after the pull request is read again and its head is still
+the armed one. A red run another App made (the gate App) is named and left: the gate judges the
+head again on a comment, review or dispatch. A run queued again by an earlier call is not re-run
+twice, and nothing here changes the armed answer: a read or re-run that fails is a note in it. Not
+yet: waiting for the other checks (GitHub's auto-merge waits for them).
 
 ### Slot filler route (`/api/fork/delegate`)
 

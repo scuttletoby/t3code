@@ -39,6 +39,7 @@ import {
   type LensArmRequest,
   type LensArmWorld,
 } from "./lensArmRun.ts";
+import { parseHeadCheckRuns } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -153,6 +154,8 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
     );
 
 const GH_TIMEOUT = Duration.seconds(60);
+/** lens_arm: between two reads of a head check run that still reads the posts (lensArmRerun.ts). */
+const READING_PAUSE = Duration.seconds(10);
 const MAX_PAGES = 20;
 const POST_FIELDS =
   "id body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
@@ -847,6 +850,37 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
               reason: out.stderr.trim().slice(0, 300) || `gh exited ${out.code}`,
             } as const);
       }),
+      headCheckRuns: Effect.fn("LensStartServer.headCheckRuns")(function* (
+        sha: string,
+        name: string,
+      ) {
+        const answer = yield* ghJson(world.cwd, [
+          "api",
+          `repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&filter=all&per_page=100`,
+        ]);
+        const runs = parseHeadCheckRuns(answer, name);
+        if (runs === null) {
+          return yield* new LensReadError({
+            message: `GitHub's list of the ${name} runs on ${sha.slice(0, 7)} was not one whole page`,
+          });
+        }
+        return runs;
+      }),
+      rerunJob: Effect.fn("LensStartServer.rerunJob")(function* (job: number) {
+        const out = yield* gh(world.cwd, [
+          "api",
+          "--method",
+          "POST",
+          `repos/${repo}/actions/jobs/${job}/rerun`,
+        ]);
+        return out.code === 0
+          ? ({ type: "rerun" } as const)
+          : ({
+              type: "refused",
+              reason: out.stderr.trim().slice(0, 300) || `gh exited ${out.code}`,
+            } as const);
+      }),
+      pause: Effect.sleep(READING_PAUSE),
     };
     return yield* reportLock.withPermits(1)(
       runLensArm(armWorld, {

@@ -592,9 +592,21 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       const posts: Array<ReadonlyArray<string>> = [];
       const merges: Array<ReadonlyArray<string>> = [];
       const asked: Array<ReadonlyArray<string>> = [];
+      /** The head check's runs GitHub lists on the head, and the jobs T3 re-ran. */
+      const checkRuns: Array<Record<string, unknown>> = [];
+      const reruns: Array<ReadonlyArray<string>> = [];
       const script: Script = (_, args, stdin) => {
         asked.push(args);
         if (args[0] === "api" && args[1] === "user") return { stdout: `${POSTER}\n` };
+        if (args[1]?.includes("/check-runs?")) {
+          return {
+            stdout: JSON.stringify({ total_count: checkRuns.length, check_runs: checkRuns }),
+          };
+        }
+        if (args.includes("POST") && args.some((arg) => arg.includes("/actions/jobs/"))) {
+          reruns.push(args);
+          return { stdout: "" };
+        }
         if (args[1]?.startsWith("repos/owner/repo/rules/branches/")) {
           return {
             stdout: JSON.stringify([
@@ -660,7 +672,7 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         );
         return { stdout: JSON.stringify(answer) };
       };
-      return { comments, posts, merges, asked, script };
+      return { comments, posts, merges, asked, checkRuns, reruns, script };
     };
     /** The orchestrator's own thread: a top-level one no other agent drives. */
     const orchestrator = () =>
@@ -709,6 +721,51 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         ]);
         assert.deepStrictEqual(gh.merges[0], [...MERGE, "--match-head-commit", HEAD]);
       }),
+    );
+
+    it.effect(
+      "after the override: each workflow's red head_check run on the head is re-run with gh (T5 part 3)",
+      () =>
+        Effect.gen(function* () {
+          const gh = github(OLD);
+          const job = (id: number, workflowRun: number, conclusion: string) => ({
+            id,
+            name: "head_check",
+            status: "completed",
+            conclusion,
+            app: { slug: "github-actions" },
+            check_suite: { id: workflowRun },
+            details_url: `https://github.com/owner/repo/actions/runs/${workflowRun}/job/${id}`,
+          });
+          gh.checkRuns.push(job(501, 1, "failure"), job(601, 2, "failure"), job(701, 3, "success"));
+          const built = yield* make(gh.script, orchestrator()).server;
+          const result = yield* built.arm({
+            threadId: THREAD,
+            projectId: PROJECT,
+            pr: 7,
+            why: "typo fix",
+          });
+          assert.strictEqual(result.state, "armed", result.next);
+          // It asked for every run of the config's head check on the armed head, one page.
+          assert.isTrue(
+            gh.asked.some(
+              (args) =>
+                args[1] ===
+                `repos/owner/repo/commits/${HEAD}/check-runs?check_name=head_check&filter=all&per_page=100`,
+            ),
+          );
+          assert.deepStrictEqual(gh.reruns, [
+            ["api", "--method", "POST", "repos/owner/repo/actions/jobs/501/rerun"],
+            ["api", "--method", "POST", "repos/owner/repo/actions/jobs/601/rerun"],
+          ]);
+          // The re-runs happen only after the merge is armed, and only the override is posted as a comment.
+          const order = gh.asked.map((args) => (args[1] === "merge" ? "merge" : (args[3] ?? "")));
+          assert.isBelow(
+            order.indexOf("merge"),
+            order.indexOf("repos/owner/repo/actions/jobs/501/rerun"),
+          );
+          assert.strictEqual(gh.posts.length, 1);
+        }),
     );
 
     it.effect(
