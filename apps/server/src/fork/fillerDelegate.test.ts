@@ -5,6 +5,7 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpFailure,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -15,6 +16,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
+import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -22,7 +25,9 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 
@@ -266,6 +271,8 @@ interface Store {
   tasks?: Map<string, string>;
   /** Command ids whose receipt is "rejected". */
   rejected?: Set<string>;
+  /** The links T3 lists, by status; undefined: the listing fails. */
+  links?: ReadonlyArray<{ environmentId: string; label: string; status: string }> | undefined;
 }
 
 const liveChild = {
@@ -312,6 +319,19 @@ const layerStore = (store: Store) =>
           return {} as never;
         }),
     }),
+    Layer.mock(PeerLinks.PeerLinks)({
+      list: Effect.suspend(() =>
+        store.links === undefined
+          ? Effect.fail("links down" as never)
+          : Effect.succeed(
+              store.links.map((link) => ({
+                ...link,
+                urls: ["https://secret.invalid"],
+                expiresAt: null,
+              })) as never,
+            ),
+      ),
+    }),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId: string) =>
         Effect.succeed(
@@ -333,10 +353,19 @@ const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
     Effect.sync(() => {
       store.calls.push(request.arguments);
       if (store.shell?.activeRunId == null) {
+        // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
         return {
           isError: true,
-          content: [{ type: "text", text: "no run" }],
-          structuredContent: { code: "parent_not_active", message: "no run" },
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                _tag: "OrchestratorMcpFailure",
+                code: "parent_not_active",
+                message: "no run",
+              }),
+            },
+          ],
         } as never;
       }
       const requestId = String(request.arguments.clientRequestId);
@@ -386,6 +415,10 @@ const serve = (store: Store) =>
             ),
           )
           .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
+      links: (headers: Record<string, string>) =>
+        client
+          .execute(HttpClientRequest.get(FillerDelegate.FILLER_LINKS_PATH, { headers }))
+          .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
       get: (headers: Record<string, string>, query = `?parentThreadId=${parentId}`) =>
         client
           .execute(HttpClientRequest.get(`${path0}${query}`, { headers }))
@@ -410,6 +443,93 @@ const provided = <A, E>(
   );
 
 const operate = { authorization: "Bearer operate" };
+
+// One source: the answer as the MCP server really writes it. delegate_task's refusals are "return"-mode failures,
+// which carry no structuredContent; reading only that made every refusal orchestration_error, so an idle parent
+// was never woken and the filler logged a remote parent_not_active as "no clear answer".
+describe("a delegate_task answer, as the MCP server writes it", () => {
+  const Probe = Tool.make("delegate_task", {
+    parameters: Schema.Struct({ code: Schema.String }),
+    success: Schema.Struct({ taskId: Schema.String, childThreadId: Schema.Null }),
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+  });
+  const ProbeToolkit = Toolkit.make(Probe);
+  // oxlint-disable-next-line t3code/no-raw-mcp-registration -- a probe of the encoding only, never served on /mcp.
+  const layer = McpServer.toolkit(ProbeToolkit).pipe(
+    Layer.provide(
+      ProbeToolkit.toLayer({
+        delegate_task: ({ code }) =>
+          code === "none"
+            ? Effect.succeed({ taskId: "task:1", childThreadId: null })
+            : Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: code as OrchestratorMcpFailure["code"],
+                  message: `refused: ${code}`,
+                }),
+              ),
+      }),
+    ),
+    Layer.provideMerge(McpServer.McpServer.layer),
+  );
+  const client = McpSchema.McpServerClient.of({
+    clientId: 1,
+    clientCapabilities: {},
+    clientInfo: { name: "filler-test", version: "1" },
+    protocolVersion: "2025-06-18",
+    initializePayload: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "filler-test", version: "1" },
+    },
+    getClient: Effect.die("unused"),
+  });
+  const answer = (code: string) =>
+    McpServer.McpServer.pipe(
+      Effect.flatMap((server) => server.callTool({ name: "delegate_task", arguments: { code } })),
+      Effect.map(FillerDelegate.startAnswerOf),
+      Effect.provideService(McpSchema.McpServerClient, client),
+      Effect.provide(layer),
+    );
+
+  it("is the real delegate_task's failure mode", () => {
+    expect(OrchestratorToolkit.tools.delegate_task.failureMode).toBe("return");
+    expect(OrchestratorToolkit.tools.delegate_task.failureSchema).toBe(OrchestratorMcpFailure);
+  });
+
+  it.effect.each(["parent_not_active", "slots_full", "capability_denied"])(
+    "a %s refusal keeps its code",
+    (code) =>
+      Effect.gen(function* () {
+        expect(yield* answer(code)).toEqual({
+          type: "refused",
+          code,
+          message: `refused: ${code}`,
+        });
+      }),
+  );
+
+  it.effect("a start gives its task", () =>
+    Effect.gen(function* () {
+      expect(yield* answer("none")).toEqual({
+        type: "started",
+        taskId: "task:1",
+        childThreadId: null,
+      });
+    }),
+  );
+
+  it("text that is no failure stays orchestration_error, with the text", () => {
+    expect(
+      FillerDelegate.startAnswerOf(
+        new McpSchema.CallToolResult({
+          isError: true,
+          content: [{ type: "text", text: "the box did not answer" }],
+        }),
+      ),
+    ).toEqual({ type: "refused", code: "orchestration_error", message: "the box did not answer" });
+  });
+});
 
 describe("the slot filler routes in the server's router", () => {
   // Live: the wait for the woken parent's run is a real 2 s pause.
@@ -558,6 +678,30 @@ describe("the slot filler routes in the server's router", () => {
         expect((yield* server.get({})).status).toBe(401);
         store.shell = null;
         expect((yield* server.get({ authorization: "Bearer reader" })).status).toBe(404);
+      }),
+    ),
+  );
+
+  it.effect("lists each link's status for a read session, never its addresses", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          links: [
+            { environmentId: "env-rift", label: "rift WSL", status: "unreachable" },
+            { environmentId: "env-mac", label: "Mac", status: "reachable" },
+          ],
+        };
+        const server = yield* serve(store);
+        const listed = yield* server.links({ authorization: "Bearer reader" });
+        expect(listed.status).toBe(200);
+        expect(JSON.parse(listed.text)).toEqual({ links: store.links });
+        expect(listed.text).not.toContain("secret.invalid");
+        expect((yield* server.links({})).status).toBe(401);
+        store.links = undefined;
+        expect((yield* server.links({ authorization: "Bearer reader" })).status).toBe(503);
       }),
     ),
   );
