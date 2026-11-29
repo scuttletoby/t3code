@@ -40,10 +40,11 @@ function scratch() {
   const bin = NodePath.join(dir, "bin");
   const hooks = NodePath.join(dir, "hooks");
   const log = NodePath.join(dir, "vp.log");
-  // Nothing from an outer git (a hook's GIT_DIR or GIT_INDEX_FILE) reaches the scratch repository.
+  // Nothing from an outer git (a hook's GIT_DIR or GIT_INDEX_FILE) reaches the scratch repository, but CI's
+  // GIT_TEMPLATE_DIR (no auto maintenance: .github/scripts/fork-ci-git-template) does.
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env))
-    if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
+    if (v !== undefined && (!k.startsWith("GIT_") || k === "GIT_TEMPLATE_DIR")) env[k] = v;
   Object.assign(env, {
     PATH: `${bin}${NodePath.delimiter}${env.PATH ?? ""}`,
     REAL_VP,
