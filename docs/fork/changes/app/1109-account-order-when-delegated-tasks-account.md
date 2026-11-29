@@ -1,5 +1,5 @@
-- Change: Account order: when a delegated task's account is spent, it moves to the next account in the person's order (or the project's own) that has room.
+- Change: Account order: when a delegated task's account is spent, it moves to the next account in the person's order (or the project's own) that has room. With the pacing gate on, it moves a task only within that order too; an order that names none of the task's provider's accounts counts as no order for it, and a project's `[]` still keeps its tasks. A project order that is not a list (a typo) reads as `[]`, with a warning in the log, so with the gate on that project's tasks are held or lowered, not moved. An agent that named its instance hears only of accounts in the order with room.
 - Why: Delegated work leaves a spent account without the agent picking one.
 - Setting: `server.accountOrder`, `projectOverride.accountOrder`
 - Default: off (empty order)
-- PR: [#1109](https://github.com/scuttletoby/t3code/pull/1109), [#1231](https://github.com/scuttletoby/t3code/pull/1231)
+- PR: [#1109](https://github.com/scuttletoby/t3code/pull/1109), [#1231](https://github.com/scuttletoby/t3code/pull/1231), [#1257](https://github.com/scuttletoby/t3code/pull/1257)
