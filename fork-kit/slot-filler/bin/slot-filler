@@ -64,6 +64,33 @@ DEFINITE = frozenset((
 # capability_denied, invalid_request, ...) is about the item itself and does not clear, and a usage refusal holds
 # only that account: neither keeps a slot. An unclear answer (not in DEFINITE) keeps one: it may clear.
 CLEARS = frozenset(('parent_not_active', 'provider_unavailable', 'thread_not_sendable', 'request_rejected'))
+
+# What a refusal means, said in the log so it is not misread: an idle parent is no fault of the machine.
+UNREACHABLE_RE = re.compile(r'did not answer|stopped answering')
+
+
+def unwrap_refusal(code, msg):
+    """An older server wrapped the tool's own refusal ({"code": ..., "message": ...} as JSON text) in
+    orchestration_error, so a definite parent_not_active read as unclear. The inner code is the real answer."""
+    if code == 'orchestration_error' and isinstance(msg, str):
+        try:
+            inner = json.loads(msg)
+        except ValueError:
+            return code, msg
+        if isinstance(inner, dict) and isinstance(inner.get('code'), str) and inner['code']:
+            return inner['code'], str(inner.get('message') or msg)
+    return code, msg
+
+
+def refusal_case(code, msg):
+    """'parent idle' | 'machine unreachable' | '' (another refusal): the case a start failed with."""
+    if code == 'parent_not_active':
+        return 'parent idle (the orchestrator thread had no run to start it under; the machine was not asked)'
+    if UNREACHABLE_RE.search(msg or ''):
+        return 'machine unreachable'
+    return ''
+
+
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
                       'Read {rules} fully and follow it. It is your whole brief.\n')
 
@@ -220,6 +247,14 @@ class Api:
     def start(self, body):
         return self._call('POST', '/api/fork/delegate', body)[1]
 
+    def links(self):
+        """{environmentId: 'reachable' | 'unreachable' | 'expired'}, as T3 lists its links (t3_environment_links)."""
+        status, data = self._call('GET', '/api/fork/delegate/links')
+        if status != 200 or not isinstance(data.get('links'), list):
+            raise ApiError(f'GET /api/fork/delegate/links: {data.get("code", status)}')
+        return {l['environmentId']: l.get('status') for l in data['links']
+                if isinstance(l, dict) and isinstance(l.get('environmentId'), str)}
+
     def notify(self, parent, request_id, text):
         """One message to the parent thread (queued after its turn): {'state': 'sent'} or a refusal."""
         return self._call('POST', '/api/fork/delegate/notify',
@@ -276,6 +311,8 @@ class Filler:
         self.notes_seen = set()
         self.notes_changed = False
         self.pr_cache = {}
+        self.offline = {}       # machine -> why it is skipped this run (see read_offline)
+        self.offline_path = os.path.join(self.state, 'offline.json')
 
     # --- log -------------------------------------------------------------------------------------------------
     def log(self, line):
@@ -479,6 +516,48 @@ class Filler:
         """Whether T3 can give a child its own worktree there: off by default on a linked machine."""
         m = self.cfg['machines'][name]
         return bool(m.get('worktreeIsolation', not m.get('environmentId')))
+
+    def read_offline(self, pinned):
+        """The machines this run skips, {name: why}: parked by hand ("offline": true), gone from the config while
+        a start still names it, or a linked machine T3 already lists as unreachable or expired. Nothing is asked
+        there: its in-flight starts stay put (asked again there, never elsewhere) until it is back. One log line
+        when a machine goes offline and one when it comes back (offline.json), not one per run."""
+        machines = self.cfg['machines']
+        off = {}
+        for name, m in machines.items():
+            if m.get('offline') is True:
+                off[name] = 'parked by hand ("offline": true in the config)'
+        for name in set(pinned.values()):
+            if name not in machines:
+                off[name] = 'not in the config (an in-flight start still names it)'
+        envs = {name: m['environmentId'] for name, m in machines.items()
+                if m.get('environmentId') and name not in off}
+        if envs:
+            try:
+                links = self.w.api.links()
+            except ApiError as e:
+                links = None     # an older T3 without the route: every machine is asked, as before
+                self.note('links', f'link status unknown ({e}); linked machines are asked as before')
+            if links is not None:
+                for name, env in envs.items():
+                    if links.get(env) in ('unreachable', 'expired'):
+                        off[name] = f'unreachable (T3 lists the link to {env} as {links[env]})'
+        try:
+            before = read_json(self.offline_path)
+        except (OSError, ValueError):
+            before = {}
+        before = before if isinstance(before, dict) else {}
+        for name in sorted(off):
+            if name not in before:
+                self.log(f'{name} offline: {off[name]}; nothing is asked there and nothing of it starts elsewhere '
+                         'until it is back')
+        for name in sorted(before):
+            if name not in off:
+                self.log(f'{name} back online: asking there again (in-flight starts first, by their request id)')
+        if off != before:
+            write_json(self.offline_path, off)
+        self.offline = off
+        return off
 
     def machine_of_env(self, env):
         for name, m in self.cfg['machines'].items():
@@ -773,8 +852,9 @@ class Filler:
             return 'started'
         if ans.get('state') != 'refused':
             raise ApiError(f'start of {it["id"]}: answer without a task id or refusal')
-        code = ans.get('code') or 'refused'
-        msg = str(ans.get('message'))[:200]
+        code, msg = unwrap_refusal(ans.get('code') or 'refused', ans.get('message'))
+        case = refusal_case(code, str(msg))
+        msg = (f'{case}: ' if case else '') + str(msg)[:200]
         if look_only:
             if code == 'request_rejected':
                 os.remove(mk)
@@ -877,6 +957,8 @@ class Filler:
                 self.log(f'dropped the intent for {iid}: its {"backlog" if intent.get("from") else "queue"} file is '
                          'gone (if it had started, T3 shows it)')
                 continue
+            if machine in self.offline:
+                continue        # kept for when it is back: the read_offline line says why
             if (intent.get('parentThreadId') or self.cfg['parentThreadId']) == self.cfg['parentThreadId']:
                 why = self.waiting_on(iid, machine)
                 if why:
@@ -998,8 +1080,9 @@ class Filler:
         first such machine)], so the queue pass can keep that slot from the backlog."""
         items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
         backing = []
+        machines = set(self.cfg['machines'])
         for it, _, key, src, keep in items:
-            if len(full) == len(self.cfg['machines']):
+            if machines <= full | set(self.offline):
                 break
             if it['id'] in pinned:
                 self.note(key, f'waiting {it["id"]}: its start on {pinned[it["id"]]} has no clear answer yet; asked '
@@ -1013,10 +1096,14 @@ class Filler:
                 continue
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
-                if not (it.get('isolation') == 'worktree' and not self.worktree_ok(name)):
+                if name not in self.offline and not (
+                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)):
                     wanted.setdefault(name, set()).add(it['kind'])
             reasons, backed = [], None
             for name in allowed:
+                if name in self.offline:      # an item names only machines from the config (read_item)
+                    reasons.append(f'{name} offline')
+                    continue
                 if name in full:
                     reasons.append(f'{name} full')
                     continue
@@ -1127,6 +1214,8 @@ class Filler:
         now = self.w.now()
         idle = {}
         for name in self.cfg['machines']:
+            if name in self.offline:
+                continue                                    # offline: its slots are not free, nothing can start
             free_a, max_a, free_w, max_w = self.free(name, counts)
             if free_a == 0:
                 continue
@@ -1179,6 +1268,7 @@ class Filler:
 
     def run(self):
         children = self.children()     # a settled parent stops the run before anything is asked
+        self.read_offline(self.pinned())
         if self.recover():
             children = self.children()
         self.render_lenses()
@@ -1239,7 +1329,17 @@ def status(cfg, world=None, out=None):
         children = f.w.api.children(cfg['parentThreadId'])
         settled = children.get('parentSettled') is True
         counts = f.count(children.get('children') or [])
+        try:
+            offline = read_json(f.offline_path)
+        except (OSError, ValueError):
+            offline = {}
+        offline = offline if isinstance(offline, dict) else {}
+        for name in sorted(set(offline) - set(cfg['machines'])):
+            print(f'{name}: offline (last run): {offline[name]}', file=out)
         for name in cfg['machines']:
+            if name in offline:
+                print(f'{name}: offline (last run): {offline[name]}; no free slots counted', file=out)
+                continue
             free_a, max_a, free_w, max_w = f.free(name, counts)
             c = counts.get(name, {'agents': 0, 'writers': 0})
             print(f'{name}: {c["agents"]}/{max_a} agents, {c["writers"]}/{max_w} writers live (T3); '
