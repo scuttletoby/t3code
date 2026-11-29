@@ -2120,26 +2120,50 @@ class T3Capacity(Case):
             self.assertIsNone(hf.caller_id())
 
     def test_t3_capacity_keeps_its_caller_s_place_in_line(self):
+        # #848: every call runs on a fixed hold clock (HEAVY_HOLD_NOW_MS). On the real clock, slow CLI calls on a busy
+        # machine (~9 s each) ran the 20 s hold out by themselves, and a wall clock that stepped back (seen: 7.5 s
+        # under load) made the free reading look older than the dip. The fixed clock is in 2001, before any real
+        # reading, so a reading's time (min(read_ms, now)) is always the fixed now. Each call reads afresh (no cache):
+        # a cache from a clock that stepped back is in the future, and carries no pressure (elevated)
+        t = 1_000_000_000_000
+
+        def cap(at, who, *argv):
+            return self.cli([T3CAP, *argv, '1536'], HEAVY_HOLD_CALLER=who, HEAVY_HOLD_NOW_MS=str(t + at))
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 2048))      # busy for 1536 MB
-        self.assertEqual(self.cli([T3CAP, '1536'], HEAVY_HOLD_CALLER='agent-a')[0], 1)
+        self.assertEqual(cap(0, 'agent-a')[0], 1)
         hold_file = os.path.join(os.path.dirname(self.m.cache), hf.HOLD_FILE)
         state = read_json(hold_file)
-        self.assertEqual(list(state['waiting'][':1536']), ['agent-a'])
+        self.assertEqual(state['waiting'][':1536'], {'agent-a': [t, t]})
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))     # free again
         os.unlink(self.m.cache)
-        code, out, _ = self.cli([T3CAP, '1536'], HEAVY_HOLD_CALLER='agent-b')
+        code, out, _ = cap(1_000, 'agent-b')
         self.assertEqual(code, 1, out)
         self.assertIn('place 2 of 2 in line', out)
-        state = read_json(hold_file)                              # 25 s waited, the dip 10 s ago
-        state['busy'] = {k: v - 10_000 for k, v in state['busy'].items()}
-        state['waiting'][':1536']['agent-a'][0] -= 25_000
-        with open(hold_file, 'w') as f:
-            json.dump(state, f)
-        code, out, _ = self.cli([T3CAP, '--long', '1536'], HEAVY_HOLD_CALLER='agent-a')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 2048))      # a dip again, 15 s on: c waits too
+        os.unlink(self.m.cache)
+        self.assertEqual(cap(15_000, 'agent-c')[0], 1)
+        self.assertEqual(read_json(hold_file)['busy'], {':1536': t + 15_000})
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))
+        os.unlink(self.m.cache)
+        code, out, _ = cap(25_000, 'agent-a', '--long')                 # 25 s waited, the dip 10 s ago
         self.assertEqual(code, 0, out)
         self.assertIn("note: held, but this caller's turn", out)
-        self.assertEqual(self.cli([T3CAP, '1536'], HEAVY_HOLD_CALLER='agent-b')[0], 1,
-                         'b has not waited 20 s itself, and one turn per 20 s')
+        os.unlink(self.m.cache)
+        code, out, _ = cap(25_000, 'agent-b')
+        self.assertEqual(code, 1, 'b is first in line now and has waited 24 s, but one turn per 20 s')
+        self.assertIn('place 1 of 2 in line, waited 24 s', out)
+
+    def test_the_hold_clock_is_fixed_only_while_testing(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000                       # long ago: on the real clock this NOT OK holds nothing now
+        hf.hold('k:1', 'busy', t, folder)
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': str(t + 1_000)}):
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'busy', 'fixed 1 s after the NOT OK: held')
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '', 'HEAVY_HOLD_NOW_MS': str(t + 1_000)}):
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'free', 'leaked into a real caller: the clock')
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': 'soon'}):
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'free', 'not a number: the clock')
 
     def test_a_broken_hold_file_in_a_folder_that_cannot_be_written_holds_only_its_20_s(self):
         # a hold file that cannot be read fails closed, but when it cannot be written again either it must not hold
@@ -2210,6 +2234,7 @@ class T3Capacity(Case):
         folder = os.path.join(self.tmp, 'hold')
         os.makedirs(folder, mode=0o700)
         read = os.path.join(self.tmp, 'read')
+        t = 1_000_000_000_000                       # one fixed time for both: a wall clock that steps back between them
         slow = f"""
 import importlib.machinery, importlib.util, os, sys, time
 loader = importlib.machinery.SourceFileLoader('hf', {FACTS!r})
@@ -2220,7 +2245,7 @@ def slow_write(*a):
     time.sleep(1.5)
     real(*a)
 hf.write_cache = slow_write
-print(hf.hold('a:1', 'busy', None, {folder!r}))
+print(hf.hold('a:1', 'busy', {t}, {folder!r}))
 """
         p = subprocess.Popen([sys.executable, '-I', '-B', '-c', slow], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.kill)
@@ -2228,7 +2253,13 @@ print(hf.hold('a:1', 'busy', None, {folder!r}))
         while not os.path.exists(read):
             self.assertLess(time.monotonic(), deadline, 'the slow caller never got to its write')
             time.sleep(0.01)
-        self.assertEqual(hf.hold('b:1', 'busy', None, folder)[0], 'busy')
+        # #848: the slow caller holds the lock 1.5 s; the default HOLD_LOCK_SECONDS (2) left 0.5 s for a busy machine
+        # to wake this one, and one that gave up went on without the lock and dropped a:1. 60 s: the wait still ends
+        # when the lock is let go (~1.5 s), and the slow caller can never hold it that long
+        with mock.patch.object(hf, 'HOLD_LOCK_SECONDS', 60):
+            verdict, _, note = hf.hold('b:1', 'busy', t, folder)
+        self.assertEqual(verdict, 'busy')
+        self.assertIsNone(note, 'it waited for the lock')
         self.assertEqual(p.wait(timeout=20), 0)
         with open(os.path.join(folder, hf.HOLD_FILE)) as f:
             self.assertEqual(set(json.load(f)['busy']), {'a:1', 'b:1'}, 'both NOT OKs are kept')
