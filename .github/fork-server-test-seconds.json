@@ -183,7 +183,7 @@
     "src/fork/remoteTaskPrompts.test.ts": 4.1,
     "src/fork/remoteTaskStatus.test.ts": 4.4,
     "src/fork/reviewRules/lensReport.test.ts": 2,
-    "src/fork/reviewRules/lensStart.test.ts": 37.9,
+    "src/fork/reviewRules/lensStart.test.ts": 12,
     "src/fork/reviewRules/lensStartChildren.test.ts": 3.2,
     "src/fork/reviewRules/lensStartRun.test.ts": 1.2,
     "src/fork/reviewRules/lensStartServer.test.ts": 3.6,
