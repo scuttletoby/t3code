@@ -122,6 +122,7 @@
     "agentSlots": {
       "sessionsFile": "~/.local/state/example-orch/slot-sessions.txt",
       "queue": "/srv/example/QUEUE.md",
+      "t3ServerState": "/srv/example/t3-home/userdata/server-runtime.json",
       "readyHeading": "## Ready",
       "maxAlive": 10,
       "processName": "claude",

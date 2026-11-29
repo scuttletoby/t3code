@@ -2,7 +2,7 @@
 """Claude Code hook for orchestrator sessions: "agent slots free + ready queue not empty = don't stop yet".
 Part of fork-kit/agent-guards (README.md there: install, settings entries, the machine file's "agent-guards" section).
 
-UserPromptSubmit: adds one line of context: live agent processes, free slots, the first items of the ready queue.
+UserPromptSubmit: adds one line of context: agents running, free slots, the first items of the ready queue.
 Stop: if slots are free and the ready queue has items, blocks the stop once (not again while stop_hook_active).
 Acts only for the session ids in sessionsFile; every other session exits at once (one file read). Read only: it
 writes nothing, so two at once need no lock.
@@ -10,14 +10,22 @@ writes nothing, so two at once need no lock.
 General (any project, any Claude config dir). Project facts come from the machine file (agentSlots):
   sessionsFile   one session id per line, # comments (default "": the hook does nothing)
   queue          a markdown file; its ready list is the "- " lines under readyHeading (default "## Ready")
-  maxAlive       agent processes at most (default 10); processName the process counted (default "claude")
+  t3ServerState  the T3 home's userdata/server-runtime.json (default ""): the count is then T3's slot gate's own
+                 (server.agentSlots), from agent-slots.json beside it, which the server writes every 20 s
+                 (apps/server/src/fork/agentSlotsCountFile.ts). It counts only for the pid in server-runtime.json
+                 and while under 90 s old; else the hook counts processes and says why
+  maxAlive       agent processes at most (default 10), and the limit when T3 sets none for the machine;
+                 processName the process counted without T3's count (default "claude")
   note           extra text for the context line, e.g. a build-agent limit (default "")
 Never fails a call because of its own error. A broken machine file section: the defaults (so it does nothing) and
 one line on stderr. Tests: fork-kit/agent-guards/tests/agent-slots.test.py
 """
-import json, os, subprocess, sys
+import datetime, json, os, stat, subprocess, sys
 
 NAME = 'agent-slots'
+COUNT_FILE = 'agent-slots.json'     # beside server-runtime.json (agentSlotsCountFile.ts AGENT_SLOTS_COUNT_FILE)
+STALE_SECONDS = 90                  # the server writes it every 20 s
+MAX_BYTES = 65536
 
 
 def _settings():
@@ -26,11 +34,11 @@ def _settings():
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
         from agent_guards import config
         c, problem = config.load('agentSlots')
-        for k in ('sessionsFile', 'queue'):
+        for k in ('sessionsFile', 'queue', 't3ServerState'):
             c[k] = config.expand(c[k])
         return c, problem
     except BaseException as e:   # noqa: BLE001
-        return ({'sessionsFile': '', 'queue': '', 'readyHeading': '## Ready', 'maxAlive': 10, 'processName': 'claude',
+        return ({'sessionsFile': '', 'queue': '', 't3ServerState': '', 'readyHeading': '## Ready', 'maxAlive': 10, 'processName': 'claude',
                  'note': ''}, f'cannot load the kit\'s config code ({type(e).__name__}: {e})')
 
 
@@ -57,17 +65,83 @@ def alive(c):
     return int((r.stdout or '0').strip() or 0)
 
 
+def _read_json(path):
+    """A small plain file's JSON: no link, no waiting on a pipe; raises OSError or ValueError."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('not a plain file')
+        data = os.read(fd, MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_BYTES:
+        raise ValueError('too big')
+    return json.loads(data)
+
+
+def _count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def server_count(c, now=None):
+    """T3's slot gate's count as {'used', 'max'} (max None: no machine limit), or why it is not read (a str)."""
+    runtime = c['t3ServerState']
+    try:
+        pid = _read_json(runtime).get('pid')
+    except FileNotFoundError:
+        return 'T3 is not running (no server-runtime.json)'
+    except (OSError, ValueError, AttributeError):
+        return f'cannot read {runtime}'
+    path = os.path.join(os.path.dirname(runtime), COUNT_FILE)
+    try:
+        data = _read_json(path)
+    except FileNotFoundError:
+        return f'T3 wrote no {COUNT_FILE} (a build without it?)'
+    except (OSError, ValueError):
+        return f'cannot read {path}'
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return f'{COUNT_FILE} is not a version this hook reads'
+    if not _count(pid) or data.get('pid') != pid:
+        return f'{COUNT_FILE} is from another T3 process'
+    try:
+        written = datetime.datetime.fromisoformat(str(data.get('writtenAt')).replace('Z', '+00:00'))
+        age = ((now or datetime.datetime.now(datetime.timezone.utc)) - written).total_seconds()
+    except (TypeError, ValueError):
+        return f'{COUNT_FILE} has no time it was written'
+    if not -30 <= age <= STALE_SECONDS:
+        return f'{COUNT_FILE} is stale ({round(age)} s old)'
+    slots = data.get('slots')
+    if slots is None:
+        return 'T3\'s agent slots are off, or it could not count them'
+    if not isinstance(slots, dict) or not _count(slots.get('used')) \
+            or not (slots.get('max') is None or (_count(slots['max']) and slots['max'] > 0)):
+        return f'{COUNT_FILE} holds no count this hook reads'
+    return {'used': slots['used'], 'max': slots['max']}
+
+
+def counted(c):
+    """(text, running, limit): T3's slot gate's count when t3ServerState names it and it reads, else processes."""
+    mx = int(c['maxAlive'])
+    why = server_count(c) if c['t3ServerState'] else None
+    if isinstance(why, dict):
+        if why['max'] is None:
+            return f'{why["used"]}/{mx} taken in T3\'s slot gate (no machine limit there; maxAlive here)', why['used'], mx
+        return f'{why["used"]}/{why["max"]} taken in T3\'s slot gate', why['used'], why['max']
+    n = alive(c)
+    text = f'{n}/{mx} {c["processName"]} processes alive'
+    return (text + (f' (T3\'s slot count not read: {why})' if why else '')), n, mx
+
+
 def decide(data, c):
     sessions = {l.strip() for l in lines(c['sessionsFile']) if l.strip() and not l.startswith('#')}
     if not c['sessionsFile'] or data.get('session_id') not in sessions:
         return None
     event = data.get('hook_event_name', '')
-    n = alive(c)
-    mx = int(c['maxAlive'])
+    text, n, mx = counted(c)
     free = max(0, mx - n)
     ready = ready_items(c)
     head = '; '.join(ready[:3])
-    msg = (f'Agent slots: {n}/{mx} {c["processName"]} processes alive, {free} free'
+    msg = (f'Agent slots: {text}, {free} free'
            + (f' ({c["note"]})' if c['note'] else '') + '. '
            f'Ready queue ({c["queue"]}): {len(ready)} item(s){": " + head if head else ""}.')
     if event == 'UserPromptSubmit':
