@@ -135,12 +135,15 @@ RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc')   # rule
 HEAVY_COMMANDS = [
     {'words': ['knip'], 'scopedBy': ['--workspace', '-W'], 'why': 'a whole-repo knip run'},
     {'words': ['vp', 'run', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['pnpm', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['pnpm', 'run', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
+    {'words': ['npm', 'run', 'knip*'], 'scopedBy': [], 'why': 'a whole-repo knip run'},
     {'words': ['vp', 'test'], 'scopedBy': [], 'why': 'the whole test suite'},
     {'words': ['vp', 'test', 'run'], 'scopedBy': [], 'why': 'the whole test suite'},
-    {'words': ['vp', 'run', '-r', 'test'], 'scopedBy': [], 'why': 'the whole test suite'},
-    {'words': ['vp', 'run', '--recursive', 'test'], 'scopedBy': [], 'why': 'the whole test suite'},
-    {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': [], 'why': 'a whole-repo typecheck'},
-    {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': [], 'why': 'a whole-repo typecheck'},
+    {'words': ['vp', 'run', '-r', 'test'], 'scopedBy': ['--filter'], 'why': 'the whole test suite'},
+    {'words': ['vp', 'run', '--recursive', 'test'], 'scopedBy': ['--filter'], 'why': 'the whole test suite'},
+    {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
+    {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'},
 ]
 
