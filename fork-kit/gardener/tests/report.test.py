@@ -25,6 +25,40 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.gh.calls, ['search', 'search', 'create'])        # by title, then by marker
         self.assertEqual(self.gh.issues[1]['title'], 'Gardener report: example')
 
+    def test_a_new_issue_gets_the_project_labels(self):
+        report.publish(self.gh, gf.REPO, 'example', PART, labels=['type:ops', 'area:process'])
+        self.assertEqual([x['name'] for x in self.gh.issues[1]['labels']], ['type:ops', 'area:process'])
+        self.assertNotIn('labels', self.gh.calls)                           # set by the create, no second call
+
+    def test_an_update_adds_only_the_missing_labels_and_keeps_the_others(self):
+        n = self.gh.add(report.marker('example') + '\nold\n')
+        self.gh.issues[n]['labels'] = [{'name': 'Type:Ops'}, {'name': 'size:small'}]     # set by hand, any case
+        report.publish(self.gh, gf.REPO, 'example', PART, known_number=n, labels=['type:ops', 'area:process'])
+        self.assertEqual([x['name'] for x in self.gh.issues[n]['labels']], ['Type:Ops', 'size:small', 'area:process'])
+        report.publish(self.gh, gf.REPO, 'example', PART, known_number=n, labels=['type:ops', 'area:process'])
+        self.assertEqual(self.gh.calls.count('labels'), 1)                  # a re-run with every label: no call
+
+    def test_an_issue_found_by_search_gets_its_labels_too(self):
+        n = self.gh.add(report.marker('example') + '\nold\n')            # an old issue opened without labels
+        self.assertEqual(report.publish(self.gh, gf.REPO, 'example', PART, labels=['type:ops']), (n, 'updated'))
+        self.assertEqual([x['name'] for x in self.gh.issues[n]['labels']], ['type:ops'])
+
+    def test_a_failed_label_call_fails_the_try_after_the_body_is_written(self):
+        n = self.gh.add(report.marker('example') + '\nold\n')
+        self.gh.fail = 'labels'
+        with self.assertRaises(report.GitHubError):
+            report.publish(self.gh, gf.REPO, 'example', PART, known_number=n, labels=['type:ops'])
+        self.assertIn('new report', self.gh.issues[n]['body'])
+        self.gh.fail = None                                                 # the next try: same body, then labels
+        self.assertEqual(report.publish(self.gh, gf.REPO, 'example', PART, known_number=n, labels=['type:ops']),
+                         (n, 'updated'))
+        self.assertEqual([x['name'] for x in self.gh.issues[n]['labels']], ['type:ops'])
+
+    def test_no_labels_configured_makes_no_label_call(self):
+        n = self.gh.add(report.marker('example') + '\nold\n')
+        report.publish(self.gh, gf.REPO, 'example', PART, known_number=n)
+        self.assertNotIn('labels', self.gh.calls)
+
     def test_the_remembered_issue_is_edited_without_a_search(self):
         n = self.gh.add(report.marker('example') + '\nold\n')
         self.assertEqual(report.publish(self.gh, gf.REPO, 'example', PART, known_number=n), (n, 'updated'))

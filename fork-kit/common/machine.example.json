@@ -34,6 +34,7 @@
         "name": "example",
         "repo": "example-owner/example-repo",
         "reportRepo": "example-owner/example-repo",
+        "reportLabels": ["type:ops"],
         "root": "/srv/example/repo",
         "schedule": "03:00",
         "quietHours": "02:00-07:00",
