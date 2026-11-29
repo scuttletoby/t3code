@@ -77,7 +77,8 @@ const bindStarterPick = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       const inFlight = store.claims.get(key);
       if (inFlight !== undefined) {
-        // A made child (still being prepared) is a retry's: no pick keeps its first one, as after.
+        // A made child (still being prepared) is a retry's: no pick keeps its first one (or it had
+        // none), as after.
         if (inFlight.started && pick === "") return undefined;
         if (inFlight.pick !== pick) {
           return yield* failure(

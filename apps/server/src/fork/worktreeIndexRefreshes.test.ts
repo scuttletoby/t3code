@@ -198,6 +198,9 @@ it.layer(layerTest)("fork: worktree index refreshes", (it) => {
         });
         // After the first refresh the launch yields before each step, so the refresh it forks runs
         // before the launch's next step, and its first wait (out the checkout's second) cancels it.
+        // This relies on Effect asking shouldYield between the launch's pipe steps: after an Effect
+        // upgrade, check the test still fails without the Effect.uninterruptible line (the red
+        // proof in #1252).
         const scheduler = yield* Scheduler.Scheduler;
         const yieldingLaunch: Scheduler.Scheduler = {
           executionMode: scheduler.executionMode,
