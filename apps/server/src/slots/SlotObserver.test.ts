@@ -30,6 +30,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import { TestClock } from "effect/testing";
 
 import * as ServerConfig from "../config.ts";
@@ -220,6 +221,23 @@ const peaksFileIn = (baseDir: string) =>
     Layer.provide(NodeServices.layer),
     Layer.orDie,
   );
+
+/**
+ * `peaksFileIn`, with each finished `save` offered to `saved`: the file is real I/O, which the
+ * scheduler turns of `settle` do not wait for.
+ */
+const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
+  Layer.effect(
+    AgentPeaksFile.AgentPeaksFile,
+    Effect.gen(function* () {
+      const file = yield* AgentPeaksFile.AgentPeaksFile;
+      return {
+        load: file.load,
+        save: (peaks: AgentPeaks) =>
+          file.save(peaks).pipe(Effect.tap((kept) => Queue.offer(saved, kept))),
+      };
+    }),
+  ).pipe(Layer.provide(peaksFileIn(baseDir)));
 
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
@@ -1416,11 +1434,17 @@ describe("SlotGate enforce mode (the default)", () => {
   );
 
   /**
-   * One light child `id` the gate starts runs at `mb` (read by an ask beside it; `null`: a shared
-   * scope, none of its own, so its memory cannot be read; `"never"`: it never shows a run), then
-   * ends. Two agents run beside it throughout.
+   * One light child `id` the gate starts runs at `mb` (`null`: a shared scope, none of its own, so
+   * its memory cannot be read; `"never"`: it never shows a run), then ends. It lasts `lasts`
+   * seconds: read by an ask beside it at its start and again at its end (`null`: read once, a
+   * child that failed at its start). Two agents run beside it throughout.
    */
-  const lightRun = (world: World, id: string, mb: number | null | "never") =>
+  const lightRun = (
+    world: World,
+    id: string,
+    mb: number | null | "never",
+    lasts: number | null = 30,
+  ) =>
     Effect.gen(function* () {
       const gate = yield* SlotGate.SlotGate;
       const allowed = yield* ask(LIGHT_KIND);
@@ -1431,9 +1455,15 @@ describe("SlotGate enforce mode (the default)", () => {
       if (mb !== "never") {
         world.threads.push(mb === null ? { id } : { id, unit: `${id}.scope` });
         if (mb !== null) scopeFiles(world, `${id}.scope`, mb);
-        // An ask while it runs reads its memory (and its start entry ends: it shows a run).
-        const beside = yield* ask(LIGHT_KIND);
-        yield* gate.release(beside.type === "allow" ? beside.token : null);
+        // Each ask while it runs reads its memory (and its start entry ends: it shows a run).
+        const askBeside = ask(LIGHT_KIND).pipe(
+          Effect.flatMap((beside) => gate.release(beside.type === "allow" ? beside.token : null)),
+        );
+        yield* askBeside;
+        if (lasts !== null) {
+          yield* TestClock.adjust(Duration.seconds(lasts));
+          yield* askBeside;
+        }
       } else {
         // Its start entry ends only past the dispatch's safety time.
         yield* TestClock.adjust(Duration.millis(DISPATCH_SAFETY_MS + 1));
@@ -1448,6 +1478,7 @@ describe("SlotGate enforce mode (the default)", () => {
   const afterRuns = (
     runs: ReadonlyArray<number | null | "never">,
     peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+    lasts: number | null = 30,
   ) =>
     Effect.gen(function* () {
       const world = enforceWorld(3_800);
@@ -1457,7 +1488,9 @@ describe("SlotGate enforce mode (the default)", () => {
         {},
         Effect.gen(function* () {
           yield* warmUp;
-          for (const [index, mb] of runs.entries()) yield* lightRun(world, `l${index + 1}`, mb);
+          for (const [index, mb] of runs.entries()) {
+            yield* lightRun(world, `l${index + 1}`, mb, lasts);
+          }
           return [yield* ask(LIGHT_KIND), yield* status] as const;
         }),
         peaksFile,
@@ -1479,7 +1512,7 @@ describe("SlotGate enforce mode (the default)", () => {
       load: () => Effect.succeed({}),
       save: (peaks) =>
         (writable === null ? Effect.void : Deferred.await(writable)).pipe(
-          Effect.andThen(Effect.sync(() => void saves.push(peaks))),
+          Effect.andThen(Effect.sync(() => saves.push(peaks) > 0)),
         ),
     });
 
@@ -1693,6 +1726,184 @@ describe("SlotGate enforce mode (the default)", () => {
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
       // ...and leaves the newer file alone (on main: written over as version 1).
       assert.strictEqual(yield* fs.readFileString(file), newer);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a newer server's file written after this server started is never written over", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      const newer = JSON.stringify({ version: 2, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          // No file at load; a newer server writes its own before this one's next write.
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          yield* fs.writeFileString(file, newer);
+          yield* lightRun(world, "l1", 1000);
+          yield* ask(LIGHT_KIND);
+        }),
+        peaksFileIn(baseDir),
+      );
+      // On main: written over as version 1 (the newer file was checked for only at load).
+      assert.strictEqual(yield* fs.readFileString(file), newer);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a peaks file that cannot be read is never written over", () =>
+    Effect.gen(function* () {
+      // As root every file reads: nothing to show.
+      if (process.getuid?.() === 0) return;
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(5000) } });
+      yield* fs.writeFileString(file, kept);
+      yield* fs.chmod(file, 0o000);
+      // The read fails (EACCES): start costs, learned in memory only...
+      const [next, shown] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      assert.strictEqual(next.type, "refuse");
+      assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
+      // ...and the twenty runs it holds are still there (on main: replaced by this server's one).
+      yield* fs.chmod(file, 0o600);
+      assert.strictEqual(yield* fs.readFileString(file), kept);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["stop", "sample"] as const)(
+    "a write that failed is tried again by the %s",
+    (retryBefore) =>
+      Effect.gen(function* () {
+        // The first write fails (a full disk), every later one works.
+        const tries: Array<AgentPeaks> = [];
+        const file = Layer.succeed(AgentPeaksFile.AgentPeaksFile, {
+          load: () => Effect.succeed({}),
+          save: (peaks) => Effect.sync(() => tries.push(peaks) > 1),
+        });
+        const world = enforceWorld(3_800);
+        world.threads = [...TWO_RUNNING];
+        yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            yield* lightRun(world, "l1", 1000);
+            // This ask ends l1's run; the writer's write fails before the stop.
+            yield* ask(LIGHT_KIND);
+            yield* settle;
+            assert.strictEqual(tries.length, 1);
+            if (retryBefore === "sample") {
+              // The next 30 s reading wakes the writer: it tries again (on main: never).
+              yield* TestClock.adjust(Duration.seconds(30));
+              yield* settle;
+              assert.strictEqual(tries.length, 2);
+            }
+          }),
+          file,
+        );
+        // The second try worked: the stop writes nothing more.
+        // On main: one try; the stop took the failed write for written.
+        assert.deepStrictEqual(tries, [{ [LIGHT_KIND]: [1000] }, { [LIGHT_KIND]: [1000] }]);
+      }),
+  );
+
+  it.effect("runs read only once never lower a cost; one big one still raises it", () =>
+    Effect.gen(function* () {
+      // Ten children that failed soon after starting (one reading each, 200 MB): no runs, the
+      // start cost (on main: lowered to 256 MB, toward the 50 % floor).
+      const saves: Array<AgentPeaks> = [];
+      const [, short] = yield* afterRuns(Array(10).fill(200), memoryPeaksFile(saves), null);
+      assert.deepInclude(short?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      assert.deepStrictEqual(saves, []);
+      // A run read once at 1000 MB raises it at once, as a longer run does. A guard: as on main.
+      const [next, shown] = yield* afterRuns([1000], null, null);
+      assert.strictEqual(next.type, "refuse");
+      assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
+    }),
+  );
+
+  it.effect("runs read twice within one sample interval never lower a cost either", () =>
+    Effect.gen(function* () {
+      // Ten failed starts, each read by two asks a moment apart (a slot filler retrying): no
+      // runs, the start cost (at ecd57978: two readings counted as a real run, 256 MB).
+      const [, quick] = yield* afterRuns(Array(10).fill(200), null, 0);
+      assert.deepInclude(quick?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      const [, almost] = yield* afterRuns(Array(10).fill(200), null, 29);
+      assert.deepInclude(almost?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      // Runs whose readings span the 30 s sample interval lower it (as "ten light runs ...").
+      const [, lasted] = yield* afterRuns(Array(10).fill(200), null, 30);
+      assert.deepInclude(lasted?.last, { rule: "allow", reason: "fits", costMb: 256 });
+    }),
+  );
+
+  it.effect("a peaks file that can no longer be read after load is left alone, logged once", () =>
+    Effect.gen(function* () {
+      if (process.getuid?.() === 0) return;
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: [300] } });
+      yield* fs.writeFileString(file, kept);
+      const warnings: Array<string> = [];
+      const saved = yield* Queue.unbounded<boolean>();
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          // Read at load; then it can no longer be read (mode changed, EIO).
+          yield* fs.chmod(file, 0o000);
+          yield* lightRun(world, "l1", 1000);
+          yield* ask(LIGHT_KIND);
+          yield* settle;
+          for (let sample = 0; sample < 3; sample += 1) {
+            yield* TestClock.adjust(Duration.seconds(30));
+            yield* settle;
+          }
+          // The writer met the unreadable file (its save is real I/O, not a scheduler turn).
+          yield* Queue.take(saved);
+          // Readable again: memory only still, so nothing is written over.
+          yield* fs.chmod(file, 0o600);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+        }),
+        peaksFileSavesIn(baseDir, saved),
+      ).pipe(
+        Effect.provide(
+          Logger.layer(
+            [
+              Logger.make((entry) => {
+                const message = String(entry.message);
+                if (message.includes("learned agent costs")) warnings.push(message);
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        ),
+      );
+      // At ecd57978: the same warning at every 30 s reading, and the file written over once
+      // readable again.
+      assert.strictEqual(yield* fs.readFileString(file), kept);
+      assert.strictEqual(
+        warnings.filter((message) => message.includes("could not be read")).length,
+        1,
+        warnings.join("\n"),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

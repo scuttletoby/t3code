@@ -344,21 +344,10 @@ export interface AgentPeaksRead {
  */
 export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaksRead {
   const none = (newer: boolean): AgentPeaksRead => ({ peaks: {}, newer });
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return none(false);
-  }
+  const value = parseJson(text);
   if (typeof value !== "object" || value === null) return none(false);
   const file = value as { readonly version?: unknown; readonly peaks?: unknown };
-  if (
-    typeof file.version === "number" &&
-    Number.isInteger(file.version) &&
-    file.version > AGENT_PEAKS_FILE_VERSION
-  ) {
-    return none(true);
-  }
+  if (isNewerVersion(file.version)) return none(true);
   if (file.version !== AGENT_PEAKS_FILE_VERSION) return none(false);
   if (typeof file.peaks !== "object" || file.peaks === null || Array.isArray(file.peaks)) {
     return none(false);
@@ -373,6 +362,34 @@ export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaksRe
     }
   }
   return { peaks, newer: false };
+}
+
+/**
+ * A newer server wrote this agent peaks file (a higher version), so it is left as it is. The server
+ * reads it again before each write, so a newer server's file written after this one started is
+ * never written over either (up to the moment between that read and the write).
+ */
+export function isNewerAgentPeaksFile(text: string): boolean {
+  const value = parseJson(text);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    isNewerVersion((value as { readonly version?: unknown }).version)
+  );
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function isNewerVersion(version: unknown): boolean {
+  return (
+    typeof version === "number" && Number.isInteger(version) && version > AGENT_PEAKS_FILE_VERSION
+  );
 }
 
 /**
