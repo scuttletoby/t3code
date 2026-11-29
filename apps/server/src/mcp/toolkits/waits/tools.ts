@@ -48,7 +48,7 @@ const WaitsToolFailure = Schema.Union([WaitToolFailure, OrchestratorMcpFailure])
 
 const WaitForTool = Tool.make("wait_for", {
   description:
-    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once.',
+    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once (a separate wait from one without it).',
   parameters: WaitForInput,
   success: WaitForResult,
   failure: WaitsToolFailure,
