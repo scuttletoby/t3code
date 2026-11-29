@@ -6,16 +6,50 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
+import { useSyncExternalStore } from "react";
 import { View } from "react-native";
 
 import { FACE_GAP, FACE_SIZE, type Look, OFF_LOOK, ON_LOOK } from "./assistantLook.logic";
-import { useAssistantChatView } from "./assistantLookDeviceStore";
-import { isAssistantThreadAtom } from "./threadRolesAtom";
+import type { AssistantLookStore } from "./assistantLookStore";
 
 export { type Look, rowProps, sentAsReply } from "./assistantLook.logic";
 
+interface Wiring {
+  readonly store: AssistantLookStore;
+  readonly isAssistantThreadAtom: (key: string) => Atom.Atom<boolean>;
+}
+
+const NOT_ASSISTANT = Atom.make(false);
+const UPSTREAM_LOOK: Wiring = {
+  store: { get: () => false, set: () => {}, subscribe: () => () => {} },
+  isAssistantThreadAtom: () => NOT_ASSISTANT,
+};
+let wiring: Wiring | undefined;
+
+/**
+ * Loaded on the first look, not on import: upstream's tests load ThreadFeed without expo-sqlite
+ * or the connection catalog. Metro resolves the requires; where they fail (vitest), upstream's look.
+ */
+function loadWiring(): Wiring {
+  if (wiring !== undefined) return wiring;
+  try {
+    wiring = {
+      store: (require("./assistantLookDeviceStore") as typeof import("./assistantLookDeviceStore"))
+        .assistantLookDeviceStore,
+      isAssistantThreadAtom: (require("./threadRolesAtom") as typeof import("./threadRolesAtom"))
+        .isAssistantThreadAtom,
+    };
+  } catch (cause) {
+    console.warn("[fork assistant-look] could not load; showing upstream's look", { cause });
+    wiring = UPSTREAM_LOOK;
+  }
+  return wiring;
+}
+
 export function useLook(environmentId: EnvironmentId, threadId: ThreadId): Look {
-  const [enabled] = useAssistantChatView();
+  const { store, isAssistantThreadAtom } = loadWiring();
+  const enabled = useSyncExternalStore(store.subscribe, store.get);
   const isAssistant = useAtomValue(
     isAssistantThreadAtom(scopedThreadKey({ environmentId, threadId })),
   );
