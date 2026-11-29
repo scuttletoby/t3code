@@ -18,6 +18,7 @@ function claimFocusInOpenDialog(input: HTMLInputElement) {
     input.closest('[role="dialog"]')?.contains(active)
   ) {
     input.focus();
+    if (input.disabled) input.closest<HTMLElement>('[role="dialog"]')?.focus();
   }
 }
 

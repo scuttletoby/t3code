@@ -5,9 +5,15 @@ name: Fork tests
 # Commands follow ci.yml step for step. Only the runners, time limits, apt
 # setup and the task cache differ (kept with actions/cache instead of upstream's
 # private remote cache), Test splits over two runners and Test Web over three.
+# Test and Test Web also keep Vitest's module cache as upstream's Test Server does,
+# and Rust keeps cargo's build output; .github/scripts/fork-ci-cache-keys.cjs
+# checks every cache key here (lockfile hashes, push-only saves).
 # Upstream's composite actions and change detector (.github/actions,
 # .github/scripts/ci-changes.cjs) are used as they are, so a rebase brings their
-# changes. The `workflows` job lints the fork workflows (actionlint) and the
+# changes. One exception: setup-ci-deps runs as the fork's copy,
+# .github/actions/fork-setup-ci-deps, which also caches node_modules; the
+# `workflows` job fails when upstream's file changed and the copy did not follow
+# (.github/scripts/fork-setup-copy-check.cjs). The `workflows` job lints the fork workflows (actionlint) and the
 # fleet launcher (shellcheck), and fails
 # when upstream's ci.yml or release.yml test jobs change and this copy did not
 # follow (.github/scripts/fork-tests-drift.cjs). The fork's own script tests run
@@ -386,6 +392,7 @@ jobs:
       # scripts/: some tests are run by a script there (.github/fork-ci-tests.txt).
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages whose commands and links a test runs (fork-gate-trust-docs.test.py).
+      # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
       # model.ts: the ultracode mapping, ModelManifest.ts and model-manifest.json: T3's model list and its
@@ -406,6 +413,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -554,6 +562,11 @@ jobs:
       - name: Compare upstream's test jobs with the recorded copy
         run: node .github/scripts/fork-tests-drift.cjs
 
+      # The fork's copy of upstream's setup-ci-deps follows upstream's file (its recorded blob id), and
+      # no fork workflow uses upstream's action instead of the copy.
+      - name: Compare upstream's setup-ci-deps with the fork's copy
+        run: node .github/scripts/fork-setup-copy-check.cjs
+
       # Fork lines in upstream files stay the seam lines pinned in .github/fork-seams.json (a fork
       # setting goes in forkSettings.ts, not upstream's settings.ts). A pull request's run checks out
       # its merge commit, whose first parent is the base: the lines the pull request adds. Its two
@@ -583,6 +596,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -686,6 +700,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -877,7 +892,7 @@ jobs:
           fi
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
 
       # Here, not in `workflows`: it greps app code, so it needs the whole tree (#254). Lint runs on every
       # pull request, fork-only ones too. Listed in .github/fork-ci-tests.txt as run by this file.
@@ -981,9 +996,9 @@ jobs:
           fi
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Cache Electron download
@@ -1184,9 +1199,9 @@ jobs:
 
       - name: Setup Vite+
         if: steps.shard.outputs.any == 'true'
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Cache Electron download
@@ -1231,6 +1246,17 @@ jobs:
           cat "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
+      # Fork only, as upstream's Test Server: Vitest's module cache (transformed files, keyed
+      # inside by each file's content, the config and Vitest's version), saved only by pushes
+      # to main so pull requests never evict each other's entries. Tests always run.
+      - name: Restore Vitest module cache
+        if: steps.shard.outputs.any == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
       # Whole packages as upstream runs them; a large package's slice runs its
       # own test script in its directory with vitest's --shard (`vp run` does
       # not pass arguments through to vitest).
@@ -1263,6 +1289,13 @@ jobs:
             echo "::endgroup::"
           done
           exit "$status"
+
+      - name: Save Vitest module cache
+        if: steps.shard.outputs.any == 'true' && github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1308,9 +1341,9 @@ jobs:
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Resolve Playwright version
@@ -1342,6 +1375,14 @@ jobs:
         working-directory: apps/web
         run: node ../../.github/scripts/fork-vitest-gc-check.cjs
 
+      # Fork only: Vitest's module cache, as on the Test shards.
+      - name: Restore Vitest module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-web-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-web-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
       # Upstream: `vp run --filter @t3tools/web test --shard N/total`. The same
       # script, run in its directory with the slice, as on the Test shards.
       # Upstream's release test_web also boots the built client on shard 1;
@@ -1356,6 +1397,13 @@ jobs:
           VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "1000000"
         working-directory: apps/web
         run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD"
+
+      - name: Save Vitest module cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-web-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1405,9 +1453,9 @@ jobs:
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       # Upstream reads a private remote task cache (a secret the fork has not
@@ -1550,6 +1598,27 @@ jobs:
           toolchain: stable
           components: rustfmt
 
+      # Fork only: cargo's downloaded crates and the crates' build output, read only for the same
+      # rustc and lockfiles and saved once for them, by a push to main. Cargo still rebuilds the
+      # crates themselves (the fresh checkout's sources are newer than every cached build) and
+      # runs every test.
+      - name: Resolve rustc version
+        id: rustc
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo cache
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc${{ steps.rustc.outputs.version }}-${{ hashFiles('native/*/Cargo.lock') }}
+
       - name: Check Rust formatting
         run: |
           for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
@@ -1561,6 +1630,19 @@ jobs:
           for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
             cargo test --locked --manifest-path "native/$crate/Cargo.toml"
           done
+
+      - name: Save Cargo cache
+        if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1630,9 +1712,9 @@ jobs:
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Exercise release-only workflow steps
