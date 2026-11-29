@@ -29,6 +29,11 @@ export interface AgentScopeShape {
    */
   readonly kill: (threadId: string) => Effect.Effect<boolean>;
   /**
+   * Where agents' memory can be read: the cgroup of the agents slice and of each
+   * live agent scope, with the thread that owns it. Undefined without scopes.
+   */
+  readonly controlGroups: Effect.Effect<AgentControlGroups | undefined>;
+  /**
    * Forgets the thread's scope. The session manager calls it before it opens
    * a provider session, so a scope only answers for the session that launched
    * it, even when the next session runs without one (Cursor, OpenCode).
@@ -38,6 +43,18 @@ export interface AgentScopeShape {
   readonly ownScope?: (
     threadId: string,
   ) => Effect.Effect<{ unit: string; slice: string } | undefined>;
+}
+
+export interface AgentControlGroups {
+  /** Relative to the cgroup root, such as `/user.slice/.../app-t3code-agents.slice`. */
+  readonly slice: string;
+  readonly scopes: ReadonlyArray<{
+    readonly path: string;
+    /** Undefined for a process several threads share. */
+    readonly threadId: string | undefined;
+    /** What launched it, such as `claude` or `codex`. */
+    readonly agent: string;
+  }>;
 }
 
 export interface AgentScopeCommand {
@@ -53,6 +70,7 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/Ag
     oomKilled: () => Effect.succeed(false),
     stop: () => Effect.void,
     kill: () => Effect.succeed(false),
+    controlGroups: Effect.undefined,
     clear: () => Effect.void,
   }),
 });

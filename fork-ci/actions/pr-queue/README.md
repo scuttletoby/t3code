@@ -73,17 +73,17 @@ Every key is required except `override_authors`, and an unknown key is an
 error, as in the rest of the config. A wrong block makes the whole config invalid, naming every problem at
 once.
 
-| Key                | Meaning                                                                                                                                                                                                                       |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`          | `1`. Any other version is refused by name (a newer one: update the pinned release first).                                                                                                                                     |
-| `mode`             | `shadow`: the gate keeps judging by its `required-lenses` input and only reports what the path rules would have said. `enforce`: the path rules decide.                                                                       |
-| `rules`            | An ordered list of `{"name", "weight", "paths", "lenses"}`. A changed file belongs to the first rule with a matching glob. `weight` is `critical`, `normal` or `light`; `lenses` are names from `lenses`.                     |
-| `lenses`           | `{"<lens name>": {"prompt": "<file>"}}`: every lens a rule or `rounds` names, with its prompt file (repo-relative, no `..`, no leading `/`, no glob characters).                                                              |
-| `min_lenses`       | `{"critical", "normal", "light"}`: the fewest different lenses a rule of that weight must list, 0-10, never falling with weight.                                                                                              |
-| `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` a person must write an override comment or close the pull request. `max` is not below `approach_at`. |
-| `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                    |
-| `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78).                             |
-| `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                  |
+| Key                | Meaning                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`          | `1`. Any other version is refused by name (a newer one: update the pinned release first).                                                                                                                                                                                                                                     |
+| `mode`             | `shadow`: the gate keeps judging by its `required-lenses` input and only reports what the path rules would have said. `enforce`: the path rules decide.                                                                                                                                                                       |
+| `rules`            | An ordered list of `{"name", "weight", "paths", "lenses"}`. A changed file belongs to the first rule with a matching glob. `weight` is `critical`, `normal` or `light`; `lenses` are names from `lenses`.                                                                                                                     |
+| `lenses`           | `{"<lens name>": {"prompt": "<file>"}}`: every lens a rule or `rounds` names, with its prompt file (repo-relative, no `..`, no leading `/`, no glob characters).                                                                                                                                                              |
+| `min_lenses`       | `{"critical", "normal", "light"}`: the fewest different lenses a rule of that weight must list, 0-10, never falling with weight.                                                                                                                                                                                              |
+| `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` a person must write an override comment or close the pull request. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out. |
+| `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                    |
+| `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78).                                                                                                                             |
+| `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                  |
 
 The config is refused when:
 
@@ -563,11 +563,14 @@ the same Unicode: the gate's Python names its Unicode version (`PY_UNICODE`,
 the one the shared vectors record) and, on a Python with another Unicode, a
 rule refuses (`UnicodeDrift`) text with a code point that Unicode assigns
 otherwise, as T3 does on its newer Unicode, rather than read it another way.
-The head check then fails and says why. A post whose author does not count is
-only logged, never refused: it neither reads nor blocks on any Python. The
-queue passes over a PR whose review it cannot read and tells that PR once per
-head; a PR a stopped run left OFF is left OFF with a comment, and the queue
-goes on.
+The head check then fails and says why. A reason that quotes a comment
+(`starts with '…'`, a finding line) escapes it as the gate's Unicode does
+(`py_repr`), never as the runner's own `repr`: a symbol only a newer Unicode
+assigns is shown escaped on every Python, as T3 shows it. A post whose author
+does not count is only logged, never refused: it neither reads nor blocks on
+any Python. The queue passes over a PR whose review it cannot read and tells
+that PR once per head; a PR a stopped run left OFF is left OFF with a comment,
+and the queue goes on.
 
 Only comments, reviews and inline review comments (see below) that GitHub
 records as written by one of `lens_author_associations` count: anyone can

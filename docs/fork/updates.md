@@ -13,7 +13,9 @@ uses the same setting name with the default `true`; the fork keeps `false` throu
 Every fork setting, its default, the reason and where it was decided are listed in one place:
 [`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). All are off
 except `headlessUsageRefreshInterval`, which reads usage limits every 10 minutes while no client
-watches; it changes nothing on the machine, and `0` turns it off.
+watches; it changes nothing on the machine, and `0` turns it off. `antigravityUsageLimits` is on
+too: a Google account Antigravity instance reads its plan limits from its own CLI at most every 10
+minutes, also read only; `false` turns it off.
 
 ### What guards it
 
@@ -187,9 +189,11 @@ watches; it changes nothing on the machine, and `0` turns it off.
   only one the branch's merge-base has: two branches from one main that each add the one listed
   copy are each green, and once one merges the other is refused ("update the branch from its
   base"). Neither seam check runs on `merge_group`. Two changes that are fine apart but not together
-  (a seam line in both, or a pending file each shrinks) are judged together because main's ruleset
-  requires a branch to be up to date with main before it merges (#444): the later one is updated
-  from main, and that update runs both checks again. A branch made before fork-follow last
+  (a seam line in both, or a pending file each shrinks) are judged together because a pull request
+  that is behind main is updated from main once, right before it merges, and merges only after
+  that update's CI ([agent rules](agent-rules.md), #444): the later one's update runs both checks
+  again. Main's ruleset leaves "require up to date" (strict) off on purpose: the single update
+  before the merge gives the same check without an update on every move of main. A branch made before fork-follow last
   rebased main is refused with one "update the branch" error. Only `--from-upstream` (which fork-follow passes)
   runs it from an upstream commit and reads the head's list; without it a base with no list is
   refused, and an upstream that is itself a fork with a list is still judged by this fork's list.
@@ -339,10 +343,10 @@ are announced.
    that decision as `decidedIn`.
 4. An agent tool may not write it: `FORK_AGENT_WRITABLE_KEYS` stays empty unless a pull request gives
    the reason.
-5. Add its row and section to [README.md](README.md) and name it in
-   [FORK_CHANGES.md](../../FORK_CHANGES.md); `packages/shared/src/forkDocs.test.ts` (the README) and
-   `.github/scripts/fork-changes-list.test.cjs` (FORK_CHANGES.md) fail until both match the row in
-   `forkDefaults.ts`.
+5. Add its row and section to [README.md](README.md) and name it in its change's file under
+   [changes/](changes/) ([FORK_CHANGES.md](../../FORK_CHANGES.md) says how);
+   `packages/shared/src/forkDocs.test.ts` (the README) and `.github/scripts/fork-changes-list.test.cjs`
+   (the change files) fail until both match the row in `forkDefaults.ts`.
 
 A key written straight into `settings.ts` is refused by the seam check, whatever its comment says.
 
@@ -369,16 +373,23 @@ change, or a fork line beyond the seams, it stops and opens one issue. Then:
 
 1. Rebase by hand as the workflow's report says. Never take upstream's side of a fork setting's
    default: keep the fork's value (and the `Fork:` comment of the inline `automaticUpdates`).
-2. Check that the fork's lines in upstream files are only the seams:
+2. First, right after the rebase and before the rest of the sync: if upstream changed a composite
+   action the fork keeps its own copy of (today `.github/actions/setup-ci-deps`, copied as
+   `.github/actions/fork-setup-ci-deps`), port that change into the copy and record it:
+   `node .github/scripts/fork-setup-copy-check.cjs` names the change and the `git diff` to read;
+   after porting, `node .github/scripts/fork-setup-copy-check.cjs --record`. Fork tests fail
+   ("Compare upstream's setup-ci-deps with the fork's copy") until the copy's recorded blob id
+   matches upstream's file, so a sync cannot land with the copy behind it.
+3. Check that the fork's lines in upstream files are only the seams:
    `node .github/scripts/fork-seam-check.cjs --from-upstream <upstream tag> HEAD`. A refused line moves into the
    fork's own file (a setting into `forkSettings.ts`, a server layer into
    `apps/server/src/fork/forkLayers.ts`); a changed seam line is fixed in
    `.github/fork-seams.json`. A `pending` ceiling or `lost` count that rose with upstream's own
    change (the refusal says "after the rebase") is raised in the rebased series' list (or, once
    pushed, with a list-only pull request to main).
-3. Run the pin tests before pushing:
+4. Run the pin tests before pushing:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
-4. Push with `--force-with-lease` and start fork-follow once, as its report says.
+5. Push with `--force-with-lease` and start fork-follow once, as its report says.
 
 ### The sync that brings upstream's updater
 
