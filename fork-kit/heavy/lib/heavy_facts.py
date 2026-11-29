@@ -1618,7 +1618,9 @@ def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
     clock that went back) holds and starts again (a place's times and a turn's start again too); one that cannot
     start again (its folder cannot be written) does not hold, with a note, so no hold lasts past HOLD_SECONDS
     (#981). No folder to keep it in: no hold, with a note (as before #861)."""
-    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if now_ms is None:                          # tests: HEAVY_HOLD_NOW_MS fixes the hold's clock (#848: a slow CLI
+        fixed = test_env('HEAVY_HOLD_NOW_MS')   # call on a busy machine let a real-clock hold run out by itself)
+        now_ms = int(fixed) if fixed and fixed.isdigit() else int(time.time() * 1000)
     folder, why = state_folder() if folder is None else given_folder(folder)
     if folder is None:
         return verdict, None, f'no hold of a NOT OK ({why})'
