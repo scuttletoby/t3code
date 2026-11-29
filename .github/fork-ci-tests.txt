@@ -44,9 +44,12 @@
 # is a note; one that was present and then deleted fails.
 .github/scripts/fork-ci-tests.test.cjs ~24s
 .github/scripts/fork-ci-cache-keys.test.cjs
+.github/scripts/fork-merge-skip.test.cjs
 .github/scripts/fork-checks-ran.test.py unittest
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
+.github/scripts/fork-ci-tested-main.test.py unittest
+.github/scripts/fork-android.test.py unittest
 .github/scripts/fork-contracts.test.py ~91s ok lines
 .github/scripts/fork-fleet-desk-agent.test.py ~23s unittest
 .github/scripts/fork-fleet-desk-key.test.py ~10s unittest
@@ -88,16 +91,20 @@
 .github/scripts/fork-workflow-triggers.test.cjs
 fork-ci/actions/checkout-state/checkout_state.test.py unittest
 fork-ci/actions/ci-demand/ci_demand.test.py ~17s unittest
+fork-ci/actions/deploy/deploy.test.py ~38s unittest
+fork-ci/actions/deploy/deploy_laws.test.py unittest
 fork-ci/actions/doc-check/doc_check.test.py unittest
 fork-ci/actions/docs-scope/docs-scope.test.py ~12s unittest
 fork-ci/actions/fleet-route/fleet_route.test.py unittest
 fork-ci/actions/fleet-watch/fleet_watch.test.py unittest
+fork-ci/actions/frame-time/frame_time.test.py unittest
 fork-ci/actions/git-clean/git_clean.test.py ~8s unittest
 fork-ci/actions/gradle-cache/gradle_cache.test.py unittest
 fork-ci/actions/handoff-put/handoff.test.py ~16s unittest
 fork-ci/actions/head-check/head_check.test.py ~69s unittest
 fork-ci/actions/head-check/head_gate.test.py unittest
 fork-ci/actions/head-check/review_guide.test.py unittest
+fork-ci/actions/issue-labels/issue_labels.test.py unittest
 fork-ci/actions/job-changed/job-changed.test.py ~21s unittest
 fork-ci/actions/mutation-report/mutation_report.test.py unittest
 fork-ci/actions/nightly-lock/nightly_lock.test.py ~16s unittest
@@ -130,6 +137,7 @@ fork-kit/agent-guards/tests/lens-packet.test.py unittest
 fork-kit/agent-guards/tests/memory-index.test.py unittest
 fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
+fork-kit/agent-guards/tests/rule-guard.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/claude-login/tests/claude-login.test.py unittest
 fork-kit/claude-login/tests/install.test.py unittest
@@ -144,16 +152,18 @@ fork-kit/cleaner/tests/report.test.py unittest
 fork-kit/cleaner/tests/scratch.test.py unittest
 fork-kit/cleaner/tests/worktrees.test.py ~43s unittest
 fork-kit/common/tests/alert.test.py unittest
+fork-kit/common/tests/branch_work.test.py unittest
 fork-kit/common/tests/free_contract.test.py ~6s unittest
-fork-kit/common/tests/kit_install.test.py ~130s unittest
+fork-kit/common/tests/kit_install.test.py ~95s unittest
 fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
-fork-kit/gardener/tests/checks.test.py unittest
+fork-kit/gardener/tests/checks.test.py ~31s unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
 fork-kit/labels/tests/labels.test.py unittest
+fork-kit/labels/tests/status.test.py unittest
 fork-kit/golive/tests/back.test.py ~100s unittest
 fork-kit/golive/tests/check.test.py unittest
 fork-kit/golive/tests/contract.test.py unittest
@@ -190,6 +200,7 @@ fork-kit/pc-agents/tests/update.test.py ~66s unittest
 fork-kit/placement-facts/tests/scripts.test.py unittest
 fork-kit/review/tests/comments.test.py unittest
 fork-kit/review/tests/eval.test.py unittest
+fork-kit/review/tests/merge.test.py ~60s unittest
 fork-kit/review/tests/packet.test.py unittest
 fork-kit/review/tests/plan.test.py unittest
 fork-kit/schedule-kick/tests/cron.test.py unittest

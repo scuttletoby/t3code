@@ -138,6 +138,12 @@ and an orchestrator whose thread still sits under that project id still holds th
 instead of guessing from thread titles. It cannot set or change a role: only you do, in a thread's
 menu (**Role**) or in Settings.
 
+An orchestrator row that holds its role also has `modelProblem`: `null`, or a text when its
+thread names no effort, so it runs at its provider's default effort (see
+[An orchestrator's own effort](model-policy.md#an-orchestrators-own-effort)). The assistant tells
+you, and you pick an effort in that thread's model picker. The assistant's own row and a row with a
+`problem` always have `null`.
+
 The tool is in the group `threads` and in the narrow group `read`, so the profile `assistant` keeps
 it, and so does any profile that keeps `threads` or `read`. It needs a credential that may read
 threads, as `t3_thread_read` does, and is hidden from outside MCP clients like the fork's other

@@ -2,7 +2,8 @@
   "version": 1,
   "alert": {
     "command": ["/srv/example/bin/notify-owner", "--topic", "machine"],
-    "timeoutSeconds": 60
+    "timeoutSeconds": 60,
+    "readsFiles": ["/srv/example/etc/notify-owner.key"]
   },
   "heavy": {
     "sweep": {
@@ -34,6 +35,7 @@
         "name": "example",
         "repo": "example-owner/example-repo",
         "reportRepo": "example-owner/example-repo",
+        "reportLabels": ["type:ops"],
         "root": "/srv/example/repo",
         "schedule": "03:00",
         "quietHours": "02:00-07:00",
@@ -97,6 +99,16 @@
       ]
     },
     "capacityPipe": { "commands": ["t3-capacity"] },
+    "ruleGuard": {
+      "off": [],
+      "upstreamRepos": ["example-upstream/repo"],
+      "t3Names": ["t3"],
+      "t3Binaries": ["/opt/example/t3/bin/t3"],
+      "heavyCommands": [
+        { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
+        { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
+      ]
+    },
     "harnessEnv": [
       { "name": "API_TIMEOUT_MS", "value": "300000" },
       { "name": "DISABLE_AUTOUPDATER", "value": null }
