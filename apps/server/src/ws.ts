@@ -345,6 +345,7 @@ import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ForkFleetUsage from "./fork/fleetUsage/fleetUsage.ts"; // Fork (fleet usage)
 import { requestUrl } from "./requestUrl.ts";
 import * as ForkWorkPanel from "./fork/workPanel/workPanel.ts"; // Fork (work panel)
+import * as ForkMcpProfileFacts from "./fork/mcpProfileFacts.ts"; // Fork (MCP profile facts)
 
 const CONFIG_DISCOVERY_TIMEOUT = Duration.seconds(5);
 const isProviderUploadFeedbackError = Schema.is(ProviderUploadFeedbackError);
@@ -3689,6 +3690,7 @@ export const layerWsRpc = (
         "fork.fleetUsage": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         "fork.workPanel": (input) => ForkWorkPanel.read(input), // Fork (work panel)
+        "fork.mcpProfileFacts": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
