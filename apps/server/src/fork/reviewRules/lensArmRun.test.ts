@@ -106,6 +106,14 @@ interface Fake {
   /** Each pause while a run still reads: what happens to the runs meanwhile. */
   onPause: () => void;
   pauses: number;
+  /** Seconds each gh read of the re-run step takes, on the test clock. */
+  readSeconds: number;
+  /** The re-run step's gh reads, in order. */
+  reads: string[];
+  /** Workflow runs whose latest jobs cannot be read (a gh timeout, or more than 100 jobs). */
+  jobsReadFails: Set<number>;
+  /** A newer workflow run, with no job yet, that starts once the step has read the first latest jobs. */
+  startsMidPlan: [number, WorkflowRunRead] | null;
 }
 
 let clock = 0;
@@ -163,7 +171,32 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
     reruns: [],
     onPause: () => {},
     pauses: 0,
+    readSeconds: 0,
+    reads: [],
+    jobsReadFails: new Set(),
+    startsMidPlan: null,
     ...over,
+  };
+  const read = (what: string) =>
+    Effect.gen(function* () {
+      f.reads.push(what);
+      yield* TestClock.adjust(`${f.readSeconds} seconds`);
+    });
+  const workflowRunOf = (id: number) => {
+    const known = f.workflowRuns.get(id) ?? {
+      workflow: id,
+      status: "completed",
+      jobs: [...f.runs.values()]
+        .flat()
+        .filter((run) => run.workflowRun === id && run.job !== null)
+        .map((run) => run.job!),
+    };
+    f.workflowRuns.set(id, known);
+    return known;
+  };
+  const startMidPlan = () => {
+    if (f.startsMidPlan !== null) f.workflowRuns.set(...f.startsMidPlan);
+    f.startsMidPlan = null;
   };
   const world: LensArmWorld = {
     rules: RULES,
@@ -238,27 +271,36 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
         () => Effect.sync(() => void (f.locked = false)),
       ),
     headCheckRuns: (sha, name) =>
-      f.runsReadFails
-        ? Effect.fail(new LensReadError({ message: "gh timed out" }))
-        : Effect.sync(() => {
-            assert.strictEqual(name, "head_check");
-            const runs = [...(f.runs.get(sha) ?? [])];
-            if (f.headAfterRunsRead !== null) f.head = f.headAfterRunsRead;
-            return runs;
-          }),
-    workflowRun: (id) =>
-      Effect.sync(() => {
-        if (f.locked) f.inLock.push("workflowRun");
-        const read = f.workflowRuns.get(id) ?? {
-          workflow: id,
-          status: "completed",
-          jobs: [...f.runs.values()]
-            .flat()
-            .filter((run) => run.workflowRun === id && run.job !== null)
-            .map((run) => run.job!),
-        };
-        f.workflowRuns.set(id, read);
-        return read;
+      Effect.gen(function* () {
+        yield* read("checkRuns");
+        if (f.runsReadFails) return yield* new LensReadError({ message: "gh timed out" });
+        assert.strictEqual(name, "head_check");
+        const runs = [...(f.runs.get(sha) ?? [])];
+        if (f.headAfterRunsRead !== null) f.head = f.headAfterRunsRead;
+        return runs;
+      }),
+    workflowRunsOn: (sha) =>
+      Effect.gen(function* () {
+        yield* read("workflowRuns");
+        if (f.locked) f.inLock.push("workflowRunsOn");
+        for (const one of f.runs.get(sha) ?? []) {
+          if (one.workflowRun !== null) workflowRunOf(one.workflowRun);
+        }
+        return [...f.workflowRuns].map(([id, { workflow, status }]) => ({ id, workflow, status }));
+      }),
+    latestJobs: (id) =>
+      Effect.gen(function* () {
+        yield* read(`jobs:${id}`);
+        if (f.jobsReadFails.has(id)) return yield* new LensReadError({ message: "gh timed out" });
+        const jobs = workflowRunOf(id).jobs ?? [];
+        startMidPlan();
+        return jobs;
+      }),
+    pullHead: () =>
+      Effect.gen(function* () {
+        yield* read("pullHead");
+        if (f.readFails) return yield* new LensReadError({ message: "gh timed out" });
+        return f.head;
       }),
     rerunJob: (job) =>
       Effect.gen(function* () {
@@ -283,7 +325,7 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
                 f.workflowRuns.set(old.workflowRun!, {
                   ...read,
                   status: "queued",
-                  jobs: read.jobs.map((id) => (id === job ? job + 1000 : id)),
+                  jobs: (read.jobs ?? []).map((id) => (id === job ? job + 1000 : id)),
                 });
               }
             }
@@ -1051,10 +1093,169 @@ describe("lens_arm re-runs the head check's red runs once armed (review rules T5
       const second = yield* runLensArm(slower.world, { pr: 7 });
       assert.strictEqual(second.state, "armed", second.next);
       assert.deepStrictEqual(slower.fake.reruns, []);
+      // Not even the first read of the runs starts past the budget.
+      assert.deepStrictEqual(slower.fake.reads, []);
       assert.include(
         second.next,
         "so this call answers within a client's tool timeout: call lens_arm again",
       );
+    }),
+  );
+
+  it.effect(
+    "a newer run of the workflow starts mid-plan, with no job yet: the older red run is not re-run",
+    () =>
+      Effect.gen(function* () {
+        // It starts after the check runs and the head's workflow runs were read, before the POST (a retarget's
+        // `edited` run, say): with cancel-in-progress a re-run of the old one would cancel it.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "completed", jobs: [11] }]]),
+          startsMidPlan: [2, { workflow: 100, status: "queued", jobs: [] }],
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(result.next, "Workflow run 2 of the same workflow started on this head");
+        // Read again right before the POST.
+        assert.strictEqual(f.reads.at(-1), "workflowRuns");
+      }),
+  );
+
+  it.effect(
+    "a newer run waits in a concurrency group, with no job yet: the older red run is not re-run",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 100, status: "pending", jobs: [] }],
+          ]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(
+          result.next,
+          "but workflow run 2 (pending) of the same workflow has no head_check",
+        );
+      }),
+  );
+
+  it.effect(
+    "a head with 20 runs of one workflow: one list read, and its newest red run is re-run in time",
+    () =>
+      Effect.gen(function* () {
+        const runs = Array.from({ length: 20 }, (_, i) =>
+          run(10 * (i + 1) + 1, i + 1, "completed", i === 19 ? "failure" : "success"),
+        );
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, runs]]),
+          workflowRuns: new Map(
+            runs.map((one) => [
+              one.workflowRun!,
+              { workflow: 100, status: "completed", jobs: [one.job!] },
+            ]),
+          ),
+          armSeconds: 10,
+          readSeconds: 2,
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [201]);
+        assert.deepStrictEqual(f.reads, [
+          "checkRuns",
+          "workflowRuns",
+          "jobs:20",
+          "pullHead",
+          "workflowRuns",
+        ]);
+        assert.deepStrictEqual(result.headChecks?.notes, []);
+      }),
+  );
+
+  it.effect("no run red, or no run at all: only the check runs are read, and no note", () =>
+    Effect.gen(function* () {
+      const green = fake({
+        posts: [lens("code", A)],
+        runs: new Map([
+          [
+            A,
+            Array.from({ length: 20 }, (_, i) =>
+              run(10 * (i + 1) + 1, i + 1, "completed", "success"),
+            ),
+          ],
+        ]),
+        armSeconds: 10,
+        readSeconds: 2,
+      });
+      const first = yield* runLensArm(green.world, { pr: 7 });
+      assert.strictEqual(first.state, "armed", first.next);
+      assert.deepStrictEqual(green.fake.reads, ["checkRuns"]);
+      assert.deepStrictEqual(first.headChecks, { rerun: [], notes: [] });
+      const empty = fake({ posts: [lens("code", A)] });
+      const second = yield* runLensArm(empty.world, { pr: 7 });
+      assert.strictEqual(second.state, "armed", second.next);
+      assert.deepStrictEqual(empty.fake.reads, ["checkRuns"]);
+      assert.deepStrictEqual(second.headChecks, { rerun: [], notes: [] });
+    }),
+  );
+
+  it.effect(
+    "one workflow run's latest jobs cannot be read: the other workflows' red runs are still re-run",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([
+            [
+              A,
+              [
+                run(11, 1, "completed", "failure"),
+                run(21, 2, "completed", "failure"),
+                run(31, 3, "completed", "failure"),
+              ],
+            ],
+          ]),
+          jobsReadFails: new Set([2]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11, 31]);
+        assert.include(
+          result.next,
+          "T3 could not read the latest jobs of workflow run 2 (gh timed out), so it re-ran no head_check " +
+            "run of it",
+        );
+      }),
+  );
+
+  it.effect("stopped half-way by the budget: nothing re-run, and the next call re-runs both", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", B)],
+        runs: new Map([
+          [A, [run(11, 1, "completed", "failure"), run(21, 2, "completed", "failure")]],
+        ]),
+        armSeconds: 10,
+        readSeconds: 8,
+      });
+      const first = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(first.state, "armed", first.next);
+      assert.deepStrictEqual(f.reruns, []);
+      assert.include(first.next, 'call lens_arm again, or re-run it (Actions, "Re-run jobs")');
+      // Each read starts before the call is 35 s old.
+      assert.isAtMost(f.reads.length, 4);
+      f.armSeconds = 0;
+      f.readSeconds = 1;
+      const again = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(again.state, "armed", again.next);
+      assert.deepStrictEqual(f.reruns, [11, 21]);
+      assert.strictEqual(f.posted.length, 1);
     }),
   );
 
