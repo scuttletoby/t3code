@@ -32,12 +32,16 @@ esac
 # $STATE/typed, naming the session); Enter runs $STATE/on-enter (the stand-in sign-in) if there is one. A session's
 # start time is in $STATE/created-<session> ("?": tmux cannot tell). A target is found as tmux finds it: `=NAME`
 # exactly, else NAME itself, else the one session whose name starts with NAME. $STATE/hang-<command> makes that
-# command hang (where finish can be stopped).
+# command hang (where finish can be stopped). $STATE/lost-<command> holds N: the next N calls of that command fail
+# as a call does that reaches a server on its way out (it ended with its last session), with tmux's own words.
 FAKE_TMUX = '''#!/bin/sh
 echo "$*" >> "$STATE/tmux.log"
 [ -z "$TMUX" ] || echo "TMUX was passed on" >> "$STATE/tmux.log"
 while [ $# -gt 0 ]; do case "$1" in -L|-f|-S) shift 2 ;; -*) shift ;; *) break ;; esac; done
 cmd=$1; shift
+if [ -s "$STATE/lost-$cmd" ] && [ "$(cat "$STATE/lost-$cmd")" -gt 0 ]; then
+  echo $(( $(cat "$STATE/lost-$cmd") - 1 )) > "$STATE/lost-$cmd"; echo "server exited unexpectedly" >&2; exit 1
+fi
 t= b= s= lit=
 while [ $# -gt 0 ]; do case "$1" in -t) t=$2; shift 2 ;; -b) b=$2; shift 2 ;; -s) s=$2; shift 2 ;;
   -x|-y) shift 2 ;; -l) lit=1; shift ;; -?*) shift ;; *) break ;; esac; done
@@ -393,6 +397,34 @@ class StartTest(Case):
         self.assertNotIn('kill-session', read(os.path.join(self.state, 'tmux.log')))
         self.assertEqual(self.run_it('start', 'main', '--again')[0], 0)
         self.assertEqual(self.run_it('start', 'second')[0], 0)   # another account is another sign-in
+
+    def test_a_call_that_reaches_a_server_on_its_way_out_is_made_again(self):
+        """start --again kills the only sign-in, so tmux's server ends, and the new-session right after it can reach
+        that server on its way out ("server exited unexpectedly", exit 1: a CI run failed so). All tmux state ends
+        with the server, so the call is made again; any other failure is the answer at once."""
+        self.assertEqual(self.run_it('start', 'main')[0], 0)
+        write(os.path.join(self.state, 'lost-new-session'), '2')
+        code, out, err = self.run_it('start', 'main', '--again')
+        self.assertEqual(code, 0, err)
+        self.assertIn('https://claude.ai/oauth/authorize?x=1', out)
+        self.assertEqual(self.log().count('new-session'), 4, 'the first start, then two lost calls and one more')
+        write(os.path.join(self.state, 'lost-new-session'), '9')
+        code, _, err = self.run_it('start', 'main', '--again')
+        self.assertEqual(code, 1)
+        self.assertIn('tmux could not start the sign-in', err)
+        self.assertEqual(self.log().count('new-session'), 9, 'five tries, then the failure is the answer')
+        os.unlink(os.path.join(self.state, 'lost-new-session'))
+        write(os.path.join(self.state, 'lost-has-session'), '1')
+        self.assertEqual(self.run_it('start', 'second')[0], 0, 'also a has-session that reached a server going away')
+        self.assertEqual(self.log().count('has-session -t =claude-login-second'), 2)
+
+    def test_another_tmux_failure_is_not_tried_again(self):
+        self.assertEqual(self.run_it('start', 'main')[0], 0)
+        write(os.path.join(self.state, 'fail-load'), '')
+        code_file = os.path.join(self.tmp, 'code')
+        write(code_file, CODE + '\n')
+        self.assertEqual(self.run_it('finish', 'main', code_file)[0], 1)
+        self.assertEqual(self.log().count('load-buffer'), 1, 'a failure in other words is not made again')
 
     def test_config_and_arguments(self):
         self.assertEqual(self.run_it('start', 'nobody')[0], 2)
