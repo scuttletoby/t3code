@@ -85,6 +85,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
 | [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
 | [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
+| [`client.assistantChatView`](#clientassistantchatview)                       | `true`                                  | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 
 For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch is pinned, and for `handoff`
 and `placement` only `mode`; their other fields are tuning that does nothing while the switch is off.
@@ -2138,6 +2139,21 @@ and weekly room left (the tightest window of each), from the provider status T3 
 window it does not report, a window whose reset has passed since it was read, and limits read more
 than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
 file without it reads as off.
+
+### `client.assistantChatView`
+
+Draws the assistant's thread as texting on this device
+([#879](https://github.com/scuttletoby/t3code/issues/879), item 17). In the thread that holds the
+assistant role now (`threadRoles.assistant`, the calm sidebar's rule), the assistant's replies and
+the text it sent with `send_to_user` are bubbles on the left with a small face (a circle with two
+eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. Every other
+thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
+`data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
+(`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
+`MessagesTimeline.tsx`). When the role moves to another thread, the look moves with it; a thread
+not loaded yet shows upstream's timeline until its shell arrives. On (the default): it changes
+nothing until a thread holds the assistant role, which needs `server.assistant` (off). A client
+settings file without it reads as on. Settings → Fork → Assistant chat view.
 
 ### A setting the fork removed
 
