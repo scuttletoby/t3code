@@ -30,6 +30,7 @@ import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
@@ -62,7 +63,7 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff service (beside upstream's idle compaction worker), run records, result
  * reminder, finished children's session stop, the `threadRoles` save check's thread lookup, the
- * facts read's `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
+ * facts read's `factsCommand` runs, the work panel's runs read, fleet usage, orchestrator effort.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -81,6 +82,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   FleetUsage.layer,
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
+  // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
+  OrchestratorEffortNotice.layer,
 );
 
 /**
