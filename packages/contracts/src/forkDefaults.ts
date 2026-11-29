@@ -258,6 +258,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "childPullRequestWatch",
+    default: false,
+    off: true,
+    reason:
+      "A pull request a delegated child links is not watched for its parent unless the parent calls watch_pull_request, as upstream.",
+    decidedIn: "#851",
+  },
+  {
+    scope: "server",
     key: "lanes",
     default: { enabled: false },
     fields: true,

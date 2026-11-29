@@ -708,6 +708,7 @@ describe("__fork-report on old, newer and empty state", () => {
       modelPolicy: "off",
       activityProbe: "off",
       stopFinishedChildren: "off",
+      childPullRequestWatch: "off",
     });
     expect(report.ok).toBe(true);
   });
@@ -1524,6 +1525,7 @@ describe("__fork-report contract", () => {
       "activityProbe",
       "agentSlots",
       "automaticUpdates",
+      "childPullRequestWatch",
       "handoff",
       "modelPolicy",
       "playtest",
