@@ -1,9 +1,10 @@
 # The assistant
 
 Fork only. The assistant is one long thread you talk to across projects. It can read threads, and
-start and message work in your projects. It has no shell, no file tools and no web of its own. Later pull
-requests let it find each project's orchestrator by itself; mail and calendar come later as
-simple tools ([#879](https://github.com/scuttletoby/t3code/issues/879)).
+start and message work in your projects. It has no shell, no file tools and no web of its own. It
+finds each project's orchestrator by itself with `t3_thread_roles` (see
+[Finding the orchestrators](#finding-the-orchestrators)); mail and calendar come later as simple
+tools ([#879](https://github.com/scuttletoby/t3code/issues/879)).
 
 ## Making it
 
@@ -36,7 +37,7 @@ A built-in MCP profile, like `all` and `t3-only`:
   - `read` (changes nothing): `orchestrator_capabilities`, `task_status`, `t3_background_wait`,
     `list_scheduled_tasks`, `t3_thread_list`, `t3_thread_read`, `t3_thread_wait`,
     `t3_environment_links`, `t3_thread_search`, `t3_submit_output`, `t3_project_list`,
-    `t3_project_read`.
+    `t3_project_read`, `t3_thread_roles`.
   - `start`: `delegate_task`, `create_threads`, `t3_thread_launch`.
   - `message`: `t3_thread_send`.
 
@@ -122,6 +123,25 @@ rename it and move their picks first.
 Not yet: the assistant cannot launch a thread into a project whose profile is wider than its own
 (the launch check refuses a narrower thread starting a wider one). It can message threads there.
 A later pull request settles how the assistant starts work.
+
+## Finding the orchestrators
+
+`t3_thread_roles` (a T3 tool, no input, changes nothing) lists this server's role pointers
+(`threadRoles`, [README.md](README.md#serverthreadroles)): the assistant first, then each project's
+orchestrator in the file's order. Each row has the role, the project id and title (none for the
+assistant), the thread id and title, and `problem`: `null` when the thread holds the role now,
+else why it does not, with the marks of **Settings → Fork → Calm sidebar**: `missing` (no such
+thread here), `deleted`, `archived` (paused until it is unarchived), `child` (a sub-agent, side chat
+or delegated task) or `moved` (an orchestrator's thread now in another project); the same rule
+the Settings list reads. A missing or deleted thread has no title. A missing project has no title,
+and an orchestrator whose thread still sits under that project id still holds the role. So the assistant reads the roles, then messages an orchestrator with `t3_thread_send`
+instead of guessing from thread titles. It cannot set or change a role: only you do, in a thread's
+menu (**Role**) or in Settings.
+
+The tool is in the group `threads` and in the narrow group `read`, so the profile `assistant` keeps
+it, and so does any profile that keeps `threads` or `read`. It needs a credential that may read
+threads, as `t3_thread_read` does, and is hidden from outside MCP clients like the fork's other
+thread tools. It reads this server only: roles on a linked machine are that machine's settings.
 
 ## When things change
 
