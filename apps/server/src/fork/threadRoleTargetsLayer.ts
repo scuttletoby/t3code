@@ -4,7 +4,7 @@
  * never imports orchestration code. Wired in forkLayers.ts (`layerRuntimeServices`); its make span
  * shows holdWork.boot.test.ts the real server builds it.
  */
-import { isListedThreadLineage, type ThreadId } from "@t3tools/contracts";
+import { isListedThreadLineage, linkOriginIsFenced, type ThreadId } from "@t3tools/contracts";
 import { Effect, Layer } from "effect";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -24,6 +24,8 @@ export const layer = Layer.effect(
               // `!= null` as upstream's `isDelegatedAppThread`: an MCP-launched thread may carry
               // `delegatedFrom: null`, and that thread is not delegated.
               delegated: shell.delegatedFrom != null,
+              fenced: shell.linkOrigin !== undefined && linkOriginIsFenced(shell.linkOrigin),
+              archived: shell.archivedAt !== null,
             };
       }),
     }),
