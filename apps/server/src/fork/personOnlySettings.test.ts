@@ -11,6 +11,7 @@ import * as NodePath from "node:path";
 import {
   FORK_AGENT_WRITABLE_KEYS,
   FORK_PERSON_ONLY_KEYS,
+  MCP_T3_NARROW_GROUPS,
   MCP_T3_TOOL_GROUPS,
   MCP_T3_UNGROUPED_TOOLS,
 } from "@t3tools/contracts";
@@ -19,13 +20,15 @@ import * as Schema from "effect/Schema";
 import { beforeAll, describe, expect, it } from "vite-plus/test";
 
 import { withoutMachineOnlyFields } from "./advertisedMachineFields.ts";
-import { T3_TOOL_GROUPS } from "./mcpT3ToolRule.ts";
+import { T3_TOOL_GROUPS, T3_TOOL_NARROW_GROUPS } from "./mcpT3ToolRule.ts";
 import {
+  MCP_T3_NARROW_GROUP_TOOLS,
   MCP_T3_TOOLKIT_GROUPS,
   MCP_T3_TOOL_NOT_ALLOWED,
   MCP_T3_TOOL_OWN_GROUPS,
   MCP_T3_UNGROUPED_TOOL_KITS,
   mcpT3ToolGroup,
+  mcpT3ToolNarrowGroups,
 } from "./mcpProfile.ts";
 
 const TOOLKITS_DIR = NodePath.resolve(import.meta.dirname, "../mcp/toolkits");
@@ -144,9 +147,24 @@ const personOnlyKeysIn = (tool: Tool.Any): ReadonlyArray<string> =>
   propertyNames(
     withoutMachineOnlyFields(Tool.getJsonSchema(tool) as { [key: string]: unknown }),
   ).flatMap((name) => {
-    const key = PERSON_ONLY.get(normalize(name));
+    if (Object.hasOwn(NARROWING_PICKS, `${tool.name}.${name}`)) return [];
+    // A name that only contains a setting's (`narrowMcpProfile`, `mcp_profile_override`) counts too.
+    const normalized = normalize(name);
+    const key =
+      PERSON_ONLY.get(normalized) ??
+      [...PERSON_ONLY].find(([setting]) => normalized.includes(setting))?.[1];
     return key === undefined ? [] : [key];
   });
+
+/**
+ * Tool fields named after a person-only setting that can only take tools away, by tool and field,
+ * each with where that is enforced. The setting's own name, and the field on any other tool, are
+ * still found.
+ */
+const NARROWING_PICKS: Readonly<Record<string, string>> = {
+  "delegate_task.narrowMcpProfile":
+    "the sub-agent's MCP profile: refused unless within what it gets without it, and cut to that on every read (fork/delegateMcpProfile.ts, mcpProfileResolve.ts starterPick)",
+};
 
 /** Keys that give a schema a shape; a node with none of them takes any value. */
 const SHAPED = ["type", "$ref", "anyOf", "oneOf", "allOf", "enum", "const", "properties", "items"];
@@ -164,6 +182,10 @@ const openKeyPaths = (schema: unknown, at = "$"): ReadonlyArray<string> => {
     // (the test below): only a record, whose value has a schema here, keeps one.
     (node.additionalProperties !== null && typeof node.additionalProperties === "object") ||
     node.patternProperties !== undefined ||
+    // A record of values of any shape names no value schema at all: a bare object type.
+    (node.type === "object" &&
+      node.properties === undefined &&
+      node.additionalProperties === undefined) ||
     !SHAPED.some((key) => key in node);
   const children = (value: unknown): ReadonlyArray<readonly [string, unknown]> =>
     value !== null && typeof value === "object" ? Object.entries(value) : [];
@@ -219,6 +241,10 @@ const openKeysIn = (tool: Tool.Any): ReadonlyArray<string> => [
 /** ModelSelection reads its fields leniently, then decodes to a closed shape. */
 const MODEL_SELECTION =
   "upstream's ModelSelection (contracts modelSelection.ts) decodes these to a string instance id, a model name and options as id/value pairs; nothing else is kept";
+/** A turn's result schema. */
+const OUTPUT_SCHEMA =
+  "the JSON schema a turn's submitted result must match, kept with that turn; never merged into settings";
+
 /** A child's model options. */
 const TARGET_OPTIONS =
   "model options for the new thread, each checked against its model's options (an unknown id is refused); they go to that thread's model selection only";
@@ -227,6 +253,10 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
   "create_threads $.threads[].target.options": TARGET_OPTIONS,
   "delegate_task $.target.options": TARGET_OPTIONS,
   "list_issues $.cursors": "paging cursors handed back to the issue tracker; read only",
+  "t3_pending_request $.answers":
+    "a pending question's answers, handed to the provider as the reply; never merged into settings",
+  "t3_thread_launch $.outputSchema": OUTPUT_SCHEMA,
+  "t3_thread_send $.outputSchema": OUTPUT_SCHEMA,
   "t3_project_create $.defaultModelSelection.instanceId": MODEL_SELECTION,
   "t3_project_create $.defaultModelSelection.model": MODEL_SELECTION,
   "t3_project_create $.defaultModelSelection.options": MODEL_SELECTION,
@@ -326,6 +356,33 @@ describe("person-only fork settings", () => {
     expect(found).toEqual([]);
   });
 
+  it("catches a field named after one even on delegate_task; only a reviewed narrowing pick passes", () => {
+    const fields = (name: string, keys: ReadonlyArray<string>) =>
+      Tool.make(name, {
+        parameters: Schema.Struct(
+          Object.fromEntries(keys.map((key) => [key, Schema.optionalKey(Schema.String)])),
+        ),
+      });
+    // The setting's own name on delegate_task, and a name that only contains it, are still found.
+    expect(personOnlyKeysIn(fields("delegate_task", ["narrowMcpProfile", "mcpProfile"]))).toEqual([
+      "mcpProfile",
+    ]);
+    expect(personOnlyKeysIn(fields("delegate_task", ["mcp_profile_override"]))).toEqual([
+      "mcpProfile",
+    ]);
+    // The reviewed pick on any other tool is found.
+    expect(personOnlyKeysIn(fields("t3_thread_launch", ["narrowMcpProfile"]))).toEqual([
+      "mcpProfile",
+    ]);
+    // Each reviewed pick is a field its tool really has, so no stale entry lets one through.
+    for (const entry of Object.keys(NARROWING_PICKS)) {
+      const [toolName = "", field = ""] = entry.split(".");
+      const tool = tools.get(toolName);
+      expect(tool, entry).toBeDefined();
+      expect(propertyNames(Tool.getJsonSchema(tool!)), entry).toContain(field);
+    }
+  });
+
   it("catches a tool whose input names one, in any spelling or depth", () => {
     for (const [field, key] of [
       ["mcpProfile", "mcpProfile"],
@@ -358,6 +415,7 @@ describe("person-only fork settings", () => {
       parameters: Schema.Struct({
         threadId: Schema.String,
         patch: Schema.Record(Schema.String, Schema.String),
+        loose: Schema.Record(Schema.String, Schema.Unknown),
         options: Schema.Struct({ extra: Schema.Unknown, list: Schema.Array(Schema.Unknown) }),
         either: Schema.Union([Schema.String, Schema.Record(Schema.String, Schema.Number)]),
       }),
@@ -365,6 +423,7 @@ describe("person-only fork settings", () => {
     expect(openKeysIn(tool).toSorted()).toEqual(
       [
         "fake_open $.patch",
+        "fake_open $.loose",
         "fake_open $.options.extra",
         "fake_open $.options.list[]",
         "fake_open $.either",
@@ -475,7 +534,10 @@ describe("MCP profile T3 tool groups", () => {
     expect(Object.keys(MCP_T3_TOOLKIT_GROUPS).toSorted()).toEqual(toolkitFolders().toSorted());
     const used = new Set(
       [...toolsByFolder].flatMap(([folder, names]) =>
-        [...names].map((name) => mcpT3ToolGroup(folder, name)),
+        [...names].flatMap((name) => [
+          mcpT3ToolGroup(folder, name),
+          ...mcpT3ToolNarrowGroups(folder, name),
+        ]),
       ),
     );
     expect(MCP_T3_TOOL_GROUPS.filter((group) => !used.has(group))).toEqual([]);
@@ -546,8 +608,36 @@ describe("MCP profile T3 tool groups", () => {
   it("gives every group of MCP_T3_TOOL_GROUPS a tool in the T3 tool filter's table", () => {
     // A group added to the contracts (a new toolkit, or tools moved) with no toolkit behind it in the
     // filter would be offered in Settings and keep nothing.
-    const used = new Set(T3_TOOL_GROUPS.values());
+    const used = new Set<string>([
+      ...T3_TOOL_GROUPS.values(),
+      ...[...T3_TOOL_NARROW_GROUPS.values()].flat(),
+    ]);
     expect(MCP_T3_TOOL_GROUPS.filter((group) => !used.has(group))).toEqual([]);
+  });
+
+  it("names each narrow group's tools in their toolkits, within its whole groups (#980)", () => {
+    for (const [narrow, kits] of Object.entries(MCP_T3_NARROW_GROUP_TOOLS)) {
+      const wholes = MCP_T3_NARROW_GROUPS[narrow as keyof typeof MCP_T3_NARROW_GROUPS] ?? [];
+      expect(wholes, narrow).not.toEqual([]);
+      const homes = new Set<string>();
+      for (const [toolkit, names] of Object.entries(kits)) {
+        for (const name of names) {
+          expect(toolsByFolder.get(toolkit)?.has(name), `${toolkit} has ${name}`).toBe(true);
+          const home = mcpT3ToolGroup(toolkit, name);
+          // Within its whole groups, so a profile with all of them keeps the narrow group's tools.
+          expect(wholes, `${toolkit}/${name} -> ${home}`).toContain(home);
+          homes.add(home);
+        }
+      }
+      // Each whole group listed has one of its tools, so the containment is not wider than real.
+      expect([...wholes].toSorted(), narrow).toEqual([...homes].toSorted());
+    }
+    // No other group is narrow, and no tool is in a narrow group of a toolkit that lacks it.
+    expect(Object.keys(MCP_T3_NARROW_GROUPS).toSorted()).toEqual(
+      Object.keys(MCP_T3_NARROW_GROUP_TOOLS).toSorted(),
+    );
+    expect(mcpT3ToolNarrowGroups("project", "t3_thread_send")).toEqual([]);
+    expect(mcpT3ToolNarrowGroups("orchestrator", "t3_thread_send")).toEqual(["message"]);
   });
 
   it("does not allow a tool this build does not know", () => {
