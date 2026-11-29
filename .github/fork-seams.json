@@ -800,14 +800,9 @@
       "added": [
         "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
         "const forkIndexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: checkpoint restores stop it",
-        "Effect.tap((fiber) => forkIndexRefreshes.track(worktreePath, fiber)), // Fork: restores stop it"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
-        ]
-      }
+        "Effect.tap((fiber) => forkIndexRefreshes.track(worktreePath, fiber)), // Fork: restores stop it",
+        "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
+      ]
     },
     "apps/web/src/components/CommandPaletteContent.tsx": {
       "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
