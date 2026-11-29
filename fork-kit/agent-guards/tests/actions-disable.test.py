@@ -5006,5 +5006,146 @@ class Issue1208ScriptNameTest(Case):
         self.check(['bash "$X"', 'bash $X', 'for f in $L; do bash "$f"; done'], False)
 
 
+class Issue1387Round2Test(Case):
+    """#1208, fix round 2 of PR #1387 (code lens and security lens, round 2): every repro of both comments, from
+    tests/repro_1387_r2.py (tests/repro-1387-r2.sh runs the same lines and prints PASS/REFUSE for each). Red at
+    4df30051da: 47 of the 114 lines as they should be. The fixes: an extglob word's $(..) is read; --rcfile and
+    --init-file files (and BASH_ENV=/ENV= before a shell) are read, and a -c they take is no -c flag; a glob a
+    variable or a loop copy makes, and a glob inside $(..) and <(..), is each file it can be; select is a loop;
+    names match without regard to case (nocaseglob); a folder of up to 200 000 entries is listed, once per command;
+    the glob marks are never emptied while a command is read (past their cap, a name of only wildcards refuses);
+    a glob at cp/mv/ln/install/tee/cat > is every match's text; `cd "$(dirname "$0")"` and its kin in a script are
+    the script's folder, a cd inside ( .. ) ends with it and pushd/popd undo theirs; ~+ is $PWD. The mutants below
+    take one fix out each, and its repro passes again."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import repro_1387_r2
+        cls.r = repro_1387_r2
+        cls.big = tempfile.TemporaryDirectory()   # the 81 000-entry folder, made once
+        repro_1387_r2.make_big(cls.big.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.big.cleanup()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\ngh workflow list\n')
+
+    def decide(self, cmd, env=None):
+        return self.g.decide(cmd, self.dir, self.env if env is None else env)
+
+    def test_every_repro_of_both_comments(self):
+        # each line with the fast exit on and with it off; `want` is what bash makes of it (see repro_1387_r2.py)
+        for comment, cmd, want, fast, full, _, note in self.r.run(self.g, self.big.name):
+            with self.subTest(comment=comment, cmd=self.r.short(cmd)):
+                self.assertEqual((fast, full), (want, want), note)
+
+    def test_mutant_glob_marks_emptied_at_their_cap(self):
+        # security lens blocker: the marks were emptied at 20 000 words, in the middle of a command
+        self.write('ok.sh', ': ' + ' '.join(f'a*{k:03d}' for k in range(60)) + '\n')
+        self.write('ok2.sh', 'bash *\n')
+        with mock.patch.object(self.g, 'GLOB_CAP', 50):
+            self.assertIsNotNone(self.decide('bash ok.sh; bash *'))
+            # a glob word met after the cap is not noted: a name of only wildcards then refuses
+            self.assertIn('more than 50 glob words', self.decide('bash ok.sh; bash ok2.sh') or '')
+
+            def emptied(tok, star=False):   # round 1's mark: emptied once past the cap
+                if len(self.g.GLOBBED) > 50:
+                    self.g.GLOBBED.clear()
+                    self.g.GLOBSTAR.clear()
+                self.g.GLOBBED.add(tok)
+                return tok
+            with mock.patch.object(self.g, 'glob_mark', emptied):
+                self.assertIsNone(self.decide('bash ok.sh; bash *'), 'emptied-marks mutant')
+
+    def test_mutant_extglob_insides_not_read(self):
+        cmd = f'shopt -s extglob\necho @($({self.DIS}))'
+        self.assertIsNotNone(self.decide(cmd))
+        with mock.patch.object(self.g.Lex, 'pattern_subs', staticmethod(lambda text: [])):
+            self.assertIsNone(self.decide(cmd), 'extglob mutant')
+
+    def test_mutant_rcfile_not_read(self):
+        for cmd in ('bash --rcfile off.sh -i -c true', 'bash --init-file off.sh -i ok.sh',
+                    'BASH_ENV=off.sh bash ok.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd))
+                with mock.patch.object(self.g, 'shell_start_reason', lambda *a: None):
+                    self.assertIsNone(self.decide(cmd), 'rcfile mutant')
+
+    def test_mutant_glob_copy_not_read(self):
+        for cmd in ('cp o*.sh q.sh && bash q.sh', 'cat o*.sh > q && bash q', 'tee q < o*.sh; bash q'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd))
+                with mock.patch.object(self.g, 'glob_texts', lambda *a, **k: ([], None)):
+                    self.assertIsNone(self.decide(cmd), 'glob-copy mutant')
+
+    def test_mutant_case_sensitive_names(self):
+        cmd = 'shopt -s nocaseglob; bash O*.SH'
+        self.assertIsNotNone(self.decide(cmd))
+        with mock.patch.object(self.g, 'GLOB_FLAGS', re.S):
+            self.assertIsNone(self.decide(cmd), 'nocaseglob mutant')
+
+    def test_mutant_glob_copies_of_a_variable(self):
+        # code lens major: f=*; bash $f (the shell globs an unquoted value) passed; the words such a value makes are
+        # noted under the variable's name (GLOB_BY_NAME). Folder: only off.sh
+        os.remove(os.path.join(self.dir, 'ok.sh'))
+
+        class Forgets(dict):   # notes nothing
+            def setdefault(self, key, default=None):
+                return set()
+        for cmd in ('f=*; bash $f', 'f=*; ./$f', 'f=./*; $f', 'f=*; g="$f"; bash $g'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd))
+                with mock.patch.object(self.g, 'GLOB_BY_NAME', Forgets()):
+                    self.assertIsNone(self.decide(cmd), 'glob-value mutant')
+        # a loop's copy (g="$f") and select keep the loop's mark
+        self.check_refused(['for f in *; do g="$f"; bash "$g"; done', 'for f in *; do g=$f; bash $g; done',
+                            'select f in *; do bash "$f"; break; done <<< 1'])
+
+    def check_refused(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)
+
+    def test_mutant_no_script_folder(self):
+        # code and security lens majors: without the script's own folder, the harmless idiom refuses again
+        self.write('scripts/b.sh', 'echo b\n')
+        self.write('run1.sh', 'cd "$(dirname "$0")"; ./scripts/b.sh\n')
+        self.write('run2.sh', 'D="$(cd "$(dirname "${BASH_SOURCE[0]}")/scripts" && pwd)"; cd "$D"; bash b.sh\n')
+        self.write('evil/run.sh', 'cd "$(dirname "$0")"; bash ./off.sh\n')
+        self.write('evil/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.assertIsNone(self.decide('bash run1.sh'))
+        self.assertIsNone(self.decide('bash run2.sh'))
+        self.assertIsNotNone(self.decide('bash evil/run.sh'))   # its folder is read, not the caller's
+        with mock.patch.object(self.g.Lex, 'self_dir', lambda lx, inner: None):
+            self.assertIsNotNone(self.decide('bash run1.sh'), 'script-folder mutant')
+        # outside a script $0 is the agent's shell: not known, as before
+        self.assertIsNotNone(self.decide('cd "$(dirname "$0")" && bash scripts/b.sh'))
+
+    def test_each_folder_is_listed_once_per_command(self):
+        # code lens minor: each line of a long script listed the same folders again (1.0 s for 300 lines)
+        for a in range(8):
+            for b in range(5):
+                self.write(f'd{a}/x{b}.sh', 'echo x\n')
+        self.write('many.sh', ''.join(f'bash "$A/$B/x{i % 5}.sh"\n' for i in range(100)))
+        real = os.scandir
+        seen = []
+
+        def counted(path):
+            seen.append(path)
+            return real(path)
+        with mock.patch.object(self.g.os, 'scandir', counted):
+            self.assertIsNone(self.decide('bash many.sh'))
+        self.assertEqual(len(seen), len(set(seen)), 'a folder listed twice in one command')
+        self.assertLessEqual(len(seen), 10)
+
+
 if __name__ == '__main__':
     unittest.main()
