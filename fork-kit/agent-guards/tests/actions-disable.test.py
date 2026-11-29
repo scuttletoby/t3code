@@ -732,6 +732,19 @@ ATTACKS = {
         'printf -v c \'gh workflow %sable 1\' dis; eval "$c"',
         "printf 'gh api -X PUT repos/a/b/actions/perm%sions -F enabled=false' iss | sh",
     ],
+    # #1208 fix round 1: a script name the guard cannot spell out, in every shape the two lenses found (FILES holds
+    # sub/dis.sh, which makes the refused call); each also stays off the fast path (fast.test.py runs these too)
+    'a script name the guard cannot spell out (#1208)': [
+        'bash sub/*', 'bash s*/*', 'bash */*', 'sh ./sub/*.*', 'source sub/???.??', '. sub/[d]*', './sub/*',
+        'bash "$PWD/sub/dis.sh"', '"$PWD/sub/dis.sh"', 'bash "$(pwd)/sub/../sub/dis.sh"', 'bash */dis.sh',
+        'bash -e sub/d*.sh', 'bash -i sub/d*.sh', 'bash -l "$PWD/sub/dis.sh"', 'dash -e sub/d*.sh',
+        'bash -O extglob sub/dis.sh', 'bash +O nullglob sub/dis.sh', 'bash --rcfile /dev/null sub/dis.sh',
+        'bash -$X sub/ok.sh', 'bash $OPTS sub/dis.sh',
+        'bash < sub/d*.sh', 'cat sub/d*.sh | bash',
+        'shopt -s extglob\nbash sub/@(dis).sh', 'bash -O extglob -c "bash sub/+(d)is.sh"',
+        'for d in */; do bash "$d/dis.sh"; done', 'for f in "$PWD"/sub/d*.sh; do bash "$f"; done',
+        'eval bash sub/dis.sh', 'cd "$X" && bash dis.sh', 'cd s*b && bash dis.sh', 'cd "$(echo sub)" && ./d*.sh',
+    ],
 }
 
 # Harmless, but refused: the guard cannot prove it from the text. Each refusal says what to change (the hint).
@@ -757,6 +770,10 @@ OVER_REFUSED = [
     ('printf "%s\\n" 12 | xargs gh', 'literal words'),
     ("echo 'gh pr list' | bash", 'plain Bash'),
     ("sometool commit -m 'fix the guard' tests/test_guard.py", 'name its folder'),
+    # #1208 fix round 1 (guards refuse, not trust): a script name the guard cannot follow to every file it can be
+    ('cd "$X" && bash vars.sh', 'cd /full/path'),        # a folder the guard cannot know
+    ('bash -$X vars.sh', "shell's flags out"),           # a shell flag that may take the next word
+    ('zsh -9 vars.sh', "shell's flags out"),             # a flag letter the guard does not know
 ]
 
 # What still has to pass: reads, the re-enable, and ordinary writes that only look alike.
@@ -4781,7 +4798,11 @@ class Issue1208ScriptNameTest(Case):
     (`bash $((1)).sh`, `bash "$PWD/off.sh"`), comes from a `for` over a glob, or looks like an assignment (`bash
     a=b.sh` runs the file a=b.sh). The rule: when the name shows some of itself (a letter, `.sh`), every file in the
     folder whose name it can be is read as the script, as `bash off.sh` reads off.sh. A name that shows nothing of
-    itself (`bash "$X"`) is read as before: a script the guard cannot name."""
+    itself (`bash "$X"`) is read as before: a script the guard cannot name.
+    Fix round 1 (both lenses; guards refuse, not trust): a glob of only wildcards (`bash *`) is each file it can be;
+    the path after a hidden part is followed to any depth; a shell's flags no longer hide its script; `bash < o*.sh`
+    and `cat o*.sh | bash` are read; extglob words, `for` values with a $ part, eval, and a `cd` the guard cannot
+    follow are covered; and a search that stops at a limit refuses instead of passing what it did not read."""
     DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
 
     def setUp(self):
@@ -4833,14 +4854,146 @@ class Issue1208ScriptNameTest(Case):
         self.check(['bash $((2)).sh', 'bash "$X.sh"', 'bash "${N}f.sh"'], True)
         self.check(['bash 2.sh'], False)
 
-    def test_a_large_folder_is_looked_at_up_to_its_cap(self):
-        for k in range(30):
-            self.write(f'k{k:02d}.sh', '#!/bin/sh\ntrue\n')
-        with mock.patch.object(self.g, 'NAME_SCAN', 0):   # no entry looked at: nothing to read, as on main
-            self.assertIsNone(self.decide('bash *f.sh'))
-        with mock.patch.object(self.g, 'NAME_READ', 1):   # past NAME_READ files (k00.sh): looked through for tokens
-            self.assertIn('off.sh names', self.decide('bash *.sh'))
-        self.assertIn('the script off.sh holds', self.decide('bash *.sh'))
+    def refused_both_ways(self, cmds, cwd=None):
+        """Each command is refused, by the full reading and with the fast exit on, and is never fast."""
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.g.quick_pass(cmd), cmd)
+                self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+                with mock.patch.object(self.g, 'QUICK', False):
+                    self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+
+    def test_a_limit_refuses(self):
+        # round 1, both lenses: past a limit the search stopped and some files were never read, so the command is
+        # refused (on c0ed8c8e63 it passed: the folder cap and the read cap let the rest through unread)
+        for k in range(60):
+            self.write(f'k{k:02d}.txt', '', 0o644)
+        with mock.patch.object(self.g, 'NAME_SCAN', 50):   # more folder entries than it looks through
+            for cmd in ('bash o*.sh', 'bash "$PWD/off.sh"', 'bash $((1))ff.sh', 'bash ok*.sh'):
+                self.assertIn('could not check every file', self.decide(cmd) or '', cmd)
+        with mock.patch.object(self.g, 'NAME_READ', 1):   # more files it can be than it reads whole
+            self.assertIn('more than 1 files it can be', self.decide('bash *.sh') or '')
+        self.assertIsNone(self.decide('bash ok*.sh'))   # within the limits: read, and harmless
+
+    def test_the_limits_at_their_real_size(self):
+        # the lens repros as they were: a folder of 4001 entries beside zz/off.sh, and 65 scripts of which the last
+        # runs another file (the 64 read whole were harmless; zz.sh was only looked through for tokens)
+        for k in range(4001):
+            self.write(f'aa/f{k}', '', 0o644)
+        self.write('zz/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways(['bash */off.sh', 'bash "$PWD/zz/off.sh"'])
+        self.tmp.cleanup()
+        os.makedirs(self.dir)
+        for k in range(64):
+            self.write(f'a{k:02d}.sh', 'true\n')
+        self.write('zz.sh', 'bash hide/run.txt\n')
+        self.write('hide/run.txt', self.DIS + '\n', 0o644)
+        self.refused_both_ways(['for f in *.sh; do bash "$f"; done', 'bash *.sh'])
+
+    def test_a_name_of_only_wildcards_is_each_file_it_can_be(self):
+        # a glob is no variable: the folder decides what it is, and the guard can look (security lens blocker 2)
+        self.refused_both_ways(['bash *', 'bash ./*', 'bash *.*', 'bash ?*', 'bash [o]*', 'bash [a-z]*',
+                                'bash ???.??', 'sh *', 'source *', '. ./*', './*', 'for f in *; do bash "$f"; done',
+                                'bash < *', 'cat * | bash'])
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        for cmd in ('bash *', 'bash ./*', 'for f in *; do bash "$f"; done', './*', 'cat * | bash'):
+            with self.subTest(cmd=cmd):   # a folder whose files are harmless
+                self.assertIsNone(self.g.decide(cmd, os.path.join(self.dir, 'clean'), self.env), cmd)
+
+    def test_a_hidden_part_at_any_depth(self):
+        # hidden text, then a path written out: followed part by part (both lenses: one folder down only, before)
+        self.write('a/b/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        os.remove(os.path.join(self.dir, 'off.sh'))
+        self.write('sub/keep', '', 0o644)
+        self.refused_both_ways(['bash "$PWD/a/b/off.sh"', 'bash "$(pwd)/a/b/off.sh"', '"$PWD/a/b/off.sh"',
+                                'bash "$X/a/b/off.sh"', 'bash */*/off.sh', 'bash */b/off.sh', 'bash a/*/o*.sh',
+                                'shopt -s globstar; bash **/off.sh', 'bash "$PWD"/a/b/o*.sh',
+                                'bash "$PWD/sub/../a/b/off.sh"'])
+        self.refused_both_ways(['bash "$PWD/../a/b/off.sh"', 'bash "$(pwd)/../a/./b/off.sh"'],
+                               os.path.join(self.dir, 'sub'))
+        # in quotes a * is a letter: the file o*.sh, which is not there
+        self.check(['bash "$PWD/a/b/o*.sh"', 'bash "$PWD/a/off.sh"'], False)
+        # mutant: a hidden part stands for one folder level only (no level, as $PWD is, is not tried)
+        with mock.patch.object(self.g, 'hidden_levels', lambda: (1,)):
+            self.assertIsNone(self.decide('bash "$PWD/a/b/off.sh"'), 'hidden_levels mutant')
+
+    def test_a_shells_flags_hide_no_script(self):
+        # code lens major, security lens major and minor: -e -i -l are switches, -o -O +O --rcfile take a word
+        self.refused_both_ways(['bash -i o*.sh', 'bash -l o*.sh', 'bash -i "$PWD/off.sh"', 'bash -e o*.sh',
+                                'sh -e ./of[f].sh', 'bash -e "$PWD/off.sh"', 'dash -e o*.sh', 'bash -eo pipefail o*.sh',
+                                'bash -O extglob off.sh', 'bash +O nullglob off.sh', 'bash --rcfile /dev/null off.sh',
+                                'bash --init-file /dev/null o*.sh', 'bash +x off.sh', 'bash -- o*.sh',
+                                'bash - off.sh'])
+        self.write('5', f'{self.DIS}\n')
+        self.refused_both_ways(['bash 5'])   # after a shell a number is the script, not a time
+        # a flag the guard cannot read may take the next word: which word is the script is not known
+        self.refused_both_ways(['bash -$X ok.sh', 'zsh -9 ok.sh', 'bash $OPTS off.sh', 'bash "$@" off.sh'])
+        self.check(['bash -x ok.sh', 'bash -o pipefail ok.sh', 'bash -O extglob ok.sh', 'bash --norc ok.sh',
+                    'cat ok.sh | bash -s -- --flag', 'bash -c "echo hi" x', 'bash -$X', 'bash $OPTS ok.sh'], False)
+
+    def test_a_script_on_stdin(self):
+        # security lens major: the same glob at a redirect, and through cat
+        self.refused_both_ways(['bash < o*.sh', 'cat o*.sh | bash', 'sh < ./of?.sh', 'cat ./o* | sh',
+                                'bash -s < o*.sh', 'cat "$PWD"/o*.sh | bash'])
+        self.check(['bash < ok*.sh', 'cat ok*.sh | bash', 'cat o*.sh', 'wc -l < o*.sh', 'bash < "$X"'], False)
+
+    def test_extglob_names(self):
+        # security lens major: bash reads @(..) +(..) as one word with extglob on (a syntax error with it off)
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        self.refused_both_ways(['shopt -s extglob\nbash @(off).sh', 'shopt -s extglob\nbash +(of)f.sh',
+                                'bash -O extglob -c "bash @(off).sh"', 'shopt -s extglob\nbash !(ok).sh',
+                                'shopt -s extglob\nfor f in @(off).sh; do bash "$f"; done'])
+        self.check(['!(false) && echo hi', 'echo "a@(b)"', 'echo a@b'], False)
+        # an extglob part is read as any text: @(ok).sh is *.sh here, and off.sh is one (a known over-refusal)
+        self.assertIsNotNone(self.decide('shopt -s extglob\nbash @(ok).sh'))
+        self.assertIsNone(self.g.decide('shopt -s extglob\nbash @(ok).sh', os.path.join(self.dir, 'clean'),
+                                        self.env))
+
+    def test_for_values_with_hidden_parts(self):
+        # code lens major: a value with a $ part, and */ with // in the body
+        self.write('sub/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways(['for d in */; do bash "$d/off.sh"; done', 'bash "$PWD//sub/off.sh"',
+                                'bash "$PWD/sub//off.sh"', 'for f in "$PWD"/o*.sh; do bash "$f"; done',
+                                'for f in "$PWD"/sub/*; do "$f"; done'])
+        self.check(['for f in "$PWD"/ok*.sh; do bash "$f"; done', 'for d in */; do ls "$d"; done'], False)
+
+    def test_eval_and_a_cd_the_guard_cannot_follow(self):
+        # security lens minor (on main too): eval's text is the command after eval; after a cd to a folder the
+        # guard cannot know, a script named from that folder can be any file of that name
+        w = os.path.join(self.dir, 'w')
+        self.write('w/sub/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('w/ok2.sh', '#!/bin/sh\ngh workflow list\n')
+        self.refused_both_ways(['eval bash off.sh', 'eval bash ./o*.sh', 'eval "bash off.sh"'])
+        self.refused_both_ways(['cd "$X" && bash off2.sh', 'cd s* && bash off2.sh', 'cd "$(echo sub)" && bash o*.sh',
+                                'cd "$X" && ./off2.sh', 'cd "$X"; source ok2.sh', 'pushd "$X"; bash o*.sh',
+                                'cd "$X" && bash /dev/null; bash ok2.sh'], w)
+        self.assertIn('cd /full/path', self.g.decide('cd "$X" && bash ok2.sh', w, self.env))
+        # resolved: an absolute name, a cd inside $(..) (it moves only that shell), a glob cd whose folders hold
+        # no such script
+        for cmd in (f'cd "$X" && bash {w}/ok2.sh', 'r="$(cd "$X" && pwd)"; bash ok2.sh', 'cd s* && bash ok2.sh',
+                    'cd "$X" && bash "$X/ok2.sh"', 'cd "$X" && ls -la', 'eval bash ok2.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, w, self.env), cmd)
+
+    def test_a_glob_too_deep_to_read_is_refused(self):
+        # a glob in a script that scripts run: its files would only be looked through for tokens, so it refuses
+        self.write('l1.sh', 'bash l2.sh\n')
+        self.write('l2.sh', 'bash ok*.sh\n')
+        self.write('l3.sh', 'bash ok.sh\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.assertIsNone(self.decide('bash l3.sh'))
+        # mutant: the guard reads one level deeper; the same glob is then read whole, and is harmless
+        with mock.patch.object(self.g, 'MAX_DEPTH', self.g.MAX_DEPTH + 1):
+            self.assertIsNone(self.decide('bash l1.sh'), 'depth mutant')
+
+    def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
+        # the tests above find the bug they are for: with no refusal at a limit, the capped search passes again
+        for k in range(60):
+            self.write(f'k{k:02d}.txt', '', 0o644)
+        with mock.patch.object(self.g, 'NAME_SCAN', 50), mock.patch.object(self.g, 'name_limit', lambda *a: None):
+            self.assertIsNone(self.decide('bash o*.sh'), 'name_limit mutant')
+        with mock.patch.object(self.g, 'NAME_READ', 1), mock.patch.object(self.g, 'name_limit', lambda *a: None):
+            self.assertIsNone(self.decide('bash *.sh'), 'name_limit mutant (reads)')
 
     def test_shapes_of_the_issue_already_refused_on_main(self):
         # listed in #1208 too, refused on 0eb2ed8fd4 already (${D:-.} since 5ada0a3bac): kept as they are
