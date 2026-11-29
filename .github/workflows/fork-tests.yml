@@ -153,6 +153,8 @@ jobs:
       fleet_mode: ${{ steps.route.outputs.mode }}
       fleet_attempt: ${{ steps.route.outputs.attempt }}
       fleet_watch: ${{ steps.route.outputs.watch || 'false' }}
+      # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
+      tested_main: ${{ steps.tested.outputs.tested_main }}
       # The memory pressure probe's time limit in seconds (fork-ci-pressure.py, the first and last step of each
       # app job), here only. fork-ci-rerun.py reads no note from a job whose end step took this long
       # (.github/fork-ci-rerun.json probe_limit_seconds is the same number: fork-ci-pressure.test.py).
@@ -235,8 +237,9 @@ jobs:
             # A pull request's head: its merge commit, as the pull request's own run tests it.
             if [[ -z "$DEFAULT_BRANCH" || "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
               numbers=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
-                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | .number | tostring] | join(" ")')
-              read -r -a prs <<< "$numbers"
+                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | "\(.number)=\(.base.ref)"] | join(" ")')
+              read -r -a pairs <<< "$numbers"
+              prs=("${pairs[@]%%=*}")
               if (( ${#prs[@]} != 1 )); then
                 echo "::error::head run on $BRANCH: ${#prs[@]} open pull requests from this repository have it as their head; a head run tests one pull request's merge commit, so it fails"
                 exit 1
@@ -251,6 +254,8 @@ jobs:
                 exit 1
               fi
               sha=$merge
+              # The branch the pull request merges into: the `tested` step records a main commit only when it is main.
+              echo "pr_base=${pairs[0]#*=}" >> "$GITHUB_OUTPUT"
               echo "Head run of pull request #${prs[0]}: every job tests its merge commit \`$sha\` (head \`$RUN_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -271,6 +276,53 @@ jobs:
           done
           echo "test_packages=" >> "$GITHUB_OUTPUT"
           echo "mobile_native=$HEAD_RUN" >> "$GITHUB_OUTPUT"
+
+      # The main commit this run tested (#862): fork_ci_result posts it as a notice titled `tested main`, so the merge
+      # conveyor can tell how many merges old a green run is. A pull request run into main (or a head run of a pull
+      # request into main) tests GitHub's merge commit, whose first parent is the main commit the head was merged onto,
+      # and whose second parent must be the head (else: none). A push to the main branch, a head run on it and a
+      # release run of the name `main` test main itself, recorded only when the tested commit is the one this run's
+      # checks land on (a release run of `main` dispatched on another branch tests main's tip, not that branch's head).
+      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag): empty. Never
+      # fails the run; the conveyor checks the commit is on main and reruns when it is not (fail closed). Test:
+      # fork-ci-tested-main.test.py.
+      - name: Tested main
+        id: tested
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUN_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ inputs.ref }}
+          HEAD_RUN: ${{ inputs.head == true }}
+          RESOLVED: ${{ steps.resolve.outputs.sha }}
+          PR_BASE: ${{ steps.resolve.outputs.pr_base }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          tested=$(git rev-parse --verify -q "${RESOLVED:-HEAD}^{commit}" || true)
+          base=""
+          merge_base(){ # the merge commit's first parent, when its second parent is the head ($1)
+            [[ -n "$1" && "$(git rev-parse --verify -q "$tested^2^{commit}" || true)" == "$1" ]] || return 0
+            base=$(git rev-parse --verify -q "$tested^1^{commit}" || true)
+          }
+          on_main=false
+          [[ -n "$DEFAULT_BRANCH" && "$RUN_REF" == "refs/heads/$DEFAULT_BRANCH" ]] && on_main=true
+          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" ]]; then
+            :
+          elif [[ -z "$REF" ]]; then
+            if [[ "$EVENT" == pull_request ]]; then
+              [[ "$BASE_REF" == "$DEFAULT_BRANCH" ]] && merge_base "$PR_HEAD"
+            elif [[ "$EVENT" == push && "$on_main" == true && "$tested" == "$RUN_SHA" ]]; then
+              base=$tested
+            fi
+          elif [[ "$HEAD_RUN" == true && "$on_main" == false ]]; then
+            [[ "$PR_BASE" == "$DEFAULT_BRANCH" ]] && merge_base "$RUN_SHA"
+          elif [[ ("$HEAD_RUN" == true || "$REF" == "$DEFAULT_BRANCH") && "$on_main" == true && "$tested" == "$RUN_SHA" ]]; then
+            base=$tested
+          fi
+          echo "Tested main: ${base:-none} (tested ${tested:-unknown})."
+          echo "tested_main=$base" >> "$GITHUB_OUTPUT"
 
       # Where each Linux job below runs (.github/scripts/fork-fleet.py route). It
       # calls no API and never fails for the fleet: a pool counts only with a
@@ -2003,3 +2055,19 @@ jobs:
               | ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) as $ran
               | "| \(.name) | \($queued)s | \($ran / 60 | floor)m \($ran % 60)s |"'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The main commit this run tested (the `changes` job's `tested` step), for the merge conveyor (#862): it
+      # reads this notice from the fork-ci-result check of a green head. The job's last step, with no `if`: it runs
+      # only when every step before it passed (the refusal of an outside pull request, every job passed, every
+      # listed test's record, the transfer measurements), so a red or cancelled result never carries the notice.
+      # None, no notice: the conveyor reruns.
+      - name: Tested main
+        env:
+          TESTED_MAIN: ${{ needs.changes.outputs.tested_main }}
+        run: |
+          if [[ "$TESTED_MAIN" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::notice title=tested main::$TESTED_MAIN"
+            echo "Tested main: \`$TESTED_MAIN\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Tested main: none (this run tested no main commit)" >> "$GITHUB_STEP_SUMMARY"
+          fi
