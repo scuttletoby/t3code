@@ -13,6 +13,8 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -362,6 +364,67 @@ it.layer(layerTest)("fork placement P7: delegate_task's check before a linked ma
       ),
   );
 
+  it.effect(
+    "a pin older than 7 days is not sent, even before the next write: the retry is checked again",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { parent, first, root } = yield* makeRepos;
+          const baseDir = path.join(root, "state");
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+          );
+          const file = path.join(stateDir, "placed-worktree-pins.json");
+          const keyOf = (clientRequestId: string) =>
+            [caller.requestNamespace, caller.threadId, clientRequestId]
+              .map(encodeURIComponent)
+              .join(":");
+          const now = yield* DateTime.now;
+          const daysAgo = (days: number) =>
+            DateTime.formatIso(DateTime.subtractDuration(now, Duration.days(days)));
+          const stale = "a".repeat(40);
+          const recent = "b".repeat(40);
+          yield* fs.writeFileString(
+            file,
+            JSON.stringify({
+              version: 1,
+              pins: {
+                [keyOf("old")]: { commitSha: stale, recordedAt: daysAgo(8) },
+                [keyOf("recent")]: { commitSha: recent, recordedAt: daysAgo(6) },
+              },
+            }),
+          );
+          const pin = yield* remoteWorktree("enforce", parent, baseDir);
+          const launchOf = (spread: PlacedWorktree.RemoteWorktreeSpread) =>
+            PlacedWorktree.launchWorkspace({ isolation: "worktree", ...spread });
+          const at = (baseRef: string) => ({
+            workspaceStrategy: { type: "worktree", baseRef, startFromOrigin: false } as const,
+          });
+          // A pin within 7 days stands, unchecked.
+          assert.deepStrictEqual(
+            launchOf(yield* pin(caller, { isolation: "worktree", clientRequestId: "recent" })),
+            at(recent),
+          );
+          // The 8-day-old one is checked again as a new call and gets today's pushed commit.
+          assert.deepStrictEqual(
+            launchOf(yield* pin(caller, { isolation: "worktree", clientRequestId: "old" })),
+            at(first),
+          );
+          const written = JSON.parse(yield* fs.readFileString(file)) as {
+            readonly pins: Record<string, { readonly commitSha: string }>;
+          };
+          assert.deepStrictEqual(
+            Object.fromEntries(
+              Object.entries(written.pins).map(([key, entry]) => [key, entry.commitSha]),
+            ),
+            { [keyOf("recent")]: recent, [keyOf("old")]: first },
+          );
+        }),
+      ),
+  );
+
   it.effect("an input decoded from an agent cannot carry a pin", () =>
     Effect.sync(() => {
       const forged = JSON.parse(
@@ -540,6 +603,8 @@ it.layer(layerTest)("fork placement P7: the receiving machine fetches the pinned
           assert.include(refused.message, "fetching it from origin failed");
           assert.include(refused.message, "Git protocol v0");
           assert.include(refused.message, "No thread was created.");
+          // A retry with that key sends the same pin, so the refusal names the way to a new one.
+          assert.include(refused.message, "retry with a new clientRequestId");
           assert.isFalse(yield* hasCommit(receiver, pinned));
           // Gone remote: the same refusal, with the remote named.
           yield* git(receiver, ["config", "--unset", "protocol.version"]);
