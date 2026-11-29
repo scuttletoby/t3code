@@ -645,6 +645,101 @@ describe("HandoffService", () => {
         }),
     );
 
+    /** The other account's state changes while the old session writes its handoff. */
+    const duringWrite =
+      (state: { accounts?: Record<string, number | "stale">; data: typeof spentThread.data }) =>
+      (accounts: Record<string, number | "stale">, usedTokens?: number) =>
+      (command: OrchestrationV2ServerCommand) =>
+        Effect.sync(() => {
+          if (
+            command.type !== "message.dispatch" ||
+            !command.messageId.startsWith("handoff-write:")
+          )
+            return;
+          state.accounts = accounts;
+          if (usedTokens !== undefined)
+            state.data = { ...state.data, providerTurns: projection({ usedTokens }).providerTurns };
+        });
+
+    it.effect.each([
+      ["at its limit", 100],
+      ["unread (stale)", "stale"],
+    ] as const)(
+      "the other account %s by the send: the old session carries on, no fresh session on the spent one",
+      ([, other]) =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: other });
+          const { sent, emit } = yield* harness(state);
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(writes(sent)).toHaveLength(1);
+          expect(messages(sent)).toEqual([]);
+          // Nothing more later: the write turn is the latest run, its turn end hands off no more.
+          yield* TestClock.adjust(10 * MINUTE_MS);
+          expect(messages(sent)).toEqual([]);
+        }),
+    );
+
+    it.effect(
+      "the other account at its limit by the send, the thread past the size: the size handoff goes",
+      () =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: 100 }, 160_000);
+          const { sent, emit } = yield* harness(state);
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message, ...rest] = messages(sent);
+          expect(rest).toEqual([]);
+          expect(message?.modelSelection).toEqual(modelSelection);
+          expect(message?.text).toContain("no account in the order can take the new session");
+        }),
+    );
+
+    it.effect("after a write turn T3 stopped, an account handoff sends without another", () =>
+      Effect.gen(function* () {
+        const run9 = run({
+          id: RunId.make("run-9"),
+          ordinal: 9,
+          userMessageId: MessageId.make("message-9"),
+        });
+        const stopped = run({
+          id: RunId.make("write-2"),
+          ordinal: 2,
+          userMessageId: MessageId.make(`handoff-write:${threadId}:${runId}`),
+          status: "interrupted",
+        });
+        const { sent, emit } = yield* harness({
+          ...spentThread,
+          data: {
+            ...spentThread.data,
+            runs: [...spentThread.data.runs, stopped, run9],
+            turnItems: [
+              ...spentThread.data.turnItems,
+              turnItem(stopped.id, 20, {
+                type: "run_interrupt_request",
+                message: HANDOFF_WRITE_STOP_REASON,
+              }),
+            ],
+          },
+        });
+        yield* emit(runUpdated(run9), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        // No second slow write turn on the spent account: the fallback at once.
+        expect(writes(sent)).toEqual([]);
+        const [message, ...rest] = messages(sent);
+        expect(rest).toEqual([]);
+        expect(message?.modelSelection).toEqual({ ...modelSelection, instanceId: otherInstanceId });
+        expect(message?.text.split("\n\n")[1]).toBe(
+          `The old session's handoff did not count (the last write turn did not end in time), so this handoff has T3's state and the recent conversation only.`,
+        );
+      }),
+    );
+
     it.effect.each([
       ["no order (the default)", { accountOrder: [] }],
       ["no usage pacer", { accounts: undefined }],
