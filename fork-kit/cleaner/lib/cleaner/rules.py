@@ -937,7 +937,8 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         return Refusal('open PR', numbers(opened))
     # A branch other pull requests merge into (main, or the lower branch of a stack) is not finished by one of them,
     # and nor is GitHub's default branch, even when no pull request in the list merges into it.
-    if branch == default_branch(path):
+    default = default_branch(path)
+    if branch == default:
         return Refusal('base branch', f'{branch} is the default branch on GitHub')
     based = [row for row in prs['open'] + prs['merged'] if row['baseRefName'] == branch]
     if based:
@@ -946,7 +947,7 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     # (a worktree only made, or rebased onto the base) is no pull request's work, whatever has its name.
     upstream = git(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
     subjects = git(path, 'reflog', 'show', '--format=%gs', f'refs/heads/{branch}').splitlines()
-    if branch_work.own_commits(subjects, upstream, default_branch(path)) is False:
+    if branch_work.own_commits(subjects, upstream, default) is False:
         return Refusal('no commits of its own', f'{branch} was only made (or rebased) here: nothing of it is in a pull '
                        'request')
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
