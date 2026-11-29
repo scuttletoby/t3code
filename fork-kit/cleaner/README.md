@@ -289,8 +289,8 @@ same checks pass for the clone itself; its working files go first and `.git` las
 (it needs `branches`: only a branch a pattern names is ever looked at), the rule also deletes such a local branch of
 a full clone directly in `root` (a clone elsewhere is not looked at, nor the branches of a clone that goes itself).
 `branchClones` names more clones of the same repository, anywhere, whose merged branches go the same way; the
-folder itself never goes through this list (a name that is no clone, or one of another repository, is kept and
-named). This is what an older prune timer did for a clone in a project folder.
+folder itself never goes through this list (a name that is no clone, one of another repository, or one that is or is
+reached through a link is kept and named). This is what an older prune timer did for a clone in a project folder.
 A branch some worktree has checked out (also one whose folder is gone), rebases or bisects is that worktree's: it
 is not listed, and goes in a later run than its worktree. The others go only when all of this holds:
 

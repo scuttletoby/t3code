@@ -1191,6 +1191,10 @@ def plan_worktrees(cfg, facts, plan, measure):
             if kind == 'clone' and repo.merged_branches and refusal is not None:   # a clone that goes takes its branches
                 plan_branches(cfg, facts, repo, path, plan)
         for clone in repo.branch_clones:        # branchClones: only their branches, never the folder
+            if os.path.realpath(clone) != clone:    # a link is never followed: git would act on what it points at
+                plan.kept.append(Kept(f'branches in {clone}', 'worktrees', 'symbolic link',
+                                      'branchClones names it, but it is, or is reached through, a link', 0))
+                continue
             try:
                 if tree_kind(clone) != 'clone':
                     plan.kept.append(Kept(f'branches in {clone}', 'worktrees', 'not a candidate',
