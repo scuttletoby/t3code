@@ -72,6 +72,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
 | [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 | [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
+| [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
@@ -1843,6 +1844,30 @@ process as any resumed thread does.
 Switch on: **Settings → Fork**, section Stop finished sub-agents, or in `settings.json`:
 `"stopFinishedChildren": { "enabled": true, "graceSeconds": 60 }`. Anything but `"enabled": true`
 reads as off, and a bad `graceSeconds` as 60; a save with a bad value is refused.
+
+### `server.childPullRequestWatch`
+
+A pull request that a delegated child links is watched for its parent, with no `watch_pull_request`
+call. A child cannot watch (upstream refuses a sub-agent's watch), so without this the parent has
+to watch every pull request its children open, or it does not hear when CI ends or the PR merges.
+
+- When: the child's link list changes and it holds a link the child made itself
+  (`link_pull_request`, or a pull request it created). A person's link (`manual`) and stack links
+  are not the child's. Links older than 10 minutes are left alone.
+- How: the parent's watch is upstream's own `watch_pull_request` watch (`PullRequestWatchService`),
+  with the same start read and wake-ups. A pull request that already merged or closed is not
+  watched, as upstream does.
+- The parent's own choice wins: a parent that already has the pull request on its list (watched,
+  unwatched or dismissed) is left as it is.
+- Once per child and pull request. A watch that fails (a host or store error) is tried again at the
+  child's next list change. A parent that is itself a sub-agent cannot watch, so nothing is done.
+- Only `delegate_task` children on this machine. A provider's own subagent shares its parent's
+  turn. A child on a linked machine is not covered yet.
+- The handled list lives in memory. After a restart only links of the last 10 minutes can be acted
+  on again, and the parent's own list still wins.
+
+Switch on in `settings.json`: `"childPullRequestWatch": true` (read at each list change, no
+restart).
 
 ### `server.lanes`
 
