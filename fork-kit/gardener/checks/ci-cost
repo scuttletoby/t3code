@@ -1,0 +1,428 @@
+#!/usr/bin/python3 -IB
+"""ci-cost: what CI costs, from the project's GitHub Actions runs: run minutes per merged pull request, on the base
+branch and elsewhere, and the share spent on re-runs, cancelled and failed runs. Report only, even with "fix".
+
+Run minutes are each run's time from its start to its last update (`run_started_at` to `updated_at`, as the runs list
+gives them): jobs that run side by side count once, time waiting for a runner before the start does not count, and a
+re-run shows only its last attempt. They are not GitHub's billed job minutes: reading those takes one more call per
+run, and a busy repository has well over a thousand runs a day.
+
+Options (the repository is always the project's own "repo": the report masks and links `#N` against it):
+  days               the window, in days ending today (UTC dates; default 7, at most 31)
+  lookbackDays       runs read before the window, so a pull request merged early in it has its earlier runs
+                     (default 3, at most 14)
+  branch             the base branch: its push, schedule, dispatch and merge-queue runs count as "on <branch>"
+                     (default: the root's origin/HEAD branch, else main)
+  prMinutesWarn      a merged pull request with more run minutes than this is a warning (default 120; null: never)
+  top                at most this many such warnings, the heaviest first (default 10, at most 50)
+  rerunShareWarn     runs re-run (attempt 2 or later) above this share of the window's runs warn (default 0.05; null:
+                     a note only)
+  cancelledShareWarn cancelled runs above this share of the window's run minutes warn (default 0.15; null: a note)
+  failedShareWarn    failed runs above this share of the window's run minutes warn (default null: a note)
+  maxCalls           GitHub calls per run at most (default 150, at most 2000); a call takes about 1.5 s, so the
+                     check's timeoutSeconds must cover maxCalls x 2 s
+  minRemaining       the REST budget left this hour below which the check reads nothing new (default 1000)
+
+A run belongs to a merged pull request when its branch is the pull request's head branch (and its repository the
+pull request's head repository) and it was created between a day before the pull request was opened and ten minutes
+after it merged. Pull requests merged in the window are read from the closed pull requests list (newest updated
+first, until one updated before the window).
+
+GitHub: `gh api rate_limit` (free), the runs list of each day (`created` ranges of at most 1000 runs, halved until
+they fit) and the closed pull requests list. A day at least two days before today whose runs have all finished is
+kept in the check's cache folder (the context's "cacheDir", per repository) and not read again, so a daily run reads
+about three days of runs. A run cut short by maxCalls or minRemaining reports what it read and
+`ci-cost.partial` (warn); the cache keeps the days it finished, so the next runs go on. A GitHub error fails the
+check and writes nothing. An old, broken or other-repository cache is read as empty. A dry run writes nothing.
+
+Findings: `ci-cost.summary` (info) the window's runs and minutes and where they went; `ci-cost.merged` (info) run
+minutes per merged pull request (median, mean, highest); `ci-cost.pr-heavy` (warn, `#N`) a merged pull request over
+prMinutesWarn; `ci-cost.reruns`, `ci-cost.cancelled`, `ci-cost.failed` (warn over their share, else info);
+`ci-cost.running` (info) runs not finished yet (not counted); `ci-cost.partial` (warn); `ci-cost.no-repo` (info).
+"""
+import datetime, json, os, re, subprocess, sys
+
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+CACHE_VERSION = 1
+PAGE = 100
+LIST_CAP = 1000          # GitHub returns at most this many runs for one filtered list
+OPTIONS = ('days', 'lookbackDays', 'branch', 'prMinutesWarn', 'top', 'rerunShareWarn', 'cancelledShareWarn',
+           'failedShareWarn', 'maxCalls', 'minRemaining')
+BEFORE_OPEN = datetime.timedelta(days=1)
+AFTER_MERGE = datetime.timedelta(minutes=10)
+# one cached run: [id, created, event, branch, head repository, conclusion ('' while not finished), attempt, seconds]
+ID, CREATED, EVENT, BRANCH, HEAD_REPO, CONCLUSION, ATTEMPT, SECONDS = range(8)
+
+
+class Budget(Exception):
+    pass
+
+
+def fail(msg):
+    sys.exit(f'ci-cost: {msg}')
+
+
+def note(msg):
+    print(f'ci-cost: {msg}', file=sys.stderr, flush=True)
+
+
+def git(root, *args):
+    try:
+        p = subprocess.run(['git', '-C', root, *args], capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def default_branch(root):
+    out = git(root, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD') if root else None
+    name = out.decode('utf-8', 'replace').strip() if out else ''
+    return name.split('/', 1)[1] if name.startswith('origin/') else 'main'
+
+
+def parse_time(s):
+    if not isinstance(s, str) or not s:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def iso(t):
+    return t.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+# --- options -------------------------------------------------------------------------------------------------------
+
+def _int(value, lo, hi, name):
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        fail(f'{name} must be a whole number from {lo} to {hi}')
+    return value
+
+
+def _limit(opt, name, default, share):
+    value = opt.get(name, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or (share and value > 1):
+        fail(f'{name} must be {"a share from 0 to 1" if share else "a number of minutes, 0 or more"}, or null')
+    return value
+
+
+# --- GitHub --------------------------------------------------------------------------------------------------------
+
+class GitHub:
+    def __init__(self, gh, max_calls):
+        self.gh, self.left = gh, max_calls
+        self.calls = 0
+
+    def get(self, path):
+        if self.calls >= self.left:
+            raise Budget(f'maxCalls ({self.left})')
+        self.calls += 1
+        try:
+            p = subprocess.run([self.gh, 'api', path], capture_output=True, text=True, timeout=120,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            fail(f'gh api {path.split("?")[0]}: {type(e).__name__}')
+        if p.returncode != 0:
+            fail(f'gh api {path.split("?")[0]}: {(p.stderr or p.stdout).strip()[-200:]}')
+        try:
+            return json.loads(p.stdout)
+        except ValueError:
+            fail(f'gh api {path.split("?")[0]}: the answer is not JSON')
+
+
+def rest_left(gh):
+    got = gh.get('rate_limit')
+    gh.calls -= 1   # free: it does not count against GitHub's budget, nor against maxCalls
+    try:
+        n = got['resources']['core']['remaining']
+    except (KeyError, TypeError):
+        fail('gh api rate_limit: no core budget in the answer')
+    if isinstance(n, bool) or not isinstance(n, int):
+        fail('gh api rate_limit: the core budget is not a number')
+    return n
+
+
+def run_row(r):
+    if not isinstance(r, dict) or not isinstance(r.get('id'), int):
+        fail('a run in the runs list has no id')
+    start, end = parse_time(r.get('run_started_at') or r.get('created_at')), parse_time(r.get('updated_at'))
+    done = r.get('status') == 'completed'
+    seconds = max(0, int((end - start).total_seconds())) if done and start and end else 0
+    head = r.get('head_repository') if isinstance(r.get('head_repository'), dict) else {}
+    attempt = r.get('run_attempt')
+    return [r['id'], r.get('created_at') or '', r.get('event') or '', r.get('head_branch') or '',
+            (head.get('full_name') or '').lower(), (r.get('conclusion') or 'none') if done else '',
+            attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else 1, seconds]
+
+
+def list_runs(gh, repo, lo, hi):
+    """Every run created from lo to hi (datetimes, both included), halving the range while GitHub has more than it
+    lists for one filter."""
+    rows, page = [], 1
+    while True:   # paged until it has the count GitHub gave (pages may be shorter than asked)
+        got = gh.get(f'repos/{repo}/actions/runs?created={iso(lo)}..{iso(hi)}&exclude_pull_requests=true'
+                     f'&per_page={PAGE}&page={page}')
+        total = got.get('total_count') if isinstance(got, dict) else None
+        runs = got.get('workflow_runs') if isinstance(got, dict) else None
+        if not isinstance(total, int) or not isinstance(runs, list):
+            fail(f'gh api repos/{repo}/actions/runs: not a runs list')
+        if total > LIST_CAP and page == 1:
+            if hi - lo < datetime.timedelta(seconds=2):
+                fail(f'more than {LIST_CAP} runs created in one second ({iso(lo)}): cannot list them')
+            mid = lo + (hi - lo) / 2
+            mid = mid.replace(microsecond=0)
+            return list_runs(gh, repo, lo, mid) + list_runs(gh, repo, mid + datetime.timedelta(seconds=1), hi)
+        rows.extend(run_row(r) for r in runs)
+        if not runs or len(rows) >= total:
+            return rows
+        page += 1
+
+
+def merged_prs(gh, repo, start, end):
+    """Pull requests merged from start to end (datetimes): {number: (head branch, head repository, opened, merged)}."""
+    out, page = {}, 1
+    while True:
+        got = gh.get(f'repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page={PAGE}&page={page}')
+        if not isinstance(got, list):
+            fail(f'gh api repos/{repo}/pulls: not a list')
+        older = False
+        for p in got:
+            if not isinstance(p, dict) or not isinstance(p.get('number'), int):
+                continue
+            updated, merged = parse_time(p.get('updated_at')), parse_time(p.get('merged_at'))
+            if updated and updated < start:
+                older = True
+            if not merged or not start <= merged <= end:
+                continue
+            head = p.get('head') if isinstance(p.get('head'), dict) else {}
+            head_repo = head.get('repo') if isinstance(head.get('repo'), dict) else {}
+            out[p['number']] = (head.get('ref') or '', (head_repo.get('full_name') or '').lower(),
+                                parse_time(p.get('created_at')) or merged, merged)
+        if older or len(got) < PAGE:
+            return out
+        page += 1
+
+
+# --- cache ---------------------------------------------------------------------------------------------------------
+
+def read_cache(path, repo):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get('version') != CACHE_VERSION or data.get('repo') != repo.lower():
+        return {}
+    days = data.get('days')
+    if not isinstance(days, dict):
+        return {}
+    good = {}
+    for day, rows in days.items():
+        if isinstance(rows, list) and all(isinstance(r, list) and len(r) == 8 and isinstance(r[ID], int)
+                                          and isinstance(r[SECONDS], int) and isinstance(r[ATTEMPT], int)
+                                          and all(isinstance(r[i], str) for i in (CREATED, EVENT, BRANCH, HEAD_REPO,
+                                                                                  CONCLUSION))
+                                          for r in rows):
+            try:
+                datetime.date.fromisoformat(day)
+            except (TypeError, ValueError):
+                continue
+            good[day] = rows
+    return good
+
+
+def write_cache(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f'{path}.tmp-{os.getpid()}'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, sort_keys=True, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --- the report ----------------------------------------------------------------------------------------------------
+
+def minutes(seconds):
+    return round(seconds / 60)
+
+
+def share(part, whole):
+    return part / whole if whole else 0.0
+
+
+def pct(x):
+    return f'{round(x * 100)} %'
+
+
+def judge_share(name, limit, value, text, fix):
+    sev = 'warn' if limit is not None and value > limit else 'info'
+    over = f' (over the {pct(limit)} this check warns at)' if sev == 'warn' else ''
+    emit(f'ci-cost.{name}', sev, text + over, '', fix if sev == 'warn' else '')
+
+
+def main():
+    ctx = read_context()
+    opt = ctx['options']
+    if 'repo' in opt or 'repos' in opt:
+        fail('there is no "repo" option: the check reads the project\'s own repository (its "repo")')
+    unknown = sorted(set(opt) - set(OPTIONS))
+    if unknown:
+        fail(f'options: unknown key {unknown[0]!r} (known: {", ".join(OPTIONS)})')
+    repo = ctx['project']['repo']
+    if not repo:
+        emit('ci-cost.no-repo', 'info', 'no repository to read: the project has no "repo"')
+        return
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+', repo):
+        fail('repo must be OWNER/REPO')
+    days = _int(opt.get('days', 7), 1, 31, 'days')
+    lookback = _int(opt.get('lookbackDays', 3), 0, 14, 'lookbackDays')
+    top = _int(opt.get('top', 10), 1, 50, 'top')
+    max_calls = _int(opt.get('maxCalls', 150), 1, 2000, 'maxCalls')
+    min_left = _int(opt.get('minRemaining', 1000), 0, 5000, 'minRemaining')
+    pr_warn = _limit(opt, 'prMinutesWarn', 120, False)
+    rerun_warn = _limit(opt, 'rerunShareWarn', 0.05, True)
+    cancelled_warn = _limit(opt, 'cancelledShareWarn', 0.15, True)
+    failed_warn = _limit(opt, 'failedShareWarn', None, True)
+    branch = opt.get('branch') or default_branch(ctx['project']['root'])
+    if not isinstance(branch, str) or not re.fullmatch(r'[A-Za-z0-9._/-]+', branch):
+        fail('branch must be a branch name')
+
+    today = datetime.date.fromisoformat(ctx['today'])
+    first = today - datetime.timedelta(days=days - 1)
+    read_from = first - datetime.timedelta(days=lookback)
+    all_days = [(read_from + datetime.timedelta(days=i)).isoformat() for i in range((today - read_from).days + 1)]
+    settled = (today - datetime.timedelta(days=2)).isoformat()   # a day this old has ended in every time zone
+    cache_path = os.path.join(ctx['cacheDir'], 'runs.json') if ctx.get('cacheDir') else None
+    dry = ctx.get('dryRun') is True
+    cached = read_cache(cache_path, repo) if cache_path else {}
+
+    gh = GitHub(ctx['gh'], max_calls)
+    runs, missing, keep, cut = {}, [], {}, ''
+    to_read = [d for d in all_days if d not in cached or d > settled]
+    for d in all_days:
+        if d in cached and d <= settled:
+            runs[d] = keep[d] = cached[d]
+    prs = None
+    if to_read:
+        left = rest_left(gh)
+        if left < min_left:
+            cut = f'the REST budget left this hour is {left}, under minRemaining ({min_left})'
+            missing = to_read
+    if not cut:
+        try:
+            for d in to_read:   # oldest first: the days the cache can keep are finished first
+                lo = datetime.datetime.combine(datetime.date.fromisoformat(d), datetime.time(),
+                                               tzinfo=datetime.timezone.utc)
+                got = list_runs(gh, repo, lo, lo + datetime.timedelta(days=1, seconds=-1))
+                runs[d] = list({r[ID]: r for r in got}.values())   # a run that moved pages while read is one run
+                if d <= settled and all(r[CONCLUSION] for r in runs[d]):
+                    keep[d] = runs[d]
+            utc = datetime.timezone.utc
+            prs = merged_prs(gh, repo, datetime.datetime.combine(first, datetime.time(), tzinfo=utc),
+                             datetime.datetime.combine(today, datetime.time(23, 59, 59), tzinfo=utc))
+        except Budget as e:
+            cut = str(e)
+            missing = [d for d in to_read if d not in runs]
+    if cache_path and not dry and keep != cached:
+        write_cache(cache_path, {'version': CACHE_VERSION, 'repo': repo.lower(), 'days': keep})
+    note(f'{gh.calls} GitHub calls; {len(runs)} of {len(all_days)} days read or cached')
+
+    if cut:
+        what = f'{len(missing)} day(s) of runs ({missing[0]} to {missing[-1]})' if missing else \
+            'the merged pull requests'
+        emit('ci-cost.partial', 'warn', f'read only part of the runs: {what} not read, as {cut}; the numbers below '
+             'leave that out', '', 'the next runs go on from the cache; raise maxCalls, or give the check more of the '
+             'budget')
+
+    window = [r for d in all_days if d >= first.isoformat() for r in runs.get(d, [])]
+    done = [r for r in window if r[CONCLUSION]]
+    running = len(window) - len(done)
+    total = sum(r[SECONDS] for r in done)
+
+    # runs of each merged pull request, from every day read (the lookback too)
+    by_branch = {}
+    for d in all_days:
+        for r in runs.get(d, []):
+            if r[CONCLUSION]:
+                by_branch.setdefault((r[BRANCH], r[HEAD_REPO]), []).append(r)
+    pr_of_run, per_pr = {}, {}
+    for number, (ref, head_repo, opened, merged) in sorted((prs or {}).items()):
+        for r in by_branch.get((ref, head_repo or repo.lower()), []):
+            t = parse_time(r[CREATED])
+            if t and opened - BEFORE_OPEN <= t <= merged + AFTER_MERGE and r[ID] not in pr_of_run:
+                pr_of_run[r[ID]] = number
+        per_pr[number] = []
+    for d in all_days:
+        for r in runs.get(d, []):
+            if r[ID] in pr_of_run:
+                per_pr[pr_of_run[r[ID]]].append(r)
+
+    on_prs = sum(r[SECONDS] for r in done if r[ID] in pr_of_run)
+    on_base = sum(r[SECONDS] for r in done if r[ID] not in pr_of_run and r[BRANCH] == branch
+                  and r[EVENT] in ('push', 'schedule', 'workflow_dispatch', 'merge_group'))
+    other = total - on_prs - on_base
+    span = f'{first.isoformat()} to {today.isoformat()} (UTC days)'
+    merged_text = f'{minutes(on_prs)} on the {len(per_pr)} pull requests merged in it' if prs is not None else \
+        f'{minutes(on_prs)} on merged pull requests (not read)'
+    emit('ci-cost.summary', 'info', f'{span}: {len(done)} finished runs, {minutes(total)} run minutes: '
+         f'{merged_text}, {minutes(on_base)} on {branch}, {minutes(other)} on other branches and events')
+    if running:
+        emit('ci-cost.running', 'info', f'{running} run(s) not finished yet, not counted')
+
+    if prs is not None and per_pr:
+        costs = sorted(((sum(r[SECONDS] for r in rs), n, rs) for n, rs in per_pr.items()), key=lambda x: (-x[0], x[1]))
+        values = sorted(c for c, _, _ in costs)
+        mid = len(values) // 2
+        median = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+        emit('ci-cost.merged', 'info', f'run minutes per merged pull request: median {minutes(median)}, mean '
+             f'{minutes(sum(values) / len(values))}, highest {minutes(costs[0][0])} (#{costs[0][1]}); runs started '
+             f'before {read_from.isoformat()} are not counted')
+        heavy = [c for c in costs if pr_warn is not None and c[0] / 60 > pr_warn]
+        for seconds, number, rs in heavy[:top]:
+            cancelled = sum(1 for r in rs if r[CONCLUSION] == 'cancelled')
+            failed = sum(1 for r in rs if r[CONCLUSION] in ('failure', 'timed_out'))
+            reran = sum(1 for r in rs if r[ATTEMPT] > 1)
+            emit('ci-cost.pr-heavy', 'warn', f'{minutes(seconds)} run minutes over {len(rs)} runs ({failed} failed, '
+                 f'{cancelled} cancelled, {reran} re-run), over the {pr_warn} this check warns at', f'#{number}',
+                 'look at what made it run so often: pushes one at a time, red runs pushed again, workflows that run '
+                 'on every push')
+        if len(heavy) > top:
+            emit('ci-cost.pr-heavy-more', 'warn', f'{len(heavy) - top} more merged pull requests over '
+                 f'{pr_warn} run minutes')
+
+    if done:
+        reran = [r for r in done if r[ATTEMPT] > 1]
+        judge_share('reruns', rerun_warn, share(len(reran), len(done)),
+                    f'{len(reran)} of {len(done)} runs were re-run ({pct(share(len(reran), len(done)))}; '
+                    f'{minutes(sum(r[SECONDS] for r in reran))} run minutes in their last attempts)',
+                    'a re-run that turns green is a flaky test or a runner fault: find which')
+        for name, kinds, limit, fix in (
+                ('cancelled', ('cancelled',), cancelled_warn,
+                 'runs cancelled by a newer push are pushes that came too soon: push once a change is ready'),
+                ('failed', ('failure', 'timed_out', 'startup_failure'), failed_warn,
+                 'run the checks before pushing (formatter, linter, the touched tests)')):
+            rs = [r for r in done if r[CONCLUSION] in kinds]
+            spent = sum(r[SECONDS] for r in rs)
+            judge_share(name, limit, share(spent, total), f'{len(rs)} {name} runs took {minutes(spent)} run minutes '
+                        f'({pct(share(spent, total))} of the window\'s)', fix)
+
+
+if __name__ == '__main__':
+    main()

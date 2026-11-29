@@ -241,6 +241,29 @@ All report only, and none needs root. Options as in each script's header.
   is asked again once with fewer pull requests. An old, broken or other-repository cache, or one written by other
   gate code (a kit upgrade), is read as empty, a broken resume point is dropped, and a newer cache is never
   overwritten. Its findings name the pull request (`#N`). Never fixes: a review is done by people.
+- **ci-cost**: what CI costs, from the project's own repository's (`repo`) GitHub Actions runs of the last `days`
+  (7, UTC days): `ci-cost.summary` (info) the finished runs and their run minutes, split into the pull requests
+  merged in the window, the base branch (`branch`, default the root's origin/HEAD branch, else `main`: its push,
+  schedule, dispatch and merge-queue runs) and everything else; `ci-cost.merged` (info) run minutes per merged pull
+  request (median, mean, highest); `ci-cost.pr-heavy` (warn, `#N`) each merged pull request over `prMinutesWarn`
+  (120), the heaviest `top` (10) of them, the rest counted in `ci-cost.pr-heavy-more`; `ci-cost.reruns` (runs at
+  attempt 2 or later, a share of the runs), `ci-cost.cancelled` and `ci-cost.failed` (shares of the run minutes),
+  each a warning over `rerunShareWarn` (0.05), `cancelledShareWarn` (0.15) or `failedShareWarn` (none) and a note
+  otherwise (`null`: always a note); `ci-cost.running` (info) runs not finished yet, not counted.
+  Run minutes are each run's time from its start to its last update, as the runs list gives them: jobs side by side
+  count once, waiting for a runner does not count, a re-run shows only its last attempt. They are not GitHub's
+  billed job minutes, which take one more call per run (a busy repository has well over a thousand runs a day). A
+  run belongs to a merged pull request when it ran on the pull request's head branch (and head repository), created
+  from a day before the pull request was opened to ten minutes after it merged; runs are read from `lookbackDays`
+  (3) before the window, so a pull request merged early in it keeps its earlier runs.
+  GitHub: `gh api rate_limit` (free), then each day's runs list (`created` ranges of at most the 1000 runs GitHub
+  lists for one filter, halved until they fit) and the closed pull requests list (newest updated first, until one
+  updated before the window). At most `maxCalls` (150) calls a run, about 1.5 s each (give the check
+  `timeoutSeconds` of maxCalls x 2 s); below `minRemaining` (1000) REST calls left this hour it reads nothing new.
+  A day at least two days before `today` whose runs have all finished is kept in `cacheDir` and not read again, so a
+  daily run reads about three days. A run cut short is a `ci-cost.partial` warning, and the numbers leave out what it
+  did not read; the next runs go on from the cache. A GitHub error fails the check and writes nothing; an old, broken
+  or other-repository cache is read as empty. Never fixes.
 
 ## Report issue
 
