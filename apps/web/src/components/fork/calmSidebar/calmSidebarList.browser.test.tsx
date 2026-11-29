@@ -20,7 +20,11 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../../test/render";
-import { DraftId, useComposerDraftStore } from "../../../composerDraftStore";
+import {
+  COMPOSER_DRAFT_STORAGE_KEY,
+  DraftId,
+  useComposerDraftStore,
+} from "../../../composerDraftStore";
 import { useHandleNewThread } from "../../../hooks/useHandleNewThread";
 import { __setClientSettingsForTests, getClientSettings } from "../../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../../hooks/useThreadRouteTarget";
@@ -53,6 +57,7 @@ vi.mock(import("../../../state/server"), async (original) => {
     { key: "mod+2", command: "thread.jump.2" },
     { key: "mod+3", command: "thread.jump.3" },
     { key: "mod+4", command: "thread.jump.4" },
+    { key: "mod+5", command: "thread.jump.5" },
   ]);
   return { ...(await original()), primaryServerKeybindingsAtom: OwnAtom.make(keybindings) };
 });
@@ -142,80 +147,90 @@ const LEAD = thread("lead");
 const WORKER = thread("worker");
 const FOLDED = thread("folded");
 
+/**
+ * Each row that shows a jump hint, top to bottom, as its `data-sidebar-row` id and hint text.
+ * Read while Ctrl is held.
+ */
+const jumpRows = (container: HTMLElement) =>
+  [...container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map((hint) => ({
+    row: hint.closest<HTMLElement>("[data-sidebar-row]")?.dataset.sidebarRow ?? "",
+    hint: hint.textContent ?? "",
+  }));
+
+/**
+ * Empties the draft store for one test and puts back what was there on dispose. The store
+ * persists to localStorage, which every browser test file shares, so it can start with a draft
+ * another file left behind.
+ */
+function emptyDraftStore(): Disposable {
+  const initial = useComposerDraftStore.getState();
+  localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  return { [Symbol.dispose]: () => useComposerDraftStore.setState(initial, true) };
+}
+
+const OWN_DRAFT = DraftId.make("unsent-draft");
+
+/** Adds the test's own draft to `web`, dated before any real-time draft. */
+function addOwnDraft() {
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(local, web), OWN_DRAFT, {
+    threadId: ThreadId.make("unsent-draft-thread"),
+    createdAt: "2026-01-02T00:00:00.000Z",
+  });
+  store.setPrompt(OWN_DRAFT, "Unsent prompt");
+}
+
+/** Holds Ctrl and checks the draft and the role rows hold back-to-back jump numbers, in that order. */
+async function expectRoleRowsNumberedAfterDraft(screen: { container: HTMLElement }) {
+  await userEvent.keyboard("{Control>}");
+  const own = [`draft:${OWN_DRAFT}`, keyOf(ASSISTANT), keyOf(LEAD), keyOf(WORKER)];
+  // Only this test's rows, in drawn order: a draft another test left behind may sit above them.
+  const ownRows = () => jumpRows(screen.container).filter(({ row }) => own.includes(row));
+  await vi.waitFor(() => expect(ownRows().map(({ row }) => row)).toEqual(own));
+  const first = Number(ownRows()[0]?.hint.replace("Ctrl+", ""));
+  expect(ownRows().map(({ hint }) => hint)).toEqual(own.map((_, i) => `Ctrl+${first + i}`));
+  await userEvent.keyboard("{/Control}");
+}
+
 describe("calm role rows in the sidebar's own order", () => {
   it("role rows take the jump numbers after the draft rows, in the order they are drawn", async () => {
-    const initial = useComposerDraftStore.getState();
-    using drafts = new DisposableStack();
-    drafts.defer(() => useComposerDraftStore.setState(initial, true));
-    const draftId = DraftId.make("unsent-draft");
-    initial.setProjectDraftThreadId(scopeProjectRef(local, web), draftId, {
-      threadId: ThreadId.make("unsent-draft-thread"),
-      createdAt: "2026-01-02T00:00:00.000Z",
-    });
-    initial.setPrompt(draftId, "Unsent prompt");
+    using _drafts = emptyDraftStore();
+    addOwnDraft();
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER, FOLDED]);
     const { screen } = sidebar;
     await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
     // The folded thread is under the closed Other threads group, so it has no row.
     expect(screen.container.textContent).not.toContain("Thread folded");
-    await userEvent.keyboard("{Control>}");
-    await expect.element(screen.getByTestId("sidebar-draft-row").getByText("Ctrl+1")).toBeVisible();
-    const hints = () =>
-      [...screen.container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map(
-        (hint) => hint.textContent,
-      );
-    await vi.waitFor(() => expect(hints()).toEqual(["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4"]));
     // Drawn top to bottom: the draft, the assistant, the orchestrator, the open thread.
-    const rowText = [...screen.container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map(
-      (hint) =>
-        hint.closest("[data-testid='sidebar-draft-row'], [data-sidebar-row]")?.textContent ?? "",
-    );
-    expect(rowText[1]).toContain("Thread assistant");
-    expect(rowText[2]).toContain("Thread lead");
-    expect(rowText[3]).toContain("Thread worker");
+    await expectRoleRowsNumberedAfterDraft(screen);
+    await userEvent.keyboard("{Control>}");
+    expect(jumpRows(screen.container)[0]).toEqual({ row: `draft:${OWN_DRAFT}`, hint: "Ctrl+1" });
     await userEvent.keyboard("{/Control}");
   });
 
-  it("role rows keep their order when a newer draft was left from elsewhere", async () => {
-    const initial = useComposerDraftStore.getState();
-    using drafts = new DisposableStack();
-    drafts.defer(() => useComposerDraftStore.setState(initial, true));
+  it("a newer draft left from elsewhere sits above, and the role rows still follow the draft", async () => {
+    using _drafts = emptyDraftStore();
+    // A draft newer than this test's own, like one another browser test file left in the shared store.
     const stray = DraftId.make("stray-draft");
-    initial.setProjectDraftThreadId(scopeProjectRef(local, web), stray, {
+    useComposerDraftStore.getState().setProjectDraftThreadId(scopeProjectRef(local, web), stray, {
       threadId: ThreadId.make("stray-draft-thread"),
       createdAt: "2099-01-01T00:00:00.000Z",
     });
-    initial.setPrompt(stray, "Stray prompt");
-    const draftId = DraftId.make("unsent-draft");
-    initial.setProjectDraftThreadId(scopeProjectRef(local, web), draftId, {
-      threadId: ThreadId.make("unsent-draft-thread"),
-      createdAt: "2026-01-02T00:00:00.000Z",
-    });
-    initial.setPrompt(draftId, "Unsent prompt");
-    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER, FOLDED]);
+    useComposerDraftStore.getState().setPrompt(stray, "Stray prompt");
+    addOwnDraft();
+    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
     const { screen } = sidebar;
-    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
-    // The folded thread is under the closed Other threads group, so it has no row.
-    expect(screen.container.textContent).not.toContain("Thread folded");
-    await userEvent.keyboard("{Control>}");
-    await expect.element(screen.getByTestId("sidebar-draft-row").getByText("Ctrl+1")).toBeVisible();
-    const hints = () =>
-      [...screen.container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map(
-        (hint) => hint.textContent,
-      );
-    await vi.waitFor(() => expect(hints()).toEqual(["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4"]));
-    // Drawn top to bottom: the draft, the assistant, the orchestrator, the open thread.
-    const rowText = [...screen.container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map(
-      (hint) =>
-        hint.closest("[data-testid='sidebar-draft-row'], [data-sidebar-row]")?.textContent ?? "",
-    );
-    expect(rowText[1]).toContain("Thread assistant");
-    expect(rowText[2]).toContain("Thread lead");
-    expect(rowText[3]).toContain("Thread worker");
-    await userEvent.keyboard("{/Control}");
+    await expect.element(screen.getByText("Stray prompt")).toBeInTheDocument();
+    await expectRoleRowsNumberedAfterDraft(screen);
   });
 
   it("shift-click from a role row selects every row between it and the clicked one", async () => {
+    using _drafts = emptyDraftStore();
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
     const { screen } = sidebar;
     await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
@@ -227,6 +242,7 @@ describe("calm role rows in the sidebar's own order", () => {
   });
 
   it("the bulk-selection menu counts a selected role row", async () => {
+    using _drafts = emptyDraftStore();
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
     const { screen, show } = sidebar;
     await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
@@ -240,6 +256,7 @@ describe("calm role rows in the sidebar's own order", () => {
   });
 
   it("a settled role row's menu offers Un-settle, and a snoozed one's offers Wake", async () => {
+    using _drafts = emptyDraftStore();
     const settledLead = thread("lead", {
       settledOverride: "settled",
       settledAt: "2026-01-01T00:00:00.000Z",
