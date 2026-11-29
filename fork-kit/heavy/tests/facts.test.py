@@ -2162,8 +2162,118 @@ class T3Capacity(Case):
             self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'busy', 'fixed 1 s after the NOT OK: held')
         with mock.patch.dict(os.environ, {'HEAVY_TESTING': '', 'HEAVY_HOLD_NOW_MS': str(t + 1_000)}):
             self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'free', 'leaked into a real caller: the clock')
-        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': 'soon'}):
-            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'free', 'not a number: the clock')
+        # not a number: the real clock. A NOT OK at the real now first, so only the real clock holds it: a crash
+        # (int('²') after isdigit()) or a fixed time of any value fails here (lens 1301)
+        for bad in ('soon', '\u00b2', '1\u00b2', ''):
+            with self.subTest(bad=bad):
+                hf.hold('k:2', 'busy', int(time.time() * 1000), folder)
+                with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': bad}):
+                    self.assertEqual(hf.hold('k:2', 'free', None, folder)[0], 'busy', 'not a number: the clock')
+                os.unlink(os.path.join(folder, hf.HOLD_FILE))
+
+    def test_the_fixed_hold_clock_never_reaches_the_live_hold_file(self):
+        # lens 1301: an agent shell with HEAVY_TESTING=1 HEAVY_HOLD_NOW_MS=<far future> was never held itself, and its
+        # write dropped every other question's NOT OK, place in line and turn from the live hold file (and one in the
+        # past did the same). The fixed clock is for a test's own folder only, never the default one.
+        run = os.path.join(self.tmp, 'run')
+        live = os.path.join(run, str(UID))
+        os.makedirs(live, mode=0o700)
+        other = os.path.join(self.tmp, 'hold')
+        os.makedirs(other, mode=0o700)
+        now = int(time.time() * 1000)
+        for far in (now + 3_600_000, 1_000_000_000_000):                # an hour on, and 2001
+            for env, folder in (({}, None), ({}, live), ({'HEAVY_FACTS_CACHE': os.path.join(live, 'x.json')}, None)):
+                with self.subTest(far=far, env=env, folder=folder), mock.patch.object(hf, 'RUN_USER', run):
+                    hf.hold('k:1', 'busy', now, live, who='a')
+                    hf.hold('k:2', 'busy', now, live, who='b')
+                    with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': str(far), **env}):
+                        verdict, why, note = hf.hold('k:1', 'free', None, folder, who='c')
+                    self.assertEqual(verdict, 'busy', f'the live file: the real clock, so held: {note}')
+                    self.assertIn('HEAVY_HOLD_NOW_MS', note or '')
+                    state = read_json(os.path.join(live, hf.HOLD_FILE))
+                    self.assertEqual(set(state['busy']), {'k:1', 'k:2'}, 'every other NOT OK is kept')
+                    self.assertEqual(set(state['waiting']['k:2']), {'b'}, 'and every place in line')
+                    self.assertTrue(all(abs(v - now) < 60_000 for v in state['busy'].values()), state)
+                    os.unlink(os.path.join(live, hf.HOLD_FILE))
+        with mock.patch.object(hf, 'RUN_USER', run), \
+                mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': str(now + 3_600_000)}):
+            hf.hold('k:1', 'busy', now, other)
+            self.assertEqual(hf.hold('k:1', 'free', None, other)[:2], ('free', None), 'a test\'s folder: fixed')
+            with mock.patch.dict(os.environ, {'HEAVY_FACTS_CACHE': os.path.join(other, 'x.json')}):
+                hf.hold('k:1', 'busy', now, other)
+                self.assertEqual(hf.hold('k:1', 'free')[:2], ('free', None), '$HEAVY_FACTS_CACHE\'s own folder too')
+
+    def test_a_wall_clock_step_neither_drops_nor_shortens_another_question_s_hold(self):
+        # lens 1301 (live): the wall clock stepped back 7.5 s under load. Only the asked question's future NOT OK held
+        # and started again; another question's was dropped on the next write, so it answered OK 2 s after its NOT OK.
+        # A step forward shortened every hold the same way. The hold keeps its times on the boot clock too
+        # (CLOCK_BOOTTIME and this boot's id: machine-wide, it never steps): a step since the file was written moves
+        # every time kept in it by the same step, so each keeps its real age.
+        t, b = 1_000_000_000_000, 5_000_000
+        for step in (-7_500, -3_600_000, 30_000, 3_600_000):
+            with self.subTest(step=step):
+                folder = os.path.join(self.tmp, f'step{step}')
+                os.makedirs(folder, mode=0o700)
+                path = os.path.join(folder, hf.HOLD_FILE)
+
+                def ask(q, verdict, s, who=None):           # s seconds on the boot clock after the NOT OK
+                    return hf.hold(q, verdict, t + s + (step if s >= 1_000 else 0), folder, who=who,
+                                   boot=('boot-1', b + s))[0]
+                self.assertEqual(ask('job:3072', 'busy', 0, who='j'), 'busy')
+                self.assertEqual(ask('agent:1536', 'busy', 1_000, who='a'), 'busy', 'the clock stepped: written')
+                state = read_json(path)
+                self.assertEqual(state['busy'], {'job:3072': t + step, 'agent:1536': t + step + 1_000},
+                                 'its NOT OK is kept, moved by the step')
+                self.assertEqual(state['waiting']['job:3072'], {'j': [t + step, t + step]}, 'its place too')
+                self.assertEqual(state['clock'], {'boot': 'boot-1', 'wallMs': t + step + 1_000, 'bootMs': b + 1_000})
+                self.assertEqual(ask('job:3072', 'free', 2_000), 'busy', '2 s after its NOT OK: held')
+                self.assertEqual(ask('job:3072', 'free', 19_999), 'busy', 'all its 20 s')
+                self.assertEqual(ask('job:3072', 'free', 20_000), 'free', 'and no longer')
+                self.assertEqual(ask('agent:1536', 'free', 20_999), 'busy')
+                self.assertEqual(ask('agent:1536', 'free', 21_000), 'free')
+                self.assertEqual(read_json(path)['v'], 1, 'an older kit still reads it')
+        folder = os.path.join(self.tmp, 'old')
+        os.makedirs(folder, mode=0o700)
+        path = os.path.join(folder, hf.HOLD_FILE)
+
+        def put(state):
+            with open(path, 'w') as f:
+                json.dump(state, f)
+            os.chmod(path, 0o600)
+        # no boot clock to go by (an older kit's or an empty file, one of another boot, a broken one, none here):
+        # another question's NOT OK in the future starts again now like the asked one's, never dropped
+        for clock, boot in ((None, ('boot-1', b)), ({'boot': 'boot-0', 'wallMs': t - 60_000, 'bootMs': b - 7_500},
+                                                    ('boot-1', b)), ('x', ('boot-1', b)), (None, None)):
+            with self.subTest(clock=clock, boot=boot):
+                put({'v': 1, 'busy': {'job:3072': t + 7_500}, **({'clock': clock} if clock else {})})
+                self.assertEqual(hf.hold('agent:1536', 'busy', t, folder, boot=boot)[0], 'busy')
+                self.assertEqual(read_json(path)['busy'], {'job:3072': t, 'agent:1536': t}, 'kept, from now')
+                self.assertEqual(hf.hold('job:3072', 'free', t + 19_999, folder)[0], 'busy')
+                self.assertEqual(hf.hold('job:3072', 'free', t + 20_000, folder)[0], 'free', 'never past 20 s')
+        put({})                                                         # empty: holds as broken, then heals
+        now = int(time.time() * 1000)
+        self.assertEqual(hf.hold('k:1', 'free', now, folder, boot=('boot-1', b))[0], 'busy')
+        self.assertEqual(hf.hold('k:1', 'free', now + 20_000, folder, boot=('boot-1', b + 20_000))[0], 'free')
+        for name in os.listdir(folder):
+            self.assertFalse(name.endswith('.tmp'), name)
+
+    def test_the_real_hold_clock_is_this_boot_s(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        boot = hf.boot_clock()
+        if os.path.exists('/proc/sys/kernel/random/boot_id') and hasattr(time, 'CLOCK_BOOTTIME'):
+            with open('/proc/sys/kernel/random/boot_id') as f:
+                self.assertEqual(boot[0], f.read().strip())
+            self.assertLessEqual(abs(boot[1] - time.clock_gettime(time.CLOCK_BOOTTIME) * 1000), 1_000)
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': ''}):
+            self.assertEqual(hf.hold('k:1', 'busy', None, folder)[0], 'busy')
+            self.assertEqual(read_json(os.path.join(folder, hf.HOLD_FILE)).get('clock', {}).get('boot'),
+                             boot and boot[0], 'a real caller keeps the boot clock with its times')
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'busy')
+        with mock.patch.object(time, 'clock_gettime', side_effect=OSError(22, 'Invalid argument')):
+            self.assertIsNone(hf.boot_clock(), 'no boot clock: the wall clock alone, as before')
+        with mock.patch.object(hf, 'BOOT_ID', os.path.join(self.tmp, 'none')):
+            self.assertIsNone(hf.boot_clock())
 
     def test_a_broken_hold_file_in_a_folder_that_cannot_be_written_holds_only_its_20_s(self):
         # a hold file that cannot be read fails closed, but when it cannot be written again either it must not hold
@@ -2981,6 +3091,22 @@ class RedCheck(Case):
             with self.subTest(name=name):
                 self.assertGreater(self.failing(Holds, name, self.broken(line, instead)), 0, line)
                 self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
+    def test_without_each_1301_follow_up_fix_its_hold_test_fails(self):
+        # lens 1301: the fixed clock's fence, isdecimal, another question's future NOT OK kept, the boot clock
+        for line, instead, name in (
+                ("            if fixed and fixed.isdecimal() and is_default_folder(folder):\n",
+                 "            if False:\n", 'test_the_fixed_hold_clock_never_reaches_the_live_hold_file'),
+                ("            elif fixed and fixed.isdecimal():\n", "            elif fixed and fixed.isdigit():\n",
+                 'test_the_hold_clock_is_fixed_only_while_testing'),
+                ("    keep = {k: min(v, now_ms) for k, v in busy.items() if now_ms - v < HOLD_SECONDS * 1000}\n",
+                 "    keep = {k: v for k, v in busy.items() if 0 <= now_ms - v < HOLD_SECONDS * 1000}\n",
+                 'test_a_wall_clock_step_neither_drops_nor_shortens_another_question_s_hold'),
+                ("    if abs(step) >= STEP_MS:\n", "    if False:\n",
+                 'test_a_wall_clock_step_neither_drops_nor_shortens_another_question_s_hold')):
+            with self.subTest(line=line):
+                self.assertGreater(self.failing(T3Capacity, name, self.broken(line, instead)), 0, line)
+                self.assertEqual(self.failing(T3Capacity, name, hf), 0, name)
 
 
 if __name__ == '__main__':
