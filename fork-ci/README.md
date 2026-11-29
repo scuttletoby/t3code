@@ -79,6 +79,7 @@ Each action's README has a full example, every input and output, and what happen
 | [issue-labels](actions/issue-labels/README.md)       | size:big from sub-issues, status:blocked from "blocked by" links, stale agent claims off  | `command`, `apply`, `hours`, `token`      | none                                              | `.t3code/issues.json` (`labels`)                          |
 | [nightly-lock](actions/nightly-lock/README.md)       | runs a heavy step under a machine-wide lock; a `first` step goes before the others        | `run`, `first`, `wait`, `until`, `name`   | `gave_up`                                         | none                                                      |
 | [mutation-report](actions/mutation-report/README.md) | kill rate per module beside its baseline, a rolling issue whose trend survives a close    | `results`, `baseline`, `expect`, `config` | none                                              | `.github/mutation-report.json` (optional: titles, labels) |
+| [deploy](actions/deploy/README.md)                   | build, migrate, install, smoke-test, tag; a failed step or a killed run is rolled back    | `config`, `state-dir`, `version`, `mode`  | `result`, `version`, `reason`                     | the deploy config                                         |
 
 Two habits every action expects:
 
