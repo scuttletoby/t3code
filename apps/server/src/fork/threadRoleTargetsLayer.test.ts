@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import { ForkSettingsWriteError } from "@t3tools/shared/forkSettingsPatch";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -28,7 +29,9 @@ import * as ThreadRoleTargetsLayer from "./threadRoleTargetsLayer.ts";
 /** Only the fields the lookup reads; the rest of a shell is never touched. */
 const shell = (
   projectId: string,
-  extra: Partial<Pick<OrchestrationV2ThreadShell, "lineage">> & { delegatedFrom?: unknown } = {},
+  extra: Partial<Pick<OrchestrationV2ThreadShell, "lineage" | "linkOrigin" | "archivedAt">> & {
+    delegatedFrom?: unknown;
+  } = {},
 ): OrchestrationV2ThreadShell =>
   ({
     projectId,
@@ -37,6 +40,7 @@ const shell = (
       relationshipToParent: null,
       rootThreadId: "root" as ThreadId,
     },
+    archivedAt: null,
     ...extra,
   }) as unknown as OrchestrationV2ThreadShell;
 
@@ -70,6 +74,16 @@ const SHELLS: Record<string, OrchestrationV2ThreadShell> = {
   }),
   "thread-delegated": shell("project-1", {
     delegatedFrom: { environmentId: "env-1", threadId: "thread-x", title: "Task" },
+  }),
+  // A thread a link paired below full access started is fenced; a full-access link's is not.
+  "thread-fenced": shell("project-1", {
+    linkOrigin: { sessionId: "session-1", label: "Laptop", access: "read-only" },
+  }),
+  "thread-full-link": shell("project-1", {
+    linkOrigin: { sessionId: "session-2", label: "Desktop", access: "full-access" },
+  }),
+  "thread-archived": shell("project-1", {
+    archivedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
   }),
 };
 
@@ -132,16 +146,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           projectId: "project-1",
           listed: true,
           delegated: false,
+          fenced: false,
+          archived: false,
         });
         assert.deepStrictEqual(yield* find("thread-mcp-launched"), {
           projectId: "project-1",
           listed: true,
           delegated: false,
+          fenced: false,
+          archived: false,
         });
         assert.isTrue((yield* find("thread-forked"))?.listed);
         assert.isFalse((yield* find("thread-subagent"))?.listed);
         assert.isFalse((yield* find("thread-side-chat"))?.listed);
         assert.isTrue((yield* find("thread-delegated"))?.delegated);
+        assert.isTrue((yield* find("thread-fenced"))?.fenced);
+        assert.isFalse((yield* find("thread-full-link"))?.fenced);
+        assert.isTrue((yield* find("thread-archived"))?.archived);
         assert.strictEqual((yield* find("thread-other-project"))?.projectId, "project-2");
       }).pipe(Effect.provide(realTargets)),
     );
