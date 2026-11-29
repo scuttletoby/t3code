@@ -219,6 +219,17 @@ class Worktrees(Check):
                          [('worktrees.unused', 'worktree of branch rebased: unused, no commits of its own, made 83 '
                            'days ago')])
 
+    def test_a_worktree_moved_onto_merged_work_is_merged(self):
+        """#1283 code lens: a branch moved onto a pull request's commits with `reset --hard` (no upstream) holds that
+        work; once it is in main it is merged, not unused."""
+        trees = os.path.join(self.tmp, 'trees')
+        self.git(self.root, 'worktree', 'add', '-q', '-b', 'taken', os.path.join(trees, 't'))
+        self.write('pr.txt', 'pr')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'pr work')
+        self.git(os.path.join(trees, 't'), 'reset', '-q', '--hard', self.git(self.root, 'rev-parse', 'HEAD').strip())
+        self.assertEqual([f['id'] for f in self.run_check('worktrees', {'staleDays': 14})], ['worktrees.merged'])
+
     def test_no_removal_hint_while_a_worktree_has_uncommitted_files(self):
         """An unused worktree with files in it is no finding (it may be work just started); a merged one with files
         in it gets a hint to save them, never `git worktree remove`."""
@@ -484,6 +495,21 @@ class MachineTools(Check):
         self.assertIn(('machine-tools.source-unreadable', self.HOME + '/src/none'),
                       self.found(sources=[self.HOME + '/src/none'], **scan))
         self.run_check('machine-tools', {'sources': 'x'}, code=1)
+
+    def test_drift_matches_a_name_only_at_the_top_of_a_sources_folder(self):
+        """#1283 code lens: a common name (install) deeper in a sources folder is an unrelated file, not the one a
+        scanned entry was copied from: no-source, not drift. The same name at the top of the folder is drift."""
+        tools = self.HOME + '/src/tools/kit'
+        self.write(tools + '/lib/install', '#!/bin/sh\necho lib\n')
+        self.git(self.prefix + self.checkout, 'add', 'kit')
+        self.git(self.prefix + self.checkout, 'commit', '-q', '-m', 'kit')
+        self.write('/usr/local/bin/install', '#!/bin/sh\necho mine\n')
+        scan = {'scan': ['/usr/local/bin'], 'sources': ['~/src/tools/kit']}
+        self.assertEqual(self.found(**scan), [('machine-tools.no-source', '/usr/local/bin/install')])
+        self.write(tools + '/install', '#!/bin/sh\necho top\n')
+        self.git(self.prefix + self.checkout, 'add', 'kit')
+        self.git(self.prefix + self.checkout, 'commit', '-q', '-m', 'top')
+        self.assertEqual(self.found(**scan), [('machine-tools.drift', '/usr/local/bin/install')])
 
     def test_every_entry_needs_a_source(self):
         self.link(self.HOME + '/.local/bin/from-repo', self.checkout + '/bin/committed')
@@ -1250,8 +1276,8 @@ MUTATIONS = {
         'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', days)",
         "return ('merged', f'merged into {base}')", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
     'a rebase is no commit of its own': (
-        'common/branch_work.py', '    return any(WORK.match(s.strip()) for s in subjects)',
-        "    return any(not s.startswith('branch: Created from') for s in subjects)",
+        'common/branch_work.py', '    if any(WORK.match(s.strip()) for s in subjects):',
+        "    if any(not s.startswith('branch: Created from') for s in subjects):",
         'Worktrees.test_a_worktree_only_rebased_onto_main_is_not_merged'),
     'worktrees: no removal hint while a merged worktree has files in it': (
         'checks/worktrees', "            if dirty(t['worktree']):\n", '            if False:\n',

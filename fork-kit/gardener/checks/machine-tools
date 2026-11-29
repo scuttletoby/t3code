@@ -20,8 +20,10 @@ Options:
   etc      "/etc": the folder of the kits' etc folders
   sources  [folder] in git checkouts ("/..." or "~/...", default []): a plain file whose content is that of a file
            committed there (at HEAD, matched by git's own object id) is a copy of it, which has review and history:
-           no finding. A file named like a committed file there but with other content is a copy that drifted
-           (machine-tools.drift, warn). A folder git cannot read is a note and gives no source (fails closed)
+           no finding. A file named like a file committed at the top of such a folder (its path relative to
+           the folder is the name) but with other content is a copy that drifted (machine-tools.drift, warn); a
+           file of that name deeper in the folder is another file. A folder git cannot read is a note and gives
+           no source (fails closed)
 """
 import fnmatch, glob, hashlib, os, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
@@ -155,8 +157,9 @@ def in_git(target):
 
 
 def read_sources():
-    """({(format, object id): folder/path}, {name: [folder/path]}) of the files committed at HEAD under each
-    "sources" folder. A folder git cannot read is a note and adds nothing."""
+    """({(format, object id): folder/path}, {name: [folder/name]}) of the files committed at HEAD under each
+    "sources" folder; the names only of those at its top (a path relative to the folder that is just the name). A
+    folder git cannot read is a note and adds nothing."""
     ids, names = {}, {}
     for folder in dict.fromkeys(logical(x) for x in sources):
         env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0')
@@ -182,7 +185,8 @@ def read_sources():
             if len(parts) == 3 and parts[1] == 'blob' and parts[0] != '120000':     # a file, not a link
                 where = os.path.join(folder, rel)
                 ids.setdefault((fmt.stdout.strip(), parts[2]), where)
-                names.setdefault(os.path.basename(rel), []).append(where)
+                if '/' not in rel:
+                    names.setdefault(rel, []).append(where)
     return ids, names
 
 
