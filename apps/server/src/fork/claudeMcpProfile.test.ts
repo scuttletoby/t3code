@@ -36,6 +36,7 @@ import {
   makeClaudeMcpProfiles,
   planKeyFor,
 } from "./claudeMcpProfile.ts";
+import { CHILD_BACKGROUND_AGENT_REFUSAL } from "./claudeBackgroundAgents.ts";
 import { type McpProfileCarried } from "./mcpProfile.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 
@@ -458,9 +459,10 @@ describe("makeClaudeMcpProfiles", () => {
 
   // Does a delegated child keep upstream's foreground-only Agent rule? A child's woken run never
   // reports to its parent, so only a top-level thread may get the guidance, even
-  // when the child's query carries T3's MCP server too.
+  // when the child's query carries T3's MCP server too, and the child's background Agent call is
+  // refused.
   it.effect(
-    "a delegated child with T3's MCP server gets no background-Agent guidance; its root does",
+    "a delegated child with T3's MCP server gets no background-Agent guidance and a refusal; its root does not",
     () =>
       Effect.gen(function* () {
         T3ToolSets.__testing.clear();
@@ -480,6 +482,47 @@ describe("makeClaudeMcpProfiles", () => {
         assert.lengthOf((yield* plan(root, t3)).options.hooks?.UserPromptSubmit ?? [], 1);
         assert.isUndefined((yield* plan(child, t3)).options.hooks?.UserPromptSubmit);
         assert.isUndefined((yield* plan(remote, t3)).options.hooks?.UserPromptSubmit);
+        // Issue 1050: the child's background Agent call is refused; its root's is not.
+        const reasons = (options: { hooks?: Partial<Record<string, ReadonlyArray<unknown>>> }) =>
+          Effect.promise(async () => {
+            const input = {
+              session_id: "s",
+              transcript_path: "/dev/null",
+              cwd: "/repo",
+              hook_event_name: "PreToolUse",
+              tool_name: "Agent",
+              tool_input: { prompt: "Look", run_in_background: true },
+              tool_use_id: "call",
+            };
+            const found: Array<unknown> = [];
+            for (const matcher of (options.hooks?.PreToolUse ?? []) as ReadonlyArray<{
+              matcher?: string;
+              hooks: ReadonlyArray<(...args: ReadonlyArray<unknown>) => Promise<unknown>>;
+            }>) {
+              if (matcher.matcher !== undefined && !new RegExp(matcher.matcher).test("Agent")) {
+                continue;
+              }
+              for (const hook of matcher.hooks) {
+                const answer = (await hook(input, "call", {
+                  signal: new AbortController().signal,
+                })) as { hookSpecificOutput?: { permissionDecisionReason?: unknown } };
+                found.push(answer.hookSpecificOutput?.permissionDecisionReason);
+              }
+            }
+            return found;
+          });
+        assert.include(
+          yield* reasons((yield* plan(child, t3)).options),
+          CHILD_BACKGROUND_AGENT_REFUSAL,
+        );
+        assert.include(
+          yield* reasons((yield* plan(remote, {})).options),
+          CHILD_BACKGROUND_AGENT_REFUSAL,
+        );
+        assert.notInclude(
+          yield* reasons((yield* plan(root, t3)).options),
+          CHILD_BACKGROUND_AGENT_REFUSAL,
+        );
       }).pipe(
         // No settings and no store: every thread, a child too, plans with the all profile.
         Effect.provide(
