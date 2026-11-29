@@ -14,7 +14,11 @@ import {
 import { useState } from "react";
 
 import { useProjects, useThreadShells } from "../../../state/entities";
-import { threadPickEffect } from "../../fork/mcpProfile/threadMcpProfile.logic";
+import { useMcpProfileFacts } from "../../fork/mcpProfile/mcpProfileFactsAtom";
+import {
+  mcpProfileFactsThreadIds,
+  threadPickEffect,
+} from "../../fork/mcpProfile/threadMcpProfile.logic";
 import { Button } from "../../ui/button";
 import { Checkbox } from "../../ui/checkbox";
 import { Input } from "../../ui/input";
@@ -310,6 +314,19 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
     readonly profile: string | null;
   } | null>(null);
   const [pickError, setPickError] = useState<string | null>(null);
+  // The threads of the environment these settings are for: a pick's effect depends on its parent,
+  // whose profile has the starters' picks and the assistant's marks only the server has.
+  const shells = threadShells.filter((shell) => shell.environmentId === environment?.environmentId);
+  const facts = useMcpProfileFacts(
+    environment?.environmentId,
+    mcpProfileFactsThreadIds(
+      [
+        ...Object.keys(mcpThreadProfiles),
+        ...(pickDraft === null ? [] : [pickDraft.threadId.trim()]),
+      ],
+      shells,
+    ),
+  );
 
   const settings = { mcpProfiles, mcpProfile, mcpSubagentProfile, mcpThreadProfiles };
   const labels: McpProfileLabels = {
@@ -389,11 +406,9 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   }
 
   const pickRows = mcpThreadPickRows(mcpThreadProfiles, labels.threads);
-  // The threads of the environment these settings are for: a pick's effect depends on its parent.
-  const shells = threadShells.filter((shell) => shell.environmentId === environment?.environmentId);
   const threadSettings = { ...settings, mcpCarriedProfiles, projectSettingsOverrides, threadRoles };
   const pickEffect = (threadId: string, name: string) =>
-    threadPickEffect(threadSettings, threadId, name, shells);
+    threadPickEffect(threadSettings, threadId, name, shells, facts);
   const blankPicks = pickRows.filter((row) => row.pick === null).length;
   const widerPicks = pickRows.filter(
     (row) => row.pick !== null && pickEffect(row.threadId, row.pick).widerThanParent,
