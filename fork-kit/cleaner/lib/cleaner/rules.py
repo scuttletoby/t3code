@@ -6,6 +6,8 @@ delete. `delete` is the only code in the kit that removes anything.
 """
 import calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, time
 
+import branch_work  # fork-kit/common, on the path beside machine_file
+
 from . import compress, dedupe, guard
 from .config import matches, must_keep_match
 from .facts import (DELETED, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
@@ -940,6 +942,13 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     based = [row for row in prs['open'] + prs['merged'] if row['baseRefName'] == branch]
     if based:
         return Refusal('base branch', f'pull requests merge into {branch}: {numbers(based)}')
+    # The rule the gardener reads too (fork-kit/common/branch_work.py): a branch that never got a commit of its own
+    # (a worktree only made, or rebased onto the base) is no pull request's work, whatever has its name.
+    upstream = git(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
+    subjects = git(path, 'reflog', 'show', '--format=%gs', f'refs/heads/{branch}').splitlines()
+    if branch_work.own_commits(subjects, upstream, default_branch(path)) is False:
+        return Refusal('no commits of its own', f'{branch} was only made (or rebased) here: nothing of it is in a pull '
+                       'request')
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.
