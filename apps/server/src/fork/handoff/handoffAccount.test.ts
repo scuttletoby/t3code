@@ -270,6 +270,28 @@ describe("one account move per reset window", () => {
     });
   });
 
+  it("a reset time further off than a week still holds at most a week from the move", () => {
+    const providers = [provider(MAIN, 100), provider(SECOND, 100), provider(THIRD, 10)];
+    const farOff: AccountMove = { ...earlier, until: at(60 * DAY) };
+    assert.isUndefined(movedPlan(providers, { ...held(farOff) })?.moved);
+    const weekOld = { ...farOff, at: at(-7 * DAY - MINUTE) };
+    assert.deepStrictEqual(movedPlan(providers, { ...held(weekOld) })?.moved, {
+      from: SECOND,
+      to: THIRD,
+    });
+  });
+
+  it("a move time that does not parse ends the hold, with or without a reset time", () => {
+    const staleMain = [provider(MAIN, "stale"), provider(SECOND, 100), provider(THIRD, 10)];
+    for (const until of [null, at(3.5 * DAY)]) {
+      const garbled: AccountMove = { ...earlier, at: "garbage", until };
+      assert.deepStrictEqual(movedPlan(staleMain, { ...held(garbled) })?.moved, {
+        from: SECOND,
+        to: THIRD,
+      });
+    }
+  });
+
   it("the hold never keeps a new session off the thread's own account", () => {
     // The model setting names a spent account; the order brings it back to the thread's own.
     const providers = [provider(MAIN, 10), provider(SECOND, 100), provider(THIRD, 10)];
@@ -284,10 +306,23 @@ describe("one account move per reset window", () => {
   it("a model setting on another account with room is not due while the thread is held", () => {
     const providers = [provider(MAIN, 100), provider(SECOND, 100), provider(THIRD, 10)];
     const onThird: ModelSelection = { instanceId: THIRD, model: MODEL };
-    const result = movedPlan(providers, { selection: onThird, ...held(earlier) });
-    assert.deepStrictEqual(result?.selection, onThird);
+    const input = { selection: onThird, ...held(earlier) };
+    const result = movedPlan(providers, input);
+    // Held: the plan keeps the thread's account, so a handoff sent anyway does not move it.
+    assert.deepStrictEqual(result?.selection, onSecond);
+    assert.isUndefined(result?.moved);
     assert.isFalse(result?.due);
     assert.include(result?.note, "moves once per reset window");
+    assert.include(result?.note, "so it stays on claude_second");
+    const full: HandoffAccountInput = {
+      order: [MAIN, SECOND, THIRD],
+      threadInstanceId: SECOND,
+      providers,
+      stateOf: stateOf(providers),
+      blocked: new Set<ProviderInstanceId>(),
+      ...input,
+    };
+    assert.isNull(accountMoveOf(full, result, NOW_MS));
   });
 
   it("an empty order still changes nothing, held or not", () => {
@@ -330,6 +365,22 @@ describe("accountMoveOf", () => {
     assert.isNull(
       accountMoveOf({ ...input, order: [] }, handoffAccountPlan({ ...input, order: [] }), NOW_MS),
     );
+  });
+
+  it("no record for a now that is not a time", () => {
+    const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+    const input = {
+      order: [MAIN, SECOND],
+      threadInstanceId: MAIN,
+      selection: onMain,
+      providers,
+      stateOf: stateOf(providers),
+      blocked: new Set<ProviderInstanceId>(),
+    };
+    const result = handoffAccountPlan(input);
+    for (const nowMs of [Number.NaN, Number.POSITIVE_INFINITY, 9e15]) {
+      assert.isNull(accountMoveOf(input, result, nowMs));
+    }
   });
 
   it("a move the setting's spent account caused holds until that account's window resets", () => {

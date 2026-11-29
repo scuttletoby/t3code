@@ -5,6 +5,7 @@
  */
 import type { ModelSelection, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 import {
   type AccountState,
@@ -40,7 +41,8 @@ export interface AccountMove {
   readonly at: string;
   /**
    * When the spent account that caused the move resets (the latest reset among its full
-   * windows); null when none gives one. Until then the thread does not move again.
+   * windows); null when none gives one. Until then (at most a week from `at`) the thread does
+   * not move again.
    */
   readonly until: string | null;
 }
@@ -49,19 +51,19 @@ export interface AccountMove {
 const LONGEST_WINDOW_MS = 7 * 24 * 60 * 60_000;
 
 /**
- * The thread moved in the window that is still running: before `until`, or with no reset time
- * (or one that does not parse) while the account it left is not open again, at most a week.
+ * The thread moved in the window that is still running: never a week or more after the move,
+ * and before `until`, or with no reset time (or one that does not parse) while the account it
+ * left is not open again. A move time that does not parse counts as ended: at worst one extra
+ * move, never a thread stuck on a spent account.
  */
 const moveHeld = (input: HandoffAccountInput): boolean => {
   if (input.lastMove === undefined) return false;
   const { move, nowMs } = input.lastMove;
+  const atMs = Date.parse(move.at);
+  if (Number.isNaN(atMs) || !(nowMs < atMs + LONGEST_WINDOW_MS)) return false;
   const untilMs = move.until === null ? Number.NaN : Date.parse(move.until);
   if (!Number.isNaN(untilMs)) return nowMs < untilMs;
-  const atMs = Date.parse(move.at);
-  return (
-    input.stateOf(move.from).kind !== "open" &&
-    (Number.isNaN(atMs) || nowMs < atMs + LONGEST_WINDOW_MS)
-  );
+  return input.stateOf(move.from).kind !== "open";
 };
 
 const heldNote = (move: AccountMove) =>
@@ -114,10 +116,12 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
       !input.blocked.has(from) &&
       leavesThreadAccount(from);
     if (wouldBeDue && held) {
+      // The new session keeps the thread's account, so a handoff sent anyway (size, by hand)
+      // does not move it a second time in the window.
       return {
-        selection: input.selection,
+        selection: { ...input.selection, instanceId: input.threadInstanceId },
         due: false,
-        note: `${input.threadInstanceId} is at its limit, but ${heldNote(input.lastMove!.move)}, so no handoff is due for it.`,
+        note: `${input.threadInstanceId} is at its limit, but ${heldNote(input.lastMove!.move)}, so it stays on ${input.threadInstanceId} and no handoff is due for it.`,
       };
     }
     const due = wouldBeDue;
@@ -205,6 +209,8 @@ export function accountMoveOf(
   nowMs: number,
 ): AccountMove | null {
   if (plan === null) return null;
+  const now = DateTime.make(nowMs);
+  if (Option.isNone(now)) return null;
   const to = plan.selection.instanceId;
   if (to === input.threadInstanceId) return null;
   const thread = input.providers.find((one) => one.instanceId === input.threadInstanceId);
@@ -222,7 +228,7 @@ export function accountMoveOf(
   return {
     from: input.threadInstanceId,
     to,
-    at: isoAt(nowMs),
+    at: DateTime.formatIso(now.value),
     until: spentUntil(cause),
   };
 }
