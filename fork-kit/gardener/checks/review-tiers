@@ -546,7 +546,7 @@ def main():
     if 'repo' in opt:   # the report masks and links `#N` against the project's repo: another one would leak
         fail('there is no "repo" option: the check reads the project\'s own repository (its "repo")')
     _known(opt, ('branch', 'days', 'base', 'queueConfig', 'tiers', 'exemptLabels', 'exemptAuthors',
-                 'waivers', 'maxPages', 'minRemaining'), 'options')
+                 'waivers', 'maxPages', 'minRemaining', 'lensNames'), 'options')
     repo = ctx['project']['repo']
     if not repo:
         emit('review-tiers.no-repo', 'info', 'no repository to read: the project has no "repo"')

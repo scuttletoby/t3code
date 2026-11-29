@@ -389,9 +389,8 @@ class InstallDrift(Check):
 
     def test_a_prefix_option_is_not_read(self):
         """The folder everything is read under is for tests only, so it is an env var, not a check option."""
-        self.env = {}
-        found = self.run_check('install-drift', {'etc': '/etc', 'prefix': self.prefix,
-                                                 'kits': ['gardener-test-no-such-kit']})
+        self.env = {}                                     # kit-a's record is only under the prefix
+        found = self.run_check('install-drift', {'etc': '/etc', 'prefix': self.prefix, 'kits': ['kit-a']})
         self.assertEqual(self.ids(found), ['install-drift.no-record'])
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
         self.assertEqual(self.run_check('install-drift', self.opts(kits=['kit-a'])), [])
