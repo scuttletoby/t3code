@@ -369,6 +369,7 @@ import {
 } from "./threadFeedEndFollow";
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
+import * as ForkAssistantLook from "../../fork/assistantLook/ForkAssistantLook"; // Fork (assistant look)
 
 const linkedThreadEnvironmentIds = (markdown: string, environmentId: EnvironmentId) =>
   hasThreadLinks(markdown)
@@ -2087,10 +2088,13 @@ function renderFeedEntry(
     readonly workflowOpening: WorkflowOpening | null;
     readonly userMessageGrouping: GroupedThreadFeedRow["userMessageGrouping"];
     readonly m: ReturnType<typeof useMessages>;
+    readonly forkAssistantLook: ForkAssistantLook.Look; // Fork (assistant look)
   },
 ) {
   const entry = info.item;
   const { markdownStyles, iconSubtleColor, userBubbleColor, m } = props;
+  const forkReply = ForkAssistantLook.sentAsReply(info, props); // Fork (assistant look)
+  if (forkReply) return renderFeedEntry(...forkReply); // Fork (assistant look)
 
   if (entry.type === "guest-pending") {
     return (
@@ -2768,7 +2772,9 @@ function renderFeedEntry(
           hasWideBlock && "w-full",
         )}
         {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
+        style={props.forkAssistantLook.bubble}
       >
+        <ForkAssistantLook.Face look={props.forkAssistantLook} />
         {renderedText.trim().length > 0 ? (
           <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
             <AssistantMarkdownContent
@@ -3223,6 +3229,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const { listRef, onIsAtEndChange, onHeaderMaterialVisibilityChange } = props;
   const workflowOpening = useWorkflowOpening(props.detailRef);
   const guestShare = useThreadGuestShare(props.detailRef);
+  const forkAssistantLook = ForkAssistantLook.useLook(props.environmentId, props.threadId); // Fork (assistant look)
   const deviceType = useDeviceType();
   const duoColumns = useNativeWorkspaceColumnsSupported() && isDuoDevice(deviceType);
   const openPullRequest = useOpenPullRequest();
@@ -4519,6 +4526,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             skills: props.skills,
             workspaceRoot: props.workspaceRoot,
             workflowOpening,
+            ...ForkAssistantLook.rowProps(forkAssistantLook, markdownContentWidth), // Fork (assistant look)
           })}
           {props.worktreeSetup && info.index === setupAnchorIndex ? (
             <WorktreeSetupCard
