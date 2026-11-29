@@ -11,7 +11,7 @@ import io, json, os, shutil, subprocess, sys, tempfile, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 from guards_fixture import wiring  # noqa: E402
-from agent_guards import check  # noqa: E402
+from agent_guards import check, leak  # noqa: E402
 
 BASH = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'tool_input': {'command': 'ls'}, 'session_id': 's'}
 STAND_IN = '''import runpy, sys
@@ -29,6 +29,7 @@ class Entries(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.bin = os.path.join(self.tmp, 'bin')
         os.makedirs(self.bin)
+        self.machine = fx.own_machine(self.tmp)   # the built-in defaults, without the machine's own pattern file
         for hook in wiring.HOOKS:      # each one: the kit's hook with the built-in defaults
             self.stand_in(hook)
         self.home = os.path.join(self.tmp, 'home')
@@ -39,7 +40,7 @@ class Entries(unittest.TestCase):
     def stand_in(self, hook, text=None):
         with open(os.path.join(self.bin, hook), 'w') as f:
             f.write(text if text is not None else STAND_IN.format(
-                lib=fx.LIB, machine=fx.NO_MACHINE, uid=os.geteuid(), hook=os.path.join(fx.BIN, hook)))
+                lib=fx.LIB, machine=self.machine, uid=os.geteuid(), hook=os.path.join(fx.BIN, hook)))
 
     def sh(self, hook, event, command=None, timeout=60):
         cmd = command or wiring.command(hook, self.bin, sys.executable)
@@ -50,8 +51,11 @@ class Entries(unittest.TestCase):
         self.assertEqual(sorted((e, x.get('matcher'), [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
                          sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [10]),
-                                 ('PreToolUse', 'Bash|Monitor', [10]),
+                                 ('PreToolUse', 'Bash|Monitor', [10]), ('PreToolUse', 'Bash|Monitor', [10]),
+                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
+                                 ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
+                                 ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),
                                  ('UserPromptSubmit', None, [5]), ('Stop', None, [5, 5]),
                                  ('SessionStart', None, [5]), ('PreCompact', None, [5])]))
         for _e, _m, cmd in wiring.commands_in({'hooks': wiring.hooks()}):
@@ -63,6 +67,13 @@ class Entries(unittest.TestCase):
         self.assertFalse(wiring.ours({'hooks': wiring.hooks(), 'permissions': {}}))
         self.assertFalse(wiring.ours({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': '/x/other'}]}]}}))
         self.assertFalse(wiring.ours({'hooks': {}}))
+        env = {'API_TIMEOUT_MS': '180000'}
+        self.assertEqual(json.loads(wiring.drop_in_text(env=env)), {'hooks': wiring.hooks(), 'env': env})
+        self.assertEqual(json.loads(wiring.drop_in_text(env={})), {'hooks': wiring.hooks()})
+        self.assertTrue(wiring.ours(json.loads(wiring.drop_in_text(env=env))))
+        self.assertFalse(wiring.ours({'hooks': wiring.hooks(), 'env': {'X': 1}}))       # only text values
+        self.assertFalse(wiring.ours({'hooks': wiring.hooks(), 'env': ['X=1']}))
+        self.assertFalse(wiring.ours({'env': env}))
         # lens B nit: a command that only names a kit hook somewhere is not the kit's
         other = {'type': 'command', 'command': 'echo /usr/local/bin/bg-guard; g=/usr/local/bin/bg-guard; x'}
         self.assertFalse(wiring.ours({'hooks': {'Stop': [{'hooks': [other]}]}}))
@@ -92,7 +103,7 @@ class Entries(unittest.TestCase):
         for _event, entries in wiring.hooks().items():
             for e in entries:
                 for h in e['hooks']:
-                    closed = 'actions-disable-guard' in h['command']
+                    closed = any(f'/{c};' in h['command'] for c in wiring.CLOSED)
                     self.assertEqual(h.get('onFailure'), 'block' if closed else None, h['command'])
 
     def test_find_matches_whole_names_only(self):
@@ -127,7 +138,7 @@ class Entries(unittest.TestCase):
         path = os.path.join(self.bin, wiring.FAST)
         with open(path, 'w') as f:
             f.write(text if text is not None else
-                    f'import sys\nsys.argv[1:1] = [{fx.LIB!r}, {fx.NO_MACHINE!r}, "{os.geteuid()}"]\n' + fx.FAST_RUNNER)
+                    f'import sys\nsys.argv[1:1] = [{fx.LIB!r}, {self.machine!r}, "{os.geteuid()}"]\n' + fx.FAST_RUNNER)
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
 
     def test_the_fast_path_answers_as_the_hook_and_is_left_out_when_it_is_not_there(self):
@@ -167,7 +178,7 @@ class Entries(unittest.TestCase):
                     if hook in wiring.CLOSED:
                         self.assertEqual(r.returncode, 2, r.stderr)   # lens A nit: empty refuses too
                         self.assertIn('is missing or empty' if name == 'empty'
-                                      else 'actions-disable-guard: the guard failed (exit', r.stderr)
+                                      else f'{hook}: the guard failed (exit', r.stderr)
                         if name != 'empty':
                             self.assertIn('the command is refused', r.stderr)
                     else:
@@ -193,7 +204,7 @@ class Check(unittest.TestCase):
         self.old_home = os.environ.get('HOME')
         os.environ['HOME'] = self.home     # check.run's clean-up of its made-up session, in this process
         self.addCleanup(self.restore_home)
-        fx.use_machine(fx.NO_MACHINE)
+        fx.use_machine(self.machine)
 
     def restore_home(self):
         if self.old_home is None:
@@ -211,18 +222,33 @@ class Check(unittest.TestCase):
     def test_the_kit_entries_pass(self):
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 14, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 23, '\n'.join(lines))
         self.assertEqual(lines[-1], 'check: test settings: OK')
         # lens A nit: the hooks ran with HOME in check's own temporary folder; nothing (log, cache, state) is
         # written in the caller's HOME
         self.assertEqual(os.listdir(self.home), [])
+
+    def test_the_leak_cases_follow_the_pattern_file_not_the_machines(self):
+        """Fix round 1 of #1118: the count above holds on a machine with a pattern file too (the test's machine file
+        points at a missing one); with a pattern file of its own, check adds the refused case and it passes."""
+        patterns = os.path.join(self.tmp, 'leak-patterns')
+        with open(patterns, 'w') as f:
+            f.write('# made up\nExample Person\n')
+        machine = fx.own_machine(self.tmp, {'leakGuard': {'patternsFile': patterns}})
+        fx.use_machine(machine)
+        self.stand_in('leak-guard', STAND_IN.format(lib=fx.LIB, machine=machine, uid=os.geteuid(),
+                                                    hook=os.path.join(fx.BIN, 'leak-guard')))
+        code, lines = self.run_check(self.settings)
+        self.assertEqual(code, 0, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 24, '\n'.join(lines))
+        self.assertIn('PASS leak-guard (PreToolUse) a comment that holds pattern line 2', '\n'.join(lines))
 
     def test_facts_hook_with_a_home_folder_table_wants_and_gets_context(self):
         # review round 1: the wanted answer and the hook read "~/" under the same HOME (a false FAIL before)
         os.makedirs(os.path.join(self.home, 'facts'))
         with open(os.path.join(self.home, 'facts', 'STATE.md'), 'w') as f:
             f.write('| Thing | State now | Updated |\n|---|---|---|\n| Example thing | on | 11-23 |\n')
-        machine = fx.machine_file(self.tmp, {'facts': {'dirs': ['~/facts']}})
+        machine = fx.own_machine(self.tmp, {'facts': {'dirs': ['~/facts']}})
         fx.use_machine(machine)
         with open(os.path.join(self.bin, 'facts-hook'), 'w') as f:
             f.write(STAND_IN.format(lib=fx.LIB, machine=machine, uid=os.geteuid(),
@@ -311,7 +337,8 @@ class Command(unittest.TestCase):
         for name, value in (('PATH', os.path.join(self.tmp, 'etc', 'approval.json')), ('OWNER_UID', os.geteuid())):
             self.addCleanup(setattr, approval, name, getattr(approval, name))
             setattr(approval, name, value)
-        fx.use_machine(fx.NO_MACHINE)
+        self.machine = fx.own_machine(self.tmp)   # not the machine's own pattern file
+        fx.use_machine(self.machine)
 
     def main(self, *argv):
         import contextlib
@@ -398,7 +425,7 @@ class Command(unittest.TestCase):
         self.assertIn('WARNING:', text)
         self.assertIn('docker group', text)
         with open(drop_in, 'w') as f:                                    # wired: the same is a problem
-            f.write(wiring.drop_in_text())
+            f.write(wiring.drop_in_text(env=fx.config.harness_env({})[0]))
         self.approval.write(self.approval.new_code(), 1, 'gh x', self.tmp)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -413,8 +440,46 @@ class Command(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(self.cli.self_check(fx.BIN, drop_in, links), 0, out.getvalue())
 
+    def test_self_check_takes_a_drop_in_with_env(self):
+        drop_in = os.path.join(self.tmp, 'agent-guards.json')
+        for hook in wiring.HOOKS:
+            os.symlink(os.path.join(fx.BIN, hook), os.path.join(self.tmp, hook))
+        import contextlib
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        defaults = fx.config.harness_env({})[0]
+        mine = [{'name': 'API_TIMEOUT_MS', 'value': '240000'}]
+        sibling = os.path.join(self.tmp, 'zz-site.json')
+        for name, env, rows, other, want in (
+                ('the defaults', defaults, None, None, 0),
+                ('not text', {'API_TIMEOUT_MS': 300000}, None, None, 1),
+                ('an old drop-in without env', None, None, None, 1),
+                ('a machine file edit without a reinstall', defaults, mine, None, 1),
+                ('after the reinstall', dict(defaults, API_TIMEOUT_MS='240000'), mine, None, 0),
+                ('a variable another managed file sets', dict(defaults, BASH_MAX_OUTPUT_LENGTH=None), None,
+                 {'env': {'BASH_MAX_OUTPUT_LENGTH': '1'}}, 0)):
+            with self.subTest(name):
+                fx.use_machine(fx.own_machine(self.tmp, {'harnessEnv': rows} if rows else None))
+                if other:
+                    with open(sibling, 'w') as f:
+                        json.dump(other, f)
+                elif os.path.exists(sibling):
+                    os.unlink(sibling)
+                data = {'hooks': wiring.hooks()}
+                if env is not None:
+                    data['env'] = {k: v for k, v in env.items() if v is not None}
+                with open(drop_in, 'w') as f:
+                    f.write(json.dumps(data))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(self.cli.self_check(fx.BIN, drop_in, self.tmp), want, out.getvalue())
+                if name == 'a machine file edit without a reinstall':
+                    self.assertIn('API_TIMEOUT_MS is 300000 in the drop-in, the machine file gives 240000',
+                                  out.getvalue())
+                if not want:
+                    self.assertIn('managed settings env: ', out.getvalue())
+
     def test_self_check_names_an_unknown_key(self):
-        machine = fx.machine_file(self.tmp, {'gardener': {}})
+        machine = fx.own_machine(self.tmp, {'gardener': {}})
         fx.use_machine(machine)
         import contextlib
         out = io.StringIO()

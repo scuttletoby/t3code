@@ -5,9 +5,15 @@ name: Fork tests
 # Commands follow ci.yml step for step. Only the runners, time limits, apt
 # setup and the task cache differ (kept with actions/cache instead of upstream's
 # private remote cache), Test splits over two runners and Test Web over three.
+# Test and Test Web also keep Vitest's module cache as upstream's Test Server does,
+# and Rust keeps cargo's build output; .github/scripts/fork-ci-cache-keys.cjs
+# checks every cache key here (lockfile hashes, push-only saves).
 # Upstream's composite actions and change detector (.github/actions,
 # .github/scripts/ci-changes.cjs) are used as they are, so a rebase brings their
-# changes. The `workflows` job lints the fork workflows (actionlint) and the
+# changes. One exception: setup-ci-deps runs as the fork's copy,
+# .github/actions/fork-setup-ci-deps, which also caches node_modules; the
+# `workflows` job fails when upstream's file changed and the copy did not follow
+# (.github/scripts/fork-setup-copy-check.cjs). The `workflows` job lints the fork workflows (actionlint) and the
 # fleet launcher (shellcheck), and fails
 # when upstream's ci.yml or release.yml test jobs change and this copy did not
 # follow (.github/scripts/fork-tests-drift.cjs). The fork's own script tests run
@@ -39,6 +45,17 @@ name: Fork tests
 # - workflow_call / workflow_dispatch with `ref`: release. Every Linux job runs
 #   on that commit, no path filter. Covers release.yml's quality, test, test_web
 #   and test_server (ci.yml checks a superset of them).
+#   A dispatch with `head` true is a head run, sent by the head-runs part of
+#   fork-kit/schedule-kick for a trusted head that has no run (a pull request
+#   branch of this repository, or main; #1157). Dispatched on that branch, it
+#   runs every job a pull request run can (the macOS lint too) on the run's own
+#   commit (github.sha, where its checks land). On a pull request's branch it is
+#   never weaker than that pull request's own run: it tests the pull request's
+#   merge commit (whose head parent must be github.sha), scans for secrets as
+#   that pull request's run does (fork-secret-scan.yml's head_ref), checks the
+#   fork lines in upstream files on that merge commit, and fork_checks_ran
+#   judges it as that pull request's run (fork-checks-ran.py).
+#   Test: fork-contracts.test.py (head-run).
 on:
   pull_request:
   push:
@@ -56,6 +73,11 @@ on:
         description: Commit or branch to test (resolved to one commit for every job)
         required: true
         type: string
+      head:
+        description: Head run (the head-runs reconciler) - test this run's own commit on its branch; ref only names the commit it saw
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -104,6 +126,10 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # pull-requests: read for a head run's pull request lookup (the resolve step)
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
@@ -117,8 +143,10 @@ jobs:
       test_server: ${{ steps.release.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
       rust: ${{ steps.release.outputs.rust || steps.fork_only.outputs.rust || steps.detect.outputs.rust }}
       release_smoke: ${{ steps.release.outputs.release_smoke || steps.fork_only.outputs.release_smoke || steps.detect.outputs.release_smoke }}
-      mobile_native: ${{ steps.release.outputs.mobile_native || steps.fork_only.outputs.mobile_native || steps.fork.outputs.mobile_native }}
-      # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step).
+      # The `fork` step takes the fork_only step's answer (else the detector's) and adds the fork's own rule.
+      mobile_native: ${{ steps.release.outputs.mobile_native || steps.fork.outputs.mobile_native }}
+      # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step); its
+      # gates also come first on a pull request with only some paths fork-owned (those are left out).
       fork_only: ${{ steps.fork_only.outputs.fork_only || 'false' }}
       # Where each Linux job runs (the `route` step; empty in a release run, which is GitHub-hosted).
       runners: ${{ steps.route.outputs.runners }}
@@ -153,13 +181,24 @@ jobs:
         if: inputs.ref == ''
         uses: ./.github/actions/ci-changes
 
+      # A pull request that changes only fork-owned paths (.github/fork-owned-paths.txt: fork-ci/, fork-kit/, the
+      # fork's own .github scripts) skips the app jobs: its gates are upstream's detector's answer for a change with
+      # no path left, all false. One that changes some fork-owned paths gets the detector's answer for the other
+      # paths alone (no app job reads a fork-owned path, and the detector runs every job for a path it does not
+      # know). Anything unclear keeps the detector's answer (.github/scripts/fork-owned-paths.cjs).
+      # Pull requests into main only (a stacked one compares with its parent; a retarget starts no new run).
+      - name: Fork-only pull request
+        id: fork_only
+        if: inputs.ref == '' && github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
+        run: node .github/scripts/fork-owned-paths.cjs >> "$GITHUB_OUTPUT"
+
       # ci-changes.cjs runs the macOS lint when upstream's ci.yml changes; the
-      # fork's copy of it counts the same.
+      # fork's copy of it counts the same. Starts from the fork_only step's answer when it gave one.
       - name: Fork workflow changes run the macOS lint
         id: fork
         if: inputs.ref == ''
         env:
-          DETECTED: ${{ steps.detect.outputs.mobile_native }}
+          DETECTED: ${{ steps.fork_only.outputs.mobile_native || steps.detect.outputs.mobile_native }}
         run: |
           value="$DETECTED"
           if grep -qxE '\.github/workflows/fork-tests\.yml' "$RUNNER_TEMP/changed-paths" 2>/dev/null; then
@@ -167,22 +206,13 @@ jobs:
           fi
           echo "mobile_native=$value" >> "$GITHUB_OUTPUT"
 
-      # A pull request that changes only fork-owned paths (.github/fork-owned-paths.txt: fork-ci/, fork-kit/, the
-      # fork's own .github scripts) skips the app jobs: its gates are upstream's detector's answer for a change with
-      # no path left, all false. Anything unclear keeps the detector's answer (.github/scripts/fork-owned-paths.cjs).
-      # Pull requests into main only (a stacked one compares with its parent; a retarget starts no new run).
-      - name: Fork-only pull request
-        id: fork_only
-        if: inputs.ref == '' && github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
-        run: node .github/scripts/fork-owned-paths.cjs >> "$GITHUB_OUTPUT"
-
       # A branch name is resolved once, here: jobs start minutes apart, and a
       # branch that moves in between would otherwise test two commits in one run.
       - name: Checkout the commit to test
         if: inputs.ref != ''
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.head && github.sha || inputs.ref }}
           sparse-checkout: |
             /package.json
           sparse-checkout-cone-mode: false
@@ -192,22 +222,55 @@ jobs:
         if: inputs.ref != ''
         env:
           REF: ${{ inputs.ref }}
+          HEAD_RUN: ${{ inputs.head == true }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           sha=$(git rev-parse HEAD)
+          if [[ "$HEAD_RUN" == true ]]; then
+            [[ "$sha" == "$REF" ]] || echo "::notice::the branch moved after the dispatch: testing its newer head $sha, where this run's checks land"
+            # A pull request's head: its merge commit, as the pull request's own run tests it.
+            if [[ -z "$DEFAULT_BRANCH" || "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
+              numbers=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
+                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | .number | tostring] | join(" ")')
+              read -r -a prs <<< "$numbers"
+              if (( ${#prs[@]} != 1 )); then
+                echo "::error::head run on $BRANCH: ${#prs[@]} open pull requests from this repository have it as their head; a head run tests one pull request's merge commit, so it fails"
+                exit 1
+              fi
+              if ! git fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
+                echo "::error::head run: pull request #${prs[0]} has no merge commit (a conflict?), so nothing a pull request run would test exists; fix the branch and push"
+                exit 1
+              fi
+              merge=$(git rev-parse refs/remotes/head-run/merge)
+              if [[ "$(git rev-parse "$merge^2")" != "$RUN_SHA" ]]; then
+                echo "::error::head run: pull request #${prs[0]}'s merge commit $merge is not for $RUN_SHA (the branch moved, or GitHub has not updated it yet); the newer head gets its own run"
+                exit 1
+              fi
+              sha=$merge
+              echo "Head run of pull request #${prs[0]}: every job tests its merge commit \`$sha\` (head \`$RUN_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           echo "Testing $sha (from \`$REF\`) in every job."
           echo "Release run: every job tests \`$sha\` (from \`$REF\`)." >> "$GITHUB_STEP_SUMMARY"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       # Release runs test the whole commit. upstream's release.yml has no macOS lint.
+      # A head run also runs the macOS lint, as a pull request run may.
       - name: Release run checks everything
         id: release
         if: inputs.ref != ''
+        env:
+          HEAD_RUN: ${{ inputs.head == true }}
         run: |
           for gate in typecheck build desktop_launch test test_web test_server rust release_smoke; do
             echo "$gate=true" >> "$GITHUB_OUTPUT"
           done
           echo "test_packages=" >> "$GITHUB_OUTPUT"
-          echo "mobile_native=false" >> "$GITHUB_OUTPUT"
+          echo "mobile_native=$HEAD_RUN" >> "$GITHUB_OUTPUT"
 
       # Where each Linux job below runs (.github/scripts/fork-fleet.py route). It
       # calls no API and never fails for the fleet: a pool counts only with a
@@ -223,7 +286,7 @@ jobs:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
           FLEET_BEACON_VM: ${{ vars.FLEET_BEACON_VM }}
-          GATES: ${{ steps.fork_only.outputs.fork_only == 'true' && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
         run: python3 -I .github/scripts/fork-fleet.py route
 
   # A fleet job that waits too long for its runner cancels the run with an
@@ -277,6 +340,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         shell: bash
@@ -311,6 +375,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           OUTSIDE_PR: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_RUN: ${{ inputs.head == true }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/fork-checks-ran.py
 
@@ -327,6 +392,7 @@ jobs:
       # scripts/: some tests are run by a script there (.github/fork-ci-tests.txt).
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages whose commands and links a test runs (fork-gate-trust-docs.test.py).
+      # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
       # model.ts: the ultracode mapping, ModelManifest.ts and model-manifest.json: T3's model list and its
@@ -336,6 +402,8 @@ jobs:
       # policy reads the same effort ids, same test); packages/shared/src/capacity/: the capacity rule's one
       # source, which the heavy kit's evaluator and its tests read and heavy-install copies
       # (fork-kit/heavy/tests/capacity_rule.test.py, facts.test.py, install.test.py); keep the lists in step.
+      # The workspace files (pnpm-workspace.yaml, the package.json files) are what fork-owned-paths.cjs narrows a
+      # partly fork-owned change with, as in `changes`; fork-owned-paths.test.py runs it here.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -344,6 +412,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -399,9 +468,14 @@ jobs:
             /packages/shared/src/cliRelease.ts
             /packages/shared/src/model.ts
             /packages/ssh/src/tunnel.ts
+            /pnpm-workspace.yaml
+            /*/package.json
+            /*/*/package.json
+            !/.repos/
           sparse-checkout-cone-mode: false
 
-      # Pinned release, verified by checksum. Upstream's own workflows use runner
+      # Pinned release, verified by checksum, downloaded with retries (as fork-secret-scan.yml's gitleaks,
+      # fork-release-downloads.test.py). Upstream's own workflows use runner
       # labels this fork does not have, so only the fork's workflows are linted.
       - name: Lint fork workflows (actionlint)
         env:
@@ -409,14 +483,15 @@ jobs:
           SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
           archive="actionlint_${VERSION}_linux_amd64.tar.gz"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \
+            -o "$RUNNER_TEMP/$archive" \
             "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/${archive}"
           echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color .github/workflows/fork-*.yml
 
       # The fleet launcher runs as root on each fleet host: every shellcheck finding is fixed or
-      # disabled with its reason there (#667). Pinned release, verified by checksum, as a fleet
+      # disabled with its reason there (#667). Pinned release, verified by checksum (retries as above), as a fleet
       # runner need not have it; a few seconds.
       - name: Lint the fleet launcher (shellcheck)
         env:
@@ -424,7 +499,8 @@ jobs:
           SHA256: 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
         run: |
           archive="shellcheck-v${VERSION}.linux.x86_64.tar.xz"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \
+            -o "$RUNNER_TEMP/$archive" \
             "https://github.com/koalaman/shellcheck/releases/download/v${VERSION}/${archive}"
           echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" "shellcheck-v${VERSION}/shellcheck"
@@ -484,13 +560,20 @@ jobs:
       - name: Compare upstream's test jobs with the recorded copy
         run: node .github/scripts/fork-tests-drift.cjs
 
+      # The fork's copy of upstream's setup-ci-deps follows upstream's file (its recorded blob id), and
+      # no fork workflow uses upstream's action instead of the copy.
+      - name: Compare upstream's setup-ci-deps with the fork's copy
+        run: node .github/scripts/fork-setup-copy-check.cjs
+
       # Fork lines in upstream files stay the seam lines pinned in .github/fork-seams.json (a fork
       # setting goes in forkSettings.ts, not upstream's settings.ts). A pull request's run checks out
       # its merge commit, whose first parent is the base: the lines the pull request adds. Its two
       # commits have no upstream base, so the seam entries it changes are counted from upstream by
-      # fork-checks (the pull request's head, full history), not here: --no-upstream.
+      # fork-checks (the pull request's head, full history), not here: --no-upstream. A head run on a
+      # pull request's branch checks out that merge commit too (changes/resolve), so it checks the same
+      # lines; on main a head run is a release run of main's tip, which has no base here (as on a push).
       - name: Fork lines in upstream files
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
         run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
 
   # The composite actions' tests (fork-ci/) and the fleet walls' (.github/scripts/fork-fleet-walls*),
@@ -511,6 +594,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -608,8 +692,12 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.changes.outputs.sha }}
+          # Two commits: on a pull request, the merge commit and its base, so fork-ci-tests.cjs can see which files
+          # the pull request changes (a weight note on a test it did not touch only warns).
+          fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -752,16 +840,18 @@ jobs:
 
   # Every commit a pull request or a push to main adds, history included: a
   # secret committed and then deleted is still public. Release runs test a
-  # commit that already passed this on its way to main, so they skip it.
+  # commit that already passed this on its way to main, so they skip it; a head
+  # run on a pull request's branch scans as that pull request's run (head_ref).
   # The job, the ranges and why: fork-secret-scan.yml, which a pull request
   # also runs on its own, so a newer push cancelling this run cannot leave a
   # head unscanned.
   secrets:
     name: Secret scan
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (inputs.ref == '') }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
     uses: ./.github/workflows/fork-secret-scan.yml
     with:
       test: true
+      head_ref: ${{ inputs.head && github.ref_name || '' }}
 
   lint:
     name: Lint
@@ -798,7 +888,7 @@ jobs:
           fi
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
 
       # Here, not in `workflows`: it greps app code, so it needs the whole tree (#254). Lint runs on every
       # pull request, fork-only ones too. Listed in .github/fork-ci-tests.txt as run by this file.
@@ -902,9 +992,9 @@ jobs:
           fi
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Cache Electron download
@@ -938,7 +1028,11 @@ jobs:
           (
             set +e
             vpr typecheck
-            echo "$?" > "$RUNNER_TEMP/typecheck-status"
+            status=$?
+            # vp can drop the failed task's errors when it stops the others (#1149):
+            # name the failed tasks and rerun each one that failed on its own.
+            [ "$status" = 0 ] || python3 -I .github/scripts/fork-typecheck-failures.py
+            echo "$status" > "$RUNNER_TEMP/typecheck-status"
           ) > "$RUNNER_TEMP/typecheck.log" 2>&1 < /dev/null &
 
       - name: Finish installing browser secret helper build libraries
@@ -1101,9 +1195,9 @@ jobs:
 
       - name: Setup Vite+
         if: steps.shard.outputs.any == 'true'
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Cache Electron download
@@ -1148,6 +1242,17 @@ jobs:
           cat "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
+      # Fork only, as upstream's Test Server: Vitest's module cache (transformed files, keyed
+      # inside by each file's content, the config and Vitest's version), saved only by pushes
+      # to main so pull requests never evict each other's entries. Tests always run.
+      - name: Restore Vitest module cache
+        if: steps.shard.outputs.any == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
       # Whole packages as upstream runs them; a large package's slice runs its
       # own test script in its directory with vitest's --shard (`vp run` does
       # not pass arguments through to vitest).
@@ -1180,6 +1285,13 @@ jobs:
             echo "::endgroup::"
           done
           exit "$status"
+
+      - name: Save Vitest module cache
+        if: steps.shard.outputs.any == 'true' && github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1225,9 +1337,9 @@ jobs:
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Resolve Playwright version
@@ -1259,6 +1371,14 @@ jobs:
         working-directory: apps/web
         run: node ../../.github/scripts/fork-vitest-gc-check.cjs
 
+      # Fork only: Vitest's module cache, as on the Test shards.
+      - name: Restore Vitest module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-web-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-web-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
       # Upstream: `vp run --filter @t3tools/web test --shard N/total`. The same
       # script, run in its directory with the slice, as on the Test shards.
       # Upstream's release test_web also boots the built client on shard 1;
@@ -1273,6 +1393,13 @@ jobs:
           VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "1000000"
         working-directory: apps/web
         run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD"
+
+      - name: Save Vitest module cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-web-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1291,14 +1418,16 @@ jobs:
   test_server:
     name: Test Server ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.fork_only != 'true') }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false') }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        # Fork: 6, not upstream's 8. Balanced by measured seconds (the Test step) each runs ~240 s of tests,
+        # under the Test jobs, and two fewer runners pay the ~70 s setup (fork issue 1090).
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1319,23 +1448,10 @@ jobs:
         timeout-minutes: 1
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
 
-      - name: Detect affected jobs
-        id: changes
-        if: inputs.ref == ''
-        uses: ./.github/actions/ci-changes
-
-      - name: Report skip
-        if: steps.changes.outputs.test_server == 'false'
-        run: |
-          msg="Skipped: upstream's change detector found no change that affects t3 (apps/server)."
-          echo "::notice title=Test Server ${{ matrix.shard }} skipped::$msg"
-          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-
       - name: Setup Vite+
-        if: steps.changes.outputs.test_server != 'false'
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       # Upstream reads a private remote task cache (a secret the fork has not
@@ -1343,7 +1459,6 @@ jobs:
       # fingerprints each task's inputs, so a restored entry only replays a
       # task whose inputs are unchanged. A new lockfile starts a fresh cache.
       - name: Cache vp tasks
-        if: steps.changes.outputs.test_server != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vite/task-cache
@@ -1352,23 +1467,20 @@ jobs:
 
       - name: Resolve Playwright version
         id: playwright_version
-        if: steps.changes.outputs.test_server != 'false'
         run: echo "version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Cache Chromium
         id: chromium_cache
-        if: steps.changes.outputs.test_server != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium for server browser integration tests
-        if: steps.changes.outputs.test_server != 'false' && steps.chromium_cache.outputs.cache-hit != 'true'
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
 
       - name: Install missing Chromium system dependencies
-        if: steps.changes.outputs.test_server != 'false'
         run: |
           browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
           test -n "$browser"
@@ -1379,7 +1491,6 @@ jobs:
       # As upstream: Vitest's module cache, saved only by pushes to main so
       # pull requests never evict each other's entries.
       - name: Restore Vitest module cache
-        if: steps.changes.outputs.test_server != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1387,20 +1498,25 @@ jobs:
           restore-keys: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       - name: Test
-        if: steps.changes.outputs.test_server != 'false'
         env:
           T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
           T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
         # As upstream: one process per file spends ~2s starting before its tests run; one file per
-        # vCPU overlaps that.
-        run: >-
-          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 4
-          --uncached apps/server/integration/transferBudgetV2.integration.test.ts
-          --verify-hits 1 apps/server
+        # vCPU overlaps that. Fork: this shard's files come from fork-server-shards.cjs, which cuts
+        # upstream's file list as upstream's sequencer does but by .github/fork-server-test-seconds.json
+        # (upstream's shardWeights.json lacks most fork files); test:cached runs exactly the files named.
+        run: |
+          list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }})
+          mapfile -t files <<< "$list"
+          # With no file arguments test:cached would run every server test.
+          if [ "${#files[@]}" -eq 0 ] || [ -z "${files[0]}" ]; then echo "::error::no test files for this shard"; exit 1; fi
+          vp run test:cached -- --concurrency 4 \
+            --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
+            --verify-hits 1 "${files[@]}"
 
       - name: Save Vitest module cache
-        if: github.event_name == 'push' && steps.changes.outputs.test_server != 'false'
+        if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1478,6 +1594,27 @@ jobs:
           toolchain: stable
           components: rustfmt
 
+      # Fork only: cargo's downloaded crates and the crates' build output, read only for the same
+      # rustc and lockfiles and saved once for them, by a push to main. Cargo still rebuilds the
+      # crates themselves (the fresh checkout's sources are newer than every cached build) and
+      # runs every test.
+      - name: Resolve rustc version
+        id: rustc
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo cache
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc${{ steps.rustc.outputs.version }}-${{ hashFiles('native/*/Cargo.lock') }}
+
       - name: Check Rust formatting
         run: |
           for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
@@ -1489,6 +1626,19 @@ jobs:
           for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
             cargo test --locked --manifest-path "native/$crate/Cargo.toml"
           done
+
+      - name: Save Cargo cache
+        if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1558,9 +1708,9 @@ jobs:
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
 
       - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
-          # Lint saves the pnpm store; the others only restore it.
+          # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
       - name: Exercise release-only workflow steps
@@ -1613,7 +1763,9 @@ jobs:
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-          RELEASE_RUN: ${{ inputs.ref != '' }}
+          # A release run (the secret scan may skip: the commit was scanned on its way to main). Not a head
+          # run on a pull request's branch: that is the pull request's run, and `secrets` runs there.
+          RELEASE_RUN: ${{ inputs.ref != '' && !(inputs.head && github.ref_name != github.event.repository.default_branch) }}
           OUTSIDE_PR: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -1623,7 +1775,7 @@ jobs:
             build: "the change affects neither desktop, server nor web, and no package needs a typecheck",
             test: "the change affects no package this job tests",
             test_web: "the change affects nothing @t3tools/web depends on",
-            test_server: "fork-only pull request: every changed path is fork-owned",
+            test_server: "the change affects nothing t3 (apps/server) depends on",
             rust: "the change touches none of the native Rust crates",
             mobile_native_static_analysis: (if $release == "true"
               then "release run: upstream release.yml has no macOS lint"
@@ -1645,9 +1797,6 @@ jobs:
             if [[ "$(echo "$RESULTS" | jq -r '.changes.outputs.fork_only')" == true ]]; then
               echo
               echo "Fork-only pull request: every changed path is fork-owned (.github/fork-owned-paths.txt), so the app jobs were skipped."
-            elif [[ "$(echo "$RESULTS" | jq -r '.changes.outputs.test_server')" == false ]]; then
-              echo
-              echo "Server shards passed without running tests: the change affects nothing t3 (apps/server) depends on."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           # An outside pull request fails here whatever the other jobs did.

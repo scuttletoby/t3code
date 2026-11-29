@@ -15,7 +15,8 @@ import json, os, shutil, signal, subprocess, tempfile
 from . import config, facts, wiring
 
 SESSION = 'agent-guards-check-'
-READ_ONLY = ('agent-slots', 'facts-hook')   # hooks that write nothing: run with the caller's HOME
+READ_ONLY = ('agent-slots', 'facts-hook', 'leak-guard')   # hooks that write nothing: run with the caller's HOME
+# (poll-loop-guard, read-size-guard and batch-nudge write nothing either; they run with HOME in the temporary folder)
 
 
 def _run(cmd, event, cwd, env=None, argv=None, timeout=30):
@@ -117,6 +118,8 @@ def cases(tmp, sid):
         ('agent-slots', 'Stop', 'a session it does not watch', {'hook_event_name': 'Stop', 'session_id': sid},
          'passed', None),
     ]
+    out += speed_cases(tmp, sid, bash)
+    out += leak_cases(bash)
     fc = config.load('facts')[0]       # read only: the machine's own tables and record repos, if any; the hook
     projects = facts.projects_for(fc, tmp)   # runs with this process's HOME (READ_ONLY), so "~/" means the same
     text = facts.session_text(facts.places(fc, tmp, projects=projects), projects, fc['indexLines'],
@@ -138,6 +141,51 @@ def cases(tmp, sid):
     return out
 
 
+def speed_cases(tmp, sid, bash):
+    """The cases of the three speed hooks. A hook turned off in the machine file ("enabled": false), or whose part
+    cannot be used (it then lets every call through), only gets its pass case."""
+    out = []
+    poll, problem = config.load('pollLoop')
+    loop = f'while ! gh pr checks 1; do sleep {poll["maxSleepSeconds"] + 1}; done'
+    if poll['enabled'] and not problem:
+        out.append(('poll-loop-guard', 'PreToolUse', 'a sleep loop on CI', bash(loop), 'refused', None))
+    out.append(('poll-loop-guard', 'PreToolUse', 'the same in the background',
+                dict(bash(loop), tool_input={'command': loop, 'run_in_background': True}), 'passed', None))
+    tasks = os.path.join(tmp, f'claude-{os.getuid()}', 'agent-guards-check', sid, 'tasks')
+    os.makedirs(tasks)      # the guard wants the folder there now; run() names tmp as its CLAUDE_CODE_TMPDIR
+    own = os.path.join(tasks, 'job.output')   # its background job's output
+    out.append(('poll-loop-guard', 'PreToolUse', 'a wait on its own background job',
+                bash(f'until [ -s {own} ]; do sleep {poll["maxSleepSeconds"] + 1}; done'), 'passed', None))
+    kill = 'pkill -f agent-guards-self-check'
+    if poll['enabled'] and not problem:
+        out.append(('poll-loop-guard', 'PreToolUse', 'a pkill -f that kills its own shell',
+                    dict(bash(kill), tool_input={'command': kill, 'run_in_background': True}), 'refused', None))
+    size, problem = config.load('readSize')
+    big = os.path.join(tmp, 'big.txt')
+    with open(big, 'w') as f:
+        f.write(('x' * 99 + '\n') * (size['maxChars'] // 100 + 2))
+    read = {'hook_event_name': 'PreToolUse', 'tool_name': 'Read', 'session_id': sid, 'cwd': tmp,
+            'tool_input': {'file_path': big}}
+    if size['enabled'] and not problem:
+        out.append(('read-size-guard', 'PreToolUse', 'a whole-file Read of a big file', read, 'refused', None))
+    out.append(('read-size-guard', 'PreToolUse', 'the same with a limit',
+                dict(read, tool_input={'file_path': big, 'limit': 50}), 'passed', None))
+    nudge, problem = config.load('batchNudge')
+    turns = max(1, nudge['afterTurns'])
+    transcript = os.path.join(tmp, 'batch.jsonl')
+    with open(transcript, 'w') as f:
+        for k in range(turns):
+            f.write(json.dumps({'type': 'assistant', 'message': {'id': f'm{k}', 'content': [
+                {'type': 'tool_use', 'id': f't{k}', 'name': 'Read', 'input': {'file_path': big, 'limit': 5}}]}}) + '\n')
+    post = {'hook_event_name': 'PostToolUse', 'tool_name': 'Read', 'session_id': sid, 'cwd': tmp,
+            'transcript_path': transcript, 'tool_input': {'file_path': big, 'limit': 5}}
+    if nudge['enabled'] and not problem and 'Read' in nudge['readOnlyTools']:
+        out.append(('batch-nudge', 'PostToolUse', f'{turns} one-read turns in a row', post, 'context', None))
+    out.append(('batch-nudge', 'PostToolUse', 'no transcript', dict(post, transcript_path=os.path.join(tmp, 'none')),
+                'passed', None))
+    return out
+
+
 def _fake_claude(tmp):
     """A copy of sh named claude: the parent process bg-guard looks for. It starts a command that looks like a
     Bash tool command in the background, runs the hook, and ends the background command."""
@@ -148,6 +196,34 @@ def _fake_claude(tmp):
     busy = ("sh -c 'sleep 30; true' shell-snapshots/snapshot-agent-guards-check >/dev/null 2>&1 & B=$!; "
             + hook + 'kill $B 2>/dev/null; exit $r')
     return fake, {'claude': busy, 'idle': hook + 'exit $r'}
+
+
+def leak_cases(bash):
+    """leak-guard: a post that holds nothing passes; one that holds the first plain pattern of the machine's own
+    pattern file is refused. The label names its line number only, never the pattern."""
+    import re
+    from agent_guards import leak
+    settings = config.load('leakGuard')[0]
+    pats = leak.load(settings['patternsFile'])
+    # a repo the guard checks: the first of leakGuard.repos with its globs filled in (none: every repo is checked)
+    first = next((r for r in settings.get('repos') or []
+                  if isinstance(r, str) and re.fullmatch(r'[\w.*?\[\]-]+/[\w.*?\[\]-]+', r)), 'example/example')
+    repo = re.sub(r'\[[!^]?([^]])[^]]*\]|[*?]', lambda m: m.group(1) or 'x', first)
+    out = [('leak-guard', 'PreToolUse', 'a comment with nothing personal',
+            bash(f"gh issue comment 1 -R {repo} --body 'agent-guards check'"),
+            'refused' if pats.problem else 'passed', None)]
+    text = None
+    try:
+        with open(pats.path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        n = next((n for n, _ in pats.rows if not lines[n - 1].strip().startswith('re:')), None)
+        text = n and lines[n - 1].strip()
+    except (OSError, ValueError):
+        n = None
+    if text and "'" not in text:
+        out.append(('leak-guard', 'PreToolUse', f'a comment that holds pattern line {n}',
+                    bash(f"gh issue comment 1 -R {repo} --body 'x {text} x'"), 'refused', None))
+    return out
 
 
 def run(settings, source, say=print):
@@ -170,6 +246,8 @@ def run(settings, source, say=print):
                     say(f'MISSING {hook} ({event}{", " + tool if tool else ""}): not wired in {source}')
                 continue
             env = dict(os.environ, HOME=home) if hook not in READ_ONLY else dict(os.environ)
+            if hook == 'poll-loop-guard':   # its own-job case waits on a task file under tmp (speed_cases)
+                env['CLAUDE_CODE_TMPDIR'] = tmp
             if how:
                 env.update(AG_EVENT=json.dumps(ev), AG_HOOK=cmd)
                 r = _run(cmd, ev, tmp, env=env, argv=[fake, '-c', scripts[how]])

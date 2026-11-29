@@ -18,6 +18,7 @@ export {
   isEveryMcpTool,
   isWithinMcpProfile,
   mcpProfileWiderParts,
+  mcpStarterPickWithin,
   readCarried,
   resolveMcpProfile,
   type CarriedLookup,
@@ -30,6 +31,7 @@ export {
   type McpProfileSettings,
   type McpProfileSource,
   type McpProfileThread,
+  type McpStarterPickCheck,
 } from "@t3tools/contracts";
 
 /**
@@ -72,8 +74,8 @@ export const MCP_T3_UNGROUPED_TOOL_KITS: Readonly<Record<string, string>> = {
 /**
  * Tools in a group other than their toolkit's, each pinned to the toolkit that has it: `playtest`
  * claims a shared test target and runs build and deploy steps, so keeping `waits` (to wait and
- * list tasks) does not give it; `lens_start` starts delegated children, so it needs `orchestration`. The test in personOnlySettings.test.ts checks each row against the
- * toolkit files.
+ * list tasks) does not give it; `lens_start` starts delegated children, so it needs `orchestration`, and
+ * `lens_report` goes with it. The test in personOnlySettings.test.ts checks each row against the toolkit files.
  */
 export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   Record<string, { readonly toolkit: string; readonly group: McpT3ToolGroup }>
@@ -81,7 +83,53 @@ export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   playtest: { toolkit: "waits", group: "playtest" },
   // Fork (review rules): it starts delegated children, so it goes with delegate_task, not with waits.
   lens_start: { toolkit: "waits", group: "orchestration" },
+  // Fork (review rules): lens_start's children call it; they carry the profile of the thread that had lens_start.
+  lens_report: { toolkit: "waits", group: "orchestration" },
 };
+
+/**
+ * Each narrow group's tools (`MCP_T3_NARROW_GROUPS`), by toolkit; each also stays in its own group.
+ * A tool not named here (a new one too) is in no narrow group. Nothing that deletes, stops, moves,
+ * configures, schedules or links is named. personOnlySettings.test.ts checks every row.
+ */
+export const MCP_T3_NARROW_GROUP_TOOLS: Readonly<
+  Record<"read" | "start" | "message", Readonly<Record<string, ReadonlyArray<string>>>>
+> = {
+  read: {
+    orchestrator: [
+      "orchestrator_capabilities",
+      "task_status",
+      "t3_background_wait",
+      "list_scheduled_tasks",
+      "t3_thread_list",
+      "t3_thread_read",
+      "t3_thread_wait",
+      "t3_environment_links",
+    ],
+    thread: ["t3_thread_search", "t3_submit_output"],
+    project: ["t3_project_list", "t3_project_read"],
+  },
+  start: {
+    orchestrator: ["delegate_task", "create_threads"],
+    project: ["t3_thread_launch"],
+  },
+  message: {
+    orchestrator: ["t3_thread_send"],
+  },
+};
+
+/** The narrow groups a T3 tool is in, besides its own group; none for most tools. */
+export function mcpT3ToolNarrowGroups(
+  toolkit: string,
+  tool: string,
+): ReadonlyArray<McpT3ToolGroup> {
+  return (
+    Object.keys(MCP_T3_NARROW_GROUP_TOOLS) as Array<keyof typeof MCP_T3_NARROW_GROUP_TOOLS>
+  ).filter((group) => {
+    const kits = MCP_T3_NARROW_GROUP_TOOLS[group];
+    return Object.hasOwn(kits, toolkit) && kits[toolkit]!.includes(tool);
+  });
+}
 
 /** {@link mcpT3ToolGroup}'s answer for a tool no profile may keep. */
 export const MCP_T3_TOOL_NOT_ALLOWED = "not-allowed";

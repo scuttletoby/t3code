@@ -163,7 +163,7 @@ function gatePasses(
       V.override_prefix,
     ).history;
     if (judgeRounds(review, history, {}, false, changeOf).approach)
-      required.add(lensKey(review.rounds.approach_lens));
+      required.add(lensKey(review.rounds.approach_lens!));
     // review_rounds: UNREAD (no full sha, a newer override) or a REPORT with no findings section fails the head.
     const failed = Object.entries(entries).some(([key, { at, sha, body }]) => {
       if (!review.findings || at < person || key.startsWith(NO_HEADER)) return false;
@@ -346,7 +346,8 @@ describe("lens_start reads the posts as the gate does (the shared `reads` vector
   it("every reads vector: each lens's read, the lenses that must post again, and whether the gate passes", () => {
     assert.isAtLeast(V.reads.length, 10);
     for (const v of V.reads) {
-      const posts = vectorPosts(v.posts as VectorPost[], V.override_prefix);
+      const prefix: string = v.override_prefix ?? V.override_prefix;
+      const posts = vectorPosts(v.posts as VectorPost[], prefix);
       const review: ReviewBlock = {
         ...basic,
         mode: "enforce",
@@ -354,8 +355,8 @@ describe("lens_start reads the posts as the gate does (the shared `reads` vector
         override_authors: v.override_authors,
       };
       const sameChange = (read: string) => (v.same as string[]).includes(read);
-      const reads = gateReads(posts, V.override_prefix);
-      const again = postAgainKeys(posts, review, v.head, sameChange, V.override_prefix);
+      const reads = gateReads(posts, prefix);
+      const again = postAgainKeys(posts, review, v.head, sameChange, prefix);
       assert.deepStrictEqual(
         {
           reads: Object.fromEntries([...reads].map(([key, r]) => [key, r.sha])),
@@ -830,6 +831,102 @@ describe("lens_start's plan, prompt and refusals", () => {
     });
   });
 
+  it("a change's weight picks its lenses' runner; its own runner and the approach role still win", () => {
+    const at = (effort: string) => ({ driver: ON.runner.driver, model: ON.runner.model, effort });
+    const rules = effectiveReviewRules({
+      preset: "recommended",
+      runner: at("medium"),
+      weightRunners: { critical: at("high") },
+    });
+    const runners = (plan: LensStartPlan) =>
+      Object.fromEntries(plan.starts.map((s) => [s.lens, s.runner.effort]));
+    const critical = [
+      ["M", "src/storage/x.sql"],
+      ["M", "src/app.ts"],
+    ] as const;
+    // Every lens of a critical change, its code lens too, never the lower `runner`.
+    assert.deepStrictEqual(
+      runners(planLensStart(input({ rules, pullList: [pull(1, { changes: [...critical] })] }))),
+      { "data-1": "high", "data-2": "high", code: "high" },
+    );
+    assert.deepStrictEqual(runners(planLensStart(input({ rules }))), { code: "medium" });
+    // A repo without a review block plans no weight: normal.
+    assert.deepStrictEqual(
+      runners(planLensStart(input({ rules, review: null, required: ["code"] }))),
+      { code: "medium" },
+    );
+    const own = effectiveReviewRules({
+      preset: "recommended",
+      runner: at("medium"),
+      weightRunners: { critical: at("high") },
+      lensRunners: { "data-2": at("xhigh") },
+    });
+    const posts = [report("data-1", A), report("data-1", B)];
+    const late = planLensStart(
+      input({ rules: own, pullList: [pull(1, { head: C, posts, changes: [...critical] })] }),
+    );
+    assert.strictEqual(runners(late)["data-2"], "xhigh");
+    assert.strictEqual(runners(late)["data-1"], "high");
+    assert.strictEqual(
+      late.starts.find((s) => s.lens === "approach")!.runner.model,
+      "claude-fable-5-2",
+    );
+  });
+
+  it("a batch of a critical and a normal change starts the shared lens once per runner", () => {
+    const at = (effort: string) => ({ driver: ON.runner.driver, model: ON.runner.model, effort });
+    const rules = effectiveReviewRules({
+      preset: "recommended",
+      runner: at("medium"),
+      weightRunners: { critical: at("high") },
+    });
+    const plan = planLensStart(
+      input({
+        rules,
+        pullList: [
+          pull(1, {
+            changes: [
+              ["M", "src/storage/x.sql"],
+              ["M", "src/app.ts"],
+            ],
+          }),
+          pull(2),
+        ],
+      }),
+    );
+    assert.deepStrictEqual(
+      plan.starts.map((s) => [s.lens, s.runner.effort, s.prs.map((r) => r.number)]),
+      [
+        ["data-1", "high", [1]],
+        ["data-2", "high", [1]],
+        ["code", "high", [1]],
+        ["code", "medium", [2]],
+      ],
+    );
+    // Without weightRunners (an old file, or a preset saved by an older build): one child, today's runner.
+    const old = planLensStart(
+      input({
+        pullList: [
+          pull(1, {
+            changes: [
+              ["M", "src/storage/x.sql"],
+              ["M", "src/app.ts"],
+            ],
+          }),
+          pull(2),
+        ],
+      }),
+    );
+    assert.deepStrictEqual(
+      old.starts.map((s) => [s.lens, s.runner, s.prs.map((r) => r.number)]),
+      [
+        ["data-1", ON.runner, [1]],
+        ["data-2", ON.runner, [1]],
+        ["code", ON.runner, [1, 2]],
+      ],
+    );
+  });
+
   it("a repo without a review block: the gate's required-lenses input names the lenses, critical paths not guessed", () => {
     const named = ["code", "security"];
     const plan = planLensStart(
@@ -903,12 +1000,11 @@ describe("lens_start's plan, prompt and refusals", () => {
       prompt,
       `read it before at ${A}: check each earlier finding first, then the changes since ${A}`,
     );
-    // Until lens_report (T4) exists, the child posts one new comment whose first line is the lens header.
-    assert.include(prompt, `\`gh pr comment 4 --repo ${REPO} --body-file <file>\``);
-    assert.include(
-      prompt,
-      `\`lens: code · reviewer: <your model> · read at: <the full head sha>\``,
-    );
+    // The child posts with lens_report, which writes the lens header: the child writes none.
+    assert.include(prompt, "with the T3 tool `lens_report` (`pr: 4`, `body`: the report)");
+    assert.include(prompt, "`lens: code · reviewer: <your model> · read at: <the head>`");
+    assert.include(prompt, "write no `lens:` or `read at` line yourself");
+    assert.notInclude(prompt, "gh pr comment");
     const custom = effectiveReviewRules({
       preset: "recommended",
       stateQuestion: "What if it runs twice or finds old data?",
@@ -1614,5 +1710,16 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
     assert.match(long, /^lens\/[0-9a-f]{64}$/u);
     assert.notStrictEqual(lensRequestId(REPO, "\ud800", many), lensRequestId(REPO, "\ud801", many));
     assert.notStrictEqual(lensRequestId(REPO, "\ud800", many), lensRequestId(REPO, "�", many));
+  });
+});
+
+describe("lens_start: a round that requires the approach lens but names none", () => {
+  it("is refused, never read as no approach lens", () => {
+    // The type says a number has its lens; a block from elsewhere (an older reader, a cast) may not.
+    const bad = { ...basic, rounds: { approach_at: 1, max: 4 } } as unknown as ReviewBlock;
+    const plan = planLensStart(input({ review: bad }));
+    assert.deepStrictEqual(lensesOf(plan), []);
+    assert.lengthOf(plan.refused, 1);
+    assert.include(plan.refused[0]!.reason, "names no approach lens");
   });
 });

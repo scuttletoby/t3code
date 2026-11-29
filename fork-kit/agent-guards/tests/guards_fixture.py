@@ -10,7 +10,8 @@ A hook's answer never depends on who runs the test: run_hook starts it under a s
 to the real Claude Code of an agent running the tests and blocked whenever that agent had another command running in
 the background (config.test.py failed 4 of 15 that way while several suites ran at once).
 """
-import importlib.machinery, importlib.util, json, os, signal, subprocess, sys
+import builtins, contextlib, importlib.machinery, importlib.util, json, os, signal, subprocess, sys
+from unittest import mock
 
 sys.dont_write_bytecode = True   # the CI runner has no -B: no __pycache__ beside the hooks
 
@@ -20,10 +21,17 @@ sys.path.insert(0, LIB)
 from agent_guards import config, wiring  # noqa: E402
 
 NO_MACHINE = '/nonexistent-agent-guards-test/machine.json'   # not there: every hook uses its defaults
-RUNNER = '''import runpy, sys
+# The kit's own state table (facts.KIT_TABLE, COMMANDS.md): a test that is not about it points it at a file that is not
+# there through this variable, which only RUNNER reads (the kit never does), so its tables are the test's alone.
+KIT_TABLE_VAR = 'AGENT_GUARDS_TEST_KIT_TABLE'
+NO_KIT_TABLE = '/nonexistent-agent-guards-test/COMMANDS.md'
+RUNNER = '''import os, runpy, sys
 lib, machine, uid, hook = sys.argv[1:5]
 sys.path.insert(0, lib)
 from agent_guards import config
+if os.environ.get('AGENT_GUARDS_TEST_KIT_TABLE'):
+    from agent_guards import facts
+    facts.KIT_TABLE = os.environ['AGENT_GUARDS_TEST_KIT_TABLE']
 config.MACHINE_PATH, config.OWNER_UID = machine, int(uid)
 sys.argv = [hook] + sys.argv[5:]
 runpy.run_path(hook, run_name='__main__')
@@ -79,6 +87,15 @@ def machine_file(folder, section=None, text=None, mode=0o644):
     return path
 
 
+def own_machine(folder, section=None):
+    """<folder>/machine.json with that section and leakGuard.patternsFile at a missing file in `folder` (unless the
+    section names one): NO_MACHINE's defaults would read the machine's own pattern file (/etc/fork-kit/leak-patterns),
+    so a test's answer would depend on the machine it runs on."""
+    section = dict(section or {})
+    section.setdefault('leakGuard', {'patternsFile': os.path.join(folder, 'no-leak-patterns')})
+    return machine_file(folder, section)
+
+
 def use_machine(path):
     """This process's hooks (loaded as modules) read `path`, owned by the user who runs the test."""
     config.MACHINE_PATH, config.OWNER_UID = path, os.geteuid()
@@ -93,6 +110,35 @@ def load_hook(name, machine=NO_MACHINE):
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+
+@contextlib.contextmanager
+def bytes_read(mod):
+    """A list that gets the size of every read() the hook module `mod` makes on a file it opens while the block
+    runs. A speed test checks this (what the hook reads), not the wall time a busy test machine adds."""
+    reads, real_open = [], builtins.open
+
+    class Counted:
+        def __init__(self, f):
+            self._f = f
+
+        def read(self, *args):
+            data = self._f.read(*args)
+            reads.append(len(data))
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+    with mock.patch.object(mod, 'open', lambda *a, **k: Counted(real_open(*a, **k)), create=True):
+        yield reads
 
 
 def run_hook(name, event, machine=NO_MACHINE, env=None, cwd=None, timeout=60, args=(), hook=None, parent='claude'):

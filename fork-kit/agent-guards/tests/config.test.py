@@ -4,7 +4,7 @@ systemMessage the agent sees) and on stderr. Each hook reads only its own part, 
 
   python3 -I -B fork-kit/agent-guards/tests/config.test.py
 """
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -49,7 +49,8 @@ class Load(unittest.TestCase):
             self.assertIsNone(problem, hook)
             for key, value in section.get(hook, {}).items():
                 self.assertEqual(got[key], value)
-        self.assertEqual(set(section), set(config.HOOKS))      # the example shows every hook's keys
+        self.assertEqual(set(section), set(config.HOOKS) | {'harnessEnv'})   # the example shows every hook's keys
+        self.assertEqual(config.harness_env(section), ({'BASH_MAX_OUTPUT_LENGTH': '12000', 'MAX_MCP_OUTPUT_TOKENS': '15000', 'API_TIMEOUT_MS': '300000'}, []))
         for hook in config.HOOKS:
             self.assertEqual(set(section[hook]), set(config.SPEC[hook]), hook)
 
@@ -129,11 +130,68 @@ class Load(unittest.TestCase):
                     self.assertEqual(got, config.defaults(hook))
                     self.assertTrue(problem)
 
+    def test_harness_env(self):
+        self.assertEqual(config.harness_env({}), ({'BASH_MAX_OUTPUT_LENGTH': '12000', 'MAX_MCP_OUTPUT_TOKENS': '15000', 'API_TIMEOUT_MS': '300000'}, []))
+        self.assertEqual(set(config.HARNESS_ENV), {
+            'BASH_MAX_OUTPUT_LENGTH', 'MAX_MCP_OUTPUT_TOKENS', 'API_TIMEOUT_MS', 'DISABLE_AUTOUPDATER'})
+        env, problems = config.harness_env({'harnessEnv': [
+            {'name': 'API_TIMEOUT_MS', 'value': 240000}, {'name': 'MAX_MCP_OUTPUT_TOKENS', 'value': None},
+            {'name': 'MY_FLAG', 'value': ''}, {'name': 'API_TIMEOUT_MS', 'value': '1'},
+            {'name': 'CLAUDE_CODE_OAUTH_TOKEN', 'value': 'x'}, {'name': '1BAD', 'value': '1'},
+            {'name': 'X', 'value': False}, {'name': 'X', 'value': '1', 'why': 'y'}, 'X=1']})
+        self.assertEqual(env, {'BASH_MAX_OUTPUT_LENGTH': '12000', 'API_TIMEOUT_MS': '240000', 'MY_FLAG': ''})
+        self.assertEqual(len(problems), 6, problems)
+        self.assertIn("'API_TIMEOUT_MS' is given twice", problems[0])
+        self.assertIn('looks like a secret', problems[1])
+        self.assertEqual(config.harness_env({'harnessEnv': {'API_TIMEOUT_MS': '1'}})[0], config.harness_env({})[0])
+        self.assertIn('must be a list', config.harness_env({'harnessEnv': {}})[1][0])
+
+    def test_harness_env_defaults_review_round_1(self):
+        # no update path ships with the kit: the background updater stays on unless a machine turns it off
+        self.assertIsNone(config.HARNESS_ENV['DISABLE_AUTOUPDATER'])
+        self.assertEqual(config.harness_env({'harnessEnv': [{'name': 'DISABLE_AUTOUPDATER', 'value': '1'}]})[0][
+            'DISABLE_AUTOUPDATER'], '1')
+        # it also caps the first-byte watchdog of a large request and a whole non-streaming fallback: at least 5 min
+        self.assertGreaterEqual(int(config.HARNESS_ENV['API_TIMEOUT_MS']), 300000)
+        # a t3_thread_read page is at most 30000 bytes (THREAD_READ_RESULT_MAX_BYTES in T3's
+        # OrchestratorMcpService.ts), about 7500 tokens at Claude Code's length/4: twice that fits without a file
+        self.assertGreaterEqual(int(config.HARNESS_ENV['MAX_MCP_OUTPUT_TOKENS']), 2 * 30000 // 4)
+
+    def test_harness_env_refuses_what_t3_sets_per_session(self):
+        for name in ('CLAUDE_CODE_PROMPT_CACHE_TTL', 'CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL',
+                     'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'FORCE_PROMPT_CACHING_5M'):
+            with self.subTest(name):
+                env, problems = config.harness_env({'harnessEnv': [{'name': name, 'value': '1h'}]})
+                self.assertNotIn(name, env)
+                self.assertEqual(len(problems), 1)
+                self.assertIn('T3 sets it per session', problems[0])
+
+    def test_load_all_takes_harness_env_and_names_its_problems(self):
+        fx.use_machine(fx.machine_file(self.tmp, {'harnessEnv': [{'name': 'API_TIMEOUT_MS', 'value': '1'}]}))
+        self.assertEqual(config.load_all()[1], [])
+        fx.use_machine(fx.machine_file(self.tmp, {'harnessEnv': [{'name': 'ANTHROPIC_API_KEY', 'value': '1'}]}))
+        problems = config.load_all()[1]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn('agent-guards.harnessEnv', problems[0])
+
     def test_load_all_names_each_problem_once(self):
         fx.use_machine(fx.machine_file(self.tmp, text='{'))
         settings, problems = config.load_all()
         self.assertEqual(settings, {h: config.defaults(h) for h in config.HOOKS})
         self.assertEqual(len(problems), 1)
+
+    def test_a_notice_is_said_once_a_session_or_every_time_when_it_cannot_be_marked(self):
+        ev = {'session_id': str(uuid.uuid4())}
+        self.assertTrue(config.first_notice('broken', ev, home=self.tmp))
+        self.assertFalse(config.first_notice('broken', ev, home=self.tmp))
+        self.assertTrue(config.first_notice('other', ev, home=self.tmp))
+        self.assertTrue(config.first_notice('broken', {}, home=self.tmp))
+        # the notices folder is a file: no marker can be made, so the notice shows every time
+        other = os.path.join(self.tmp, 'other-home')
+        os.makedirs(os.path.join(other, '.cache', 'agent-guards'))
+        open(os.path.join(other, '.cache', 'agent-guards', 'notices'), 'w').close()
+        for _ in range(2):
+            self.assertTrue(config.first_notice('broken', ev, home=other))
 
     def test_expand(self):
         self.assertEqual(config.expand('~/x/y', home='/h'), '/h/x/y')
@@ -159,7 +217,8 @@ class Hooks(unittest.TestCase):
         for hook in fx.wiring.HOOKS:
             for ev in (QUIET_EVENT, pre):
                 with self.subTest(hook=hook, event=ev['hook_event_name']):
-                    r = fx.run_hook(hook, ev, machine, env=self.env)
+                    # a new session each: the speed hooks say it once a session (#1151)
+                    r = fx.run_hook(hook, dict(ev, session_id=uuid.uuid4().hex), machine, env=self.env)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertIn(f'{hook}: the machine file\'s "agent-guards" section cannot be used', r.stderr)
                     self.assertIn('built-in defaults used', r.stderr)

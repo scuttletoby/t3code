@@ -1,6 +1,7 @@
 # Fork only: THE list of fork-owned paths, one pattern per line. A pull request whose every changed path is
 # fork-owned skips Fork tests' app jobs (Build, Test, Test Web, Test Server, Rust, Release Smoke, macOS lint):
-# none of them reads these files. Read by .github/scripts/fork-owned-paths.cjs (the `changes` job) and its test.
+# none of them reads these files. A pull request that also changes other paths gets upstream's detector's answer for
+# those other paths only (fork-owned ones left out), so it runs just the app jobs they affect. Read by .github/scripts/fork-owned-paths.cjs (the `changes` job) and its test.
 #
 #   folder/       everything under the folder
 #   a/fork-*.py   one file; `*` matches any characters but `/`
@@ -20,6 +21,9 @@ fork-kit/
 # request changing the gate and its vectors runs that test too.
 !fork-ci/actions/pr-queue/review.vectors.json
 !fork-ci/actions/pr-queue/testdata/lens-corpus.jsonl
+# The owner-questions rule's shared cases: the contracts test (forkOwnerQuestions.test.ts) reads them, so a
+# pull request changing the cases runs that test too.
+!fork-ci/actions/owner-questions/rule-cases.json
 
 # The fork's scripts and settings under .github; the `workflows` job tests them.
 .github/scripts/fork-*
@@ -30,13 +34,23 @@ fork-kit/
 !.github/scripts/fork-fleet.py
 !.github/scripts/fork-ci-pressure.py
 !.github/scripts/fork-test-shards.cjs
+!.github/fork-test-seconds.json
+!.github/scripts/fork-server-shards.cjs
+!.github/fork-server-test-seconds.json
 !.github/scripts/fork-vitest-gc-check.cjs
+!.github/scripts/fork-typecheck-failures.py
 !.github/fork-fleet.json
 !.github/fork-upstream-mobile-eas-preview-fork.yml
 
-# The fork's changes list; fork-changes-list.test.cjs (the `workflows` job) checks it against forkDefaults.ts.
+# The fork's changes list (the entry page and one file per change); fork-changes-list.test.cjs (the `workflows`
+# job) checks it against forkDefaults.ts.
 FORK_CHANGES.md
+docs/fork/changes/
 
 # The secret scan's settings; the `secrets` job runs on every pull request.
 .gitleaks.toml
 .gitleaksignore
+
+# The fork's own issues config (its labels section): the owner-questions action and the labels kit read it; the
+# `kit_tests` job tests it.
+.t3code/issues.json
