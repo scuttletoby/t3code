@@ -18,6 +18,7 @@ import { useMcpProfileFacts } from "../../fork/mcpProfile/mcpProfileFactsAtom";
 import {
   mcpProfileFactsThreadIds,
   threadPickEffect,
+  threadPickMark,
 } from "../../fork/mcpProfile/threadMcpProfile.logic";
 import { Button } from "../../ui/button";
 import { Checkbox } from "../../ui/checkbox";
@@ -410,10 +411,14 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   const pickEffect = (threadId: string, name: string) =>
     threadPickEffect(threadSettings, threadId, name, shells, facts);
   const blankPicks = pickRows.filter((row) => row.pick === null).length;
-  const widerPicks = pickRows.filter(
-    (row) => row.pick !== null && pickEffect(row.threadId, row.pick).widerThanParent,
-  ).length;
-  const pickProblem = mcpPickProblemSummary(blankPicks, widerPicks);
+  const pickEffects = pickRows.flatMap((row) =>
+    row.pick === null ? [] : [pickEffect(row.threadId, row.pick)],
+  );
+  const pickProblem = mcpPickProblemSummary(
+    blankPicks,
+    pickEffects.filter((effect) => effect.widerThanParent).length,
+    pickEffects.filter((effect) => effect.mayBeWiderThanParent).length,
+  );
   const draftEffect =
     pickDraft !== null && pickDraft.threadId.trim() !== "" && pickDraft.profile !== null
       ? pickEffect(pickDraft.threadId.trim(), pickDraft.profile)
@@ -596,7 +601,7 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
                   </div>
                   {row.pick === null ? (
                     <p className="text-destructive-foreground">{MCP_BLANK_PICK_ISSUE}</p>
-                  ) : effect?.widerThanParent ? (
+                  ) : effect !== null && threadPickMark(effect) !== null ? (
                     <p className="text-warning-foreground">{effect.text}</p>
                   ) : null}
                 </div>
@@ -645,7 +650,7 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
                 {draftEffect !== null ? (
                   <p
                     className={
-                      draftEffect.widerThanParent
+                      threadPickMark(draftEffect) !== null
                         ? "text-warning-foreground"
                         : "text-muted-foreground"
                     }
