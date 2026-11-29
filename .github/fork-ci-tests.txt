@@ -133,6 +133,7 @@ fork-kit/agent-guards/tests/lens-packet.test.py unittest
 fork-kit/agent-guards/tests/memory-index.test.py unittest
 fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
+fork-kit/agent-guards/tests/rule-guard.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/claude-login/tests/claude-login.test.py unittest
 fork-kit/claude-login/tests/install.test.py unittest
