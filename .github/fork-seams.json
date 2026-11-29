@@ -447,16 +447,11 @@
         "yield* LaunchMcpProfile.checkScheduleMcpProfile(input); // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkEditMcpProfile(scheduledTaskId, bindToCurrentThread, prompt); // Fork: MCP profile launch",
         "import * as AgentSlotRoutes from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
-        "yield* AgentSlotRoutes.checkSendSlot(scope.thread?.threadId, input.threadId); // Fork: agent slots"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import * as PlacementEnforce from \"../../../fork/placementEnforce.ts\"; // Fork: placement P8",
-          "const placed = yield* PlacementEnforce.delegate(scope, input, service.delegateTask); // Fork: placement P8",
-          "if (placed !== undefined) return placed; // Fork: placement P8 chose the machine"
-        ]
-      }
+        "yield* AgentSlotRoutes.checkSendSlot(scope.thread?.threadId, input.threadId); // Fork: agent slots",
+        "import * as PlacementEnforce from \"../../../fork/placementEnforce.ts\"; // Fork: placement P8",
+        "const placed = yield* PlacementEnforce.delegate(scope, input, service.delegateTask); // Fork: placement P8",
+        "if (placed !== undefined) return placed; // Fork: placement P8 chose the machine"
+      ]
     },
     "apps/server/src/mcp/toolkits/orchestrator/tools.ts": {
       "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Still announced, not spent: the taskId alias of taskIds. Advertising it grows upstream's tool-list budget (agentContextBudget.json stays upstream's), and McpHttpServer refuses an argument it does not advertise. Additions only.",
