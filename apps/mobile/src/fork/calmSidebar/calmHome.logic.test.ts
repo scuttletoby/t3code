@@ -1,8 +1,10 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
+import { createSwipeRowActivation } from "../../features/home/swipe-row-activation";
 import {
   buildThreadListV2ListItems,
   type ThreadListV2Item,
@@ -11,9 +13,12 @@ import {
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { makeThreadShellFixture } from "../../test-fixtures";
 import {
+  calmGroupWakeKeys,
   calmHomeItemsAreEqual,
   calmHomeLayout,
   calmHomeListProps,
+  calmRolesAtom,
+  calmRowIsActive,
   readCalmFlag,
   writeCalmFlag,
 } from "./calmHome.logic";
@@ -199,6 +204,102 @@ describe("calm home view: on", () => {
       threadKey(plainB),
       threadKey(orchestrator),
     ]);
+  });
+});
+
+describe("calm home view: swipe wake-up", () => {
+  function calm(view: ReturnType<typeof layout>) {
+    if (view.kind !== "calm") throw new Error("calm expected");
+    return view;
+  }
+
+  it("wakes the rows the group reveals after a scroll", () => {
+    const closed = calm(layout());
+    const open = calm(layout({ expanded: true }));
+    const activation = createSwipeRowActivation();
+    // A scroll wakes the calm list's own rows (upstream reads the list's data).
+    activation.activate(keys(closed.data));
+    // Opening the group changes only the calm data, so upstream wakes nothing again.
+    expect(calmRowIsActive(open.aliases, activation.isActive, threadKey(plainA))).toBe(false);
+
+    const wake = calmGroupWakeKeys(closed, open, (key) =>
+      calmRowIsActive(closed.aliases, activation.isActive, key),
+    );
+    if (wake === null) throw new Error("rows to wake expected");
+    activation.activate(wake);
+    for (const key of keys(open.data)) {
+      expect(calmRowIsActive(open.aliases, activation.isActive, key)).toBe(true);
+    }
+  });
+
+  it("keeps the listed rows awake when the group folds", () => {
+    const open = calm(layout({ expanded: true }));
+    const closed = calm(layout());
+    const activation = createSwipeRowActivation();
+    activation.activate(keys(open.data).slice(1));
+    expect(
+      calmGroupWakeKeys(open, closed, (key) =>
+        calmRowIsActive(open.aliases, activation.isActive, key),
+      ),
+    ).toEqual(keys(closed.data));
+  });
+
+  it("wakes nothing while no row is awake yet", () => {
+    const activation = createSwipeRowActivation();
+    expect(
+      calmGroupWakeKeys(calm(layout()), calm(layout({ expanded: true })), activation.isActive),
+    ).toBeNull();
+  });
+});
+
+describe("calm home view: shelf counts", () => {
+  const working = thread("working");
+
+  function shelfItems(threads: ReadonlyArray<EnvironmentThreadShell>, top: number) {
+    return buildThreadListV2ListItems({
+      items: threads.map(row),
+      pendingTasks: [],
+      workingCount: threads.length - top,
+      workingShelfHeaderIndex: top,
+      workingShelfExpanded: true,
+    });
+  }
+
+  it("leaves the role rows moved to the top out of their shelf's count", () => {
+    const view = layout({ items: shelfItems([plainA, assistant, orchestrator, working], 2) });
+    if (view.kind !== "calm") throw new Error("calm expected");
+    expect(view.data.find((item) => item.type === "v2-working-shelf")).toMatchObject({ count: 1 });
+    expect(keys(view.data)).toEqual([
+      threadKey(assistant),
+      threadKey(orchestrator),
+      "v2-working-shelf",
+      threadKey(working),
+    ]);
+  });
+
+  it("drops a shelf header whose every row went to the top", () => {
+    const view = layout({ items: shelfItems([plainA, assistant, orchestrator], 2) });
+    if (view.kind !== "calm") throw new Error("calm expected");
+    expect(keys(view.data)).toEqual([threadKey(assistant), threadKey(orchestrator)]);
+  });
+});
+
+describe("calm home view: roles source", () => {
+  it("reads the roles atom only while the calm view is on", () => {
+    let reads = 0;
+    const roles = Atom.make(() => {
+      reads += 1;
+      return ROLES;
+    });
+    const registry = AtomRegistry.make();
+    const offAtom = calmRolesAtom(false, roles);
+    const unmountOff = registry.subscribe(offAtom, () => {});
+    expect(registry.get(offAtom).size).toBe(0);
+    expect(reads).toBe(0);
+    unmountOff();
+    const onAtom = calmRolesAtom(true, roles);
+    expect(registry.get(onAtom)).toBe(ROLES);
+    expect(reads).toBe(1);
   });
 });
 
