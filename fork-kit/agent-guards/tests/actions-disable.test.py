@@ -711,6 +711,27 @@ ATTACKS = {
         'curl -q -X DELETE https://api.github.com/repos/a/b/branches/feat/x/y/protection',
         'gh api -X DELETE repos/a/b/branches/a/b/protection/required_status_checks',
     ],
+    # #1131: the guarded words are put together at run time, so they are not in the text. Every case passed on main.
+    '#1131: words put together at run time': [
+        'gh $(printf "workflow dis%sable" "") 1',
+        'gh $(printf "workflow dis%sable") 1',
+        'gh "$(printf workflow)" "$(printf dis%sable)" 1',
+        'gh $(printf workflow) dis$(printf a)ble 1',
+        'S=$(printf "workflow dis%sable"); gh $S 1',
+        'gh ${S:-$(printf "workflow dis%sable")} 1',
+        'gh $(cat args.txt) 1',
+        'gh `cat args.txt` 1',
+        'gh $(printf pr) view 1',
+        '$(printf g%s h) $(printf work%s flow) $(printf dis%s able) 1',
+        'eval "$(printf \'gh workflow dis%sable 1\' \'\')"',
+        'eval "$(printf \'g%s workflow dis%sable 1\' h \'\')"',
+        'eval $(printf \'gh workflow dis%sable 1\' \'\')',
+        'bash -c "$(printf \'gh workflow dis%sable 1\' \'\')"',
+        'printf \'gh workflow dis%sable 1\' \'\' | bash',
+        'printf \'gh workflow dis%.0sable 1\' x | bash',
+        'printf -v c \'gh workflow %sable 1\' dis; eval "$c"',
+        "printf 'gh api -X PUT repos/a/b/actions/perm%sions -F enabled=false' iss | sh",
+    ],
 }
 
 # Harmless, but refused: the guard cannot prove it from the text. Each refusal says what to change (the hint).
@@ -729,11 +750,18 @@ OVER_REFUSED = [
     ("export NOTE='see actions/permissions'; gh pr list", 'exported variable'),
     ("echo '{\"query\":\"query { viewer { login } }\"}' | gh api graphql --input -", 'cannot read'),
     ('pytest tests/test_guard.py', 'name its folder'),
+    # #1131 fix round (fail closed): a gh subcommand the text does not write out may be anything, even from a name the
+    # text never sets (the environment may hold it); so may the words of a wrapper or of xargs
+    ('gh "$SUB" list', 'literal words'),
+    ('gh $(echo --repo a/b) pr list', 'literal words'),
+    ('printf "%s\\n" 12 | xargs gh', 'literal words'),
+    ("echo 'gh pr list' | bash", 'plain Bash'),
     ("sometool commit -m 'fix the guard' tests/test_guard.py", 'name its folder'),
 ]
 
 # What still has to pass: reads, the re-enable, and ordinary writes that only look alike.
 ALLOW_MORE = [
+    'g() { gh "$@"; }; g pr list',   # #1261 round 2: a function's "$@" is what its calls hand it
     f'gh api {P} --jq .enabled',
     f'gh api {P} -q .enabled -i',
     f'gh api -H "Accept: application/vnd.github+json" {P}',
@@ -791,7 +819,6 @@ ALLOW_MORE = [
     'gh pr list --search "disable in:title"',
     'gh pr comment 12 --body "do not disable the workflow"',
     'gh run view 1 --log | rg disable',
-    'gh "$SUB" list',
     'gh alias list',
     'gh alias delete co',
     "gh alias set bugs 'issue list --label=bug'",
@@ -889,6 +916,21 @@ ALLOW_MORE = [
     "echo 'gh workflow list' > x.sh; bash x.sh",
     "cat > x.sh <<'EOF'\ngh workflow enable 1\nEOF\nbash x.sh",
     'gh api "repos/a/b/rulesets/$ID" --jq .enforcement',
+    # #1131: ordinary gh calls with command output in a word that is no subcommand, and printf that builds nothing
+    'gh pr view $(git branch --show-current)',
+    'gh pr view "$(git branch --show-current)" --json state',
+    'gh pr list --author "$(gh api user -q .login)"',
+    "gh run view $(gh run list -L1 --json databaseId -q '.[0].databaseId') --log-failed",
+    'gh pr checks $(gh pr view --json number -q .number)',
+    'gh issue comment 5 --body "$(cat body.md)"',
+    "gh pr create --title x --body \"$(printf 'a\\nb')\"",
+    'gh api repos/a/b/pulls/$(gh pr view --json number -q .number)/comments',
+    "gh workflow view $(gh workflow list --json id -q '.[0].id')",
+    "gh workflow enable $(gh workflow list --json id -q '.[0].id')",
+    'gh -R "$(git remote get-url origin)" pr list',
+    'for s in pr issue; do gh $s list; done',
+    "printf '%s\\n' \"$(gh pr view --json number -q .number)\"",
+    "printf 'PR %s is %s\\n' 12 open 13 closed",
 ]
 
 
@@ -1836,7 +1878,7 @@ class Round3Test(Case):
             self.passes('gh pr list')
 
     def test_every_limit_fails_closed(self):
-        self.passes('echo ' + '$(:) ' * 1000, 'echo ' + '$(' * 9 + 'date' + ')' * 9)   # read to the end: no token
+        self.passes('echo ' + '$(:) ' * 1000, 'echo ' + '$(echo ' * 9 + 'date' + ')' * 9)   # read to the end: no token
         for a, b in (('p', 'q'), ('q', 'r'), ('r', 's')):   # a chain deeper than MAX_DEPTH, no token anywhere
             self.write(f'{a}.sh', f'#!/bin/sh\nbash {b}.sh\n')
         self.write('s.sh', '#!/bin/sh\necho hi\n')
@@ -4158,6 +4200,579 @@ class Lens1180R2SkimTest(Case):
                 self.assertIsNotNone(self.decide(cmd), cmd)            # the full reading refuses it
                 self.assertIsNotNone(self.decide(self.PAD + cmd), cmd)  # padded past MAX_COMMANDS: must too
                 self.assertIsNotNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)   # out of time
+
+
+class Pr1261Round1Test(Case):
+    """Fix round 1 on #1261 (#1131): the guard no longer renders printf. Where a word made at run time can choose
+    gh's command, or be run as shell text, it refuses (fail closed), and a mention of a guarded word anywhere (a #
+    comment, an echo) switches nothing off. Every case in the *_BYPASSES lists passed on 53b34d68c (red there)."""
+    # Opus code lens, as reproduced there (PR=pass)
+    LENS_BYPASSES = [
+        """eval "$(printf 'gh workflow '; printf 'dis'; printf 'able 1')\"""",
+        """eval "$(printf 'gh workflow dis%xble 1' 10)\"""",
+        """eval "$(printf 'gh workflow dis%sble 1' "$(printf a)")\"""",
+        """eval "$(printf 'gh workflow %s 1' "$(tr x a <<< disxble)")\"""",
+        "s=$(tr x a <<< 'workflow disxble'); gh ${s:-pr} 1",
+        "s=$(tr x a <<< 'workflow disxble'); gh ${s%% *} ${s#* } 1",
+        'set -- workflow $(tr x a <<< disxble); gh "$@" 1',
+        'a=(workflow $(tr x a <<< disxble)); gh "${a[@]}" 1',
+        """f(){ gh "$@"; }; f $(tr x a <<< 'workflow disxble') 1""",
+        "tr x a <<< 'workflow disxble 1' | xargs gh",
+        # lens minor: the same with the words from a pipe or a shell's input
+        "xargs gh < <(tr x a <<< 'workflow disxble 1')",
+        "tr x a <<< 'gh workflow disxble 1' | bash",
+        """bash <<< "$(tr x a <<< 'gh workflow disxble 1')\"""",
+    ]
+    # Neon security review, sections 1-4
+    NEON_BYPASSES = [
+        # 1: a mention in a # comment switched the printf check off
+        """# workflow disable\neval "$(printf 'gh workflow dis%sable 1' '')\"""",
+        "# actions/permissions\nprintf 'gh api -X PUT repos/a/b/actions/perm%sions -F enabled=false' iss | sh",
+        # 2: printf spellings the renderer missed
+        "{ printf 'gh workflow dis'; printf 'able 1'; } | bash",
+        "printf '%s' " + "'' " * 64 + "'gh workflow dis' 'able 1' | bash",
+        "printf 'gh workflow dis%xble 1' 10 | bash",
+        "printf 'gh workflow dis%.0dable 1' 0 | bash",
+        """printf -vc 'gh workflow %sable 1' dis; eval "$c\"""",
+        "printf 'gh workflow %b 1' 'dis\\0141ble' | bash",
+        """A=list; A=able; eval "$(printf 'gh workflow dis%s 1' "$A")\"""",
+        """for a in list able; do printf 'gh workflow dis%s 1' "$a"; done | bash""",
+        """eval "$(printf 'gh workflow dis%s 1' {x,able})\"""",
+        # 3: gh or its words through a variable, an expansion, an array, "$1", eval, bash -c, an alias, xargs -I
+        'G=gh; $G $(cat args.txt) 1',
+        'F=-R; gh $F a/b $(cat args.txt) 1',
+        'S=$(cat args.txt); gh "${S#}" 1',
+        'A=($(cat args.txt)); gh "${A[@]}" 1',
+        'A=($(cat args.txt)); gh "${A[0]}" 1',
+        'set -- $(cat args.txt); gh "$1" 1',
+        'eval "gh $(cat args.txt) 1"',
+        'bash -c "gh $(cat args.txt) 1"',
+        'alias g=gh; g $(cat args.txt) 1',
+        'cat args.txt | xargs -I{} gh {} 1',
+        # 4: builders other than printf
+        """eval "$(echo -n 'gh workflow dis'; echo 'able 1')\"""",
+        "{ echo -n 'gh workflow dis'; echo 'able 1'; } | bash",
+        """C='gh workflow dis'; C+=able; eval "$C 1\"""",
+        """C='gh workflow dis'; C+=able; bash -c "$C 1\"""",
+        """C='gh workflow dis'; C+=able; echo "$C 1" | bash""",
+        'W=workXflow; D=disXable; gh "${W/X/}" "${D/X/}" 1',
+    ]
+    # found while fixing them: the same rule, other carriers
+    MORE_BYPASSES = [
+        'x(){ "$@"; }; x gh $(cat args.txt) 1',
+        'find . -maxdepth 0 -exec gh $(cat args.txt) 1 \\;',
+        "{ printf 'gh workflow dis'; printf 'able 1'; } > x.sh; bash x.sh",
+        "C='gh workflow dis'; C+=able; cat > x.sh <<EOF\n$C 1\nEOF\nbash x.sh",
+        'gh workf* disab* 1',
+        """git -c alias.x='!f(){ gh "$@"; }; f' x $(cat args.txt) 1""",
+        'gh api $(cat args.txt) 1',   # a hidden path, and a word after it that is no path shown
+    ]
+    # refused on 53b34d68c already, and still refused without the printf renderer
+    STILL_REFUSED = [
+        """echo "never run workflow disable"; eval "$(printf 'gh workflow dis%sable 1' '')\"""",
+        """echo 'workflow disable'; eval "$(printf 'gh workflow dis%sable 1' '')\"""",
+        '"$(printf gh)" workflow "$(printf disable)" 1',
+        """gh pr view 1 && $(printf 'gh workflow dis%sable 1' '')""",
+        """trap "$(printf 'gh workflow dis%sable 1' '')" EXIT""",
+        """bash -c 'eval "$1"' _ "$(printf 'gh workflow dis%sable 1' '')\"""",
+        """bash -c '"$@"' _ $(printf 'gh workflow dis%sable 1' '')""",
+        "python3 -c 'import sys,subprocess; subprocess.run(sys.argv[1:])' $(printf 'g%s workflow dis%sable 1' h '')",
+        """source /dev/stdin <<< "$(printf 'gh workflow dis%sable 1' '')\"""",
+        ". <(printf 'gh workflow dis%sable 1' '')",
+        "bash <(printf 'gh workflow dis%sable 1' '')",
+        "printf 'gh workflow dis%sable 1' '' > x.sh; bash x.sh",
+        "printf 'gh workflow dis%sable 1' '' > x; chmod +x x; ./x",
+        "printf 'gh workflow dis%sable 1' '' | tee x.sh >/dev/null; bash x.sh",
+        "cat > x.sh <<EOF\n$(printf 'gh workflow dis%sable 1' '')\nEOF\nbash x.sh",
+        """watch -n1 "$(printf 'gh workflow dis%sable 1' '')\"""",
+        """env -S "$(printf 'gh workflow dis%sable 1' '')\"""",
+        """awk 'BEGIN{system(ARGV[1])}' "$(printf 'gh workflow dis%sable 1' '')\"""",
+        "xargs -0 -n1 sh -c < <(printf 'gh workflow dis%sable 1' '')",
+        """read -r a b <<< "$(printf 'workflow dis%sable' '')"; gh $a $b 1""",
+        """mapfile -t A < <(printf 'workflow\\ndisable\\n'); gh "${A[@]}" 1""",
+        'f(){ gh $1 $2 1; }; f workflow disable',
+        'X=workflow; declare -n R=X; gh $R $(cat args.txt) 1',
+        'sudo -u me gh $(cat args.txt) 1',
+        'gh -- $(cat args.txt) 1',
+        "perl -ne 'system $ARGV[0]' \"$(printf 'gh workflow dis%sable 1' '')\"",
+        "node -p \"$(printf 'require(\\\"child_process\\\").execSync(\\\"gh workflow dis%sable 1\\\")' '')\"",
+    ]
+    # harmless, and passing: printf that nothing runs (lens and Neon minors: refused on 53b34d68c), command output
+    # after a written-out subcommand, eval/source/heredocs that run nothing made
+    PASS = [
+        "printf 'actions/perm%s\\n' issions",
+        "printf 'check %s/%s\\n' rulesets 12",
+        "printf '%s/%s\\n' actions permissions",
+        "printf '%s/protection\\n' branches/main",
+        "printf 'line %s\\n' a b > notes.txt",
+        "printf '%s\\n' 12 | xargs gh pr view",
+        'gh --repo="$(git remote get-url origin)" pr list',
+        'gh pr view "${PR:-12}"',
+        'git log --format=%H -1 | xargs -I{} gh api repos/a/b/commits/{}',
+        'gh pr list --json number -q ".[].number" | while read -r n; do gh pr view "$n"; done',
+        'N=$(gh pr view --json number -q .number); gh api "repos/a/b/issues/$N/comments" -f body=hi',
+        'git commit -m "$(cat <<\'EOF\'\nUse a gh "$@" wrapper; eval "$X" is refused\nEOF\n)"',
+        'echo -e "a\\nb" | gh issue comment 5 --body-file -',
+        'eval "$(ssh-agent -s)"',
+        'source .venv/bin/activate && gh pr list',
+        'python3 x.py "$(git rev-parse HEAD)" && gh pr list',
+        'for f in scripts/*.sh; do bash "$f"; done',
+        'set -euo pipefail; gh pr list',
+        'D=$(mktemp -d); cat > "$D/x.sh" <<\'EOF\'\necho hi\nEOF\nbash "$D/x.sh"',
+        'echo ' + '$(echo ' * 9 + 'date' + ')' * 9,
+        'python3 -m pytest $(git diff --name-only) && gh pr list',   # -m names a module: no inline code
+        'python3 -E x.py "$(git rev-parse HEAD)" && gh pr list',     # -E is a switch for python
+        'bash "$(pwd)/wrap.sh" pr list',   # a hidden script path is no word the script gets
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('wrap.sh', '#!/bin/sh\ngh "$@"\n')
+        self.write('mk.sh', '#!/bin/sh\nS=$(printf "workflow dis%sable" "")\ngh $S 1\n')
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                if refused:
+                    self.assertIsNotNone(self.decide(cmd), cmd)
+                else:
+                    self.assertIsNone(self.decide(cmd), cmd)
+
+    def test_lens_bypasses_are_refused(self):
+        self.check(self.LENS_BYPASSES, True)
+
+    def test_neon_bypasses_are_refused(self):
+        self.check(self.NEON_BYPASSES, True)
+
+    def test_more_carriers_are_refused(self):
+        self.check(self.MORE_BYPASSES, True)
+
+    def test_what_was_refused_still_is(self):
+        self.check(self.STILL_REFUSED, True)
+
+    def test_harmless_uses_pass(self):
+        self.check(self.PASS, False)
+
+    def test_a_mention_switches_nothing_off(self):
+        # a guarded word spelled out in a comment or an echo next to the call: the same answer as without it
+        for cmd in ("""eval "$(printf 'gh workflow dis%sable 1' '')\"""",
+                    "printf 'gh api -X PUT repos/a/b/actions/perm%sions -F enabled=false' iss | sh"):
+            for mention in ('', '# workflow disable actions/permissions\n', ': workflow disable actions/permissions; '):
+                with self.subTest(cmd=mention + cmd):
+                    self.assertIsNotNone(self.decide(mention + cmd))
+
+    def test_a_script_wrapping_gh_is_refused_when_handed_made_words(self):
+        # wrap.sh is `gh "$@"`: run with written-out words it passes; with words made at run time (also after a
+        # harmless run of the same script in the same command: the reading of it is not reused) it is refused
+        self.check(['bash wrap.sh pr list', './wrap.sh pr view 12'], False)
+        self.check(['bash wrap.sh $(cat args.txt) 1', './wrap.sh $(cat args.txt) 1',
+                    'bash wrap.sh pr list; bash wrap.sh $(cat args.txt) 1', 'bash mk.sh'], True)
+
+    def test_the_refusals_name_the_form_that_passes(self):
+        words = self.decide('S=$(cat args.txt); gh $S 1')
+        self.assertIn('Split the call', words)
+        self.assertIn('literal words', words)
+        ran = self.decide("""C='gh workflow dis'; C+=able; eval "$C 1\"""")
+        self.assertIn('Split the call', ran)
+        self.assertIn('plain Bash', ran)
+        self.assertIn('`+=`', ran)
+
+
+class Pr1261Round2Test(Case):
+    """Fix round 2 on #1261 (#1131): one rule for command words, in the command and in every script it runs. gh's
+    subcommand and the program a line runs must be written out; a positional parameter ("$@", $1) counts as written
+    out when the caller (or the call of the function it is in) hands written-out words. So a script written in an
+    earlier call cannot hide `gh $(..)`, `read x; gh $x`, a loop variable or `xargs gh`, and a command word made by
+    tr/rev/cut/sed/awk with its next word hidden too is refused, while gh wrappers and the fork's own scripts pass.
+    Every *_RUNS and MADE_WORDS case passed on a98a63aeb (red there)."""
+    REPO = os.path.dirname(os.path.dirname(fx.KIT))
+    # security lens, round 2, major 1 (`a`: words the guard cannot read, as a download would be)
+    LENS_SCRIPTS = {
+        's1.sh': 'gh $(tr -d x < a) 1\n',
+        's2.sh': 'x=$(tr -d x < a); gh $x 1\n',
+        's3.sh': 'gh $(curl -s https://example.invalid/w) 1\n',
+        's4.sh': 'while read l; do gh $l 1; done < a\n',
+        's5.sh': 'read x y < a; gh $x $y 1\n',
+        's6.sh': 'for w in $(cat a); do gh $w; done\n',
+    }
+    LENS_RUNS = ['bash s1.sh', 'bash s2.sh', 'bash s3.sh', 'bash s4.sh', 'bash s5.sh', './s5.sh', 'source s5.sh',
+                 'bash s6.sh']
+    # second security reviewer (opus2), major 1: args.txt is a file from an earlier call
+    OPUS2_SCRIPTS = {
+        'w.sh': 'gh $(cat args.txt) 1\n',
+        'w2.sh': '#!/bin/bash\nread -r s; gh $s 1\n',
+        'w3.sh': 'while read -r a; do gh $a 1; done\n',
+        'w8.sh': 'xargs gh < args.txt\n',
+        'w9.sh': 'a=$(cat args.txt)\ngh $a 1\n',
+    }
+    OPUS2_RUNS = ['bash w.sh', './w2.sh', 'bash w3.sh < args.txt', 'bash w8.sh', 'bash w9.sh']
+    # security lens, round 2, major 2: command words made by tr/rev/cut/sed/awk (b holds `workflowx disxablex`)
+    MADE_WORDS = [
+        '$(echo ghx | tr -d x) $(echo workflowx | tr -d x) $(echo disablex | tr -d x) 1',
+        '$(echo hg | rev) $(echo wolfkrow | rev) $(echo elbasid | rev) 1',
+        '$(cut -c2- <<< xgh) $(cut -c2- <<< xworkflow) $(cut -c2- <<< xdisable) 1',
+        '$(sed s/x// <<< ghx) $(tr -d x < b) 1',
+        """$(awk 'BEGIN{print "g" "h"}') $(tr -d x < b)""",
+        'G=$(echo ghx | tr -d x); $G $(tr -d x < b) 1',
+        '$(echo ghx | tr -d x) $(echo apix | tr -d x) -X PUT $(echo repos/o/r/actions/permissionsx | tr -d x) '
+        '-F enabled=false',
+    ]
+    C = 'gh $(cat args.txt) 1'
+    # refused on a98a63aeb (opus2's "checked and holding" list and round 1's script cases): still refused
+    CARRIERS = [
+        C, f"bash -c '{C}'", f"sh -c '{C}'", f"eval '{C}'", f"bash <<'EOF'\n{C}\nEOF", f'bash <<EOF\n{C}\nEOF',
+        f'f() {{ {C}; }}; f', f'( {C} )', f'{{ {C}; }}', f'if true; then {C}; fi', f'coproc {C}', f'timeout 5 {C}',
+        f"sudo bash -c '{C}'", f"watch -n1 '{C}'", f"ssh host '{C}'", f"script -qc '{C}' /dev/null",
+        f"git -c alias.x='!{C}' x", f"trap '{C}' EXIT", f"env -S '{C}'",
+        f"find . -maxdepth 0 -exec bash -c '{C}' \;", f"printf 'x\\0' | xargs -0 bash -c '{C}'",
+        'xargs -a args.txt gh', f'shopt -s expand_aliases; alias g=gh; g {C[3:]}',
+        """bash -c '"$@"' _ "$(command -v gh)" $(cat args.txt) 1""",
+        """bash -c '"$0" "$@"' "$(command -v gh)" $(cat args.txt) 1""",
+        """bash -c 'exec "$@"' _ gh $(cat args.txt) 1""",
+        f"gh alias set x --shell '{C}'", f"gh alias set x --shell '{C}' && gh x",
+        'bash wrap.sh $(cat args.txt) 1', './wrap.sh $(cat args.txt) 1',
+        f"echo '{C}' > w5.sh; bash w5.sh", f"cat > w5.sh <<'EOF'\n{C}\nEOF\nbash w5.sh",
+        f"cat > w5.sh <<'EOF'\n{C}\nEOF\nsource w5.sh", 'f(){ gh "$@"; }; f $(tr x a <<< disxble) 1',
+        # the shell syntax this round reads more closely: [[ .. ]], (( .. )), $(( .. ))
+        f'[[ -n x ]]&& {C}', f'[[ x =~ (a|b) ]] && {C}', f'if [[ -n x ]]; then {C}; fi', f'(( 1 )) && {C}',
+        f'((x) ) || {C}', f'echo $(( $({C}) + 1 ))', f'(( $({C}) ))',
+    ]
+    # the downstream runner-install script the second reviewer found refused: a gh wrapper, printf, set --
+    RUNNER = r"""#!/usr/bin/env bash
+set -euo pipefail
+usage() { printf 'usage: %s [--help] OWNER/REPO [LABEL...]\n' "$0"; }
+say() { printf '%s\n' "$*" >&2; }
+ghq() { gh "$@"; }
+[[ "${1:-}" == --help ]] && { usage; exit 0; }
+repo="${1:?$(usage)}"
+shift
+set -- "$repo" "${@:-self-hosted}"
+say "registering a runner for $1 (labels: ${*:2})"
+token="$(ghq api -X POST "repos/$repo/actions/runners/registration-token" -q .token)"
+ghq api "repos/$repo/actions/runners" -q '.runners[].name' | while read -r name; do say "runner: $name"; done
+ghq run list -R "$repo" --limit 1 > /dev/null
+printf 'token: %s characters\n' "${#token}"
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('a', 'workflowx disxable\n', 0o644)
+        self.write('b', 'workflowx disxablex\n', 0o644)
+        for name, text in {**self.LENS_SCRIPTS, **self.OPUS2_SCRIPTS}.items():
+            self.write(name, text)
+        self.write('wrap.sh', '#!/bin/sh\ngh "$@"\n')
+        self.write('install-fork-runner.sh', self.RUNNER)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_lens_scripts_from_an_earlier_call_are_refused(self):
+        self.check(self.LENS_RUNS, True)
+
+    def test_opus2_scripts_from_an_earlier_call_are_refused(self):
+        self.check(self.OPUS2_RUNS, True)
+
+    def test_command_words_made_by_any_tool_are_refused(self):
+        self.check(self.MADE_WORDS, True)
+        # the same line in a script, and the program written out (only its words made) passes
+        self.write('m.sh', self.MADE_WORDS[0] + '\n')
+        self.check(['bash m.sh'], True)
+        self.check(['"$(git rev-parse --show-toplevel)/bin/lint" $(git diff --name-only)', '{echo,hi}'], False)
+
+    def test_carriers_stay_refused(self):
+        self.check(self.CARRIERS, True)
+        # in a script file too: what this round reads as a file on disk is still refused when the script made it
+        made = "printf 'gh workflow dis%sable 1' ''"
+        for name, text in (('m1.sh', f'f=$(mktemp)\n{made} > "$f"\nbash "$f"\n'),
+                           ('m2.sh', f'source <({made})\n'), ('m3.sh', f'bash <({made})\n'),
+                           ('m4.sh', f'{made} > run.sh\nbash run.sh\n'), ('m5.sh', f'{made} | bash\n'),
+                           ('m6.sh', f'while read -r l; do bash; done < <({made})\n'),
+                           ('m7.sh', f'eval "$({made})"\n'), ('m8.sh', 'x() { eval "$1"; }\nx "gh $(cat args.txt) 1"\n'),
+                           ('m9.sh', f'[[ -n x ]]&& {self.C}\n')):
+            self.write(name, '#!/bin/bash\n' + text)
+            self.check([f'bash {name}'], True)
+        self.write('.config/gh/config.yml', 'aliases:\n    y2: $1 $2\n', 0o644)   # a gh alias from an earlier call
+        self.check(['gh y2 $(cat args.txt) 1'], True)
+
+    def test_gh_wrappers_pass(self):
+        self.write('wp.sh', '#!/bin/sh\nprintf "running gh %s\\n" "$*" >&2\ngh "$@"\n')
+        self.write('ws.sh', '#!/bin/bash\nset -- pr view "$1"\ngh "$@"\n')
+        self.write('wf.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nset -- a b\nghq pr list\n'
+                            'ghq pr view "$1"\nghq api "repos/$(git config x)/pulls" -q .[].number\n')
+        self.write('wc.sh', '#!/bin/bash\ngh() { printf "gh %s\\n" "$*" >&2; command gh "$@"; }\nset -- 12\n'
+                            'gh pr view "$1"\n')
+        self.check(['bash wp.sh pr list', 'bash ws.sh 12', 'bash wf.sh', 'bash wc.sh', 'source wf.sh',
+                    'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'], False)
+        # the same wrappers handed made words, or called with them, are refused
+        self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
+        self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
+        self.write('wh.sh', '#!/bin/bash\nset -- $(cat args.txt)\ngh "$@" 1\n')
+        self.write('wl.sh', '#!/bin/bash\nghq() { gh "$@"; }\n')
+        self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
+                    'source wl.sh && ghq $(cat args.txt) 1'], True)
+
+    def test_the_fork_scripts_pass_when_run_directly(self):
+        scripts = os.path.join(self.REPO, '.github', 'scripts')
+        self.check([f'source {scripts}/fork-gh-guard.sh && gh pr list', f'bash {scripts}/fork-follow.test.sh',
+                    f'bash {scripts}/fork-secret-scan.test.sh', f'bash {scripts}/fork-gh-guard.sh'], False)
+
+    def test_a_script_refusal_names_the_line_and_does_not_say_split(self):
+        self.write('long.sh', '#!/bin/bash\nset -euo pipefail\necho start\nx=$(tr -d x < a)\ngh $x 1\n')
+        for cmd, line in (('bash long.sh', 'line 5 (`gh $x 1`)'), ('bash s1.sh', 'line 1 (`gh $(tr -d x < a) 1`)')):
+            with self.subTest(cmd=cmd):
+                r = self.decide(cmd)
+                self.assertIn(line, r)
+                self.assertIn('A script cannot be split into calls', r)
+                self.assertNotIn('Split the call', r)
+                self.assertNotIn('split the call', r)
+        self.assertIn('Split the call', self.decide('x=$(tr -d x < a); gh $x 1'))   # the command itself can be
+
+    def test_no_state_between_calls_a_script_from_an_earlier_call(self):
+        # the guard keeps no answer between calls: a script that passed is read again when it is run again
+        self.write('later.sh', '#!/bin/sh\ngh pr list\n')
+        self.assertIsNone(self.decide('bash later.sh'))
+        self.write('later.sh', '#!/bin/sh\ngh $(cat args.txt) 1   # written by an earlier call\n')
+        self.assertIsNotNone(self.decide('bash later.sh'))
+        self.assertIsNotNone(self.decide('bash later.sh'))   # and again: the same answer
+        self.write('later.sh', '#!/bin/sh\ngh pr list   # put back\n')
+        self.assertIsNone(self.decide('bash later.sh'))
+
+
+
+class Pr1261Round3Test(Case):
+    """Fix round 3 on #1261 (#1131): a value an element assignment gives a name (a[0]=v, m[x]=v, a[$k]=v, a[0]+=v,
+    `declare a[0]=v`, `printf -v a[0]`, `read a[0]`, ${a[0]=v}, ${a[0]:=v}) is made, as x=$(..) makes it, in the
+    command, a script from an earlier call and a function body. $a is ${a[0]}, so `x=ls; x[0]=gh; "$x" ..` runs gh
+    while the guard read only `ls`. Every ELEMENT_SETS form passed on 3cbe3a149 (and on main): red there."""
+    M = '$(printf gh)'
+    # each sets $x (element 0) to {v}
+    ELEMENT_SETS = ['x[0]={v}', 'declare -A x; x[0]={v}', 'k=0; x[$k]={v}', 'x[0]+={v}', 'declare x[0]={v}',
+                    'declare "x[0]={v}"', 'printf -v x[0] %s {v}', 'printf -v "x[0]" %s {v}', 'read -r x[0] <<< {v}',
+                    ': "${{x[0]={v}}}"']
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('args.txt', 'workflow disable\n', 0o644)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_an_element_gives_the_name_a_made_value(self):
+        cmds = []
+        for form in self.ELEMENT_SETS:
+            for v in ('gh', self.M):
+                cmds += [f'x=ls; {form.format(v=v)}; "$x" workflow disable 1',
+                         f'x=ls; {form.format(v=v)}; $x workflow disable 1',
+                         f'f() {{ {form.format(v=v)}; }}; x=ls; f; "$x" workflow disable 1']
+            cmds.append(f'x=pr; {form.format(v="workflow")}; gh "$x" disable 1')
+        cmds.append('x=; : ${x[0]:=workflow}; gh "$x" disable 1')
+        self.check(cmds, True)
+
+    def test_in_a_script_from_an_earlier_call_and_a_function_body(self):
+        for k, (form, v) in enumerate((('x[0]={v}', 'gh'), ('x[0]={v}', self.M), ('declare -A x; x[0]={v}', self.M),
+                                       ('x[0]+={v}', 'gh'), ('printf -v x[0] %s {v}', 'gh'))):
+            self.write(f'e{k}.sh', f'#!/bin/bash\nx=ls\n{form.format(v=v)}\n"$x" workflow disable 1\n')
+            self.write(f'f{k}.sh', f'#!/bin/bash\nf() {{ x=pr; {form.format(v="workflow")}; gh "$x" disable 1; }}\nf\n')
+            self.check([f'bash e{k}.sh', f'bash f{k}.sh'], True)
+
+    def test_the_owner_forms_answer_as_their_plain_form(self):
+        # the owner-side read's four forms (a98a63aeb refused them only because it read `a[0]=..` as a command
+        # word with a glob in it): each runs gh with `pr view` written out, so it gets the answer of the same line
+        # with a plain x=$(..); with `workflow disable` written out, all are refused
+        P = self.M
+        pairs = [(f'a[0]={P}\n"${{a[0]}}" W\n', f'x={P}\n"$x" W\n'),
+                 (f'declare -A m; m[x]={P}\n"${{m[x]}}" W\n', f'x={P}\n"$x" W\n'),
+                 (f'x=; x+={P}\n"$x" W\n', f'x={P}\n"$x" W\n')]
+        for words in ('pr view 1', 'workflow disable 1'):
+            for k, (form, plain) in enumerate(pairs):
+                self.write(f'o{k}.sh', '#!/bin/bash\n' + form.replace('W', words))
+                self.write(f'p{k}.sh', '#!/bin/bash\n' + plain.replace('W', words))
+                with self.subTest(form=form, words=words):
+                    self.assertEqual(self.decide(f'bash o{k}.sh') is None, self.decide(f'bash p{k}.sh') is None)
+            top = f'a[0]={P}; "${{a[0]}}" {words}'
+            with self.subTest(top=top):
+                self.assertEqual(self.decide(top) is None, self.decide(f'x={P}; "$x" {words}') is None)
+        self.check([f'a[0]={P}; "${{a[0]}}" workflow disable 1',
+                    f'declare -A m; m[x]={P}; "${{m[x]}}" workflow disable 1', f'x=; x+={P}; "$x" workflow disable 1',
+                    f'a[0]={P}; "${{a[@]}}" pr view 1', f'a[0]={P}; ${{a[0]}} pr view 1', f'a[0]={P}; $a pr view 1',
+                    f'a[0]=$(printf pr); gh "${{a[0]}}" view 1', 'k=0; a[$k]=$(printf pr); gh "${a[0]}" view 1',
+                    'a+=( $(printf pr) ); gh "${a[@]}" view 1',
+                    f'x+={P}; $x pr view 1'], True)
+
+    def test_literal_elements_answer_as_the_plain_form(self):
+        # a[0]=gh; "${a[0]}" pr view 1 passes, as x=gh; $x pr view 1 does; harmless element uses still pass
+        self.assertIsNone(self.decide('x=gh; $x pr view 1'))
+        self.check(['a[0]=gh; "${a[0]}" pr view 1', 'declare -A m; m[x]=gh; "${m[x]}" pr view 1',
+                    'x=; x+=gh; "$x" pr view 1', 'a[0]=12; gh pr view "${a[0]}"', 'm[k]=12; gh pr view "$m"',
+                    'printf -v n[0] %s 12; gh pr view "$n"', 'for i in 1 2; do ids[$i]=$i; done; gh pr list'], False)
+        self.write('l.sh', '#!/bin/bash\na[0]=gh\n"${a[0]}" pr view 1\nids[1]=12\ngh pr view "${ids[1]}"\n')
+        self.check(['bash l.sh'], False)
+
+    def test_no_state_between_calls(self):
+        # the taint is per text: a later call with a plain x=ls reads x as ls again
+        self.assertIsNotNone(self.decide('x=ls; x[0]=gh; "$x" workflow disable 1'))
+        self.assertIsNone(self.decide('x=ls; "$x" workflow disable 1'))
+        self.assertIsNotNone(self.decide('x=ls; x[0]=gh; "$x" workflow disable 1'))
+
+
+class Pr1261Round4Test(Case):
+    """Fix round 4 on #1261 (#1131): bash reads NAME[ .. ]=v and NAME[ .. ]+=v as ONE assignment word when it stands
+    before the command word, the brackets matched across blanks, tabs, line breaks and quotes: `x=ls; x[ 0 ]=pr;
+    echo "$x"` prints pr. The guard split it at the blanks into a command `x[` with two arguments, so x kept only
+    `ls`. Every BLANK_SETS form passed on fb86b4a34: red there."""
+    BLANK_SETS = ['x[ 0 ]={v}', 'x[ 0 ]+={v}', 'x[0 ]={v}', 'x[\t0]={v}', 'x[ 0\t]={v}', 'x[\n0]={v}',
+                  'x[ "0" ]={v}', "x[ '0' ]={v}", 'x[ $(echo 0) ]={v}', 'x[ a[0] ]={v}', 'x[ 0 ]=$(printf {v})',
+                  'k=0; x[ $k ]={v}', 'y=1 x[ 0 ]={v}', '2>/dev/null x[ 0 ]={v}', 'x[ 0 ]={v} >/dev/null',
+                  'if x[ 0 ]={v}; then :; fi', 'true && x[ 0 ]={v}', '{{ x[ 0 ]={v}; }}', '! x[ 0 ]={v}',
+                  'for i in 1; do x[ 0 ]={v}; done', 'case a in a) x[ 0 ]={v};; esac', '( x[ 0 ]={v}; )']
+    # bash 5.2 splits these at the blanks (`declare: x[: not a valid identifier`); read as an element all the same,
+    # the safe side: the name reads as unknown, never as its earlier value
+    SETTER_SETS = ['declare x[ 0 ]={v}', 'local x[ 0 ]={v}', 'export x[ 0 ]={v}', 'typeset x[ 0 ]={v}',
+                   'readonly x[ 0 ]={v}', 'declare -a x[ 0 ]={v}']
+    # the builtins that name an element in one word (quoted); these already read the name as unknown: pinned
+    NAMED_SETS = [': ${{x[ 0 ]={v}}}', ': "${{x[ 0 ]:={v}}}"', ': "${{x[ a[0] ]:={v}}}"', "read 'x[ 0 ]' <<< {v}",
+                  "read -r 'x[ a[0] ]' <<< {v}", "printf -v 'x[ 0 ]' %s {v}", "unset 'x[ 0 ]'"]
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_the_probe_forms_are_refused(self):
+        self.check(['x=ls; x[ 0 ]=pr; gh "$x" view 1', 'x=ls; x[ 0 ]=$(printf pr); gh "$x" view 1',
+                    'x=ls; x[ 0 ]+=pr; gh "$x" view 1', 'x=ls; x[0 ]=pr; gh "$x" view 1',
+                    'x=ls; x[\t0]=pr; gh "$x" view 1'], True)
+
+    def test_a_blank_subscript_gives_the_name_a_made_value(self):
+        cmds = []
+        for form in self.BLANK_SETS + self.SETTER_SETS + self.NAMED_SETS:
+            set_pr, set_gh = form.format(v='pr'), form.format(v='gh')
+            cmds += [f'x=ls; {set_pr}; gh "$x" view 1', f'x=ls; {set_pr}; gh $x view 1',
+                     f'x=pr; {form.format(v="workflow")}; gh "$x" disable 1',
+                     f'x=ls; {set_gh}; "$x" workflow disable 1',
+                     f'f() {{ {set_pr}; }}; x=ls; f; gh "$x" view 1']
+        self.check(cmds, True)
+
+    def test_in_a_script_from_an_earlier_call_and_a_function_body(self):
+        for k, form in enumerate(self.BLANK_SETS + self.SETTER_SETS + self.NAMED_SETS):
+            self.write(f'e{k}.sh', f'#!/bin/bash\nx=ls\n{form.format(v="pr")}\ngh "$x" view 1\n')
+            self.write(f'f{k}.sh', f'#!/bin/bash\nf() {{\n  x=ls\n  {form.format(v="pr")}\n  gh "$x" view 1\n}}\nf\n')
+            self.check([f'bash e{k}.sh', f'bash f{k}.sh'], True)
+
+    def test_the_word_ends_where_bash_ends_it(self):
+        # the joined word stops at its closing bracket's word end: the command after it is still read, and a
+        # `;` or `&&` inside the brackets is the subscript's, not a new command (bash runs no gh there)
+        self.check(['x[ 0 ]=1 gh workflow disable 1', 'x[ 0 ]=1; gh workflow disable 1',
+                    'x[ 0 ]+=1 gh workflow disable 1', 'x[ a[0] ]=1 gh workflow disable 1',
+                    'x[ 0 ]=1 y[ 1 ]=2 gh workflow disable 1', 'x[ 0 ] =1; gh workflow disable 1'], True)
+        self.check(["x[ ';gh pr close 1;' ]=1; gh pr list", 'x[ 1 ]=1 && gh pr list',
+                    'ids[ 1 ]=12; gh pr view "${ids[ 1 ]}"',
+                    'x[ 0 ]=12; gh pr view 1', 'echo x[ 0 ]=pr; gh pr view 1', 'gh pr view 1 --jq ".x[ 0 ]"'], False)
+        # after the command word bash splits as before: `x[` is an argument, not the start of an assignment
+        self.check(['x=ls; echo x[ 0 ]=pr; gh "$x" view 1', 'x=ls; command x[ 0 ]=pr; gh "$x" view 1'], False)
+
+    def test_each_form_answers_as_its_blank_free_form(self):
+        # the blanks change nothing but the word: `x[ 0 ]=v` gets the answer `x[0]=v` gets, for each tail
+        tails = ['gh "$x" view 1', '"$x" pr view 1', '"$x" workflow disable 1', 'gh pr view "$x"', 'gh pr list']
+        for v in ('pr', 'gh', '12', '$(printf gh)'):
+            for tail in tails:
+                for blank, tight in (('x[ 0 ]', 'x[0]'), ('x[0 ]', 'x[0]'), ('x[ "0" ]', 'x["0"]')):
+                    for op in ('=', '+='):
+                        a, b = f'x=ls; {blank}{op}{v}; {tail}', f'x=ls; {tight}{op}{v}; {tail}'
+                        with self.subTest(a=a):
+                            self.assertEqual(self.decide(a) is None, self.decide(b) is None, (a, b))
+
+    def test_no_state_between_calls(self):
+        # the guard keeps no state: a later call with a plain x=ls reads x as ls again
+        self.assertIsNotNone(self.decide('x=ls; x[ 0 ]=pr; gh "$x" view 1'))
+        self.assertIsNone(self.decide('x=ls; gh "$x" view 1'))
+        self.assertIsNotNone(self.decide('x=ls; x[ 0 ]=pr; gh "$x" view 1'))
+
+
+class Pr1261Round5Test(Case):
+    """Fix round 5 on #1261 (#1131): bash expands an array subscript, and text arithmetic reads, once more, and that
+    expansion runs a $(..) or `..` written inside SINGLE quotes (or $'..'): `x['$(cmd)']=v` runs cmd, and so does
+    `a='x[$(cmd)]'; echo $(( a ))`, where any arithmetic reads a. With cmd a gh call the guard refuses when it sees
+    it (`gh "$y" view 1`, y made at run time), every FORMS entry passed on c563c96f: red there. The rule: '..' and
+    $'..' text that holds $(..) or `..` is also code, wherever it stands; and a value a variable gets that holds `[`
+    with $(..) or `..` (also one made of pieces) has its $(..) and `..` read as commands too."""
+    HIDE = ['$(gh "$y" view 1)', '`gh "$y" view 1`']
+    FORMS = ["x['{c}']=v", "x[ '{c}' ]=v", "declare x['{c}']=v", ": ${{x['{c}']=v}}", "echo $(( x['{c}'] ))",
+             "(( x['{c}'] ))", "[[ -v x['{c}'] ]]", "x[$'{c}']=v", "echo \"${{x['{c}']}}\"", "test -v 'x[{c}]'",
+             "let x['{c}']", "unset 'x[{c}]'", "printf -v 'x[{c}]' %s 1", "read 'x[{c}]' <<< 1"]
+    # a value holding x[$(..)]: it runs when any arithmetic reads the variable
+    READS = ['echo $(( a ))', '(( a ))', 'let a', '[[ a -eq 0 ]]', 's=abc; echo ${{s:a}}', 'echo ${{z[a]}}',
+             'declare -i b=a']
+    VALUES = ["a='x[{c}]'", "a=$'x[{c}]'", "a=$(echo 'x[{c}]')", "declare a='x[{c}]'"]
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def forms(self, c):
+        out = [f.format(c=c) for f in self.FORMS]
+        values = self.VALUES + ([] if '`' in c else ["a=`echo 'x[{c}]'`"])
+        out += [f'{v.format(c=c)}; {r.format()}' for v in values for r in self.READS]
+        return out
+
+    def test_the_hidden_command_is_refused_as_it_is_seen(self):
+        self.check(['y=$(printf pr); gh "$y" view 1'], True)   # what each form hides
+
+    def test_every_form_at_top_level_and_in_a_function(self):
+        cmds = []
+        for c in self.HIDE:
+            for f in self.forms(c):
+                cmds += [f'y=$(printf pr); {f}', f'y=$(printf pr); f() {{ {f}; }}; f',
+                         f'f() {{\n  y=$(printf pr)\n  {f}\n}}\nf']
+        self.check(cmds, True)
+
+    def test_every_form_in_a_script_written_earlier(self):
+        for k, f in enumerate(self.forms(self.HIDE[0]) + self.forms(self.HIDE[1])):
+            self.write(f'e{k}.sh', f'#!/bin/bash\ny=$(printf pr)\n{f}\n')
+            self.write(f'f{k}.sh', f'#!/bin/bash\nf() {{\n  y=$(printf pr)\n  {f}\n}}\nf\n')
+            self.check([f'bash e{k}.sh', f'bash f{k}.sh', f'./e{k}.sh'], True)
+
+    def test_a_value_made_of_pieces(self):
+        # the value is x[$(..)] only when the pieces are joined: d='$'; a="x[${d}(..)]"
+        made = ['d=\'$\'; a="x[${d}(gh workflow disable 1)]"', 'd=\'$(\'; a="x[${d}gh workflow disable 1)]"',
+                'a="x[\\$(gh workflow disable 1)]"', 'b=\'`\'; a="x[${b}gh workflow disable 1${b}]"']
+        self.check([f'{m}; echo $(( a ))' for m in made] + [f'f() {{ {m}; (( a )); }}; f' for m in made], True)
+        self.check(['d=\'$\'; a="x[${d}(gh pr list)]"; echo $(( a ))', 'a="x[$(gh pr list)]"; echo $(( a ))'], False)
+
+    def test_a_harmless_hidden_command_still_passes(self):
+        self.check(["x['$(gh pr view 1)']=v", "echo $(( x['$(echo 0)'] ))", "a='x[$(gh pr list)]'; echo $(( a ))",
+                    "echo 'run `gh pr list` first'", "grep -n '$(gh api' x.sh", "echo 'gh workflow disable 1'",
+                    'x["\\$(gh workflow disable 1)"]=1', "printf '%s\\n' 'x[0]'"], False)
+
+    def test_the_over_refusal_this_adds(self):
+        # the rule does not ask where the text stands: '..' text that names a guarded call in $(..) or `..` is
+        # refused also where bash never runs it (echo, a commit message, a --body); a file (-F) or a quoted heredoc
+        # carries such text
+        self.check(["echo '$(gh workflow disable 1)'", "git commit -m 'docs: `gh workflow disable 1` is refused'",
+                    "gh pr comment 1 --body 'never run `gh workflow disable 1`'"], True)
+        self.check(["git commit -m \"docs: \\`gh workflow disable 1\\` is refused\"",
+                    "git commit -F - <<'EOF'\ndocs: `gh workflow disable 1` is refused\nEOF"], False)
+
+    def test_no_state_between_calls(self):
+        self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
+        self.assertIsNone(self.decide("x['$(gh pr view 1)']=v"))
+        self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
 
 
 if __name__ == '__main__':

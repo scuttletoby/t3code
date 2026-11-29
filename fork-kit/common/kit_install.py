@@ -182,8 +182,9 @@ class Installer:
         return {os.path.normpath(importlib.util.cache_from_source(rel)): rel for rel in self.BYTECODE}
 
     def write_bytecode(self, folder):
-        """Compile BYTECODE in `folder` (a new copy); [(relative path, its bytes)]. The loader names the code after
-        the file it loads it for, so the folder it was compiled in does not show anywhere."""
+        """Compile BYTECODE in `folder` (a new copy); [(relative path, its bytes)]. The code is named after the
+        temporary `folder`; whatever loads it names it after the file it loads it for (importlib, and
+        agent_guards.fast.hook_code for the hooks), so the folder it was compiled in does not show in a traceback."""
         import py_compile
         out = []
         for pyc, rel in sorted(self.bytecode_files().items()):
