@@ -24,12 +24,12 @@ function heldRole(roles: ThreadRoles, thread: SettledThread): "assistant" | "orc
   if (roles.assistant === thread.id && threadRoleProblem(thread, null) === null) {
     return "assistant";
   }
-  const orchestrator = Object.entries(roles.orchestrators).find(
-    ([, threadId]) => threadId === thread.id,
+  // Every pointer that names the thread counts: a stale one from its old project must not hide the live one.
+  const holdsOrchestrator = Object.entries(roles.orchestrators).some(
+    ([projectId, threadId]) =>
+      threadId === thread.id && threadRoleProblem(thread, projectId) === null,
   );
-  if (orchestrator !== undefined && threadRoleProblem(thread, orchestrator[0]) === null) {
-    return "orchestrator";
-  }
+  if (holdsOrchestrator) return "orchestrator";
   return null;
 }
 

@@ -146,6 +146,22 @@ it.effect("refuses an agent settling its own thread while it is its project's or
   }),
 );
 
+it.effect(
+  "refuses when a stale pointer from the thread's old project comes before the live one",
+  () =>
+    Effect.gen(function* () {
+      // Made A's orchestrator, moved to B, made B's orchestrator: A's old pointer stays listed first.
+      const { result, settled } = yield* settle({
+        orchestrators: { [ELSEWHERE]: OWN, [PROJECT]: OWN },
+      });
+      expect(declaredFailure(result)).toMatchObject({
+        code: "invalid_request",
+        message: refusalMessage("orchestrator"),
+      });
+      expect(settled).toEqual([]);
+    }),
+);
+
 it.effect("settles its own thread when the thread holds no role now", () =>
   Effect.gen(function* () {
     for (const roles of [
