@@ -74,7 +74,26 @@ export const NOTE_LINKS_OFF =
   "Linked environments is off here, so no linked machine was asked; only this machine was checked.";
 export const NOTE_LINKS_MISSING =
   "This server has no link services, so no linked machine was asked; only this machine was checked.";
-export const NOTE_ENFORCE_NOT_BUILT = "placement.mode is enforce, which is not built yet:";
+/** Enforce, for a call it did not place: one that names its machine (this one). */
+export const NOTE_ENFORCE_NAMED =
+  "placement.mode is enforce, but this call names its machine, so it was not placed:";
+
+/**
+ * Enforce's own note for a call it kept on this machine (`placementEnforce.ts`), handed to the
+ * advice that upstream's local path then asks for, on the same call's MCP scope: that advice
+ * says it, in place of ranking the machines again. Taken once.
+ */
+const handedNotes = new WeakMap<McpInvocationContext.McpInvocationScope, string>();
+export const handNote = (scope: McpInvocationContext.McpInvocationScope, note: string) =>
+  Effect.sync(() => {
+    handedNotes.set(scope, note);
+  });
+const takeNote = (scope: McpInvocationContext.McpInvocationScope) =>
+  Effect.sync(() => {
+    const note = handedNotes.get(scope);
+    handedNotes.delete(scope);
+    return note;
+  });
 
 /** `t3_environment_read` there; its answer is decoded by `factsFromAnswer`, not by this schema. */
 const FactsReadTool = Tool.make("t3_environment_read", {
@@ -143,7 +162,7 @@ export const adviceText = (
   slow: ReadonlySet<string> = new Set(),
 ): string | undefined => {
   if (result.kind === "off") return undefined;
-  const mode = result.mode === "enforce" ? `${NOTE_ENFORCE_NOT_BUILT} ` : "";
+  const mode = result.mode === "enforce" ? `${NOTE_ENFORCE_NAMED} ` : "";
   const scope = asked === undefined ? "" : ` ${asked}`;
   if (result.kind === "none") {
     // The engine's reason names machines by id; with verdicts it is rebuilt from them by name.
@@ -257,6 +276,7 @@ export const make = Effect.fnUntraced(function* () {
     environmentId: EnvironmentId,
     key: string | undefined,
     input: AdviceInput,
+    onlyFullAccess: boolean,
   ) {
     const weights = (yield* readPlacementForThisOs(input.settings)).weights;
     const weight = weights[environmentId];
@@ -273,9 +293,12 @@ export const make = Effect.fnUntraced(function* () {
       ...(weight === undefined ? {} : { weight }),
     } as const;
     if (Option.isNone(stored)) {
+      if (onlyFullAccess) return undefined;
       const machine = { ...base, link: null, facts: null, workspace: null };
       return { machine: machine satisfies PlacementMachine, slow: false };
     }
+    // Enforce: only a full-access link counts (the owner's rule), so no other is read.
+    if (onlyFullAccess && stored.value.access !== "full-access") return undefined;
     let slow = false;
     const window = <A, E>(effect: Effect.Effect<A, E>, onTimeout?: () => void) =>
       effect.pipe(
@@ -327,92 +350,123 @@ export const make = Effect.fnUntraced(function* () {
   });
 
   /**
+   * Every machine's verdict and the engine's pick, from this machine's reads and each linked
+   * machine's. Enforce passes `onlyFullAccess` (a link of narrower access is not asked) and the
+   * machines this call already sent the task to and that refused it (`exclude`). Its reads bound
+   * themselves; the caller bounds the whole.
+   */
+  const rank = Effect.fn("PlacementAdvice.rank")(function* (
+    input: AdviceInput,
+    options: { readonly onlyFullAccess?: boolean; readonly exclude?: ReadonlySet<string> } = {},
+  ) {
+    const placement = yield* readPlacementForThisOs(input.settings);
+    const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    const hereId = Option.isSome(scope) ? scope.value.environmentId : "this-machine";
+    const names = new Map<string, string>([[hereId, `this machine (${hereId})`]]);
+    const hereWeight = Option.isSome(scope)
+      ? placement.weights[scope.value.environmentId]
+      : undefined;
+    /** This machine, read beside the linked machines (its read bounds itself, up to ~6 s). */
+    const hereMachine = Effect.gen(function* () {
+      const local = yield* EnvironmentFacts.read;
+      return {
+        environmentId: hereId,
+        here: true,
+        link: null,
+        facts: { ...local, receivedAt: yield* Clock.currentTimeMillis },
+        // The task's own checkout, and the target the lookup resolved here.
+        workspace: { matchingCheckouts: 1, providerPresent: true, modelPresent: true },
+        ...(hereWeight === undefined ? {} : { weight: hereWeight }),
+      } satisfies PlacementMachine;
+    });
+    let asked: string | undefined;
+    let linkedRead: Effect.Effect<
+      ReadonlyArray<{ readonly machine: PlacementMachine; readonly slow: boolean } | undefined>
+    > = Effect.succeed([]);
+    if (Option.isNone(scope)) asked = NOTE_NO_CALLER;
+    else if (Option.isNone(links) || Option.isNone(forwarding)) asked = NOTE_LINKS_MISSING;
+    else if (scope.value.linkedEnvironments === false || !(yield* links.value.enabled)) {
+      asked = NOTE_LINKS_OFF;
+    } else {
+      const linkService = links.value;
+      const forward = forwarding.value;
+      const callScope = scope.value;
+      const [stored, key] = yield* Effect.all(
+        [
+          linkService.names.pipe(
+            Effect.timeoutOption(LOCAL_READ_TIMEOUT),
+            Effect.map(Option.getOrElse(() => [])),
+            Effect.orElseSucceed(() => []),
+          ),
+          repositoryKeyNow(input.projectId),
+        ],
+        { concurrency: 2 },
+      );
+      for (const link of stored)
+        names.set(link.environmentId, `${link.label} (${link.environmentId})`);
+      linkedRead = Effect.forEach(
+        stored.filter((link) => options.exclude?.has(link.environmentId) !== true),
+        (link) =>
+          linkedMachine(
+            linkService,
+            forward,
+            callScope,
+            link.environmentId,
+            key,
+            input,
+            options.onlyFullAccess === true,
+          ),
+        { concurrency: "unbounded" },
+      );
+    }
+    const [here, linkedReads] = yield* Effect.all([hereMachine, linkedRead], {
+      concurrency: 2,
+    });
+    const read = linkedReads.filter((entry) => entry !== undefined);
+    const linked = read.map((entry) => entry.machine);
+    const slow = new Set(
+      read.filter((entry) => entry.slow).map((entry) => entry.machine.environmentId),
+    );
+    const result = choosePlacement({
+      mode: placement.mode,
+      task: {
+        runtimeMode: input.runtimeMode,
+        needs: resolveProjectSettings(input.settings, input.projectId).settings.placementNeeds,
+        never: placement.never,
+        // A placed child runs as an ordinary thread there, so none asks here as a placed one.
+        fromPlacedChild: false,
+      },
+      machines: [here, ...linked],
+      now: yield* Clock.currentTimeMillis,
+    });
+    yield* Effect.logInfo("placement advice").pipe(
+      Effect.annotateLogs({
+        result: result.kind,
+        ...(result.kind === "picked" ? { pick: result.environmentId, order: result.order } : {}),
+        ...(result.kind === "none" ? { reason: result.reason } : {}),
+        ...(result.kind === "off" ? {} : { verdicts: result.verdicts }),
+        ...(asked === undefined ? {} : { asked }),
+        ...(slow.size === 0 ? {} : { slow: [...slow] }),
+      }),
+    );
+    return { result, names, asked, slow } as const;
+  });
+
+  /**
    * The text for the reply, or none while placement is off. Never fails: a failure or a defect
-   * reads as {@link NOTE_FAILED}, a slow read as {@link NOTE_TIMED_OUT}, both logged.
+   * reads as {@link NOTE_FAILED}, a slow read as {@link NOTE_TIMED_OUT}, both logged. Under
+   * enforce, the note enforce handed over for this call comes first (it kept the task here).
    */
   const advise = Effect.fn("PlacementAdvice.advise")(
     function* (input: AdviceInput): Effect.fn.Return<string | undefined> {
       const placement = yield* readPlacementForThisOs(input.settings);
       if (placement.mode === "off") return undefined;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const hereId = Option.isSome(scope) ? scope.value.environmentId : "this-machine";
-      const names = new Map<string, string>([[hereId, `this machine (${hereId})`]]);
-      const hereWeight = Option.isSome(scope)
-        ? placement.weights[scope.value.environmentId]
-        : undefined;
-      /** This machine, read beside the linked machines (its read bounds itself, up to ~6 s). */
-      const hereMachine = Effect.gen(function* () {
-        const local = yield* EnvironmentFacts.read;
-        return {
-          environmentId: hereId,
-          here: true,
-          link: null,
-          facts: { ...local, receivedAt: yield* Clock.currentTimeMillis },
-          // The task's own checkout, and the target the lookup resolved here.
-          workspace: { matchingCheckouts: 1, providerPresent: true, modelPresent: true },
-          ...(hereWeight === undefined ? {} : { weight: hereWeight }),
-        } satisfies PlacementMachine;
-      });
-      let asked: string | undefined;
-      let linkedRead: Effect.Effect<
-        ReadonlyArray<{ readonly machine: PlacementMachine; readonly slow: boolean }>
-      > = Effect.succeed([]);
-      if (Option.isNone(scope)) asked = NOTE_NO_CALLER;
-      else if (Option.isNone(links) || Option.isNone(forwarding)) asked = NOTE_LINKS_MISSING;
-      else if (scope.value.linkedEnvironments === false || !(yield* links.value.enabled)) {
-        asked = NOTE_LINKS_OFF;
-      } else {
-        const linkService = links.value;
-        const forward = forwarding.value;
-        const callScope = scope.value;
-        const [stored, key] = yield* Effect.all(
-          [
-            linkService.names.pipe(
-              Effect.timeoutOption(LOCAL_READ_TIMEOUT),
-              Effect.map(Option.getOrElse(() => [])),
-              Effect.orElseSucceed(() => []),
-            ),
-            repositoryKeyNow(input.projectId),
-          ],
-          { concurrency: 2 },
-        );
-        for (const link of stored)
-          names.set(link.environmentId, `${link.label} (${link.environmentId})`);
-        linkedRead = Effect.forEach(
-          stored,
-          (link) => linkedMachine(linkService, forward, callScope, link.environmentId, key, input),
-          { concurrency: "unbounded" },
-        );
+      if (placement.mode === "enforce" && Option.isSome(scope)) {
+        const handed = yield* takeNote(scope.value);
+        if (handed !== undefined) return handed;
       }
-      const [here, linkedReads] = yield* Effect.all([hereMachine, linkedRead], {
-        concurrency: 2,
-      });
-      const linked = linkedReads.map((read) => read.machine);
-      const slow = new Set(
-        linkedReads.filter((read) => read.slow).map((read) => read.machine.environmentId),
-      );
-      const result = choosePlacement({
-        mode: placement.mode,
-        task: {
-          runtimeMode: input.runtimeMode,
-          needs: resolveProjectSettings(input.settings, input.projectId).settings.placementNeeds,
-          never: placement.never,
-          // Nothing is placed before `enforce` (P7), so no child was placed.
-          fromPlacedChild: false,
-        },
-        machines: [here, ...linked],
-        now: yield* Clock.currentTimeMillis,
-      });
-      yield* Effect.logInfo("placement advice").pipe(
-        Effect.annotateLogs({
-          result: result.kind,
-          ...(result.kind === "picked" ? { pick: result.environmentId, order: result.order } : {}),
-          ...(result.kind === "none" ? { reason: result.reason } : {}),
-          ...(result.kind === "off" ? {} : { verdicts: result.verdicts }),
-          ...(asked === undefined ? {} : { asked }),
-          ...(slow.size === 0 ? {} : { slow: [...slow] }),
-        }),
-      );
+      const { result, names, asked, slow } = yield* rank(input);
       return adviceText(result, names, asked, slow);
     },
     Effect.timeoutOption(ADVICE_TIMEOUT),
@@ -428,5 +482,5 @@ export const make = Effect.fnUntraced(function* () {
     ),
   );
 
-  return { advise };
+  return { advise, rank };
 });
