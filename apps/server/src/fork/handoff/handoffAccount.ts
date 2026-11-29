@@ -1,9 +1,11 @@
 /**
  * Fork: a handoff follows the account order. A spent new-session account moves to the first one
  * in the order with room that lists the model; a spent thread account with such a move hands off
- * now (`due`). Pure: the caller reads the paces, the providers and the blocked instances.
+ * now (`due`). A thread moves off its account once per reset window (`lastMove`). Pure.
  */
 import type { ModelSelection, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 import {
   type AccountState,
@@ -25,7 +27,47 @@ export interface HandoffAccountInput {
   readonly stateOf: (instanceId: ProviderInstanceId) => AccountState;
   /** Instances a handoff cannot run on here (off for the project, or not registered). */
   readonly blocked: ReadonlySet<ProviderInstanceId>;
+  /** The thread's last move off an account (`accountMoveOf`, kept when its handoff was sent), and now. */
+  readonly lastMove?: { readonly move: AccountMove; readonly nowMs: number };
 }
+
+/** A thread's move off its account by the order, kept so it moves once per reset window. */
+export interface AccountMove {
+  /** The account the thread ran on. */
+  readonly from: ProviderInstanceId;
+  /** The account its new session runs on. */
+  readonly to: ProviderInstanceId;
+  /** When the move was planned (ISO). */
+  readonly at: string;
+  /**
+   * When the spent account that caused the move resets (the latest reset among its full
+   * windows); null when none gives one. Until then (at most a week from `at`) the thread does
+   * not move again.
+   */
+  readonly until: string | null;
+}
+
+/** No window is longer than a week: a move with no reset time holds at most that long. */
+const LONGEST_WINDOW_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * The thread moved in the window that is still running: never a week or more after the move,
+ * and before `until`, or with no reset time (or one that does not parse) while the account it
+ * left is not open again. A move time that does not parse counts as ended: at worst one extra
+ * move, never a thread stuck on a spent account.
+ */
+const moveHeld = (input: HandoffAccountInput): boolean => {
+  if (input.lastMove === undefined) return false;
+  const { move, nowMs } = input.lastMove;
+  const atMs = Date.parse(move.at);
+  if (Number.isNaN(atMs) || !(nowMs < atMs + LONGEST_WINDOW_MS)) return false;
+  const untilMs = move.until === null ? Number.NaN : Date.parse(move.until);
+  if (!Number.isNaN(untilMs)) return nowMs < untilMs;
+  return input.stateOf(move.from).kind !== "open";
+};
+
+const heldNote = (move: AccountMove) =>
+  `this thread moved from ${move.from} to ${move.to} at ${move.at} and moves once per reset window (again after ${move.until ?? `${move.from} has room again`})`;
 
 export interface HandoffAccountPlan {
   /** What the new session runs on: `selection`, or the same model on the account it moves to. */
@@ -62,16 +104,27 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
     const target = providerOf(id);
     return target !== undefined && (thread === undefined || !sameAccount(target, thread));
   };
+  const held = moveHeld(input);
   const from = input.selection.instanceId;
   const fromState = input.stateOf(from);
   if (fromState.kind !== "spent") {
     // The new session's account is not spent: it stays. A thread whose own account is spent and
     // whose handoff already names another account with room (the model setting) moves now.
-    const due =
+    const wouldBeDue =
       threadSpent &&
       fromState.kind === "open" &&
       !input.blocked.has(from) &&
       leavesThreadAccount(from);
+    if (wouldBeDue && held) {
+      // The new session keeps the thread's account, so a handoff sent anyway (size, by hand)
+      // does not move it a second time in the window.
+      return {
+        selection: { ...input.selection, instanceId: input.threadInstanceId },
+        due: false,
+        note: `${input.threadInstanceId} is at its limit, but ${heldNote(input.lastMove!.move)}, so it stays on ${input.threadInstanceId} and no handoff is due for it.`,
+      };
+    }
+    const due = wouldBeDue;
     if (!due) return { selection: input.selection, due };
     const spent = input.stateOf(input.threadInstanceId);
     return {
@@ -86,11 +139,17 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
     return { selection: input.selection, due: false, note: `${full}; T3 does not list it now` };
   }
   const skipped: Array<string> = [];
+  let heldBack = false;
   for (const id of orderCandidateIds({
     order: input.order,
     current,
     providers: input.providers,
   })) {
+    // Held: only the thread's own account may take the new session (that is no move).
+    if (held && leavesThreadAccount(id)) {
+      heldBack = true;
+      continue;
+    }
     const state = input.stateOf(id);
     if (state.kind !== "open") {
       skipped.push(describeSkipped({ instanceId: id, state }));
@@ -113,9 +172,63 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
       due: threadSpent && leavesThreadAccount(id),
     };
   }
+  if (heldBack) {
+    return {
+      selection: input.selection,
+      due: false,
+      note: `${full}, but ${heldNote(input.lastMove!.move)}, so it stays on ${from}.`,
+    };
+  }
   return {
     selection: input.selection,
     due: false,
     note: `${full} and no account in the order can take the new session${skipped.length === 0 ? "" : ` (${skipped.join("; ")})`}, so it stays on ${from}.`,
+  };
+}
+
+const isoAt = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+/** The latest reset among a spent account's full windows; null when none gives one. */
+const spentUntil = (state: AccountState): string | null => {
+  if (state.kind !== "spent") return null;
+  const times = state.windows.flatMap((window) => {
+    const ms = window.resetsAt === null ? Number.NaN : Date.parse(window.resetsAt);
+    return Number.isNaN(ms) ? [] : [ms];
+  });
+  return times.length === 0 ? null : isoAt(Math.max(...times));
+};
+
+/**
+ * The move to keep when this plan's handoff is sent: its new session leaves the thread's account.
+ * Null when it stays (or no order applies). `until` is the reset of the spent account that caused
+ * the move: the thread's own, else the one the plan moved off.
+ */
+export function accountMoveOf(
+  input: HandoffAccountInput,
+  plan: HandoffAccountPlan | null,
+  nowMs: number,
+): AccountMove | null {
+  if (plan === null) return null;
+  const now = DateTime.make(nowMs);
+  if (Option.isNone(now)) return null;
+  const to = plan.selection.instanceId;
+  if (to === input.threadInstanceId) return null;
+  const thread = input.providers.find((one) => one.instanceId === input.threadInstanceId);
+  const target = input.providers.find((one) => one.instanceId === to);
+  if (target === undefined || (thread !== undefined && sameAccount(target, thread))) return null;
+  const threadState = input.stateOf(input.threadInstanceId);
+  const cause =
+    threadState.kind === "spent"
+      ? threadState
+      : plan.moved === undefined
+        ? undefined
+        : input.stateOf(plan.moved.from);
+  // Neither the thread's account nor the one moved off is spent: the setting moved it, not the order.
+  if (cause === undefined || cause.kind !== "spent") return null;
+  return {
+    from: input.threadInstanceId,
+    to,
+    at: DateTime.formatIso(now.value),
+    until: spentUntil(cause),
   };
 }
