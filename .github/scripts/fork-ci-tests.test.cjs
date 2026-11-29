@@ -1839,6 +1839,26 @@ test("the git template: plain lines only, and the vitest Test step uses it too",
   assert.ok(workflow.includes(`GIT_TEMPLATE_DIR: \${{ github.workspace }}/${GIT_TEMPLATE}\n`));
 });
 
+test("a checkout without the git template (a sparse one, a copy of the runner) still runs its tests", () => {
+  // runScript's tree has the runner but no template, as the root job's sparse checkout has.
+  const { root, run } = runScript(
+    {
+      "fork-ci/t.test.sh":
+        'echo "template=${GIT_TEMPLATE_DIR-none} count=${GIT_CONFIG_COUNT-none}"\n',
+    },
+    1,
+    [],
+    "fork-ci/t.test.sh",
+    { GIT_TEMPLATE_DIR: undefined, GIT_CONFIG_COUNT: undefined },
+  );
+  try {
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /template=none count=none\n/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // An ok-lines test's end line: its own count of its ok lines (countTests()).
 const END = (n) => `echo "all passed: ${n} ok, 0 skipped"\n`;
 

@@ -397,11 +397,13 @@ const UNITTEST_SHIM = ".github/scripts/fork-ci-unittest.py";
 const NODE_COUNTS = ".github/scripts/fork-ci-node-counts.cjs";
 // Every test's git: no auto maintenance or gc (a detached one took .git/objects/maintenance.lock while a test removed
 // its scratch repo). GIT_TEMPLATE_DIR puts GIT_TEMPLATE's config into each repository a test makes, receive-pack's
-// remotes too; QUIET_GIT, read from it, goes after the caller's GIT_CONFIG_* for any other repository.
+// remotes too; QUIET_GIT, read from it, goes after the caller's GIT_CONFIG_* for any other repository. A checkout
+// without it (the root job's sparse one, a test's copy of this runner) runs its tests without them.
 const GIT_TEMPLATE = ".github/scripts/fork-ci-git-template";
-const QUIET_GIT = gitTemplateConfig(
-  fs.readFileSync(path.join(ROOT, GIT_TEMPLATE, "config"), "utf8"),
-);
+const HAS_GIT_TEMPLATE = fs.existsSync(path.join(ROOT, GIT_TEMPLATE, "config"));
+const QUIET_GIT = HAS_GIT_TEMPLATE
+  ? gitTemplateConfig(fs.readFileSync(path.join(ROOT, GIT_TEMPLATE, "config"), "utf8"))
+  : [];
 
 // [[key, value]] of a git config of plain `[section]` and `key = value` lines (comments and blank lines skipped).
 function gitTemplateConfig(text) {
@@ -422,6 +424,7 @@ function gitTemplateConfig(text) {
 // `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git would
 // refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole environment.
 function quietGit(env) {
+  if (!HAS_GIT_TEMPLATE) return env;
   const have = env.GIT_CONFIG_COUNT ?? "";
   const start = /^\d{1,6}$/.test(have) ? Number(have) : 0;
   const out = {
