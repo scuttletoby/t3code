@@ -60,7 +60,7 @@ const acceptedRetryRefusal = (first: string, pick: string, what: string) =>
 
 /**
  * Binds `pick` (`""`: none) to the child `key` under the store's lock. A call in flight on the same
- * key must name the same pick. A made child (`accepted`) keeps its record; a record no child got is
+ * key must name the same pick, or none once the child is made. A made child (`accepted`) keeps its record; a record no child got is
  * replaced (or dropped for no pick). `accepted` failing to read refuses: it never means "not made".
  */
 const bindStarterPick = Effect.fnUntraced(function* (
@@ -77,11 +77,14 @@ const bindStarterPick = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       const inFlight = store.claims.get(key);
       if (inFlight !== undefined) {
+        // A made child (still being prepared) is a retry's: no pick keeps its first one (or it had
+        // none), as after.
+        if (inFlight.started && pick === "") return undefined;
         if (inFlight.pick !== pick) {
           return yield* failure(
             "invalid_request",
             inFlight.started
-              ? `This sub-agent was just made with ${named(inFlight.pick)} and is still being prepared (its workspace), so this call, with ${named(pick)}, was refused. Retry in a moment with the same clientRequestId (with ${named(inFlight.pick)} or none, which keeps it), or use a new clientRequestId for a new sub-agent.`
+              ? `This sub-agent was just made with ${named(inFlight.pick)} and is still being prepared (its workspace), so this call, with ${named(pick)}, was refused: a running sub-agent's MCP profile does not change. Retry with the same clientRequestId and ${named(inFlight.pick)} or none (which keeps it), or use a new clientRequestId for a new sub-agent.`
               : `Another delegate_task call with the same clientRequestId is starting this sub-agent now with ${named(inFlight.pick)}, so this one, with ${named(pick)}, was refused. Retry with ${named(inFlight.pick)}, or use a new clientRequestId for a new sub-agent.`,
           );
         }
