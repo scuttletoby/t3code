@@ -395,6 +395,49 @@ const THIS_WORKFLOW = ".github/workflows/fork-tests.yml";
 const UNITTEST_SHIM = ".github/scripts/fork-ci-unittest.py";
 // The node --test reporter each node test also reports to, which counts its tests (countTests()).
 const NODE_COUNTS = ".github/scripts/fork-ci-node-counts.cjs";
+// Every test's git: no auto maintenance or gc (a detached one took .git/objects/maintenance.lock while a test removed
+// its scratch repo). GIT_TEMPLATE_DIR puts GIT_TEMPLATE's config into each repository a test makes, receive-pack's
+// remotes too; QUIET_GIT, read from it, goes after the caller's GIT_CONFIG_* for any other repository. A checkout
+// without it (the root job's sparse one, a test's copy of this runner) runs its tests without them.
+const GIT_TEMPLATE = ".github/scripts/fork-ci-git-template";
+const HAS_GIT_TEMPLATE = fs.existsSync(path.join(ROOT, GIT_TEMPLATE, "config"));
+const QUIET_GIT = HAS_GIT_TEMPLATE
+  ? gitTemplateConfig(fs.readFileSync(path.join(ROOT, GIT_TEMPLATE, "config"), "utf8"))
+  : [];
+
+// [[key, value]] of a git config of plain `[section]` and `key = value` lines (comments and blank lines skipped).
+function gitTemplateConfig(text) {
+  const out = [];
+  let section = null;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    const head = /^\[([A-Za-z][\w-]*)\]$/.exec(line);
+    const entry = /^([A-Za-z][\w-]*)\s*=\s*(\S+)$/.exec(line);
+    if (head) section = head[1];
+    else if (entry && section) out.push([`${section}.${entry[1]}`, entry[2]]);
+    else throw new Error(`${GIT_TEMPLATE}/config: not a plain git config line: ${raw}`);
+  }
+  return out;
+}
+
+// `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git would
+// refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole environment.
+function quietGit(env) {
+  if (!HAS_GIT_TEMPLATE) return env;
+  const have = env.GIT_CONFIG_COUNT ?? "";
+  const start = /^\d{1,6}$/.test(have) ? Number(have) : 0;
+  const out = {
+    ...env,
+    GIT_TEMPLATE_DIR: path.join(ROOT, GIT_TEMPLATE),
+    GIT_CONFIG_COUNT: String(start + QUIET_GIT.length),
+  };
+  QUIET_GIT.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${start + i}`] = key;
+    out[`GIT_CONFIG_VALUE_${start + i}`] = value;
+  });
+  return out;
+}
 // The listed tests another workflow or script runs (`run by` it in the list). Any other `run by` names fork-tests.yml:
 // a fork test's own runs (recorded) or upstream's tests in its `test` job. This table, not a test's name, decides where
 // a test may run, so a fork test named like upstream's cannot leave the records either. fork-contracts.test.py pins it.
@@ -838,7 +881,7 @@ function jobCount(env = process.env) {
 // the counts file go on its line). The caller's records folder and counts file never reach the test: a test of this
 // runner must not write into them.
 function command(file, run = null, env = process.env, counts = null) {
-  const childEnv = { ...env };
+  const childEnv = quietGit(env);
   delete childEnv.FORK_CI_TEST_RECORDS;
   delete childEnv.FORK_CI_TEST_COUNTS;
   // A runner run by node --test (its own tests) must not hand that on: node would report to it, not to the reporters.
@@ -864,7 +907,11 @@ function command(file, run = null, env = process.env, counts = null) {
   const argv = [...base, ...shim, file, ...(run.only ? ["-v", run.only] : [])];
   if (run.root) {
     const pass = env.GITHUB_ACTIONS === undefined ? [] : [`GITHUB_ACTIONS=${env.GITHUB_ACTIONS}`];
-    return { argv: ["sudo", "-n", "env", ...run.vars, ...pass, ...count, ...argv], env: childEnv };
+    const git = Object.entries(quietGit({})).map(([k, v]) => `${k}=${v}`);
+    return {
+      argv: ["sudo", "-n", "env", ...run.vars, ...pass, ...git, ...count, ...argv],
+      env: childEnv,
+    };
   }
   for (const word of run.vars) {
     const at = word.indexOf("=");
@@ -1274,6 +1321,10 @@ module.exports = {
   RUN_ELSEWHERE,
   UNITTEST_SHIM,
   NODE_COUNTS,
+  GIT_TEMPLATE,
+  QUIET_GIT,
+  gitTemplateConfig,
+  quietGit,
   ownRuns,
   runKey,
   expectedKeys,
