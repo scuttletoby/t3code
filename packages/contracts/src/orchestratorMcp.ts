@@ -1116,6 +1116,8 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "usage_pacing_hold",
       // Fork: the agent slot gate refused a new delegated agent; the message names the rule.
       "slots_full",
+      // Fork: a worktree child for a linked machine whose parent commit is not on its remote.
+      "parent_not_pushed",
     ]),
     message: Schema.String,
   },
