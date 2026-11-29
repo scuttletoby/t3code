@@ -209,7 +209,10 @@ describe("calm role rows in the sidebar's own order", () => {
     // Drawn top to bottom: the draft, the assistant, the orchestrator, the open thread.
     await expectRoleRowsNumberedAfterDraft(screen);
     await userEvent.keyboard("{Control>}");
-    expect(jumpRows(screen.container)[0]).toEqual({ row: `draft:${OWN_DRAFT}`, hint: "Ctrl+1" });
+    // With no other drafts, the test's own draft is the first jump row.
+    await vi.waitFor(() =>
+      expect(jumpRows(screen.container)[0]).toEqual({ row: `draft:${OWN_DRAFT}`, hint: "Ctrl+1" }),
+    );
     await userEvent.keyboard("{/Control}");
   });
 
