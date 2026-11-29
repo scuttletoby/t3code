@@ -4775,5 +4775,83 @@ class Pr1261Round5Test(Case):
         self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
 
 
+class Issue1208ScriptNameTest(Case):
+    """#1208, first group: a shell handed a script whose name the guard cannot spell out passed every shape here on
+    0eb2ed8fd4 (red there). The name is a glob (`bash o*.sh`, `bash off.s[h]`), holds text the shell makes
+    (`bash $((1)).sh`, `bash "$PWD/off.sh"`), comes from a `for` over a glob, or looks like an assignment (`bash
+    a=b.sh` runs the file a=b.sh). The rule: when the name shows some of itself (a letter, `.sh`), every file in the
+    folder whose name it can be is read as the script, as `bash off.sh` reads off.sh. A name that shows nothing of
+    itself (`bash "$X"`) is read as before: a script the guard cannot name."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\ngh workflow list\n')
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_a_glob_names_the_script(self):
+        self.check(['bash o*.sh', 'bash off.s[h]', 'bash of?.sh', 'sh ./o*', 'bash ./*f.sh', '. o*.sh',
+                    'source off.s[h]', 'bash o*.sh x y', 'cd sub && bash ../o*.sh'], True)
+
+    def test_text_the_shell_makes_in_the_name(self):
+        self.write('1.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['bash $((1)).sh', 'bash "$PWD/off.sh"', 'bash "${PWD}/off.sh"', 'bash "$(pwd)/off.sh"',
+                    'bash "$X/off.sh"', 'bash "o$X.sh"'], True)
+
+    def test_a_path_run_as_a_command(self):
+        self.check(['./o*.sh', './off.s[h] x', '"$PWD/off.sh"', 'for f in ./*.sh; do "$f"; done'], True)
+        os.chmod(os.path.join(self.dir, 'off.sh'), 0o644)   # not executable: running it as a command fails
+        self.check(['./o*.sh'], False)
+
+    def test_a_for_over_a_glob(self):
+        self.check(['for f in *.sh; do bash $f; done', 'for f in o*; do sh "$f"; done',
+                    'for f in ./*.sh; do bash "$f"; done'], True)
+
+    def test_a_name_that_looks_like_an_assignment(self):
+        self.write('a=b.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['bash a=b.sh', 'sh a=b.sh', 'bash -e a=b.sh'], True)
+
+    def test_a_script_in_a_folder_below(self):
+        self.write('sub/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['bash sub/o*.sh', 'bash */off.sh', 'bash "$D/sub/off.sh"'], True)
+
+    def test_harmless_names_still_pass(self):
+        # no file the name can be names a guarded token
+        self.check(['bash ok*.sh', 'bash ok.s[h]', 'bash k*.sh', 'for f in ok*.sh; do bash $f; done',
+                    'bash "$PWD/ok.sh"', 'bash a=c.sh', 'X=1 bash ok.sh', 'bash o*.txt', 'bash "$PWD/no.sh"',
+                    'ls o*.sh', 'cat o*.sh', 'grep -n workflow o*.sh'], False)
+
+    def test_the_over_refusal_this_adds(self):
+        # hidden text is any text: $((2)) may be "off" as far as the guard knows, so a name that can be off.sh is
+        # refused while off.sh is in the folder; write the name out (bash 2.sh)
+        self.check(['bash $((2)).sh', 'bash "$X.sh"', 'bash "${N}f.sh"'], True)
+        self.check(['bash 2.sh'], False)
+
+    def test_a_large_folder_is_looked_at_up_to_its_cap(self):
+        for k in range(30):
+            self.write(f'k{k:02d}.sh', '#!/bin/sh\ntrue\n')
+        with mock.patch.object(self.g, 'NAME_SCAN', 0):   # no entry looked at: nothing to read, as on main
+            self.assertIsNone(self.decide('bash *f.sh'))
+        with mock.patch.object(self.g, 'NAME_READ', 1):   # past NAME_READ files (k00.sh): looked through for tokens
+            self.assertIn('off.sh names', self.decide('bash *.sh'))
+        self.assertIn('the script off.sh holds', self.decide('bash *.sh'))
+
+    def test_shapes_of_the_issue_already_refused_on_main(self):
+        # listed in #1208 too, refused on 0eb2ed8fd4 already (${D:-.} since 5ada0a3bac): kept as they are
+        for k in (1, 2, 3):
+            self.write(f'l{k}.sh', f'bash {f"l{k + 1}" if k < 3 else "off"}.sh\n')
+        self.check(['bash "${D:-.}/off.sh"', 'cd "$X" && bash off.sh', 'bash l1.sh'], True)
+
+    def test_a_name_that_shows_nothing_reads_as_before(self):
+        # `bash "$X"`: any file at all; the guard does not read the whole folder (as on main)
+        self.check(['bash "$X"', 'bash $X', 'for f in $L; do bash "$f"; done'], False)
+
+
 if __name__ == '__main__':
     unittest.main()

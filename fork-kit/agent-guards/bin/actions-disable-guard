@@ -42,7 +42,10 @@ How it reads a command (by parsing, not by pattern):
      Files it is handed are looked at too: a shell script is read in full, a file that looks like code in another
      language (.py/.js/.. name, a `#!` line, the executable bit) may not name a guarded token. An interpreter's
      script is found behind its own words (`deno run x.ts`, `python3 -m x`, `node -r ./x.js`). A wrapper is a
-     wrapper only under its own name or in a system folder: `./sudo` and the `nice` of `bash nice` are files.
+     wrapper only under its own name or in a system folder: `./sudo` and the `nice` of `bash nice` are files, and so
+     is the `a=b.sh` of `bash a=b.sh`. A script name a shell gets that the guard cannot spell out but that shows some
+     of the name (a glob `o*.sh`, `$((1)).sh`, "$PWD/x.sh", a `for f in *.sh` value) is each file of the folder it
+     can be (one folder down for `*/x.sh`; 4000 entries a folder, the first 64 read whole, the rest for tokens).
      Files that carry arguments are read: `curl -K`, `wget -i`, `xargs -a`.
   5. Flow. Token text that goes on (a pipe into anything but a DATA word, a file, $(..), an exported variable, a
      file that names a token and gets another name with cp/mv/ln/install, dd of=, sed w or awk print >) in a
@@ -127,6 +130,8 @@ Known over-refusals (harmless, but not provable from the text; the message says 
   - a GraphQL query from a variable or command output, also a read (`-f query="$(cat q.graphql)"`): use
     `-F query=@q.graphql`; a $variable inside "quotes" in the query (an id) is fine
   - a gh word that is no gh command (an alias) while the gh config is half-written or uses YAML outside the subset
+  - a shell's script name with text the guard cannot know (`bash $((2)).sh`, `bash "$X.sh"`) while a file that
+    name can be (any *.sh here) holds a refused call: write the name out (#1208)
   - a rules write to a ruleset that never had required checks (a tag ruleset), or a protection body written by the
     same command: the owner marker, or write the body file in a command before
 
@@ -910,7 +915,10 @@ def var_texts(name, env, stack=()):
     for from_for, value in vals[name]:
         texts = ['']
         if from_for and any(not q and (k != 'L' or re.search(r'[{}*?\[]', t)) for k, t, q in value):
-            texts = [HID]   # for x in $LIST *.sh {a,b}: the shell makes the values, they are not in the text
+            # for x in $LIST *.sh {a,b}: the shell makes the values, they are not in the text. A word of literal
+            # text keeps what it shows (*.sh: hidden text, then .sh), so a script it names can be looked for (#1208).
+            texts = [''.join(t if q else GLOB.sub(HID, BRACE.sub(HID, t)) for _, t, q in value)] \
+                if all(k == 'L' for k, _, _ in value) else [HID]
             value = ()
         for kind, text, _ in value:
             opts = [text] if kind == 'L' else var_texts(text, env, stack + (name,)) if kind == 'V' else \
@@ -1106,8 +1114,8 @@ def head_of(toks):
         base = os.path.basename(t)
         if prev_flag:
             prev_flag = False
-        elif is_assign(t) or t in ('export', 'local', 'declare'):
-            pass
+        elif (is_assign(t) or t in ('export', 'local', 'declare')) and not script_next:
+            pass   # after a shell it is the script: `bash a=b.sh` runs the file a=b.sh (#1208)
         elif t == 'function':   # function NAME { ..
             i += 1
         # A wrapper only under its own name or in a system folder (`./sudo` is a file of the project), and not as
@@ -3783,6 +3791,99 @@ def cmd_files(tok, ctx, via_shell):
     return out
 
 
+NAME_READ, NAME_SCAN = 64, 4000   # files read whole as the script a hidden name can be; folder entries looked at
+
+
+def name_pattern(tok):
+    """(folder, regular expression) for the files a script word with hidden parts can name: the folder is the
+    visible text up to its last `/` before the first hidden part, the expression matches a path below it (hidden
+    text is any text, also `/`; hidden text just before a `/` may also be nothing, as $PWD in "$PWD/x.sh" is the
+    folder itself). None when the word's last part shows nothing of the file's name (`"$X"`, `"$D/$F"`, `$X.`)."""
+    if not hidden(tok):
+        return None
+    name = tok.rpartition('/')[2]
+    if not re.sub('[' + HID + WILD + r'.]', '', name):
+        return None
+    first = min(i for i in (tok.find(HID), tok.find(WILD)) if i >= 0)
+    folder = tok[:tok.rfind('/', 0, first) + 1]
+    out, rest, i = [], tok[len(folder):], 0
+    while i < len(rest):
+        c = rest[i]
+        if c in (HID, WILD):
+            while i + 1 < len(rest) and rest[i + 1] in (HID, WILD):
+                i += 1
+            if i + 1 < len(rest) and rest[i + 1] == '/':
+                out.append('(?:.*/)?')
+                i += 1
+            else:
+                out.append('.*')
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return folder, re.compile(''.join(out), re.S), '/' in rest
+
+
+def name_files(tok, ctx, exe=False):
+    """[(file, folder, shown)]: the files a script word with hidden parts can name (a glob, $((..)), "$PWD/x.sh", a
+    `for` over a glob), looked for in each folder the command may run in, and one folder below when the name has a
+    `/` after its hidden part (`*/x.sh`, "$D/sub/x.sh"); at most NAME_SCAN entries a folder. exe: only executable
+    ones (a path run as a command). Hidden text that stands for a folder elsewhere is not followed."""
+    pat = name_pattern(tok)
+    if pat is None:
+        return []
+    folder, rx, deep = pat
+    out, seen = [], set()
+    for d in folders(ctx):
+        base, scanned = resolve_path(folder or '.', d), 0
+        level = [('', base)]
+        for depth in (0, 1) if deep else (0,):
+            below = []
+            for rel, at in level:
+                if scanned >= NAME_SCAN:
+                    break
+                try:
+                    with os.scandir(at) as it:
+                        entries = sorted(itertools.islice(it, NAME_SCAN - scanned), key=lambda e: e.name)
+                except OSError:
+                    continue
+                scanned += len(entries)
+                for e in entries:
+                    r = rel + e.name
+                    try:
+                        if e.is_dir():
+                            below.append((r + '/', e.path))
+                            continue
+                        if not e.is_file() or not rx.fullmatch(r) or (exe and not os.access(e.path, os.X_OK)):
+                            continue
+                    except OSError:
+                        continue
+                    real = os.path.realpath(e.path)
+                    if real not in seen:
+                        seen.add(real)
+                        out.append((e.path, d, folder + r))
+            level = below if depth == 0 else []
+    return out
+
+
+def hidden_name_reason(tok, ctx, exe=False):
+    """Why a shell (or exe: a path run as a command) refuses a script word whose name it cannot spell out, when a
+    file it can name holds what this guard refuses; None, and the flow notes a script the guard cannot name, when
+    none does. The first NAME_READ such files are read as shell scripts, the rest are looked through for tokens."""
+    files = name_files(tok, ctx, exe)
+    for k, (p, d, shown) in enumerate(files):
+        if k < NAME_READ:
+            # run as a command, a text file without a `#!` line is run by the shell itself
+            r = file_reason(p, dict(ctx, cwd=d), force_shell=not exe or facts(p, ctx).get('bang') is None)
+        else:
+            t = file_token(p)
+            r = t and reason(f'{redact(os.path.basename(p))} names {t}')
+        if r:
+            what = r[len(PREFIX):] if r.startswith(PREFIX) else r
+            return PREFIX + (f'the name of the script it runs is a glob or text the shell makes, and it can be '
+                             f'{redact(shown)}: {what}')
+    return None
+
+
 def flag_values(toks, h):
     """The words head() took as the value of a wrapper's flag (`sudo -u NAME`). Which flags take a value depends
     on the wrapper, so such a word may be the command word itself (`env -i bash x.sh`, `bash -e x.sh`)."""
@@ -4214,6 +4315,9 @@ def segment_reason(toks, ctx, loose):
             r = file_reason(p, dict(ctx, cwd=d), force_shell=True)
             if r:
                 return r
+        r = hidden(toks[h]) and hidden_name_reason(toks[h], ctx)   # bash o*.sh, bash "$PWD/x.sh" (#1208)
+        if r:
+            return r
         if not files and not SHELL_TEXT.search(toks[h]):
             flow['unknown'] = 'a script that is not there to read (written later, or named by a variable)'
         return None
@@ -4241,7 +4345,8 @@ def segment_reason(toks, ctx, loose):
         return git_gate(args, ctx, own, fed)
     # Every other command word: a script file the guard can read, a function, or a word it does not know.
     if hidden(toks[h]):
-        return launcher_gate(toks, h, ctx, own, fed, loose)
+        r = '/' in toks[h] and hidden_name_reason(toks[h], ctx, exe=True)   # ./o*.sh, "$PWD/x.sh" (#1208)
+        return r or launcher_gate(toks, h, ctx, own, fed, loose)
     if toks[h] in ctx.get('funcs', ()) or expansions:
         if own or fed:   # its body is in the text and was read; the words it gets may go anywhere
             flow['free'] = own or fed
