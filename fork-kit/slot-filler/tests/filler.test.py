@@ -467,6 +467,124 @@ class Usage(Base):
         self.assertEqual(self.started_ids(), ['w1'])
 
 
+class PerAccountCap(Base):
+    """usage.maxUsedPercentByAccount {meterName: percent} sets a lower (or higher) cap for that meter; a meter not in
+    it, or no map, uses maxUsedPercent."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.meter('claudeAgent', 70)
+
+    def test_a_reached_account_cap_holds_the_account_and_the_item_stays_queued(self):
+        self.cfg['usage']['maxUsedPercentByAccount'] = {'claudeAgent': 70}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual((self.w.api.starts, self.started_ids()), ([], []))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        line = [l for l in self.log_lines() if 'waiting w1' in l][0]
+        self.assertIn('claudeAgent is full (5h 70%)', line)
+
+    def test_an_account_under_its_cap_starts(self):
+        self.cfg['usage']['maxUsedPercentByAccount'] = {'claudeAgent': 80}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_meter_not_in_the_map_or_no_map_uses_max_used_percent(self):
+        for caps in ({'claude-north': 50}, None):
+            with self.subTest(caps=caps):
+                if caps is None:
+                    self.cfg['usage'].pop('maxUsedPercentByAccount', None)
+                else:
+                    self.cfg['usage']['maxUsedPercentByAccount'] = caps
+                self.item('w-' + str(bool(caps)))
+                self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-False', 'w-True'])
+
+    def test_the_map_is_read_from_the_guard_config(self):
+        guard = self.write('guard.json', json.dumps({'maxUsedPercent': 95, 'maxAgeMinutes': 90,
+                                                     'cacheDir': self.caches,
+                                                     'maxUsedPercentByAccount': {'claudeAgent': 70}}))
+        self.cfg['usage'] = {'guardConfig': guard}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+
+
+class EffortOptionIds(Base):
+    """Providers name the effort option differently (antigravity: thought_level): defaults.effortOptionIds maps the
+    account the item starts as to its option id; any other account, or no map, sends effort."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+
+    def option_ids(self):
+        return [o['id'] for b in self.w.api.starts for o in b['task']['target']['options']]
+
+    def test_an_antigravity_item_sends_thought_level(self):
+        self.cfg['defaults']['effortOptionIds'] = {'antigravity': 'thought_level'}
+        self.item('n1', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts[0]['task']['target']['options'], [{'id': 'thought_level', 'value': 'high'}])
+
+    def test_a_claude_item_sends_effort_with_the_map(self):
+        self.cfg['defaults']['effortOptionIds'] = {'antigravity': 'thought_level'}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.option_ids(), ['effort'])
+
+    def test_no_map_sends_effort(self):
+        self.item('n1', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.option_ids(), ['effort'])
+
+
+class HoldFiles(Base):
+    """<stateDir>/holds/<account>.json {"until", "why"} holds that account on every machine until then, also an
+    account no meter covers; an unreadable hold file holds too (fail closed)."""
+
+    def hold(self, account, text):
+        os.makedirs(os.path.join(self.state, 'holds'), exist_ok=True)
+        with open(os.path.join(self.state, 'holds', account + '.json'), 'w') as f:
+            f.write(text)
+
+    def neon(self):
+        self.item('n1', account='antigravity', model='gemini-4-neon')
+
+    def test_a_future_hold_refuses_and_the_item_stays_queued(self):
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z', 'why': 'quota reached'}))
+        self.neon()
+        self.run_filler()
+        self.assertEqual((self.w.api.starts, self.started_ids()), ([], []))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'n1.json')))
+        line = [l for l in self.log_lines() if 'waiting n1' in l][0]
+        self.assertIn('antigravity out of usage until 2026-11-21T13:00:00Z (hold file)', line)
+
+    def test_a_hold_also_stops_a_metered_account(self):
+        self.hold('claudeAgent', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+
+    def test_a_past_hold_does_not_refuse(self):
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T11:00:00Z', 'why': 'quota reached'}))
+        self.neon()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['n1'])
+
+    def test_an_unreadable_hold_refuses(self):
+        for text in ('{not json', json.dumps({'why': 'no until'}), json.dumps({'until': '2026-11-21T13:00:00'})):
+            with self.subTest(text=text):
+                self.hold('antigravity', text)
+                self.neon()
+                self.run_filler()
+                self.assertEqual((self.w.api.starts, self.started_ids()), ([], []))
+                self.assertTrue(os.path.exists(os.path.join(self.q, 'n1.json')))
+                self.assertTrue(any('antigravity hold file' in l and 'unreadable' in l for l in self.log_lines()))
+
+
 class AccountFallback(Base):
     """An item (or the defaults) may name an ordered list of accounts: the first with usage left on that machine is
     used, by the same rules as the usage guard."""
