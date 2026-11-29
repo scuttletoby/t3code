@@ -3,7 +3,8 @@
 Fills free agent slots from a queue folder, by code: a timer runs `slot-filler` every minute, it counts the live
 children of one parent (orchestrator) thread per machine from T3 itself, and starts the highest-priority ready
 items until every machine is full. Slots that no queue item fits take standing work from a backlog folder, and
-slots that stay idle with nothing ready for them make the filler tell the parent. Part of fork issue #870 ("orchestrator logic as software, not prose").
+slots that stay idle with nothing ready for them make the filler tell the parent. A PR that items wait on and whose CI
+check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 One file, Python 3 standard library only: `bin/slot-filler`. Tests: `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
@@ -63,7 +64,8 @@ without printing it).
 - `id` equals the file name; letters, digits, `.`, `_`, `-`. `kind`: `writer`, `lens` or `other`.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
   `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head.
+  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
+  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
 - `machines`: allowed machines, in order of preference (default: every machine in the config, in config order).
   `account`, `model`, `effort` default from the config's `defaults`.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
@@ -81,6 +83,57 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and "Read `<lensRules>` fully and follow
 it") and queues one `lens` item pinned to that head, with role `review`. A new head is a new round; at most
 `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+
+## Red PRs
+
+A red PR never waits silently. When a queue item with `readyWhen` `pr-green` (or a lens-watch file) waits for PR
+`n`, the newest run of `ciCheck` on n's current head **failed** (its conclusion is one of `fixRed.conclusions`,
+default `["failure"]`; pending, a rerun or no run yet is not red), and nobody works on `n`, the filler queues one
+writer item `fix-red-<n>-<head7>` and logs it ("queued fix-red-41-abc1234: PR #41 fork-ci-result failure on
+abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a `fixRed` block or with
+`"enabled": false`.
+
+- **Nobody works on it:** no queued item names the PR (as catch-up-rebase reads it: a `pr` field, an id like
+  `w-fix-<n>`, `#<n>` in the title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief), leaving out lens items and
+  items that only wait for the PR to go green or be merged; no started record like that whose task T3 lists as
+  live (after a handover, under its old parent); no live child of the parent whose title has `#<n>`, `PR <n>` or
+  `pull/<n>` (one the orchestrator started itself). Otherwise it is logged once ("not queueing a fix-red writer for PR #41: queued
+  w-fix-41 works on it").
+- **The item:** kind `writer`, `pr: n`, `readyWhen` `{"type": "pr-red", "pr": n, "head": <head>}`, `fixRed`
+  `{pr, head, for}` (the waiting items). Its brief, `<queueDir>/briefs/fix-red-<n>-<head7>.md`, is the
+  `fixRed.brief` template with `{pr}`, `{head}`, `{head7}`, `{repo}`, `{check}`, `{conclusion}`, `{waiting}`
+  (the waiting items) and `{runs}` (earlier fix-red runs of the PR) filled in; other braces stay as they are.
+  Machines: those the waiting items name, in their order (none when one of them names none: every machine). When
+  every waiting item names machines but none of them is in the config, nothing is queued and that is logged once.
+  Priority: `fixRed.priority` (default 0), raised to one above the highest of the waiting items, every queued
+  lens item and every lens-watch file. `account`, `model`, `effort`, `role`, `isolation` come from `fixRed`.
+- **One per head:** a head whose fix-red started already never gets another. A new head gets a new one, until
+  `fixRed.maxRuns` (2) fix-red items of the PR have started; then the PR is not queued again.
+- **Listed in status:** a PR still red after its fix-red ran on this head, or after `maxRuns` red heads, is noted
+  once in the log and kept in `stateDir/fix-red.json`; `slot-filler status` prints it ("fix-red: PR #41 red on
+  abc1234: 2 fix-red runs on red heads already (...); not queued again: look at it by hand").
+- **Ours, no longer red:** a queued fix-red item (not yet started) whose PR head went green, moved on, or whose PR
+  closed or merged is moved to `fixRed.cancelledDir` (default `cancelled/` next to the queue folder, as
+  catch-up-rebase) and logged. The moved file gets `"cancelled": {"by": "slot-filler", "why", "at"}`: that mark
+  is what tells the filler's own cancels from a drop by hand. One being started (an `inflight/` marker) is left
+  alone, and nothing is cancelled while GitHub cannot be read. A rerun that is still running only makes it wait.
+- **Dropping one by hand:** move `<queueDir>/fix-red-<n>-<head7>.json` to the cancelled folder, or delete it.
+  Either way that head of the PR gets no fix-red writer again; a new head gets one as usual. Any
+  `cancelled/fix-red-<n>-<head7>.json` without the filler's `cancelled.by` mark counts as a drop. A deleted queue
+  file (one the filler queued, with no started record, cancelled file or start in flight) is written to the
+  cancelled folder as `{"id", "fixRed", "droppedByHand"}` on the next run and logged. A drop is noted once and
+  listed in `slot-filler status` ("fix-red: PR #41 red on abc1234: fix-red-41-abc1234 was dropped by hand (...)").
+  To undo a drop, delete that cancelled file.
+
+```json
+"fixRed": {
+  "brief": "/abs/path/fix-red-brief.md",
+  "maxRuns": 2,
+  "priority": 6,
+  "account": "claudeAgent",
+  "effort": "high"
+}
+```
 
 ## Backlog
 
@@ -300,6 +353,32 @@ checkout:
   next comes 15 minutes later). Each alarm has its own request id (`idle-alarm:<time>`), so T3 sends it once.
   `idle.json` is written only when it changes (the count stops at `passes`), so long idle runs write nothing.
 - **Recovery starts even if caps are now full:** the route's own slot gate still refuses it.
+- **Fix-red, runs again:** the item's id is one per PR head, and the run count is read from `started/`
+  (`fix-red-<n>-*`), so a run with nothing new writes nothing; `fix-red.json` is written only when its list
+  changes. A rerun of the check makes the queued item wait (not cancelled); a rerun that turns the head green
+  cancels it; a rerun that fails again on a head whose item was cancelled queues it again (none has run there).
+- **Fix-red, stops half-way:** the brief is written first, then the item (atomically). A stop between the two
+  leaves a brief and no item: the next run writes both again. A stop after the item finds it queued and does not
+  write it again. A stop between a cancel and the next head's item: the next run queues it. A start stops
+  half-way like any queue item (above).
+- **Fix-red, old or missing files:** no `fixRed` block (an old config): off. A missing template is logged once
+  and nothing is queued. Broken queue files are skipped (they are refused and logged as before). An old started
+  record without `kind` that names the PR and is live counts as working on it. A missing or broken
+  `fix-red.json` is an empty list. Deleting `started/fix-red-<n>-*` records resets the run count. A
+  `cancelled/fix-red-*` file from before the `cancelled.by` mark has no mark, so it counts as a drop for its head:
+  that head was green, moved on or closed when it was cancelled, so this only holds back a rerun that fails again
+  on that same head, or a reopened PR with that head; it is logged and listed in status, and deleting the file
+  lets it be queued. An old `fix-red.json` without `queued` knows no queued items yet: the next run reads them
+  from the queue folder, so a deletion is seen from then on.
+- **Fix-red, drops and stops half-way:** a cancel writes the marked copy to the cancelled folder first (atomically)
+  and then removes the queue file, so there is never an unmarked copy of ours. A stop between the two leaves both:
+  the next run finds the queue file and cancels it again (or keeps it, if the head is red again), and the marked
+  copy is not a drop. `fix-red.json` lists our queued items (`queued`: id to head); it is written after the item,
+  and each run also adds the fix-red items it finds in the queue folder, so a stop before the state is written
+  never makes a queued item look deleted. A start removes the queue file only after its started record is
+  written, so a started item never looks deleted either.
+- **Fix-red, two items waiting on one PR** (two lens items, a lens-watch file and a writer, ...): one fix-red item
+  for the PR head, on the machines of all of them, named in its brief.
 
 ## Install
 
