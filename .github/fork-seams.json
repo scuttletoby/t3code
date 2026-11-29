@@ -30,24 +30,46 @@
       ]
     },
     "apps/server/src/issue/IssueService.ts": {
-      "why": "A project's .t3code/issues.json names the repositories its Issues page lists and its issue tools may write to, replacing the ones guessed from git remotes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830). One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess.",
-      "added": [],
+      "why": "A project's .t3code/issues.json narrows the repositories guessed from git remotes to the ones it names, for its Issues page and its issue tools' writes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830); a name git does not guess is ignored, so the file never adds a repository. One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess. Announced: three lines that name the broken file as the reason a project serves no issue on its git host, instead of upstream's \"no project is on the host\" (review of #1112).",
+      "added": [
+        "import * as ForkIssueRepos from \"../fork/issueRepos.ts\"; // Fork (.t3code/issues.json)",
+        "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)"
+      ],
       "announced": {
-        "since": "2026-11-27",
+        "since": "2026-11-28",
         "added": [
-          "import * as ForkIssueRepos from \"../fork/issueRepos.ts\"; // Fork (.t3code/issues.json)",
-          "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)"
+          "const broken = served ? null : ForkIssueRepos.unreadableFileFailure(ref.projectId, host); // Fork (issues.json)",
+          "if (broken !== null) return Effect.fail(broken); // Fork (issues.json): the real reason",
+          "yield* ForkIssueRepos.failWhenFileHidHost(link.host, projects); // Fork (issues.json): the real reason"
         ]
       }
     },
     "packages/source-control-github/src/server/gitHubIssueJson.ts": {
       "why": "Waiting on you applies the owner-question re-ask rule (fork file packages/contracts/src/forkOwnerQuestions.ts): a person's label after the last decision asks again, a bot's does not. Upstream's issue read already asks GitHub for each actor's __typename but drops it, so the page cannot tell a bot's label from a person's. The fork's line marks a bot actor with isBot, as upstream's pull request read does (gitHubPullRequestJson.ts toActor). Drop this seam when upstream's issue actors carry isBot.",
+      "added": [
+        "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
+        "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+      ]
+    },
+    "packages/contracts/src/issue.ts": {
+      "why": "Waiting on you counts an owner decision only from the repository's owner, a member or a collaborator, as the owner-questions action does (fork file packages/contracts/src/forkOwnerQuestions.ts). An issue comment carries GitHub's author association in one optional field, read by the fork's own query (fork file packages/source-control-github/src/server/forkIssueCommentAuthors.ts); a tracker that does not say leaves it out. Drop this seam when upstream's comments carry an author association.",
       "added": [],
       "announced": {
         "since": "2026-11-28",
         "added": [
-          "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
-          "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+          "authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions"
+        ]
+      }
+    },
+    "packages/source-control-github/src/server/GitHubIssueTracker.ts": {
+      "why": "An issue's decision comments get GitHub's author association (owner questions' author check): getIssue hands its comments to the fork file forkIssueCommentAuthors.ts, which reads GitHub's REST comment list once more only for an issue with a comment the rule reads as a decision, and gives a failed read's decisions null (decides nothing). Upstream's issue query asks for no association; asking GraphQL for it would add its enum to the shared generated schema file, which stays upstream's. Drop this seam when upstream's issue read carries an author association.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as ForkIssueCommentAuthors from \"./forkIssueCommentAuthors.ts\"; // Fork: owner questions",
+          "const forkCommentAuthors = yield* ForkIssueCommentAuthors.make; // Fork: owner questions",
+          "comments: yield* forkCommentAuthors(input, detail.comments), // Fork: owner questions"
         ]
       }
     },
@@ -186,7 +208,7 @@
       ]
     },
     "apps/server/src/peer/RemoteDelegation.ts": {
-      "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. MCP profiles PR 6 (#875): the carry also gets the call's input, so a delegate_task to another machine that names a narrower `mcpProfile` carries that profile (checked within the parent's) instead of the parent's.",
+      "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. MCP profiles PR 6 (#875): the carry also gets the call's input, so a delegate_task to another machine that names a narrower `mcpProfile` carries that profile (checked within the parent's) instead of the parent's. Placement P7 (#883): the launch there takes the worktree at the parent's pushed commit that fork/placedWorktree.ts pinned for this call (a mark no agent input can carry), and nothing otherwise.",
       "added": [
         "// Fork: from the launch on, the task is recorded and followed even if this call is",
         "// interrupted (the parent's turn moved on), else the thread there runs with nothing here",
@@ -205,7 +227,27 @@
         "const carryMcpProfile = yield* RemoteMcpProfile.makeCarry(links); // Fork: MCP profile carry",
         "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId, input); // Fork: before the launch",
         "...carried, // Fork: the parent's MCP profile"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
+          "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
+        ]
+      }
+    },
+    "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
+      "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
+          "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
+          "// reads the press, and Chrome then ends the drag under the held button.",
+          "await focusAt(editor, end);"
+        ]
+      }
     },
     "apps/web/src/components/ChatView.browser.test.tsx": {
       "why": "#474: upstream's test \"an interrupted image-only first send of a new thread says it may not have been sent\" presses Enter once the pasted image's tile shows. The tile shows while the image still compresses, and the composer refuses a send then (\"Still compressing a pasted image\"), so on a loaded runner the launch never came and the test went red. The fork line waits until the tile's preview button is enabled, which is when the image is ready. Drop this seam when upstream's test waits for the ready image itself.",
@@ -337,7 +379,7 @@
       ]
     },
     "apps/server/src/mcp/toolkits/project/handlers.ts": {
-      "why": "t3_thread_launch from a thread whose MCP profile is narrower than \"all\" is refused when the new thread would get more than the launcher's profile (fork/launchMcpProfile.ts, #681); a launch that starts a run takes a slot from the agent slot gate, or is refused slots_full (fork/agentSlotRoutes.ts, #706); a delegated task a linked machine sends first passes this machine's usage pacing gate, and the launch runs with the model selection it gives back, its effort lowered by usagePacingLowerEffort (fork/linkedLaunchPacing.ts, #1081). An agent's t3_thread_launch (from a calling thread) is checked against the model policy once its model is known, before the slot gate: refused in enforce when the launch names no model, a model in no row, or an effort off its row (fork/modelPolicyCheck.ts, #731).",
+      "why": "t3_thread_launch from a thread whose MCP profile is narrower than \"all\" is refused when the new thread would get more than the launcher's profile (fork/launchMcpProfile.ts, #681); a launch that starts a run takes a slot from the agent slot gate, or is refused slots_full (fork/agentSlotRoutes.ts, #706); a delegated task a linked machine sends first passes this machine's usage pacing gate, and the launch runs with the model selection it gives back, its effort lowered by usagePacingLowerEffort (fork/linkedLaunchPacing.ts, #1081). An agent's t3_thread_launch (from a calling thread) is checked against the model policy once its model is known, before the slot gate: refused in enforce when the launch names no model, a model in no row, or an effort off its row (fork/modelPolicyCheck.ts, #731). Placement P7 (#883): a delegated task a linked machine sends with a worktree at a full commit id this checkout does not have fetches that commit from this checkout's own remote first (fork/placedWorktree.ts), so upstream's base check finds it; a failed fetch leaves that check to refuse it.",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkLaunchMcpProfile(caller, { threadId, projectId }); // Fork: MCP profile launch",
@@ -345,7 +387,14 @@
         "...(yield* launchGate(caller, threadId, modelSelection, replaying, input, attachments)), // Fork: agent slots, linked pacing",
         "import * as ModelPolicyCheck from \"../../../fork/modelPolicyCheck.ts\"; // Fork: model policy",
         "yield* ModelPolicyCheck.checkLaunch(caller, modelSelection, input, replaying); // Fork: model policy"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "import * as PlacedWorktree from \"../../../fork/placedWorktree.ts\"; // Fork: placement P7",
+          "yield* PlacedWorktree.fetchPinnedBase({ projectId, strategy, input, replaying }); // Fork: placement P7"
+        ]
+      }
     },
     "apps/server/src/scheduledTasks/ScheduledTaskService.ts": {
       "why": "A scheduled run (on its schedule, run now, webhook) takes a slot from the agent slot gate delegate_task uses; refused, a run on its schedule stays due and is tried again at the next poll, run now fails, a webhook delivery waits for a slot (a direct one is stored for the stored-delivery worker on its first refusal, so a restart keeps it; one whose task is saved while it waits is not started on its old copy, and the stored-delivery worker keeps its row and runs it again on the task as saved, #719); a run that fails before its dispatch ends frees its slot (fork/agentSlotRoutes.ts, #706). A save records the MCP profile of the thread that made it, and refuses a narrower thread's change that would let the task's runs get more than its own profile; a run that starts a new thread is refused when that thread would get more than the recorded profile (fork/scheduledTaskMcpProfile.ts, #699). The stored-delivery worker names its own delivery to keepStored, and a delivery it removes before its run (payload not prepared, prompt too long) leaves its place in line at once rather than at the sweep (fork/agentSlotRoutes.ts, #941). A run refused by the model policy backstop records the refusal's text, not the launch error that wraps it (fork/modelPolicyBackstop.ts, #876 M4).",
@@ -544,14 +593,10 @@
     },
     "apps/web/src/components/chat/RightPanelSurfaceContent.tsx": {
       "why": "A chat file link naming another environment (/t3-environment/<id>/<path>, #1046) opens in the files viewer: a file surface with such a path renders the fork's panel (components/chat/forkEnvironmentFilePanel.tsx), which reads the file through that environment's own connection and file-read scope, instead of upstream's FilePreviewPanel, which reads through the thread's environment. One import and one line before upstream's file branch, so no upstream line changes (owner decision #1072).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import { ForkEnvironmentFilePanel, isForkEnvironmentFile } from \"./forkEnvironmentFilePanel\"; // Fork",
-          "if (isForkEnvironmentFile(surface)) return <ForkEnvironmentFilePanel surface={surface} />; // Fork"
-        ]
-      }
+      "added": [
+        "import { ForkEnvironmentFilePanel, isForkEnvironmentFile } from \"./forkEnvironmentFilePanel\"; // Fork",
+        "if (isForkEnvironmentFile(surface)) return <ForkEnvironmentFilePanel surface={surface} />; // Fork"
+      ]
     },
     "packages/provider-acp/src/server/adapter.ts": {
       "why": "Fix for #846 (an upstream bug, not reported upstream). At a turn's end the ACP adapter caches the provider thread as active; usage and session info an agent (Kiro, Kimi) sends after the prompt settles re-send that snapshot session-scoped, which the server writes unguarded, so a race with the run's final write can leave an ended thread active. The cached snapshot is settled (idle) like the server's final write; a broken thread keeps upstream's error. One override line after upstream's status line, so no upstream line changes.",
@@ -577,7 +622,7 @@
       ]
     },
     "packages/contracts/src/orchestratorMcp.ts": {
-      "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here. MCP profiles PR 6 (#875, owner decision #102): delegate_task takes the fork's own input fields with one spread of forkOrchestratorMcp.ts's ForkDelegateTaskInputFields (first `mcpProfile`, a narrower profile for the sub-agent), so later fork fields on this input need no new line here.",
+      "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here. MCP profiles PR 6 (#875, owner decision #102): delegate_task takes the fork's own input fields with one spread of forkOrchestratorMcp.ts's ForkDelegateTaskInputFields (first `mcpProfile`, a narrower profile for the sub-agent), so later fork fields on this input need no new line here. Placement P7 (#883): the refusal code of a worktree child for a linked machine whose parent commit is not on its remote.",
       "added": [
         "// Fork: set only on the delegate_task call the usage pacing gate acted on or could not judge.",
         "usagePacingNote: Schema.optional(Schema.String).annotate({",
@@ -590,10 +635,17 @@
         "import * as ForkOrchestratorMcp from \"./forkOrchestratorMcp.ts\"; // Fork: its result fields",
         "...ForkOrchestratorMcp.ForkDelegateTaskResultFields,",
         "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "// Fork: a worktree child for a linked machine whose parent commit is not on its remote.",
+          "\"parent_not_pushed\","
+        ]
+      }
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
-      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start.",
+      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its remote (else parent_not_pushed), and the child there gets a worktree at that commit.",
       "added": [
         "import * as DelegateChecks from \"../fork/delegateChecks.ts\";",
         "// Fork: the fork's delegation checks (pacing, slots, a child's own options) at their seats.",
@@ -632,7 +684,14 @@
         "});",
         "DelegateChecks.promptEndsWait(result) || // Fork: a secret request ends a wait",
         "request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-28",
+        "added": [
+          "isolation: input.isolation, // Fork: placement advises only a worktree child",
+          "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child"
+        ]
+      }
     },
     "apps/server/src/peer/PeerLinks.ts": {
       "why": "#959: a link the peer turned away ends here as an expired one (fork/peerLinkRevoke.ts makeLinkRevokes). recordRevoked moves expires_at to now, only for the linked_at the refused call resolved, so a link made again since keeps its end. A renewal that answers a call made before the refusal (recordExpiry) skips the ended link's linked_at, so it cannot bring that link back; a link made again renews as before. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
@@ -691,15 +750,11 @@
       ]
     },
     "apps/server/src/provider/Drivers/AntigravityDriver.ts": {
-      "why": "Antigravity limits come from the CLI's own `/usage` report since upstream stopped reading Google's internal quota API (upstream pull request 43026). The fork's overlay (fork/antigravityUsage) wraps the instance's snapshot service with one spread after upstream's snapshot line, reusing the driver's spawn setup; announced here, added by the feature pull request.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import * as ForkLimits from \"../../fork/antigravityUsage/antigravityLimits.ts\"; // Fork: limits",
-          "...(yield* ForkLimits.overlay(provider.snapshot, settings, prepareSpawn, processEnvironment)),"
-        ]
-      }
+      "why": "Antigravity limits come from the CLI's own `/usage` report since upstream stopped reading Google's internal quota API (upstream pull request 43026). The fork's overlay (fork/antigravityUsage) wraps the instance's snapshot service with one spread after upstream's snapshot line, reusing the driver's spawn setup.",
+      "added": [
+        "import * as ForkLimits from \"../../fork/antigravityUsage/antigravityLimits.ts\"; // Fork: limits",
+        "...(yield* ForkLimits.overlay(provider.snapshot, settings, prepareSpawn, processEnvironment)),"
+      ]
     },
     "packages/contracts/src/rpc.ts": {
       "why": "The work panel (fork issue 1136) reads one fork RPC, `fork.workPanel`, defined in the fork file forkWorkPanel.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket.",
@@ -755,13 +810,11 @@
       ]
     },
     "apps/server/src/vcs/GitVcsDriverCore.ts": {
-      "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) writes index.t3-refresh and index.lock in the worktree's Git folder, which `git worktree remove` deletes: a refresh still running made the remove fail (\"failed to delete '.git/worktrees/<id>': Directory not empty\") and keep the worktree, so a cancelled launch kept its task folder (flaky ThreadLaunchService test \"cancels task folder setup with side chat\"). fork/worktreeIndexRefreshes.ts tracks each refresh by worktree path; removeWorktree stops it and waits before Git runs, and a new refresh at the same path stops the older one first. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Upstream has the same race; drop these lines if upstream fixes it.",
+      "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) swaps its refreshed copy in through index.lock. Upstream's FiberMap (#44779) stops it before a removal; a checkpoint restore (GitVcsDriver.ts) runs in another service and must stop it too, so the driver also records each refresh fiber in fork/worktreeIndexRefreshes.ts, which restoreCheckpoint stops and waits for. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream's restore stops the refresh itself.",
       "added": [
         "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
-        "const indexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: removals stop it first",
-        "yield* indexRefreshes.stop(worktreePath);",
-        "Effect.tap((fiber) => indexRefreshes.track(worktreePath, fiber)),",
-        "yield* indexRefreshes.stop(target);"
+        "const forkIndexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: checkpoint restores stop it",
+        "Effect.tap((fiber) => forkIndexRefreshes.track(worktreePath, fiber)), // Fork: restores stop it"
       ]
     },
     "apps/web/src/components/CommandPaletteContent.tsx": {
