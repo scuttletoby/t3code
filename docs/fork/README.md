@@ -261,6 +261,12 @@ woken with the result. `wait_list` and `wait_cancel` list and end them. While of
 judged nor delivered; listing and cancelling still work. Other fields set deadlines, limits per
 thread and how often each kind is checked.
 
+A unit wait on a unit systemd does not know when it is asked is refused (`invalid`): the unit has
+not started yet, or it ended and systemd forgot it, and counting it as ended would wake the thread at
+once every time (a parent asking before its child started the unit). `unit.missing: "ended"` asks
+for the old answer: it counts as ended at once. A wait stored while systemd knew the unit (and one
+stored before this rule) ends when systemd forgets it, as a transient unit's end.
+
 The same switch turns on the delegated result reminder: when a `delegate_task` child ends and its
 result has still not reached the idle parent a couple of minutes later (upstream's own wake did not
 land), the parent gets one queued message naming those tasks. A result counts as unread while it is
@@ -1748,6 +1754,24 @@ thread already named the assistant stays as it is. Only the person can change it
 managed policy that owns `mcpThreadProfiles` can drop the pick). More in
 [assistant.md](assistant.md).
 
+On the phone ([#879](https://github.com/scuttletoby/t3code/issues/879) item 18,
+`apps/mobile/src/fork/assistantLook`), the thread holding `threadRoles.assistant` now is drawn as
+texting, as the web's `client.assistantChatView` does (item 17): the assistant's replies and the text
+it sent with `send_to_user` are bubbles on the left with a small face (a circle with two eyes, no
+animation); your own messages keep upstream's bubbles on the right. A `send_to_user` bubble stays as
+plain as upstream's row for it: no cite, copy or time line. Its switch is **Settings → Appearance →
+Assistant chat view**, the web setting's name, and on by default as there. The phone has no client
+settings file, so the switch is kept per device in the fork's own key-value store (expo-sqlite's
+`kv-store`, its own database file), not in upstream's mobile preferences. Only the stored text
+`false` is off: a phone that never set it, a value that could not be read or any other value reads
+as on. Every other thread, and this thread with the switch off, is upstream's feed. A role pointer to
+a missing, archived or child thread counts as no role (client-runtime's rule), and when the role
+moves, the look moves with it. A change (the switch flipped, or the role moved onto or off the open
+thread) shows when the thread is opened again: rows already drawn keep the look they had, and while
+you scroll an open thread new rows can show the new look beside old ones. Two upstream files hold the seam lines (pinned in
+`.github/fork-seams.json`): eight in `ThreadFeed.tsx` and `<ForkAssistantLookSection />` on the
+Appearance page.
+
 ### `server.stopFinishedChildren`
 
 Stops a finished delegated child's provider process (a Claude process holds about 150-300 MB) once
@@ -1982,8 +2006,11 @@ client settings file without it reads as off. Switch it in **Settings → Fork �
 
 On the web, with it on:
 
-- The role threads come first, under the heading Assistant, then Orchestrator(s), drawn as ordinary
-  rows (their menu, settle and pin work as anywhere). A settled or snoozed role thread stays on top.
+- The role threads come first (after any unsent drafts), under the heading Assistant, then
+  Orchestrator(s), drawn as ordinary rows: their menu, settle, snooze and pin work as anywhere, and
+  so do the jump keys (numbered in the order drawn), shift-click ranges, the bulk-selection menu and
+  swipes. A settled or snoozed role thread stays on top, and its menu offers Un-settle or Wake.
+  Dragging a role row is not supported yet.
   An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
 - **Other threads (N)** folds every other thread the list would show open (pinned, active,
   working). Its heading counts them and, when any waits for you (an approval, a question, a
@@ -2008,7 +2035,8 @@ off, and the group as closed. With it on, the home list shows:
 - upstream's rows without the role threads and, while the group is closed, without the folded ones.
   Only the threads above upstream's shelves fold: the Working, Snoozed and Settled shelves stay as
   upstream draws them, with upstream's own "Show more" footer. The thread open in the side column is
-  never folded.
+  never folded. A role thread listed in an open shelf moves to the top and leaves that shelf's count
+  (a shelf left with none loses its header), as the web puts role rows on top.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
