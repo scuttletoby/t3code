@@ -337,8 +337,8 @@ describe("McpProfileSettings", () => {
         ),
       )
       .toBeVisible();
-    // The parent is a top thread: no note for its pick.
-    expect(screen.getByText(/cannot be told/).elements()).toHaveLength(1);
+    // The parent is a top thread: no note for its pick. (The line above the fold says "cannot be told" too.)
+    expect(screen.getByText(/^With this pick .* cannot be told/).elements()).toHaveLength(1);
     expect(state.update).not.toHaveBeenCalled();
   });
 
