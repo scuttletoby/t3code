@@ -43,7 +43,14 @@ How it reads a command (by parsing, not by pattern):
      language (.py/.js/.. name, a `#!` line, the executable bit) may not name a guarded token. An interpreter's
      script is found behind its own words (`deno run x.ts`, `python3 -m x`, `node -r ./x.js`). A wrapper is a
      wrapper only under its own name or in a system folder: `./sudo` and the `nice` of `bash nice` are files.
-     Files that carry arguments are read: `curl -K`, `wget -i`, `xargs -a`.
+     Files that carry arguments are read: `curl -K`, `wget -i`, `xargs -a`. A script name that only exists while
+     the command runs is worked out and each file it may be is read as the script (#1208): `find D -name P -exec
+     bash {} \\;` (also -execdir, -ok, `-exec {} \\;`, an interpreter) every file find may name under D (its -name,
+     -iname and -maxdepth followed when the expression has no -o, ! or ( )), `ls D | xargs bash` (also -I{}, -n1,
+     an interpreter) each name ls, find, echo, plain printf '%s\n', cat/head/tail/sort of a file, `< file` or
+     `xargs -a file` hands it, and `f() { bash "$1"; }; f off.sh` the function's run of its words read with the
+     call's words. Names from anything else (`git ls-files | xargs bash`, `sed .. | xargs sh`, `< <(..)`), or more
+     than 4000 folder entries or 64 files, refuse.
   5. Flow. Token text that goes on (a pipe into anything but a DATA word, a file, $(..), an exported variable, a
      file that names a token and gets another name with cp/mv/ln/install, dd of=, sed w or awk print >) in a
      command that also runs a word the guard cannot read is refused: `echo '<the command>' | at now`,
@@ -123,6 +130,9 @@ Known over-refusals (harmless, but not provable from the text; the message says 
     or dot-less file, or runs another program that may write files (`mkdir -p out; ..`, `git status; ..`), or when
     it sits in a { } group: give the file as an argument (`python3 -c '..' msg.md`, `perl -ne '..' msg.md`) or run
     the writes in a command before
+  - a shell that xargs or find -exec hands script names to, where the names come from a program the guard does not
+    follow or a folder of more than 4000 entries (`git ls-files | xargs bash`, `find . -exec bash {} \\;` in a big
+    tree), or where a name that is only an argument (xargs bash a.sh b.sh: b.sh) names a token: name the script
   - a GraphQL body piped into gh (`echo '{..}' | gh api graphql --input -`): use `--input - <<< '{..}'` or -f query=
   - a GraphQL query from a variable or command output, also a read (`-f query="$(cat q.graphql)"`): use
     `-F query=@q.graphql`; a $variable inside "quotes" in the query (an id) is fine
@@ -139,7 +149,7 @@ there is no gh on PATH to compare it with, a compiled program that shadows a DAT
 script there is read), a PATH set by the command itself, a remote shell's own config, raw clients (openssl
 s_client), GraphQL sent through curl/wget. Also not covered (a review round; each needs a command built to hide the
 action; closed by the token layer):
-  - known words that run code: find -exec, BASH_ENV, git diff.external / core.fsmonitor
+  - known words that run code: find -exec in a folder named by a variable, BASH_ENV, git diff.external / core.fsmonitor
   - protection writes that keep a check but weaken the rest: a PUT that replaces the checks with other ones, drops
     the review rules or enforce_admins, a ruleset whose conditions leave `main` out or that adds bypass actors (the
     guard cannot ask GitHub what is there now)
@@ -184,7 +194,7 @@ refusals, default ~/.local/state/actions-disable-guard) and actionsDisable.refus
 machine file or section gives those defaults; a broken one too, with one line on stderr: the guard never weakens.
 Tests: fork-kit/agent-guards/tests/actions-disable.test.py
 """
-import fnmatch, itertools, json, os, re, shlex, signal, sys, time
+import fnmatch, glob, itertools, json, os, re, shlex, signal, sys, time
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from urllib.parse import unquote
 
@@ -3513,6 +3523,9 @@ def data_gate(word, args, ctx, own, fed, loose):
                 r = segment_reason(args[i + 1:], dict(ctx, stdin=None, cmd={}, leak=False, targets=()), loose)
                 if r:
                     return r
+        r = find_exec_reason(args, ctx, loose)   # #1208: find . -exec bash {} \;: each file it finds is the script
+        if r:
+            return r
     if word == 'set' and (any(re.fullmatch(r'-[A-Za-z]*a[A-Za-z]*', a) for a in args) or 'allexport' in args):
         flow['seta'] = True
     if word in ('typeset', 'readonly', 'local', 'declare', 'export'):
@@ -4023,6 +4036,311 @@ def codex_sub(args):
     return None
 
 
+# ---------- #1208: a shell handed a script name that only exists while the command runs
+# `find . -exec bash {} \;` runs each file find names, `ls | xargs bash` each name the listing prints, and
+# `f() { bash "$1"; }; f off.sh` the word the call hands the function. The names are worked out from what the command
+# shows and each file is read as the script, as `bash off.sh` reads off.sh. Where they cannot be worked out (a pipe
+# from a program the guard does not know) or there are too many to read, the command is refused.
+LIST_SCAN = 4000   # folder entries a listing (find, ls) is looked through for the files it may hand a shell
+LIST_READ = 64     # files a listing or a list of names may hand a shell that are read as the script
+NAMES_HINT = ('Name the script: `bash path/to/x.sh`, or `for f in a.sh b.sh; do bash "$f"; done` with the names '
+              'written out; or narrow the listing (find -maxdepth, -name).')
+
+
+def list_files(roots, depth, keep, ctx):
+    """([file, ..], stop): the files under each root (a file root is itself), at most depth levels down (None: any),
+    whose name keep() takes; stop says why the walk ended early (more than LIST_SCAN entries)."""
+    out, seen = [], 0
+    for root in roots:
+        for d in folders(ctx):
+            top = resolve_path(root, d)
+            tops = sorted(os.path.normpath(t) for t in glob.glob(top)) if GLOB.search(root) else [top]
+            for t in tops:
+                if os.path.isfile(t):
+                    if keep(os.path.basename(t)) and t not in out:
+                        out.append(t)
+                    continue
+                if not os.path.isdir(t) or depth == 0:
+                    continue
+                for cur, dirs, names in os.walk(t):
+                    seen += len(dirs) + len(names)
+                    if seen > LIST_SCAN:
+                        return out, f'more files than the {LIST_SCAN} entries it looks through'
+                    level = 0 if cur == t else os.path.relpath(cur, t).count(os.sep) + 1
+                    out += [q for n in sorted(names) if keep(n) for q in [os.path.join(cur, n)]
+                            if os.path.isfile(q) and q not in out]
+                    if depth is not None and level + 1 >= depth:
+                        dirs[:] = []
+    return out, None
+
+
+def find_paths(args, ctx):
+    """(files, stop) that find with these words may name, or (None, None) when its folders are hidden. Its -name and
+    -iname tests narrow the files when the expression has no -o, ! or ( .. ); -maxdepth N is followed."""
+    i = 0
+    while i < len(args) and (args[i] in ('-H', '-L', '-P', '-D') or args[i].startswith('-O')):
+        i += 2 if args[i] == '-D' else 1
+    starts = []
+    while i < len(args) and not args[i].startswith('-') and args[i] not in ('(', '!', ',', ')'):
+        starts.append(args[i])
+        i += 1
+    if any(hidden(a) for a in starts):
+        return None, None
+    expr, pats, depth, mixed, j = args[i:], [], None, False, 0
+    while j < len(expr):
+        a = expr[j]
+        if a in FIND_RUNS:   # the command's own words are no test
+            while j < len(expr) and expr[j] not in (';', '+'):
+                j += 1
+        elif a in ('-o', '-or', '!', '-not', ',', '(', ')'):
+            mixed = True
+        elif a in ('-name', '-iname') and j + 1 < len(expr):
+            pats.append((expr[j + 1], a == '-iname'))
+            j += 1
+        elif a == '-maxdepth' and j + 1 < len(expr):
+            depth = int(expr[j + 1]) if expr[j + 1].isdigit() else None
+            j += 1
+        j += 1
+    if mixed or any(hidden(p) for p, _ in pats):
+        pats = []
+
+    def keep(name):
+        return all(fnmatch.fnmatchcase(name.lower() if fold else name, p.lower() if fold else p) for p, fold in pats)
+    return list_files(starts or ['.'], depth, keep, ctx)
+
+
+def ls_paths(args, ctx):
+    """(files, stop) that ls with these words may print, or (None, None) when a folder is hidden. ls prints a
+    folder's entries by their own names, so a program it hands them to finds them in its own folder too."""
+    names = [a for a in args if not a.startswith('-') or a == '-']
+    if any(hidden(a) for a in names):
+        return None, None
+    deep = '--recursive' in args or any(re.fullmatch(r'-[A-Za-z1]*R[A-Za-z1]*', a) for a in args)
+    files, stop = list_files(names or ['.'], None if deep else 1, lambda n: True, ctx)
+    near = [q for p in files for d in folders(ctx) for q in [resolve_path(os.path.basename(p), d)] if os.path.isfile(q)]
+    return list(dict.fromkeys(files + near)), stop
+
+
+def text_names(texts, ctx):
+    """(files, stop): the files the words of these texts name (xargs splits at blanks and line ends; -0 at NUL)."""
+    words = {w.strip('\'"') for t in texts for w in re.split(r'[\s\0]+', t)} | \
+        {line.strip() for t in texts for line in re.split(r'[\n\0]', t)}
+    if len(words) > LIST_SCAN:
+        return [], f'more names than the {LIST_SCAN} it looks through'
+    return [q for w in sorted(words) if w and not hidden(w) for d in folders(ctx) for q in [resolve_path(w, d)]
+            if os.path.isfile(q)], None
+
+
+NAME_KEEPERS = {'cat', 'head', 'tail', 'tac', 'sort', 'uniq'}   # filters that pass the names of a file on as they are
+PRINTF_NAMES = re.compile(r'(?:%s|\\n|\s)+')                   # printf '%s\n' a b: the words, one per line
+
+
+def stage_paths(toks, ctx):
+    """(files, stop) that a pipe stage may print as file names, or (None, None) when the guard cannot tell: ls, find
+    (without -exec), echo or printf with written-out words, and a text filter of files that are there."""
+    h = head(toks)[0]
+    if h is None or hidden(toks[h]) or toks[h] in ctx.get('funcs', ()) or toks[h] in ctx.get('aliases', {}):
+        return None, None
+    word, args = os.path.basename(toks[h]), toks[h + 1:]
+    if '/' in toks[h] and os.path.dirname(toks[h]) not in STD_BINS:
+        return None, None
+    if word == 'ls':
+        return ls_paths(args, ctx)
+    if word == 'find':
+        return (None, None) if any(a in FIND_RUNS for a in args) else find_paths(args, ctx)
+    if any(hidden(a) for a in args):
+        return None, None
+    if word == 'echo' and not any('\\' in a for a in args):   # echo -e 'o\x66f.sh' makes its words
+        return text_names(args, ctx)
+    if word == 'printf' and args and PRINTF_NAMES.fullmatch(args[0]):   # printf 'o%sf.sh' f makes them too
+        return text_names(args[1:], ctx)
+    if word in NAME_KEEPERS:   # sed, tr, rev, cut .. change the names on the way: not followed
+        files = [a for a in args if not a.startswith('-') and any(os.path.isfile(resolve_path(a, d))
+                                                                for d in folders(ctx))]
+        texts = [read_named(a, ctx) for a in files]
+        return (None, None) if not files or None in texts else text_names(texts, ctx)
+    return None, None
+
+
+XARGS_LONG_VALUE = ('--arg-file', '--delimiter', '--eof', '--max-lines', '--max-args', '--max-procs',
+                    '--max-chars', '--process-slot-var')
+
+
+def xargs_command(toks, at):
+    """(start of the command xargs runs, its replace string or None) for the xargs at toks[at]."""
+    i, repl = at + 1, None
+    while i < len(toks):
+        t = toks[i]
+        if t == '--':
+            return i + 1, repl
+        if not t.startswith('-') or t == '-':
+            return i, repl
+        i += 1
+        if t.startswith('--'):
+            name, eq, value = t.partition('=')
+            if name == '--replace':
+                repl = value if eq else '{}'
+            elif not eq and name in XARGS_LONG_VALUE:
+                i += 1
+            continue
+        for j, ch in enumerate(t[1:], 1):
+            if ch == 'i':
+                repl = t[j + 1:] or '{}'
+                break
+            if ch in XARGS_VALUE:
+                value = t[j + 1:]
+                if not value and i < len(toks):
+                    value, i = toks[i], i + 1
+                if ch == 'I':
+                    repl = value
+                break
+    return i, repl
+
+
+def xargs_names_reason(toks, ctx, loose):
+    """`ls | xargs bash`, `xargs -I{} sh {}`: xargs hands a shell (or an interpreter, or the command word itself)
+    the names it reads as the script it runs. Each name it may read is read as that script; names from a program
+    the guard does not know refuse."""
+    at = next((i for i, t in enumerate(toks) if os.path.basename(t) == 'xargs'), None)
+    if at is None:
+        return None
+    start, repl = xargs_command(toks, at)
+    cmd = toks[start:]
+    if not cmd:
+        return None
+    h, via = head(cmd)
+    base = os.path.basename(cmd[h]) if h is not None else ''
+    if repl:
+        if not any(repl in t for t in cmd) or not (
+                h is None or repl in cmd[h] or 'shell' in via or INTERPRETERS.match(base) or base in AWKS):
+            return None
+        runs = lambda p: [t.replace(repl, p) for t in cmd]   # noqa: E731
+    else:
+        bare = h is None and 'shell' in via and not any(re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', t) for t in cmd)
+        code = h is not None and INTERPRETERS.match(base) and not positional(cmd[h + 1:], {'-c', '-e', '-m'}) \
+            and not any(t in ('-c', '-e', '-m', '--eval') for t in cmd[h + 1:])
+        if not (bare or code):
+            return None
+        runs = lambda p: cmd + [p]   # noqa: E731
+    shell = os.path.basename(cmd[0])
+    files, stop = None, None
+    named = xargs_files(toks, keep_hidden=True)
+    if named:
+        texts = [read_named(f, ctx) for f in named]   # -a <(..), -a "$F": None
+        files, stop = (None, None) if None in texts else text_names(texts, ctx)
+        what = 'the file it reads (-a)'
+    elif ctx.get('stdin') is not None:
+        (files, stop), what = text_names([ctx['stdin']], ctx), 'its input'
+    elif (ctx.get('cmd') or {}).get('docs') or any(op.startswith('<') for op, _ in (ctx.get('cmd') or {}).get(
+            'redirs', ())):
+        files, what = None, 'its input'   # < <(..), < a file written later: input the guard cannot read
+    else:
+        src = ctx.get('pipe_from')
+        if not src or src[0] is not ctx.get('cmd'):
+            return None   # no pipe in: nothing to read the names from
+        what = 'the pipe into it'
+        files = []
+        for stage in src[1]:
+            got, why = stage_paths(stage, ctx) if stage else (None, None)
+            if got is None:
+                files = None
+                break
+            files += [p for p in got if p not in files]
+            stop = stop or why
+    if files is None:
+        return reason(f'`xargs` hands `{redact(shell)}` the names of the scripts it runs from {what}, and the guard '
+                      'cannot work out which files those are, so it cannot read what runs', NAMES_HINT)
+    return each_file_reason(files, stop, runs, ctx, loose, f'`xargs` that hands `{redact(shell)}` each name in '
+                                                          f'{what}')
+
+
+def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None):
+    """Each file read as the script of the command runs(file) makes; refused past LIST_SCAN or LIST_READ."""
+    if not stop and len(files) > LIST_READ:
+        stop = f'more files than the {LIST_READ} it reads as scripts'
+    if stop:
+        return reason(f'{who} runs a script for each of them, and there are {stop}: the guard could not check every '
+                      'file that may run', NAMES_HINT)
+    for p in files:
+        c = dict(ctx, stdin=None, cmd={}, leak=False, targets=())
+        if cwd_of:
+            c.update(cwd=os.path.dirname(p), cwds=[os.path.dirname(p)])
+        r = segment_reason(runs(p), c, loose)
+        if r:
+            return r
+    return None
+
+
+def find_exec_reason(args, ctx, loose):
+    """find .. -exec bash {} ;, -execdir sh {} +, -exec {} ;: the command runs each file find names as its script
+    (a shell's or an interpreter's, or as the command itself). Data tools given {} (grep, wc) are not looked at."""
+    for i, a in enumerate(args):
+        if a not in FIND_RUNS:
+            continue
+        end = next((j for j in range(i + 1, len(args)) if args[j] in (';', '+')), len(args))
+        cmd = args[i + 1:end]
+        h, via = head(cmd) if cmd else (None, set())
+        base = os.path.basename(cmd[h]) if h is not None else ''
+        if not any('{}' in t for t in cmd) or not (
+                h is None or '{}' in cmd[h] or 'shell' in via or INTERPRETERS.match(base) or base in AWKS):
+            continue
+        files, stop = find_paths(args, ctx)
+        if files is None:
+            continue   # a folder the guard cannot know: read as `bash "$X"` is
+        r = each_file_reason(files, stop, lambda p, cmd=cmd: [t.replace('{}', p) for t in cmd], ctx, loose,
+                             f'`find {a}` that hands each file it finds to `{redact(cmd[0])}`',
+                             cwd_of=a in ('-execdir', '-okdir'))
+        if r:
+            return r
+    return None
+
+
+def fn_run_reason(toks, h, ctx, loose):
+    """A call of a shell function whose body runs one of its words ("$1", "$@") as the command word or as a
+    shell's script, or hands it to another function (`f() { bash "$1"; }; f off.sh`): that command is read again
+    with the words of this call written out. A function that calls itself is read once; more than 8 functions
+    deep refuses."""
+    name, stack = toks[h], ctx.get('fn_stack', ())
+    if name in stack:
+        return None
+    texts = tuple(ctx.get('fn_texts', ())) or ((ctx.get('raw'),) if ctx.get('raw') else ())
+    bodies = ctx.setdefault('fn_runs', {})
+    key = (name, texts)
+    if key not in bodies:
+        text = func_body(name, texts)
+        found = []
+        if text:
+            cmds, _, taint, _ = parse(text)
+            env = variables(cmds, taint)
+            runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
+            for t in (t for v in positional_readings(runs, env) for t in v if t):
+                b, via = head(t)
+                if b is None and 'shell' in via and any(POS.search(a) for a in t):   # bash -e "$1": a flag ate it
+                    found.append(t)
+                elif b is not None and (t[b] == 'shift' or POS.search(t[b]) or (
+                        t[b] in ctx.get('funcs', ()) and any(POS.search(a) for a in t[b + 1:]))):
+                    found.append(t)
+        bodies[key] = found
+    if not bodies[key]:
+        return None
+    if len(stack) >= 8:
+        return reason(f'a call of the shell function `{redact(name)}`, which runs the words it gets, through more '
+                      'functions than the guard follows', NAMES_HINT)
+    args, shifts = toks[h + 1:], {0}
+    for body in bodies[key]:
+        b = head(body)[0]
+        if b is not None and body[b] == 'shift':
+            n = body[b + 1] if len(body) > b + 1 else '1'
+            steps = [int(n)] if n.isdigit() else range(1, len(args) + 1)
+            shifts |= {o + d for o in shifts for d in steps if o + d <= len(args)}
+            continue
+        for o in sorted(shifts):
+            r = segment_reason(bind_pos(body, args[o:]), dict(ctx, fn_stack=stack + (name,)), loose)
+            if r:
+                return r
+    return None
+
+
 def segment_reason(toks, ctx, loose):
     h, via = head(toks)
     why = nested_agent(toks, h, ctx)
@@ -4043,6 +4361,10 @@ def segment_reason(toks, ctx, loose):
             r = segment_reason(toks[:j - 1] + toks[j:], ctx, loose)
             if r:
                 return r
+    if 'xargs' in via:   # #1208: ls | xargs bash: each name xargs may read is the script
+        r = xargs_names_reason(toks, ctx, loose)
+        if r:
+            return r
     extra = [WILD] if 'xargs' in via else []   # xargs adds words nobody can read here
     code = h is not None and INTERPRETERS.match(os.path.basename(toks[h]))   # xargs -0 -a f python3 -c: f is code
     for name in xargs_files(toks) if 'xargs' in via else ():   # xargs -a file: the words come from that file
@@ -4140,6 +4462,10 @@ def segment_reason(toks, ctx, loose):
     if (ctx.get('cmd') or {}).get('pat') and not own:   # a `case` pattern, not a command
         return None
     args = toks[h + 1:] + extra
+    if not gh_word and toks[h] in ctx.get('funcs', ()):   # #1208: f() { bash "$1"; }; f off.sh
+        r = fn_run_reason(toks, h, ctx, loose)
+        if r:
+            return r
     if not gh_word and (hidden(toks[h]) or toks[h] in ctx.get('funcs', ())):   # "$GH" .., g() { gh "$@"; }; g ..
         r = gh_reason([WILD] + args, ctx, sure=False) or net_reason('', args, ctx)
         if r:
@@ -4337,7 +4663,7 @@ def xargs_runs_words(toks, via):
 XARGS_VALUE = set('adEILnPs')   # xargs short flags that take a value (also glued: -aFILE, -0aFILE)
 
 
-def xargs_files(toks):
+def xargs_files(toks, keep_hidden=False):
     """The files xargs reads its words from: -a FILE, -aFILE, -0aFILE, --arg-file FILE, --arg-file=FILE and any
     --a.. prefix of it (GNU getopt takes one), up to the command word xargs runs."""
     out, i = [], next(i for i, t in enumerate(toks) if os.path.basename(t) == 'xargs') + 1
@@ -4364,7 +4690,7 @@ def xargs_files(toks):
                 break
             if ch in 'eil':   # an optional value, glued only
                 break
-    return [f for f in out if f and f != '-' and not hidden(f)]
+    return [f for f in out if f and f != '-' and (keep_hidden or not hidden(f))]
 
 
 def reads_stdin_as_shell(toks):
@@ -5569,6 +5895,7 @@ def decide_text(text, ctx, scan_raw=True):
     r = built_reason(runs, env, text, c, hows, feeds_at, loose, tgts)
     if r:
         return r
+    piped_from = {j: k for k in range(len(runs)) for j in spans[k]}   # ls | xargs bash: where its input comes from
     for k, (how, (cmd, variants)) in enumerate(zip(hows, runs)):
         fed = list(cmd['docs']) + fed_texts(cmd, env, c)   # heredocs, <<< words, < files
         h0, via0 = head(variants[0]) if variants[0] else (None, set())
@@ -5597,6 +5924,7 @@ def decide_text(text, ctx, scan_raw=True):
                 if r:
                     return r
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
+        c['pipe_from'] = (cmd, runs[piped_from[k]][1]) if k in piped_from else None   # the stage piping into it
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
                   feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks

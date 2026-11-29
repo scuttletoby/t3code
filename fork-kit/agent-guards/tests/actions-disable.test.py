@@ -4775,5 +4775,131 @@ class Pr1261Round5Test(Case):
         self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
 
 
+
+class Issue1208RunnersTest(Case):
+    """#1208, the runner group: a shell handed a script whose name only exists while the command runs passed every
+    shape here on main (red there). `find .. -exec bash {} \;` runs each file find names, `ls | xargs bash` each name
+    the listing prints, and `f() { bash "$1"; }; f off.sh` the word the call hands the function. The rule: the names
+    are worked out from what the command shows (the folders find walks and its -name tests, the folder ls lists,
+    the words echo, cat or a file give xargs, the words of the call) and each is read as the script, as `bash
+    off.sh` reads off.sh. Where the names cannot be worked out (a pipe from a program the guard does not know, more
+    files than it looks through) the command is refused."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\ngh workflow list\n')
+
+    def check(self, cmds, refused, cwd=None):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                got = self.g.decide(cmd, cwd or self.dir, self.env)
+                (self.assertIsNotNone if refused else self.assertIsNone)(got, cmd)
+
+    def refused_both_ways(self, cmds, cwd=None):
+        """Each command is refused by the full reading and with the fast exit on, and is never fast."""
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.g.quick_pass(cmd), cmd)
+                self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+                with mock.patch.object(self.g, 'QUICK', False):
+                    self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+
+    def clean(self):
+        """A folder of harmless scripts only, as a cwd."""
+        d = os.path.join(self.dir, 'clean')
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        self.write('clean/run.sh', '#!/bin/sh\necho hi\n')
+        return d
+
+    def test_find_exec_runs_each_file_it_finds(self):
+        self.refused_both_ways([
+            'find . -name off.sh -exec bash {} \;', 'find . -name off.sh -exec bash {} +',
+            "find . -name 'o*.sh' -exec sh {} \;", 'find . -exec bash {} \;', "find . -name '*.sh' -exec bash {} +",
+            'find -name off.sh -exec bash {} \;', 'find . -maxdepth 1 -name off.sh -execdir bash {} \;',
+            "find . -name off.sh -ok bash {} ';'", 'find . -name off.sh -exec {} \;',
+            'find . -name off.sh -exec sudo bash {} \;', "find . -name off.sh -exec sh -c 'bash {}' \;",
+            'find . -type f -exec bash -e {} \;', 'find ./ -iname OFF.SH -exec bash {} \;'])
+
+    def test_find_exec_in_a_folder_below(self):
+        self.write('sub/deep/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        os.remove(os.path.join(self.dir, 'off.sh'))
+        self.refused_both_ways(['find sub -name off2.sh -exec bash {} \;', 'find . -exec bash {} \;',
+                                'find sub/deep -execdir bash {} \;'])
+        # a -name that matches no file that names a token, a -maxdepth that stops above it
+        self.check(["find . -name 'ok*' -exec bash {} \;", 'find . -maxdepth 1 -exec bash {} \;',
+                    'find sub -name nothing -exec bash {} \;'], False)
+
+    def test_xargs_runs_each_name_it_reads(self):
+        self.write('list.txt', 'ok.sh\noff.sh\n', 0o644)
+        self.refused_both_ways([
+            'ls | xargs bash', 'ls | xargs -n1 bash', "find . -name '*.sh' | xargs bash",
+            "find . -name '*.sh' -print0 | xargs -0 bash", 'ls | xargs -I{} bash {}', 'ls | xargs -I {} bash {}',
+            'ls | xargs -n1 sh -e', 'cat list.txt | xargs -n1 bash', 'xargs -n1 bash < list.txt',
+            'xargs -a list.txt -n1 bash', 'printf "%s\\n" ok.sh off.sh | xargs -n1 bash', 'ls . | xargs bash',
+            "ls | xargs -I{} sh -c 'bash {}'"])
+
+    def test_xargs_from_a_program_the_guard_cannot_follow(self):
+        # the names come from output the guard cannot know: refused, whatever the folder holds
+        d = self.clean()
+        self.check(['git ls-files | xargs bash', 'mytool | xargs -n1 sh', 'ls | sort | xargs bash',
+                    'mytool | xargs -I{} bash {}', '{ ls; } | xargs bash'], True, d)
+        self.assertIn('Name the script', self.g.decide('mytool | xargs bash', d, self.env) or '')
+
+    def test_a_function_that_runs_its_words(self):
+        self.write('sub/off3.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways([
+            'f() { bash "$1"; }; f off.sh', 'f() { bash $1; }; f off.sh', 'function f { sh "$@"; }; f off.sh',
+            'f() { "$1"; }; f ./off.sh', 'f() { . "$1"; }; f off.sh', 'f() { source "$2"; }; f x off.sh',
+            'f() { bash "$1"; }\nf ok.sh\nf off.sh', 'f() { shift; bash "$1"; }; f x off.sh',
+            'g() { bash "$1"; }; f() { g "$1"; }; f off.sh', 'f() { bash "$1/off3.sh"; }; f sub',
+            'f() (bash "$1"); f off.sh'])
+
+    def test_names_made_on_the_way_to_xargs(self):
+        # a stage that changes or builds the names (sed, tr, printf with a format, echo with escapes), and input
+        # the guard cannot read, refuse even in a folder of harmless scripts
+        d = self.clean()
+        self.write('clean/half.txt', 'ff.sh\n', 0o644)
+        self.check(["sed 's/^/o/' half.txt | xargs bash", "printf 'o%sf.sh' f | xargs bash",
+                    "echo -e 'o\\x66f.sh' | xargs bash", 'tr a b < half.txt | xargs bash', 'xargs bash < <(ls)',
+                    'xargs -a <(ls) bash', 'xargs bash < later.txt'], True, d)
+        self.check(['echo ok.sh run.sh | xargs -n1 bash',
+                    'cat half.txt | xargs bash', 'sort half.txt | xargs -n1 bash'], False, d)
+
+    def test_a_function_whose_shell_flag_hides_the_word(self):
+        # bash -e "$1": the flag reader may take "$1" as the flag's value; and a body that starts no command
+        self.refused_both_ways(['f() { bash -e "$1"; }; f off.sh', 'f() { x=1; bash "$1"; }; f off.sh'])
+        self.check(['f() { local x="$1"; echo "$x"; }; f off.sh', 'f() { x="$1"; }; f off.sh'], False)
+
+    def test_a_function_in_a_script_file(self):
+        self.write('run.sh', '#!/bin/sh\nrun() { bash "$1"; }\nrun off.sh\n')
+        self.refused_both_ways(['bash run.sh', './run.sh'])
+
+    def test_harmless_runs_still_pass(self):
+        d = self.clean()
+        self.check(['find . -name ok.sh -exec bash {} \;', "find . -name '*.md' -exec grep -l disable {} +",
+                    'find . -exec bash {} \;', 'ls | xargs bash', 'ls | xargs -n1 bash -n', 'ls | xargs cat',
+                    "find . -name '*.sh' | xargs grep -n workflow", 'f() { bash "$1"; }; f ok.sh',
+                    'f() { echo "$1"; }; f off.sh', 'ls | xargs -I{} bash -c "echo {}"',
+                    'f() { bash "$1"; }; f run.sh', 'git ls-files | xargs grep -n x', 'ls | xargs wc -l'], False, d)
+        self.check(["find . -name '*.md' -exec grep -l disable {} +", 'ls | xargs cat', 'ls | xargs wc -l',
+                    'f() { echo "$1"; }; f off.sh', "find . -name '*.sh' | xargs grep -n workflow",
+                    'f() { bash "$1"; }; f ok.sh', 'find . -name ok.sh -exec bash {} \;'], False)
+
+    def test_too_many_files_refuses(self):
+        # past a limit the guard has not read every file the command may run: refused, not passed
+        d = self.clean()
+        for k in range(30):
+            self.write(f'clean/k{k:02d}.txt', '', 0o644)
+        with mock.patch.object(self.g, 'LIST_SCAN', 20):
+            for cmd in ('find . -exec bash {} \;', 'ls | xargs bash'):
+                self.assertIn('more files than', self.g.decide(cmd, d, self.env) or '', cmd)
+        with mock.patch.object(self.g, 'LIST_READ', 5):
+            self.assertIn('more files than', self.g.decide('find . -exec bash {} \;', d, self.env) or '')
+        self.assertIsNone(self.g.decide('find . -exec bash {} \;', d, self.env))
+
+
 if __name__ == '__main__':
     unittest.main()
