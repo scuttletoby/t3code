@@ -5,15 +5,21 @@ the only part that writes to GitHub.
 
   check  FINDINGS                       refuse findings that break the format (exit 1, one line per problem)
   plan   FINDINGS --existing ISSUES     what `file` would do, from a saved `gh issue list --json number,state,body`
-  file   FINDINGS [--dry-run] [--max N] [--label NAME] [--note-issue N] [--gh GH]
+  file   FINDINGS [--dry-run] [--max N] [--label NAME] [--note-issue N] [--gh GH] [--lock FILE]
                                         file each new finding as one labelled issue, at most N per run (default 5);
                                         a run with nothing new posts one short note on the note issue instead
+  every command also takes --deny FILE (or $BLINDSPOT_DENY): project words, one per line, that must never reach a
+  public issue; the file lives outside the repository
+
+The issues are public, so every text field is refused when it carries a home path, an IP address, an email address
+or something shaped like a token or key, or a word of the deny file; `file` checks the exact text again just before
+it posts and posts nothing when any of it fails.
 
 A finding is new when no issue with the label carries its key (open or closed: a closed one was decided). The format
 (version 1) is in README.md next to this file. Python standard library only; `file` runs `gh` with the caller's login.
-Exit 2: the findings cannot be read or are not JSON.
+Exit 2: the findings or the deny file cannot be read, or the findings are not JSON.
 """
-import argparse, json, re, subprocess, sys
+import argparse, ipaddress, json, os, re, subprocess, sys, urllib.parse
 
 VERSION = 1
 KINDS = ('manual-work', 'copies', 'waste', 'feedback-loop')
@@ -31,22 +37,102 @@ EVIDENCE_KEYS = ('what', 'where')
 DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 REPO = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 KEY = re.compile(r'^[a-z0-9][a-z0-9-]{2,59}$')
-MARK = re.compile(r'<!-- blindspot:([a-z0-9][a-z0-9-]{2,59}) -->')
+MARK = re.compile(r'<!-- blindspot:([a-z0-9][a-z0-9-]{2,59}) -->')   # only on a body's first line
 NOTE_MARK = '<!-- blindspot-note:{date} -->'
 TEXT_MAX = 600
 TITLE_MAX = 100
 EVIDENCE_MAX = 10
 DEFAULT_MAX = 5
 DEFAULT_LABEL = 'blindspot'
+DENY_ENV = 'BLINDSPOT_DENY'
+LOCK_ENV = 'BLINDSPOT_LOCK'
+
+# What must never reach a public issue. Each entry: what it is (named in the refusal; the text itself is not echoed)
+# and a pattern. A 40 character hex run is a commit id and is allowed; other hex runs of 32 or more are refused.
+PRIVATE = (
+    ('a home path', re.compile(r'(?<![\w.-])/(?:home|Users)/[^/\s]+|(?<![\w.-])/root(?![\w.-])'
+                               r'|(?<![A-Za-z])[A-Za-z]:[\\/]+Users(?![A-Za-z])', re.I)),
+    ('an email address', re.compile(r'(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+')),
+    ('a GitHub token', re.compile(r'(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})')),
+    ('an API key', re.compile(r'(?<![A-Za-z0-9])sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}')),
+    ('an AWS key', re.compile(r'(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])')),
+    ('a Slack token', re.compile(r'(?<![A-Za-z0-9])xox[abeoprs]-[A-Za-z0-9-]{10,}')),
+    ('a private key', re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----')),
+)
+HEX = re.compile(r'(?<![0-9A-Za-z])[0-9A-Fa-f]{32,}(?![0-9A-Za-z])')
+BASE64 = re.compile(r'(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{32,}={0,2}')
+IPV4 = re.compile(r'(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)')
+IPV6 = re.compile(r'(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?:%\w+)?(?![\w:])')
 
 
-def _text(problems, where, value, required=True, limit=TEXT_MAX):
+def _is_ip(text, version):
+    try:
+        return ipaddress.ip_address(text.split('%', 1)[0]).version == version
+    except ValueError:
+        return False
+
+
+def private(text, deny=()):
+    """What in text must not reach a public issue, as names ('a home path', ...); [] when nothing does."""
+    found = [what for what, pattern in PRIVATE if pattern.search(text)]
+    rest = text   # the generic shapes look only at what the named ones did not already name
+    for _, pattern in PRIVATE:
+        rest = pattern.sub(' ', rest)
+    if any(len(m) != 40 for m in HEX.findall(rest)):
+        found.append('a long hex secret')
+    if any(re.search(r'[a-z]', m) and re.search(r'[A-Z]', m) and re.search(r'\d', m) for m in BASE64.findall(rest)):
+        found.append('a long base64 secret')
+    if any(_is_ip(m, 4) for m in IPV4.findall(text)):
+        found.append('an IPv4 address')
+    if any(re.search(r'[0-9A-Fa-f]', m) and _is_ip(m, 6) for m in IPV6.findall(text)):
+        found.append('an IPv6 address')
+    lines = [n for n, word in deny if re.search(r'(?<![A-Za-z0-9])' + re.escape(word) + r'(?![A-Za-z0-9])', text, re.I)]
+    if lines:
+        found.append('a word of the deny file (line ' + ', '.join(map(str, lines)) + ')')
+    return found
+
+
+def _repo_root(path):
+    """The checkout path is in (the nearest folder up with a .git), or None."""
+    path = os.path.realpath(path)
+    while True:
+        if os.path.exists(os.path.join(path, '.git')):
+            return path
+        up = os.path.dirname(path)
+        if up == path:
+            return None
+        path = up
+
+
+class DenyError(Exception):
+    pass
+
+
+def read_deny(path):
+    """(line number, word) of a deny file: one word or phrase per line, # comments and blank lines skipped. The file
+    must be outside this repository, so the words are never committed."""
+    root = _repo_root(os.path.dirname(os.path.abspath(__file__)))
+    real = os.path.realpath(path)
+    if root and os.path.commonpath([root, real]) == root:
+        raise DenyError(f'{path} is inside the repository; keep the deny file outside it, so it is never committed')
+    try:
+        with open(path, encoding='utf-8') as fh:
+            lines = fh.read().splitlines()
+    except (OSError, ValueError) as e:
+        raise DenyError(f'cannot read {path}: {e}')
+    return [(n, line.strip()) for n, line in enumerate(lines, 1) if line.strip() and not line.strip().startswith('#')]
+
+
+def _text(problems, where, value, required=True, limit=TEXT_MAX, deny=()):
     if value is None and not required:
         return
     if not isinstance(value, str) or not value.strip():
         problems.append(f'{where} must be text that says something')
-    elif len(value) > limit:
+        return
+    if len(value) > limit:
         problems.append(f'{where} is longer than {limit} characters: keep it short, link the rest')
+    problems += [f'{where} has {what}: the issue is public, so leave it out (say "the build machine", "a home '
+                 f'folder")' for what in private(value, deny)]
 
 
 def _keys(problems, where, raw, allowed, required):
@@ -63,8 +149,8 @@ def _one_of(problems, where, value, allowed):
         problems.append(f'{where} must be one of {", ".join(allowed)} (got {json.dumps(value)})')
 
 
-def check(found):
-    """Every problem with a findings file, as lines; [] when it holds."""
+def check(found, deny=()):
+    """Every problem with a findings file, as lines; [] when it holds. deny: (line, word) from read_deny."""
     problems = []
     if not _keys(problems, 'the findings', found, TOP_KEYS, TOP_KEYS):
         return problems
@@ -83,7 +169,7 @@ def check(found):
         where = f'looked[{i}]'
         if _keys(problems, where, entry, LOOKED_KEYS, LOOKED_KEYS):
             _one_of(problems, f'{where}.source', entry.get('source'), SOURCES)
-            _text(problems, f'{where}.what', entry.get('what'))
+            _text(problems, f'{where}.what', entry.get('what'), deny=deny)
 
     findings = found.get('findings')
     if not isinstance(findings, list):
@@ -103,11 +189,11 @@ def check(found):
         else:
             seen.add(key)
         _one_of(problems, f'{where}.kind', f.get('kind'), KINDS)
-        _text(problems, f'{where}.title', f.get('title'), limit=TITLE_MAX)
-        _text(problems, f'{where}.what', f.get('what'))
+        _text(problems, f'{where}.title', f.get('title'), limit=TITLE_MAX, deny=deny)
+        _text(problems, f'{where}.what', f.get('what'), deny=deny)
         _one_of(problems, f'{where}.size', f.get('size'), SIZES)
         _one_of(problems, f'{where}.type', f.get('type'), TYPES)
-        _text(problems, f'{where}.proposal', f.get('proposal'), required=False)
+        _text(problems, f'{where}.proposal', f.get('proposal'), required=False, deny=deny)
         evidence = f.get('evidence')
         if not isinstance(evidence, list) or not evidence:
             problems.append(f'{where}.evidence must list at least one thing seen (a finding without evidence is a '
@@ -118,20 +204,25 @@ def check(found):
         for j, e in enumerate(evidence):
             ewhere = f'{where}.evidence[{j}]'
             if _keys(problems, ewhere, e, EVIDENCE_KEYS, EVIDENCE_KEYS):
-                _text(problems, f'{ewhere}.what', e.get('what'))
-                _text(problems, f'{ewhere}.where', e.get('where'), limit=300)
+                _text(problems, f'{ewhere}.what', e.get('what'), deny=deny)
+                _text(problems, f'{ewhere}.where', e.get('where'), limit=300, deny=deny)
     return problems
 
 
+def _first_line(body):
+    return (body or '').lstrip('\ufeff').strip().split('\n', 1)[0].strip()
+
+
 def filed_keys(existing):
-    """key -> (number, state) of the issues that already carry a key (the lowest number when two do)."""
+    """key -> (number, state) of the issues that already carry a key (the lowest number when two do). Only the marker
+    on a body's first line counts: a marker quoted further down (in a finding's text, or by a person) is not a key."""
     keys = {}
     for issue in existing or ():
         if not isinstance(issue, dict) or not isinstance(issue.get('number'), int):
             continue
-        for key in MARK.findall(issue.get('body') or ''):
-            if key not in keys or issue['number'] < keys[key][0]:
-                keys[key] = (issue['number'], str(issue.get('state') or '').lower())
+        m = MARK.fullmatch(_first_line(issue.get('body')))
+        if m and (m.group(1) not in keys or issue['number'] < keys[m.group(1)][0]):
+            keys[m.group(1)] = (issue['number'], str(issue.get('state') or '').lower())
     return keys
 
 
@@ -189,11 +280,13 @@ def gh(cmd, args, data=None):
 
 
 def existing_issues(cmd, repo, label):
-    out = gh(cmd, ['issue', 'list', '-R', repo, '--label', label, '--state', 'all', '--limit', '1000',
-                   '--json', 'number,state,body'])
-    issues = json.loads(out or '[]')
-    if not isinstance(issues, list):
-        raise GhError('gh issue list did not return a list')
+    """Every issue with the label, open and closed, page by page (no cut-off), without pull requests."""
+    path = f'repos/{repo}/issues?labels={urllib.parse.quote(label, safe="")}&state=all&per_page=100'
+    out = gh(cmd, ['api', path, '--paginate', '--jq',
+                   '.[] | select(.pull_request == null) | {number, state, body}'])
+    issues = [json.loads(line) for line in (out or '').splitlines() if line.strip()]
+    if not all(isinstance(i, dict) for i in issues):
+        raise GhError('gh api did not return issues')
     return issues
 
 
@@ -201,17 +294,64 @@ def note_posted(cmd, repo, number, date):
     out = gh(cmd, ['issue', 'view', str(number), '-R', repo, '--json', 'comments'])
     comments = (json.loads(out or '{}') or {}).get('comments') or []
     mark = NOTE_MARK.format(date=date)
-    return any(mark in (c.get('body') or '') for c in comments if isinstance(c, dict))
+    return any(_first_line(c.get('body')) == mark for c in comments if isinstance(c, dict))
+
+
+def default_lock():
+    state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+    return os.path.join(state, 'blindspot', 'file.lock')
+
+
+class Locked(Exception):
+    pass
+
+
+def take_lock(path):
+    """An open file holding an exclusive flock on path (kept for the whole run), or Locked when another run holds it."""
+    import fcntl
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fh = open(path, 'a')
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        raise Locked(f'another blindspot run holds {path}; nothing was read or written, run again after it ends')
+    return fh
 
 
 def run_file(found, cmd='gh', max_issues=DEFAULT_MAX, label=DEFAULT_LABEL, note_issue=None, dry_run=False,
-             say=print):
-    """Read the label's issues, then file and note as the plan says. Returns the exit code."""
+             say=print, deny=(), lock=None):
+    """Read the label's issues, then file and note as the plan says. Returns the exit code. lock: a file to flock for
+    the whole run, so two runs on one machine never both file a key or both post the note."""
+    held = None
+    if lock is not None and not dry_run:
+        try:
+            held = take_lock(lock)
+        except (Locked, OSError) as e:
+            say(f'blindspot: {e}', file=sys.stderr)
+            return 1
+    try:
+        return _run_file(found, cmd, max_issues, label, note_issue, dry_run, say, deny)
+    finally:
+        if held is not None:
+            held.close()
+
+
+def _run_file(found, cmd, max_issues, label, note_issue, dry_run, say, deny):
     repo = found['repo']
     try:
         p = plan(found, existing_issues(cmd, repo, label), max_issues, label)
     except (GhError, ValueError) as e:
         say(f'blindspot: cannot read the {label} issues of {repo}: {e}', file=sys.stderr)
+        return 1
+    # The last look before anything public: the exact title, body and note text, checked again.
+    refused = [(f'the issue for {item["key"]}', what) for item in p['file']
+               for what in private(item['title'] + '\n' + item['body'], deny)]
+    if p['note'] is not None:
+        refused += [('the quiet-run note', what) for what in private(p['note'], deny)]
+    if refused:
+        for name, what in refused:
+            say(f'blindspot: {name} has {what}; nothing was posted', file=sys.stderr)
         return 1
     for key, number, state in p['known']:
         say(f'known {key}: #{number} ({state or "unknown"})')
@@ -258,9 +398,9 @@ def _load(path):
         raise SystemExit(2)
 
 
-def _checked(path):
+def _checked(path, deny=()):
     found = _load(path)
-    problems = check(found)
+    problems = check(found, deny)
     for line in problems:
         print(f'{path}: {line}', file=sys.stderr)
     return found, not problems
@@ -271,9 +411,11 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('check')
     c.add_argument('findings')
+    c.add_argument('--deny')
     for name in ('plan', 'file'):
         s = sub.add_parser(name)
         s.add_argument('findings')
+        s.add_argument('--deny')
         s.add_argument('--max', type=int, default=DEFAULT_MAX)
         s.add_argument('--label', default=DEFAULT_LABEL)
         if name == 'plan':
@@ -282,8 +424,15 @@ def main(argv=None):
             s.add_argument('--note-issue', type=int)
             s.add_argument('--dry-run', action='store_true')
             s.add_argument('--gh', default='gh')
+            s.add_argument('--lock')
     a = ap.parse_args(argv)
-    found, ok = _checked(a.findings)
+    deny_path = a.deny or os.environ.get(DENY_ENV)
+    try:
+        deny = read_deny(deny_path) if deny_path else []
+    except DenyError as e:
+        print(f'blindspot: {e}', file=sys.stderr)
+        return 2
+    found, ok = _checked(a.findings, deny)
     if not ok:
         return 1
     if a.cmd == 'check':
@@ -300,7 +449,8 @@ def main(argv=None):
         json.dump(p, sys.stdout, indent=2)
         print()
         return 0
-    return run_file(found, a.gh, a.max, a.label, a.note_issue, a.dry_run)
+    lock = a.lock or os.environ.get(LOCK_ENV) or default_lock()
+    return run_file(found, a.gh, a.max, a.label, a.note_issue, a.dry_run, deny=deny, lock=lock)
 
 
 if __name__ == '__main__':

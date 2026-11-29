@@ -25,10 +25,37 @@ python3 -I fork-kit/blindspot/blindspot.py plan findings.json --existing issues.
 
 Options of `file` and `plan`: `--max N` (default 5) issues per run, `--label NAME` (default `blindspot`) the label
 that marks the explorer's issues. `file` also takes `--note-issue N` (the issue that gets the quiet-run note; none:
-the note is only printed) and `--gh GH` (the `gh` command).
+the note is only printed), `--gh GH` (the `gh` command) and `--lock FILE` (see [one run at a time](#one-run-at-a-time)).
+Every command takes `--deny FILE` (see [nothing personal](#nothing-personal-reaches-an-issue)).
 
-Exit codes: 0 fine, 1 refused findings or a GitHub read or write failed, 2 the findings (or `--existing`) cannot be
-read, are not JSON, or `--max` is below 0.
+Exit codes: 0 fine, 1 refused findings, a GitHub read or write failed, text that must not be posted, or another run
+holds the lock, 2 the findings, `--existing` or the deny file cannot be read, are not JSON, the deny file is inside
+the repository, or `--max` is below 0.
+
+## Nothing personal reaches an issue
+
+The issues are public, and the explorer reads transcripts and machines. So `check` refuses every text field
+(`title`, `what`, `proposal`, `evidence[].what`, `evidence[].where`, `looked[].what`) that carries:
+
+- a home path: `/home/NAME`, `/Users/NAME`, `/root`, `C:\Users\...`
+- an IPv4 or IPv6 address, or an email address
+- something shaped like a secret: `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` and `github_pat_` tokens, `sk-` keys, `AKIA`/`ASIA`
+  keys, Slack `xox?-` tokens, private key blocks, a hex run of 32 or more characters (a 40 character commit id is
+  allowed) and a base64 run of 32 or more with upper case, lower case and digits
+- a word or phrase of the deny file, matched whole and in any case: `--deny FILE`, or the path in `$BLINDSPOT_DENY`.
+  One per line (names, host names, project words); blank lines and `#` comments are skipped. The file must be
+  outside this repository, so the words are never committed; one inside it is refused with exit 2.
+
+The refusal names the field and what it found, not the text itself. Just before it writes, `file` checks the exact
+title, body and note it is about to post again, and when any of it fails it posts nothing and exits 1.
+
+## One run at a time
+
+`file` holds an exclusive `flock` on a lock file for the whole run: `--lock FILE`, `$BLINDSPOT_LOCK`, or
+`$XDG_STATE_HOME/blindspot/file.lock` (`~/.local/state/blindspot/file.lock`). A second run that starts while one
+holds it reads and writes nothing and exits 1, so two runs never both file a key or both post the note.
+`--dry-run` takes no lock. The lock is per machine: runs on two machines must not overlap, so the explorer runs on one
+schedule on one machine (part 2).
 
 ## The findings format (version 1)
 
@@ -82,8 +109,10 @@ key the format does not know is refused, so a typo is never ignored.
 ## Filing
 
 - **Once per blind spot.** Each issue's body starts with `<!-- blindspot:KEY -->`. Before filing, `file` lists every
-  issue with the label, open or closed, and skips a finding whose key one of them carries (`known KEY: #N (state)`).
-  A closed one counts: the owner already decided it. Only the marker counts, not the key written elsewhere in a body.
+  issue with the label, open or closed, page by page with no cut-off (`gh api --paginate`, not a search), and skips
+  a finding whose key one of them carries (`known KEY: #N (state)`). A closed one counts: the owner already decided
+  it. Only the marker on the body's first line counts: a key or a marker written further down (quoted in a
+  finding's text, or by a person) is not a key.
 - **Labels:** the marker label, `size:<size>` and `type:<type>`. They must exist on the repository (the
   [labels](../labels/README.md) kit's general set has the `size:` and `type:` ones; add the marker label as a project
   label). A missing label makes `gh` refuse the issue, and the run stops there.
@@ -92,7 +121,8 @@ key the format does not know is refused, so a typo is never ignored.
 - **A failed write stops the run** with exit 1. What was filed carries its key, so the next run files only the rest.
 - **Quiet run:** when no finding is new (none found, or all already filed), no issue is written. With `--note-issue N`
   one short comment goes on issue N, `Blind-spot run of DATE: nothing new.`, with what was looked at and the issues
-  found again; it starts with `<!-- blindspot-note:DATE -->`, so a second run on the same day does not post it again.
+  found again; its first line is `<!-- blindspot-note:DATE -->`, so a second run on the same day does not post it
+  again (a comment that only quotes the marker further down does not count).
   A run that filed something posts no note.
 
 The explorer itself (what it reads, its schedule and its budget of agent time) is part 2.

@@ -1,7 +1,9 @@
 """blindspot.py: the blind-spot explorer's findings and how they are filed (#869). The example holds; each rule refuses
 the findings that break it and names the problem; a key an issue already carries (open or closed) is never filed
-again; at most --max issues per run; a run with nothing new posts one note (once per day) instead of issues; a failed
-write stops the run; the command line's exit codes; and README.md names exactly the format's keys.
+again, and only a body's first-line marker is a key; every labelled issue is read (page by page); no home path,
+address, email, secret or deny-file word reaches an issue, checked again just before posting; a held lock stops a
+second run; at most --max issues per run; a run with nothing new posts one note (once per day) instead of issues; a
+failed write stops the run; the command line's exit codes; and README.md names exactly the format's keys.
 
   python3 -I -B fork-kit/blindspot/tests/blindspot.test.py
 """
@@ -94,6 +96,54 @@ class Refuses(unittest.TestCase):
         self.assertRefused(lambda r: r['findings'][0].update(what='x' * 601), 'longer than 600')
 
 
+class Private(unittest.TestCase):
+    """The issues are public: no home path, address, email or secret in any text field, nor a deny-file word."""
+    LEAKS = {
+        'a home path': ['/home/alice/.ssh/config', 'see /Users/bob/src', r'C:\Users\carol\x', 'C:/Users/dan'],
+        'an IPv4 address': ['on 192.168.1.20', '10.0.0.7:22'],
+        'an IPv6 address': ['fe80::1ff:fe23:4567:890a', 'host 2001:db8::7'],
+        'an email address': ['mail alice@example.com'],
+        'a GitHub token': ['ghp_' + 'a1B2' * 9, 'github_pat_' + 'x1' * 20],
+        'an API key': ['sk-ant-' + 'abc123' * 5],
+        'an AWS key': ['AKIA' + 'ABCDEFGH12345678'],
+        'a long hex secret': ['0123456789abcdef' * 2, 'f' * 64],
+        'a long base64 secret': ['token aGVsbG8gV29ybGQhIFRoaXMgaXMgYSBzZWNyZXQ9PQ=='],
+    }
+    FIELDS = (lambda r, v: r['findings'][0].update(title=v), lambda r, v: r['findings'][0].update(what=v),
+              lambda r, v: r['findings'][0].update(proposal=v),
+              lambda r, v: r['findings'][0]['evidence'][0].update(what=v),
+              lambda r, v: r['findings'][0]['evidence'][0].update(where=v), lambda r, v: r['looked'][0].update(what=v))
+
+    def test_every_field_refuses_every_kind_of_leak(self):
+        for what, texts in self.LEAKS.items():
+            for text in texts:
+                self.assertEqual(blindspot.private(text), [what], text)
+                for put in self.FIELDS:
+                    problems = blindspot.check(found(lambda r: put(r, text)))
+                    self.assertTrue(any(what in p and 'the issue is public' in p for p in problems), (text, problems))
+                    self.assertFalse(any(text in p for p in problems), 'the refusal must not repeat the secret')
+
+    def test_the_lens_reproduction_is_refused(self):
+        where = '/home/alice/.ssh/config on 192.168.1.20, alice@example.com, ghp_' + 'abc' * 10 + '789'
+        problems = blindspot.check(found(lambda r: r['findings'][0]['evidence'][0].update(where=where)))
+        self.assertEqual(len(problems), 4, problems)
+
+    def test_ordinary_text_is_not_a_leak(self):
+        for text in ('commit 2a7b189e9bd2d36264515fc31090e5d96b84ad75', 'issue #12, run 19876543210',
+                     'fork-kit/blindspot/tests/blindspot.test.py', 'at 11:24:30 on 2026-11-29', 'std::vector',
+                     'node 22.11.0', 'packages/contracts/src/orchestration', '@types/node', 'the home folder'):
+            self.assertEqual(blindspot.private(text), [], text)
+
+    def test_deny_words_are_refused_whole_and_any_case(self):
+        deny = [(2, 'buildbox'), (3, 'Acme Corp')]
+        self.assertEqual(blindspot.private('ran on BuildBox twice', deny), ['a word of the deny file (line 2)'])
+        self.assertEqual(blindspot.private('for acme corp', deny), ['a word of the deny file (line 3)'])
+        self.assertEqual(blindspot.private('buildboxes and acme', deny), [])
+        problems = blindspot.check(found(lambda r: r['findings'][1].update(title='slow on buildbox')), deny)
+        self.assertEqual(problems, ['findings[1].title has a word of the deny file (line 2): the issue is public, so '
+                                    'leave it out (say "the build machine", "a home folder")'])
+
+
 class Plan(unittest.TestCase):
     def test_new_findings_are_filed_with_their_labels_and_key(self):
         p = blindspot.plan(found(), [])
@@ -118,6 +168,16 @@ class Plan(unittest.TestCase):
     def test_a_key_only_named_in_the_text_does_not_count(self):
         p = blindspot.plan(found(), [{'number': 3, 'state': 'OPEN', 'body': 'see blindspot:manual-label-sync'}])
         self.assertEqual(len(p['file']), 2)
+
+    def test_a_marker_quoted_in_the_text_is_not_a_key(self):
+        quoting = found(lambda r: r['findings'][0].update(what='see <!-- blindspot:other-key --> here'))
+        body = blindspot.plan(quoting, [])['file'][0]['body']
+        self.assertEqual(blindspot.filed_keys([{'number': 7, 'body': body}]), {'manual-label-sync': (7, '')})
+        r = found(lambda r: r['findings'][1].update(key='other-key'))
+        p = blindspot.plan(r, [{'number': 7, 'state': 'OPEN', 'body': body}])
+        self.assertEqual([i['key'] for i in p['file']], ['other-key'])
+        by_hand = {'number': 8, 'state': 'OPEN', 'body': 'A person quoting:\n<!-- blindspot:other-key -->'}
+        self.assertEqual(blindspot.filed_keys([by_hand]), {})
 
     def test_the_budget_leaves_the_rest_for_the_next_run(self):
         p = blindspot.plan(found(), [], max_issues=1)
@@ -151,12 +211,15 @@ data = sys.stdin.read() if '--body-file' in args else None
 state['calls'].append({{'args': args, 'data': data}})
 with open(state_path, 'w') as f:
     json.dump(state, f)
-verb = ' '.join(args[:2])
+verb = 'api' if args[0] == 'api' else ' '.join(args[:2])
 if verb in state.get('fail', []):
     sys.stderr.write('HTTP 422: label not found\\n')
     sys.exit(1)
-if verb == 'issue list':
-    print(json.dumps(state['issues']))
+if verb == 'issue list':   # as gh does: at most --limit issues
+    print(json.dumps(state['issues'][:int(args[args.index('--limit') + 1])]))
+elif verb == 'api':        # as gh api does: one page of 100 unless --paginate; --jq prints one object a line
+    issues = state['issues'] if '--paginate' in args else state['issues'][:100]
+    print('\\n'.join(json.dumps(i) for i in issues))
 elif verb == 'issue view':
     print(json.dumps({{'comments': state['comments']}}))
 elif verb == 'issue create':
@@ -189,7 +252,11 @@ class File(unittest.TestCase):
     def calls(self, verb=None):
         with open(self.state) as f:
             calls = json.load(f)['calls']
-        return [c for c in calls if verb is None or ' '.join(c['args'][:2]) == verb]
+        return [c for c in calls if verb is None or self.verb(c) == verb]
+
+    @staticmethod
+    def verb(call):
+        return 'api' if call['args'][0] == 'api' else ' '.join(call['args'][:2])
 
     def run_file(self, r, **kw):
         out, err = io.StringIO(), io.StringIO()
@@ -201,9 +268,9 @@ class File(unittest.TestCase):
         self.write_state(issues=[issue(40, 'manual-label-sync', 'CLOSED')])
         code, out, _ = self.run_file(found())
         self.assertEqual(code, 0)
-        listing = self.calls('issue list')[0]['args']
-        self.assertEqual(listing[listing.index('--label') + 1], 'blindspot')
-        self.assertEqual(listing[listing.index('--state') + 1], 'all')
+        listing = self.calls('api')[0]['args']
+        self.assertIn('labels=blindspot&state=all', listing[1])
+        self.assertIn('--paginate', listing)
         created = self.calls('issue create')
         self.assertEqual(len(created), 1)
         args = created[0]['args']
@@ -216,6 +283,52 @@ class File(unittest.TestCase):
         self.assertIn('filed ci-rerun-checkout-fetch: https://github.com/owner/name/issues/100', out)
         self.assertEqual(self.calls('issue comment'), [])
 
+    def test_every_labelled_issue_is_read_not_only_the_first_1000(self):
+        self.write_state(issues=[issue(n, f'old-key-{n}', 'CLOSED') for n in range(1, 1200)]
+                         + [issue(1500, 'manual-label-sync', 'CLOSED')])
+        code, out, _ = self.run_file(found())
+        self.assertEqual(code, 0)
+        self.assertIn('known manual-label-sync: #1500 (closed)', out)
+        self.assertEqual([c['data'].split('\n')[0] for c in self.calls('issue create')],
+                         ['<!-- blindspot:ci-rerun-checkout-fetch -->'])
+
+    def test_file_checks_the_text_again_and_posts_nothing_that_leaks(self):
+        leaky = found(lambda r: r['findings'][1]['evidence'][0].update(where='logs in /home/alice/ci'))
+        code, _, err = self.run_file(leaky)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls('issue create'), [])
+        self.assertIn('the issue for ci-rerun-checkout-fetch has a home path; nothing was posted', err)
+        self.assertNotIn('alice', err)
+        code, _, err = self.run_file(found(lambda r: r['findings'][0].update(title='on buildbox')),
+                                     deny=[(1, 'buildbox')])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls('issue create'), [])
+        code, _, err = self.run_file(found(lambda r: (quiet(r), r['looked'][0].update(what='mail a@b.example'))),
+                                     note_issue=9)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls('issue comment'), [])
+        self.assertIn('the quiet-run note has an email address; nothing was posted', err)
+
+    def test_a_note_marker_quoted_in_a_comment_does_not_count(self):
+        self.write_state(comments=[{'body': 'last time: <!-- blindspot-note:2026-11-29 --> was posted'}])
+        code, _, _ = self.run_file(found(quiet), note_issue=9)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.calls('issue comment')), 1)
+
+    def test_a_second_run_while_one_holds_the_lock_reads_and_writes_nothing(self):
+        import fcntl
+        lock = os.path.join(self.tmp.name, 'state', 'file.lock')
+        os.makedirs(os.path.dirname(lock))
+        with open(lock, 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, _, err = self.run_file(found(), lock=lock)
+            self.assertEqual(code, 1)
+            self.assertEqual(self.calls(), [])
+            self.assertIn('another blindspot run holds', err)
+        code, _, _ = self.run_file(found(), lock=lock)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.calls('issue create')), 2)
+
     def test_a_failed_create_stops_the_run(self):
         self.write_state(fail=['issue create'])
         code, _, err = self.run_file(found())
@@ -225,7 +338,7 @@ class File(unittest.TestCase):
         self.assertIn('label not found', err)
 
     def test_an_unreadable_issue_list_files_nothing(self):
-        self.write_state(fail=['issue list'])
+        self.write_state(fail=['api'])
         code, _, err = self.run_file(found())
         self.assertEqual(code, 1)
         self.assertEqual(self.calls('issue create'), [])
@@ -234,7 +347,7 @@ class File(unittest.TestCase):
     def test_dry_run_writes_nothing(self):
         code, out, _ = self.run_file(found(), dry_run=True, note_issue=9)
         self.assertEqual(code, 0)
-        self.assertEqual([' '.join(c['args'][:2]) for c in self.calls()], ['issue list'])
+        self.assertEqual([self.verb(c) for c in self.calls()], ['api'])
         self.assertIn('would file manual-label-sync: Labels are synced by hand', out)
 
     def test_over_budget_is_said(self):
@@ -260,7 +373,7 @@ class File(unittest.TestCase):
     def test_a_quiet_run_without_a_note_issue_only_prints(self):
         code, out, _ = self.run_file(found(quiet))
         self.assertEqual(code, 0)
-        self.assertEqual([' '.join(c['args'][:2]) for c in self.calls()], ['issue list'])
+        self.assertEqual([self.verb(c) for c in self.calls()], ['api'])
         self.assertIn('Blind-spot run of 2026-11-29: nothing new.', out)
 
     def test_a_failed_note_is_exit_1(self):
@@ -288,9 +401,51 @@ class CommandLine(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.env = {k: os.environ.pop(k) for k in (blindspot.DENY_ENV, blindspot.LOCK_ENV) if k in os.environ}
 
     def tearDown(self):
+        os.environ.pop(blindspot.DENY_ENV, None)
+        os.environ.pop(blindspot.LOCK_ENV, None)
+        os.environ.update(self.env)
         self.tmp.cleanup()
+
+    def test_check_refuses_personal_text_and_deny_file_words(self):
+        leaky = self.write('leaky.json', found(lambda r: r['findings'][0].update(what='ran as alice@example.com')))
+        code, _, err = self.run_main('check', leaky)
+        self.assertEqual(code, 1)
+        self.assertIn('findings[0].what has an email address', err)
+        words = self.write('deny.txt', '# project words\n\nbuildbox\n')
+        named = self.write('named.json', found(lambda r: r['looked'][0].update(what='threads on buildbox')))
+        self.assertEqual(self.run_main('check', named)[0], 0)
+        code, _, err = self.run_main('check', named, '--deny', words)
+        self.assertEqual(code, 1)
+        self.assertIn('looked[0].what has a word of the deny file (line 3)', err)
+        os.environ[blindspot.DENY_ENV] = words
+        self.assertEqual(self.run_main('check', named)[0], 1)
+
+    def test_a_deny_file_must_be_readable_and_outside_the_repository(self):
+        example = os.path.join(KIT, 'findings.example.json')
+        code, _, err = self.run_main('check', example, '--deny', os.path.join(self.tmp.name, 'missing.txt'))
+        self.assertEqual(code, 2)
+        self.assertIn('cannot read', err)
+        if blindspot._repo_root(KIT):
+            code, _, err = self.run_main('check', example, '--deny', os.path.join(KIT, 'deny.txt'))
+            self.assertEqual(code, 2)
+            self.assertIn('is inside the repository', err)
+
+    def test_file_takes_the_lock_from_the_environment(self):
+        import fcntl
+        lock = os.path.join(self.tmp.name, 'file.lock')
+        os.environ[blindspot.LOCK_ENV] = lock
+        marker = os.path.join(self.tmp.name, 'gh-ran')
+        fake = self.write('gh', f'#!{sys.executable}\nopen({marker!r}, "w").close()\nprint("[]")\n')
+        os.chmod(fake, stat.S_IRWXU)
+        with open(lock, 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, _, err = self.run_main('file', os.path.join(KIT, 'findings.example.json'), '--gh', fake)
+        self.assertEqual(code, 1)
+        self.assertIn('another blindspot run holds', err)
+        self.assertFalse(os.path.exists(marker))
 
     def test_check(self):
         self.assertEqual(self.run_main('check', os.path.join(KIT, 'findings.example.json'))[:2], (0, ''))
