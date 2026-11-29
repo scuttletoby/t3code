@@ -261,6 +261,12 @@ woken with the result. `wait_list` and `wait_cancel` list and end them. While of
 judged nor delivered; listing and cancelling still work. Other fields set deadlines, limits per
 thread and how often each kind is checked.
 
+A unit wait on a unit systemd does not know when it is asked is refused (`invalid`): the unit has
+not started yet, or it ended and systemd forgot it, and counting it as ended would wake the thread at
+once every time (a parent asking before its child started the unit). `unit.missing: "ended"` asks
+for the old answer: it counts as ended at once. A wait stored while systemd knew the unit (and one
+stored before this rule) ends when systemd forgets it, as a transient unit's end.
+
 The same switch turns on the delegated result reminder: when a `delegate_task` child ends and its
 result has still not reached the idle parent a couple of minutes later (upstream's own wake did not
 land), the parent gets one queued message naming those tasks. A result counts as unread while it is
