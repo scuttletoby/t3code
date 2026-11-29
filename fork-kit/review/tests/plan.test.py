@@ -329,6 +329,34 @@ class Plan(Project):
         self.assertIn('.github/pr-queue.json is in ', err)
         self.assertIn('git cannot read it', err)
 
+    def rev(self, name):
+        return subprocess.run([*GIT, '-C', self.dir, 'rev-parse', name], capture_output=True, text=True, env=self.env,
+                              check=True).stdout.strip()
+
+    def test_a_base_tree_git_cannot_read_is_a_problem(self):   # #963 item 1
+        self.base_repo()
+        tree = self.rev('main^{tree}')
+        os.remove(os.path.join(self.dir, '.git', 'objects', tree[:2], tree[2:]))   # as a partial clone offline
+        err = self.plain(self.run_plan('--base', 'main'))
+        self.assertIn(f'git cannot read the tree of {self.rev("main")[:12]} ', err)
+        self.assertIn('to find .github/pr-queue.json', err)
+
+    def test_a_replace_ref_does_not_change_the_base_config(self):   # #963 item 2: the gate's safe flags
+        """The gate reads the base config with --no-replace-objects: a `refs/replace` entry that swaps the config's
+        blob for one without the review block changes nothing it reads, so the kit's plan must not change either."""
+        self.base_repo()
+        blob = self.rev('main:.github/pr-queue.json')
+        other = subprocess.run([*GIT, '-C', self.dir, 'hash-object', '-w', '--stdin'], input=json.dumps(QUEUE).encode(),
+                               capture_output=True, env=self.env, check=True).stdout.decode().strip()
+        self.git('replace', blob, other)
+        plain_git = subprocess.run([*GIT, '-C', self.dir, 'show', 'main:.github/pr-queue.json'], capture_output=True,
+                                   env=self.env, check=True).stdout
+        self.assertNotIn(b'"review"', plain_git, 'the fixture needs plain git to read the replaced blob')
+        code, out, err = self.run_plan('--base', 'main')
+        self.assertEqual((code, err), (0, ''), out)
+        self.assertNotIn('has no `review` block', out)
+        self.assertIn('weight: critical', out)
+
     def test_a_repository_the_gate_would_refuse_is_refused(self):   # #957 item 2: grafts change merge bases
         self.base_repo()
         for name in ('info/grafts', 'objects/info/alternates', 'shallow'):
@@ -367,20 +395,20 @@ class States(Project):
         self.assertIn('SKILL.md, "Lens prompt"', out)
 
     def test_no_queue_config_names_settings_under_another_name(self):   # #957 item 4
-        self.put('.github/fork-review-kit.json', {'version': 1, 'queue_config': '.github/fork-pr-queue.json'})
-        self.config(rel='.github/fork-pr-queue.json')
+        self.put('.github/team-review-kit.json', {'version': 1, 'queue_config': '.github/team-pr-queue.json'})
+        self.config(rel='.github/team-pr-queue.json')
         code, out, err = self.plan(changes(('M', 'src/storage/wallet.ts')))
         self.assertEqual((code, err), (0, ''))
         self.assertIn('no queue config .github/pr-queue.json', out)
-        self.assertIn('.github/fork-review-kit.json looks like kit settings under another name: if it is this '
-                      'project\'s, pass --settings .github/fork-review-kit.json', out)
-        code, out, err = self.plan(changes(('M', 'src/storage/wallet.ts')), '--settings', '.github/fork-review-kit.json')
+        self.assertIn('.github/team-review-kit.json looks like kit settings under another name: if it is this '
+                      'project\'s, pass --settings .github/team-review-kit.json', out)
+        code, out, err = self.plan(changes(('M', 'src/storage/wallet.ts')), '--settings', '.github/team-review-kit.json')
         self.assertEqual((code, err), (0, ''))
         self.assertNotIn('looks like kit settings', out)
         self.assertIn('weight: critical', out)
 
     def test_the_hint_only_when_no_settings_were_read(self):   # #957 item 4
-        self.put('.github/fork-review-kit.json', {'version': 1})
+        self.put('.github/team-review-kit.json', {'version': 1})
         self.put('.github/review-kit.json', {'version': 1})   # the project's own settings: nothing missing
         out = self.plan(changes(('M', 'a')))[1]
         self.assertIn('no queue config', out)
@@ -547,7 +575,14 @@ MUTATIONS = {
                                   "'diff', '--name-status', '-z', '-M', f'{base}...HEAD'], capture_output=True)"
                                   ".stdout.decode()), None",
                                   (Plan, 'test_base_reads_paths_whatever_the_repository_git_settings')),
-    'the config is read from the base': ("['git', '-C', root, 'show', f'{base}:{path}']", "['false']",
+    'a base tree git cannot read is a problem': ("        raise Problem(f'git cannot read the tree of {base[:12]} in {root} to find",
+                                                 "        return None\n        raise Problem(f'git cannot read the tree of "
+                                                 "{base[:12]} in {root} to find",
+                                                 (Plan, 'test_a_base_tree_git_cannot_read_is_a_problem')),
+    "git runs with the gate's safe flags": ("['git', *head_check.GIT_SAFE, '-C', root, *a]", "['git', '-C', root, *a]",
+                                            (Plan, 'test_a_replace_ref_does_not_change_the_base_config')),
+    'the config is read from the base': ("r = git(root, 'show', f'{base}:{path}')",
+                                         "r = subprocess.run(['false'], capture_output=True)",
                                          (Plan, 'test_base_reads_the_config_and_changes_from_git')),
 }
 
