@@ -196,6 +196,7 @@
     "src/fork/stopFinishedChildren.test.ts": 4.8,
     "src/fork/threadRoleTargets.test.ts": 3.4,
     "src/fork/threadRoleTargetsLayer.test.ts": 5.3,
+    "src/fork/threadRolesTool.test.ts": 3.2,
     "src/fork/workerWakeSlots.test.ts": 3.9,
     "src/git/GitManager.test.ts": 145.7,
     "src/git/GitWorkflowService.test.ts": 3.8,
