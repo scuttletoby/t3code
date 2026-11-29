@@ -13,7 +13,9 @@ uses the same setting name with the default `true`; the fork keeps `false` throu
 Every fork setting, its default, the reason and where it was decided are listed in one place:
 [`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). All are off
 except `headlessUsageRefreshInterval`, which reads usage limits every 10 minutes while no client
-watches; it changes nothing on the machine, and `0` turns it off.
+watches; it changes nothing on the machine, and `0` turns it off. `antigravityUsageLimits` is on
+too: a Google account Antigravity instance reads its plan limits from its own CLI at most every 10
+minutes, also read only; `false` turns it off.
 
 ### What guards it
 
