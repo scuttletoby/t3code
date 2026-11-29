@@ -19,6 +19,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
+import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -139,6 +140,8 @@ export const layerRoutes = Layer.mergeAll(
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
   PromptMirror.layer,
+  // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
+  ChildPullRequestWatch.layer,
 );
 
 /**
