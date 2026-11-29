@@ -68,6 +68,11 @@ const ReviewRulesFields = {
   lensRunners: Schema.optionalKey(Schema.Record(ReviewLensName, ReviewRunner)),
   /** A weight without an entry uses `runner` (the review kit's `weight_runners`). */
   weightRunners: Schema.optionalKey(ReviewWeightRunners),
+  /**
+   * A second reviewer per weight, as a lens of its own (`REVIEW_SECOND_LENS`): `lens_start` starts it
+   * with the other lenses of a change of that weight, on this runner (another model family, say).
+   */
+  secondReviewers: Schema.optionalKey(ReviewWeightRunners),
   stateQuestion: Schema.optionalKey(
     TrimmedString.check(Schema.isMinLength(20), Schema.isMaxLength(600)),
   ),
@@ -111,6 +116,7 @@ export interface ReviewRulesValues {
   readonly runner: ReviewRunner;
   readonly lensRunners: Readonly<Record<ReviewLensName, ReviewRunner>>;
   readonly weightRunners: ReviewWeightRunners;
+  readonly secondReviewers: ReviewWeightRunners;
   readonly stateQuestion: string;
   readonly minors: ReviewMinors;
   readonly configPath: string;
@@ -129,6 +135,8 @@ export const REVIEW_RULES_RECOMMENDED: ReviewRulesValues = {
   lensRunners: { approach: { driver: CLAUDE, model: "claude-fable-5-2", effort: "high" } },
   // None: every lens runs on `runner` (high), whatever its change's weight.
   weightRunners: {},
+  // None: no second reviewer starts, whatever its change's weight.
+  secondReviewers: {},
   stateQuestion:
     "What happens when this runs again, stops half-way, or meets existing, old or empty state?",
   // Small findings are fixed in the same pull request or dropped (the review kit's default).
@@ -145,7 +153,8 @@ export type EffectiveReviewRules =
 /**
  * The rules for one project. A project override replaces the server's value whole (none: the
  * server's). Off, absent or unreadable is off; otherwise the preset's values with each field the
- * value writes out winning (`lensRunners` per lens, `weightRunners` per weight).
+ * value writes out winning (`lensRunners` per lens, `weightRunners` and `secondReviewers` per
+ * weight).
  */
 export function effectiveReviewRules(
   serverValue: ReviewRules | undefined,
@@ -163,11 +172,16 @@ export function effectiveReviewRules(
     value.lensRunners,
   );
   const weightRunners: ReviewWeightRunners = { ...preset.weightRunners, ...value.weightRunners };
+  const secondReviewers: ReviewWeightRunners = {
+    ...preset.secondReviewers,
+    ...value.secondReviewers,
+  };
   return {
     preset: "recommended",
     runner: value.runner ?? preset.runner,
     lensRunners,
     weightRunners,
+    secondReviewers,
     stateQuestion: value.stateQuestion ?? preset.stateQuestion,
     minors: value.minors ?? preset.minors,
     configPath: value.configPath ?? preset.configPath,
@@ -200,6 +214,22 @@ export function reviewWeightRunner(
       ? rules.weightRunners[weight]
       : undefined) ?? rules.runner
   );
+}
+
+/**
+ * The lens name a second reviewer posts as. The gate does not require it, but once it has posted,
+ * the gate reads it as any other lens: its findings hold the head, and it must read the head.
+ */
+export const REVIEW_SECOND_LENS = "second-review";
+
+/** The second reviewer of a change of `weight`, or null: none for that weight. Never a prototype's key. */
+export function reviewSecondRunner(
+  rules: Extract<EffectiveReviewRules, { readonly preset: "recommended" }>,
+  weight: ReviewWeight,
+): ReviewRunner | null {
+  return Object.hasOwn(rules.secondReviewers, weight)
+    ? (rules.secondReviewers[weight] ?? null)
+    : null;
 }
 
 /** A key nobody defined (a typo, or a field from a newer build) is an error, never dropped. */
