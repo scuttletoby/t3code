@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -IB
+"""reservations: the daily reminder of the memory reservations in reserve.d (fork-kit/heavy, "Reservations").
+Report only: it never deletes a line.
+
+A reservation keeps memory back from every other piece of work on the machine, so one nobody remembers starves
+the machine for good (one stayed 13 days and nobody was told). Every reservation ends (its until=, its ttl=, else 7
+days after its file was last written), and this check names each one in the daily report:
+
+  reservations.active            info   it holds now, with its end
+  reservations.ending            warn   it ends within soonDays: renew it (a later until=) or let it end
+  reservations.expired           warn   past its end it holds nothing: delete the line
+  reservations.ignored           warn   a line that is not "<MB or kind> <absolute folder> ...": holds nothing
+  reservations.unreadable        warn   a file (or the folder) that cannot be read: holds nothing
+  reservations.folder-missing    warn   it holds memory for a folder that does not exist
+  reservations.file-time-future  warn   its file was written "in the future": its end counts from then
+  reservations.not-installed     info   no t3-capacity here (the heavy kit is not installed)
+
+The reading is the heavy kit's own (`t3-capacity --reservations`, lib/heavy_facts.py reservation_listing): the
+same rules the gate uses, one source. Its clock decides what has ended. Each finding's `where` is the reservation
+file (a machine path), so the report issue only counts them and the local report names them.
+
+Options:
+  command      "/usr/local/libexec/heavy/current/bin/t3-capacity": the heavy kit's t3-capacity, not a wrapper
+  reserveDir   the reservations folder (default: the tool's own, ~/.config/t3-capacity/reserve.d)
+  soonDays     2: a reservation that ends within this many days is "ending"
+"""
+import datetime, json, os, shutil, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+DEFAULT_COMMAND = '/usr/local/libexec/heavy/current/bin/t3-capacity'
+
+ctx = read_context()
+opt = ctx['options']
+cmd = opt.get('command') or DEFAULT_COMMAND
+soon_days = opt.get('soonDays', 2)
+if type(soon_days) not in (int, float) or not 0 <= soon_days <= 365:
+    sys.exit('soonDays must be a number of days from 0 to 365')
+reserve_dir = opt.get('reserveDir')
+if reserve_dir is not None and not (isinstance(reserve_dir, str) and (os.path.isabs(reserve_dir)
+                                                                      or reserve_dir.startswith('~/'))):
+    sys.exit('reserveDir must be an absolute path or start with "~/"')
+exe = cmd if os.path.isabs(cmd) else shutil.which(cmd)
+if not exe or not os.access(exe, os.X_OK):
+    emit('reservations.not-installed', 'info', f'no t3-capacity here ({cmd}): reservations not listed', '',
+         'install the heavy kit, or drop this check')
+    sys.exit(0)
+env = dict(os.environ)
+if reserve_dir:
+    env['T3_CAPACITY_RESERVE_DIR'] = os.path.expanduser(reserve_dir)
+p = subprocess.run([exe, '--reservations'], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                   env=env)
+# anything but one listing object is a failed check (one gardener.check-failed finding), never "no reservations"
+if p.returncode != 0:
+    sys.exit(f't3-capacity --reservations exited with {p.returncode}: {(p.stderr or p.stdout).strip()[-200:]}')
+try:
+    listing = json.loads(p.stdout)
+    if not (isinstance(listing, dict) and listing.get('v') == 1 and isinstance(listing.get('entries'), list)):
+        raise ValueError('not a reservations/1 listing')
+    now = datetime.datetime.fromisoformat(listing['at'])
+except (ValueError, KeyError, TypeError) as e:
+    sys.exit(f't3-capacity --reservations gave no listing ({e}); is `command` a wrapper that prints a line first?')
+folder = listing.get('dir') or ''
+days = listing.get('defaultDays', 7)
+
+
+def where(e):
+    return os.path.join(folder, e['file']) if e.get('file') else folder
+
+
+def name(e):
+    return f'{e["file"]}:{e["line"]}' if e.get('line') else (e.get('file') or 'the reservations folder')
+
+
+def size(e):
+    return f'{e["mb"]} MB' if e.get('mb') is not None else f'the cost of a {e.get("kind")} job'
+
+
+def ends(e):
+    how = {'until': '', 'ttl': ' (its ttl=: touch the file to renew it)',
+           'default': f' (no until=: {days} days after its file was last written)'}
+    return f'until {e["until"]}{how.get(e.get("endsFrom"), "")}'
+
+
+for e in listing['entries']:
+    if not isinstance(e, dict):
+        sys.exit('t3-capacity --reservations gave an entry that is not an object')
+    state, w = e.get('state'), where(e)
+    if state == 'unreadable':
+        emit('reservations.unreadable', 'warn', f'reservation {name(e)} cannot be read ({e.get("note")}): it holds '
+             'nothing', w, 'fix its mode or text, or delete it')
+        continue
+    if state == 'ignored':
+        emit('reservations.ignored', 'warn', f'reservation {name(e)} is not "<MB or kind> <absolute folder> '
+             f'[until=...]" ({e.get("note")}): it holds nothing', w, 'fix the line or delete it')
+        continue
+    if state == 'expired':
+        emit('reservations.expired', 'warn', f'reservation {name(e)} ({size(e)} for {e["folder"]}) expired, '
+             f'{ends(e)}: it holds nothing now', w, 'delete the line (or give it a new until= if it is still needed)')
+        continue
+    if state != 'active':
+        sys.exit(f't3-capacity --reservations gave an entry of state {state!r}')
+    left = datetime.datetime.fromisoformat(e['endsAt']) - now
+    text = f'reservation {name(e)} holds {size(e)} for {e["folder"]} {ends(e)}'
+    if left <= datetime.timedelta(days=soon_days):
+        emit('reservations.ending', 'warn', f'{text}: it ends in {max(0, int(left.total_seconds() // 3600))} h',
+             w, 'give it a later until= if it is still needed, or delete the line when the work is done')
+    else:
+        emit('reservations.active', 'info', text, w, 'delete the line once the work is done (it ends by itself then)')
+    if e.get('folderMissing'):
+        emit('reservations.folder-missing', 'warn', f'reservation {name(e)} holds {size(e)} for {e["folder"]}, '
+             'which does not exist', w, 'delete the line, or fix its folder')
+    if e.get('fileTimeFuture'):
+        emit('reservations.file-time-future', 'warn', f'reservation {name(e)}: its file was last written in the '
+             f'future, so its end ({e["until"]}) counts from then', w,
+             'check the clock, then `touch` the file (or give the line an until=)')
