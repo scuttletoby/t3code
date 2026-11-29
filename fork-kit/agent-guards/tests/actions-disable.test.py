@@ -4796,11 +4796,13 @@ class Issue1208PipeIntoShellTest(Case):
         self.check(['bash -n +n a.sh', 'bash -ni a.sh', 'cat a.sh | bash -n +n', 'sh -n -i < a.sh'], True)
 
     def test_xargs_into_sh_c_is_judged_by_its_script(self):
-        # security lens major 3: these pass on main; the first head refused them (jq, cut were on a deny list)
+        # security lens major 3: these pass on main; the first head refused them (jq, cut were on a deny list).
+        # The name goes in as an argument ("$1"): pasted into the text (`sh -c 'echo {}'`) it is shell code (#1208)
         self.check(["""jq -r '.a[]' d.json | xargs -I{} sh -c 'echo "$1"' _ {}""",
                     """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
-                    "jq -r '.a[]' d.json | xargs -I{} bash -c 'echo {}'",
-                    "git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show {} | head -3'",
+                    """jq -r '.a[]' d.json | xargs -I{} bash -c 'echo "$1"' _ {}""",
+                    """git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show "$1" | head -3' _ {}""",
+                    'git log --format=%h | cut -c1-7 | xargs -I{} git show {}',
                     'jq -r .a d.json | xargs -n1 gh pr view', 'git log --oneline | head',
                     'grep -c x a.sh | sort | uniq -c', 'gzip -dc x.gz | wc -c',
                     "gzip -dc x.gz | python3 -c 'import sys; print(len(sys.stdin.read()))'",
@@ -5041,8 +5043,11 @@ class Issue1208RunnersTest(Case):
                     "mytool | xargs -I{} sh -c 'eval {}'", """mytool | xargs -I{} bash -c 'echo; sh -c "bash {}"'""",
                     "mytool | xargs -I{} sh -ec 'cd /tmp && {} --x'", "mytool | xargs -I{} sudo bash -c 'sh {}'",
                     "mytool | xargs -I{} sh -c 'python3 {}'"], True, d)
-        self.check(["mytool | xargs -I{} sh -c 'echo {}'", """mytool | xargs -I{} sh -c 'echo "$1"' _ {}""",
-                    "mytool | xargs -I{} bash -c 'git show {} | head -3'"], False, d)
+        self.check(["""mytool | xargs -I{} sh -c 'echo "$1"' _ {}""", "mytool | xargs -I{} echo {}",
+                    """mytool | xargs -I{} bash -c 'git show "$1" | head -3' _ {}"""], False, d)
+        # pasted into the text, the name is shell code (`x; bash off.sh`): refused
+        self.check(["mytool | xargs -I{} sh -c 'echo {}'", "mytool | xargs -I{} bash -c 'git show {} | head -3'"],
+                   True, d)
         # a script handed the name as an argument may run it ("$1"): the guard does not follow it, so no proof
         self.check(["mytool | xargs -I{} sh -c 'bash ok.sh {}'", """mytool | xargs -I{} sh -c 'bash ok.sh "$0"' {}"""],
                    True, d)
@@ -5111,13 +5116,15 @@ class Issue1208RunnersTest(Case):
              # names after the text: $0 $1 .. of it
              """jq -r '.a[]' d.json | xargs -n1 sh -c 'bash "$0"'""",
              """jq -r '.a[]' d.json | xargs sh -c 'for f; do bash "$f"; done' sh"""])
-        # data only: #1404's allow list, and reads of the name in a loop, a test or into /dev/null
+        # data only: #1404's allow list, and reads of the name in a loop, a test or into /dev/null, the name
+        # handed in as an argument ("$1", "$0")
         self.check(["""jq -r '.a[]' d.json | xargs -I{} sh -c 'echo "$1"' _ {}""",
                     """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
-                    "jq -r '.a[]' d.json | xargs -I{} bash -c 'echo {}'",
-                    "git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show {} | head -3'",
-                    """jq -r '.a[]' d.json | xargs -I{} sh -c 'for f in {}; do echo "$f"; done'""",
-                    "jq -r '.a[]' d.json | xargs -I{} sh -c 'test -f {} && cat {} > /dev/null 2>&1'"], False)
+                    """jq -r '.a[]' d.json | xargs -I{} bash -c 'echo "$1"' _ {}""",
+                    """git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show "$1" | head -3' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -I{} sh -c 'for f in "$1"; do echo "$f"; done' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -I{} sh -c 'test -f "$1" && cat "$1" > /dev/null 2>&1' _ {}"""],
+                   False)
 
     def test_xargs_replace_into_a_word_that_takes_shell_text(self):
         # flock -c, parallel, su -c, trap, a BASH_ENV before the shell and a git alias count as running the name;
@@ -5161,6 +5168,68 @@ class Issue1208RunnersTest(Case):
         self.write('list.txt', 'off.sh\n', 0o644)
         self.check(["find . -name '*.sh' -exec bash -n {} \\;"], False)
         self.refused_both_ways(['ls | xargs --rep=X bash X', 'xargs --arg-f list.txt bash'])
+
+    def test_a_name_pasted_into_shell_text_is_shell_code(self):
+        # PR #1429 round 1: a name the guard cannot follow, pasted by xargs -I{} into a shell's -c text, is read by
+        # that shell as code: the name `x; bash off.sh` runs off.sh. Refused; the hint names the "$1" form
+        self.write('d.json', '{"a": ["x; bash off.sh"]}', 0o644)
+        self.write('x; bash off.sh', 'hi\n', 0o644)
+        src = "jq -r '.a[]' d.json | xargs -I{} "
+        cmds = [src + t for t in (
+            "sh -c 'echo {}'", "bash -c 'git show {} | head -3'", """sh -c 'for f in {}; do echo "$f"; done'""",
+            "sh -c 'test -f {} && cat {} > /dev/null 2>&1'", """sh -c 'echo "{}"'""", "sh -c 'cat \"$1\" {}' _ {}",
+            "sudo sh -c 'echo {}'")] + [
+            "git ls-files | xargs -I{} sh -c 'echo {}'", "jq -r '.a[]' d.json | xargs -I@ sh -c 'echo @'",
+            "jq -r '.a[]' d.json | xargs --replace sh -c 'echo {}'", 'find "$D" -exec sh -c \'echo {}\' \\;',
+            # names the guard can follow are each pasted in and read
+            "ls | xargs -I{} sh -c 'echo {}'", "find . -name 'x;*' -exec sh -c 'echo {}' \\;"]
+        self.refused_both_ways(cmds)
+        for cmd in cmds[:3] + cmds[7:9]:
+            with self.subTest(hint=cmd):
+                self.assertIn('"$1"', self.g.decide(cmd, self.dir, self.env))
+        # the name as an argument, read only: passes, also from a source or a folder the guard cannot follow
+        self.check([src + t for t in (
+            """sh -c 'echo "$1"' _ {}""", """sh -c 'cat "$1"' _ {}""", """bash -c 'git show "$1" | head -3' _ {}""",
+            'echo {}', 'git show {}', 'grep -l x {}')] + [
+            """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
+            """find "$D" -exec sh -c 'cat "$1"' _ {} \\;""", """find . -exec sh -c 'cat "$1"' _ {} \\;""",
+            """find . -exec sh -c 'cat "$@"' _ {} +""", """ls | xargs -I{} sh -c 'echo "$1"' _ {}"""], False)
+
+    def test_the_words_after_a_shell_text_are_its_positional_words(self):
+        # code lens minor: `sh -c 'bash "$1"' _ off.sh` runs off.sh; the text is read with $0 $1 .. bound
+        self.refused_both_ways([
+            """bash -c 'bash "$1"' _ off.sh""", """sh -c '. "$0"' off.sh""", """sh -c 'bash "${2}"' _ ok.sh off.sh""",
+            """sh -c '"$1"' _ ./off.sh""", """sh -c 'for f in "$@"; do bash "$f"; done' _ ok.sh off.sh""",
+            """find . -name off.sh -exec sh -c 'bash "$1"' _ {} \\;""",
+            """find . -name off.sh -exec sh -c 'bash "$1"' _ {} +""",
+            """ls | xargs -I{} sh -c 'bash "$1"' _ {}"""])
+        self.check(["""bash -c 'bash "$1"' _ ok.sh""", """sh -c 'echo "$1"' _ off.sh""",
+                    """sh -c 'bash "$1"' off.sh ok.sh""", """find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \\;"""],
+                   False)
+
+    def test_a_shift_in_a_loop(self):
+        # code lens minor: a shift in a loop moves the words on each round, so every word may be "$1"
+        self.refused_both_ways([
+            'f() { while [ $# -gt 0 ]; do bash "$1"; shift; done; }; f ok.sh ok.sh off.sh',
+            'f() { for _ in 1 2 3; do bash "$1"; shift; done; }; f ok.sh ok.sh off.sh',
+            'f() { until [ $# -eq 0 ]; do sh "$1"; shift; done; }; f ok.sh off.sh',
+            # each word of the loop's list, not only the first; `for x; do` loops over "$@"
+            'f() { for x in "$@"; do bash "$x"; done; }; f ok.sh off.sh',
+            'f() { for x; do bash "$x"; done; }; f ok.sh off.sh',
+            """sh -c 'for f; do bash "$f"; done' _ ok.sh off.sh"""])
+        self.check(['f() { while [ $# -gt 0 ]; do echo "$1"; shift; done; }; f off.sh',
+                    'f() { for x in "$@"; do echo "$x"; done; }; f ok.sh off.sh', 'f() { bash "$@"; }; f ok.sh off.sh',
+                    'f() { while [ $# -gt 0 ]; do bash "$1"; shift; done; }; f ok.sh ok.sh'], False)
+
+    def test_find_that_follows_links(self):
+        # code lens minor: find -L / -follow goes into a linked folder; a loop of links is walked once
+        self.write('sub/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        os.makedirs(os.path.join(self.dir, 'q'))
+        os.symlink('../sub', os.path.join(self.dir, 'q', 'l'))
+        os.symlink('..', os.path.join(self.dir, 'q', 'up'))
+        self.refused_both_ways(['find -L q -name off2.sh -exec bash {} \\;',
+                                'find q -follow -name off2.sh -exec bash {} \\;', 'find -L q -exec bash {} +'])
+        self.check(['find q -name off2.sh -exec bash {} \\;', 'find -L q -name ok2.sh -exec bash {} \\;'], False)
 
 
 if __name__ == '__main__':
