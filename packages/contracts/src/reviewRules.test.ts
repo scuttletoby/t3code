@@ -13,6 +13,7 @@ import {
   type ReviewRules,
   effectiveReviewRules,
   reviewLensRunner,
+  reviewSecondRunner,
 } from "./reviewRules.ts";
 import { ProjectSettingsOverrides, ServerSettings, ServerSettingsPatch } from "./settings.ts";
 
@@ -49,6 +50,12 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
   ],
   ["a weight runner that is null", { ...ON, weightRunners: { critical: null } }],
   ["weight runners as a list", { ...ON, weightRunners: [RUNNER] }],
+  ["an unknown second reviewer weight", { ...ON, secondReviewers: { heavy: RUNNER } }],
+  [
+    "a second reviewer without a model",
+    { ...ON, secondReviewers: { critical: { driver: "codex", effort: "high" } } },
+  ],
+  ["a second reviewer that is null", { ...ON, secondReviewers: { normal: null } }],
   // A reader that looks a lens up by name would find Object.prototype's own function.
   ["a lens named after an object built-in", { ...ON, lensRunners: { constructor: RUNNER } }],
   ["a short state question", { ...ON, stateQuestion: "  Does it rerun?        " }],
@@ -223,6 +230,24 @@ describe("effectiveReviewRules", () => {
     // Never through the prototype: a weight is looked up as an own key only.
     const plain = { ...rules, weightRunners: { ...rules.weightRunners } };
     expect(reviewLensRunner(plain, "code", "constructor" as "critical")).toEqual(RUNNER);
+  });
+
+  it("names a second reviewer only for a weight the value gives one", () => {
+    const OTHER = { driver: "codex", model: "gpt-5.5", effort: "high" };
+    const none = effectiveReviewRules(read(ON));
+    if (none.preset === "off") throw new Error("expected the rules on");
+    expect(none.secondReviewers).toEqual({});
+    for (const weight of ["critical", "normal", "light"] as const) {
+      expect(reviewSecondRunner(none, weight)).toBeNull();
+    }
+    const rules = effectiveReviewRules(read({ ...ON, secondReviewers: { critical: OTHER } }));
+    if (rules.preset === "off") throw new Error("expected the rules on");
+    expect(reviewSecondRunner(rules, "critical")).toEqual(OTHER);
+    expect(reviewSecondRunner(rules, "normal")).toBeNull();
+    // A second reviewer is no lens runner: every lens keeps its own.
+    expect(reviewLensRunner(rules, "code", "critical")).toEqual(REVIEW_RULES_RECOMMENDED.runner);
+    const plain = { ...rules, secondReviewers: { ...rules.secondReviewers } };
+    expect(reviewSecondRunner(plain, "constructor" as "critical")).toBeNull();
   });
 
   it("looks a lens's runner up by its own name only, never through the prototype", () => {
