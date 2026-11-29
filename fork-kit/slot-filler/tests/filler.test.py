@@ -1224,6 +1224,30 @@ class Backlog(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1'])
 
+    def test_a_queue_item_refused_for_good_keeps_no_slot_and_says_so_once(self):
+        self.item('w1')
+        self.standing('b1')
+        self.standing('b2', priority=-1)
+        self.w.api.refuse_next = [('model_unavailable', 'no such model')]
+        self.run_filler()                                   # w1 refused for a reason that never clears
+        self.assertEqual(self.started_ids(), ['b1'])        # the backlog takes the slot in the same run
+        self.settle_all()
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()                                   # w1 still backs off: no slot kept for it
+        self.assertEqual(self.started_ids(), ['b1', 'b2'])
+        lines = [l for l in self.log_lines() if 'not keeping a slot on local for w1: refused model_unavailable' in l]
+        self.assertEqual(len(lines), 1)
+        self.assertFalse(any('keeping a slot on local for w1' in l and 'not' not in l for l in self.log_lines()))
+
+    def test_a_queue_item_refused_for_usage_keeps_no_slot_in_the_same_run(self):
+        self.meter('claude-anne', 40)
+        self.item('w1', account=['claude-anne'])
+        self.standing('b1')
+        self.w.api.refuse_next = [('usage_pacing_hold', 'claude-anne is ahead of pace')]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1'])        # only the account backs off; the slot is free
+        self.assertFalse(any('keeping a slot' in l for l in self.log_lines()))   # neither kept nor "not kept"
+
     def test_a_queue_item_named_like_a_repeat_run_is_refused_not_overwritten(self):
         self.cfg['machines']['local']['maxAgents'] = 3
         self.standing('r', repeat=30)
@@ -1515,6 +1539,13 @@ MUTATIONS = {
     'a backing-off queue item keeps its slot': (
         "        self.hold(backing, counts)                                   # also while they back off\n", "",
         'Backlog.test_a_queue_item_backing_off_keeps_its_slot_from_the_backlog'),
+    'a refusal that never clears keeps no slot': (
+        "        return code not in DEFINITE or code in CLEARS\n", "        return True\n",
+        'Backlog.test_a_queue_item_refused_for_good_keeps_no_slot_and_says_so_once'),
+    'a usage refusal keeps no slot': (
+        "        if code and code.startswith('usage_'):\n            return None                   # quiet",
+        "        if False:\n            return None                   # quiet",
+        'Backlog.test_a_queue_item_refused_for_usage_keeps_no_slot_in_the_same_run'),
     'repeat run ids may not clash': (
         "            if clash:\n", "            if False:\n",
         'Backlog.test_a_queue_item_named_like_a_repeat_run_is_refused_not_overwritten'),

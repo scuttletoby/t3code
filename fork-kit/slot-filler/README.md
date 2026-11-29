@@ -93,8 +93,11 @@ it") and queues one `lens` item pinned to that head, with role `review`. A new h
 
 Queue items always go first: the backlog only fills the slots that are still free after every ready queue item
 that fits was started. A ready queue item that a machine backs off for (after a refusal: 1 to 15 minutes) keeps
-one slot there from the backlog meanwhile ("keeping a slot on X for Y"); one that waits only for an account's
-usage keeps none. Within the backlog the order is the queue's (priority, then age). The same machine,
+one slot there from the backlog meanwhile ("keeping a slot on X for Y"), but only after a refusal that clears on
+its own (`parent_not_active`, `provider_unavailable`, `thread_not_sendable`, `request_rejected`) or an unclear
+answer. One refused for a reason about the item itself (`model_unavailable`, `capability_denied`,
+`invalid_request`, ...) keeps none ("not keeping a slot on X for Y", logged once): fix or remove it. One refused
+for an account's usage (`usage_pacing_hold`, in this run or an earlier one) keeps none either. Within the backlog the order is the queue's (priority, then age). The same machine,
 account, usage and capacity rules apply, with the same request ids, markers and atomic move. A backlog item with
 the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
 like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the

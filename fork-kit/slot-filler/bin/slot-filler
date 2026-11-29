@@ -59,6 +59,11 @@ DEFINITE = frozenset((
     'runtime_mode_escalation_denied', 'interaction_mode_escalation_denied', 'task_not_found', 'thread_not_found',
     'run_not_found', 'thread_not_sendable', 'invalid_request', 'thread_credential_required', 'target_required',
     'usage_pacing_hold', 'slots_full', 'parent_missing', 'request_rejected', 'bad_request'))
+# Definite refusals that clear on their own (a parent run starts, a provider comes back, a new request id): a queue
+# item refused with one keeps a slot while it backs off. Any other definite refusal (model_unavailable,
+# capability_denied, invalid_request, ...) is about the item itself and does not clear, and a usage refusal holds
+# only that account: neither keeps a slot. An unclear answer (not in DEFINITE) keeps one: it may clear.
+CLEARS = frozenset(('parent_not_active', 'provider_unavailable', 'thread_not_sendable', 'request_rejected'))
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
                       'Read {rules} fully and follow it. It is your whole brief.\n')
 
@@ -673,6 +678,14 @@ class Filler:
         """Why the item waits on this machine after refusals, or None."""
         return self.backoff(iid, ('machines', name), name)
 
+    def keeps_slot(self, code):
+        """Whether a queue item backing off after this code keeps a slot on that machine (see CLEARS)."""
+        return code not in DEFINITE or code in CLEARS
+
+    def last_code(self, iid, name):
+        m = ((self.read_request(iid) or {}).get('machines') or {}).get(name)
+        return m.get('lastCode') if isinstance(m, dict) else None
+
     def held(self, iid, name, account):
         """Why this account waits on this machine after the server's usage refusals, or None."""
         return self.backoff(iid, ('accounts', name, account), f'{account} on {name}')
@@ -1013,7 +1026,7 @@ class Filler:
                 backoff = self.waiting_on(it['id'], name)
                 if backoff:
                     reasons.append(backoff)
-                    backed = backed or name
+                    backed = backed or self.hold_on(it, name, self.last_code(it['id'], name))
                     continue
                 r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'])
                 account = skipped = None
@@ -1040,7 +1053,7 @@ class Filler:
                 if got == 'slots_full':
                     full.add(name)
                 elif got != 'brief':
-                    backed = backed or name       # backs off there now
+                    backed = backed or self.hold_on(it, name, got)    # backs off there now
                 reasons.append(f'{name} refused {got}')
             else:
                 self.note(key, f'waiting {it["id"]}: no machine has room ({"; ".join(reasons)})')
@@ -1048,10 +1061,22 @@ class Filler:
                     backing.append((it, backed))
         return backing
 
+    def hold_on(self, it, name, code):
+        """The machine a queue item backing off after `code` keeps a slot on, or None: a usage refusal keeps none
+        (it holds only that account; it may last hours and other accounts' backlog work can run), nor does a
+        refusal that never clears on its own (logged once). Both are definite codes outside CLEARS."""
+        if code and code.startswith('usage_'):
+            return None                   # quiet: the account's wait is logged where it is set
+        if not self.keeps_slot(code):
+            self.note(f'nohold/{it["id"]}', f'not keeping a slot on {name} for {it["id"]}: refused {code}, which '
+                      'does not clear on its own; fix or remove the queue item')
+            return None
+        return name
+
     def hold(self, backing, counts):
         """Queue items always go first, also while they back off (1 to 15 minutes): each keeps one slot on the
-        machine it waits for, so backlog work does not take it for a whole run. Usage waits keep none (they may
-        last hours, and other accounts' backlog work can run)."""
+        machine it waits for, so backlog work does not take it for a whole run. Usage waits and refusals that
+        never clear keep none (see hold_on)."""
         for it, name in backing:
             c = counts.setdefault(name, {'agents': 0, 'writers': 0})
             c['agents'] += 1
