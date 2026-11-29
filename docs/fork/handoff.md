@@ -76,9 +76,20 @@ default), a handoff runs as before.
   for a person or a later part of
   [#877](https://github.com/scuttletoby/t3code/issues/877).
 
-Nothing is stored for it: each read of the thread (the turn end, the settle, the send) reads the
-paces again, so a restart or a second trigger decides from the usage of its own moment, and the
-handoff's per-run ids still send it at most once.
+- A thread moves off an account once per reset window. When a sent handoff moved the new session
+  off a spent account, T3 keeps that move (from, to, when, and when the spent account's full
+  windows reset) in `handoff-account-moves.json` in the server's state folder. Until that reset
+  (with no reset time: until the account it left has room again; never more than a week), the
+  order moves the thread nowhere else: a spent account hands off nothing for it, and a size, idle
+  or pressed handoff starts on the thread's own account. The message's `Account order:` line says
+  so and when it may move again. A move by the model setting alone (no spent account) is not kept.
+- The move is kept after the send. A file that cannot be read counts as no move, and one that
+  cannot be written is logged: at worst the thread moves once more, never stays held on a spent
+  account. A kept move older than a week is dropped at the next write.
+
+Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the
+settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of
+its own moment, and the handoff's per-run ids still send it at most once.
 
 ## Hand off now
 
