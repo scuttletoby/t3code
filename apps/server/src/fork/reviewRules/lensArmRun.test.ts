@@ -112,8 +112,13 @@ interface Fake {
   reads: string[];
   /** Workflow runs whose latest jobs cannot be read (a gh timeout, or more than 100 jobs). */
   jobsReadFails: Set<number>;
-  /** A newer workflow run, with no job yet, that starts once the step has read the first latest jobs. */
+  /**
+   * A workflow run GitHub lists once the step has read the first latest jobs: a newer one (with no job yet, or one
+   * that already ended), or a new attempt of a run listed before.
+   */
   startsMidPlan: [number, WorkflowRunRead] | null;
+  /** What happens on GitHub right after T3's re-run of a job (a newer run of another workflow starts, say). */
+  onRerun: (job: number) => void;
 }
 
 let clock = 0;
@@ -175,6 +180,7 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
     reads: [],
     jobsReadFails: new Set(),
     startsMidPlan: null,
+    onRerun: () => {},
     ...over,
   };
   const read = (what: string) =>
@@ -286,7 +292,12 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
         for (const one of f.runs.get(sha) ?? []) {
           if (one.workflowRun !== null) workflowRunOf(one.workflowRun);
         }
-        return [...f.workflowRuns].map(([id, { workflow, status }]) => ({ id, workflow, status }));
+        return [...f.workflowRuns].map(([id, { workflow, status, attempt }]) => ({
+          id,
+          workflow,
+          status,
+          attempt: attempt ?? 1,
+        }));
       }),
     latestJobs: (id) =>
       Effect.gen(function* () {
@@ -325,12 +336,14 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
                 f.workflowRuns.set(old.workflowRun!, {
                   ...read,
                   status: "queued",
+                  attempt: (read.attempt ?? 1) + 1,
                   jobs: (read.jobs ?? []).map((id) => (id === job ? job + 1000 : id)),
                 });
               }
             }
           }
         }
+        f.onRerun(job);
         return answer;
       }),
     pause: Effect.gen(function* () {
@@ -1142,6 +1155,83 @@ describe("lens_arm re-runs the head check's red runs once armed (review rules T5
           result.next,
           "but workflow run 2 (pending) of the same workflow has no head_check",
         );
+      }),
+  );
+
+  it.effect(
+    "a newer run that ended with no head_check run (cancelled while queued): the older red run is re-run",
+    () =>
+      Effect.gen(function* () {
+        // Cancelled while it waited in a concurrency group, or a startup failure: it never judges the head.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 100, status: "completed", jobs: [] }],
+          ]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11]);
+        assert.deepStrictEqual(result.headChecks?.notes, []);
+        // One that starts and ends between the two list reads: its check runs were never read, so it still counts.
+        const late = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "completed", jobs: [11] }]]),
+          startsMidPlan: [2, { workflow: 100, status: "completed", jobs: [] }],
+        });
+        const second = yield* runLensArm(late.world, { pr: 7 });
+        assert.deepStrictEqual(late.fake.reruns, []);
+        assert.include(second.next, "Workflow run 2 of the same workflow started on this head");
+        // The next call reads it: it made no head_check run, so the older red run is re-run then.
+        const third = yield* runLensArm(late.world, { pr: 7 });
+        assert.strictEqual(third.state, "armed", third.next);
+        assert.deepStrictEqual(late.fake.reruns, [11]);
+      }),
+  );
+
+  it.effect(
+    "a new attempt of the run starts and ends between the two list reads: its red job is not re-run twice",
+    () =>
+      Effect.gen(function* () {
+        // A re-run by hand, or another lens_arm call: the jobs read on the first list name the old attempt.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([[1, { workflow: 100, status: "completed", jobs: [11] }]]),
+          startsMidPlan: [1, { workflow: 100, status: "completed", jobs: [12], attempt: 2 }],
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(result.next, "Workflow run 1 ran again (attempt 2) while T3 planned");
+      }),
+  );
+
+  it.effect(
+    "the run list is read again before each POST: a newer run that starts during the first is caught",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([
+            [A, [run(11, 1, "completed", "failure"), run(21, 2, "completed", "failure")]],
+          ]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [11] }],
+            [2, { workflow: 200, status: "completed", jobs: [21] }],
+          ]),
+        });
+        f.onRerun = (job) => {
+          if (job === 11) f.workflowRuns.set(3, { workflow: 200, status: "queued", jobs: [] });
+        };
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, [11]);
+        assert.include(result.next, "Workflow run 3 of the same workflow started on this head");
+        assert.deepStrictEqual(f.reads.slice(-3), ["pullHead", "workflowRuns", "workflowRuns"]);
       }),
   );
 

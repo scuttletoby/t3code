@@ -76,18 +76,18 @@ const workflowRuns = (
   );
 
 describe("the workflow runs on a head", () => {
-  it("reads each one's id, workflow and status from one list; another shape or a part page is none", () => {
+  it("reads each one's id, workflow, status and attempt from one list; another shape or a part page is none", () => {
     assert.deepStrictEqual(
       parseWorkflowRuns({
         total_count: 2,
         workflow_runs: [
-          { id: 1, workflow_id: 100, status: "completed" },
+          { id: 1, workflow_id: 100, status: "completed", run_attempt: 2 },
           { id: 2, workflow_id: 100, status: "pending" },
         ],
       }),
       [
-        { id: 1, workflow: 100, status: "completed" },
-        { id: 2, workflow: 100, status: "pending" },
+        { id: 1, workflow: 100, status: "completed", attempt: 2 },
+        { id: 2, workflow: 100, status: "pending", attempt: null },
       ],
     );
     assert.deepStrictEqual(parseWorkflowRuns({ total_count: 0, workflow_runs: [] }), []);
@@ -245,6 +245,21 @@ describe("which runs are re-run", () => {
       plan.unseen.map(({ workflowRun, status, older }) => [workflowRun, status, older.id]),
       [[2, "pending", 11]],
     );
+  });
+
+  it("a newer run that ended with no run of the check: it never judges the head, the older red one is re-run", () => {
+    // Cancelled while queued, or a startup failure; one whose check runs T3 has not read (late) still counts.
+    const runs = runsOf(actions(11, 1, "completed", "failure"));
+    const ended = workflowRuns([1, 100, [11]], [2, 100, []]);
+    const plan = planHeadCheckReruns(runs, ended);
+    assert.deepStrictEqual(
+      plan.rerun.map((run) => run.job),
+      [11],
+    );
+    assert.deepStrictEqual(plan.unseen, []);
+    assert.deepStrictEqual(workflowRunsToRead(runs, ended), [1]);
+    const late = new Map([...ended, [2, { ...ended.get(2)!, late: true }]]);
+    assert.deepStrictEqual(planHeadCheckReruns(runs, late).rerun, []);
   });
 
   it("a newer run of a workflow with nothing red in it, or of another workflow: no note", () => {

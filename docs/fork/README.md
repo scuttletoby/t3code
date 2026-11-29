@@ -497,17 +497,25 @@ read the posts before T3's override or the last lens stays red until it runs aga
 does not run a head check that is a job of the project's own CI. It reads every run of that check
 on the head (`GET commits/<head>/check-runs`). When one of them is a red Actions job, it reads the
 head's workflow runs in one list (`GET actions/runs?head_sha=<head>`), and the latest jobs
-(`jobs?filter=latest`) of only each workflow's newest run that has a red run of the check. Only the
-newest workflow run of each workflow counts, and in it the jobs of its latest attempt, each by its
-own job id: a head that two workflows check gets both re-run, but an older run of one workflow is
-never re-run (it would judge an old base and config again), even when it is red and the newer one
-passed, or when the newer one has no job yet (queued, or waiting in a concurrency group). A run
+(`jobs?filter=latest`) of only each workflow's newest run that has a red run of the check and has
+ended (one still going is not read: GitHub re-runs none of its jobs until it ends). Only the newest
+workflow run of each workflow counts, and in it the jobs of its latest attempt, each by its own job
+id: a head that two workflows check gets both re-run, but an older run of one workflow is never
+re-run (it would judge an old base and config again), even when it is red and the newer one passed,
+or when the newer one has no job yet (queued, or waiting in a concurrency group). A newer run that
+ended with no run of the check (cancelled while queued, a startup failure) never judges the head,
+so it does not count and the older red run is re-run. The list is one page of 100: a head with
+more than 100 workflow runs (every workflow's count) re-runs nothing, with a note that says so. A run
 still reading the posts is waited for (10 s apart) and re-run if it ends red; one still running
 after that is named in the answer ("call lens_arm again"). Each red one that is a GitHub Actions
 job is re-run (`POST actions/jobs/<id>/rerun`), only after the pull request's head is read again
-(`GET pulls/<n>`) and is still the armed one, and the head's workflow runs are listed again right
-before the POSTs: a red run whose workflow got a newer run meanwhile is named and left (a re-run
-would judge the old base, and with `cancel-in-progress` would cancel the newer run). GitHub re-runs
+(`GET pulls/<n>`, once, before the first POST) and is still the armed one, and the head's workflow
+runs are listed again right before each POST: a red run whose workflow got a newer run meanwhile is
+named and left (a re-run would judge the old base, and with `cancel-in-progress` would cancel the
+newer run); a newer run that is listed only then counts even when it has ended, since T3 has not
+read its check runs (the next call does). A red run whose workflow run is on another attempt than in
+the first list (a re-run by hand, or another call) is left too: its latest jobs were read for the
+old attempt. GitHub re-runs
 no job while its workflow run still runs other jobs: such a run is named with "call lens_arm again
 after workflow run <id> ends". A red run another App made (the gate App) is named and left: the
 gate judges the head again on a comment, review or dispatch. A run queued again by an earlier call

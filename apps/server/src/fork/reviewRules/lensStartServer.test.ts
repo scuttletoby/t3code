@@ -621,6 +621,7 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
                 id,
                 workflow_id: workflowOf.get(id) ?? id,
                 status: "completed",
+                run_attempt: 1,
               })),
             }),
           };
@@ -795,10 +796,10 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
                 `repos/owner/repo/commits/${HEAD}/check-runs?check_name=head_check&filter=all&per_page=100`,
             ),
           );
-          // One list of the head's workflow runs, read again right before the POSTs, and the latest jobs of
-          // only each workflow's newest red run: none of the superseded or green ones.
+          // One list of the head's workflow runs, read again right before each of the two POSTs, and the latest
+          // jobs of only each workflow's newest red run: none of the superseded or green ones.
           const listRead = `repos/owner/repo/actions/runs?head_sha=${HEAD}&per_page=100`;
-          assert.strictEqual(gh.asked.filter((args) => args[1] === listRead).length, 2);
+          assert.strictEqual(gh.asked.filter((args) => args[1] === listRead).length, 3);
           assert.deepStrictEqual(
             gh.asked.filter((args) => args[1]?.includes("/jobs?")).map((args) => args[1]),
             [1, 2].map(

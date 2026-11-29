@@ -78,6 +78,8 @@ export interface ListedWorkflowRun {
   readonly workflow: number;
   /** GitHub re-runs no job of a workflow run that is not `completed` (other jobs still run). */
   readonly status: string;
+  /** Its attempt (`run_attempt`): a new one means a re-run since; null: not said. */
+  readonly attempt: number | null;
 }
 
 /**
@@ -98,7 +100,12 @@ export function parseWorkflowRuns(answer: unknown): ReadonlyArray<ListedWorkflow
     ) {
       return null;
     }
-    runs.push({ id: run.id, workflow: run.workflow_id, status: run.status });
+    runs.push({
+      id: run.id,
+      workflow: run.workflow_id,
+      status: run.status,
+      attempt: typeof run.run_attempt === "number" ? run.run_attempt : null,
+    });
   }
   return runs;
 }
@@ -120,6 +127,13 @@ export function parseLatestJobs(answer: unknown): ReadonlyArray<number> | null {
 export interface WorkflowRunRead {
   readonly workflow: number;
   readonly status: string;
+  /** Its attempt when listed (`run_attempt`); absent or null: not said. */
+  readonly attempt?: number | null;
+  /**
+   * Listed only after the check runs were read (a list read again before a POST): T3 has not seen its check runs,
+   * so it counts as a newer run of its workflow even once it is `completed`.
+   */
+  readonly late?: boolean;
   /**
    * The job ids of its latest attempt: an older attempt's job was re-run already. Absent: not read (T3 reads them
    * only for the newest run of a workflow that has a red run of the check).
@@ -142,6 +156,8 @@ export interface HeadCheckReruns {
   /**
    * A workflow whose newest run has no run of the check yet (queued, or waiting in a concurrency group) while an
    * older run of it is red: that newer run judges the head, and the older one (`older`, its newest red run) is left.
+   * Never a `completed` one: it ended with no run of the check (cancelled while queued, a startup failure), so it
+   * never judges the head, and the older red run is re-run.
    */
   readonly unseen: ReadonlyArray<{
     readonly workflowRun: number;
@@ -165,9 +181,13 @@ const workflowKey = (workflowRuns: ReadonlyMap<number, WorkflowRunRead>, id: num
   return read === undefined ? `run:${id}` : `workflow:${read.workflow}`;
 };
 
+/** A workflow run with no run of the check that may still judge the head: not ended, or its check runs unread. */
+const mayJudge = (read: WorkflowRunRead) => read.status !== "completed" || read.late === true;
+
 /**
  * The newest workflow run of each workflow that has a run of the check on the head, by workflow: a newer run of one
- * of those workflows with no run of the check yet counts too.
+ * of those workflows with no run of the check yet counts too while it is not `completed` (it may still make one), or
+ * when T3 has not read its check runs (`late`). A completed one with none ended without judging the head.
  */
 function newestWorkflowRuns(
   runs: ReadonlyArray<HeadCheckRun>,
@@ -181,7 +201,7 @@ function newestWorkflowRuns(
   for (const [id, read] of workflowRuns) {
     const key = `workflow:${read.workflow}`;
     const seen = newest.get(key);
-    if (seen !== undefined && id > seen) newest.set(key, id);
+    if (seen !== undefined && id > seen && mayJudge(read)) newest.set(key, id);
   }
   return newest;
 }
@@ -308,7 +328,7 @@ const RERUN_BY_HAND = 're-run it (Actions, "Re-run jobs"), or call lens_arm agai
 
 const byId = (listed: ReadonlyArray<ListedWorkflowRun>) =>
   new Map<number, WorkflowRunRead>(
-    listed.map(({ id, workflow, status }) => [id, { workflow, status }]),
+    listed.map(({ id, workflow, status, attempt }) => [id, { workflow, status, attempt }]),
   );
 
 /**
@@ -426,40 +446,72 @@ export const rerunRedHeadChecks = Effect.fn("lensArm.rerunHeadChecks")(function*
       );
       return done();
     }
-    // Right before the POSTs: a run of the same workflow that started since the first list (a retarget's run, say),
+    // Right before each POST: a run of the same workflow that started since the first list (a retarget's run, say),
     // or that waits in a concurrency group with no job yet, judges the head; a re-run of the older one would judge
-    // an old base and config, and with cancel-in-progress would cancel the newer one.
-    if (yield* outOfTime(`re-running the red ${check} runs`)) return done();
-    const again = byId(yield* world.workflowRunsOn(head));
-    for (const [id, read] of workflowRuns) {
-      const listed = again.get(id);
-      if (listed !== undefined && read.jobs !== undefined)
-        again.set(id, { ...listed, jobs: read.jobs });
-    }
-    const still = new Set(
-      planHeadCheckReruns(runs, again)
-        .rerun.filter((run) => again.has(run.workflowRun!))
-        .map((run) => run.id),
-    );
-    for (const run of planned) {
-      if (still.has(run.id)) continue;
-      const workflow = workflowRuns.get(run.workflowRun!)?.workflow;
+    // an old base and config, and with cancel-in-progress would cancel the newer one. A new attempt of the run
+    // itself (a re-run by hand, another lens_arm call) has jobs T3 did not read: its red job may be re-run already.
+    const leftBecause = (run: HeadCheckRun, listed: ReadonlyArray<ListedWorkflowRun>) => {
+      const first = workflowRuns.get(run.workflowRun!)!;
+      const again = new Map<number, WorkflowRunRead>();
+      for (const one of listed) {
+        const before = workflowRuns.get(one.id);
+        const read: WorkflowRunRead = {
+          workflow: one.workflow,
+          status: one.status,
+          attempt: one.attempt,
+        };
+        if (before === undefined) again.set(one.id, { ...read, late: true });
+        else if (before.jobs !== undefined && (before.attempt ?? null) === one.attempt) {
+          again.set(one.id, { ...read, jobs: before.jobs });
+        } else again.set(one.id, read);
+      }
+      const now = again.get(run.workflowRun!);
       const newer = [...again]
-        .filter(([id, read]) => read.workflow === workflow && id > run.workflowRun!)
+        .filter(
+          ([id, read]) =>
+            read.workflow === first.workflow && id > run.workflowRun! && mayJudge(read),
+        )
         .map(([id]) => id);
-      notes.push(
-        newer.length > 0
-          ? `workflow run ${Math.max(...newer)} of the same workflow started on this head while T3 planned, so ` +
-              `T3 left the older red run at ${urlOf(run)}: the newer run judges the head; if it ends red, call ` +
-              "lens_arm again"
-          : (again.get(run.workflowRun!)?.status ?? "completed") !== "completed"
-            ? `the ${check} run at ${urlOf(run)} is red, but its workflow run ${run.workflowRun} runs again now: ` +
-              afterRunEnds(run.workflowRun)
-            : `GitHub's workflow runs on ${short(head)} changed while T3 planned, so T3 left ${urlOf(run)}: ` +
-              RERUN_BY_HAND,
-      );
-    }
-    for (const run of planned.filter((one) => still.has(one.id))) {
+      if (newer.length > 0) {
+        return (
+          `workflow run ${Math.max(...newer)} of the same workflow started on this head while T3 planned, so T3 ` +
+          `left the older red run at ${urlOf(run)}: the newer run judges the head; call lens_arm again once it ` +
+          "ends: it re-runs what is red then and posts nothing twice"
+        );
+      }
+      if (now === undefined) {
+        return (
+          `workflow run ${run.workflowRun} is no longer in GitHub's list of the workflow runs on ${short(head)}, ` +
+          `so T3 left ${urlOf(run)}: ${RERUN_BY_HAND}`
+        );
+      }
+      if (now.status !== "completed") {
+        return (
+          `the ${check} run at ${urlOf(run)} is red, but its workflow run ${run.workflowRun} runs again now: ` +
+          afterRunEnds(run.workflowRun)
+        );
+      }
+      if ((first.attempt ?? null) !== now.attempt) {
+        return (
+          `workflow run ${run.workflowRun} ran again (attempt ${now.attempt ?? "?"}) while T3 planned, so T3 ` +
+          `left ${urlOf(run)}: call lens_arm again: it re-runs what is red then and posts nothing twice`
+        );
+      }
+      if (!planHeadCheckReruns(runs, again).rerun.some((one) => one.id === run.id)) {
+        return (
+          `GitHub's workflow runs on ${short(head)} changed while T3 planned, so T3 left ${urlOf(run)}: ` +
+          RERUN_BY_HAND
+        );
+      }
+      return null;
+    };
+    for (const run of planned) {
+      if (yield* outOfTime(`re-running ${urlOf(run)}`)) break;
+      const left = leftBecause(run, yield* world.workflowRunsOn(head));
+      if (left !== null) {
+        notes.push(left);
+        continue;
+      }
       if (yield* outOfTime(`re-running ${urlOf(run)}`)) break;
       const answer = yield* world.rerunJob(run.job!).pipe(
         Effect.catchTags({
