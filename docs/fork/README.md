@@ -385,7 +385,12 @@ other lenses of a critical change, and alone when they already read the head. Th
 require it, but once it has posted, the gate reads it as any other lens: an open blocker or major
 holds the head, and it must read each new head, so `lens_start` starts it again on a new head even
 after its weight's entry is gone (then on the lens's usual runner). The model policy checks its
-runner as any lens's. A weight without an entry starts no second reviewer. An
+runner as any lens's. T3 requires it where the gate does not: while a change's weight names a
+second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that head
+with no blocker and no major, so a second reviewer still running, crashed or refused (no runner)
+holds it, and T3's own override (`why`) does not stand in for it; only a person's override of the
+head newer than its newest comment decides without it. A weight without an entry starts no second
+reviewer. An
 unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
 `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
 rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
