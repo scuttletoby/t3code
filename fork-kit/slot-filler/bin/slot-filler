@@ -18,7 +18,10 @@ Each run (one at a time: a flock; a second run exits at once):
  4. starts the ready items, highest priority first, on the first allowed machine with room: the machine's caps
     (agents, writers), its capacity command, and the account's usage meter (skipped at >= maxUsedPercent or when
     older than maxAgeMinutes, as usage-guard does). An item (or the defaults) may name an ordered list of accounts:
-    the first one with usage left on that machine is used, and kept in the marker. Each start writes the intent
+    the first one with usage left on that machine is used, and kept in the marker; a machine's `accounts` map runs
+    an account as the one that machine has (or never, null), and its `kinds` say what it takes. A brief for another
+    machine goes inline (with the machine's `inlinePreamble`), and a new start is refused there when it names a file
+    in this machine's own folders (`serverOnlyPaths`). Each start writes the intent
     marker first, then asks
     POST /api/fork/delegate (the server's own delegate_task as the parent thread), then moves the item to started/
     with the task id, then removes the marker;
@@ -50,7 +53,9 @@ SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
 DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
                 'Read {brief} fully and do what it says. It is your whole brief.')
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
-               'machine that queued this task).\n\n{text}')
+               'machine that queued this task).\n\n{preamble}{text}')
+# An absolute or ~/ path in an inlined brief: when it is a file on this machine, the other machine cannot read it.
+PATH_RE = re.compile(r'(?<![\w.~/:-])(~?/[\w.@+-]+(?:/[\w.@+-]+)+)')
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 IDLE_PASSES = 3
@@ -122,7 +127,8 @@ def title_names_pr(title, n):
 
 
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
-                      'Read {rules} fully and follow it. It is your whole brief.\n')
+                      'The lens rules follow; follow them fully. With this line they are your whole brief.\n\n'
+                      '---- lens rules ----\n{text}')
 
 
 def expand(p):
@@ -208,14 +214,55 @@ def load_config(path):
     c.setdefault('usage', {})
     if c['defaults'].get('account') is not None and account_list(c['defaults']['account']) is None:
         raise ConfigError(f'config {path}: "defaults.account" must be an account or a non-empty list of accounts')
+    for name, m in c['machines'].items():
+        if not isinstance(m, dict):
+            raise ConfigError(f'config {path}: machine "{name}" must be an object')
+        amap = m.get('accounts')
+        if amap is not None and not (isinstance(amap, dict) and all(
+                isinstance(k, str) and k and (v is None or (isinstance(v, str) and v)) for k, v in amap.items())):
+            raise ConfigError(f'config {path}: "machines.{name}.accounts" must map accounts to the account they run '
+                              'as there, or to null (cannot run there)')
+        for a in amap or {}:
+            try:
+                run_as(amap, a)
+            except ValueError as e:
+                raise ConfigError(f'config {path}: "machines.{name}.accounts" has a cycle: {e}') from None
+        kinds = m.get('kinds')
+        if kinds is not None and not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
+            raise ConfigError(f'config {path}: "machines.{name}.kinds" must list kinds from {", ".join(KINDS)}')
+        pre = m.get('inlinePreamble')
+        if pre is not None:
+            if not (isinstance(pre, dict) and all(k in KINDS + ('default',) and isinstance(v, str) and v
+                                                  for k, v in pre.items())):
+                raise ConfigError(f'config {path}: "machines.{name}.inlinePreamble" must map kinds (or "default") '
+                                  'to files')
+            m['inlinePreamble'] = {k: expand(v) for k, v in pre.items()}
+    sp = c.get('serverOnlyPaths')
+    if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
+        raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
     return c
+
+
+def run_as(amap, account):
+    """The account `account` runs as under a machine's `accounts` map, followed to its end ({A: B, B: C}: A runs as
+    C; an account mapped to itself ends there), or None (never there). ValueError on a cycle."""
+    seen = [account]
+    while account in amap:
+        nxt = amap[account]
+        if nxt is None or nxt == account:
+            return nxt
+        if nxt in seen:
+            raise ValueError(' -> '.join(seen[seen.index(nxt):] + [nxt]))
+        seen.append(nxt)
+        account = nxt
+    return account
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # The world: T3's route, GitHub, capacity commands, usage meters. Tests give fakes.
 
 class BriefTooLong(Exception):
-    pass
+    """The brief cannot go to that machine (too long, or it names files only this machine has)."""
 
 
 class ApiError(Exception):
@@ -343,6 +390,11 @@ class Filler:
         self.pr_cache = {}
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
+        # Folders only this machine has: a file under them cannot be read on another machine. System files (/usr,
+        # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
+        sp = cfg.get('serverOnlyPaths')
+        sp = ['~', self.q, self.state] if sp is None else sp
+        self.server_only = [x for x in dict.fromkeys(os.path.normpath(expand(x)) for x in sp) if x != '/']
 
     # --- log -------------------------------------------------------------------------------------------------
     def log(self, line):
@@ -541,9 +593,12 @@ class Filler:
             return
         brief = os.path.join(self.q, 'briefs', iid + '.md')
         focus = f' Focus: {lens["focus"]}.' if lens.get('focus') else ''
+        # The rules' text, not their path: a lens on another machine cannot read this machine's files.
+        with open(rules) as f:
+            text = f.read()
         os.makedirs(os.path.dirname(brief), exist_ok=True)
         with open(brief + '.tmp', 'w') as f:
-            f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, rules=rules))
+            f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, text=text))
         os.replace(brief + '.tmp', brief)
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
                 'brief': brief, 'priority': lw.get('priority', 0),
@@ -816,6 +871,11 @@ class Filler:
         m = self.cfg['machines'][name]
         return bool(m.get('worktreeIsolation', not m.get('environmentId')))
 
+    def takes(self, name, kind):
+        """Whether the machine takes items of this kind (its `kinds`; default: every kind)."""
+        kinds = self.cfg['machines'][name].get('kinds')
+        return kinds is None or kind in kinds
+
     def read_offline(self, pinned):
         """The machines this run skips, {name: why}: parked by hand ("offline": true), gone from the config while
         a start still names it, or a linked machine T3 already lists as unreachable or expired. Nothing is asked
@@ -985,12 +1045,22 @@ class Filler:
     def accounts(self, it):
         return account_list(it.get('account') or self.cfg['defaults'].get('account') or 'claudeAgent')
 
+    def accounts_on(self, name, it):
+        """The item's accounts as they run on that machine, in order, repeats dropped: the machine's `accounts` map
+        runs account X there as the account it names, followed to its end, or not at all (null); an account it does
+        not name runs as it is."""
+        amap = self.cfg['machines'][name].get('accounts') or {}
+        return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))
+
     def pick_account(self, name, it):
         """(the first of the item's accounts with usage left on that machine, why the ones before it were skipped)
         or (None, why none has)."""
         model = it.get('model') or self.cfg['defaults'].get('model', 'claude-opus-5-5')
         skipped = []
-        for account in self.accounts(it):
+        accounts = self.accounts_on(name, it)
+        if not accounts:
+            return None, f'no account of {it["id"]} runs on {name} (its "accounts" map)'
+        for account in accounts:
             r = self.held(it['id'], name, account) or self.usage(name, account, model)
             if r is None:
                 return account, '; '.join(skipped) or None
@@ -1010,7 +1080,9 @@ class Filler:
             target['projectId'] = self.cfg['machines'][name]['projectId']
         return target
 
-    def body(self, it, name, request_id, parent, lookup=False):
+    def body(self, it, name, request_id, parent, lookup=False, retry=False):
+        """The POST body. `retry`: asked again from a left-over marker, whose first try may have made the task: the
+        server finds it by the request id, so the brief is not checked again (a refusal would leave it unrecorded)."""
         if lookup:
             # only asks what this id started; the task text is not used
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
@@ -1020,9 +1092,24 @@ class Filler:
             # another machine cannot read this machine's files: the brief goes in the task text
             with open(it['brief']) as f:
                 text = f.read(MAX_INLINE + 1)
-            if len(text) > MAX_INLINE:
+            pre = (m.get('inlinePreamble') or {})
+            pre = pre.get(it['kind'], pre.get('default'))
+            preamble = ''
+            if pre:
+                try:
+                    with open(pre) as f:
+                        preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
+                except OSError:
+                    if not retry:
+                        raise
+            if len(preamble) + len(text) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], text=text)
+            local = [] if retry else self.local_files(preamble + text)
+            if local:
+                raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
+                                   f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
+                                   'the brief')
+            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
@@ -1034,6 +1121,30 @@ class Filler:
                 'wake': f'[slot filler] Starting "{it["title"][:80]}" ({it["id"]}) on {name} as your child; '
                         'nothing to do unless it fails.',
                 'task': task}
+
+    def local_files(self, text):
+        """The absolute (or ~/) paths in `text` that are files in this machine's own folders, in order."""
+        out = []
+        for p in PATH_RE.findall(text):
+            p = p.rstrip('.,;:')
+            full = os.path.normpath(expand(p))
+            if p not in out and self.server_only_path(full) and os.path.isfile(full):
+                out.append(p)
+        return out
+
+    def server_only_path(self, path):
+        return any(path == d or path.startswith(d + '/') for d in self.server_only)
+
+    def fits(self, it, name):
+        """Whether a new start of the item could go to that machine: an account of it runs there and its brief can
+        go there."""
+        if not self.accounts_on(name, it):
+            return False
+        try:
+            self.body(it, name, '', '')
+        except (OSError, BriefTooLong):
+            return False
+        return True
 
     def marker(self, iid):
         return os.path.join(self.inflight_dir, iid + '.json')
@@ -1134,7 +1245,8 @@ class Filler:
         id to another account."""
         mk = self.marker(it['id'])
         current = self.cfg['parentThreadId']
-        if os.path.exists(mk):
+        retry = os.path.exists(mk)
+        if retry:
             intent = read_json(mk)
         else:
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
@@ -1150,7 +1262,7 @@ class Filler:
         look_only = parent != self.cfg['parentThreadId']
         key = f'start/{it["id"]}/{machine}'
         try:
-            body = self.body(intent['item'], machine, rid, parent, lookup=look_only)
+            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, retry=retry)
         except (OSError, BriefTooLong) as e:
             # a left-over marker stays: what it asked may have started, so the item asks only there again
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
@@ -1407,13 +1519,16 @@ class Filler:
                 continue
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
-                if name not in self.offline and not (
-                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)):
+                if name not in self.offline and self.takes(name, it['kind']) and not (
+                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name):
                     wanted.setdefault(name, set()).add(it['kind'])
             reasons, backed = [], None
             for name in allowed:
                 if name in self.offline:      # an item names only machines from the config (read_item)
                     reasons.append(f'{name} offline')
+                    continue
+                if not self.takes(name, it['kind']):
+                    reasons.append(f'{name} takes no {it["kind"]} items')
                     continue
                 if name in full:
                     reasons.append(f'{name} full')
@@ -1501,12 +1616,12 @@ class Filler:
         """None when some account could start there now (usage), else why none can."""
         model = self.cfg['defaults'].get('model', 'claude-opus-5-5')
         why = []
-        for account in dict.fromkeys(self.accounts({}) + ['claudeAgent']):
+        for account in self.accounts_on(name, {'account': self.accounts({}) + ['claudeAgent']}):
             r = self.usage(name, account, model)
             if r is None:
                 return None
             why.append(r)
-        return '; '.join(why)
+        return '; '.join(why) or f'no account runs on {name} (its "accounts" map)'
 
     def read_idle(self):
         try:
