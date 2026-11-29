@@ -15,8 +15,6 @@ import {
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
-  type ProjectId,
-  type ProviderInstanceId,
   type ProviderOptionSelection,
   type RuntimeMode,
   type ServerProvider,
@@ -322,20 +320,8 @@ const NO_HOLD: DelegateHold = { started: () => Effect.void, release: Effect.void
  * server runs them; they are optional so no test of the host has to provide them (server.ts
  * refuses to compile without them).
  */
-/**
- * The account order that applies to a project's delegated tasks: the project's own when it has one
- * (an empty one too: nothing moves there; null is unset), else the server's. Undefined only when neither names one
- * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
- * any account with room, as before there was an order. Read by the order and the pacing gate.
- */
-export const orderThatApplies = (
-  settings: Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides">,
-  projectId: ProjectId,
-): ReadonlyArray<ProviderInstanceId> | undefined => {
-  const own = settings.projectSettingsOverrides[projectId]?.accountOrder;
-  if (own !== undefined && own !== null) return own;
-  return settings.accountOrder.length === 0 ? undefined : settings.accountOrder;
-};
+/** Moved to `usage/accountOrder.ts` (the handoff reads it too); kept here for its callers. */
+export const orderThatApplies = AccountOrder.orderThatApplies;
 
 export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;

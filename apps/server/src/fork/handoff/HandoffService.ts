@@ -29,10 +29,15 @@ import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
+import * as AccountOrder from "../../usage/accountOrder.ts";
+import * as UsagePacer from "../../usage/UsagePacer.ts";
+import * as UsageReadingsHistory from "../../usage/UsageReadingsHistory.ts";
+import { handoffAccountPlan } from "./handoffAccount.ts";
 import {
   HANDOFF_AGENT_MARKER,
   HANDOFF_WRITE_STOP_REASON,
@@ -46,6 +51,7 @@ import * as HandoffCommand from "./handoffCommand.ts";
 import {
   HANDOFF_IDLE_LEAD_MS,
   type HandoffBlocker,
+  type HandoffReason,
   type HandoffSkipReason,
   type HandoffTrigger,
   handoffDecision,
@@ -187,6 +193,9 @@ export const make = Effect.gen(function* () {
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  // The account order's paces (handoffAccount.ts); a server without a pacer moves nothing.
+  const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
+  const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const commandSource = yield* HandoffCommand.HandoffCommand;
   // One per waiting thread; any event of that thread completes it, so the wait reads again.
   const wakes = new Map<ThreadId, Deferred.Deferred<void>>();
@@ -223,6 +232,57 @@ export const make = Effect.gen(function* () {
   const logSlotWait = (threadId: ThreadId, outcome: HandoffWaitsForSlot) =>
     Effect.logInfo("handoff waits for an agent slot", { threadId, detail: outcome.detail });
 
+  /**
+   * Where the new session runs by the account order that applies (handoffAccount.ts); null when no
+   * order applies or there is no pacer. Read at every step, as the rest of the thread: the send
+   * uses the paces of its own moment. A read that fails moves nothing.
+   */
+  const accountPlan = Effect.fn("HandoffService.accountPlan")(
+    function* (
+      current: Effect.Success<typeof serverSettings.getSettings>,
+      thread: Effect.Success<ReturnType<typeof projections.getThread>>,
+      selection: Effect.Success<ReturnType<typeof projections.getThread>>["modelSelection"],
+    ) {
+      const order = AccountOrder.orderThatApplies(current, thread.projectId);
+      if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
+      const ids = [...new Set([thread.modelSelection.instanceId, selection.instanceId, ...order])];
+      const states = new Map(
+        yield* Effect.forEach(ids, (id) =>
+          pacer.value.paceOf(id).pipe(
+            Effect.map(AccountOrder.accountStateOf),
+            Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
+            Effect.map((state) => [id, state] as const),
+          ),
+        ),
+      );
+      const blocked = new Set(
+        (yield* Effect.forEach(order, (id) =>
+          handoffInstanceBlocked(current, thread.projectId, id),
+        )).flatMap((one) => (one === null ? [] : [one.instanceId])),
+      );
+      return handoffAccountPlan({
+        order,
+        threadInstanceId: thread.modelSelection.instanceId,
+        selection,
+        providers: yield* providerRegistry.getProviders,
+        stateOf: (id) => states.get(id) ?? AccountOrder.accountStateOf(undefined),
+        blocked,
+      });
+    },
+    (effect, _current, thread) =>
+      effect.pipe(
+        Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("handoff: the account order unread; the new session stays", {
+              threadId: thread.id,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(null)),
+        ),
+      ),
+  );
+
   // The cause last logged for a thread whose handoff cannot run; cleared when it can again.
   const blockedLogged = new Map<ThreadId, string>();
   const readThread = Effect.fn("HandoffService.readThread")(function* (threadId: ThreadId) {
@@ -248,7 +308,12 @@ export const make = Effect.gen(function* () {
       }
       return null;
     }
-    return { ...resolved, records: yield* withStores(readHandoffRecords(threadId)) };
+    const account = yield* accountPlan(
+      current,
+      thread,
+      resolved.settings.modelSelection ?? thread.modelSelection,
+    );
+    return { ...resolved, account, records: yield* withStores(readHandoffRecords(threadId)) };
   });
 
   const send = Effect.fn("HandoffService.send")(function* (
@@ -265,8 +330,16 @@ export const make = Effect.gen(function* () {
         return parsed === null ? [] : [parsed.runId];
       }),
     );
-    // The setting, else the thread's current model, always written out in full.
-    const modelSelection = read.settings.modelSelection ?? read.records.thread.modelSelection;
+    // The setting, else the thread's current model, always written out in full; on the account
+    // the order moves it to when that one is spent.
+    const modelSelection =
+      read.account?.selection ?? read.settings.modelSelection ?? read.records.thread.modelSelection;
+    if (read.account?.moved !== undefined) {
+      yield* Effect.logInfo("handoff moves the thread's new session to another account", {
+        threadId,
+        ...read.account.moved,
+      });
+    }
     return yield* withStores(
       dispatchHandoff({
         type: "message.dispatch",
@@ -299,6 +372,7 @@ export const make = Effect.gen(function* () {
             number: firstSends.size + 1,
             nowIso: DateTime.formatIso(yield* DateTime.now),
             modelSelection,
+            accountNote: read.account?.note,
             command,
             agent,
           });
@@ -440,7 +514,7 @@ export const make = Effect.gen(function* () {
       found: OrchestrationV2Run,
       runs: ReadonlyArray<OrchestrationV2Run>,
       waiting: Waiting,
-      reason: "size" | "idle" | "asked" | undefined,
+      reason: HandoffReason | undefined,
       /** Every run of the chain this call took in hand (`carrying`), let go once it is decided. */
       held: Set<string>,
     ) {
@@ -759,6 +833,7 @@ export const make = Effect.gen(function* () {
           source: read.settings.source,
           sizeTokens: read.settings.sizeTokens,
           idleTokens: read.settings.idleTokens,
+          accountDue: read.account?.due === true,
           nowMs,
         });
         if (decision.kind !== "handoff") yield* endSettle;
@@ -1275,4 +1350,6 @@ export const layer = Layer.effect(
   Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
   // The server's one slot gate: layers memoize by reference.
   Layer.provide(SlotGate.layer),
+  // The account order's paces: the same pacer and history as /mcp's (forkLayers.ts), by reference.
+  Layer.provide(UsagePacer.layer.pipe(Layer.provide(UsageReadingsHistory.layer))),
 );
