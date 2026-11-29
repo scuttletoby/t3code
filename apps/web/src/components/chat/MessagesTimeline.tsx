@@ -168,6 +168,7 @@ import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from 
 import { useClientSettings } from "../../hooks/useSettings";
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
+import { useForkAssistantLook } from "../fork/assistantLook/useForkAssistantLook"; // Fork (assistant look)
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -550,6 +551,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   }
   const citationThreadRef = parseScopedThreadKey(routeThreadKey);
   const openPullRequest = useOpenPrLink(citationThreadRef ?? undefined);
+  const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)
   const [minimapStripMap] = useState(() => new Map<string, HTMLSpanElement>());
   const normalizedFindQuery = findQuery.trim();
   const findActive = findExpanded;
@@ -1836,6 +1838,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
             data-timeline-loading={loading ? "true" : undefined}
             // Scopes the find ::highlight rules in index.css to a timeline that is searching.
             data-thread-find-highlights={findActive ? "" : undefined}
+            data-fork-look={forkAssistantLook}
           >
             {(onCiteAssistantText || onAskAssistantTextInSideChat || readFromHere) &&
             citationThreadRef ? (
