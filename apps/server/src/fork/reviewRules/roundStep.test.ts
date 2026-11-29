@@ -7,7 +7,14 @@ import { assert, describe, it } from "@effect/vitest";
 import type { LensArmBase, LensArmPullRequest } from "./lensArm.ts";
 import type { LensStartPost } from "./lensStart.ts";
 import type { ReviewBlock } from "./plan.ts";
-import { planRoundStep, type RoundCi, type RoundStep, type RoundStepInput } from "./roundStep.ts";
+import type { HeadCheckRun } from "./lensArmRerun.ts";
+import {
+  planRoundStep,
+  roundCiOf,
+  type RoundCi,
+  type RoundStep,
+  type RoundStepInput,
+} from "./roundStep.ts";
 
 const V = JSON.parse(
   NodeFS.readFileSync(
@@ -307,5 +314,58 @@ describe("the review round step: what comes after the lenses of a head", () => {
       });
       assert.deepStrictEqual(s, { kind: "arm", pr: 7, head: A, round: 1 });
     });
+  });
+});
+
+describe("the head's CI result from its head check runs (roundCiOf)", () => {
+  const run = (
+    id: number,
+    status: string,
+    conclusion: string | null,
+    app: string | null = "github-actions",
+  ): HeadCheckRun => ({
+    id,
+    status,
+    conclusion,
+    app,
+    suite: null,
+    workflowRun: null,
+    job: null,
+    url: null,
+    startedAt: null,
+  });
+
+  it("no run yet, or one still running, is pending", () => {
+    assert.strictEqual(roundCiOf([]), "pending");
+    assert.strictEqual(roundCiOf([run(1, "in_progress", null)]), "pending");
+    assert.strictEqual(
+      roundCiOf([run(1, "queued", null), run(2, "completed", "success", "other")]),
+      "pending",
+    );
+  });
+
+  it("passing conclusions are green; any other finished one is red", () => {
+    assert.strictEqual(roundCiOf([run(1, "completed", "success")]), "green");
+    assert.strictEqual(roundCiOf([run(1, "completed", "neutral")]), "green");
+    assert.strictEqual(roundCiOf([run(1, "completed", "skipped")]), "green");
+    assert.strictEqual(roundCiOf([run(1, "completed", "failure")]), "red");
+    assert.strictEqual(roundCiOf([run(1, "completed", "cancelled")]), "red");
+    assert.strictEqual(roundCiOf([run(1, "completed", null)]), "red");
+  });
+
+  it("only each app's newest run counts: a green re-run replaces the red run before it", () => {
+    assert.strictEqual(
+      roundCiOf([run(5, "completed", "success"), run(3, "completed", "failure")]),
+      "green",
+    );
+    assert.strictEqual(
+      roundCiOf([run(3, "completed", "success"), run(5, "completed", "failure")]),
+      "red",
+    );
+    // Another app's run of the same name counts on its own.
+    assert.strictEqual(
+      roundCiOf([run(5, "completed", "success"), run(2, "completed", "failure", "other-app")]),
+      "red",
+    );
   });
 });

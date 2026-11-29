@@ -5,6 +5,7 @@
  */
 import { planLensArm, type LensArmCode, type LensArmInput, type LensArmJudged } from "./lensArm.ts";
 import type { FindingKind } from "./findings.ts";
+import type { HeadCheckRun } from "./lensArmRerun.ts";
 
 /** The head's CI result as the queue reads it (`fork-ci-result`). */
 export type RoundCi = "green" | "red" | "pending";
@@ -13,6 +14,27 @@ export type RoundCi = "green" | "red" | "pending";
 export interface RoundCiResult {
   readonly sha: string;
   readonly result: RoundCi;
+}
+
+/** A finished run's conclusions GitHub counts as passing for a required check. */
+const PASSING = new Set(["success", "neutral", "skipped"]);
+
+/**
+ * The head's CI result from the runs of the config's head check on it: as GitHub judges a required check, only the
+ * newest run of each app counts (a re-run replaces the red run before it). Green: every app's newest run passed; red:
+ * one finished and did not; pending: one has not finished, or there is no run yet.
+ */
+export function roundCiOf(runs: ReadonlyArray<HeadCheckRun>): RoundCi {
+  const newest = new Map<string, HeadCheckRun>();
+  for (const run of runs) {
+    const app = run.app ?? "";
+    const seen = newest.get(app);
+    if (seen === undefined || run.id > seen.id) newest.set(app, run);
+  }
+  if (newest.size === 0) return "pending";
+  const last = [...newest.values()];
+  if (last.some((run) => run.status !== "completed")) return "pending";
+  return last.every((run) => PASSING.has(run.conclusion ?? "")) ? "green" : "red";
 }
 
 export interface RoundStepInput extends Omit<LensArmInput, "pr"> {
