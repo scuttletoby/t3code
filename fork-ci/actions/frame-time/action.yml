@@ -1,0 +1,47 @@
+name: frame-time
+description: >-
+  Fails a change whose p99 frame time got slower than its baseline, measured on the same machine, or is over a
+  scene's budget, scene by scene, and writes a table to the job summary. Usage: README.md next to this file.
+inputs:
+  config:
+    description: The JSON config (scenes, margins, budgets), a path in the checkout.
+    required: false
+    default: .github/frame-time.json
+  baseline:
+    description: Baseline run files (the base build, same machine), one per line; their samples are pooled.
+    required: true
+  results:
+    description: Run files of this change, one per line; their samples are pooled.
+    required: true
+  out:
+    description: Optional. Also write the report here.
+    required: false
+    default: ""
+outputs:
+  result:
+    description: "pass, fail (slower, over budget or not measured) or error (nothing could be judged); empty if the step did not run."
+    value: ${{ steps.judge.outputs.result }}
+  reason:
+    description: Why, in one line.
+    value: ${{ steps.judge.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    # Only this action's folder runs; the files it reads are data. Exit 1: a scene slower, over budget or not
+    # measured; exit 2: nothing could be judged (a bad file, config or argument, a file given twice, two machines,
+    # a scene with no usable baseline that is not budget_only).
+    - id: judge
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        BASELINE: ${{ inputs.baseline }}
+        RESULTS: ${{ inputs.results }}
+        OUT: ${{ inputs.out }}
+      run: |
+        args=(--config "$CONFIG")
+        while IFS= read -r line; do [ -n "$line" ] && args+=(--baseline "$line"); done <<< "$BASELINE"
+        while IFS= read -r line; do [ -n "$line" ] && args+=(--results "$line"); done <<< "$RESULTS"
+        [ -n "$OUT" ] && args+=(--out "$OUT")
+        [ -n "${GITHUB_STEP_SUMMARY:-}" ] && args+=(--summary "$GITHUB_STEP_SUMMARY")
+        [ -n "${GITHUB_OUTPUT:-}" ] && args+=(--github-output "$GITHUB_OUTPUT")
+        exec python3 -I "$GITHUB_ACTION_PATH/frame_time.py" "${args[@]}"
