@@ -16,6 +16,7 @@ import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoi
 import { SettingsSection } from "./components/SettingsSection";
 import { LanguageSettingsSection } from "./SettingsLanguageRouteScreen";
 import { NewThreadSettingsSection, WorkingSectionSettings } from "./ThreadSettingsSections";
+import { ForkCalmHomeSettings } from "../../fork/calmSidebar/ForkCalmHomeSettings"; // Fork (calm sidebar)
 
 const GROUPING_OPTIONS: ReadonlyArray<{
   readonly mode: SidebarProjectGroupingMode;
@@ -76,6 +77,7 @@ export function SettingsProjectGroupingRouteScreen() {
           ))}
         </SettingsSection>
         <WorkingSectionSettings />
+        <ForkCalmHomeSettings />
         <NewThreadSettingsSection />
       </ScrollView>
     </SettingsScreen>
