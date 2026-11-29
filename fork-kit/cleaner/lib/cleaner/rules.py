@@ -1181,11 +1181,11 @@ def other_clone_refusal(repo, clone):
     try:
         if tree_kind(clone) != 'clone':
             return Refusal('not a clone', 'no .git folder there (gone, a worktree or a plain folder)')
-        url = origin_url(clone)
+        origin = origin_url(clone)
     except Unreadable as ex:
         return Refusal('could not read', f'git: {ex}')
-    if not same_repo(url, repo.github):
-        return Refusal('another repository', f'its origin is {url or "not set"}, not {repo.github}')
+    if not same_repo(origin, repo.github):
+        return Refusal('another repository', f'its origin is {origin or "not set"}, not {repo.github}')
     return None
 
 
