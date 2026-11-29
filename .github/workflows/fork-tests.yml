@@ -1800,19 +1800,6 @@ jobs:
     permissions:
       actions: read
     steps:
-      # The main commit this run tested (the `changes` job's `tested` step), for the merge conveyor (#862): it
-      # reads this notice from the fork-ci-result check of a green head. None, no notice: the conveyor reruns.
-      - name: Tested main
-        env:
-          TESTED_MAIN: ${{ needs.changes.outputs.tested_main }}
-        run: |
-          if [[ "$TESTED_MAIN" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::notice title=tested main::$TESTED_MAIN"
-            echo "Tested main: \`$TESTED_MAIN\`" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Tested main: none (this run tested no main commit)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
@@ -1869,6 +1856,20 @@ jobs:
                   or (.value.result == "skipped"
                     and (if .key == "secrets" then $release == "true"
                          else (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false")) end)) end)' > /dev/null
+
+      # The main commit this run tested (the `changes` job's `tested` step), for the merge conveyor (#862): it
+      # reads this notice from the fork-ci-result check of a green head, so it comes after the refusal of an outside
+      # pull request and runs only when every job passed. None, no notice: the conveyor reruns.
+      - name: Tested main
+        env:
+          TESTED_MAIN: ${{ needs.changes.outputs.tested_main }}
+        run: |
+          if [[ "$TESTED_MAIN" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::notice title=tested main::$TESTED_MAIN"
+            echo "Tested main: \`$TESTED_MAIN\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Tested main: none (this run tested no main commit)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # What every listed fork test ran (#664): each job that runs them uploads its runner's records
       # (fork-ci-tests.cjs, RECORDS there), named by job, leg and attempt. A job of this run that passed
