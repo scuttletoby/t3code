@@ -206,17 +206,26 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
   pass. A held workflow stays held until it is in `off` (then it is left off), it comes on by other means (then it is
   kept on from then on), or the owner runs `schedule-kick keep-on --accept OWNER/REPO`. That command clears the held
   list, so the next pass turns the held workflows on. `--accept` before any first pass does nothing and exits 1.
+  A workflow a named entry kept on (it has a re-enable counter in `keep-on.json` from before the move to `every`) is
+  not held: the first pass turns it on as usual.
   Before switching an entry to `every`, list each workflow that is off today on purpose (`gh workflow list --all -R
   OWNER/REPO`), including the ones whose file is gone but that GitHub still lists. Then read the held list of the
   first pass, put what is meant to be off in `off`, and `--accept` the rest.
 - **At most `maxPerPass` a pass** (an `every` entry's key, 1 to 20, default 3). A pass that would turn on more turns
   on none of them: the entry is an error (exit 1), they show as `held`, and one alert names them (at most once an
-  hour while it lasts). Put the ones meant to be off in `off`, or raise `maxPerPass` for a pass.
+  hour while it lasts). Put the ones meant to be off in `off`, or raise `maxPerPass` for a pass. More than 20 (say,
+  after `--accept` of a long held list) cannot pass in one: turn them on by hand (`gh workflow enable`), or put some in
+  `off` for now and take them out a few at a time; `--accept` says so.
 - **The owner hears of each first re-enable.** The first re-enable of each workflow also sends an alert-channel
   message ("if it is meant to be off, add it to off with the reason"). Later ones are journal lines, as for named
   entries. `keep-on.json` marks the workflow `pending` before the enable call and `told` only once a message went
-  out. A failed send, or a pass that stops after the enable, is told on the next pass. A workflow with re-enables
+  out. A failed send, or a pass that stops after the enable, is told by a later pass. A workflow with re-enables
   from a named entry (no `told` field) counts as told, since it was named to be kept on.
+- **Alerts never hold up the enables.** A pass sends its alert-channel messages (errors, the held list, first
+  re-enables) only after every entry's enables are done and written. Each target tries a message at most once an
+  hour, sent or not, so a machine without an alert channel logs one line an hour, not one a pass. A pass stops
+  sending at its first failed send; the rest wait for the next pass. An alert command that hangs until systemd stops
+  the pass has its try written first, so it too waits an hour.
 - **Warnings.** A stale or case-only `off` name, and the held workflows, are in the status's `warnings` (`ok` stays
   true). `schedule-kick status --keep-on` prints them, and so does `schedule-kick check` (from the last pass's
   status file; check itself makes no call).

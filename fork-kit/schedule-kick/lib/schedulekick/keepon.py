@@ -15,8 +15,11 @@ holds the ones it would turn on and tells the owner once; `schedule-kick keep-on
 clears the held list. A pass turns on at most maxPerPass; more is an error and none is turned on. The first time it
 turns one back on, the owner also gets an alert-channel message (a workflow switched off on purpose but missing from
 `off` is noticed, not kept on silently): `pending` is written before the enable, `told` only after a send works, so a
-failed send or a stop half-way is told next pass. It reads one page of the list; a full page is an error, since it
-cannot tell it saw every workflow.
+failed send or a stop half-way is told by a later pass. Messages go out after every entry's enables are done and
+written; each target tries one at most once an hour, and a pass stops sending at its first failed send, so a missing
+or hanging alert channel never holds up the enables. A workflow a named entry kept on (its re-enable counter) is not
+held at the first pass. It reads one page of the list; a full page is an error, since it cannot tell it saw every
+workflow.
 
 Each re-enable says what GitHub's state tells about who switched it off (WHO): `disabled_manually` is a person or a
 token (the repository's API does not say which), `disabled_inactivity` is GitHub itself.
@@ -128,8 +131,8 @@ def accept(cfg, folder, repo, now, out, err, write_json):
           'still off', file=out)
     if len(held) > entry.per_pass:
         print(f'schedule-kick keep-on: {entry.repo}: that is {len(held)}, more than maxPerPass {entry.per_pass}: the '
-              'next pass turns none on and alerts. Put the ones meant to be off in "off", or raise maxPerPass for '
-              'a pass', file=out)
+              'next pass turns none on and alerts. Put the ones meant to be off in "off"; turn the rest on by hand '
+              '(gh workflow enable), or put some in "off" for now and take them out a few at a time', file=out)
     return 0
 
 
@@ -141,32 +144,33 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     state['targets'] = {k: v for k, v in state['targets'].items() if k in keys or k.startswith(every)}
     status, warnings, failed = {}, [], False
     paused = waiting_until(state.get('pauseUntil'), now)
+    outbox = []     # alert-channel messages: sent after every entry's enables, so a hanging command cannot stall them
+
+    def alert(t, field, label, text, done=None):
+        """Queue a message. `t[field]` is when this target last tried one: sent or not, it waits an hour (a missing
+        or broken channel is one line an hour, not one a pass). `done` runs once the message went out."""
+        outbox.append((t, field, label, text, done))
 
     def problem(key, label, message, field='alertedAt'):
         t = state['targets'].setdefault(key, {})
         line = f'schedule-kick keep-on: {label}: error: {message}'
         print(line, file=err)
-        last = t.get(field)
-        if not (isinstance(last, str) and last > iso(now - ALERT_EVERY) and last <= iso(now)):
-            sent, why = send(f'{label}: keep-on cannot keep it on: {message}')
-            t[field] = iso(now)
-            if not sent:
-                print(f'schedule-kick keep-on: {label}: {why}', file=err)
+        alert(t, field, label, f'{label}: keep-on cannot keep it on: {message}')
         t['error'] = message
         status[key] = {'result': 'error', 'message': message}
 
     def tell(label, t):
         """The owner hears of a re-enable under `every` (once per workflow). `told` is set only when the message
-        went out; until then the `pending` mark stays and the next pass tries again."""
+        went out; until then the `pending` mark stays and a later pass tries again (at most once an hour)."""
         was = t['pending'].get('was') if isinstance(t.get('pending'), dict) else None
-        sent, why = send(f'{label}: keep-on turned it back on. It was {was} and is not in the entry\'s "off" list; '
-                         f'{WHO.get(was, "GitHub does not say who switched it off")}. If it is meant to be off, add '
-                         'it to "off" with the reason.')
-        if sent:
+
+        def done():
             t['told'] = True
             t.pop('pending', None)
-        else:
-            print(f'schedule-kick keep-on: {label}: {why} (tried again next pass)', file=err)
+            t.pop('tellTriedAt', None)
+        alert(t, 'tellTriedAt', label, f'{label}: keep-on turned it back on. It was {was} and is not in the entry\'s '
+              f'"off" list; {WHO.get(was, "GitHub does not say who switched it off")}. If it is meant to be off, add '
+              'it to "off" with the reason.', done)
 
     for entry in cfg.keep_on:
         prefix = f'{entry.repo.lower()} '
@@ -219,21 +223,19 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             held = _held(base)
             if held is None:
                 # the first pass: the off ones are reported, none is turned on (a stale or missing `off` list must
-                # not switch on, say, 29 workflows at once). `--accept` or an `off` line releases them.
-                held = would
+                # not switch on, say, 29 workflows at once). `--accept` or an `off` line releases them. One a named
+                # entry kept on (its re-enable counter, kept when the repository moved to `every`) is not held.
+                held = [name for name in would if not told(state['targets'].get(f'{prefix}{name}', {}))]
                 base.update(held=held, heldSince=iso(now), heldTold=not held)
                 base.pop('acceptedAt', None)
             else:
                 held = [name for name in held if name in would]    # one that came on, went into off, or is gone
                 base['held'] = held
             if held and base.get('heldTold') is not True:
-                sent, why = send(f'{entry.repo}: keep-on found {len(held)} workflows off at its first "every" pass '
-                                 f'and turned none on: {", ".join(held)}. List each one meant to be off in "off" with '
-                                 f'the reason; then `schedule-kick keep-on --accept {entry.repo}` lets it turn on the '
-                                 'rest.')
-                base['heldTold'] = sent
-                if not sent:
-                    print(f'schedule-kick keep-on: {whole[1]}: {why} (tried again next pass)', file=err)
+                alert(base, 'heldTriedAt', whole[1], f'{entry.repo}: keep-on found {len(held)} workflows off at its '
+                      f'first "every" pass and turned none on: {", ".join(held)}. List each one meant to be off in '
+                      f'"off" with the reason; then `schedule-kick keep-on --accept {entry.repo}` lets it turn on the '
+                      'rest.', lambda base=base: (base.update(heldTold=True), base.pop('heldTriedAt', None)))
             for name in held:
                 status[f'{prefix}{name}'] = {
                     'result': 'held', 'message': f'{by_file[name]["state"]} at the first pass: not turned on until '
@@ -316,4 +318,17 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     write_json(os.path.join(folder, 'keep-on-status.json'),
                {'version': VERSION, 'at': iso(now), 'ok': not failed, 'config': cfg.path, 'targets': status,
                 'warnings': warnings})
+    for t, field, label, text, done in outbox:     # the enables are on disk: now the messages
+        last = t.get(field)
+        if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):
+            continue                                # tried within the hour (this pass or before)
+        t[field] = iso(now)
+        write_json(path, state)                     # a send that hangs and is stopped waits its hour too
+        sent, why = send(text)
+        if sent and done is not None:
+            done()
+        write_json(path, state)
+        if not sent:
+            print(f'schedule-kick keep-on: {label}: {why} (tried again in an hour)', file=err)
+            break                                   # one failed send a pass: the rest wait for the next pass
     return 1 if failed else 0
