@@ -221,12 +221,13 @@ export const makeSweep = (world: ArmedWorld) => {
     const mode = settings.mode;
     const read = readState(yield* world.readState);
     if (read.type === "newer") {
-      return {
+      const report: SweepReport = {
         mode,
         sweptAt: nowMs,
         error: `the state file is from a newer T3 (version ${read.version}); the sweep stands still`,
         pullRequests: [],
-      } satisfies SweepReport;
+      };
+      return report;
     }
     if (read.type === "empty" && read.warning !== null) yield* world.log(read.warning);
     const loaded = read.type === "ok" ? read.state : EMPTY_STATE;
@@ -432,12 +433,14 @@ export const makeSweep = (world: ArmedWorld) => {
     }
     settleFinals();
     yield* save({ tracked, sent: pruned(), pending });
-    return {
+    // Typed as the declared report, not each literal's own shape, so callers read every field.
+    const report: SweepReport = {
       mode,
       sweptAt: nowMs,
       ...(warning === undefined ? {} : { warning }),
       pullRequests: rows,
-    } satisfies SweepReport;
+    };
+    return report;
   });
 
   return { sweep };
