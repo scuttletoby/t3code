@@ -149,7 +149,18 @@ const makeHeldRefreshDriver = (
       assert.isFalse(yield* fs.exists(worktreePath));
       assert.notInclude(yield* git(cwd, ["worktree", "list", "--porcelain"]), worktreePath);
     });
-    return { create, removeAndCheck, gitDir, copyRefreshRunning };
+    // A checkpoint restore runs in another service: only the fork's tracking lets it stop the refresh.
+    const restoreAndCheck = Effect.gen(function* () {
+      const checkpoints = (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints;
+      const restored = yield* checkpoints.restoreCheckpoint({
+        cwd: worktreePath,
+        checkpointRef: CheckpointRef.make("refs/t3/checkpoints/missing"),
+        fallbackToHead: true,
+      });
+      assert.isTrue(restored);
+      assert.isTrue(yield* Deferred.isDone(copyRefreshStopped));
+    });
+    return { create, removeAndCheck, restoreAndCheck, gitDir, copyRefreshRunning };
   });
 
 it.layer(layerTest)("fork: worktree index refreshes", (it) => {
@@ -171,10 +182,10 @@ it.layer(layerTest)("fork: worktree index refreshes", (it) => {
     }),
   );
 
-  // regression: a cancel landing between the refresh's fork and its tracking left a refresh that no
-  // removal could stop, so the launch's cleanup met the race above.
+  // regression: a cancel landing between the refresh's fork (upstream's FiberMap.run) and the fork's
+  // tracking left a refresh that no checkpoint restore could stop.
   it.effect(
-    "a launch cancelled right after its refresh forks still has it stopped on removal",
+    "a launch cancelled right after its refresh forks still has it stopped by a checkpoint restore",
     () =>
       Effect.gen(function* () {
         const cwd = yield* makeRepo;
@@ -217,6 +228,7 @@ it.layer(layerTest)("fork: worktree index refreshes", (it) => {
         yield* TestClock.adjust("1 second");
         yield* Deferred.await(held.copyRefreshRunning);
 
+        yield* held.restoreAndCheck;
         yield* held.removeAndCheck;
       }),
   );
