@@ -531,6 +531,51 @@ it.effect(
     }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
 );
 
+it.effect(
+  "a unit systemd does not know is refused at registration, met with missing ended, and ended once stored",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const store = memoryStore();
+      const runner = fakeRunner(() => ({
+        code: 0 as ProcessRunner.ProcessRunOutput["code"],
+        stdout: "ActiveState=inactive\nLoadState=not-found\n",
+        stderr: "",
+      }));
+      const unit = yield* makeUnitJudge().pipe(Effect.provide(runner.layer));
+      const service = yield* makeService({ store, judges: { unit } });
+      // A parent that asks before its child started the unit is told so, not woken at once.
+      const refused = yield* service
+        .register({
+          threadId: THREAD,
+          projectId: PROJECT,
+          input: { kind: "unit", unit: { name: "child-job.service" } },
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(refused.code, "invalid");
+      assert.include(refused.message, "does not know the unit child-job.service");
+      assert.isFalse(store.files.has(filePath));
+
+      const asked = yield* service.register({
+        threadId: THREAD,
+        projectId: PROJECT,
+        input: { kind: "unit", unit: { name: "child-job.service", missing: "ended" } },
+      });
+      assert.strictEqual(asked.state, "met");
+      assert.isTrue(asked.state === "met" && asked.outcome === "ended");
+      assert.isFalse(store.files.has(filePath));
+
+      // A wait stored while the unit ran: systemd forgetting it after it ended is its end.
+      store.seed([
+        checkRecord(1, { kind: "unit", spec: { name: "child-job.service", scope: "system" } }),
+      ]);
+      const restarted = yield* makeService({ store, judges: { unit } });
+      assert.deepStrictEqual(yield* restarted.judgeDue(), { judged: 1, ended: 1 });
+      const [stored] = store.stored();
+      assert.strictEqual(stored?.result?.outcome, "ended");
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+);
+
 it.effect("with waits off, check and unit waits never run and the store is not touched", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
