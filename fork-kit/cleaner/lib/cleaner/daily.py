@@ -16,8 +16,14 @@ Exit codes (the unit's status): 0 done; 1 something failed (a step could not rea
 written or trimmed, the report failed); 2 refused (run mode with an old timer on, or the plan refused); 3 compare
 mode only: everything worked and the compare found paths only fork-cleaner would delete ("new only", each a bug until
 explained). A 1 hides a 3: a real failure is never shown as "new only". The last line says the same in words.
+
+Any exit but 0, a machine file it cannot use included, also goes through the machine's alert channel
+(fork-kit/common/alert.py, event `daily-failed`) with that last line (`alerting`): a timer that fails every day is
+never only in the journal. So does a crash (a bug: an exception), which then goes on as before (a traceback, exit 1).
+An alert that cannot be sent is one more line and changes no exit code: the run failed already, so the unit stays
+failed. `fork-cleaner plan` checks first that this user can use the channel (`channel_problems`).
 """
-import calendar, errno, json, os, re, socket, subprocess, tempfile, time
+import errno, json, os, re, subprocess, tempfile, time
 
 from . import compare as comparing, engine, report as reporting
 from .facts import Facts, Unreadable
@@ -32,9 +38,62 @@ REPORT_FILE = 'report.log'
 # exit code, its last line and what it could not read. Replaced whole by each whole run; never trimmed.
 STATUS_FILE = 'last.json'
 STATUS_VERSION = 1
-ALERT_EVENT = 'daily-failed'
-ALERT_EVERY = 20 * 3600     # the same exit code again is sent once in this many seconds (the hourly low-disk runs)
 NEW_ONLY = comparing.NEW_ONLY           # exit code 3
+KIT, EVENT = 'cleaner', 'daily-failed'  # the alert channel's FORK_KIT_ALERT_KIT and FORK_KIT_ALERT_EVENT
+
+
+def channel_alert(text, run=subprocess.run):
+    """Send `text` through the machine file's alert channel: (sent, why). Never raises."""
+    try:
+        import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
+        from . import config
+        section = channel.read(config.MACHINE_FILE, config.MACHINE_OWNER)
+        if section is None:
+            return False, 'no alert channel in the machine file (journal only)'
+        done = run(section['command'], input=text, capture_output=True, text=True,
+                   env=channel.environment(KIT, EVENT), timeout=section['timeoutSeconds'])
+        return (True, '') if done.returncode == 0 else (False, f'the alert command exited {done.returncode}')
+    except Exception as ex:     # noqa: BLE001 - an alert that cannot be sent is a line, never another failure
+        return False, f'{type(ex).__name__}: {ex}'
+
+
+def channel_problems(read=None, problems=None):
+    """Why this user cannot use the machine file's alert channel, as lines; [] when it can or there is none (no
+    channel is journal only, which `daily` says). Never raises."""
+    try:
+        import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
+        from . import config
+        section = (read or channel.read)(config.MACHINE_FILE or None, config.MACHINE_OWNER)
+        return [] if section is None else (problems or channel.user_problems)(section)
+    except Exception as ex:     # noqa: BLE001 - a broken section or an old install is a problem to name
+        return [f'{type(ex).__name__}: {ex}']
+
+
+def alerting(job, say=print, send=channel_alert):
+    """Runs job(say), the whole daily command, and returns its exit code. Any code but 0 also goes to the alert
+    channel, with the last line the job said. A crash alerts too and is raised again: the alert never changes how
+    the run ends."""
+    lines = []
+
+    def tell(text):
+        lines.append(text)
+        say(text)
+
+    def alert(text):
+        try:
+            sent, why = send(text)
+        except Exception as ex:     # noqa: BLE001 - never hides the run's own result
+            sent, why = False, f'{type(ex).__name__}: {ex}'
+        if not sent:
+            say(f'fork-cleaner daily: alert not sent: {why}')
+    try:
+        code = job(tell)
+    except Exception as ex:
+        alert(f'fork-cleaner daily crashed: {type(ex).__name__}: {ex}')
+        raise
+    if code != 0:
+        alert(f'fork-cleaner daily exit {code}: {lines[-1] if lines else "it said nothing"}')
+    return code
 
 
 def _ask(run, systemctl, scope, *question):
@@ -140,16 +199,6 @@ def free_gb(path):
     return vfs.f_bavail * vfs.f_frsize / 1024 ** 3
 
 
-def read_status(cfg):
-    """The last run's status file (STATUS_FILE), or {} when there is none or it cannot be read as one."""
-    try:
-        with open(os.path.join(cfg.daily_dir, STATUS_FILE), encoding='utf-8') as f:
-            status = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return status if isinstance(status, dict) and status.get('version') == STATUS_VERSION else {}
-
-
 def write_status(cfg, status):
     """Writes the status file whole (a new file renamed over the old one): a reader never sees half of one."""
     fd, new = tempfile.mkstemp(dir=cfg.daily_dir, prefix='.' + STATUS_FILE + '.')
@@ -166,30 +215,13 @@ def write_status(cfg, status):
         raise
 
 
-def channel_alert(text, run=subprocess.run):
-    """Sends `text` through the machine file's alert channel (fork-kit/common/alert.py). (sent, why); never raises:
-    an alert that cannot be sent is said in the journal and the status file, where the gardener's cleaner-daily
-    check reads it."""
-    try:
-        import alert as alert_channel                   # fork-kit/common/alert.py, copied beside the kit
-        from . import config
-        path = config.MACHINE_FILE or None
-        section = alert_channel.read(path, config.MACHINE_OWNER)
-        if section is None:
-            return False, 'no alert channel in the machine file (the gardener\'s cleaner-daily check reports it)'
-        done = run(section['command'], input=text, capture_output=True, text=True,
-                   env=alert_channel.environment('cleaner', ALERT_EVENT), timeout=section['timeoutSeconds'])
-        return (True, 'sent') if done.returncode == 0 else (False, f'alert command exit {done.returncode}')
-    except Exception as ex:     # noqa: BLE001 - an alert that cannot be sent is said, never fatal
-        return False, f'alert not sent: {type(ex).__name__}: {ex}'
-
-
 def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
-          alert=channel_alert, free=free_gb, hourly=False):
+          free=free_gb, hourly=False):
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
     "new only". `hourly` (the timer starts it every hour): the first start of a UTC day runs whole; a later one the
     same day only in run mode and with less than lowFreeGB free (else it says so and does nothing). By hand it
-    always runs whole. A whole run writes the status file; one that ends 1 or 2 also sends an alert (ALERT_EVERY)."""
+    always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
+    that does not end 0 is sent by `alerting`, around this, once per run."""
     at = now()
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
     done_today = ran_today(cfg, today) if hourly else None
@@ -219,30 +251,16 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
     except Exception as ex:         # a bug: the status says "failed" now (not "late" 30 h later); then the journal
         crash, final = ex, 1
         tell(f'fork-cleaner daily: crashed ({type(ex).__name__}): see journalctl --user -u fork-cleaner')
-    final = _finish(cfg, say, run, alert, at, lines, final)
+    final = _finish(cfg, say, at, lines, final)
     if crash is not None:
         raise crash                 # its traceback goes to the journal, and the unit fails
     return final
 
 
-def _finish(cfg, say, run, alert, at, lines, final):
-    """Writes the status file of a whole run and sends the alert of one that ended 1 or 2."""
+def _finish(cfg, say, at, lines, final):
+    """Writes the status file of a whole run, for the gardener's cleaner-daily check."""
     status = {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': final,
               'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
-    before = read_status(cfg)
-    if final in (1, 2):
-        again = (before.get('exit') == final and before.get('alertedAt')
-                 and at - _seconds(before['alertedAt']) < ALERT_EVERY)
-        if again:
-            status['alertedAt'], status['alert'] = before['alertedAt'], 'sent before; not again within the hour limit'
-        else:
-            text = (f'fork-cleaner daily on {socket.gethostname()} ended with exit {final}.\n' + '\n'.join(lines[-30:])
-                    + '\nMore: journalctl --user -u fork-cleaner; fork-cleaner plan\n')
-            sent, why = alert(text, run)
-            status['alert'] = why
-            if sent:
-                status['alertedAt'] = _stamp(at)
-            say(f'fork-cleaner daily: alert: {why}')
     try:
         os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
         write_status(cfg, status)
@@ -254,13 +272,6 @@ def _finish(cfg, say, run, alert, at, lines, final):
 
 def _stamp(seconds):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
-
-
-def _seconds(stamp):
-    try:
-        return float(calendar.timegm(time.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ')))
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
 
 
 def _daily(cfg, say, facts, run, systemctl, report, at, today):

@@ -2,9 +2,10 @@
 """cleaner-daily: the last daily run of the fork-kit cleaner (`fork-cleaner daily`). Report only.
 
 Each whole daily run writes its status file (fork-kit/cleaner, daily.py STATUS_FILE: version, at, mode, exit, summary,
-unread, alert, alertedAt). A run that ended 1 (something failed or could not be read) or 2 (it refused to run, for
-example while an old timer is on) is an error here, with its last line and the paths it could not read: the
-gardener's issue is how the orchestrator hears of it, also on a machine whose machine.json has no alert command. A
+unread). A run that ended 1 (something failed or could not be read) or 2 (it refused to run, for example while an
+old timer is on) is an error here, with its last line and the paths it could not read: the gardener's issue is how
+the orchestrator hears of it, also on a machine whose machine.json has no alert channel (the cleaner's own alert,
+one per failed run, goes through that channel). A
 status file older than maxAgeHours is an error too (the timer stopped, or every run fails before it writes one).
 The cleaner installed with no status file at all is a warning; a machine without the cleaner gets no finding.
 
@@ -62,8 +63,6 @@ if code in FAILED:
             f'{status.get("summary") or ""}'.strip())
     if unread:
         text += '\n' + '\n'.join(unread)
-    if status.get('alert'):
-        text += f'\nAlert: {status["alert"]}'
     emit('cleaner-daily.failed', 'error', text, status_file, FIX)
 if at is None or now - at > max_age * 3600:
     emit('cleaner-daily.late', 'error',

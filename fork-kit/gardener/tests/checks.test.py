@@ -1292,14 +1292,12 @@ class CleanerDaily(Check):
         self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
 
     def test_a_refused_run_is_an_error_with_its_reason(self):
-        self.wrote(exit=2, summary='fork-cleaner daily: refuses to delete while an old timer is on: old-prune.timer',
-                   alert='no alert command in machine.json')
+        self.wrote(exit=2, summary='fork-cleaner daily: refuses to delete while an old timer is on: old-prune.timer')
         found = self.run_check('cleaner-daily', self.opts())
         self.assertEqual(self.ids(found), ['cleaner-daily.failed'])
         self.assertEqual(found[0]['severity'], 'error')
         self.assertIn('exit 2', found[0]['text'])
         self.assertIn('old-prune.timer', found[0]['text'])
-        self.assertIn('no alert command', found[0]['text'])
         self.assertIn('journalctl --user -u fork-cleaner', found[0]['fix'])
 
     def test_a_failed_run_names_what_it_could_not_read(self):

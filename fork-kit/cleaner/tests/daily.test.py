@@ -70,7 +70,6 @@ class Case(fx.Case):
         super().setUp()
         self.systemctl, self.units = self.stub('systemctl', STUB_SYSTEMCTL, {})
         self.old, self.old_state = self.stub('old', STUB_OLD, {'lines': []})
-        self.alerts = []
 
     def set_units(self, units):
         with open(self.units, 'w') as f:
@@ -93,16 +92,15 @@ class Case(fx.Case):
     def source(self, name='old-retention', pattern=OLD_PATTERN):
         return {'name': name, 'command': [self.old, 'plan'], 'pattern': pattern}
 
-    def daily(self, cfg, at=None, free=1000, alert=None, hourly=False):
-        """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads. Alerts go to
-        self.alerts unless `alert` is given."""
+    def daily(self, cfg, at=None, free=1000, hourly=False):
+        """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads. No alert: that is
+        `alerting`, around it (class Alert)."""
         lines = []
         report = lambda cfg, say, out=None: self.c.report.report(          # noqa: E731
             cfg, say, docker=lambda: {}, host='host-1', mounts=lambda: {'/'}, out=out,
             disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30))
         code = self.c.daily.daily(cfg, lines.append, facts=self.facts, systemctl=self.systemctl, report=report,
-                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly,
-                                  alert=alert or (lambda text, run: (self.alerts.append(text) or True, 'sent')))
+                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly)
         return code, lines
 
     def status(self):
@@ -287,71 +285,42 @@ class Daily(Case):
         self.assertEqual(self.daily(cfg, at=self.now + 86400, free=1000)[0], 0)
         self.assertFalse(os.path.exists(fourth))
 
-    def test_a_failed_run_alerts_once_a_day_and_its_status_says_why(self):
+    def test_a_failed_run_writes_its_status_and_says_why(self):
         self.old_dir('job-1')
         self.set_units({'old-retention.timer': ['enabled', 'active']})
         cfg = self.daily_cfg('run', ['old-retention.timer'])
         code, lines = self.daily(cfg)
         self.assertEqual(code, 2, lines)
-        self.assertEqual(len(self.alerts), 1)
-        self.assertIn('ended with exit 2', self.alerts[0])
-        self.assertIn('refuses to delete while an old timer is on: old-retention.timer', self.alerts[0])
         status = self.status()
-        self.assertEqual((status['exit'], status['mode'], status['alert']), (2, 'run', 'sent'))
-        self.assertIn('old-retention.timer', status['summary'])
-        # The refusal wrote no run file, so the next hour runs whole again: the same failure is not sent again.
-        code, lines = self.daily(cfg, at=self.now + 3600)
-        self.assertEqual(code, 2, lines)
-        self.assertEqual(len(self.alerts), 1)
-        self.assertEqual(self.status()['alertedAt'], status['alertedAt'])
-        # A day later it is sent again; once the run works the status says so and nothing is sent.
-        self.assertEqual(self.daily(cfg, at=self.now + 86400)[0], 2)
-        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual((status['exit'], status['mode'], status['summary']), (2, 'run', lines[-1]))
+        self.assertIn('refuses to delete while an old timer is on: old-retention.timer', status['summary'])
+        self.assertNotIn('alert', status)               # the alert is `alerting`'s, once per run (class Alert)
+        # The refusal wrote no run file, so the next hour runs whole again and writes the status again.
+        self.assertEqual(self.daily(cfg, at=self.now + 3600)[0], 2)
+        self.assertEqual(self.status()['at'], time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now + 3600)))
+        # Once the run works the status says so.
         self.set_units(OFF)
-        self.assertEqual(self.daily(cfg, at=self.now + 86400 + 3600)[0], 0)
-        self.assertEqual((self.status()['exit'], len(self.alerts)), (0, 2))
-        # A status file from an older version or broken is read as none: never a crash, never a lost alert.
+        self.assertEqual(self.daily(cfg, at=self.now + 86400)[0], 0)
+        self.assertEqual(self.status()['exit'], 0)
+        # A broken status file is replaced whole by the next run.
         self.file(self.path('state', 'daily', 'last.json'), '{"version": 0, "exit": 2')
         self.set_units({'old-retention.timer': ['enabled', 'active']})
         self.assertEqual(self.daily(cfg, at=self.now + 3 * 86400)[0], 2)
-        self.assertEqual(len(self.alerts), 3)
+        self.assertEqual((self.status()['version'], self.status()['exit']), (1, 2))
 
-    def test_a_crash_writes_a_failed_status_and_alerts(self):
-        """An uncaught error in the run still writes the status file (exit 1, the error's class) and sends the
-        alert, then goes on to the journal: the gardener sees "failed" at once, not "late" 30 h later."""
+    def test_a_crash_writes_a_failed_status(self):
+        """An uncaught error in the run still writes the status file (exit 1, the error's class), then goes on to
+        the journal: the gardener sees "failed" at once, not "late" 30 h later."""
         cfg = self.daily_cfg('compare')
 
         def facts(cfg):
             raise RuntimeError('a bug in a rule')
         with self.assertRaises(RuntimeError):
             self.c.daily.daily(cfg, [].append, facts=facts, systemctl=self.systemctl, now=lambda: self.now,
-                               free=lambda path: 1000, alert=lambda text, run: (self.alerts.append(text) or True, 'sent'))
+                               free=lambda path: 1000)
         status = self.status()
-        self.assertEqual((status['exit'], status['mode'], status['alert']), (1, 'compare', 'sent'))
+        self.assertEqual((status['exit'], status['mode']), (1, 'compare'))
         self.assertIn('RuntimeError', status['summary'])
-        self.assertEqual(len(self.alerts), 1)
-        self.assertIn('ended with exit 1', self.alerts[0])
-
-    def test_the_alert_goes_through_the_machine_file_channel(self):
-        """The alert channel of fork-kit/common/alert.py: its command gets the text on stdin and the kit and event
-        in its environment. Without a channel the status says so (the gardener's cleaner-daily check reads it)."""
-        got = self.path('alert-got')
-        command = self.path('bin-alert')
-        self.file(command, f'#!/bin/sh\n{{ echo "$FORK_KIT_ALERT_KIT $FORK_KIT_ALERT_EVENT"; cat; }} > {got}\n')
-        os.chmod(command, 0o755)
-        path = self.path('machine.json')
-        self.set_units({'old-retention.timer': ['enabled', 'active']})
-        cfg = self.daily_cfg('run', ['old-retention.timer'])
-        for section, day in (({'command': [command]}, 0), (None, 1)):
-            with open(path, 'w') as f:
-                json.dump({'version': 1, **({'alert': section} if section else {})}, f)
-            with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
-                    mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
-                code, lines = self.daily(cfg, at=self.now + day * 86400, alert=self.c.daily.channel_alert, hourly=True)
-            self.assertEqual(code, 2, lines)
-        self.assertTrue(read(got).startswith('cleaner daily-failed\nfork-cleaner daily on '))
-        self.assertIn('no alert channel', self.status()['alert'])
-        self.assertNotIn('alertedAt', self.status())
 
     def test_new_only_is_exit_3_and_a_failure_hides_it(self):
         new = self.old_dir('job-1')
@@ -368,9 +337,8 @@ class Daily(Case):
         finally:
             os.chmod(out, 0o700)
         self.assertEqual(code, 1, lines)
-        self.assertEqual([line for line in lines if line.endswith('exit 1: something failed')][:1], [lines[-3]], lines)
-        self.assertEqual(lines[-2:], ['fork-cleaner daily: alert: sent',
-                                      f'fork-cleaner daily: could not write its status file in {out} (Permission denied)'])
+        self.assertEqual([line for line in lines if line.endswith('exit 1: something failed')][:1], [lines[-2]], lines)
+        self.assertEqual(lines[-1], f'fork-cleaner daily: could not write its status file in {out} (Permission denied)')
         self.set_old([], code=1)                                            # an old tool fails: incomplete, not new only
         code, lines = self.daily(cfg)
         self.assertEqual(code, 1, lines)
@@ -527,7 +495,187 @@ class Command(Case):
         self.assertTrue(os.path.isdir(self.path('tmp', 'job-1')))
 
 
+# The alert command of the machine file's alert channel: it writes its stdin and the FORK_KIT_ALERT_* names it got.
+STUB_ALERT = '''#!{python} -I
+import json, os, sys
+with open({state!r}) as f:
+    state = json.load(f)
+with open({state!r} + '.sent', 'a') as f:
+    f.write(json.dumps({{'text': sys.stdin.read(), 'env': {{k: v for k, v in os.environ.items()
+                                                       if k.startswith('FORK_KIT_ALERT_')}}}}) + '\\n')
+sys.exit(state.get('code', 0))
+'''
+
+
+class Alert(Case):
+    """The daily timer failed every day for days and nobody heard. Every exit but 0 alerts."""
+
+    def run_job(self, code, said=('step one', 'last line')):
+        sent, lines = [], []
+
+        def job(tell):
+            for line in said:
+                tell(line)
+            return code
+        got = self.c.daily.alerting(job, lines.append, send=lambda text: (sent.append(text), (True, ''))[1])
+        return got, sent, lines
+
+    def test_every_exit_but_0_alerts_with_the_last_line(self):
+        self.assertEqual(self.run_job(0)[1], [])
+        for code in (1, 2, 3):
+            with self.subTest(code=code):
+                got, sent, lines = self.run_job(code)
+                self.assertEqual(got, code)
+                self.assertEqual(sent, [f'fork-cleaner daily exit {code}: last line'])
+                self.assertEqual(lines, ['step one', 'last line'])
+
+    def test_an_alert_that_cannot_be_sent_is_a_line_and_no_other_exit_code(self):
+        lines = []
+        got = self.c.daily.alerting(lambda tell: 2, lines.append, send=lambda text: (False, 'no channel'))
+        self.assertEqual((got, lines), (2, ['fork-cleaner daily: alert not sent: no channel']))
+
+    def machine(self, alert=None, cleaner=None):
+        path = self.path('machine.json')
+        body = {'version': 1, 'cleaner': cleaner if cleaner is not None else {}}
+        if alert is not None:
+            body['alert'] = alert
+        with open(path, 'w') as f:
+            json.dump(body, f)
+        return path
+
+    def main_daily(self, path):
+        lines = []
+        with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
+                mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
+            code = self.c.engine.main(['daily'], say=lines.append)
+        return code, lines
+
+    def test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too(self):
+        command, state = self.stub('alert', STUB_ALERT, {})
+        code, lines = self.main_daily(self.machine({'command': [command]}, {'nonsense': 1}))
+        self.assertEqual(code, 2)
+        [sent] = [json.loads(line) for line in read(state + '.sent').splitlines()]
+        self.assertTrue(sent['text'].startswith('fork-cleaner daily exit 2: fork-cleaner: '), sent['text'])
+        self.assertIn("unknown key 'nonsense'", sent['text'])
+        self.assertEqual((sent['env']['FORK_KIT_ALERT_KIT'], sent['env']['FORK_KIT_ALERT_EVENT']),
+                         ('cleaner', 'daily-failed'))
+        self.assertFalse(any('alert not sent' in line for line in lines), lines)
+
+    def test_no_channel_or_a_failing_command_is_said_and_changes_no_code(self):
+        code, lines = self.main_daily(self.machine(None, {'nonsense': 1}))
+        self.assertEqual(code, 2)
+        self.assertIn('fork-cleaner daily: alert not sent: no alert channel in the machine file (journal only)', lines)
+        command, state = self.stub('alert', STUB_ALERT, {'code': 4})
+        code, lines = self.main_daily(self.machine({'command': [command]}, {'nonsense': 1}))
+        self.assertEqual(code, 2)
+        self.assertIn('fork-cleaner daily: alert not sent: the alert command exited 4', lines)
+
+    def test_a_crash_alerts_and_still_ends_the_run_as_a_crash(self):
+        sent, lines = [], []
+
+        def job(tell):
+            tell('step one')
+            raise KeyError('cfg')
+        with self.assertRaises(KeyError):
+            self.c.daily.alerting(job, lines.append, send=lambda text: (sent.append(text), (True, ''))[1])
+        self.assertEqual(sent, ["fork-cleaner daily crashed: KeyError: 'cfg'"])
+        with self.assertRaises(KeyError):                            # an alert that fails too: the crash wins
+            self.c.daily.alerting(job, lines.append, send=lambda text: (False, 'exit 4'))
+        self.assertEqual(lines[-1], 'fork-cleaner daily: alert not sent: exit 4')
+
+    def test_a_send_that_raises_never_hides_the_runs_code(self):
+        lines = []
+
+        def send(text):
+            raise RuntimeError('broken sender')
+        self.assertEqual(self.c.daily.alerting(lambda tell: 1, lines.append, send=send), 1)
+        self.assertEqual(lines, ['fork-cleaner daily: alert not sent: RuntimeError: broken sender'])
+
+    def test_failing_every_day_alerts_once_a_run_and_the_unit_stays_failed(self):
+        command, state = self.stub('alert', STUB_ALERT, {'code': 4})
+        path = self.machine({'command': [command]}, {'nonsense': 1})
+        for _ in range(3):                                           # three days: one alert a day, each failed
+            self.assertEqual(self.main_daily(path)[0], 2)
+        self.assertEqual(len(read(state + '.sent').splitlines()), 3)
+
+    def test_a_failed_daily_run_sends_one_alert_and_still_writes_its_status(self):
+        """The daily command has one alert path (`alerting`): a failed run, a crash too, sends exactly one alert,
+        and the run still writes last.json for the gardener's cleaner-daily check."""
+        command, state = self.stub('alert', STUB_ALERT, {})
+        self.old_dir('job-1')
+        self.set_old([], code=5)                                     # the old tool fails: the compare is incomplete
+        path = self.machine({'command': [command]},
+                            {**self.section, 'tmp': {'root': self.tmp, 'patterns': {'*': 7}},
+                             'daily': {'outDir': self.path('state', 'daily'), 'compare': [self.source()]}})
+        with mock.patch.object(self.c.facts, 'UNIT_DIRS', (self.mkdir('units'),)):
+            code, lines = self.main_daily(path)
+        self.assertEqual(code, 1, lines)
+        status = json.loads(self.out('last.json'))
+        self.assertEqual((status['exit'], status['mode']), (1, 'compare'))
+        self.assertEqual([json.loads(line)['text'] for line in read(state + '.sent').splitlines()],
+                         [f'fork-cleaner daily exit 1: {status["summary"]}'])
+        self.assertFalse(any('alert' in line for line in lines), lines)
+        os.unlink(state + '.sent')
+        os.unlink(self.path('state', 'daily', 'last.json'))
+        with mock.patch.object(self.c.facts, 'UNIT_DIRS', (self.mkdir('units-2'),)), \
+                mock.patch.object(self.c.engine, 'execute', side_effect=RuntimeError('a bug in a rule')), \
+                self.assertRaises(RuntimeError):
+            self.main_daily(path)
+        status = json.loads(self.out('last.json'))
+        self.assertEqual(status['exit'], 1)
+        self.assertIn('RuntimeError', status['summary'])
+        self.assertEqual([json.loads(line)['text'] for line in read(state + '.sent').splitlines()],
+                         ['fork-cleaner daily crashed: RuntimeError: a bug in a rule'])
+
+    def main_plan(self, path):
+        lines = []
+        with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
+                mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
+            code = self.c.engine.main(['plan'], say=lines.append)
+        return code, lines
+
+    def test_plan_refuses_while_this_user_cannot_use_the_alert_channel(self):
+        command, state = self.stub('alert', STUB_ALERT, {})
+        key = self.path('notify.key')
+        with open(key, 'w') as f:
+            f.write('k')
+        os.chmod(key, 0o600)
+        path = self.machine({'command': [command], 'readsFiles': [key]})
+        code, lines = self.main_plan(path)
+        self.assertNotEqual(code, 2, lines)                          # this user can read it: the plan runs
+        self.assertFalse(any('alert channel' in line for line in lines), lines)
+        os.chmod(key, 0o000)
+        if os.access(key, os.R_OK):
+            self.skipTest('runs as a user who reads every file')
+        code, lines = self.main_plan(path)
+        self.assertEqual(code, 2)
+        self.assertIn(f'fork-cleaner: alert channel: {key}: this user (uid {os.getuid()}) cannot read it', lines[0])
+        self.assertIn('nothing planned', lines[-1])
+        code, lines = self.main_plan(self.machine({'command': 'notify'}))     # a broken section is said too
+        self.assertEqual(code, 2)
+        self.assertIn('MachineFileError', lines[0])
+        self.assertFalse(os.path.exists(state + '.sent'))            # a check never sends
+
+
 MUTATIONS = {
+    'daily: a failed run alerts': ('daily', '    if code != 0:\n        alert(', '    if False:\n        alert(',
+                                   Alert, 'test_every_exit_but_0_alerts_with_the_last_line'),
+    'daily: a failed alert is said': ('daily', "            say(f'fork-cleaner daily: alert not sent: {why}')", '            pass',
+                                      Alert, 'test_an_alert_that_cannot_be_sent_is_a_line_and_no_other_exit_code'),
+    'daily: the command alerts': ('engine', "        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly)), say)",
+                                  "        return _with_config(say, lambda cfg: daily.daily(cfg, say, hourly=hourly))", Alert,
+                                  'test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too'),
+    'daily: the alert kit and event': ('daily', "env=channel.environment(KIT, EVENT)", "env=channel.environment('cleaner', 'other')",
+                                       Alert, 'test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too'),
+    'daily: a crash alerts': ('daily', "        alert(f'fork-cleaner daily crashed:", "        pass  # (",
+                              Alert, 'test_a_crash_alerts_and_still_ends_the_run_as_a_crash'),
+    'daily: a raising send is a line': ('daily', '        except Exception as ex:     # noqa: BLE001 - never hides',
+                                        '        except ArithmeticError as ex:     # noqa: BLE001 - never hides',
+                                        Alert, 'test_a_send_that_raises_never_hides_the_runs_code'),
+    'daily: plan checks the alert channel': ('engine', '        if problems:\n            for problem',
+                                             '        if False:\n            for problem', Alert, 'test_plan_refuses_while_this_user_cannot_use_the_alert_channel'),
+    'daily: a failing alert command': ('daily', "return (True, '') if done.returncode == 0 else", "return (True, '') if True else",
+                                       Alert, 'test_no_channel_or_a_failing_command_is_said_and_changes_no_code'),
     'daily: run refuses while an old timer is on': ('daily', '        if on:\n            say(f\'fork-cleaner daily: refuses',
                                                     '        if False:\n            say(f\'fork-cleaner daily: refuses',
                                                     Daily, 'test_run_mode_refuses_while_an_old_timer_is_on'),
@@ -564,12 +712,10 @@ MUTATIONS = {
     'daily: the out folder is not the home or above it': ('config', '        if _holds(self.daily_dir, self.home):',
                                                           '        if False:', Daily,
                                                           'test_the_out_folder_is_never_a_must_keep_path_a_root_or_the_home'),
-    'daily: a failed run alerts': ('daily', '    if final in (1, 2):\n        again', '    if False:\n        again', Daily,
-                                   'test_a_failed_run_alerts_once_a_day_and_its_status_says_why'),
-    'daily: the same failure once a day': ('daily', "and at - _seconds(before['alertedAt']) < ALERT_EVERY)",
-                                           'and False)', Daily, 'test_a_failed_run_alerts_once_a_day_and_its_status_says_why'),
+    'daily: the status file is written': ('daily', '        write_status(cfg, status)', '        pass', Alert,
+                                          'test_a_failed_daily_run_sends_one_alert_and_still_writes_its_status'),
     'daily: a crash writes a failed status': ('daily', "    except Exception as ex:         # a bug", "    except ImportError as ex:         # a bug",
-                                              Daily, 'test_a_crash_writes_a_failed_status_and_alerts'),
+                                              Daily, 'test_a_crash_writes_a_failed_status'),
     'daily: once a day unless the disk is low': ('daily', "if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):",
                                                  "if cfg.daily_mode != 'run':", Daily,
                                                  'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),

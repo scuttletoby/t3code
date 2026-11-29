@@ -971,11 +971,28 @@ words:
 A 1 always wins over a 3: exit 3 never hides a real failure.
 
 Each whole run writes `outDir/last.json` (whole, by a rename): when, the mode, the exit code, the last line and the
-lines naming what it could not read. A run that ends 1 or 2 also sends an alert through the machine file's `alert`
-command (fork-kit/common, the channel the other kits use), once per exit code in 20 hours, and says in the journal
-and the status file when it could not. A run that crashes (an uncaught error) still writes the status (exit 1, the
-error's class in the last line) and sends the alert, and then ends with the error in the journal. The gardener's `cleaner-daily` check reads the status file, so a failed or
-missing run is in the gardener's issue also on a machine with no `alert` command. An orphaned worktree in a repository's folder
+lines naming what it could not read. A run that crashes (an uncaught error) still writes it (exit 1, the error's class
+in the last line) before it ends with the error in the journal. The gardener's `cleaner-daily` check reads the status
+file, so a failed or missing run is in the gardener's issue also on a machine with no alert channel.
+
+**Alert.** Any exit but 0 (a machine file it cannot use too) also goes through the machine's
+[alert channel](../common/README.md#the-alert-channel), event `daily-failed`, with the summary line as the text: a
+timer that fails every day is never only in the journal. Without a channel the line `alert not sent: no alert
+channel in the machine file (journal only)` follows; an alert that cannot be sent changes no exit code (the run
+failed already, so the unit stays failed and the gardener's `units` check sees it). A crash (a bug: an exception)
+alerts too (`fork-cleaner daily crashed: ...`) and then ends as before, with a traceback and exit 1. A
+`fork-cleaner daily` run by hand alerts the same way. Each start that does not end 0 sends one alert: a failure
+that lasts sends one a day, but a refusal writes no run file, so the hourly timer runs whole again and alerts again
+each hour until it is fixed (as does a low-disk run that keeps failing). A start that does nothing (ran today already)
+ends 0 and sends none.
+
+The timer runs as a user, and the channel's command runs as that user: its secret must be readable by it (owned by
+that user, mode 600; see [Who runs it](../common/README.md#the-alert-channel)). `fork-cleaner-install install --timer`
+refuses while the channel names a command or `readsFiles` file only root can use, and `fork-cleaner plan` exits 2,
+naming what to fix and planning nothing, while the user who runs it cannot run the command or read those files. Run
+`fork-cleaner plan` as the timer's user after setting up the channel.
+
+An orphaned worktree in a repository's folder
 (`orphaned worktree` above) is kept and is no failure; in the temp folder the `tmp` rule takes it by age.
 
 ## The compare
