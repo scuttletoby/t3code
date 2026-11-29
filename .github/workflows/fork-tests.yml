@@ -392,13 +392,15 @@ jobs:
       # scripts/: some tests are run by a script there (.github/fork-ci-tests.txt).
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages whose commands and links a test runs (fork-gate-trust-docs.test.py).
+      # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
       # model.ts: the ultracode mapping, ModelManifest.ts and model-manifest.json: T3's model list and its
       # cache, builtInDrivers.ts, the drivers' kind files and the files where each reads its effort
       # (claudeModelOptions.ts, the adapters) and Kiro's agent id (acpSupport.ts): the effort id of each
       # built-in driver, in fork-kit/model-guard/tests/guard.test.py; modelPolicy.ts: the server's model
-      # policy reads the same effort ids, same test); packages/shared/src/capacity/: the capacity rule's one
+      # policy reads the same effort ids, same test; modelPolicyRoutesMarker.ts: the routes marker's name and
+      # routes, same test); packages/shared/src/capacity/: the capacity rule's one
       # source, which the heavy kit's evaluator and its tests read and heavy-install copies
       # (fork-kit/heavy/tests/capacity_rule.test.py, facts.test.py, install.test.py); keep the lists in step.
       # The workspace files (pnpm-workspace.yaml, the package.json files) are what fork-owned-paths.cjs narrows a
@@ -411,6 +413,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -430,6 +433,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
             /apps/server/src/persistence/Sqlite.ts
@@ -592,6 +596,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -609,6 +614,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
             /apps/server/src/persistence/Sqlite.ts
@@ -694,6 +700,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.t3code/issues.json
             /docs/fork/
             /fork-ci/
             /fork-kit/
@@ -713,6 +720,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
             /apps/server/src/persistence/Sqlite.ts

@@ -30,13 +30,17 @@
       ]
     },
     "apps/server/src/issue/IssueService.ts": {
-      "why": "A project's .t3code/issues.json names the repositories its Issues page lists and its issue tools may write to, replacing the ones guessed from git remotes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830). One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess.",
-      "added": [],
+      "why": "A project's .t3code/issues.json narrows the repositories guessed from git remotes to the ones it names, for its Issues page and its issue tools' writes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830); a name git does not guess is ignored, so the file never adds a repository. One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess. Announced: three lines that name the broken file as the reason a project serves no issue on its git host, instead of upstream's \"no project is on the host\" (review of #1112).",
+      "added": [
+        "import * as ForkIssueRepos from \"../fork/issueRepos.ts\"; // Fork (.t3code/issues.json)",
+        "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)"
+      ],
       "announced": {
-        "since": "2026-11-27",
+        "since": "2026-11-28",
         "added": [
-          "import * as ForkIssueRepos from \"../fork/issueRepos.ts\"; // Fork (.t3code/issues.json)",
-          "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)"
+          "const broken = served ? null : ForkIssueRepos.unreadableFileFailure(ref.projectId, host); // Fork (issues.json)",
+          "if (broken !== null) return Effect.fail(broken); // Fork (issues.json): the real reason",
+          "yield* ForkIssueRepos.failWhenFileHidHost(link.host, projects); // Fork (issues.json): the real reason"
         ]
       }
     },
@@ -229,6 +233,19 @@
         "added": [
           "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
           "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
+        ]
+      }
+    },
+    "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
+      "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
+          "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
+          "// reads the press, and Chrome then ends the drag under the held button.",
+          "await focusAt(editor, end);"
         ]
       }
     },
@@ -726,15 +743,11 @@
       ]
     },
     "apps/server/src/provider/Drivers/AntigravityDriver.ts": {
-      "why": "Antigravity limits come from the CLI's own `/usage` report since upstream stopped reading Google's internal quota API (upstream pull request 43026). The fork's overlay (fork/antigravityUsage) wraps the instance's snapshot service with one spread after upstream's snapshot line, reusing the driver's spawn setup; announced here, added by the feature pull request.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-27",
-        "added": [
-          "import * as ForkLimits from \"../../fork/antigravityUsage/antigravityLimits.ts\"; // Fork: limits",
-          "...(yield* ForkLimits.overlay(provider.snapshot, settings, prepareSpawn, processEnvironment)),"
-        ]
-      }
+      "why": "Antigravity limits come from the CLI's own `/usage` report since upstream stopped reading Google's internal quota API (upstream pull request 43026). The fork's overlay (fork/antigravityUsage) wraps the instance's snapshot service with one spread after upstream's snapshot line, reusing the driver's spawn setup.",
+      "added": [
+        "import * as ForkLimits from \"../../fork/antigravityUsage/antigravityLimits.ts\"; // Fork: limits",
+        "...(yield* ForkLimits.overlay(provider.snapshot, settings, prepareSpawn, processEnvironment)),"
+      ]
     },
     "packages/contracts/src/rpc.ts": {
       "why": "The work panel (fork issue 1136) reads one fork RPC, `fork.workPanel`, defined in the fork file forkWorkPanel.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket.",
