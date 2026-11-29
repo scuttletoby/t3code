@@ -182,6 +182,16 @@ All report only, and none needs root. Options as in each script's header.
   counts them; the local report names each one. The [machine move](../../docs/fork/machine-move.md) template starts
   from this list. Never fixes.
 
+- **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
+  (`~/.config/t3-capacity/reserve.d`, or `reserveDir`), read by the kit itself (`t3-capacity --reservations`, so
+  the rules are the gate's own; `command`, default the kit's
+  `/usr/local/libexec/heavy/current/bin/t3-capacity`, never a user's wrapper). A reservation keeps memory back from
+  all other work, so one nobody remembers starves the machine: this is the daily reminder. Each active one is a
+  note with its end (`reservations.active`); one that ends within `soonDays` (2) is a warning
+  (`reservations.ending`), and so is one past its end (`reservations.expired`: it holds nothing, delete the line),
+  a line it cannot read (`ignored`, `unreadable`), a folder that no longer exists (`folder-missing`) and a file
+  written in the future (`file-time-future`). No heavy kit: one note. Each finding's `where` is the reservation
+  file, a machine path, so the issue only counts them; the local report names each one. Never fixes.
 - **review-tiers**: merged pull requests (last `days`, 7) of the project's own repository (`repo`; there is no
   option for another one) that had less review than their tier asks for. Without options it judges by the merge
   gate's own `review` block in the queue config (`queueConfig`, default `.github/pr-queue.json`, read from git at
