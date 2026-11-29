@@ -492,12 +492,20 @@ class Contract:
 
         def libexec_untouched(snapshot):
             return self.files_under(self.path(self.m.LIBEXEC)) == snapshot
+        # One install, kept as a copy (links as links, modes and times kept) and put back before each stop: an
+        # install per stop was nearly all of this test's time (it copies, self-tests and compiles the kit).
+        shutil.rmtree(self.root)
+        os.makedirs(self.root)
+        self.assertEqual(self.install()[0], 0)
+        installed = self.files_under(self.path(self.m.LIBEXEC))
+        kept = os.path.join(self.host, 'installed')
+        shutil.copytree(self.root, kept, symlinks=True)
         for n in range(1, 500):             # no subTest: a failure must end the loop, not go on to n + 1
             with self.stop_context(n):
                 shutil.rmtree(self.root)
-                os.makedirs(self.root)
-                self.assertEqual(self.install()[0], 0)
-                installed = self.files_under(self.path(self.m.LIBEXEC))
+                shutil.copytree(kept, self.root, symlinks=True)
+                self.assertEqual(self.files_under(self.path(self.m.LIBEXEC)), installed)
+                self.assertEqual(self.run_main('self-check')[0], 0)     # the copy put back is a whole install
                 code, _, err, stopped = self.uninstall_stopped_after(n)
                 if not stopped:
                     self.assertEqual(code, 0, err)
