@@ -5,7 +5,8 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
+import unittest
 
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
@@ -128,6 +129,7 @@ class FakeWorld:
         self.gh_calls = []
         self.gh_down = False
         self.capacity = {}      # command tuple -> (rc, out)
+        self.ran = []           # every capacity command asked, in order
         self.logs = {}          # job id -> its log text
         self.now = lambda: NOW
 
@@ -163,6 +165,7 @@ class FakeWorld:
         return self.logs[args[1].split('/')[-2]]
 
     def run(self, args):
+        self.ran.append(list(args))
         return self.capacity.get(tuple(args), (0, 'available=5000MB swapfree=4000MB\nOK\n'))
 
 
@@ -1318,6 +1321,216 @@ class BrokenQueueFiles(Base):
         self.run_filler()
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertTrue(any('refused w1.json: started/w1.json exists' in l for l in self.log_lines()))
+
+
+class ItemCapacity(Base):
+    """An item's own capacityMb: the machine's capacity rule asked with that number in place of the kind's."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['cap', '1536'], 'mbArg': True}
+
+    def test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes(self):
+        self.w.capacity[('cap', '3072')] = (1, 'available=2000MB swapfree=900MB\nNOT OK\n')
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.w.ran, [['cap', '3072']])          # the item's number, not the kind's 1536
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertFalse(os.listdir(os.path.join(self.state, 'inflight'))
+                         if os.path.isdir(os.path.join(self.state, 'inflight')) else [])
+        waiting = [l for l in self.log_lines() if 'waiting w1:' in l]
+        self.assertEqual(len(waiting), 1)
+        self.assertIn('waiting for 3072 MB on local: local capacity NOT OK (cap 3072)', waiting[0])
+        self.run_filler()                                         # nothing new: logged once
+        self.assertEqual(sum('waiting w1:' in l for l in self.log_lines()), 1)
+        self.w.capacity[('cap', '3072')] = (0, 'available=4000MB swapfree=900MB\nOK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.w.ran[-1], ['cap', '3072'])
+
+    def test_an_item_without_capacity_mb_is_checked_with_the_kind_number_as_before(self):
+        self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.w.ran, [['cap', '1536']])
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.item('w2')
+        self.run_filler()
+        self.assertTrue(any('waiting w2: no machine has room (local capacity NOT OK (cap 1536)' in l
+                            for l in self.log_lines()))
+        self.assertFalse(any('MB on local' in l for l in self.log_lines()))
+
+    def test_a_free_rule_takes_the_number_as_its_available_mb(self):
+        # the default rule: ['cap'] (no number to replace) with free availableMb 1024, swapfreeMb 1024
+        self.w.capacity[('cap',)] = (1, 'available=1500MB swapfree=1100MB\nNOT OK\n')
+        self.item('l1', kind='lens', capacityMb=2048)
+        self.item('l0', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0'])              # 1500 >= 1024: the kind's rule passes
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 2048 MB on local: local low on memory '
+                            '(available=1500MB' in l for l in self.log_lines()))
+        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=500MB\nNOT OK\n')
+        self.run_filler()                                         # swapfree keeps the rule's own 1024
+        self.assertEqual(self.started_ids(), ['l0'])
+        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0', 'l1'])
+
+    def test_a_smaller_capacity_mb_never_lowers_the_rule_number(self):
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap',)] = (1, 'available=600MB swapfree=1100MB\nNOT OK\n')
+        self.item('w1', capacityMb=256)
+        self.item('l1', kind='lens', capacityMb=512)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])                   # the rule's 1536 and 1024 are the floor
+        self.assertIn(['cap', '1536'], self.w.ran)
+        self.assertNotIn(['cap', '256'], self.w.ran)
+        lines = self.log_lines()
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 1536 MB on local: local capacity NOT OK (cap 1536)'
+                            in l for l in lines))
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 1024 MB on local: local low on memory' in l
+                            for l in lines))
+        self.w.capacity[('cap', '1536')] = (0, 'OK\n')
+        self.w.capacity[('cap',)] = (1, 'available=1100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'w1'])
+
+    def test_a_trailing_number_is_replaced_only_when_the_rule_says_it_is_mb(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['memcheck', '--timeout', '30']}
+        self.item('w1', capacityMb=3072, priority=1)
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertEqual(self.w.ran, [['memcheck', '--timeout', '30']])   # for w0 only, and never --timeout 3072
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 3072 MB on local: its capacity rule (memcheck '
+                            '--timeout 30) does not end in an MB number to replace' in l for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_a_t3_capacity_rule_needs_no_change_and_mb_arg_false_turns_it_off(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['/usr/local/bin/t3-capacity', '1536']}
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.ran, [['/usr/local/bin/t3-capacity', '3072']])
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['t3-capacity', '1536'], 'mbArg': False}
+        self.item('w2', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertTrue(any('waiting w2:' in l and 'does not end in an MB number to replace' in l
+                            for l in self.log_lines()))
+
+    def test_a_command_that_is_only_a_number_is_not_replaced(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['1536'], 'mbArg': True}
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.ran, [])                          # the program itself is never swapped
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting w1:' in l and 'does not end in an MB number to replace' in l
+                            for l in self.log_lines()))
+
+    def test_a_rule_with_no_number_to_replace_never_passes_for_it(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['sh', '-c', 'cap 1536']}
+        self.item('w1', capacityMb=3072, priority=1)
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertEqual(self.w.ran, [['sh', '-c', 'cap 1536']])  # asked once, for w0 only
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 3072 MB on local: its capacity rule (sh -c cap '
+                            '1536) does not end in an MB number to replace' in l for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_a_machine_without_a_capacity_rule_checks_nothing_for_it_as_for_any_item(self):
+        self.cfg['machines']['north']['maxAgents'] = 2
+        self.item('w1', capacityMb=3072, machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertFalse([c for c in self.w.ran if c[0] == 'cap' and len(c) > 1])   # local's writer rule: not asked
+
+    def test_a_backlog_item_asks_for_its_own_number_too(self):
+        backlog = os.path.join(self.tmp, 'backlog')
+        self.cfg['backlogDir'] = backlog
+        self.w.capacity[('cap', '4096')] = (1, 'NOT OK\n')
+        self.item('b1', capacityMb=4096, folder=backlog)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting for 4096 MB on local' in l for l in self.log_lines()))
+
+    def test_a_bad_capacity_mb_is_refused_with_a_message_and_kept(self):
+        for name, val in (('zero', 0), ('neg', -512), ('text', '3072'), ('flag', True), ('half', 1536.5),
+                          ('list', [3072])):
+            self.item(name, capacityMb=val)
+        self.write('queue/inf.json', '{"id": "inf", "title": "t", "kind": "writer", "brief": "%s", '
+                   '"capacityMb": Infinity}' % self.rules)
+        self.item('whole', capacityMb=2048.0)
+        self.w.capacity[('cap', '2048')] = (0, 'OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['whole'])
+        self.assertEqual(self.w.ran, [['cap', '2048']])
+        lines = self.log_lines()
+        for name in ('zero', 'neg', 'text', 'flag', 'half', 'list', 'inf'):
+            self.assertTrue(any(f'refused {name}.json: "capacityMb" must be a whole number of MB above 0' in l
+                                and l.endswith('; kept') for l in lines), name)
+            self.assertTrue(os.path.exists(os.path.join(self.q, name + '.json')))
+        self.run_filler()
+        self.assertEqual(self.log_lines(), lines)
+
+    def test_a_whole_float_available_mb_is_read_like_capacity_mb(self):
+        # 1024.0 is 1024, as capacityMb 2048.0 is 2048: the item's larger number still goes in its place
+        self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = 1024.0
+        self.w.capacity[('cap',)] = (1, 'available=1500MB swapfree=1100MB\nNOT OK\n')
+        self.item('l1', kind='lens', capacityMb=3072, priority=1)
+        self.item('l0', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0'])              # 1500 >= 1024; 1500 < 3072
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 3072 MB on local: local low on memory '
+                            '(available=1500MB' in l for l in self.log_lines()))
+        self.w.capacity[('cap',)] = (1, 'available=3100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0', 'l1'])
+
+    def test_an_unreadable_available_mb_makes_the_item_wait_and_the_run_goes_on(self):
+        # the default rule (['cap'], no MB argument) with a free part whose availableMb is not a whole number
+        for bad in ('1k', 1536.5, True, [1024], None):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = bad
+                self.w.capacity[('cap',)] = (0, 'available=1500MB swapfree=1100MB\nOK\n')
+                self.w.capacity[('cap', '1536')] = (0, 'OK\n')
+                self.item('l1', kind='lens', capacityMb=3072, priority=1)
+                self.item('w1')
+                self.run_filler()                                 # does not raise
+                self.assertEqual(self.started_ids(), ['w1'])      # the run goes on to the next item
+                self.assertNotIn(['cap'], self.w.ran)             # the check is not run on a number it cannot read
+                self.assertTrue(any('waiting l1:' in l and 'waiting for 3072 MB on local: local capacity unreadable '
+                                    '(free.availableMb' in l for l in self.log_lines()), self.log_lines())
+                self.assertTrue(os.path.exists(os.path.join(self.q, 'l1.json')))
+
+    def test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number(self):
+        path = os.path.join(self.tmp, 'config.json')
+        free = self.cfg['machines']['local']['capacity']['default']['free']
+        for key in ('availableMb', 'swapfreeMb'):
+            for bad in ('1k', '1024', 1536.5, True, -1, [1024], None):
+                with self.subTest(key=key, bad=bad):
+                    free[key] = bad
+                    with open(path, 'w') as fh:
+                        json.dump(self.cfg, fh)
+                    with self.assertRaises(sf.ConfigError) as e:
+                        sf.load_config(path)
+                    self.assertIn(f'"machines.local.capacity.default.free.{key}" must be a whole number of MB',
+                                  str(e.exception))
+            free[key] = 1024.0                                    # a whole float loads
+            with open(path, 'w') as fh:
+                json.dump(self.cfg, fh)
+            sf.load_config(path)
+        self.cfg['machines']['local']['capacity']['default']['free'] = [1024]
+        with open(path, 'w') as fh:
+            json.dump(self.cfg, fh)
+        with self.assertRaises(sf.ConfigError) as e:
+            sf.load_config(path)
+        self.assertIn('"machines.local.capacity.default.free" must be an object', str(e.exception))
 
 
 class Lenses(Base):
@@ -2539,6 +2752,130 @@ class AnyMachine(Base):
         self.assertEqual(len(lines()), 2)                         # once a day while it stays
         self.assertIn('still stopped since 2026-11-21T12:01:00Z', lines()[-1])
 
+    def test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old(self):
+        # A filler killed inside write_json leaves inflight/<id>.json.tmp-<pid>, whole JSON, never renamed: no start
+        # was asked for it yet. It holds no slot on its machine, status leaves it out, and an old one is removed.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        d = os.path.join(self.state, 'inflight')
+        os.makedirs(d, exist_ok=True)
+        ghost = {'item': {'id': 'ghost', 'kind': 'writer'}, 'machine': 'north', 'requestId': 'ghost:1'}
+        old, fresh = os.path.join(d, 'ghost.json.tmp-4242'), os.path.join(d, 'ghost2.json.tmp-4343')
+        for path in (old, fresh):
+            with open(path, 'w') as f:
+                json.dump(ghost, f)
+        t = time.time() - sf.TMP_STALE_S - 60
+        os.utime(old, (t, t))
+        self.assertEqual(sf.Filler(self.cfg, self.w).pinned(), {})
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('in flight: none', out.getvalue())
+        self.item('w2', machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2'])                 # north's one slot was free
+        self.assertFalse(os.path.exists(old))                         # old: a stopped write, removed
+        self.assertTrue(os.path.exists(fresh))                        # may be a write still going on: kept
+        self.assertTrue(any('removed a half-written marker ghost.json.tmp-4242' in l for l in self.log_lines()))
+
+    def test_an_id_that_looks_like_a_tmp_name_keeps_its_marker(self):
+        # Ids may hold ".": the marker of pr-1.json.tmp-7 is inflight/pr-1.json.tmp-7.json. Once old (an unclear
+        # start still waiting) it is a real marker: it holds its slot and is asked again, never cleaned as a tmp.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        iid = 'pr-1.json.tmp-7'
+        self.item(iid, machines=['north'])
+        self.lose_post_once()
+        self.run_filler()
+        d = os.path.join(self.state, 'inflight')
+        mk, tmp = os.path.join(d, iid + '.json'), os.path.join(d, iid + '.json.tmp-99')
+        shutil.copy(mk, tmp)                                          # a stopped write of that same marker
+        t = time.time() - sf.TMP_STALE_S - 60
+        for path in (mk, tmp):
+            os.utime(path, (t, t))
+        f = sf.Filler(self.cfg, self.w)
+        f.clean_tmp()
+        self.assertTrue(os.path.exists(mk))                           # a marker: kept
+        self.assertFalse(os.path.exists(tmp))                         # its old tmp: removed
+        self.assertEqual(f.pinned(), {iid: 'north'})
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertTrue(any(f'asking again for {iid} on north' in l for l in self.log_lines()))
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertFalse(any(f'removed a half-written marker {iid}.json ' in l or l.endswith(f'marker {iid}.json')
+                             for l in self.log_lines()))
+
+    def test_the_idle_alarm_points_below_only_when_a_repeat_is_shown(self):
+        # One repeat is always kept room for after the idle line, before the stopped markers. When even that does
+        # not fit, the alarm says the repeats were cut and where they are named, never "below".
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        d = os.path.dirname(mk)
+        with open(mk) as fh:
+            intent = json.load(fh)
+        for i in range(40):
+            iid = f'stopped-item-with-a-long-name-{i:02d}'
+            with open(os.path.join(d, iid + '.json'), 'w') as fh:
+                json.dump(dict(intent, item=dict(intent['item'], id=iid)), fh)
+        long_wait = 'its last run is still live ' + 'x' * 400               # longer than any stopped entry
+        for repeats, shown in (([('backlog/r0.json', [], long_wait), ('backlog/r1.json', [], long_wait)], True),
+                               ([('backlog/' + 'r' * 1400 + '.json', [], long_wait)], False)):
+            with self.subTest(shown=shown):
+                self.w.api.notified.clear()
+                try:
+                    os.remove(os.path.join(self.state, 'idle.json'))
+                except FileNotFoundError:
+                    pass
+                f = sf.Filler(self.cfg, self.w)
+                f.waiting_repeats = repeats
+                for _ in range(3):
+                    f.idle_check({}, {})
+                self.assertEqual(len(self.w.api.notified), 1)
+                text = self.w.api.notified[0][2]
+                self.assertLessEqual(len(text), sf.NOTIFY_MAX)
+                self.assertIn('Queue work (queue/ or backlog/ of the slot filler) or lower their caps.', text)
+                self.assertIn('41 stopped (a person looks): ', text)
+                if shown:
+                    self.assertIn('(repeats waiting below)', text)
+                    self.assertIn(f' Repeats waiting: backlog/r0.json {long_wait}', text)  # the first one, whole
+                    self.assertLess(text.index('41 stopped'), text.index('Repeats waiting'))
+                else:
+                    self.assertNotIn('below', text)
+                    self.assertNotIn('Repeats waiting', text)
+                    self.assertIn('nothing else ready for those machines (1 repeating item waits, cut here: the '
+                                  'slot filler log names it)', text)
+
+    def test_the_idle_alarm_puts_what_a_person_does_first_when_cut(self):
+        # Many stopped markers and long repeat waits: the message is cut, never the idle line or the action, and
+        # each stopped marker it names is whole; the rest are counted.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        d = os.path.dirname(mk)
+        with open(mk) as f:
+            intent = json.load(f)
+        for i in range(40):
+            iid = f'stopped-item-with-a-long-name-{i:02d}'
+            with open(os.path.join(d, iid + '.json'), 'w') as f:
+                json.dump(dict(intent, item=dict(intent['item'], id=iid)), f)
+        f = sf.Filler(self.cfg, self.w)
+        f.waiting_repeats = [(f'backlog/r{i}.json', [], 'repeats every 60 min, next after 2026-11-21T13:00:00Z')
+                             for i in range(40)]
+        f.idle_check({}, {})
+        f.idle_check({}, {})
+        f.idle_check({}, {})
+        self.assertEqual(len(self.w.api.notified), 1)
+        text = self.w.api.notified[0][2]
+        self.assertLessEqual(len(text), sf.NOTIFY_MAX)
+        self.assertTrue(text.startswith('[slot filler] slots idle: north 1/1 agents'), text[:200])
+        self.assertIn('Queue work (queue/ or backlog/ of the slot filler) or lower their caps.', text)
+        self.assertIn('41 stopped (a person looks): ', text)
+        named = re.findall(r'(\S+) on north, retry refused bad_request; delete (\S+?\.json)', text)
+        self.assertGreater(len(named), 3)
+        for iid, path in named:
+            self.assertEqual(path, os.path.join(d, iid + '.json'))    # each one named is whole
+        self.assertIn(f'and {41 - len(named)} more (slot-filler status lists them all)', text)
+
     def test_stopped_marker_state(self):
         # A marker written before `stopped` existed (an unclear start) still holds its slot; one deleted by hand
         # starts the item again with the same request id, and a task the first try made is found, not doubled.
@@ -3033,6 +3370,58 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'an item asks for its own capacityMb': (
+        "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
+        'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),
+    'a smaller capacityMb never lowers the rule number': (
+        "            command[-1] = str(max(mb, int(command[-1])))\n", "            command[-1] = str(mb)\n",
+        'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
+    'a free rule takes the item capacityMb': (
+        "            free['availableMb'] = max(mb, free['availableMb'])\n", "            pass\n",
+        'ItemCapacity.test_a_free_rule_takes_the_number_as_its_available_mb'),
+    'a smaller capacityMb never lowers the free rule availableMb': (
+        "            free['availableMb'] = max(mb, free['availableMb'])\n",
+        "            free['availableMb'] = mb\n",
+        'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
+    'a trailing number is replaced only when the rule says it is MB': (
+        "        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'\n",
+        "        mb_arg = True\n",
+        'ItemCapacity.test_a_trailing_number_is_replaced_only_when_the_rule_says_it_is_mb'),
+    'a t3-capacity rule says its trailing number is MB': (
+        "        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'\n",
+        "        mb_arg = rule.get('mbArg') is True\n",
+        'ItemCapacity.test_a_t3_capacity_rule_needs_no_change_and_mb_arg_false_turns_it_off'),
+    'a command that is only a number is not replaced': (
+        "        swapped = mb_arg and len(command) > 1 and re.fullmatch",
+        "        swapped = mb_arg and re.fullmatch",
+        'ItemCapacity.test_a_command_that_is_only_a_number_is_not_replaced'),
+    'capacityMb 2048.0 is the whole number 2048': (
+        "    if isinstance(v, float) and v.is_integer():\n        return int(v)\n",
+        "    if False:\n        return int(v)\n",
+        'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
+    'availableMb 1024.0 is read as capacityMb is (the whole number 1024)': (
+        "    if isinstance(v, float) and v.is_integer():\n        return int(v)\n",
+        "    if False:\n        return int(v)\n",
+        'ItemCapacity.test_a_whole_float_available_mb_is_read_like_capacity_mb'),
+    'an unreadable availableMb makes the item wait without running the check': (
+        "            if bad:\n                why = f'{name} capacity unreadable",
+        "            if False:\n                why = f'{name} capacity unreadable",
+        'ItemCapacity.test_an_unreadable_available_mb_makes_the_item_wait_and_the_run_goes_on'),
+    'the config loader refuses a free value that is not a whole number': (
+        "                if k in free and (whole_mb(free[k]) is None or free[k] < 0):\n",
+        "                if False:\n",
+        'ItemCapacity.test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number'),
+    'the config loader refuses a free part that is not an object': (
+        "            if not isinstance(free, dict):\n                raise ConfigError",
+        "            if False:\n                raise ConfigError",
+        'ItemCapacity.test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number'),
+    'no number to replace fails closed': (
+        "        if mb is not None and not swapped and not free:\n", "        if False:\n",
+        'ItemCapacity.test_a_rule_with_no_number_to_replace_never_passes_for_it'),
+    'capacityMb is checked when read': (
+        "        if raw is not None and not (mb is not None and mb > 0):\n",
+        "        if False:\n",
+        'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
     'autostep: a step is done once per pull request and head': (
         "            if t != 'lens' and key in st['done']:\n                continue", "            if False:\n                continue",
         'Autostep.test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once'),
@@ -3182,8 +3571,8 @@ MUTATIONS = {
         "keep = queued | backlog_ids | set(pinned)", "keep = queued | backlog_ids",
         'Backlog.test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires'),
     'the alarm names waiting repeats': (
-        "                     if waits else '; queue+backlog empty for those machines')",
-        "                     if False else '; queue+backlog empty for those machines')",
+        "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits\n",
+        "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if False\n",
         'IdleAlarm.test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap'),
     'the alarm waits for its runs': (
         "        ripe = [n for n, v in idle.items() if v['passes'] >= passes]\n",
@@ -3234,9 +3623,36 @@ MUTATIONS = {
         "    inflight = sorted(f.pinned().items())\n",
         'AnyMachine.test_status_shows_a_stopped_marker_with_its_reason_and_file'),
     'the idle alarm names stopped markers': (
-        "                    + self.stopped_text())[:NOTIFY_MAX]\n",
-        ")[:NOTIFY_MAX]\n",
+        "                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)\n",
+        "                return text\n",
         'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+    'a half-written marker is no marker': (
+        "        return self.queue_files(self.inflight_dir)\n",
+        "        return [os.path.join(self.inflight_dir, n) for n in os.listdir(self.inflight_dir)]\n",
+        'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
+    'an old half-written marker is removed': (
+        "        self.clean_tmp()\n", "",
+        'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
+    'a fresh half-written marker is kept': (
+        "time.time() - os.stat(path).st_mtime > TMP_STALE_S:", "True:",
+        'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
+    'the stopped markers come before the waiting repeats': (
+        "                text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]\n",
+        "                text = (text[:text.find('caps.') + 5] + ' Repeats waiting: ' + '; '.join(waits) + '.'"
+        " + text[text.find('caps.') + 5:])[:NOTIFY_MAX]\n",
+        'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),
+    'a marker whose id looks like a tmp name is no tmp': (
+        "if TMP_RE.search(n) and", "if '.json.tmp' in n and",
+        'AnyMachine.test_an_id_that_looks_like_a_tmp_name_keeps_its_marker'),
+    'room is kept for the first waiting repeat': (
+        "else '; queue+backlog empty for those machines', len(first))", "else '; queue+backlog empty for those machines', 0)",
+        'AnyMachine.test_the_idle_alarm_points_below_only_when_a_repeat_is_shown'),
+    '"repeats waiting below" only when one is shown': (
+        "            if waits and len(text) + len(first) <= NOTIFY_MAX:\n", "            if waits:\n",
+        'AnyMachine.test_the_idle_alarm_points_below_only_when_a_repeat_is_shown'),
+    'each stopped marker named is whole': (
+        "            if len(text) <= room or k == 0:\n", "            if True:\n",
+        'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),
     'a stopped marker is logged again each day': (
         "if daily and str(st.get('at') or '')[:10] != day else '')",
         "if False else '')",

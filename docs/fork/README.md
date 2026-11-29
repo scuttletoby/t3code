@@ -244,8 +244,9 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
-- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
-  account order yet, neither a project's nor the server's.
+- `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
+  read an order. Remote handoffs and `create_threads` read no account order yet, neither a
+  project's nor the server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -517,7 +518,10 @@ named and left (a re-run would judge the old base, and with `cancel-in-progress`
 newer run); a newer run that is listed only then counts even when it has ended, since T3 has not
 read its check runs (the next call does). A red run whose workflow run is on another attempt than in
 the first list (a re-run by hand, or another call) is left too: its latest jobs were read for the
-old attempt. GitHub re-runs
+old attempt. A workflow run whose latest jobs hold none of the check runs T3 read (a new attempt
+started and ended after the check runs were read) is left the same way, not its older red job. The
+note for a newer run says whether it still runs ("once it ends"), started and ended while T3 planned
+("call lens_arm again now"), or had ended with no run of the check and runs again now. GitHub re-runs
 no job while its workflow run still runs other jobs: such a run is named with "call lens_arm again
 after workflow run <id> ends". A red run another App made (the gate App) is named and left: the
 gate judges the head again on a comment, review or dispatch. A run queued again by an earlier call
@@ -1669,9 +1673,12 @@ assistant (the agent in T3 thread ...) sent this message, not the user" in place
 "agent in T3 thread" note ([#879](https://github.com/scuttletoby/t3code/issues/879)). It follows the
 same rule: an archived, deleted, missing or nested `assistant` thread gives upstream's note, and an
 unarchive gives the assistant's back. The server follows the setting and that thread's archive,
-unarchive and delete as they happen. If it cannot read the thread, it gives upstream's note; if it
-loses the thread events, it gives upstream's note until it restarts. A message from a linked machine
-never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
+unarchive and delete as they happen: for each pointer it reads where the thread's events stand, then
+the thread, then streams the thread's events from that point, so a change between the read and the
+start of the stream is not missed (at boot either). If it cannot read the thread, it gives
+upstream's note until the thread's next event; if it cannot read where the events stand, until
+`assistant` changes. If it loses the thread events, or the follow stops on an error, it gives
+upstream's note until it restarts. A message from a linked machine never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
 stored with the message. So in a later handoff transcript, an old message is labelled by who holds
 the role then: after `assistant` moves, the old assistant's earlier messages read as upstream's
 note, and the new assistant's earlier messages read as the assistant's. Both notes say "not the
