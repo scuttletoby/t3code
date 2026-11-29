@@ -5032,6 +5032,19 @@ class Issue1208RunnersTest(Case):
             'g() { bash "$1"; }; f() { g "$1"; }; f off.sh', 'f() { bash "$1/off3.sh"; }; f sub',
             'f() (bash "$1"); f off.sh'])
 
+    def test_xargs_replace_into_a_shell_text_from_a_program_the_guard_cannot_follow(self):
+        # the -c text decides: one that runs the name (also through $1, $0, eval, a nested shell) refuses, one that
+        # only reads it as data passes, as on main (#1404's test_xargs_into_sh_c_is_judged_by_its_script)
+        d = self.clean()
+        self.check(["mytool | xargs -I{} sh -c 'bash {}'", "mytool | xargs -I{} sh -c '{}'",
+                    """mytool | xargs -I{} sh -c 'bash "$1"' _ {}""", """mytool | xargs -I{} sh -c '. "$0"' {}""",
+                    "mytool | xargs -I{} sh -c 'eval {}'", """mytool | xargs -I{} bash -c 'echo; sh -c "bash {}"'""",
+                    "mytool | xargs -I{} sh -ec 'cd /tmp && {} --x'", "mytool | xargs -I{} sudo bash -c 'sh {}'",
+                    "mytool | xargs -I{} sh -c 'python3 {}'"], True, d)
+        self.check(["mytool | xargs -I{} sh -c 'echo {}'", """mytool | xargs -I{} sh -c 'echo "$1"' _ {}""",
+                    "mytool | xargs -I{} bash -c 'git show {} | head -3'", "mytool | xargs -I{} sh -c 'bash ok.sh {}'",
+                    """mytool | xargs -I{} sh -c 'bash ok.sh "$0"' {}"""], False, d)
+
     def test_names_made_on_the_way_to_xargs(self):
         # a stage that changes or builds the names (sed, tr, printf with a format, echo with escapes), and input
         # the guard cannot read, refuse even in a folder of harmless scripts

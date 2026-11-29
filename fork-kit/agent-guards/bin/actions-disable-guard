@@ -4278,11 +4278,57 @@ def xargs_names_reason(toks, ctx, loose):
                 break
             files += [p for p in got if p not in files]
             stop = stop or why
+    if files is None and repl and not runs_marked([t.replace(repl, MARK) for t in cmd]):
+        return None   # xargs -I{} sh -c 'echo {}': the text does not run the name; judged by its script (#1404)
     if files is None:
         return reason(f'`xargs` hands `{redact(shell)}` the names of the scripts it runs from {what}, and the guard '
                       'cannot work out which files those are, so it cannot read what runs', NAMES_HINT)
     return each_file_reason(files, stop, runs, ctx, loose, f'`xargs` that hands `{redact(shell)}` each name in '
                                                           f'{what}')
+
+
+MARK = ''   # the word xargs -I puts in, while the guard asks whether the command runs it
+
+
+def runs_marked(toks, depth=0):
+    """Whether the command runs a word that holds MARK: as its command word, as a shell's script or `eval` text, as
+    an interpreter's code or script, or so in a shell's -c text ($1.. bound to the words after it; with MARK in $0,
+    any text the guard cannot know there counts as it). A text the guard cannot read through counts as running it."""
+    if depth > 8:
+        return True
+    h, via = head(toks)
+    shells = [i for i, t in enumerate(toks[:len(toks) if h is None else h]) if 'shell' in via and (
+        os.path.basename(t) in ('source', '.') or os.path.basename(t) in SHELLS - {'busybox'})]
+    if not shells:
+        if h is None:
+            return any(MARK in t for t in toks)
+        base = os.path.basename(toks[h])
+        return MARK in toks[h] or (('eval' in via or INTERPRETERS.match(base) or base in AWKS) and any(
+            MARK in t for t in toks[h + 1:]))
+    s = shells[-1]
+    i, has_c = s + 1, False
+    while i < len(toks) and toks[i].startswith(('-', '+')) and toks[i] not in ('-', '--'):
+        has_c = has_c or re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', toks[i]) is not None
+        i += 2 if toks[i] in ('-o', '+o', '-O', '+O') else 1
+    i += i < len(toks) and toks[i] == '--'
+    if i >= len(toks):
+        return False
+    if not has_c:
+        return MARK in toks[i]   # the shell's script; the words after it are only its arguments
+    text, after = toks[i], toks[i + 1:]
+    a0, args = (after[0], after[1:]) if after else ('', [])
+    try:
+        cmds, _, taint, _ = parse(text)
+        env = variables(cmds, taint)
+        runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
+        for t in (t for v in positional_readings(runs, env) for t in v if t):
+            if MARK in a0:   # the parser reads $0 as unknown text: any unknown piece may be the name
+                t = [w.replace(HID, MARK) for w in t]
+            if runs_marked(bind_pos(t, args), depth + 1):
+                return True
+    except Exception:
+        return True
+    return False
 
 
 def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None):
