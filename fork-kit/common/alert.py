@@ -8,6 +8,8 @@ and the kit and event in its environment. A kit may still have its own alert com
   from_file(machine)             the same from a machine_file.read_file() the kit already holds
   environment(kit, event)        the plain environment the command runs with
   command_problem(argv)          why a command cannot be an alert command, or None
+  user_problems(section)         why the user this process runs as cannot run the command or read its readsFiles
+  root_only_problems(section)    the command or readsFiles only root can use (an installer of a user-run kit)
 
 Plain Python 3 standard library; the alert itself is run by each kit (its own runner, timeout and log)."""
 import os, re, socket
@@ -21,8 +23,9 @@ TIMEOUT = 60   # seconds, unless the section says otherwise
 # that the alert failed. Each kit also caps all the alerts of one run together (update-policy: tick.ALERT_BUDGET).
 MIN_TIMEOUT, MAX_TIMEOUT = 5, 120
 # values that look like credentials: GitHub, OpenAI-style and Slack tokens, and long hex or base64 runs. A secret in
-# the alert command's argv is readable by every user in /proc while it runs: keep it in a root-only file the
-# command reads.
+# the alert command's argv is readable by every user in /proc while it runs: keep it in a file the command reads,
+# named in readsFiles (owned by root, mode 600, for root-run kits; owned by the kit's user, mode 600, for user-run
+# kits: root reads it too).
 TOKEN_RES = (re.compile(r'(gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}'), re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'),
              re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{8,}'), re.compile(r'\b[0-9a-fA-F]{32,}\b'),
              re.compile(r'(?<![/A-Za-z0-9+_=-])(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[a-z])'
@@ -40,14 +43,22 @@ def command_problem(value):
     for x in value[1:]:
         if any(r.search(x) for r in TOKEN_RES):
             return ('an argument looks like a token or key: every user can read the arguments while the command runs; '
-                    'keep the secret in a root-only file the command reads')
+                    'keep the secret in a root-only file the command reads (owned by the kit\'s user for a user-run '
+                    'kit)')
     return None if os.path.isabs(value[0]) else 'its first string must be an absolute path to a program'
+
+
+def reads_files_problem(value):
+    if not all(isinstance(x, str) and os.path.isabs(x) and '\0' not in x for x in value):
+        return 'must be a list of absolute paths'
+    return None
 
 
 SPEC = {
     'command': (list, REQUIRED, command_problem),
     'timeoutSeconds': (int, TIMEOUT, lambda v: None if MIN_TIMEOUT <= v <= MAX_TIMEOUT
                        else f'must be from {MIN_TIMEOUT} to {MAX_TIMEOUT}'),
+    'readsFiles': (list, [], reads_files_problem),
 }
 
 
@@ -72,5 +83,38 @@ def environment(kit, event):
                 PATH='/usr/sbin:/usr/bin:/sbin:/bin', LANG='C.UTF-8')
 
 
+def user_problems(section, access=os.access, uid=None):
+    """Why the user this process runs as cannot use the channel: the command it cannot run, the readsFiles it
+    cannot read. [] when it can. A kit that runs as a user checks this before it relies on the channel."""
+    uid = os.getuid() if uid is None else uid
+    program, problems = section['command'][0], []
+    if not access(program, os.X_OK):
+        problems.append(f'{program}: this user (uid {uid}) cannot run it')
+    for path in section['readsFiles']:
+        if not access(path, os.R_OK):
+            problems.append(f'{path}: this user (uid {uid}) cannot read it; for a kit that runs as a user the secret '
+                            'file is owned by that user, mode 600')
+    return problems
+
+
+def root_only_problems(section, root_uid=0, where=lambda path: path):
+    """What an installer, as root, can tell a user-run kit will not be able to use: a command or secret file that is
+    missing, or owned by root with no group or other bits (a root-only secret, mode 600). `where` maps a host path
+    to the file to look at (tests: a fake host)."""
+    problems = []
+    wanted = [(section['command'][0], 0o011, 'only root can run it')]
+    wanted += [(path, 0o044, 'only root can read it (owned by root, mode 600); for a kit that runs as a user the '
+                'secret file is owned by that user, mode 600') for path in section['readsFiles']]
+    for path, bits, why in wanted:
+        try:
+            st = os.stat(where(path))
+        except OSError as ex:
+            problems.append(f'{path}: {ex.strerror}')
+            continue
+        if st.st_uid == root_uid and not st.st_mode & bits:
+            problems.append(f'{path}: {why}')
+    return problems
+
+
 __all__ = ['SECTION', 'TIMEOUT', 'MIN_TIMEOUT', 'MAX_TIMEOUT', 'TOKEN_RES', 'command_problem', 'read', 'from_file',
-           'environment']
+           'environment', 'user_problems', 'root_only_problems']
