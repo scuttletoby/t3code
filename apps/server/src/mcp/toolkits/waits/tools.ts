@@ -35,6 +35,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
+import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -202,6 +203,26 @@ const ThreadRolesTool = Tool.make("t3_thread_roles", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (review rules T5, issue 888): arm a PR head only if the gate would pass it; T3 posts its override once and
+// pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
+const LensArmTool = Tool.make("lens_arm", {
+  description:
+    "Turn on auto-merge for a PR only if the review gate passes its head. `why`: first post T3's override for a nit-only fix no lens read.",
+  parameters: LensArmToolInput,
+  success: LensArmToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Arm a reviewed PR")
+  .annotate(Tool.Readonly, false)
+  // It can merge a pull request.
+  .annotate(Tool.Destructive, true)
+  // A repeat finds T3's override, posts none again, and arms the same head.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -211,4 +232,5 @@ export const WaitsToolkit = Toolkit.make(
   LensStartTool,
   LensReportTool,
   ThreadRolesTool,
+  LensArmTool,
 );
