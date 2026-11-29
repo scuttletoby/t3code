@@ -26,7 +26,7 @@ export interface LoopLimits {
   readonly noProgress: number;
 }
 
-export const DEFAULT_LOOP_LIMITS: LoopLimits = { sameFailure: 3, noProgress: 3 };
+const DEFAULT_LOOP_LIMITS: LoopLimits = { sameFailure: 3, noProgress: 3 };
 
 export interface LoopInput {
   /** The task the heads belong to; part of the stop's key. */
