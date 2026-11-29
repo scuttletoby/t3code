@@ -15,7 +15,7 @@ never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
 import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import pwd, re, sys, tempfile, time, types, unittest
+import math, pwd, re, sys, tempfile, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,7 +52,13 @@ def load_module(name, path, source=None):
     return mod
 
 
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
 hf = load_module('heavy_facts', FACTS)
+rv = load_module('reservation_vectors', os.path.join(KIT, 'tests', 'reservation_vectors.py'))
 hq = load_module('heavy_queue', os.path.join(KIT, 'lib', 'heavy_queue.py'))
 cr = hf.cr
 RULE = cr.shipped_rule()
@@ -99,9 +105,9 @@ class Machine:
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
 
-    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None):
+    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None):
         seq = seq or len(os.listdir(os.path.join(self.queue, 'heavy.slice'))) + 1
-        scope = f'run-j{seq}.scope'
+        scope = scope or f'run-j{seq}.scope'
         path = os.path.join(self.queue, 'heavy.slice', f't-{seq}-{os.getpid()}.json')
         with open(path, 'w') as f:
             f.write(raw if raw is not None else json.dumps(
@@ -847,7 +853,7 @@ class Reservations(Case):
         path = self.reserve_line(f'1536 {folder}/ ttl=2h', age_s=2 * 3600 + 1)
         d = self.facts('--mb', '64', '--fresh')[1]
         self.assertEqual(d['memory']['holdMb'], 0)
-        self.assertTrue(any('r.conf:1 ended: its ttl=' in n for n in d['notes']), d['notes'])
+        self.assertTrue(any(n.startswith('reservation r.conf:1 expired: its ttl=') for n in d['notes']), d['notes'])
         os.utime(path, (NOW.timestamp() - 60,) * 2)     # renewed (touched) a minute ago
         self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['holdMb'], 1536)
         os.utime(path, (NOW.timestamp() + 3600,) * 2)   # written "in the future" (a clock that went back): holds
@@ -888,8 +894,12 @@ class Reservations(Case):
         for line in (f'1536 {folder}/ ttl=soon', f'1536 {folder}/ idle=-1m', f'1536 {folder}/ # the game',
                      f'1536 {folder}/ ttl=', f'1536 {folder}/ owner=me'):
             with self.subTest(line=line):
-                self.reserve_line(line, age_s=86400 * 30)
+                self.reserve_line(line, age_s=86400)
                 self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['holdMb'], 1536)
+                self.reserve_line(line, age_s=86400 * 8)    # but every line ends: a bad one at the default end
+                d = self.facts('--mb', '64', '--fresh')[1]
+                self.assertEqual(d['memory']['holdMb'], 0)
+                self.assertEqual(sum(bool(hf.EXPIRED_RE.match(n)) for n in d['notes']), 1, d['notes'])
 
     def test_idle_is_not_applied_to_a_reservation_whose_processes_cannot_be_seen(self):
         # another person's reservation (the machine tier): a caller that is not root cannot see their working
@@ -902,6 +912,96 @@ class Reservations(Case):
         self.assertEqual(hf.release_idle([r], NOW.timestamp()), [])
         self.assertEqual(r['mb'], 1536)
 
+
+
+class ReservationVectors(Case):
+    """tests/reservation-vectors.json, the rules of a reservation line (one source with the gardener's reservations
+    check): every case through the gate (heavy facts: what it holds, its expired notes) and the listing."""
+
+    def setUp(self):
+        super().setUp()
+        self.doc = rv.load()
+        self.now = rv.now(self.doc)
+        self.vwork = os.path.join(self.tmp, 'vwork')      # not the caller's folder: its own reservations would not hold
+
+    def write(self, case):
+        folder = tempfile.mkdtemp(dir=self.tmp, prefix='reserve-')
+        rv.write_case(case, folder, self.now, self.vwork, os.path.join(self.tmp, 'gone'))
+        return folder
+
+    def test_the_vectors_know_the_kit_s_default(self):
+        self.assertEqual(self.doc['defaultDays'], hf.RESERVE_DEFAULT_DAYS)
+        self.assertGreaterEqual(len(self.doc['cases']), 15)
+
+    def test_every_case_through_the_gate(self):
+        for case in self.doc['cases']:
+            with self.subTest(case=case['name']):
+                want = case['expect']
+                folder = self.write(case)
+                code, d = self.facts('--mb', '64', '--fresh', now=self.now, env={'T3_CAPACITY_RESERVE_DIR': folder})
+                self.assertIsNotNone(d, case['name'])
+                self.assertEqual(d['memory']['holdMb'], want['holdsMb'], d['notes'])
+                self.assertEqual(sum(bool(hf.EXPIRED_RE.match(n)) for n in d['notes']), want['expired'], d['notes'])
+                rest = [n for n in d['notes'] if not hf.EXPIRED_RE.match(n) and ' ignored (' not in n
+                        and 'cannot be read' not in n]
+                if 'notes' in want:
+                    self.assertEqual(len(rest), len(want['notes']), rest)
+                    for got, part in zip(rest, want['notes']):
+                        self.assertIn(part, got)
+                held = [r for r in d['reservations'] if r.get('until')]
+                self.assertEqual(sum(r['mb'] for r in held), want['holdsMb'])
+
+    def test_every_case_through_the_listing(self):
+        for case in self.doc['cases']:
+            with self.subTest(case=case['name']):
+                want = case['expect']
+                folder = self.write(case)
+                with mock.patch.dict(os.environ, {'T3_CAPACITY_RESERVE_DIR': folder}):
+                    got = hf.reservation_listing(self.now)
+                self.assertEqual((got['v'], got['dir'], got['defaultDays']), (1, folder, hf.RESERVE_DEFAULT_DAYS))
+                self.assertEqual(datetime.datetime.fromisoformat(got['at']), self.now)
+                self.assertEqual(len(got['entries']), len(want['entries']), got['entries'])
+                for e, w in zip(got['entries'], want['entries']):
+                    self.assertEqual(rv.entry_part(e, w), w)
+                    if e['state'] in ('active', 'expired'):     # an end that reads back, and on the right side of now
+                        ends = datetime.datetime.fromisoformat(e['endsAt'])
+                        self.assertEqual(e['state'] == 'active', ends > self.now, e)
+
+    def test_an_expired_line_says_so_once_and_names_how_to_end_it(self):
+        case = next(c for c in self.doc['cases'] if c['name'] == 'old format, written 8 days ago')
+        folder = self.write(case)
+        d = self.facts('--mb', '64', '--fresh', now=self.now, env={'T3_CAPACITY_RESERVE_DIR': folder})[1]
+        self.assertEqual(len(d['notes']), 1, d['notes'])
+        self.assertRegex(d['notes'][0], r'^reservation r\.conf:1 expired: it has no until=, so it ended '
+                                        r'2026-11-27T12:00Z, 7 days after .*delete the line')
+
+    def test_a_reservations_folder_that_cannot_be_read_holds_nothing_and_says_so(self):
+        if os.geteuid() == 0:
+            self.skipTest('root reads every folder')
+        folder = os.path.join(self.tmp, 'shut')
+        os.makedirs(folder)
+        with open(os.path.join(folder, 'r.conf'), 'w') as f:
+            f.write(f'1536 {self.vwork}/\n')
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        code, d = self.facts('--mb', '64', '--fresh', env={'T3_CAPACITY_RESERVE_DIR': folder})
+        self.assertEqual(code, 0)
+        self.assertEqual(d['memory']['holdMb'], 0)
+        self.assertTrue(any('reservations folder cannot be read' in n for n in d['notes']), d['notes'])
+        with mock.patch.dict(os.environ, {'T3_CAPACITY_RESERVE_DIR': folder}):
+            got = hf.reservation_listing(self.now)
+        self.assertEqual([e['state'] for e in got['entries']], ['unreadable'])
+
+    def test_an_end_before_1970_or_past_a_date_never_breaks_the_reading(self):
+        for line, state in (('1 /x until=0001-01-01', 'expired'), ('1 /x until=9999-12-31T23:59Z', 'active'),
+                            ('1 /x ttl=99999999999999999999999d', 'active'), ('1 /x until=2026-02-30', 'active'),
+                            ('1 /x until=2026-11-28T25:00Z', 'active'), ('1 /x until=', 'active')):
+            with self.subTest(line=line):
+                folder = self.write({'files': {'r.conf': {'text': line + '\n', 'ageHours': 1}}})
+                with mock.patch.dict(os.environ, {'T3_CAPACITY_RESERVE_DIR': folder}):
+                    got = hf.reservation_listing(self.now)
+                self.assertEqual([e['state'] for e in got['entries']], [state], got)
+                datetime.datetime.fromisoformat(got['entries'][0]['endsAt'])
 
 
 class Holds(Case):
@@ -994,6 +1094,187 @@ class Holds(Case):
         code, d, held = self.held()
         self.assertEqual(held, {'ci-slice': (6144, 2000)})
         self.assertFalse([n for n in d['notes'] if 'memory.max' in n], d['notes'])
+
+    # #949: a slice in a user's own systemd manager (a "CI light" slice for small tooling steps)
+    LIGHT = f'user.slice/user-{UID}.slice/user@{UID}.service/ci-light.slice'
+
+    def light(self, anon_mb, limit=str(2048 * MB)):
+        self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')
+        if limit is not None:
+            self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.max', f'{limit}\n')
+
+    def test_a_user_manager_slice_in_use_holds_its_budget_less_its_use(self):
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        self.light(500)                             # busy: every caller keeps what it can still grow to
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (2048, 500)}), d['notes'])
+        self.assertEqual(d['memory']['holdMb'], 2048 - 500)
+        self.light(10)                              # idle (at most inUseFromMb): holds nothing
+        code, d, held = self.held()
+        self.assertEqual((held, d['memory']['holdMb']), ({}, 0))
+        self.light(500, 'max')                      # no limit of its own: the hold's budgetMb
+        self.assertEqual(self.held()[2], {'ci-light': (6144, 500)})
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64, 'users': [hf.user_name()]})
+        self.assertEqual(self.held()[2], {}, 'its own users are not held back, as with every hold')
+
+    def test_a_nested_user_manager_slice_is_accepted(self):
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
+
+    def test_a_missing_user_manager_slice_is_idle(self):
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        code, d, held = self.held()                 # the slice is not there
+        self.assertEqual((code, held), (0, {}), d['notes'])
+        other = 'user.slice/user-4242.slice/user@4242.service/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': other, 'inUseFromMb': 64})
+        os.unlink(self.m.cache)                     # other settings start "elevated" (#945): a first call here
+        code, d, held = self.held()                 # its user manager is not there either
+        self.assertEqual((code, held), (0, {}), d['notes'])
+
+    def test_an_unreadable_user_manager_slice_holds_its_whole_budget(self):
+        # fails closed, as an unreadable hold outside user.slice does: there, but its use cannot be known
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        os.makedirs(f'{self.m.root}/sys/fs/cgroup/{self.LIGHT}')    # there, no memory.stat (no memory controller)
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-light: no memory controller') and 'whole budget 6144 MB' in n
+                            for n in d['notes']), d['notes'])
+        self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', 'anon 1')     # cut short: its use is not known
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any('memory.stat cannot be read' in n and 'whole budget' in n for n in d['notes']), d['notes'])
+        self.light(500)
+        hold = dict(label='ci-light', cgroup=self.LIGHT, inUseFromMb=64, budgetMb=6144, users=[])
+        with mock.patch.object(hf, 'ROOT', self.m.root), \
+                mock.patch.object(hf.rd, 'read_piece_demand', side_effect=PermissionError(13, 'denied')):
+            held, notes = hf.held_cgroups(hf.rd.RealHost(self.m.root), [hold], 'someone')
+        self.assertEqual([(r['name'], r['mb'], r['useMb']) for r in held], [('ci-light', 6144, 0)],
+                         'a read error never crashes the answer and holds the whole budget')
+        self.assertTrue(any('cannot be read' in n and 'whole budget 6144 MB' in n for n in notes), notes)
+
+    def test_a_user_manager_slice_that_is_counted_already_is_not_held(self):
+        # heavy's own slice and T3's agent slices are pieces of the ledger: holding them too would count them twice
+        manager = f'user.slice/user-{UID}.slice/user@{UID}.service'
+        self.m.write(f'{MANAGER}/heavy.slice/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.m.agent('a', 3000)
+        for cgroup in (manager + '/heavy.slice', manager + '/heavy.slice/x.slice', manager + '/app.slice',
+                       manager + '/app.slice/app-t3code.slice', manager + '/app.slice/app-t3code.slice/z.slice'):
+            with self.subTest(cgroup=cgroup):
+                self.holds({'label': 'x', 'cgroup': cgroup})
+                self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+                code, d, held = self.held()
+                self.assertEqual(held, {}, d['notes'])
+                self.assertTrue(any(n.startswith('hold x: ') and 'counted already' in n for n in d['notes']))
+        self.m.write(f'{MANAGER}/other.slice/t3code-x-1.scope/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.m.write(f'{MANAGER}/other.slice/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.holds({'label': 'x', 'cgroup': manager + '/other.slice'})
+        code, d, held = self.held()
+        self.assertEqual(held, {}, 'it holds an agent scope: counted already')
+        self.assertTrue(any(n.startswith('hold x: ') and 'counted already' in n for n in d['notes']), d['notes'])
+
+    @contextlib.contextmanager
+    def closed(self, rel, mode=0o600):
+        """The cgroup folder rel (below the cgroup root) can't be entered: chmod for a non-root caller (below
+        user@<uid>.service the folders are its user's, who can chmod them); as root (chmod does not stop root) its
+        stat and scandir fail with EACCES for it and everything below it, as the kernel does for others."""
+        path = f'{self.m.root}/sys/fs/cgroup/{rel}'
+        if os.geteuid() != 0:
+            os.chmod(path, mode)
+            try:
+                yield
+            finally:
+                os.chmod(path, 0o755)
+            return
+        real_stat, real_scandir = os.stat, os.scandir
+
+        def denied(p, below_only):
+            p = os.fspath(p) if not isinstance(p, int) else ''
+            return p.startswith(path + '/') or (not below_only and p == path)
+
+        def fake_stat(p, *a, **k):
+            if denied(p, True):
+                raise PermissionError(13, 'Permission denied', p)
+            return real_stat(p, *a, **k)
+
+        def fake_scandir(p='.'):
+            if denied(p, False):
+                raise PermissionError(13, 'Permission denied', p)
+            return real_scandir(p)
+        with mock.patch.object(os, 'stat', fake_stat), mock.patch.object(os, 'scandir', fake_scandir):
+            yield
+
+    def test_a_user_manager_slice_whose_parent_cannot_be_entered_holds_its_whole_budget(self):
+        # code lens: a busy light slice whose parent its user chmods is there but unreadable, never "not there"
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
+        with self.closed(f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'):
+            code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-light: ') and 'whole budget 6144 MB' in n for n in d['notes']),
+                        d['notes'])
+
+    def test_held_cgroups_holds_a_slice_behind_a_closed_folder(self):
+        # state lens: held_cgroups itself, a non-owner caller, the parent ci.slice 0600
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{2048 * MB}\n')
+        hold = dict(label='ci-light', cgroup=cgroup, inUseFromMb=64, budgetMb=2048, users=[])
+
+        def held():
+            with mock.patch.object(hf, 'ROOT', self.m.root):
+                out, notes = hf.held_cgroups(hf.rd.RealHost(self.m.root), [hold], 'someone', '/heavy.slice')
+            return [(r['name'], r['mb'], r['useMb']) for r in out], notes
+        self.assertEqual(held()[0], [('ci-light', 2048, 500)])
+        with self.closed(f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'):
+            out, notes = held()
+        self.assertEqual(out, [('ci-light', 2048, 0)], 'there but unreadable: its whole budget')
+        self.assertTrue(any(n.startswith('hold ci-light: ') and 'cannot be read' in n for n in notes), notes)
+        with self.closed(f'user.slice/user-{UID}.slice'):       # far up: still there, still unreadable
+            self.assertEqual(held()[0], [('ci-light', 2048, 0)])
+        shutil.rmtree(f'{self.m.root}/sys/fs/cgroup/{cgroup}')
+        self.assertEqual(held(), ([], []), 'not there (ENOENT): idle, no note')
+        shutil.rmtree(f'{self.m.root}/sys/fs/cgroup/{os.path.dirname(cgroup)}')
+        self.m.write(f'/sys/fs/cgroup/{os.path.dirname(cgroup)}', 'a file')     # ENOTDIR below it: not there
+        self.assertEqual(held(), ([], []))
+
+    def test_a_hold_outside_user_slice_behind_a_closed_folder_holds_its_whole_budget(self):
+        self.holds({'label': 'ci-slice', 'cgroup': 'ci.slice/ci-runners.slice'})
+        self.runners(2000)
+        self.assertEqual(self.held()[2], {'ci-slice': (4096, 2000)})
+        with self.closed('ci.slice'):
+            code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-slice': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-slice: ') and 'cannot be read' in n for n in d['notes']), d['notes'])
+
+    def test_a_user_manager_slice_with_a_sub_slice_it_cannot_list_holds_its_whole_budget(self):
+        # code lens: counted_already never skips a sub-slice it can't list (a T3 scope there would count twice)
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'
+        self.holds({'label': 'ci', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/sub.slice/memory.stat', f'anon {100 * MB}\nshmem 0\n')
+        self.assertEqual(self.held()[2], {'ci': (1024, 500)})
+        with self.closed(cgroup + '/sub.slice', 0):
+            code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci: ') and 'cannot be listed' in n and 'whole budget 6144 MB' in n
+                            for n in d['notes']), d['notes'])
+
+    def test_a_user_manager_cgroup_that_is_not_a_slice_of_it_is_refused(self):
+        for cgroup in ('user.slice/x', f'user.slice/user-{UID}.slice', f'user.slice/user-{UID}.slice/session-1.scope',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service',
+                       f'user.slice/user-{UID}.slice/user@{UID + 1}.service/ci-light.slice',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service/x.service',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service/ci-light.slice/x.scope'):
+            with self.subTest(cgroup=cgroup):
+                self.holds({'label': 'x', 'cgroup': cgroup})
+                self.assertEqual(self.facts('--fresh'), (1, None))
 
     def test_at_most_8_holds(self):
         many = [{'label': f'r{i}', 'cgroup': f'r{i}.slice'} for i in range(9)]   # 9 distinct labels and cgroups
@@ -1919,6 +2200,382 @@ class T3Capacity(Case):
         with mock.patch.object(hf, 'state_folder', lambda: (None, 'no temporary folder')):
             self.assertEqual(hf.hold('k:1', 'free', t)[0::2], ('free', 'no hold of a NOT OK (no temporary folder)'))
 
+    def flapping(self, ids, askers=8, poll_ms=10_000, minutes=15):
+        """VM106 11-28: free memory hovering at the need dips below it for 1 s in every 8; `askers` callers ask the
+        same question every poll_ms (one every 1.25 s in all), each until its first OK. {asker: seconds to its OK}"""
+        folder = os.path.join(self.tmp, f'line-{ids}')
+        os.makedirs(folder, mode=0o700)
+        t0 = 1_000_000_000_000
+        asks = sorted((t0 + i * 1250 + k * poll_ms, i) for i in range(askers)
+                      for k in range(minutes * 60_000 // poll_ms))
+        ok = {}
+        for t, i in asks:
+            if i not in ok:
+                machine = 'busy' if (t - t0) // 1000 % 8 == 0 else 'free'
+                if hf.hold(':3072', machine, t, folder, who=f'agent-{i}' if ids else None)[0] == 'free':
+                    ok[i] = (t - t0) // 1000
+        return ok
+
+    def test_many_askers_at_a_flapping_check_each_get_a_turn_in_order(self):
+        # VM106 11-28: `t3-capacity 3072` NOT OK for 10-20+ min with ~7 GB available: every dip one of the many
+        # askers read started the shared 20 s hold again, so it never ended (starvation)
+        self.assertEqual(self.flapping(ids=False), {}, 'without a place in line: nobody in 15 minutes (as before)')
+        ok = self.flapping(ids=True)
+        self.assertEqual(sorted(ok), list(range(8)), f'every asker gets in: {ok}')
+        self.assertLessEqual(max(ok.values()), 8 * hf.TURN_SECONDS + 60, ok)
+        first = sorted(ok, key=ok.get)[:4]
+        self.assertEqual(first, [0, 1, 2, 3], f'first in line, first in: {ok}')
+        times = sorted(ok[i] for i in first)
+        self.assertTrue(all(b - a >= hf.TURN_SECONDS for a, b in zip(times, times[1:])), f'one turn per 20 s: {ok}')
+
+    def test_a_turn_keeps_the_hold_s_safety(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+
+        def ask(who, verdict, at, q='k:1'):
+            return hf.hold(q, verdict, at, folder, who=who)
+        self.assertEqual(ask('a', 'busy', t)[0], 'busy')
+        verdict, why, _ = ask('a', 'free', t + 6_000)
+        self.assertEqual(verdict, 'busy', 'a lone caller one flip after its NOT OK: held, as before (#861)')
+        self.assertIn('place 1 of 1 in line, waited 6 s', why)
+        self.assertEqual(ask('b', 'busy', t + 16_000)[0], 'busy')               # b reads a dip: the hold goes on
+        self.assertEqual(ask('a', 'free', t + 20_000)[0], 'busy', 'a has waited 20 s, but the dip was 4 s ago')
+        self.assertEqual(ask('b', 'free', t + 21_000)[0], 'busy', 'b is second in line')
+        self.assertEqual(ask('a', 'busy', t + 22_000)[0], 'busy')               # a NOT OK keeps a's place
+        self.assertEqual(ask('a', 'free', t + 26_999)[0], 'busy', 'never the reading next to a dip')
+        verdict, why, note = ask('a', 'free', t + 27_000)
+        self.assertEqual((verdict, why), ('free', None), 'its turn: first in line, waited 27 s, the dip 5 s ago')
+        self.assertIn('first of 2 in line', note)
+        self.assertEqual(ask('a', 'free', t + 28_000)[0], 'busy', 'a turn is one OK: asked again, a is at the back')
+        self.assertEqual(ask('a', 'busy', t + 40_000)[0], 'busy')               # another dip: the hold goes on
+        verdict, why, _ = ask(None, 'free', t + 41_000)
+        self.assertEqual(verdict, 'busy')
+        self.assertIn('no place in line', why, 'a caller without a name is held as before')
+        self.assertEqual(ask('b', 'free', t + 46_999)[0], 'busy', 'one turn per 20 s')
+        verdict, why, note = ask('b', 'free', t + 47_000)
+        self.assertEqual(verdict, 'free', 'then the next in line')
+        self.assertIn("this caller's turn", note)
+        self.assertEqual(ask('c', 'free', t + 90_000, q='k:2')[0], 'free', 'another question is not held')
+        self.assertEqual(ask('a', 'free', t + 200_000)[0], 'free', 'the hold has ended: OK for everyone, as before')
+        state = read_json(os.path.join(folder, hf.HOLD_FILE))
+        self.assertEqual(state, {'v': 1, 'busy': {}}, 'nothing left: no line, no turn')
+
+    def test_an_absent_first_in_line_blocks_nobody_and_keeps_its_place(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        self.assertEqual(hf.hold('k:1', 'busy', t, folder, who='slow')[0], 'busy')      # first, asks every 5 min
+        for s in range(1, 61, 10):                                                      # fast reads dips 1..51 s
+            self.assertEqual(hf.hold('k:1', 'busy', t + s * 1000, folder, who='fast')[0], 'busy')
+        verdict, why, _ = hf.hold('k:1', 'free', t + 60_000, folder, who='fast')
+        self.assertEqual(verdict, 'busy', 'slow asked within PLACE_SECONDS: fast waits behind it')
+        self.assertIn('place 2 of 2 in line', why)
+        absent = t + hf.PLACE_SECONDS * 1000
+        hf.hold('k:1', 'busy', absent - hf.TURN_QUIET_SECONDS * 1000, folder, who='fast')
+        self.assertEqual(hf.hold('k:1', 'free', absent, folder, who='fast')[0], 'free', 'slow is away: fast goes')
+        hf.hold('k:1', 'busy', t + 300_000, folder, who='new')
+        verdict, why, _ = hf.hold('k:1', 'free', t + 302_000, folder, who='slow')
+        self.assertEqual(verdict, 'busy', 'the dip was 2 s ago')
+        self.assertIn('place 1 of 2 in line, waited 302 s', why, 'slow kept its place ahead of new')
+
+    def test_a_place_kept_past_its_time_goes(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        hf.hold('k:1', 'busy', t, folder, who='gone')
+        hf.hold('k:1', 'busy', t + hf.KEEP_SECONDS * 1000 - 1, folder, who='other')
+        self.assertIn('gone', read_json(os.path.join(folder, hf.HOLD_FILE))['waiting']['k:1'])
+        hf.hold('k:1', 'busy', t + hf.KEEP_SECONDS * 1000, folder, who='other')
+        self.assertEqual(list(read_json(os.path.join(folder, hf.HOLD_FILE))['waiting']['k:1']), ['other'],
+                         'not asked for in KEEP_SECONDS: its place is gone')
+
+    def test_the_line_runs_again_and_meets_old_broken_full_or_future_state(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        path = os.path.join(folder, hf.HOLD_FILE)
+        t = 1_000_000_000_000
+
+        def put(state):
+            with open(path, 'w') as f:
+                json.dump(state, f)
+            os.chmod(path, 0o600)
+        put({'v': 1, 'busy': {'k:1': t - 1_000}})                              # an older kit's file: no line
+        self.assertEqual(hf.hold('k:1', 'free', t, folder, who='a')[0], 'busy', 'its NOT OK holds')
+        state = read_json(path)
+        self.assertEqual(state['waiting'], {'k:1': {'a': [t, t]}}, 'and a line starts')
+        self.assertEqual((state['v'], state['busy']), (1, {'k:1': t - 1_000}),
+                         'an older kit still reads its hold from this file (v 1, busy as before)')
+        for bad in ({'v': 1, 'busy': {}, 'waiting': {'k:1': {'a': [1]}}}, {'v': 1, 'busy': {}, 'turns': {'k:1': 'x'}},
+                    {'v': 1, 'busy': {}, 'waiting': {'k:1': {'a b': [1, 1]}}}, {'v': 1, 'busy': {}, 'waiting': []},
+                    {'v': 1, 'busy': {}, 'waiting': {'k:1': {f'w{i}': [t, t] for i in range(hf.MAX_WAITING + 1)}}}):
+            with self.subTest(bad=str(bad)[:80]):
+                put(bad)
+                verdict, why, _ = hf.hold('k:1', 'free', t, folder, who='a')
+                self.assertEqual(verdict, 'busy', 'a line that cannot be read holds (fails closed), no turn')
+                self.assertIn('cannot be read', why)
+                self.assertEqual(hf.hold('k:1', 'free', t + 20_000, folder, who='a')[0], 'free', 'it heals')
+        # the clock went back: a place's times and a turn's start again now, so no turn comes from the future
+        put({'v': 1, 'busy': {'k:1': t - 10_000}, 'turns': {'k:1': t + 3_600_000},
+             'waiting': {'k:1': {'a': [t - 60_000, t + 3_600_000]}}})
+        self.assertEqual(hf.hold('k:1', 'free', t, folder, who='a')[0], 'busy', 'a turn in the future: none now')
+        self.assertEqual(read_json(path)['turns'], {'k:1': t})
+        self.assertEqual(hf.hold('k:1', 'free', t + hf.TURN_SECONDS * 1000, folder, who='a')[0], 'free')
+        # a full line: one more caller waits without a place, held as before
+        put({'v': 1, 'busy': {'k:1': t - 1_000},
+             'waiting': {'k:1': {f'w{i}': [t - 60_000, t] for i in range(hf.MAX_WAITING)}}})
+        verdict, why, note = hf.hold('k:1', 'free', t, folder, who='late')
+        self.assertEqual(verdict, 'busy')
+        self.assertIn('no place in line', why)
+        self.assertIn('line of waiters is full', note)
+        # a turn that cannot be written is not given (the next one would come at once)
+        put({'v': 1, 'busy': {'k:1': t - 10_000}, 'waiting': {'k:1': {'a': [t - 60_000, t - 1_000]}}})
+        with mock.patch.object(hf, 'write_cache', side_effect=PermissionError(13, 'Permission denied')):
+            verdict, why, note = hf.hold('k:1', 'free', t, folder, who='a')
+        self.assertEqual(verdict, 'busy')
+        self.assertIn('turn could not be written', why)
+        self.assertEqual(hf.hold('k:1', 'free', t, folder, who='a')[0], 'free', 'written: given')
+        self.assertEqual(hf.hold('k:1', 'free', t, folder, who='a')[0], 'busy', 'runs again: no second turn')
+        for name in os.listdir(folder):
+            self.assertFalse(name.endswith('.tmp'), name)
+
+    def test_a_cached_not_ok_starts_the_hold_once(self):
+        # askers who read one cached NOT OK (heavy facts keeps a reading 5 s) start the hold from that reading,
+        # not each from its own now
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        hf.hold('k:1', 'busy', t, folder, read_ms=t)
+        hf.hold('k:1', 'busy', t + 4_000, folder, read_ms=t)                    # the same reading, 4 s on
+        self.assertEqual(hf.hold('k:1', 'free', t + 20_000, folder)[0], 'free', '20 s from the reading')
+        hf.hold('k:2', 'busy', t, folder, read_ms=t - 3_600_000)                 # a reading far older than the cache
+        self.assertEqual(hf.hold('k:2', 'free', t + 14_999, folder)[0], 'busy', 'never earlier than the cache keeps')
+
+    def test_no_turn_on_a_cached_free_reading_made_beside_the_dip(self):
+        # lens 1239: the quiet time is from the reading, not only the ask (a cached reading can be 5 s older)
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        self.assertEqual(hf.hold('k:1', 'busy', t, folder, who='a', read_ms=t)[0], 'busy')
+        dip = t + 20_000
+        self.assertEqual(hf.hold('k:1', 'busy', dip, folder, who='b', read_ms=dip)[0], 'busy')
+        verdict, why, note = hf.hold('k:1', 'free', dip + 5_200, folder, who='a', read_ms=dip + 500)
+        self.assertEqual(verdict, 'busy', f'a free reading 0.5 s after the NOT OK gives no turn: {note}')
+        self.assertIn('place 1 of 2 in line', why)
+        verdict, why, note = hf.hold('k:1', 'free', dip + 5_200, folder, who='a', read_ms=dip + 5_000)
+        self.assertEqual((verdict, why), ('free', None), 'a reading 5 s after it does')
+        self.assertIn("this caller's turn", note)
+
+    def test_no_turn_without_the_hold_lock(self):
+        # lens 1239: unlocked, two callers could both read the turns and both take one in the same 20 s
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000
+        hf.hold('k:1', 'busy', t, folder, who='a')
+        hf.hold('k:1', 'busy', t + 15_000, folder, who='b')
+        fd = os.open(os.path.join(folder, hf.HOLD_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with mock.patch.object(hf, 'HOLD_LOCK_SECONDS', 0.05):
+            verdict, why, note = hf.hold('k:1', 'free', t + 21_000, folder, who='a')
+        self.assertEqual(verdict, 'busy', 'its turn is due, but not without the lock')
+        self.assertIn('needs the hold lock', why)
+        self.assertIn('held without it', note)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        verdict, why, note = hf.hold('k:1', 'free', t + 21_500, folder, who='a')
+        self.assertEqual((verdict, why), ('free', None), 'asked again with the lock: its turn, as it kept its place')
+        self.assertIn("this caller's turn", note)
+
+    def test_a_caller_working_in_its_own_reservation_is_not_held_by_a_not_ok_outside_it(self):
+        self.assertEqual(hf.question(None, 3072), ':3072', 'the key of a caller outside every reservation is as before')
+        self.assertEqual(hf.question('job-build', None, ['kotoba', 'kotoba']), 'job-build::own=kotoba')
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+
+        def answer(free, own):
+            return 'free' if free else 'busy', '', {'at': NOW.isoformat(), 'notes': [],
+                                                     'reservations': [{'name': 'kotoba', 'own': own}]}
+        with mock.patch.object(hf, 'state_folder', lambda: hf.given_folder(folder)), \
+                mock.patch.object(hf, 'caller_id', lambda: 'x'):
+            with mock.patch.object(hf, 'ask', lambda *a: answer(False, False)):
+                self.assertEqual(hf.checked('heavy', None, 3072)[0], 'busy')     # outside: it reads a dip
+            with mock.patch.object(hf, 'ask', lambda *a: answer(True, True)):
+                self.assertEqual(hf.checked('heavy', None, 3072)[0], 'free', 'inside: not held by it')
+            with mock.patch.object(hf, 'ask', lambda *a: answer(True, False)):
+                self.assertEqual(hf.checked('heavy', None, 3072)[0], 'busy', 'outside: held')
+
+    def test_the_caller_is_its_cgroup(self):
+        with open('/proc/self/cgroup') as f:
+            own = next(line[3:].strip() for line in f if line.startswith('0::'))
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': ''}):
+            if hf.CALLER_RE.match(own):
+                self.assertEqual(hf.caller_id(), own, 'an agent\'s scope: the same for every command it runs')
+            else:
+                self.assertRegex(hf.caller_id(), r'^h:[0-9a-f]{32}$')
+        long = '0::/' + 'x' * 300 + '\n'
+        with mock.patch.object(hf, '_read', lambda *a: long), mock.patch.dict(os.environ, {'HEAVY_TESTING': ''}):
+            self.assertRegex(hf.caller_id(), r'^h:[0-9a-f]{32}$', 'a long one by its hash')
+        with mock.patch.object(hf, '_read', side_effect=OSError), mock.patch.dict(os.environ, {'HEAVY_TESTING': ''}):
+            self.assertIsNone(hf.caller_id(), 'none to read: no place')
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_CALLER': ''}):
+            self.assertIsNone(hf.caller_id())
+
+    def test_t3_capacity_keeps_its_caller_s_place_in_line(self):
+        # #848: every call runs on a fixed hold clock (HEAVY_HOLD_NOW_MS). On the real clock, slow CLI calls on a busy
+        # machine (~9 s each) ran the 20 s hold out by themselves, and a wall clock that stepped back (seen: 7.5 s
+        # under load) made the free reading look older than the dip. The fixed clock is in 2001, before any real
+        # reading, so a reading's time (min(read_ms, now)) is always the fixed now. Each call reads afresh (no cache):
+        # a cache from a clock that stepped back is in the future, and carries no pressure (elevated)
+        t = 1_000_000_000_000
+
+        def cap(at, who, *argv):
+            return self.cli([T3CAP, *argv, '1536'], HEAVY_HOLD_CALLER=who, HEAVY_HOLD_NOW_MS=str(t + at))
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 2048))      # busy for 1536 MB
+        self.assertEqual(cap(0, 'agent-a')[0], 1)
+        hold_file = os.path.join(os.path.dirname(self.m.cache), hf.HOLD_FILE)
+        state = read_json(hold_file)
+        self.assertEqual(state['waiting'][':1536'], {'agent-a': [t, t]})
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))     # free again
+        os.unlink(self.m.cache)
+        code, out, _ = cap(1_000, 'agent-b')
+        self.assertEqual(code, 1, out)
+        self.assertIn('place 2 of 2 in line', out)
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 2048))      # a dip again, 15 s on: c waits too
+        os.unlink(self.m.cache)
+        self.assertEqual(cap(15_000, 'agent-c')[0], 1)
+        self.assertEqual(read_json(hold_file)['busy'], {':1536': t + 15_000})
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))
+        os.unlink(self.m.cache)
+        code, out, _ = cap(25_000, 'agent-a', '--long')                 # 25 s waited, the dip 10 s ago
+        self.assertEqual(code, 0, out)
+        self.assertIn("note: held, but this caller's turn", out)
+        os.unlink(self.m.cache)
+        code, out, _ = cap(25_000, 'agent-b')
+        self.assertEqual(code, 1, 'b is first in line now and has waited 24 s, but one turn per 20 s')
+        self.assertIn('place 1 of 2 in line, waited 24 s', out)
+
+    def test_the_hold_clock_is_fixed_only_while_testing(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        t = 1_000_000_000_000                       # long ago: on the real clock this NOT OK holds nothing now
+        hf.hold('k:1', 'busy', t, folder)
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': str(t + 1_000)}):
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'busy', 'fixed 1 s after the NOT OK: held')
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': '', 'HEAVY_HOLD_NOW_MS': str(t + 1_000)}):
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'free', 'leaked into a real caller: the clock')
+        # not a number: the real clock. A NOT OK at the real now first, so only the real clock holds it: a crash
+        # (int('²') after isdigit()) or a fixed time of any value fails here (lens 1301)
+        for bad in ('soon', '\u00b2', '1\u00b2', ''):
+            with self.subTest(bad=bad):
+                hf.hold('k:2', 'busy', int(time.time() * 1000), folder)
+                with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': bad}):
+                    self.assertEqual(hf.hold('k:2', 'free', None, folder)[0], 'busy', 'not a number: the clock')
+                os.unlink(os.path.join(folder, hf.HOLD_FILE))
+
+    def test_the_fixed_hold_clock_never_reaches_the_live_hold_file(self):
+        # lens 1301: an agent shell with HEAVY_TESTING=1 HEAVY_HOLD_NOW_MS=<far future> was never held itself, and its
+        # write dropped every other question's NOT OK, place in line and turn from the live hold file (and one in the
+        # past did the same). The fixed clock is for a test's own folder only, never the default one.
+        run = os.path.join(self.tmp, 'run')
+        live = os.path.join(run, str(UID))
+        os.makedirs(live, mode=0o700)
+        other = os.path.join(self.tmp, 'hold')
+        os.makedirs(other, mode=0o700)
+        now = int(time.time() * 1000)
+        for far in (now + 3_600_000, 1_000_000_000_000):                # an hour on, and 2001
+            for env, folder in (({}, None), ({}, live), ({'HEAVY_FACTS_CACHE': os.path.join(live, 'x.json')}, None)):
+                with self.subTest(far=far, env=env, folder=folder), mock.patch.object(hf, 'RUN_USER', run):
+                    hf.hold('k:1', 'busy', now, live, who='a')
+                    hf.hold('k:2', 'busy', now, live, who='b')
+                    with mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': str(far), **env}):
+                        verdict, why, note = hf.hold('k:1', 'free', None, folder, who='c')
+                    self.assertEqual(verdict, 'busy', f'the live file: the real clock, so held: {note}')
+                    self.assertIn('HEAVY_HOLD_NOW_MS', note or '')
+                    state = read_json(os.path.join(live, hf.HOLD_FILE))
+                    self.assertEqual(set(state['busy']), {'k:1', 'k:2'}, 'every other NOT OK is kept')
+                    self.assertEqual(set(state['waiting']['k:2']), {'b'}, 'and every place in line')
+                    self.assertTrue(all(abs(v - now) < 60_000 for v in state['busy'].values()), state)
+                    os.unlink(os.path.join(live, hf.HOLD_FILE))
+        with mock.patch.object(hf, 'RUN_USER', run), \
+                mock.patch.dict(os.environ, {'HEAVY_TESTING': '1', 'HEAVY_HOLD_NOW_MS': str(now + 3_600_000)}):
+            hf.hold('k:1', 'busy', now, other)
+            self.assertEqual(hf.hold('k:1', 'free', None, other)[:2], ('free', None), 'a test\'s folder: fixed')
+            with mock.patch.dict(os.environ, {'HEAVY_FACTS_CACHE': os.path.join(other, 'x.json')}):
+                hf.hold('k:1', 'busy', now, other)
+                self.assertEqual(hf.hold('k:1', 'free')[:2], ('free', None), '$HEAVY_FACTS_CACHE\'s own folder too')
+
+    def test_a_wall_clock_step_neither_drops_nor_shortens_another_question_s_hold(self):
+        # lens 1301 (live): the wall clock stepped back 7.5 s under load. Only the asked question's future NOT OK held
+        # and started again; another question's was dropped on the next write, so it answered OK 2 s after its NOT OK.
+        # A step forward shortened every hold the same way. The hold keeps its times on the boot clock too
+        # (CLOCK_BOOTTIME and this boot's id: machine-wide, it never steps): a step since the file was written moves
+        # every time kept in it by the same step, so each keeps its real age.
+        t, b = 1_000_000_000_000, 5_000_000
+        for step in (-7_500, -3_600_000, 30_000, 3_600_000):
+            with self.subTest(step=step):
+                folder = os.path.join(self.tmp, f'step{step}')
+                os.makedirs(folder, mode=0o700)
+                path = os.path.join(folder, hf.HOLD_FILE)
+
+                def ask(q, verdict, s, who=None):           # s seconds on the boot clock after the NOT OK
+                    return hf.hold(q, verdict, t + s + (step if s >= 1_000 else 0), folder, who=who,
+                                   boot=('boot-1', b + s))[0]
+                self.assertEqual(ask('job:3072', 'busy', 0, who='j'), 'busy')
+                self.assertEqual(ask('agent:1536', 'busy', 1_000, who='a'), 'busy', 'the clock stepped: written')
+                state = read_json(path)
+                self.assertEqual(state['busy'], {'job:3072': t + step, 'agent:1536': t + step + 1_000},
+                                 'its NOT OK is kept, moved by the step')
+                self.assertEqual(state['waiting']['job:3072'], {'j': [t + step, t + step]}, 'its place too')
+                self.assertEqual(state['clock'], {'boot': 'boot-1', 'wallMs': t + step + 1_000, 'bootMs': b + 1_000})
+                self.assertEqual(ask('job:3072', 'free', 2_000), 'busy', '2 s after its NOT OK: held')
+                self.assertEqual(ask('job:3072', 'free', 19_999), 'busy', 'all its 20 s')
+                self.assertEqual(ask('job:3072', 'free', 20_000), 'free', 'and no longer')
+                self.assertEqual(ask('agent:1536', 'free', 20_999), 'busy')
+                self.assertEqual(ask('agent:1536', 'free', 21_000), 'free')
+                self.assertEqual(read_json(path)['v'], 1, 'an older kit still reads it')
+        folder = os.path.join(self.tmp, 'old')
+        os.makedirs(folder, mode=0o700)
+        path = os.path.join(folder, hf.HOLD_FILE)
+
+        def put(state):
+            with open(path, 'w') as f:
+                json.dump(state, f)
+            os.chmod(path, 0o600)
+        # no boot clock to go by (an older kit's or an empty file, one of another boot, a broken one, none here):
+        # another question's NOT OK in the future starts again now like the asked one's, never dropped
+        for clock, boot in ((None, ('boot-1', b)), ({'boot': 'boot-0', 'wallMs': t - 60_000, 'bootMs': b - 7_500},
+                                                    ('boot-1', b)), ('x', ('boot-1', b)), (None, None)):
+            with self.subTest(clock=clock, boot=boot):
+                put({'v': 1, 'busy': {'job:3072': t + 7_500}, **({'clock': clock} if clock else {})})
+                self.assertEqual(hf.hold('agent:1536', 'busy', t, folder, boot=boot)[0], 'busy')
+                self.assertEqual(read_json(path)['busy'], {'job:3072': t, 'agent:1536': t}, 'kept, from now')
+                self.assertEqual(hf.hold('job:3072', 'free', t + 19_999, folder)[0], 'busy')
+                self.assertEqual(hf.hold('job:3072', 'free', t + 20_000, folder)[0], 'free', 'never past 20 s')
+        put({})                                                         # empty: holds as broken, then heals
+        now = int(time.time() * 1000)
+        self.assertEqual(hf.hold('k:1', 'free', now, folder, boot=('boot-1', b))[0], 'busy')
+        self.assertEqual(hf.hold('k:1', 'free', now + 20_000, folder, boot=('boot-1', b + 20_000))[0], 'free')
+        for name in os.listdir(folder):
+            self.assertFalse(name.endswith('.tmp'), name)
+
+    def test_the_real_hold_clock_is_this_boot_s(self):
+        folder = os.path.join(self.tmp, 'hold')
+        os.makedirs(folder, mode=0o700)
+        boot = hf.boot_clock()
+        if os.path.exists('/proc/sys/kernel/random/boot_id') and hasattr(time, 'CLOCK_BOOTTIME'):
+            with open('/proc/sys/kernel/random/boot_id') as f:
+                self.assertEqual(boot[0], f.read().strip())
+            self.assertLessEqual(abs(boot[1] - time.clock_gettime(time.CLOCK_BOOTTIME) * 1000), 1_000)
+        with mock.patch.dict(os.environ, {'HEAVY_TESTING': ''}):
+            self.assertEqual(hf.hold('k:1', 'busy', None, folder)[0], 'busy')
+            self.assertEqual(read_json(os.path.join(folder, hf.HOLD_FILE)).get('clock', {}).get('boot'),
+                             boot and boot[0], 'a real caller keeps the boot clock with its times')
+            self.assertEqual(hf.hold('k:1', 'free', None, folder)[0], 'busy')
+        with mock.patch.object(time, 'clock_gettime', side_effect=OSError(22, 'Invalid argument')):
+            self.assertIsNone(hf.boot_clock(), 'no boot clock: the wall clock alone, as before')
+        with mock.patch.object(hf, 'BOOT_ID', os.path.join(self.tmp, 'none')):
+            self.assertIsNone(hf.boot_clock())
+
     def test_a_broken_hold_file_in_a_folder_that_cannot_be_written_holds_only_its_20_s(self):
         # a hold file that cannot be read fails closed, but when it cannot be written again either it must not hold
         # every later OK for good: it holds HOLD_SECONDS from when it last changed (its ctime), then it is ignored
@@ -1988,6 +2645,7 @@ class T3Capacity(Case):
         folder = os.path.join(self.tmp, 'hold')
         os.makedirs(folder, mode=0o700)
         read = os.path.join(self.tmp, 'read')
+        t = 1_000_000_000_000                       # one fixed time for both: a wall clock that steps back between them
         slow = f"""
 import importlib.machinery, importlib.util, os, sys, time
 loader = importlib.machinery.SourceFileLoader('hf', {FACTS!r})
@@ -1998,7 +2656,7 @@ def slow_write(*a):
     time.sleep(1.5)
     real(*a)
 hf.write_cache = slow_write
-print(hf.hold('a:1', 'busy', None, {folder!r}))
+print(hf.hold('a:1', 'busy', {t}, {folder!r}))
 """
         p = subprocess.Popen([sys.executable, '-I', '-B', '-c', slow], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.kill)
@@ -2006,7 +2664,13 @@ print(hf.hold('a:1', 'busy', None, {folder!r}))
         while not os.path.exists(read):
             self.assertLess(time.monotonic(), deadline, 'the slow caller never got to its write')
             time.sleep(0.01)
-        self.assertEqual(hf.hold('b:1', 'busy', None, folder)[0], 'busy')
+        # #848: the slow caller holds the lock 1.5 s; the default HOLD_LOCK_SECONDS (2) left 0.5 s for a busy machine
+        # to wake this one, and one that gave up went on without the lock and dropped a:1. 60 s: the wait still ends
+        # when the lock is let go (~1.5 s), and the slow caller can never hold it that long
+        with mock.patch.object(hf, 'HOLD_LOCK_SECONDS', 60):
+            verdict, _, note = hf.hold('b:1', 'busy', t, folder)
+        self.assertEqual(verdict, 'busy')
+        self.assertIsNone(note, 'it waited for the lock')
         self.assertEqual(p.wait(timeout=20), 0)
         with open(os.path.join(folder, hf.HOLD_FILE)) as f:
             self.assertEqual(set(json.load(f)['busy']), {'a:1', 'b:1'}, 'both NOT OKs are kept')
@@ -2029,15 +2693,91 @@ print(hf.hold('a:1', 'busy', None, {folder!r}))
             f.write(f'2000 {other}/\n')
         code, out, _ = self.cli([T3CAP, '--long', '64'])
         self.assertIn('available=10288MB', out.splitlines()[0])
-        self.assertEqual(out.splitlines()[1], 'reservations: game:2000MB(using 0,holding 2000)')
+        self.assertRegex(out.splitlines()[1],
+                         r'^reservations: game:2000MB\(using 0,holding 2000,until \d{4}-\d\d-\d\dT\d\d:\d\dZ\)$')
         code, out, _ = self.cli([T3CAP, '64'])      # #1151: the one line says what they hold, still one line
         self.assertEqual(len(out.splitlines()), 1, out)
         self.assertIn(' available=10288MB held=2000MB swapfree=', out)
         os.makedirs(other)
         code, out, _ = self.cli([T3CAP, '--long', '64'], cwd=other)
-        self.assertEqual(out.splitlines()[1], 'reservations: game:own')
+        self.assertRegex(out.splitlines()[1], r'^reservations: game:own\(until \S+\)$')
         self.assertIn('available=12288MB', out.splitlines()[0])
         self.assertNotIn('held=', self.cli([T3CAP, '64'], cwd=other)[1])
+
+    def test_the_one_line_names_each_reservation_with_its_end(self):
+        # owner 2026-11-28: a reservation stayed 13 days and nobody was reminded: every answer names it and its end
+        other = os.path.join(self.tmp, 'other')
+        with open(os.path.join(self.m.reserve, 'game.conf'), 'w') as f:
+            f.write(f'2000 {other}/ until=2099-01-31\n')
+        code, out, _ = self.cli([T3CAP, '64'])
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertTrue(out.rstrip().endswith(' reservations=game:2000MB/until-2099-01-31'), out)
+        os.makedirs(other)
+        self.assertTrue(self.cli([T3CAP, '64'], cwd=other)[1].rstrip().endswith(
+            ' reservations=game:own/until-2099-01-31'))
+        many = os.path.join(self.tmp, 'many.d')         # another folder: another cache key (5 s), read anew
+        os.makedirs(many)
+        with open(os.path.join(many, 'many.conf'), 'w') as f:
+            f.write(''.join(f'1 {self.tmp}/f{i}/\n' for i in range(10)))
+        out = self.cli([T3CAP, '64'], T3_CAPACITY_RESERVE_DIR=many)[1]
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertRegex(out.rstrip(), r' reservations=(many:1MB/until-[^ ,]+,){6}\+4\)?$')   # NOT OK: in (...)
+
+    def test_an_expired_reservation_holds_nothing_and_says_so_on_stderr(self):
+        other = os.path.join(self.tmp, 'other')
+        path = os.path.join(self.m.reserve, 'game.conf')
+        with open(path, 'w') as f:
+            f.write(f'2000 {other}/\n')                     # the old format: no until=
+        old = time.time() - 8 * 86400
+        os.utime(path, (old, old))
+        with open(os.devnull, 'w') as f:                    # the usual gate: stdout to /dev/null, stderr still seen
+            p = subprocess.run([T3CAP, '64'], stdout=f, stderr=subprocess.PIPE, text=True, timeout=30,
+                               cwd=self.work, env=self.m.env(PWD=self.work))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = [line for line in p.stderr.splitlines() if 'expired' in line]
+        self.assertEqual(len(lines), 1, p.stderr)
+        self.assertRegex(lines[0], r'^t3-capacity: reservation game\.conf:1 expired: .*delete the line')
+        code, out, err = self.cli([T3CAP, '--long', '64'])
+        self.assertIn('available=12288MB', out.splitlines()[0])
+        self.assertFalse(out.splitlines()[1].startswith('reservations:'), out)
+        self.assertIn('reservation game.conf:1 expired', out + err)
+        self.assertNotIn('held=', self.cli([T3CAP, '64'])[1])
+
+    def test_reservations_lists_them_as_one_json_object(self):
+        other = os.path.join(self.tmp, 'other')
+        with open(os.path.join(self.m.reserve, 'game.conf'), 'w') as f:
+            f.write(f'2000 {other}/ until=2026-12-01\nnot a line\n')
+        code, out, err = self.cli([T3CAP, '--reservations'], T3_CAPACITY_NOW='2026-11-30T12:00:00+00:00')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        d = json.loads(out)
+        self.assertEqual((d['v'], d['dir'], d['at']), (1, self.m.reserve, '2026-11-30T12:00:00+00:00'))
+        self.assertEqual([(e['line'], e['state']) for e in d['entries']], [(1, 'active'), (2, 'ignored')])
+        self.assertEqual(d['entries'][0]['folderMissing'], True)
+        d = json.loads(self.cli([T3CAP, '--reservations'], T3_CAPACITY_NOW='2026-12-02T00:00:00+00:00')[1])
+        self.assertEqual(d['entries'][0]['state'], 'expired')
+        # the test clock is read only under HEAVY_TESTING=1: a leaked one changes nothing a real caller sees
+        d = json.loads(self.cli([T3CAP, '--reservations'], HEAVY_TESTING='', T3_CAPACITY_NOW='2000-01-01')[1])
+        self.assertNotEqual(d['at'][:4], '2000')
+        self.assertEqual(self.cli([T3CAP, '--reservations'], T3_CAPACITY_NOW='not a time')[0], 1)
+        self.assertEqual(self.cli([T3CAP, '--reservations', '64'])[0], 2)
+        shutil.rmtree(self.m.reserve)                       # no folder at all: nothing listed, still an answer
+        code, out, _ = self.cli([T3CAP, '--reservations'])
+        self.assertEqual((code, json.loads(out)['entries']), (0, []))
+
+    def test_two_runs_at_once_read_the_same_reservations(self):
+        other = os.path.join(self.tmp, 'other')
+        with open(os.path.join(self.m.reserve, 'game.conf'), 'w') as f:
+            f.write(f'2000 {other}/\n')
+        env = self.m.env(PWD=self.work)
+        procs = [subprocess.Popen([T3CAP, '64'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  cwd=self.work, env=env) for _ in range(4)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        for p, (out, err) in zip(procs, outs):
+            self.assertEqual(p.returncode, 0, err)
+            self.assertIn(' held=2000MB ', out)
+            self.assertRegex(out.rstrip(), r' reservations=game:2000MB/until-\S+$')
+        self.assertEqual(os.listdir(self.m.reserve), ['game.conf'], 'reading never writes there')
 
     def test_reserved_and_available_count_each_once(self):
         # #923: available= already has the reservations' hold taken off; reserved= is only what agents and jobs may
@@ -2054,7 +2794,8 @@ print(hf.hold('a:1', 'busy', None, {folder!r}))
         self.assertRegex(first, self.FIRST)
         self.assertIn(f' reserved={owed}MB ', first)
         self.assertIn(f'available={12288 - (1536 - 300 - owed)}MB ', first)
-        self.assertEqual(second, f'reservations: game:1536MB(using 300,holding {1536 - 300 - owed},owed {owed})')
+        self.assertRegex(second, re.escape(f'reservations: game:1536MB(using 300,holding {1536 - 300 - owed},owed '
+                                           f'{owed},until ') + r'\S+\)$')
 
     def test_available_counts_every_reservation_even_those_trimmed_from_the_answer(self):
         with open(os.path.join(self.m.reserve, 'many.conf'), 'w') as f:
@@ -2473,6 +3214,30 @@ class OneRule(unittest.TestCase):
                              (True, True))
 
 
+class OneScopeRule(unittest.TestCase):
+    """#1334: one rule, "this cgroup is a scope heavy made", in two copies: bin/heavy heavy_scope_of (a nested run,
+    which runs no start check) and lib/heavy_facts.py heavy_scope_of (its own job's credit). They agree on every
+    shape a cgroup can have, so a start check is never credited with a job's room."""
+
+    def test_the_two_copies_of_the_scope_rule_agree(self):
+        heavy = load_module('heavy_bin', HEAVY)
+        box = '/user.slice/user-1000.slice/user@1000.service/heavy.slice'
+        seen = set()
+        for cgroup in (f'{box}/heavy-sh-0a1b2c3d.scope', f'{box}/heavy-keep-srv-0a1b2c3d.scope',
+                       f'{box}/heavy-sh-0a1b2c3d.scope/sub', f'{box}/heavy-sh-0a1b2c3d.scope/sub/x.scope',
+                       f'{box}/heavy-sh-0a1b2c3d.scope/heavy-sh-1.scope', f'{box}/run-j2.scope', f'{box}',
+                       f'{box}/sub.slice/heavy-sh-0a1b2c3d.scope', f'{box}/heavy-x', '/heavy-sh-0a1b2c3d.scope',
+                       '', None):
+            for slice_cg in (box, '', None):
+                with self.subTest(cgroup=cgroup, slice_cg=slice_cg):
+                    answers = (heavy.heavy_scope_of(cgroup, slice_cg), hf.heavy_scope_of(cgroup, slice_cg))
+                    self.assertEqual(answers[0], answers[1], 'heavy, facts')
+                    seen.add((cgroup, slice_cg, answers[0]))
+        self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope', box, 'heavy-sh-0a1b2c3d.scope'), seen)
+        self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope/sub', box, None), seen, 'below a scope: not it')
+        self.assertIn((f'{box}/run-j2.scope', box, None), seen, 'a scope heavy did not make')
+
+
 class RedCheck(Case):
     """Each fix line taken out of a copy of lib/heavy_facts.py makes its test fail."""
 
@@ -2495,6 +3260,20 @@ class RedCheck(Case):
         self.assertGreater(self.failing(Ledger, 'test_agent_scopes_count_as_writers', mod), 0)
         self.assertEqual(self.failing(Ledger, 'test_agent_scopes_count_as_writers', hf), 0)
 
+    def test_without_the_closed_folder_checks_the_hold_tests_fail(self):
+        # #949: a closed folder above a hold, or one in it that cannot be listed, is there but unreadable
+        for line, instead, names in (
+                ("        return False if e.errno in (errno.ENOENT, errno.ENOTDIR) else e\n", "        return False\n",
+                 ('test_held_cgroups_holds_a_slice_behind_a_closed_folder',
+                  'test_a_user_manager_slice_whose_parent_cannot_be_entered_holds_its_whole_budget',
+                  'test_a_hold_outside_user_slice_behind_a_closed_folder_holds_its_whole_budget')),
+                ("    if errors:\n        return None, errors[0]\n", "",
+                 ('test_a_user_manager_slice_with_a_sub_slice_it_cannot_list_holds_its_whole_budget',))):
+            mod = self.broken(line, instead)
+            for name in names:
+                self.assertGreater(self.failing(Holds, name, mod), 0, name)
+                self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
     def test_without_unknown_kinds_as_jobs_the_kinds_tests_fail(self):
         mod = self.broken("    return rule['unknownKinds']['job']\n\n\ndef folder_prefixes",
                           "    return rule['unknownKinds']['other']\n\n\ndef folder_prefixes")
@@ -2502,6 +3281,23 @@ class RedCheck(Case):
                      'test_one_unknown_kind_owes_the_job_default_not_a_writer'):
             self.assertGreater(self.failing(Kinds, name, mod), 0, name)
             self.assertEqual(self.failing(Kinds, name, hf), 0, name)
+
+    def test_without_the_end_of_every_reservation_the_vector_tests_fail(self):
+        # owner 2026-11-28: a reservation without until= held for 13 days; a bad until= dropped the line at once
+        for line, instead, name in (
+                ("        ends.append((mtime + RESERVE_DEFAULT_DAYS * 86400, 'default', False))\n",
+                 "        ends.append((LAST_END_S, 'default', False))\n", 'test_every_case_through_the_gate'),
+                ("            notes.append(f'{key}= not read ({e}): it ends as without it')\n",
+                 "            raise\n", 'test_every_case_through_the_gate'),
+                ("            if end <= now_s:\n", "            if False:\n", 'test_every_case_through_the_gate'),
+                ("        end, date_only = LAST_END_S, False\n", "        pass\n", 'test_every_case_through_the_listing'),
+                ("fileTimeFuture=future and how != 'until',", "fileTimeFuture=False,",
+                 'test_every_case_through_the_listing'),
+                ("folderMissing=listed and not os.path.isdir(words[1]),", "folderMissing=False,",
+                 'test_every_case_through_the_listing')):
+            mod = self.broken(line, instead)
+            self.assertGreater(self.failing(ReservationVectors, name, mod), 0, line)
+            self.assertEqual(self.failing(ReservationVectors, name, hf), 0, name)
 
     def test_without_the_trailing_slash_the_folder_tests_fail(self):
         for line, instead, name in (
@@ -2511,6 +3307,25 @@ class RedCheck(Case):
             self.assertGreater(self.failing(Folders, name, mod), 0, line)
             self.assertEqual(self.failing(Folders, name, hf), 0, name)
 
+
+    def test_without_the_turn_the_flapping_check_starves_its_askers_again(self):
+        # the starvation before the line of waiters: the hold alone lets nobody in
+        mod = self.broken("        due = (place == 1 and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future and quiet\n",
+                          "        due = (False and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future and quiet\n")
+        name = 'test_many_askers_at_a_flapping_check_each_get_a_turn_in_order'
+        self.assertGreater(self.failing(T3Capacity, name, mod), 0)
+        self.assertEqual(self.failing(T3Capacity, name, hf), 0)
+        for line, instead, name in (
+                ("        quiet = now_ms - at >= TURN_QUIET_SECONDS * 1000 and (\n", "        quiet = True and (\n",
+                 'test_a_turn_keeps_the_hold_s_safety'),
+                ("            read_ms is None or min(read_ms, now_ms) - at >= TURN_QUIET_SECONDS * 1000)\n",
+                 "            True)\n", 'test_no_turn_on_a_cached_free_reading_made_beside_the_dip'),
+                ("               and (last is None or now_ms - last >= TURN_SECONDS * 1000))\n", "               )\n",
+                 'test_a_turn_keeps_the_hold_s_safety'),
+                ("        if due and not locked:\n", "        if False:\n", 'test_no_turn_without_the_hold_lock')):
+            mod = self.broken(line, instead)
+            self.assertGreater(self.failing(T3Capacity, name, mod), 0, line)
+            self.assertEqual(self.failing(T3Capacity, name, hf), 0, name)
 
     def test_without_the_in_use_or_own_user_rule_the_hold_tests_fail(self):
         for line, name in (("            continue                                # not in use\n",
@@ -2615,6 +3430,211 @@ class RedCheck(Case):
             with self.subTest(name=name):
                 self.assertGreater(self.failing(Holds, name, self.broken(line, instead)), 0, line)
                 self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
+    def test_without_each_1301_follow_up_fix_its_hold_test_fails(self):
+        # lens 1301: the fixed clock's fence, isdecimal, another question's future NOT OK kept, the boot clock
+        for line, instead, name in (
+                ("            if fixed and fixed.isdecimal() and is_default_folder(folder):\n",
+                 "            if False:\n", 'test_the_fixed_hold_clock_never_reaches_the_live_hold_file'),
+                ("            elif fixed and fixed.isdecimal():\n", "            elif fixed and fixed.isdigit():\n",
+                 'test_the_hold_clock_is_fixed_only_while_testing'),
+                ("    keep = {k: min(v, now_ms) for k, v in busy.items() if now_ms - v < HOLD_SECONDS * 1000}\n",
+                 "    keep = {k: v for k, v in busy.items() if 0 <= now_ms - v < HOLD_SECONDS * 1000}\n",
+                 'test_a_wall_clock_step_neither_drops_nor_shortens_another_question_s_hold'),
+                ("    if abs(step) >= STEP_MS:\n", "    if False:\n",
+                 'test_a_wall_clock_step_neither_drops_nor_shortens_another_question_s_hold')):
+            with self.subTest(line=line):
+                self.assertGreater(self.failing(T3Capacity, name, self.broken(line, instead)), 0, line)
+                self.assertEqual(self.failing(T3Capacity, name, hf), 0, name)
+
+
+class OwnJob(Case):
+    """A caller inside its own heavy job's scope (a command heavy admitted, asking t3-capacity for more): that job is
+    neither a live piece nor owed in the answer for a job-group ask, so what it still holds counts toward the ask."""
+
+    BOX = MANAGER[len('/sys/fs/cgroup'):] + '/heavy.slice'
+    J = 'heavy-sh-0a1b2c3d.scope'                   # a scope heavy made (unit_name)
+
+    def job(self, mb, demand_mb, n=0):
+        self.m.job('build', mb, demand_mb=demand_mb, scope=self.J if n == 0 else f'heavy-sh-{n:08x}.scope')
+
+    def inside(self, scope, deeper=''):
+        self.m.write('/proc/self/cgroup', f'0::{self.BOX}/{scope}{deeper}\n')
+
+    def outside(self):
+        self.m.write('/proc/self/cgroup', '0::/user.slice/user-1.slice/session-1.scope\n')
+
+    def test_its_own_job_is_not_owed_and_what_it_still_holds_counts_toward_the_ask(self):
+        self.job(2048, 500)                          # admitted with 2048 MB
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        held = d0['memory']['owedMb']
+        self.assertGreater(held, 0, d0)
+        self.assertNotIn('ownJob', d0)
+        self.inside(self.J)
+        d = self.facts('--mb', '0')[1]                                    # the same cached readings: per caller
+        self.assertEqual(d['ownJob'], {'scope': self.J, 'heldMb': held}, d)
+        self.assertEqual(d['memory']['owedMb'], 0, d)
+        self.assertEqual(d['memory']['freeMb'], d0['memory']['freeMb'] + held, d)
+        self.assertTrue(any(n.startswith(f'own heavy job {self.J}:') for n in d['notes']), d['notes'])
+        # the ask a job of 2048 MB makes for 3072 MB more of its own needs 3072 MB, not 3072 + its 2048
+        tight = d0['memory']['freeMb'] + held
+        self.assertEqual(self.facts('--mb', str(tight))[0], hf.EXIT_FREE, 'inside: its held MB count toward it')
+        self.outside()
+        self.assertEqual(self.facts('--mb', str(tight))[0], hf.EXIT_BUSY, 'outside: as before')
+
+    def test_an_ask_up_to_what_it_still_holds_is_ok_while_the_reservation_holds(self):
+        self.job(4096, 96)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        held = d0['memory']['owedMb']
+        # the machine has room for the job's reservation and not one MB more for anyone else
+        avail = d0['memory']['availableMb'] - d0['memory']['freeMb']
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, avail))
+        self.assertEqual(self.facts('--mb', '1', '--fresh')[0], hf.EXIT_BUSY)
+        self.inside(self.J)
+        self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'inside: up to what it holds')
+        self.assertEqual(self.facts('--mb', str(held + 1))[0], hf.EXIT_BUSY, 'one MB more is new room')
+
+    def test_a_job_that_used_its_whole_reservation_gets_no_credit(self):
+        self.job(2048, 3000)                         # past its reservation: owes nothing
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        self.inside(self.J)
+        d = self.facts('--mb', '0')[1]
+        self.assertEqual(d['ownJob'], {'scope': self.J, 'heldMb': 0})
+        self.assertEqual(d['memory']['freeMb'], d0['memory']['freeMb'])
+
+    def test_a_cgroup_below_its_scope_gets_no_credit(self):
+        # heavy does not run nested from a cgroup below a scope (in_heavy_scope), so a heavy started there runs its
+        # own start check, a `heavy facts --fresh` child in the same cgroup: it must never be given the job's room
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        for deeper in ('/sub', '/sub/deeper', '/x.scope'):
+            with self.subTest(deeper=deeper):
+                self.inside(self.J, deeper)
+                d = self.facts('--mb', '0')[1]
+                self.assertNotIn('ownJob', d)
+                self.assertEqual(d['memory'], d0['memory'])
+
+    def test_heavy_start_check_is_never_credited(self):
+        # one rule decides both: a caller heavy facts credits is exactly one heavy runs nested (no start check)
+        heavy = load_module('heavy_bin', HEAVY)
+        self.job(2048, 500)
+        for deeper in ('', '/sub', '/sub/deeper'):
+            with self.subTest(deeper=deeper), mock.patch.object(heavy, 'own_cgroup',
+                                                                 lambda: f'{self.BOX}/{self.J}{deeper}'):
+                self.inside(self.J, deeper)
+                credited = 'ownJob' in self.facts('--mb', '0', '--fresh')[1]
+                self.assertEqual(credited, heavy.in_heavy_scope(self.BOX), 'credited exactly when nested')
+                self.assertEqual(credited, deeper == '')
+
+    def test_a_job_floor_ask_from_inside_the_only_job_may_pass_the_free_budget(self):
+        # README: with --kind job-* the rule's job floor counts live jobs without the caller's own, so from inside
+        # the only running job a job-* ask may start above the free budget (never past the severe line), as one from
+        # outside may while no job runs; an MB-alone ask only ever gets what the job still holds
+        self.m.write('/sys/devices/system/cpu/online', '0-63\n')
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        mem = d0['memory']
+        over = mem['freeMb'] + mem['owedMb'] + 1                 # past the free budget even with the job's held room
+        severe = mem['availableMb'] - math.ceil(mem['marginMb'] * RULE['pressure']['severe'][
+            'availableBelowMarginPercent'] / 100)
+        self.assertLessEqual(over, severe, d0)                  # the floor still keeps it above the severe line
+        self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_BUSY, 'outside: budget')
+        self.inside(self.J)
+        self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_FREE, 'inside: floor')
+        self.assertEqual(self.facts('--mb', str(over))[0], hf.EXIT_BUSY, 'MB alone: only what it holds')
+        self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(severe + 1))[0], hf.EXIT_BUSY,
+                         'never past the severe line')
+
+    def test_own_job_is_said_even_when_what_it_holds_is_not_known(self):
+        # the rule could not read the machine (owedMb None): the piece is still left out, so ownJob says so
+        self.job(2048, 500)
+        self.inside(self.J)
+        real = hf.cr.decision
+
+        def no_owed(rule, facts, *a, **k):
+            d = real(rule, facts, *a, **k)
+            mine = any(isinstance(p, dict) and p.get('scope') == self.J for p in facts.get('pieces') or ())
+            return dict(d, owedMb=None) if mine else d
+        with mock.patch.object(hf.cr, 'decision', no_owed):
+            d = self.facts('--mb', '0', '--fresh')[1]
+        self.assertEqual(d['ownJob'], {'scope': self.J, 'heldMb': None}, d)
+        self.assertTrue(any(n.startswith(f'own heavy job {self.J}:') and 'not known' in n for n in d['notes']), d)
+
+    def test_a_plain_or_kept_scope_without_a_ticket_is_its_own_job_too(self):
+        self.m.write(f'{MANAGER}/heavy.slice/heavy-keep-srv-0a1b2c3d.scope/memory.stat', f'anon {100 * MB}\nshmem 0\n')
+        self.inside('heavy-keep-srv-0a1b2c3d.scope')
+        d = self.facts('--mb', '0', '--fresh')[1]
+        self.assertEqual(d['ownJob'], {'scope': 'heavy-keep-srv-0a1b2c3d.scope',
+                                       'heldMb': self.cost(RULE['unknownKinds']['job']) - 100})
+        self.assertEqual(d['memory']['owedMb'], 0)
+
+    def test_an_agent_ask_from_inside_still_counts_the_job(self):
+        # a new agent never runs in the job's scope: the job holds its room against it as against anyone
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--kind', WRITER, '--fresh')[1]
+        self.inside(self.J)
+        d = self.facts('--kind', WRITER)[1]
+        self.assertNotIn('ownJob', d)
+        self.assertEqual((d['memory']['owedMb'], d['fits'][WRITER]), (d0['memory']['owedMb'], d0['fits'][WRITER]))
+
+    def test_its_own_job_is_not_a_live_piece_for_the_job_ceiling_either(self):
+        ceiling = RULE['ceilings']['job']
+        self.m.write('/sys/devices/system/cpu/online', '0-63\n')        # the cores never stop the next job here
+        for n in range(ceiling):
+            self.job(64, 64, n)
+        self.outside()
+        d0 = self.facts('--kind', 'job-build', '--fresh')[1]
+        self.assertIn('ceiling', d0.get('reason', ''), d0)
+        self.inside(self.J)
+        d = self.facts('--kind', 'job-build')[1]
+        self.assertNotIn('ceiling', d.get('reason', ''), d)
+        self.assertEqual(d['fits']['job-build'], d0['fits']['job-build'] + 1)
+
+    def test_a_scope_that_is_not_counted_gets_nothing_and_changes_nothing(self):
+        # ended (the cached reading has no piece for it), the slice itself, a slice below it, another user's slice
+        # of the same name, a cgroup that is no scope, a scope heavy did not make (a `heavy` started there is no
+        # nested run, so its own start check must not be given that scope's room), or no /proc/self/cgroup: the
+        # answer is the outside one
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        self.m.job('build', 2048, demand_mb=500)                          # run-j2.scope: no scope heavy made
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        for line in (f'0::{self.BOX}/heavy-sh-99999999.scope', f'0::{self.BOX}', f'0::{self.BOX}/sub.slice/{self.J}',
+                     f'0::/user.slice/user-1.slice/user@1.service/heavy.slice/{self.J}', f'0::{self.BOX}/x',
+                     f'0::{self.BOX}/run-j2.scope'):
+            with self.subTest(line=line):
+                self.m.write('/proc/self/cgroup', line + '\n')
+                d = self.facts('--mb', '0')[1]
+                self.assertNotIn('ownJob', d)
+                self.assertEqual(d['memory'], d0['memory'])
+        os.unlink(self.m.root + '/proc/self/cgroup')
+        self.assertNotIn('ownJob', self.facts('--mb', '0')[1])
+
+    def test_readings_of_an_older_kit_without_scopes_give_no_credit(self):
+        self.job(2048, 500)
+        self.outside()
+        d0 = self.facts('--mb', '0', '--fresh')[1]
+        with open(self.m.cache) as f:
+            cache = json.load(f)
+        for p in cache['facts']['pieces']:
+            p.pop('scope', None)
+        with open(self.m.cache, 'w') as f:
+            json.dump(cache, f)
+        self.inside(self.J)
+        d = self.facts('--mb', '0')[1]
+        self.assertNotIn('ownJob', d)
+        self.assertEqual(d['memory']['owedMb'], d0['memory']['owedMb'])
+
+    def test_the_hold_key_of_a_caller_inside_its_job_is_its_own(self):
+        self.assertEqual(hf.question(None, 3072, own_job=self.J), f':3072:job={self.J}')
+        self.assertEqual(hf.question(None, 3072, own_job=None), ':3072')
 
 
 if __name__ == '__main__':
