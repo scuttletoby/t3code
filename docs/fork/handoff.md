@@ -61,8 +61,15 @@ pressed. The menu reads the item's state only when the settings this app holds m
 for the thread; off, the menu opens at once.
 
 When a due handoff waits on a busy thread, a chip above the composer says "Handoff waiting on …"
-and goes once it no longer waits. The handoff's first message still shows upstream's "New session"
-divider; a "Handoff N" label there is still to come.
+and goes once it no longer waits.
+
+The handoff's first message shows a "Handoff N" divider (N counts the thread's handoffs, from 1) in
+place of upstream's "New session" one. The app knows that message by its id
+(`handoff:<thread>:<run>`, with `:loud` or `:retry1` after it) and by the `[T3 handoff N]` header
+its text starts with, and it starts a fresh session. Any other message keeps upstream's divider. The
+label is one fork element just before upstream's fresh-session line in `UserMessageRow`; it hides
+upstream's divider, its next sibling, with CSS, so no upstream line changes
+(`apps/web/src/components/fork/handoff/handoffDivider.tsx`).
 
 The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses with `POST
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read
@@ -346,7 +353,11 @@ written out in full. The message says when no effort is set.
 ## Limits
 
 - Timers, waits and the settle live in memory. After a server restart, the next turn end, or a late update of
-  an older run, decides again, with a fresh settle. A crash between the send and the cancel leaves a queued handoff
+  an older run, decides again, with a fresh settle. At start the service sets the idle timer again for each
+  active thread with handoff on whose last turn completed less than an hour before (no prompt cache lasts
+  longer): as the idle timer, not as a turn end, so it sleeps to the window, hands off at a quiet thread
+  while the cache is warm, and skips a cold one. A size backstop's handoff, or a wait on a busy thread, that
+  a restart cut short waits for the next turn end. A thread with a loop by then (a turn end, a press) keeps it. A crash between the send and the cancel leaves a queued handoff
   queued; it runs after the newer run.
 - A press of Hand off now lives in memory too: a restart before its settle ends forgets it, and
   the person presses again.

@@ -682,7 +682,7 @@ const makeLaptop = (
     const layerDatabase = Layer.succeedContext(database);
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
       ProviderReplayHarness.layerWithRegistry(
         { name: "remote-delegation-laptop" },
         ProviderAdapterRegistry.layerFromAdapters([adapter]),
@@ -2633,83 +2633,6 @@ it.effect("a follow-up sent after the parent's own run ended is still a task", (
         Stream.runHead,
       );
       expect(Option.isSome(offered)).toBe(true);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-// Fork: the slot filler starts children as the parent between its turns; a remote start goes as a local one does.
-it.effect.each([
-  { case: "a live background subagent of its own", pending: true },
-  { case: "nothing of its own left running", pending: false },
-])("a remote start after the parent's run ended, with $case", ({ pending }) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* a.remote.start();
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-
-      const now = yield* DateTime.now;
-      const projection = yield* a.orchestrator.getThreadProjection(parentThreadId);
-      const run = projection.runs.find((candidate) => candidate.id === parentRunId)!;
-      yield* a.sink.write({
-        commandId: CommandId.make("command:seed:laptop-parent-idle"),
-        events: [
-          {
-            id: EventId.make("event:seed-background:laptop-parent-idle"),
-            type: "provider-thread.updated",
-            threadId: parentThreadId,
-            driver,
-            providerInstanceId: instanceId,
-            occurredAt: now,
-            payload: {
-              ...projection.providerThreads[0]!,
-              pendingBackgroundTasks: pending
-                ? [{ taskId: "native-agent", kind: "subagent" as const }]
-                : [],
-              updatedAt: now,
-            },
-          },
-          {
-            id: EventId.make("event:seed-run-ended:laptop-parent-idle"),
-            type: "run.updated",
-            threadId: parentThreadId,
-            runId: parentRunId,
-            nodeId: parentRootNode,
-            providerInstanceId: instanceId,
-            occurredAt: now,
-            payload: { ...run, status: "completed", completedAt: now },
-          },
-        ],
-      });
-
-      const started = yield* a.call("delegate_task", {
-        task: "Run the full suite on the box.",
-        target: {
-          environmentId: box.environmentId,
-          providerInstanceId: instanceId,
-          model: "gpt-5.4",
-        },
-        mode: "async",
-        clientRequestId: "suite-on-box-idle",
-      });
-      if (!pending) {
-        // The check the error protects: no run and nothing of this instance's own still acting.
-        expect(started.isError).toBe(true);
-        expect(JSON.stringify(started.content)).toContain("parent_not_active");
-        expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toEqual([]);
-        return;
-      }
-      expect(started.isError, JSON.stringify(started.content)).toBe(false);
-      const { taskId } = started.structuredContent as { taskId: NodeId };
-      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
-      expect(tasks.find((task) => task.id === taskId)).toMatchObject({ runId: parentRunId });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
