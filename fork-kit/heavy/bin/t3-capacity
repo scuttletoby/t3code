@@ -28,7 +28,9 @@ first line with available= in it reads the same numbers.
            note: <text>, fits: <kind>=<n> ..., and last "NOT OK: <why>" or "OK".
 Exit 0 OK, 1 NOT OK (busy, or heavy facts did not answer within 5 s: never OK), 2 a wrong call. A NOT OK holds 20 s
 for the same question (kind and MB): an OK read within that time is "NOT OK: held: ..." (#861; heavy facts'
-cache folder keeps it in t3-capacity-hold.json). A NOT OK with stdout
+cache folder keeps it in t3-capacity-hold.json). Held or NOT OK, the caller (its cgroup: one agent, one place)
+keeps a place in that question's line, and a held question lets the first in line in once it has waited 20 s,
+one turn per 20 s (README: the line of waiters), so many askers at a check that flips never starve. A NOT OK with stdout
 not a terminal also says on stderr that a pipe would hide the exit status.
 """
 import os, stat, sys
