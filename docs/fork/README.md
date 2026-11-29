@@ -62,6 +62,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                    | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
 | [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":false}`                     | no  | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)     |
+| [`server.antigravityUsageLimits`](#serverantigravityusagelimits)             | `true`                                  | no  | [#1149](https://github.com/scuttletoby/t3code/issues/1149) |
 | [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                             | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
@@ -1008,6 +1009,22 @@ thread, setting or install. Never more often than the provider status refresh.
 
 Switch off in `settings.json`: `"headlessUsageRefreshInterval": 0`.
 
+### `server.antigravityUsageLimits`
+
+Shows a Google account Antigravity instance's plan limits, read from the CLI's own `/usage` report
+(CLI 1.5.18 or later; it normally spends no model turn, and T3 calls no Google API). On by default. Each run
+reads that instance's own sign-in through a copy in a throwaway home folder, so it never reads or
+writes the real `~/.gemini` or the instance's own sign-in file; a sign-in to another account hides
+the old reading at once. A business account whose sign-in lives in the system keyring (no file of
+its own) is not read, as that keyring is shared with other accounts. Runs at most every 10 minutes, and
+only while [`headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) is on and the host
+may do background work (not locked, on battery or in low power, as the background activity
+settings say); a refresh of the provider or a turn that hits a usage limit asks again after a
+minute. A CLI that answers `/usage` with a model turn is not asked again until its version changes,
+also after a restart. API key and Vertex instances are not affected.
+
+Switch off in `settings.json`: `"antigravityUsageLimits": false`.
+
 ### `server.mcpProfiles`
 
 Named MCP profiles. A profile says which outside MCP servers (`servers`) and which groups of T3's
@@ -1632,16 +1649,22 @@ The armed pull request sweep: a red or conflicted pull request with auto-merge o
 that owns it within 10 minutes, once per head, with nothing registered.
 
 - Every `intervalSeconds` (default 300, at least 60) T3 makes one GitHub request (`gh api graphql`
-  on the server, with its login): every open pull request of the repositories it knows (each
-  repository a thread links a pull request of; with `scope: "all"` also each project's own), and,
-  by id, each one the last sweep followed. A second request only while a search has another page.
+  on the server, with its login): the open pull requests by that login (`author:@me`) of each
+  repository it knows (each repository a thread links a pull request of; with `scope: "all"` also
+  each project's own), one search per repository, and, by id, each one the last sweep followed.
+  Never every open pull request, so a linked repository with thousands (an upstream one) costs no
+  more. Another request only while a search has another page or more than 100 are followed, at
+  most 4. A repository with more than 200 of ours, or whose search GitHub refuses, is read in part
+  or left out alone (logged, and said in `wait_list`'s `armedSweep.error`); the rest are judged.
 - It follows a pull request while auto-merge is on, and wakes for:
   - `conflict`: GitHub says it conflicts with its base (it gets no CI runs, so it never goes green);
   - `red`: every check ended and one failed, `rerunGraceMinutes` (default 12) after the last failure
     ended, so the fork-ci re-run ([fork-ci-rerun.md](../../.github/fork-ci-rerun.md), every 10
     minutes) has had its one try ([#160](https://github.com/scuttletoby/t3code/issues/160)); a
     re-run starts the checks again, which is not red. Use 0 in a project without that re-run;
-  - `stalled`: not green (checks pending, or none) for `stallMinutes` (default 30) on one head;
+  - `stalled`: not green (checks pending, or none) for `stallMinutes` (default 30) on one head; a
+    re-run after a failure gets its own `stallMinutes`, counted from the sweep that first saw it
+    running, so a flaky first run is never `stalled` while its one re-run runs;
   - `disarmed`: auto-merge off for 15 minutes (the merge queue turns it off for a moment itself);
   - `closed`: closed without merging. A merge is forgotten without a word.
 - The owner: the newest thread that links the pull request (`link_pull_request`), up the parent
@@ -1651,8 +1674,10 @@ that owns it within 10 minutes, once per head, with nothing registered.
   ([#162](https://github.com/scuttletoby/t3code/issues/162)); with `linked` (default) it is left out.
 - Delivery: one message per thread per sweep, all its pull requests in it, queued after the
   thread's current run and through the agent slot gate. Once per pull request, head and reason, and
-  at most `maxWakesPerHead` (default 3) per head; a new head starts again. No slot, or no thread to
-  send to: asked again next sweep.
+  at most `maxWakesPerHead` (default 3) per head; a new head starts again. No slot, a send error, or
+  no thread to send to: asked again next sweep. A `closed` or `disarmed` pull request stays followed
+  until that wake is sent (or the cap holds it), so it is never lost. A send the engine rejected is
+  sent again with a new id, at most 3 tries, then given up (logged).
 - `wait_list` shows, while the sweep is `dry` or `on`, its last sweep's armed pull requests that are
   not green (`armedSweep.pullRequests`: pull request, head, reason or the failing checks, since
   when, the thread, and whether a wake was sent): scope `thread` those that wake the caller,
@@ -1663,8 +1688,10 @@ that owns it within 10 minutes, once per head, with nothing registered.
   written as pending before its send and settled from the engine's receipt after, so a sweep that
   stops half-way neither loses nor repeats one. A missing or unreadable file starts empty (a red
   already there wakes once); a file of a newer T3 stops the sweep and is never overwritten. A
-  GitHub error sends nothing and leaves the file as it was. A held server (`serve --hold-work`)
-  does not sweep.
+  GitHub error sends nothing and leaves the file as it was (the log says GitHub's reason, for
+  example a rate limit or a login). A followed pull request GitHub no longer resolves (a deleted
+  repository) is kept, nothing said, and forgotten after 7 days missing. A held server
+  (`serve --hold-work`) does not sweep.
 
 Switch on: **Settings → Fork**, section Armed pull request sweep (timing under Advanced), or in
 `settings.json`: `"armedSweep": { "mode": "dry", "scope": "linked" }`. A mode other than `dry`

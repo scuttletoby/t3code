@@ -32,7 +32,10 @@ export function armedRowsFor(request: {
   return {
     mode: latest.mode,
     sweptAt: isoOf(latest.sweptAt),
-    ...(latest.error === undefined ? {} : { error: latest.error }),
+    // A repository left out of an otherwise good sweep is said in the same field as an error.
+    ...(latest.error === undefined && latest.warning === undefined
+      ? {}
+      : { error: [latest.error, latest.warning].filter((text) => text !== undefined).join("; ") }),
     pullRequests: rows.map(({ projectId: _projectId, notGreenSince, ...row }) => ({
       ...row,
       notGreenSince: notGreenSince === null ? null : isoOf(notGreenSince),

@@ -1,7 +1,8 @@
 /**
- * Fork (issue 880): the armed PR sweep's GitHub request and answer. Questions: do the searches fit
- * GitHub's query length and send only real repository names? Is an answer with an error refused
- * whole (a partial list would read pull requests as gone), except an id GitHub no longer resolves?
+ * Fork (issue 880): the armed PR sweep's GitHub request and answer. Questions: does each search ask
+ * one repository for our pull requests only, with real repository names? Is an answer with an
+ * error refused whole, except one search (that repository alone) or an id GitHub no longer
+ * resolves? Does a refusal say why?
  */
 import { describe, expect, it } from "@effect/vitest";
 
@@ -23,57 +24,101 @@ const node = (overrides: Record<string, unknown> = {}) => ({
 });
 
 describe("searchQueries", () => {
-  it("splits repositories so each query fits 256 characters, each repository once", () => {
+  it("one search per repository, each once, only our open pull requests (never all of them)", () => {
     const repositories = Array.from(
       { length: 30 },
       (_, index) => `owner-${index}/repository-${index}`,
     );
-    const queries = searchQueries([...repositories, repositories[0]!]);
-    expect(queries.length).toBeGreaterThan(1);
-    for (const query of queries) expect(query.length).toBeLessThanOrEqual(256);
-    expect(queries.join(" ").match(/repo:/g)).toHaveLength(30);
+    const searches = searchQueries([...repositories, repositories[0]!]);
+    expect(searches).toHaveLength(30);
+    for (const search of searches) {
+      expect(search.query.length).toBeLessThanOrEqual(256);
+      expect(search.query).toContain("author:@me");
+      expect(search.query.match(/repo:/g)).toHaveLength(1);
+      expect(search.query).toContain(`repo:${search.repository}`);
+    }
   });
 
   it("never sends a name that is not owner/name", () => {
     expect(searchQueries(['acme/app" OR x', "acme/app"])).toEqual([
-      "is:pr is:open archived:false repo:acme/app",
+      {
+        repository: "acme/app",
+        query: "is:pr is:open archived:false author:@me repo:acme/app",
+        after: null,
+      },
     ]);
     expect(searchQueries([])).toEqual([]);
   });
 });
 
 describe("parseAnswer", () => {
-  const searches = [{ query: "is:pr repo:acme/app", after: null }];
+  const searches = [
+    { repository: "acme/app", query: "is:pr repo:acme/app", after: null },
+    { repository: "acme/big", query: "is:pr repo:acme/big", after: null },
+  ];
+  const empty = { nodes: [] };
 
   it("reads pull requests and the next page of a search", () => {
     const parsed = parseAnswer(searches, {
-      data: { s0: { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [node()] } },
+      data: {
+        s0: { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [node()] },
+        s1: empty,
+      },
     });
     expect(parsed).toMatchObject({
       pulls: [{ id: "PR_1", armed: true, state: "open", mergeable: "mergeable" }],
-      more: [{ query: "is:pr repo:acme/app", after: "c1" }],
+      more: [{ repository: "acme/app", query: "is:pr repo:acme/app", after: "c1" }],
+      failed: [],
     });
   });
 
-  it("refuses an answer with an error or without its list", () => {
-    expect(
-      parseAnswer(searches, { errors: [{ message: "rate limited" }], data: null }),
-    ).toHaveProperty("error");
+  it("refuses an answer without data or with an error outside one search, and says why", () => {
+    expect(parseAnswer(searches, { errors: [{ message: "rate limited" }], data: null })).toEqual({
+      error: "GitHub gave no data: rate limited",
+    });
+    // An HTTP refusal: gh prints GitHub's JSON body, with a message and no data.
     expect(
       parseAnswer(searches, {
-        errors: [{ message: "boom", path: ["s0"] }],
-        data: { s0: { nodes: [] } },
+        message: "You have exceeded a secondary rate limit.",
+        documentation_url: "https://docs.github.com",
       }),
+    ).toEqual({ error: "GitHub gave no data: You have exceeded a secondary rate limit." });
+    expect(parseAnswer(searches, { message: "Bad credentials" })).toEqual({
+      error: "GitHub gave no data: Bad credentials",
+    });
+    expect(
+      parseAnswer(searches, { errors: [{ message: "boom" }], data: { s0: empty, s1: empty } }),
     ).toHaveProperty("error");
-    expect(parseAnswer(searches, { data: {} })).toHaveProperty("error");
+  });
+
+  it("an error in one search leaves out that repository alone", () => {
+    const parsed = parseAnswer(searches, {
+      errors: [{ message: "boom", path: ["s1"] }],
+      data: { s0: { nodes: [node()] }, s1: null },
+    });
+    expect(parsed).toMatchObject({
+      pulls: [{ id: "PR_1" }],
+      failed: [{ repository: "acme/big", message: "boom" }],
+    });
+    expect(parseAnswer(searches, { data: { s0: empty } })).toMatchObject({
+      failed: [{ repository: "acme/big", message: "GitHub gave no list" }],
+    });
   });
 
   it("takes an unresolved followed id as unknown, not as a refusal", () => {
     const parsed = parseAnswer(searches, {
       errors: [{ message: "Could not resolve to a node", path: ["followed", 0] }],
-      data: { s0: { nodes: [] }, followed: [null, node({ id: "PR_2", state: "CLOSED" })] },
+      data: {
+        s0: empty,
+        s1: empty,
+        followed: [null, node({ id: "PR_2", state: "CLOSED" })],
+      },
     });
-    expect(parsed).toMatchObject({ pulls: [{ id: "PR_2", state: "closed" }] });
+    expect(parsed).toMatchObject({
+      pulls: [{ id: "PR_2", state: "closed" }],
+      failed: [],
+      resolved: ["PR_2"],
+    });
   });
 
   it("reads check runs and status contexts", () => {

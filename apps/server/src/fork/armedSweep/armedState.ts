@@ -13,6 +13,8 @@ export const SENT_KEEP_MS = 7 * 24 * 60 * 60_000;
 export interface PendingWake {
   readonly commandId: string;
   readonly keys: ReadonlyArray<string>;
+  /** Which try of these keys this is: a try the engine rejected is sent again with a new id. */
+  readonly attempt: number;
 }
 
 export interface SweepState {
@@ -41,6 +43,10 @@ const isText = (value: unknown): value is string => typeof value === "string" &&
 function trackedOf(raw: unknown): Tracked | null {
   if (!isRecord(raw)) return null;
   const { id, repository, number, url, title, head, notGreenSince, offSince } = raw;
+  // Added after the first files were written: a file without them reads them as unset.
+  const failedAt = raw.failedAt ?? null;
+  const rerunSince = raw.rerunSince ?? null;
+  const missingSince = raw.missingSince ?? null;
   if (
     !isText(id) ||
     !isText(repository) ||
@@ -50,11 +56,26 @@ function trackedOf(raw: unknown): Tracked | null {
     typeof title !== "string" ||
     !isText(head) ||
     !isTimeOrNull(notGreenSince) ||
-    !isTimeOrNull(offSince)
+    !isTimeOrNull(offSince) ||
+    !isTimeOrNull(failedAt) ||
+    !isTimeOrNull(rerunSince) ||
+    !isTimeOrNull(missingSince)
   ) {
     return null;
   }
-  return { id, repository, number, url, title, head, notGreenSince, offSince };
+  return {
+    id,
+    repository,
+    number,
+    url,
+    title,
+    head,
+    notGreenSince,
+    offSince,
+    failedAt,
+    rerunSince,
+    missingSince,
+  };
 }
 
 /** The file's text (null: no file). A bad entry is dropped alone; a bad file reads as empty. */
@@ -94,7 +115,11 @@ export function readState(text: string | null): ReadState {
   if (Array.isArray(raw.pending)) {
     for (const entry of raw.pending) {
       if (isRecord(entry) && isText(entry.commandId) && Array.isArray(entry.keys)) {
-        pending.push({ commandId: entry.commandId, keys: entry.keys.filter(isText) });
+        const attempt =
+          typeof entry.attempt === "number" && Number.isSafeInteger(entry.attempt)
+            ? Math.max(0, entry.attempt)
+            : 0;
+        pending.push({ commandId: entry.commandId, keys: entry.keys.filter(isText), attempt });
       }
     }
   }
