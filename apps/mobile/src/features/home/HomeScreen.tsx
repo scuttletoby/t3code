@@ -137,6 +137,7 @@ import {
   useThreadListSelection,
   type BulkThreadListHandlers,
 } from "../threads/ThreadListSelectionBar";
+import { useForkCalmHome } from "../../fork/calmSidebar/useForkCalmHome"; // Fork (calm sidebar)
 
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
@@ -508,6 +509,8 @@ export function HomeScreen(props: HomeScreenProps) {
   });
   const now = useThreadListNow(props.threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
+  // Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).
+  const forkCalm = useForkCalmHome(props, scopedProjectGroup, selectedThreadKey, now);
   const {
     providersByEnvironmentId,
     machineByEnvironmentId,
@@ -1117,6 +1120,7 @@ export function HomeScreen(props: HomeScreenProps) {
                   item.type === "list-thread" ? `list-thread:${item.item.variant}` : item.type
                 }
                 itemsAreEqual={homeItemsAreEqual}
+                {...forkCalm.listProps(threadListItems, renderItem)}
                 estimatedItemSize={ESTIMATED_THREAD_LIST_ROW_HEIGHT}
                 drawDistance={THREAD_LIST_DRAW_DISTANCE}
                 maintainVisibleContentPosition={maintainVisibleContentPosition}
