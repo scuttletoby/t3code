@@ -62,7 +62,8 @@ describe("thread roles list", () => {
       ["orchestrator:project-docs", "Thread archived", "archived"],
       ["orchestrator:project-app", "Thread wanderer", "moved"],
       ["orchestrator:project-api", "Thread subagent", "child"],
-      ["orchestrator:project-web", "Thread deleted", "deleted"],
+      // A deleted thread's title is not shown, as the assistant's t3_thread_roles does.
+      ["orchestrator:project-web", null, "deleted"],
     ]);
   });
 
@@ -79,6 +80,15 @@ describe("thread roles list", () => {
       role: "Orchestrator of project project-site",
       thread: "thread gone",
       problem: "missing: no such thread here",
+    });
+  });
+
+  it("shows a deleted thread by its id and the deleted mark", () => {
+    const deleted = roleListEntries(ROLES, THREADS).at(-1)!;
+    expect(roleEntryText(deleted, () => null)).toEqual({
+      role: "Orchestrator of project project-web",
+      thread: "thread deleted",
+      problem: "missing: the thread was deleted",
     });
   });
 

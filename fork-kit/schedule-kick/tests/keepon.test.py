@@ -8,7 +8,11 @@ The rules: only the named workflows, only from the off states it knows, never a 
 call); one list call per entry a pass. The state question: runs again (on: no call; two passes at once: the second
 does nothing), stops half-way (turned on, state not written: the next pass finds it on), old, broken or empty state
 (read as empty), a target that is gone or in a state it does not know (error, alert at most once an hour), and API
-errors (error and alert; a rate limit pauses). RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
+errors (error and alert; a rate limit pauses). `every` entries (class Every): each workflow but the ones `off`
+names (without case; a stale name is a warning), a first pass that only reports, `--accept`, at most maxPerPass a
+pass, the owner told of a first re-enable (a failed send or a stop half-way tells next pass; broken state is a
+first pass again), a full page refused, and the config's reasons.
+RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
 """
 import datetime, fcntl, io, json, os, re, shutil, sys, tempfile, unittest, urllib.error
@@ -61,6 +65,19 @@ class KeepOn(unittest.TestCase):
         self.assertIn(f'schedule-kick keep-on: ALERT {REPO} fork-tests.yml: was disabled_manually: turned back on', out)
         self.assertEqual(self.status()['targets'][f'{REPO} fork-tests.yml']['result'], 're-enabled')
         self.assertEqual(self.alerts, [])                       # routine: the journal line, no message to the owner
+
+    def test_a_re_enable_says_what_github_tells_about_who_switched_it_off(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually',
+                                                'fork-follow': 'disabled_inactivity'})}
+        code, out = self.keep_on()
+        self.assertEqual(code, 0, out)
+        self.assertIn('fork-tests.yml: was disabled_manually: turned back on (re-enable number 1 since the state '
+                      'began); GitHub says a person or a token switched it off (the repository API does not say who; '
+                      "the owner's security log does: action:workflows.disable_workflow)", out)
+        self.assertIn('fork-follow.yml: was disabled_inactivity: turned back on (re-enable number 1 since the state '
+                      'began); GitHub switched it off itself, after 60 days without activity', out)
+        self.assertIn('GitHub says a person or a token',
+                      self.status()['targets'][f'{REPO} fork-tests.yml']['message'])
 
     def test_only_the_named_workflows_are_touched(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active',
@@ -222,6 +239,337 @@ class KeepOn(unittest.TestCase):
         self.assertIn('no keepOn', out.getvalue())
 
 
+class Every(unittest.TestCase):
+    """`"every": true`: every workflow of the repository is kept on except the ones `off` names with a reason. The
+    first pass only reports (`held`), a pass turns on at most maxPerPass, and the owner is told of each first
+    re-enable even when a send fails or the pass stops half-way."""
+
+    OFF = {'ci.yml': "upstream's CI; the fork runs fork-tests", 'release.yml': "upstream's release"}
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='schedule-kick-every-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.folder = kick.state_folder(os.path.join(self.tmp, 'state'))
+        self.api = FakeApi(NOW)
+        self.alerts = []
+        self.sent = True
+        self.cfg = kick.Config('cfg.json', ('tokenFile', '/x'), [], [],
+                               [kick.KeepOnEntry(REPO, [], True, self.OFF)])
+
+    def send(self, text):
+        self.alerts.append(text)
+        return (True, '') if self.sent else (False, 'alert command exit 1')
+
+    def keep_on(self, now=NOW):
+        out, err = io.StringIO(), io.StringIO()
+        code = keepon.run(self.cfg, self.folder, self.api, now, out, err, kick.write_json, kick.waiting_until,
+                          kick.pause, kick.epoch, kick.MIN_REMAINING, send=self.send)
+        return code, out.getvalue() + err.getvalue()
+
+    def started(self, **states):
+        """The entry's first pass, with these workflows (all on: nothing held), then they keep their states."""
+        self.api.workflow_rows = {REPO: rows(**{n: 'active' for n in states})}
+        self.assertEqual(self.keep_on(NOW - datetime.timedelta(minutes=5))[0], 0)
+        self.assertEqual((self.enables(), self.alerts), ([], []))
+        for row, state in zip(self.api.workflow_rows[REPO], states.values()):
+            row['state'] = state
+
+    def accept(self, repo=REPO):
+        out = io.StringIO()
+        code = keepon.accept(self.cfg, self.folder, repo, NOW, out, out, kick.write_json)
+        return code, out.getvalue()
+
+    def status(self):
+        with open(os.path.join(self.folder, 'keep-on-status.json')) as f:
+            return json.load(f)['targets']
+
+    def warnings(self):
+        with open(os.path.join(self.folder, 'keep-on-status.json')) as f:
+            return json.load(f)['warnings']
+
+    def enables(self):
+        return [c[2] for c in self.api.calls if c[0] == 'enable']
+
+    def test_every_workflow_is_kept_on_but_the_ones_meant_to_be_off(self):
+        self.started(**{'fork-tests': 'disabled_manually', 'nightly': 'disabled_inactivity', 'ci': 'disabled_manually',
+                        'release': 'active', 'old': 'deleted', 'fork-follow': 'active'})
+        code, out = self.keep_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(self.enables()), [1, 2])        # ci stays off, release is never switched off
+        st = self.status()
+        self.assertEqual(st[f'{REPO} ci.yml'], {'result': 'off', 'message': 'disabled_manually, as meant: '
+                                                 "upstream's CI; the fork runs fork-tests"})
+        self.assertIn('listed as off but active', st[f'{REPO} release.yml']['message'])
+        self.assertEqual(st[f'{REPO} fork-follow.yml']['result'], 'on')
+        self.assertNotIn(f'{REPO} old.yml', st)                 # a deleted workflow is not kept on
+        self.assertIn(f'ALERT {REPO} nightly.yml: was disabled_inactivity: turned back on', out)
+
+    def test_the_first_pass_only_reports_what_it_would_turn_on(self):
+        # this fork today: 29 workflows off by hand and an `off` list that misses them. Nothing may come on.
+        names = {f'up{n:02}': 'disabled_manually' for n in range(29)}
+        self.api.workflow_rows = {REPO: rows(**names, ci='disabled_manually', **{'fork-tests': 'active'})}
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (0, []), out)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('found 29 workflows off at its first "every" pass and turned none on: up00.yml, up01.yml',
+                      self.alerts[0])
+        self.assertIn(f'schedule-kick keep-on --accept {REPO}', self.alerts[0])
+        st = self.status()
+        self.assertEqual(st[f'{REPO} up07.yml']['result'], 'held')
+        self.assertEqual(st[f'{REPO} ci.yml']['result'], 'off')
+        self.assertIn(f'{REPO}: 29 held since the first pass', ' '.join(self.warnings()))
+        # later passes: still held, no second message; one that goes off since the first pass is turned on
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
+        self.api.workflow_rows[REPO][-1]['state'] = 'disabled_manually'
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=30))[0], 0)
+        self.assertEqual(self.enables(), [31])
+        self.assertEqual(self.status()[f'{REPO} up07.yml']['result'], 'held')
+        self.assertEqual(len(self.alerts), 2)                   # the held list once, the new re-enable once
+
+    def test_a_failed_held_list_message_is_tried_again_once_an_hour(self):
+        self.api.workflow_rows = {REPO: rows(a='disabled_manually')}
+        self.sent = False
+        outs = [self.keep_on(NOW + datetime.timedelta(seconds=15 * n))[1] for n in range(4)]
+        self.assertEqual(len(self.alerts), 1)                   # not every 15 s: once an hour at most
+        self.assertIn('alert command exit 1 (tried again in an hour)', outs[0])
+        self.assertNotIn('alert command exit 1', ''.join(outs[1:]))
+        self.sent = True
+        self.keep_on(NOW + datetime.timedelta(minutes=61))
+        self.keep_on(NOW + datetime.timedelta(minutes=62))
+        self.assertEqual(len(self.alerts), 2)                   # failed, then sent an hour on, then nothing more
+        self.assertEqual(self.alerts[0], self.alerts[1])
+        self.assertEqual(self.enables(), [])
+
+    def test_a_held_workflow_goes_by_off_or_by_the_owners_accept(self):
+        self.api.workflow_rows = {REPO: rows(a='disabled_manually', b='disabled_manually', c='disabled_inactivity')}
+        self.assertEqual(self.accept()[0], 1)                   # no first pass yet: nothing to accept
+        self.keep_on()
+        self.cfg.keep_on[0].off['a.yml'] = 'meant to be off'    # the owner lists one in `off`
+        self.keep_on(NOW + datetime.timedelta(seconds=15))
+        self.assertEqual(self.status()[f'{REPO} a.yml']['result'], 'off')
+        self.assertEqual(self.enables(), [])
+        code, out = self.accept()
+        self.assertEqual(code, 0, out)
+        self.assertIn('held until now: b.yml, c.yml', out)
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=30))[0], 0)
+        self.assertEqual(sorted(self.enables()), [2, 3])
+        self.assertEqual(self.accept('example-owner/other'), (1, f'schedule-kick keep-on: example-owner/other has no '
+                                                                 '"every" entry in cfg.json: nothing to accept\n'))
+
+    def test_accepting_more_than_max_per_pass_says_what_works(self):
+        # maxPerPass is at most 20: "raise maxPerPass" cannot release 29 held workflows
+        self.api.workflow_rows = {REPO: rows(**{f'up{n:02}': 'disabled_manually' for n in range(29)})}
+        self.cfg.keep_on[0].per_pass = 20
+        self.keep_on()
+        code, out = self.accept()
+        self.assertEqual(code, 0, out)
+        self.assertIn('that is 29, more than maxPerPass 20: the next pass turns none on and alerts', out)
+        self.assertNotIn('raise maxPerPass', out)
+        self.assertIn('gh workflow enable', out)
+
+    def test_more_than_max_per_pass_turns_none_on_and_alerts_once(self):
+        self.started(a='disabled_manually', b='disabled_manually', c='disabled_manually', d='disabled_inactivity')
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (1, []), out)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('4 workflows to turn back on in one pass, more than maxPerPass 3: none turned on', self.alerts[0])
+        self.assertEqual(self.status()[f'{REPO} b.yml']['result'], 'held')
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 1)
+        self.assertEqual((self.enables(), len(self.alerts)), ([], 1))
+        self.cfg.keep_on[0].per_pass = 4
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=30))[0], 0)
+        self.assertEqual(sorted(self.enables()), [1, 2, 3, 4])
+
+    def test_the_owner_hears_of_the_first_re_enable_of_each_workflow_only(self):
+        self.started(**{'fork-tests': 'disabled_manually', 'ci': 'disabled_manually'})
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn(f'{REPO} fork-tests.yml: keep-on turned it back on', self.alerts[0])
+        self.assertIn('add it to "off" with the reason', self.alerts[0])
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'      # switched off again: routine now
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
+        self.assertEqual((len(self.enables()), len(self.alerts)), (2, 1))
+
+    def test_a_failed_send_is_tried_again_once_an_hour(self):
+        self.started(**{'fork-tests': 'disabled_manually', 'nightly': 'disabled_manually'})
+        self.sent = False
+        outs = [self.keep_on()[1]]
+        self.assertEqual((sorted(self.enables()), len(self.alerts)), ([1, 2], 1), outs)
+        outs += [self.keep_on(NOW + datetime.timedelta(seconds=15 * n))[1] for n in range(1, 4)]
+        self.assertEqual(self.status()[f'{REPO} nightly.yml']['result'], 'on')
+        # one failed send a pass (the rest wait for the next pass), and each one at most once an hour
+        self.assertEqual(len(self.alerts), 2, outs)
+        self.assertIn('alert command exit 1 (tried again in an hour)', outs[0])
+        self.assertNotIn('alert command exit 1', ''.join(outs[2:]))
+        self.sent = True
+        self.keep_on(NOW + datetime.timedelta(minutes=61))      # on now, but the owner has not heard yet
+        self.assertEqual(len(self.alerts), 4)
+        self.assertIn('fork-tests.yml: keep-on turned it back on. It was disabled_manually', self.alerts[2])
+        self.assertIn('nightly.yml: keep-on turned it back on. It was disabled_manually', self.alerts[3])
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'      # told once: routine from now on
+        self.keep_on(NOW + datetime.timedelta(minutes=62))
+        self.assertEqual((len(self.enables()), len(self.alerts)), (3, 4))
+
+    def test_a_hanging_alert_command_never_holds_up_the_enables(self):
+        # systemd stops a pass whose alert command hangs: every enable is done and on disk before the first send
+        self.started(**{'fork-tests': 'disabled_manually', 'nightly': 'disabled_manually', 'gone': 'active'})
+        self.cfg.keep_on.append(kick.KeepOnEntry('example-owner/other', ['x.yml']))
+        self.api.workflow_rows['example-owner/other'] = rows(**{'x': 'disabled_manually'})
+
+        def hang(text):
+            self.alerts.append(text)
+            raise KeyboardInterrupt('the alert command hangs; systemd stops the pass')
+        self.send = hang
+        with self.assertRaises(KeyboardInterrupt):
+            self.keep_on()
+        self.assertEqual(sorted(self.enables()), [1, 1, 2])
+        with open(os.path.join(self.folder, 'keep-on.json')) as f:
+            targets = json.load(f)['targets']
+        self.assertEqual([targets[f'{REPO} {n}.yml']['reenabled'] for n in ('fork-tests', 'nightly')], [1, 1])
+        self.assertEqual(self.status()[f'{REPO} nightly.yml']['result'], 're-enabled')
+        self.assertEqual(len(self.alerts), 1)
+        del self.send                                           # the channel works again
+        self.keep_on(NOW + datetime.timedelta(seconds=15))      # the one that hung waits an hour; the next is sent
+        self.assertEqual((sorted(self.enables()), len(self.alerts)), ([1, 1, 2], 2))
+        self.assertNotEqual(self.alerts[0], self.alerts[1])
+
+    def test_a_pass_that_stops_after_the_enable_still_tells_next_pass(self):
+        self.started(**{'fork-tests': 'disabled_manually'})
+        enable = self.api.enable
+
+        def enable_then_stop(repo, workflow_id):
+            enable(repo, workflow_id)
+            raise KeyboardInterrupt('stopped after the enable, before the state was written')
+        self.api.enable = enable_then_stop
+        with self.assertRaises(KeyboardInterrupt):
+            self.keep_on()
+        self.api.enable = enable
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
+        self.assertEqual(len(self.enables()), 1)                # on already: not called again
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('fork-tests.yml: keep-on turned it back on', self.alerts[0])
+
+    def test_a_named_entrys_counter_counts_as_told(self):
+        # a repository moved from named entries to `every`: its named workflows were meant to be on, no message
+        self.started(**{'fork-tests': 'disabled_manually'})
+        with open(os.path.join(self.folder, 'keep-on.json')) as f:
+            state = json.load(f)
+        state['targets'][f'{REPO} fork-tests.yml'] = {'reenabled': 4, 'lastState': 'disabled_manually'}
+        kick.write_json(os.path.join(self.folder, 'keep-on.json'), state)
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual((self.enables(), self.alerts), ([1], []))
+
+    def test_moving_from_named_entries_to_every_turns_the_named_ones_on_at_the_first_pass(self):
+        # no `every` pass yet; fork-tests was kept on by a named entry (its counter) and is off right now
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'nightly': 'disabled_manually'})}
+        kick.write_json(os.path.join(self.folder, 'keep-on.json'), {'version': 1, 'targets': {
+            f'{REPO} fork-tests.yml': {'reenabled': 4, 'lastState': 'disabled_manually'}}})
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (0, [1]), out)
+        self.assertEqual(self.status()[f'{REPO} fork-tests.yml']['result'], 're-enabled')
+        self.assertEqual(self.status()[f'{REPO} nightly.yml']['result'], 'held')
+        self.assertEqual(len(self.alerts), 1)                   # the held list only, which names nightly alone
+        self.assertIn('found 1 workflows off at its first "every" pass and turned none on: nightly.yml', self.alerts[0])
+
+    def test_broken_state_is_a_first_pass_again_which_only_reports(self):
+        self.started(a='active', b='active')
+        with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
+            f.write('{not json')
+        self.api.workflow_rows = {REPO: rows(a='disabled_manually', b='disabled_manually')}
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (0, []), out)
+        self.assertIn('starting from empty state', out)
+        self.assertEqual(self.status()[f'{REPO} a.yml']['result'], 'held')
+
+    def test_off_names_match_without_case_and_a_stale_one_is_a_warning(self):
+        self.cfg.keep_on[0].off = {'ci.yml': 'upstream CI', 'gone.yml': 'renamed long ago'}
+        self.started(CI='disabled_manually', **{'fork-tests': 'active'})
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (0, []), out)  # CI.yml is meant to be off
+        self.assertEqual(self.status()[f'{REPO} ci.yml']['result'], 'off')
+        warnings = self.warnings()
+        self.assertIn(f'{REPO}: "off" names ci.yml; the repository has CI.yml (matched without case', warnings[0])
+        self.assertIn(f'{REPO}: "off" names gone.yml, which is not in the repository', warnings[1])
+        with open(os.path.join(self.folder, 'keep-on-status.json')) as f:
+            self.assertIs(json.load(f)['ok'], True)
+        path, token = os.path.join(self.tmp, 'config.json'), os.path.join(self.tmp, 'token')
+        with open(token, 'w') as f:
+            f.write('t0ken\n')
+        os.chmod(token, 0o600)
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'auth': {'tokenFile': token},
+                       'keepOn': [{'repo': REPO, 'every': True, 'off': self.cfg.keep_on[0].off}]}, f)
+        out = io.StringIO()
+        self.assertEqual(kick.main(['check', '--config', path, '--state-dir', self.folder], out=out,
+                                   err=io.StringIO()), 0)
+        self.assertIn(f'warning (keep-on pass at {github.iso(NOW)}): {REPO}: "off" names gone.yml', out.getvalue())
+
+    def test_a_full_page_is_an_error_since_it_cannot_tell_it_saw_every_workflow(self):
+        self.api.workflow_rows = {REPO: [{'id': n, 'path': f'.github/workflows/w{n}.yml', 'state': 'disabled_manually'}
+                                         for n in range(1, github.LIST_LIMIT + 1)]}
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (1, []))
+        self.assertIn('a full page', self.alerts[0])
+        self.assertIn(f'{REPO} (every workflow)', self.alerts[0])
+
+    def test_a_list_error_names_the_whole_entry_and_alerts_once_an_hour(self):
+        self.started(a='active')
+        self.api.fail['workflows'] = github.ApiError('HTTP 502', status=502)
+        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual(self.status()[f'{REPO} *']['result'], 'error')
+        self.assertIn(f'{REPO} (every workflow): keep-on cannot keep it on: cannot list', self.alerts[0])
+        del self.api.fail['workflows']                          # it works between two errors: still one alert
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=10))[0], 0)
+        self.api.fail['workflows'] = github.ApiError('HTTP 502', status=502)
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=30))[0], 1)
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_the_config_needs_the_off_list_and_a_reason_for_each(self):
+        path, token = os.path.join(self.tmp, 'config.json'), os.path.join(self.tmp, 'token')
+        with open(token, 'w') as f:
+            f.write('t0ken\n')
+        os.chmod(token, 0o600)
+
+        def load(entry):
+            with open(path, 'w') as f:
+                json.dump({'version': 1, 'auth': {'tokenFile': token}, 'keepOn': [entry]}, f)
+            return kick.load_config(path)
+        got = load({'repo': REPO, 'every': True, 'off': {'ci.yml': 'upstream CI'}}).keep_on[0]
+        self.assertEqual((got.every, got.off, got.workflows, got.per_pass), (True, {'ci.yml': 'upstream CI'}, [], 3))
+        self.assertEqual(load({'repo': REPO, 'every': True, 'off': {}, 'maxPerPass': 8}).keep_on[0].per_pass, 8)
+        self.assertFalse(load({'repo': REPO, 'workflows': ['a.yml']}).keep_on[0].every)
+        for bad, why in (({'repo': REPO, 'every': True}, '.off must be an object'),
+                         ({'repo': REPO, 'every': True, 'off': {'ci.yml': ' '}}, 'the reason it is meant to be off'),
+                         ({'repo': REPO, 'every': True, 'off': {'ci.yml': 3}}, 'the reason it is meant to be off'),
+                         ({'repo': REPO, 'every': True, 'off': {'../x.yml': 'r'}}, 'is not a workflow file name'),
+                         ({'repo': REPO, 'every': True, 'off': {}, 'workflows': ['a.yml']}, 'not both'),
+                         ({'repo': REPO, 'workflows': ['a.yml'], 'off': {'b.yml': 'r'}}, 'goes with "every"'),
+                         ({'repo': REPO, 'workflows': ['a.yml'], 'maxPerPass': 2}, 'maxPerPass goes with "every"'),
+                         ({'repo': REPO, 'every': True, 'off': {}, 'maxPerPass': 0}, 'maxPerPass must be'),
+                         ({'repo': REPO, 'every': True, 'off': {}, 'maxPerPass': True}, 'maxPerPass must be'),
+                         ({'repo': REPO, 'every': 'yes', 'off': {}}, 'every must be true or false')):
+            with self.assertRaises(kick.ConfigError, msg=bad) as e:
+                load(bad)
+            self.assertIn(why, str(e.exception))
+        load({'repo': REPO, 'every': True, 'off': {'ci.yml': 'upstream CI'}})
+        out = io.StringIO()
+        self.assertEqual(kick.main(['check', '--config', path, '--state-dir', self.folder], out=out,
+                                   err=io.StringIO()), 0)
+        self.assertIn(f'{REPO}: keep-on turns back on every workflow (1 meant to be off: ci.yml; at most 3 a pass)',
+                      out.getvalue())
+        # the owner's accept from the command line, and refusals: no first pass yet, --accept without keep-on
+        self.api.workflow_rows = {REPO: rows(a='disabled_manually')}
+        args = ['--config', path, '--state-dir', self.folder]
+        self.assertEqual(kick.main(['keep-on', '--accept', REPO] + args, out=io.StringIO(), err=io.StringIO()), 1)
+        self.assertEqual(kick.main(['keep-on'] + args, api_factory=lambda c: self.api, out=io.StringIO(),
+                                   err=io.StringIO()), 0)
+        out = io.StringIO()
+        self.assertEqual(kick.main(['keep-on', '--accept', REPO] + args, out=out, err=out), 0, out.getvalue())
+        self.assertIn('held until now: a.yml', out.getvalue())
+        self.assertEqual(kick.main(['tick', '--accept', REPO] + args, out=io.StringIO(), err=io.StringIO()), 2)
+
+
 class Clients(unittest.TestCase):
     """The REST calls of TokenApi, read off a fake opener (no socket), and gh-as's arguments."""
 
@@ -306,7 +654,7 @@ class RedCheck(unittest.TestCase):
                                       'KeepOn.test_inactivity_is_turned_back_on_too_but_no_other_state'),
             'on means no call': ('keepon', "if r['state'] == 'active':", 'if False:',
                                  'KeepOn.test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on'),
-            'alert an hour': ('keepon', 'if not (isinstance(last, str) and', 'if True or (isinstance(last, str) and',
+            'alert an hour': ('keepon', 'if isinstance(last, str) and iso(now - ALERT_EVERY) < last', 'if False and last',
                               'KeepOn.test_a_missing_target_is_an_error_with_one_alert_an_hour'),
             'the lock': ('keepon', 'fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)', 'None',
                          'KeepOn.test_two_passes_at_once_the_second_does_nothing'),
@@ -320,6 +668,47 @@ class RedCheck(unittest.TestCase):
             'a pause is never shortened': ('kick', '    if current is not None and current > until:\n        return\n',
                                            '',
                                            'KeepOn.test_a_low_budget_never_shortens_a_rate_limit_pause'),
+            'every: the off list': ('keepon', 'if name.lower() not in off and', 'if',
+                                    'Every.test_every_workflow_is_kept_on_but_the_ones_meant_to_be_off'),
+            'every: a deleted file': ('keepon', "and by_file[name]['state'] != GONE]", ']',
+                                      'Every.test_every_workflow_is_kept_on_but_the_ones_meant_to_be_off'),
+            'every: first re-enable only': ('keepon', "    if 'told' in t or 'pending' in t:\n"
+                                            "        return t.get('told') is True\n", '    return False\n',
+                                            'Every.test_the_owner_hears_of_the_first_re_enable_of_each_workflow_only'),
+            'every: a full page': ('keepon', 'if len(rows) >= LIST_LIMIT:', 'if False:',
+                                   'Every.test_a_full_page_is_an_error_since_it_cannot_tell_it_saw_every_workflow'),
+            'every: the first pass only reports': ('keepon', '                held = [name for name in would if not',
+                                                   '                held = [name for name in [] if not',
+                                                   'Every.test_the_first_pass_only_reports_what_it_would_turn_on'),
+            'every: accept clears the held list': ('keepon', 't.update(held=[], heldTold=True',
+                                                   't.update(heldTold=True',
+                                                   'Every.test_a_held_workflow_goes_by_off_or_by_the_owners_accept'),
+            'every: a named one is not held': ('keepon', "if not told(state['targets'].get(f'{prefix}{name}', {}))]",
+                                               ']', 'Every.test_moving_from_named_entries_to_every_turns_the_named_'
+                                               'ones_on_at_the_first_pass'),
+            'every: one failed send a pass': ('keepon', 'break                                   # one failed send',
+                                              'pass  #', 'Every.test_a_failed_send_is_tried_again_once_an_hour'),
+            'every: a hung send waits its hour': ('keepon', 'write_json(path, state)                     # a send that',
+                                                  'pass  #', 'Every.test_a_hanging_alert_command_never_holds_up_the_enables'),
+            'every: the held list told when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
+                                                     'Every.test_a_failed_held_list_message_is_tried_again_once_an_hour'),
+            'every: maxPerPass': ('keepon', 'if len(turn) > entry.per_pass:', 'if False:',
+                                  'Every.test_more_than_max_per_pass_turns_none_on_and_alerts_once'),
+            'every: told only when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
+                                           'Every.test_a_failed_send_is_tried_again_once_an_hour'),
+            'every: pending before the enable': ('keepon', "t.update(pending={'was': r['state'], 'at': iso(now)}, "
+                                                 "told=False)\n                write_json(path, state)", 'pass',
+                                                 'Every.test_a_pass_that_stops_after_the_enable_still_tells_next_pass'),
+            'every: off without case': ('keepon', 'name.lower() not in off and by_file', 'name not in off and by_file',
+                                        'Every.test_off_names_match_without_case_and_a_stale_one_is_a_warning'),
+            'every: a stale off name warns': ('keepon', 'warnings.append(f\'{entry.repo}: "off" names {name}, which',
+                                              'str(f\'{entry.repo}: "off" names {name}, which',
+                                              'Every.test_off_names_match_without_case_and_a_stale_one_is_a_warning'),
+            'every: the whole key is kept': ('keepon', 'kept = {key for key, _, _ in targets} | {whole[0]}',
+                                             'kept = {key for key, _, _ in targets}',
+                                             'Every.test_a_list_error_names_the_whole_entry_and_alerts_once_an_hour'),
+            'every: reasons': ('kick', 'if not isinstance(why, str) or not why.strip() or', 'if',
+                               'Every.test_the_config_needs_the_off_list_and_a_reason_for_each'),
             'status code kept': ('github', 'retry_after, e.code) from None', 'retry_after) from None',
                                  'Clients.test_token_api_keeps_the_status_of_a_refusal'),
         })
