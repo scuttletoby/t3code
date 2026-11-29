@@ -25,6 +25,11 @@ Options (the repository is always the project's own "repo": the report masks and
   maxPages      search pages of 20 pull requests per run (default 8, at most 25); a page takes up to about 10 s, so
                 the check's timeoutSeconds must cover maxPages x 10 s
   minRemaining  the GraphQL budget left this hour below which the check does not search (default 1000)
+  lensNames     "required" (default: as the gate reads its rules, each lens name they list must be there) or
+                "topics": lens names are topics, not duties, and the count (min_lenses, minLenses) is of distinct
+                reviews, a lens and its reviewer (the header's `reviewer:` field, case, punctuation and brackets
+                dropped): two reviewers of one lens are two reviews, one reviewer's second round is one. A tiers
+                option's own "lenses" entries still apply: the project wrote them
 
   "tiers": {
     "rules": [{"paths": ["**/*.md"], "tier": 0}],         first rule whose glob (the gate's dialect) matches a path
@@ -80,7 +85,7 @@ import review_config  # noqa: E402
 import review_glob  # noqa: E402
 import review_judge  # noqa: E402
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2   # 2: each lens report's reviewer too (lensNames "topics"); a version 1 cache is read as empty
 GATE_FILES = ('config.py', 'lens.py', 'review_config.py', 'review_glob.py', 'review_judge.py')
 PAGE = 20
 MAX_FILES = 100
@@ -280,7 +285,9 @@ def read_cache(path, key):
 
 FACT_KEYS = {'mergedAt': str, 'author': str, 'labels': list, 'paths': list, 'pathsComplete': bool,
              'commentsComplete': bool}
-READ_KEYS = {'lenses': list, 'lensesAfter': list, 'override': bool, 'waived': bool, 'approvals': int}
+READ_KEYS = {'lenses': list, 'lensesAfter': list, 'reviews': list, 'reviewsAfter': list, 'override': bool,
+             'waived': bool, 'approvals': int}
+REVIEWER_RE = re.compile(r'\breviewer\s*:\s*(.*?)\s*(?:[·,—]\s*)?(?:\bread[\s-]*at\b|$)', re.I)
 
 
 def good_fact(f):
@@ -290,7 +297,8 @@ def good_fact(f):
     if 'unread' in f:
         return isinstance(f['unread'], str)
     return all(isinstance(f.get(k), t) for k, t in READ_KEYS.items()) and \
-        all(isinstance(x, str) for k in ('labels', 'paths', 'lenses', 'lensesAfter') for x in f[k])
+        all(isinstance(x, str) for k in ('labels', 'paths', 'lenses', 'lensesAfter', 'reviews', 'reviewsAfter')
+            for x in f[k])
 
 
 def good_day(day, upto):
@@ -377,6 +385,27 @@ def waived(post, review, waivers):
         and any(first.startswith(w) for w in waivers)
 
 
+def reviewer_key(first_line):
+    """Who wrote a lens report, from its header's `reviewer:` field: case, blanks, punctuation and anything in
+    brackets dropped (`Opus 5.5 high (fresh)` = `opus 5.5 high`); '' when the header names nobody."""
+    m = REVIEWER_RE.search(lens.norm_line(first_line))
+    who = re.sub(r'\([^)]*\)|\[[^\]]*\]', ' ', m.group(1)) if m else ''
+    return ' '.join(w.strip('.') for w in re.sub(r'[^0-9a-z.]+', ' ', who.lower()).split() if w.strip('.'))[:60]
+
+
+def reviews_of(review, view, keys):
+    """The distinct reviews among the counted lens reports of the lenses `keys`: `<lens key>\\t<reviewer>`. Two
+    reviewers of one lens are two reviews; one reviewer posting a lens twice (a second round) is one."""
+    out = set()
+    for _, _, post in review.lens_posts(view):
+        body = post.get('body') or ''
+        header = lens.lens_header(body) if review.counts(post) else None
+        if header and lens.lens_key(header[0]) in keys:
+            first = next((ln for ln in body.splitlines() if ln.strip()), '')
+            out.add(f'{lens.lens_key(header[0])}\t{reviewer_key(first)}')
+    return sorted(out)
+
+
 def facts(pr, review, override, waivers):
     """What the cache keeps of one merged pull request: no comment text, only what the verdict needs."""
     merged = pr.get('mergedAt') or ''
@@ -403,6 +432,8 @@ def facts(pr, review, override, waivers):
         before, after = view(True), view(False)
         out['lenses'] = sorted(k for k in review.lens_scan(before)[0] if not k.startswith(lens.NO_HEADER))
         out['lensesAfter'] = sorted(k for k in review.lens_scan(after)[0] if not k.startswith(lens.NO_HEADER))
+        out['reviews'] = reviews_of(review, before, set(out['lenses']))
+        out['reviewsAfter'] = reviews_of(review, after, set(out['lensesAfter']))
         posts = [p for _, _, p in review.lens_posts(before)]
         out['override'] = override and any(review.override_sha(p) for p in posts)
         out['waived'] = any(waived(p, review, waivers) for p in comments + reviews)
@@ -467,9 +498,9 @@ def some(names):
         else 'none'
 
 
-def verdict_tiers(f, lenses, tiers, registry):
+def verdict_tiers(f, lenses, tiers, registry, reviews=None):
     """None when lenses (names) and its approvals are enough review, else (what it needed, what was missing, top:
-    the highest level)."""
+    the highest level). `reviews` (lensNames "topics"): the count is of these distinct reviews, not of lens names."""
     paths = f['paths']
     tier = max([path_tier(tiers, registry, p) for p in paths] or [tiers['unmatched']])
     if not f['pathsComplete']:
@@ -478,10 +509,10 @@ def verdict_tiers(f, lenses, tiers, registry):
     if not need:
         return None
     min_lenses, named = need
-    have = len(lenses) + (f['approvals'] if tiers['approvals'] else 0)
+    have = len(lenses if reviews is None else reviews) + (f['approvals'] if tiers['approvals'] else 0)
     missing = []
     if have < min_lenses:
-        missing.append(f'{min_lenses} lens(es), found {have}')
+        missing.append(f'{min_lenses} {"lens(es)" if reviews is None else "review(s)"}, found {have}')
     for name, rx, count in named:
         n = sum(1 for k in lenses if rx.search(k))
         if n < count:
@@ -489,7 +520,10 @@ def verdict_tiers(f, lenses, tiers, registry):
     return (f'tier {tier}', missing, tier == tiers['top']) if missing else None
 
 
-def verdict_rules(f, lenses, rules, config_path):
+def verdict_rules(f, lenses, rules, config_path, reviews=None):
+    """Like verdict_tiers, by the gate's review rules: the lens names its rules require and min_lenses of them. With
+    `reviews` (lensNames "topics": a lens name is a topic, not a duty) no name is required, and min_lenses counts
+    the distinct reviews (a lens and its reviewer)."""
     try:
         j = review_judge.judge(rules, [('M', (p,)) for p in f['paths']], config_path)
     except review_judge.JudgeError as e:
@@ -498,10 +532,11 @@ def verdict_rules(f, lenses, rules, config_path):
     if not f['pathsComplete']:   # the paths past the first page may ask for more: the heaviest count
         weight, need = 'critical', max(need, rules.min_lenses.critical)
     have = set(lenses)
-    missing = [name for name in j.lenses if lens.lens_key(name) not in have]
+    missing = [name for name in j.lenses if lens.lens_key(name) not in have] if reviews is None else []
     out = [f'lens {some(missing)}'] if missing else []
-    if len(have) < need:
-        out.append(f'{need} lens(es), found {len(have)}')
+    count = len(have) if reviews is None else len(set(reviews))
+    if count < need:
+        out.append(f'{need} {"lens(es)" if reviews is None else "review(s)"}, found {count}')
     return (weight, out, weight == 'critical') if out else None
 
 
@@ -511,7 +546,7 @@ def main():
     if 'repo' in opt:   # the report masks and links `#N` against the project's repo: another one would leak
         fail('there is no "repo" option: the check reads the project\'s own repository (its "repo")')
     _known(opt, ('branch', 'days', 'base', 'queueConfig', 'tiers', 'exemptLabels', 'exemptAuthors',
-                 'waivers', 'maxPages', 'minRemaining'), 'options')
+                 'waivers', 'maxPages', 'minRemaining', 'lensNames'), 'options')
     repo = ctx['project']['repo']
     if not repo:
         emit('review-tiers.no-repo', 'info', 'no repository to read: the project has no "repo"')
@@ -525,6 +560,10 @@ def main():
     exempt_labels = set(_strings(opt.get('exemptLabels', []), 'exemptLabels'))
     exempt_authors = {a.lower() for a in _strings(opt.get('exemptAuthors', []), 'exemptAuthors')}
     waivers = tuple(w.strip().lower() for w in _strings(opt.get('waivers', []), 'waivers'))
+    topics = opt.get('lensNames', 'required')
+    if topics not in ('required', 'topics'):
+        fail('lensNames must be "required" or "topics"')
+    topics = topics == 'topics'
     if not all(waivers):
         fail('waivers must not be blank')
     ref = base_ref(root, opt.get('base'))
@@ -632,13 +671,16 @@ def main():
         if f.get('override') or f.get('waived'):
             continue
 
-        def verdict(names):
-            return verdict_tiers(f, names, tiers, registry) if tiers else verdict_rules(f, names, cfg.review, qpath)
-        got = verdict(f['lenses'])
+        def verdict(names, reviews):
+            reviews = reviews if topics else None
+            return verdict_tiers(f, names, tiers, registry, reviews) if tiers \
+                else verdict_rules(f, names, cfg.review, qpath, reviews)
+        got = verdict(f['lenses'], f['reviews'])
         if not got:
             continue
         level, missing, top = got
-        if f['lensesAfter'] and not verdict(sorted(set(f['lenses']) | set(f['lensesAfter']))):
+        if f['lensesAfter'] and not verdict(sorted(set(f['lenses']) | set(f['lensesAfter'])),
+                                            sorted(set(f['reviews']) | set(f['reviewsAfter']))):
             emit('review-tiers.late', 'info', f'reviewed only after the merge: {level} asked for {"; ".join(missing)} '
                  f'before it (lenses after the merge: {some(f["lensesAfter"])})', f'#{number}',
                  'nothing to do for it: the review is done')

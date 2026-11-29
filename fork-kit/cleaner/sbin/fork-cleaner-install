@@ -42,7 +42,7 @@ class CleanerInstaller(kit_install.Installer):
     LINKS = {'/usr/local/bin/fork-cleaner': 'bin/fork-cleaner',
              '/usr/local/sbin/fork-cleaner-install': 'sbin/fork-cleaner-install'}
     SOURCE_FILES = ('bin/fork-cleaner', 'sbin/fork-cleaner-install', 'README.md', 'common/machine_file.py',
-                    'common/kit_install.py', 'systemd/fork-cleaner.service', 'systemd/fork-cleaner.timer')
+                    'common/kit_install.py', 'common/branch_work.py', 'systemd/fork-cleaner.service', 'systemd/fork-cleaner.timer')
     EXECUTABLE = frozenset({'bin/fork-cleaner', 'sbin/fork-cleaner-install'})
     PACKAGE = 'cleaner'
     MODULES = ('__init__', 'compare', 'compress', 'config', 'daily', 'dedupe', 'engine', 'facts', 'guard', 'report',

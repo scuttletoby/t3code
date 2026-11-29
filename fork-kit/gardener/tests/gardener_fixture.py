@@ -4,7 +4,8 @@ RedCheck. No root, no systemd, no network.
 The kit reads the machine file at the fixed path; a test points config.MACHINE_PATH at a file in a temporary folder
 owned by the user who runs it (config.OWNER_UID). RedCheck copies lib/ to a temporary folder, breaks one text in
 one module, and runs one named test against that copy (GARDENER_TEST_LIB names it). The test must then fail.
-A module named "checks/NAME" is a general check: it is broken in a copy of checks/ (GARDENER_TEST_CHECKS)."""
+A module named "checks/NAME" is a general check: it is broken in a copy of checks/ (GARDENER_TEST_CHECKS); one named
+"common/NAME.py" is a shared kit file the checks import, broken in the copy's common/."""
 import json, os, shutil, subprocess, sys, tempfile, textwrap, unittest
 from unittest import mock
 
@@ -64,10 +65,17 @@ class FakeGitHub:
         return [dict(i) for i in self.issues.values() if i['state'] == 'open' and i['repo'] == repo
                 and text in (i[field] or '')]
 
-    def create(self, repo, title, body):
+    def create(self, repo, title, body, labels=()):
         self._maybe_fail('create')
         n = self.add(body, title=title, repo=repo)
+        self.issues[n]['labels'] = [{'name': x} for x in labels]
         return dict(self.issues[n])
+
+    def add_labels(self, repo, number, labels):
+        self._maybe_fail('labels')
+        have = self.issues[number].setdefault('labels', [])
+        have += [{'name': x} for x in labels if x.lower() not in {h['name'].lower() for h in have}]
+        return have
 
     def edit(self, repo, number, body):
         self._maybe_fail('edit')
@@ -75,7 +83,7 @@ class FakeGitHub:
         return dict(self.issues[number])
 
     def writes(self):
-        return [c for c in self.calls if c in ('create', 'edit')]
+        return [c for c in self.calls if c in ('create', 'edit', 'labels')]
 
 
 class Temp(unittest.TestCase):
@@ -132,6 +140,7 @@ class Temp(unittest.TestCase):
             return json.load(f)
 
 
+COMMON_FILES = ('machine_file.py', 'branch_work.py')       # the shared files the checks and config import
 GATE_FILES = ('config.py', 'lens.py', 'review_config.py', 'review_glob.py', 'review_judge.py', 'review.vectors.json')
 
 
@@ -143,17 +152,18 @@ def red_check(case, test_file, mutations):
             try:
                 lib = os.path.join(tmp, 'lib')
                 shutil.copytree(os.path.join(KIT, 'lib'), lib, ignore=shutil.ignore_patterns('__pycache__'))
-                os.makedirs(os.path.join(tmp, 'common'))      # where config finds machine_file in an installed copy
-                shutil.copy(os.path.join(os.path.dirname(KIT), 'common', 'machine_file.py'),
-                            os.path.join(tmp, 'common'))
+                os.makedirs(os.path.join(tmp, 'common'))      # where config and the checks find it in an installed copy
+                for name in COMMON_FILES:
+                    shutil.copy(os.path.join(os.path.dirname(KIT), 'common', name), os.path.join(tmp, 'common'))
                 env = {LIB_ENV: lib}
-                if module.startswith('checks/'):
+                if module.startswith(('checks/', 'common/')):
                     shutil.copytree(os.path.join(KIT, 'checks'), os.path.join(tmp, 'checks'), symlinks=True)
                     gate = os.path.join(os.path.dirname(os.path.dirname(KIT)), 'fork-ci', 'actions', 'pr-queue')
                     os.makedirs(os.path.join(tmp, 'gate'))     # where review-tiers finds it in an installed copy
                     for name in GATE_FILES:
                         shutil.copy(os.path.join(gate, name), os.path.join(tmp, 'gate'))
-                    path = env[CHECKS_ENV] = os.path.join(tmp, module)
+                    env[CHECKS_ENV] = os.path.join(tmp, 'checks')     # the folder (it once named the file: no test ran)
+                    path = os.path.join(tmp, module)
                 else:
                     path = os.path.join(lib, 'gardener', f'{module}.py')
                 with open(path, encoding='utf-8') as f:

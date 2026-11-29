@@ -248,6 +248,7 @@ clone **of that GitHub repository** (by the `origin` URL in the folder's own git
 | `no commit`                    | its branch has no commit: deleted under the worktree, or never had one                                                                      |
 | `open PR`                      | an open pull request has its branch                                                                                                         |
 | `base branch`                  | it is GitHub's default branch (`git ls-remote --symref`), or a pull request merges into its branch                                          |
+| `no commits of its own`        | its branch was only made, or rebased onto the base (fork-kit/common/branch_work.py, shared with the gardener)                               |
 | `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                               |
 | `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                   |
 | `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                       |
