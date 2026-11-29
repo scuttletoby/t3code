@@ -273,28 +273,37 @@ conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 3
 - **When:** a timer every 5 minutes. A run fetches main and the `fork-follow/pre-*` tags (one per catch-up, on the
   old series' tip) into a bare clone; only a tag it has not seen makes it read the PR list (one `gh pr list`).
 - **Which PRs:** open, on main, not draft, known to be from this repository (`isCrossRepository: false`), a head
-  branch that is not main, without a `skipLabels` label, and CONFLICTING on GitHub. One try per PR head. A PR
+  branch that is not main, without a `skipLabels` label, and CONFLICTING on GitHub. One try per PR head and main. A PR
   still UNKNOWN, or one tried again later (below), keeps the catch-up pending (next run) for `pendingHours`.
 - **Other writers first:** a PR with other writer work is left alone and tried again next run: a queue item that
   is not a lens and names the PR (a `pr` field, an id like `w-fix-<n>`, `#<n>` in its title, or `#<n>`, `PR <n>`
   or `pull/<n>` in its brief), or such a `started/` record whose task T3 still lists as live (asked with the
   filler's `server` settings; when T3 cannot be asked, every such record counts as live). Its own items carry
-  `"pr": <n>`. When the head moved, its own older `rebase-<n>-<head7>` still in the queue is moved to
-  `cancelledDir` (default `<queueDir>/../cancelled`) under the filler's lock, so one PR never has two.
+  `"pr": <n>`. When the head or main moved, its own older `rebase-<n>-*` still in the queue is moved to
+  `cancelledDir` (default `<queueDir>/../cancelled`), so one PR never has two. The last check, that move and the
+  push or queue item all run under the filler's `filler.lock`, so the filler starts nothing for the PR in
+  between (filler running: next run). **Not seen:** a writer that is not in the queue or `started/` (a delegate
+  an orchestrator started directly, a person working on the branch); the push lease (below) still refuses to
+  overwrite a branch that moved.
 - **The replay:** base = the PR's merge base with main or with an old series tip, whichever leaves it the fewest
   own commits; `git merge-tree --merge-base=<base> main <head>`, with attributes from main (so
-  a `merge=union` in main's `.github/.gitattributes` applies). Clean: commit with parents `<head>`, main; push; a "## Rebase"
-  comment. Not clean: `<queueDir>/rebase-<pr>-<head7>.json` (kind `writer`) and its brief in `<queueDir>/briefs/`,
-  naming the files that still conflict and the commands that give the writer the same replay with markers.
-- **Never old-series content:** a clean replay is not pushed (a writer item instead, its reason in the brief and
-  the state) when no tag covers the PR's fork point (its base from main is an old upstream point under a tag's
+  a `merge=union` in main's `.github/.gitattributes` applies). Clean: commit with parents `<head>`, main; push
+  with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a branch moved on or back since it
+  was read is refused, never overwritten; the commit's first parent is `<head>`, so it only fast-forwards); a
+  "## Rebase" comment (given up after 5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
+  (kind `writer`) and its brief in `<queueDir>/briefs/`, naming the files that still conflict and the commands
+  that give the writer the same replay with markers. Our queued item whose PR is closed, merged or MERGEABLE is
+  moved to `cancelledDir` and its record dropped (while one waits, each run reads the PR list).
+- **Never old-series content:** the replay is not used, clean or not (not pushed; a writer item gets the reason
+  and no replay commands in its brief, and the state keeps the reason) when no tag covers the PR's fork point (its base from main is an old upstream point under a tag's
   series, or there is no tag at all; its base from a tag is on main too), or when one of its own commits (on its
   head, not on main or any tag) is in a tag's old series by patch-id or by author, date and subject (fork #43: a
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
-  Exit 0: handled (pushed, queued, or already done for this head); 3: skipped (not open, left alone, not
-  CONFLICTING, a writer on it, to try again, or another run holds the lock); 1: refused or stopped.
+  Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
+  CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
+  this main); 1: refused or stopped.
   `--dry-run` logs what it would do and changes nothing.
 - **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
 
@@ -314,7 +323,7 @@ conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 3
 
 `clone` defaults to `<stateDir>/catch-up.git`, `log` to the filler's log; `briefHeader` (optional) is put above
 each writer brief (the machine's writer rules). The state question is answered in the script's docstring: once
-per head, the state written after each PR, a run killed after its push finds its own merge and posts the comment
+per head and main (a later catch-up looks at the same head again), the state written after each PR, a run killed after its push finds its own merge and posts the comment
 while GitHub still calls it CONFLICTING (the comment's marker stops a second one),
 a queue item already in the queue or `started/` is not written again, an old tag on a first run is only noted, a
 broken state file is refused and kept. Pushing needs the user's git credentials for the repository (as a

@@ -15,38 +15,53 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
  2. with a pending catch-up, reads the open PRs on main once (one `gh pr list`). Drafts, PRs that are not
     known to be from this repository (`isCrossRepository` not false), a head branch that is the base branch and
     PRs with a `skipLabels` label are left alone; so is every PR GitHub does not call CONFLICTING. Each
-    CONFLICTING PR, once per head:
+    CONFLICTING PR, once per head and main (a later catch-up rewrites main, so it looks at the same head again):
     - a PR some other writer works on is left alone (logged, tried again next run): a queue item that is not a
       lens and names the PR (its `pr` field, an id like `w-fix-<n>`/`w-rebase-<n>-x`, `#<n>` in its title, or
       `#<n>`/`PR <n>`/`pull/<n>` in its brief), or a started record like that whose task T3 still calls live
-      (when T3 cannot be asked, every such started record counts as live). Our own `rebase-<n>-<older head>`
-      still in the queue is replaced: moved to `<cancelledDir>` (under the slot filler's lock), never a second;
+      (when T3 cannot be asked, every such started record counts as live). A writer that is in neither (a
+      delegate an orchestrator started directly, a person) cannot be seen; the push lease below still refuses
+      to overwrite anything it pushed. This check runs first and again under the slot filler's lock
+      (`<stateDir>/filler.lock`, held across the check, moving our older item aside and the push or the queue
+      item, so the filler starts nothing for the PR in between; the filler running = try next run). Our own
+      older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a second (one being
+      started, with an `inflight/` marker, is left alone: next run);
     - its base for the replay is the candidate that leaves the fewest commits of its own: its merge base with
       main, or with any `<tagPrefix>*` tag (an old series tip). Then `git merge-tree --merge-base=<base> main
       <head>` (attributes from main, so a merge=union in main's .github/.gitattributes applies);
     - clean, and the base is a real fork point: a merge commit with parents <head> and main and that tree (main
-      plus only the PR's changes) is pushed to the PR's branch as a plain fast-forward (a head that moved
-      meanwhile refuses the push; the next run takes the new head), and a "## Rebase" comment says what was
-      done. CI runs again on the push. Never pushed (a writer item instead): no tag covers the PR's fork point
-      (the base from main is an old upstream point under some tag's series, or there is no tag at all; the base
-      from a tag is on main too), or one of the PR's own commits (on its head, not on main or any tag) is in an
+      plus only the PR's changes) is pushed to the PR's branch with `--force-with-lease=refs/heads/<branch>:
+      <head>`: a compare-and-swap, so a branch that moved on or back meanwhile refuses the push (the next run
+      takes its head), and since the commit's first parent is <head> an accepted push is a fast-forward. A
+      "## Rebase" comment says what was done. CI runs again on the push. Its replay is never used (not pushed,
+      and a writer item gets the "do not replay" brief, also when it does not merge cleanly): no tag covers the
+      PR's fork point (the base from main is an old upstream point under some tag's series, or there is no tag
+      at all; the base from a tag is on main too), or one of the PR's own commits (on its head, not on main or any tag) is in an
       old series (`<upstream point>..<tag>`) by patch-id or by author, date and subject: the replay would bring
       old-series content back (fork #43: 27 "own" commits, 26 of them an untagged old series);
-    - not clean: a writer item `rebase-<pr>-<head7>` goes into the slot filler's queue, with a brief naming the
-      conflicting files, the base and the commands that give the writer the same replay with conflict markers;
+    - not clean: a writer item `rebase-<pr>-<head7>-<main7>` goes into the slot filler's queue, with a brief
+      naming the conflicting files, the base and the commands that give the writer the same replay with conflict
+      markers. Our queued item whose PR is closed, merged or MERGEABLE is moved to `<cancelledDir>` (under the
+      lock) and its record dropped; while any of ours waits in the queue, each run reads the PR list for that;
  3. marks the catch-up done when no PR is still to try (GitHub says UNKNOWN, a writer works on it, its head moved
     or its push was refused), or after `pendingHours`.
 `catch-up-rebase --pr N` does step 2 for one PR now, with no catch-up needed (for the conveyor or by hand). It
-exits 0 when the PR was handled (pushed, queued, or already done for this head) and 3 when it was skipped (not
-open, left alone, not CONFLICTING, a writer works on it, tried again later, or another run holds the lock).
+exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
+(not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
+already handled for this head and this main: logged "nothing done").
 `--dry-run` logs what it would do and writes, pushes and posts nothing.
 
 State (`<stateDir>/catch-up.json`; what happens when this runs again, stops half-way, or meets old or empty
 state):
-- Runs again: a PR is handled once per head (`prs.<n>.head`); a queue item whose id is in the queue or in
-  `started/` is not written again, and a head that moved replaces our older item instead of adding one. A
-  catch-up marked done is never looked at again, and a run with nothing pending makes no GitHub call. The
-  patch-ids of a tag's old series are worked out once and kept in `<stateDir>/catch-up-series/<tip>.json`.
+- Runs again: a PR is handled once per head and main (`prs.<n>.head` and `prs.<n>.against`): the same head
+  meets a later catch-up again, also when its record is "has main", our own merge recorded after a kill, or a
+  writer that stopped without pushing (its item id has the main in it, so the new one is not refused as
+  started). Inside one pending catch-up, main moving on between runs also gives a still-CONFLICTING PR another
+  look (bounded by `pendingHours`). A queue item whose id is in the queue or in `started/` is not written again,
+  and a new head or main replaces our older item instead of adding one. A catch-up marked done is never looked
+  at again; a run with nothing pending and none of our items queued makes no GitHub call, and a "## Rebase"
+  comment that keeps failing is given up after COMMENT_TRIES runs. The patch-ids of a tag's old series are
+  worked out once and kept in `<stateDir>/catch-up-series/<tip>.json`.
 - Stops half-way: the state is written (atomically) after each PR. Killed after a push and before the state
   write, the next run records the new head (it already contains main) without a second push, and posts the
   comment, as long as GitHub still calls the PR CONFLICTING; once GitHub has seen the pushed head as mergeable
@@ -58,15 +73,19 @@ state):
   clone that git cannot read is moved aside and cloned again; a series cache file is written atomically.
 - Old or empty state: no file: as in step 1. A file that is not a JSON object is refused (exit 1, logged) and
   kept, and nothing is pushed or queued until a person looks. A tag deleted from origin is dropped from the
-  state. A PR merged, closed or no longer conflicting is skipped; its old record stays (heads never repeat).
+  state. A PR merged, closed or no longer conflicting is skipped; its old record stays (keyed by head and main,
+  it never makes a later catch-up skip it; records without `against` are from before and count as not handled).
   Fork points older than every tag (catch-ups before tags existed) are refused, not replayed (step 2). Queue
   and started items of any age are read; a started record T3 no longer lists as live counts as finished.
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys
+import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
+import sys
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
-SKIPPED = 3   # --pr: the PR was not handled (left alone, not conflicting, busy, retry, lock held)
+SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, lock held, already handled)
+COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
+LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'branch': 'main', 'maxAgeHours': 24, 'pendingHours': 6,
             'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6}
 
@@ -373,7 +392,7 @@ class Tool:
         """(busy, stale): busy = other writer work on PR n (queued, or started and still live); stale = our own
         queued `rebase-<n>-<older head>` items, which the current head replaces."""
         busy, stale = [], []
-        own = re.compile(rf'rebase-{n}-[0-9a-f]{{7}}$')
+        own = re.compile(rf'rebase-{n}-[0-9a-f]{{7}}(-[0-9a-f]{{7}})?$')
         names = sorted(os.listdir(self.queue_dir)) if os.path.isdir(self.queue_dir) else []
         for name in names:
             path = os.path.join(self.queue_dir, name)
@@ -403,39 +422,55 @@ class Tool:
                 busy.append(f'started {iid}' + ('' if live is not None else ' (T3 not asked: counted as running)'))
         return busy, stale
 
-    def cancel_stale(self, n, stale):
-        """Moves our older queued items for PR n to cancelledDir, under the slot filler's lock (so none of them is
-        being started meanwhile). False: the filler is running or one is being started; try next run."""
+    @contextlib.contextmanager
+    def filler_lock(self, what):
+        """Holds the slot filler's own lock (`<stateDir>/filler.lock`, as bin/slot-filler takes it), so the filler
+        starts no queue item meanwhile. Yields False when the filler holds it (try next run). A dry run takes no
+        lock."""
+        if self.dry:
+            yield True
+            return
         fd = os.open(os.path.join(self.state_dir, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                self.log(f'#{n}: the slot filler is running; its older item waits for the next run')
-                return False
-            os.makedirs(self.cu['cancelledDir'], exist_ok=True)
-            for path in stale:
-                iid = os.path.basename(path)[:-5]
-                if os.path.exists(os.path.join(self.state_dir, 'inflight', f'{iid}.json')):
-                    self.log(f'#{n}: {iid} is being started; next run')
-                    return False
-                try:
-                    os.replace(path, os.path.join(self.cu['cancelledDir'], os.path.basename(path)))
-                except FileNotFoundError:
-                    continue
-                self.log(f'#{n}: cancelled {iid} (its head is gone; the new head replaces it)')
-            return True
+                self.log(f'{what}: the slot filler is running; next run')
+                yield False
+                return
+            yield True
         finally:
             os.close(fd)
 
+    def cancel(self, path, why):
+        """Moves one of our queued items to cancelledDir. Call it under filler_lock. False: it is being started
+        (an inflight marker), so it is left alone."""
+        iid = os.path.basename(path)[:-5]
+        if os.path.exists(os.path.join(self.state_dir, 'inflight', f'{iid}.json')):
+            self.log(f'{iid} is being started; left alone, next run')
+            return False
+        if self.dry:
+            self.log(f'would cancel {iid} ({why})')
+            return True
+        os.makedirs(self.cu['cancelledDir'], exist_ok=True)
+        try:
+            os.replace(path, os.path.join(self.cu['cancelledDir'], os.path.basename(path)))
+        except FileNotFoundError:   # cannot happen under the lock; if it does, the caller's writer check ran first
+            return True
+        self.log(f'cancelled {iid} ({why})')
+        return True
+
     def handle(self, pr, st, tags, why):
-        """The record written, None when nothing was due, or 'retry' (busy, head moved, push refused)."""
+        """The record written; 'same' when it was handled already for this head and this main (nothing done now);
+        None in a dry run; 'retry' (busy, head moved, filler running, push refused)."""
         n, head, branch = pr['number'], pr['headRefOid'], pr['headRefName']
+        main = self.main_sha()
         rec = st['prs'].get(str(n))
-        if rec and rec.get('head') == head:
-            return None
-        own_id = f'rebase-{n}-{head[:7]}'
-        busy, stale = self.writers(n, own_id)
+        # Keyed by head AND main: a later catch-up (main rewritten) looks at the same head again.
+        if rec and rec.get('head') == head and rec.get('against') == main:
+            return 'same'
+        own_id = f'rebase-{n}-{head[:7]}-{main[:7]}'
+        busy, _ = self.writers(n, own_id)
         if busy:
             self.log(f'#{n}: a writer works on it ({", ".join(busy[:4])}): left alone, next run')
             return 'retry'
@@ -444,37 +479,46 @@ class Tool:
         if got != head:
             self.log(f'#{n}: head moved ({head[:12]} -> {got[:12]}) since the PR list; next run')
             return 'retry'
-        if stale and not self.dry and not self.cancel_stale(n, stale):
-            return 'retry'
-        main = self.main_sha()
-        if self.git('merge-base', '--is-ancestor', main, head, check=False).returncode == 0:
+        if self.is_ancestor(main, head):
             # Our own merge whose state write was lost (killed after the push): record it and post its comment.
             body = self.git('log', '-1', '--format=%B', head).stdout
             own = re.search(r'own changes \(([0-9a-f]{12})\.\.[0-9a-f]{12}\) replayed onto', body)
             second = self.git('rev-parse', '--verify', '-q', f'{head}^2', check=False).stdout.strip()
             if own and second and 'catch-up-rebase' in body:
-                rec = self.record(st, n, {'head': head, 'result': 'pushed', 'commit': head, 'base': own.group(1),
-                                          'main': second, 'commented': False, 'at': iso(self.now)},
+                rec = self.record(st, n, {'head': head, 'against': main, 'result': 'pushed', 'commit': head,
+                                          'base': own.group(1), 'main': second, 'commented': False,
+                                          'at': iso(self.now)},
                                   f'#{n}: head {head[:12]} is our own merge (a run stopped after its push): recorded')
                 self.comment(st, n)
                 return rec
-            return self.record(st, n, {'head': head, 'result': 'has main', 'at': iso(self.now)},
+            return self.record(st, n, {'head': head, 'against': main, 'result': 'has main', 'at': iso(self.now)},
                                f'#{n}: head {head[:12]} already has main {main[:12]}: nothing to do (GitHub not '
                                f'caught up yet, or a person resolved it)')
         base, base_ref, tree, files = self.replay(head, tags)
-        if tree is not None:
-            refused = self.old_series(head, base, base_ref, tags)
-            if refused is None:
-                # The series check can take minutes the first time: look for a writer again right before pushing.
-                self._live.clear()
-                busy, _ = self.writers(n, own_id)
-                if busy:
-                    self.log(f'#{n}: a writer came meanwhile ({", ".join(busy[:4])}): not pushed, next run')
+        # Before splitting clean from not clean: a writer must not get the replay commands either.
+        refused = self.old_series(head, base, base_ref, tags)
+        if refused:
+            self.log(f'#{n}: its replay is not used: {refused}')
+        # The slow work is done. The last writer check, moving our older item aside and the push or the queue item
+        # all happen under the filler's lock, so the filler starts nothing for this PR in between.
+        with self.filler_lock(f'#{n}') as held:
+            if not held:
+                return 'retry'
+            self._live.clear()
+            busy, stale = self.writers(n, own_id)
+            if busy:
+                self.log(f'#{n}: a writer came meanwhile ({", ".join(busy[:4])}): nothing done, next run')
+                return 'retry'
+            for path in stale:
+                if not self.cancel(path, f'#{n}: its head or main is gone; the new one replaces it'):
                     return 'retry'
-                return self.push(st, n, head, branch, main, base, tree, why)
-            self.log(f'#{n}: replays cleanly but not pushed: {refused}')
-            return self.queue(st, pr, main, base, files, why, refused=refused)
-        return self.queue(st, pr, main, base, files, why)
+            if tree is not None and refused is None:
+                got = self.push(st, n, head, branch, main, base, tree, why)
+            else:
+                return self.queue(st, pr, main, base, files, why, own_id, refused=refused)
+        if isinstance(got, dict):
+            self.comment(st, n)   # a GitHub call: outside the lock
+        return got
 
     def record(self, st, n, rec, msg):
         self.log(msg)
@@ -491,16 +535,18 @@ class Tool:
             self.log(f'#{n}: would push a merge of {self.branch} {main[:12]} (own changes from {base[:12]})')
             return None
         commit = self.git('commit-tree', tree, '-p', head, '-p', main, '-m', msg).stdout.strip()
-        r = self.git('push', '-q', 'origin', f'{commit}:refs/heads/{branch}', check=False)
+        # The lease is a compare-and-swap on the remote ref: origin takes the push only while the branch is still
+        # at <head>. A branch that moved on OR back (an author dropped a commit) since it was read is refused, not
+        # overwritten. commit's first parent is <head>, so an accepted push is always a fast-forward.
+        r = self.git('push', '-q', f'--force-with-lease=refs/heads/{branch}:{head}', 'origin',
+                     f'{commit}:refs/heads/{branch}', check=False)
         if r.returncode != 0:
             self.log(f'#{n}: push refused ({(r.stderr or r.stdout).strip()[:200]}); next run reads its head again')
             return 'retry'
-        rec = self.record(st, n, {'head': head, 'result': 'pushed', 'commit': commit, 'base': base,
-                                  'main': main, 'commented': False, 'at': iso(self.now)},
-                          f'#{n}: pushed {commit[:12]} onto {branch} (main {main[:12]} + own changes from '
-                          f'{base[:12]})')
-        self.comment(st, n)
-        return rec
+        return self.record(st, n, {'head': head, 'against': main, 'result': 'pushed', 'commit': commit,
+                                   'base': base, 'main': main, 'commented': False, 'at': iso(self.now)},
+                           f'#{n}: pushed {commit[:12]} onto {branch} (main {main[:12]} + own changes from '
+                           f'{base[:12]})')
 
     def comment(self, st, n):
         rec = st['prs'].get(str(n)) or {}
@@ -511,7 +557,7 @@ class Tool:
             try:
                 seen = self.gh(['pr', 'view', str(n), '-R', self.repo, '--json', 'comments'])
             except (RuntimeError, ValueError) as e:
-                self.log(f'#{n}: cannot read its comments ({e}); next run tries again')
+                self.comment_failed(st, n, f'cannot read its comments ({e})')
                 return
             if any(marker in str(c.get('body') or '') for c in (seen or {}).get('comments') or []):
                 self.log(f'#{n}: its "## Rebase" comment is already there (a run stopped after posting it)')
@@ -526,14 +572,25 @@ class Tool:
             try:
                 self.gh(['pr', 'comment', str(n), '-R', self.repo, '--body', body], parse=False)
             except RuntimeError as e:
-                self.log(f'#{n}: comment failed ({e}); next run tries again')
+                self.comment_failed(st, n, f'comment failed ({e})')
                 return
         rec['commented'] = True
         self.save(st)
 
-    def queue(self, st, pr, main, base, files, why, refused=None):
-        n, head, branch = pr['number'], pr['headRefOid'], pr['headRefName']
-        item_id = f'rebase-{n}-{head[:7]}'
+    def comment_failed(self, st, n, msg):
+        rec = st['prs'][str(n)]
+        rec['commentTries'] = rec.get('commentTries', 0) + 1
+        if rec['commentTries'] >= COMMENT_TRIES:
+            rec['commented'] = 'gave up'
+            self.log(f'#{n}: {msg}; gave up after {COMMENT_TRIES} tries (the push and its commit message stand)')
+        else:
+            self.log(f'#{n}: {msg}; next run tries again')
+        self.save(st)
+
+    def queue(self, st, pr, main, base, files, why, item_id, refused=None):
+        """Our writer item `rebase-<n>-<head7>-<main7>`: one id per head and main, so a later catch-up gets a new
+        item even when a writer of an earlier one stopped (the filler refuses an id that is in started/)."""
+        n, head = pr['number'], pr['headRefOid']
         item_path = os.path.join(self.queue_dir, f'{item_id}.json')
         started = os.path.join(self.queue_dir, 'started', f'{item_id}.json')
         if self.dry:
@@ -555,7 +612,8 @@ class Tool:
                 if k in w:
                     item[k] = w[k]
             write_json(item_path, item)
-        rec = {'head': head, 'result': 'queued', 'item': item_id, 'base': base, 'files': files, 'at': iso(self.now)}
+        rec = {'head': head, 'against': main, 'result': 'queued', 'item': item_id, 'base': base, 'files': files,
+               'at': iso(self.now)}
         if refused:
             rec['refused'] = refused
         return self.record(st, n, rec, f'#{n}: queued {item_id} (' + (f'not pushed: {refused}' if refused else
@@ -600,8 +658,42 @@ class Tool:
                 f'and post "## Rebase" on the PR saying what conflicted and how you resolved it. Then stop.\n')
 
     # --- runs ----------------------------------------------------------------------------------------
+    def own_queued(self):
+        """{path: PR number} of our items waiting in the queue (not started)."""
+        out = {}
+        for name in sorted(os.listdir(self.queue_dir)) if os.path.isdir(self.queue_dir) else []:
+            m = re.match(r'rebase-([0-9]+)-[0-9a-f]{7}(-[0-9a-f]{7})?\.json$', name)
+            if m:
+                out[os.path.join(self.queue_dir, name)] = int(m.group(1))
+        return out
+
+    def drop_stale_items(self, st, prs, only_pr):
+        """Our queued items whose PR is closed, merged or MERGEABLE now go to cancelledDir (a writer would start on
+        an old head); its record goes too, so a later conflict queues again. UNKNOWN keeps them."""
+        by_n = {p['number']: p for p in prs}
+        drop = []
+        for path, n in sorted(self.own_queued().items()):
+            if only_pr is not None and n != only_pr:
+                continue
+            p = by_n.get(n)
+            if p is None and len(prs) < LIST_LIMIT:
+                drop.append((path, n, 'the PR is closed or merged'))
+            elif p is not None and p.get('mergeable') == 'MERGEABLE':
+                drop.append((path, n, 'the PR no longer conflicts'))
+        if not drop:
+            return
+        with self.filler_lock('dropping old rebase items') as held:
+            if not held:
+                return
+            for path, n, why in drop:
+                if self.cancel(path, f'#{n}: {why}') and not self.dry:
+                    if (st['prs'].get(str(n)) or {}).get('item') == os.path.basename(path)[:-5]:
+                        del st['prs'][str(n)]
+                    self.save(st)
+
     def list_prs(self):
-        rows = self.gh(['pr', 'list', '-R', self.repo, '--state', 'open', '--base', self.branch, '--limit', '300',
+        rows = self.gh(['pr', 'list', '-R', self.repo, '--state', 'open', '--base', self.branch, '--limit',
+                        str(LIST_LIMIT),
                         '--json', 'number,headRefName,headRefOid,mergeable,isDraft,labels,isCrossRepository,url'])
         if not isinstance(rows, list):
             raise RuntimeError('gh pr list: not a list')
@@ -642,13 +734,17 @@ class Tool:
             if rec.get('result') == 'pushed' and rec.get('commented') is False:
                 self.comment(st, int(n))
         pending = sorted(n for n, t in st['tags'].items() if t.get('state') == 'pending')
-        if only_pr is None and not pending:
+        if only_pr is None and not pending and not self.own_queued():
             if changed:
                 self.save(st)
             return 0
         if changed:
             self.save(st)
         prs = self.list_prs()
+        self.drop_stale_items(st, prs, only_pr)
+        if only_pr is None and not pending:
+            self.save(st)
+            return 0
         unknown = []   # still to try: GitHub says UNKNOWN, a writer works on it, its head moved, a push refused
         handled = False
         why = (f'main moved onto a new upstream tag (fork-follow catch-up {", ".join(pending)})' if pending else
@@ -676,6 +772,11 @@ class Tool:
                 got = 'retry'
             if got == 'retry':
                 unknown.append(pr['number'])
+            elif got == 'same':   # handled for this head and main already: done for the catch-up, nothing now
+                if only_pr is not None:
+                    r = st['prs'][str(pr['number'])]
+                    self.log(f'#{only_pr}: nothing done: already handled for head {r["head"][:12]} and '
+                             f'{self.branch} {r["against"][:12]} ({r.get("result")})')
             else:
                 handled = True
         if only_pr is not None and not any(p['number'] == only_pr for p in prs):
