@@ -35,21 +35,35 @@ def badging(name=fa.APPLICATION_ID, code="475710", label=fa.APP_NAME, debuggable
 A = "http://schemas.android.com/apk/res/android:"
 
 
-def xmltree(*metas, boolean=True):
-    """`aapt2 dump xmltree --file AndroidManifest.xml` of an APK: meta-data as (name, value) pairs. aapt2
+def meta_lines(indent, name, value, boolean=True):
+    """One meta-data element as aapt2 prints it, `indent` spaces deep."""
+    printed = value if boolean and value in ("true", "false") else f'"{value}"'
+    pad = " " * indent
+    return [f"{pad}E: meta-data (line=30)",
+            f'{pad}  A: {A}name(0x01010003)="{name}" (Raw: "{name}")',
+            f'{pad}  A: {A}value(0x01010024)={printed}' + ("" if printed == value else f' (Raw: "{value}")')]
+
+
+def xmltree(*metas, boolean=True, activity=(), service=()):
+    """`aapt2 dump xmltree --file AndroidManifest.xml` of an APK: `metas` are the <application> meta-data
+    as (name, value) pairs, `activity` and `service` those of an <activity> or <service> in it. aapt2
     compiles android:value="false" to a boolean (printed bare); a string value is printed quoted."""
     lines = ["N: android=http://schemas.android.com/apk/res/android (line=2)",
              "  E: manifest (line=2)",
              f'    A: {A}versionCode(0x0101021b)=475710',
              f'    A: {A}versionName(0x0101021c)="2.4.0{SUFFIX}" (Raw: "2.4.0{SUFFIX}")',
              '    A: package="com.t3tools.t3code.fork" (Raw: "com.t3tools.t3code.fork")',
-             "      E: application (line=20)",
-             f'        A: {A}name(0x01010003)=".MainApplication" (Raw: ".MainApplication")']
+             "    E: uses-sdk (line=7)",
+             f"      A: {A}minSdkVersion(0x0101020c)=24",
+             "    E: application (line=20)",
+             f'      A: {A}name(0x01010003)=".MainApplication" (Raw: ".MainApplication")']
     for name, value in metas:
-        printed = value if boolean and value in ("true", "false") else f'"{value}"'
-        lines += ["        E: meta-data (line=30)",
-                  f'          A: {A}name(0x01010003)="{name}" (Raw: "{name}")',
-                  f'          A: {A}value(0x01010024)={printed}' + ("" if printed == value else f' (Raw: "{value}")')]
+        lines += meta_lines(6, name, value, boolean)
+    for element, nested in (("activity", activity), ("service", service)):
+        if nested:
+            lines += [f"      E: {element} (line=40)", f'        A: {A}name(0x01010003)=".X" (Raw: ".X")']
+            for name, value in nested:
+                lines += meta_lines(8, name, value, boolean)
     return "\n".join(lines) + "\n"
 
 
@@ -183,6 +197,18 @@ class Prepare(unittest.TestCase):
             with self.subTest(meta=meta), self.assertRaisesRegex(fa.Refused, "ENABLED"):
                 fa.prepare(self.project(meta), "T3 Code Fork")
 
+    def test_a_false_entry_outside_the_application_is_refused(self):
+        # expo-updates reads the <application> meta-data only.
+        off = '<meta-data android:name="expo.modules.updates.ENABLED" android:value="false"/>'
+        root = self.project(f'    <activity android:name=".MainActivity">\n      {off}\n    </activity>')
+        with self.assertRaisesRegex(fa.Refused, "ENABLED is not set"):
+            fa.prepare(root, "T3 Code Fork")
+        manifest = root / "app/src/main/AndroidManifest.xml"
+        manifest.write_text(manifest.read_text().replace(
+            "  <application", f"  {off}\n  <application"))
+        with self.assertRaisesRegex(fa.Refused, "ENABLED is not set"):
+            fa.prepare(root, "T3 Code Fork")
+
     def test_no_updates_entries_is_refused(self):
         # expo-updates is in the app: no entries means its config moved, not that updates are off.
         with self.assertRaisesRegex(fa.Refused, "ENABLED"):
@@ -233,14 +259,29 @@ class VerifyApk(unittest.TestCase):
                  "on as a string": xmltree(("expo.modules.updates.ENABLED", "true"), boolean=False),
                  "not set": xmltree(("expo.modules.updates.EXPO_UPDATE_URL", "https://u.expo.dev/x")),
                  "no updates entries": xmltree(),
-                 "a resource reference": xmltree() + "        E: meta-data (line=31)\n"
-                 f'          A: {A}name(0x01010003)="expo.modules.updates.ENABLED" (Raw: "expo.modules.updates.ENABLED")\n'
-                 f"          A: {A}value(0x01010024)=@0x7f050001\n",
+                 "a resource reference": xmltree() + "      E: meta-data (line=31)\n"
+                 f'        A: {A}name(0x01010003)="expo.modules.updates.ENABLED" (Raw: "expo.modules.updates.ENABLED")\n'
+                 f"        A: {A}value(0x01010024)=@0x7f050001\n",
                  "set twice": xmltree(("expo.modules.updates.ENABLED", "false"), ("expo.modules.updates.ENABLED", "true")),
                  "empty dump": ""}
         for case, tree in trees.items():
             with self.subTest(case=case), self.assertRaisesRegex(fa.Refused, "ENABLED"):
                 self.check(tree=tree)
+
+    def test_only_the_application_entry_counts(self):
+        # expo-updates reads ENABLED from the <application> meta-data only, and a missing entry there
+        # means on: a false entry anywhere else in the manifest turns nothing off.
+        off = ("expo.modules.updates.ENABLED", "false")
+        url = ("expo.modules.updates.EXPO_UPDATE_URL", "https://u.expo.dev/x")
+        for case, tree in {"under an activity": xmltree(url, activity=[off]),
+                           "under a service": xmltree(url, service=[off]),
+                           "as a string under an activity": xmltree(url, activity=[off], boolean=False),
+                           "under the manifest": xmltree(url) + "\n".join(meta_lines(4, *off)) + "\n"}.items():
+            with self.subTest(case=case), self.assertRaisesRegex(fa.Refused, "ENABLED is not set"):
+                self.check(tree=tree)
+        # An on entry elsewhere does not count either way: the application entry still decides.
+        self.assertEqual(self.check(tree=xmltree(url, off, activity=[("expo.modules.updates.ENABLED", "true")]))
+                         ["updates_entries"], 2)
 
     def test_meta_data_outside_updates_is_ignored(self):
         self.check(tree=xmltree(("com.google.android.geo.API_KEY", "x"), ("expo.modules.updates.ENABLED", "false")))
