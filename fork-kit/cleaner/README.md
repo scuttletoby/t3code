@@ -290,7 +290,11 @@ same checks pass for the clone itself; its working files go first and `.git` las
 
 `git worktree remove` leaves the worktree's branch in its clone. With `"mergedBranches": true` on a repository
 (it needs `branches`: only a branch a pattern names is ever looked at), the rule also deletes such a local branch of
-a full clone directly in `root` (a clone elsewhere is not looked at, nor the branches of a clone that goes itself).
+a full clone directly in `root` (nor the branches of a clone that goes itself). A clone elsewhere is looked at only
+when `clones` names it: the clone the worktrees in `root` were made from keeps their branches after they go, and
+`"clones": ["~/projects/app"]` lets the rule delete those too. Such a clone itself is never a candidate; one that
+is not a full clone of the repository (gone, a worktree, another origin) is kept as `not a clone` or `another
+repository`, and its branches are not looked at.
 A branch some worktree has checked out (also one whose folder is gone), rebases or bisects is that worktree's: it
 is not listed, and goes in a later run than its worktree. The others go only when all of this holds:
 
@@ -820,6 +824,7 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `worktrees.repos[].regenerable`          | none                                      | plain names of ignored build folders, on top of `node_modules`, `__pycache__` and `.pytest_cache`    |
 | `worktrees.repos[].branches`             | all                                       | branch patterns (shell style, case as written; `*` crosses `/`): only these branches are taken       |
 | `worktrees.repos[].mergedBranches`       | false                                     | also deletes merged local branches the patterns name (see Merged branches); needs `branches`         |
+| `worktrees.repos[].clones`               | none                                      | more full clones of the repository, outside `root`: only their merged branches go; needs `mergedBranches` |
 | `worktrees.mergedHours`                  | 24                                        | hours after the merge or close (24 or more)                                                          |
 | `worktrees.usedHours`                    | 24                                        | hours since the worktree or clone was last used (24 or more)                                         |
 | `docker.enabled`                         | false                                     | turns the rule on                                                                                    |
