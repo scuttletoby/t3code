@@ -50,6 +50,9 @@ outputs:
   rerun:
     description: With issue, the pull requests whose run was re-run, a JSON array.
     value: ${{ steps.check.outputs.rerun }}
+  failed:
+    description: With issue, the pull requests whose re-run failed (a run older than 30 days, for one), a JSON array.
+    value: ${{ steps.check.outputs.failed }}
 runs:
   using: composite
   steps:

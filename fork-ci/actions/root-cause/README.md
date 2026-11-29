@@ -26,8 +26,13 @@ steps:
 A label added to a linked issue starts no pull request event. So the example also runs on `issues` (`labeled`,
 `unlabeled`) in a second job with `actions: write`: there the action reads the open pull requests, and for each one
 whose body links that issue it re-runs this workflow's newest finished `pull_request` run, so the pull request's own
-check judges the new label. A run still queued or running then is not re-run (it reads the labels when it gets
-there). An issue's title edit (a new "flaky") is judged at the pull request's next event.
+check judges the new label. A run still queued or running then is not re-run: it reads the labels when it gets there,
+so one that read them just before the change finishes with the old answer, and the pull request's next event judges
+it again. A run waiting for a maintainer's approval (a first-time contributor's) is not re-run either. One failed
+re-run does not stop the others: it is a warning and is named in `failed`. GitHub re-runs no run older than 30 days;
+such a pull request is judged again at its next push or edit. At most 20 pull requests are re-run for one label
+change, and a warning says how many more link the issue. An issue's title edit (a new "flaky") is judged at the pull
+request's next event.
 
 | Input    | Default                       | What it is                                                                    |
 | -------- | ----------------------------- | ----------------------------------------------------------------------------- |
@@ -45,6 +50,7 @@ there). An issue's title edit (a new "flaky") is judged at the pull request's ne
 | `missing` | the parts the body lacks, a JSON array (names below)                                         |
 | `issues`  | the numbers that made it a bug fix (the pull request's own for its own label), a JSON array  |
 | `rerun`   | with `issue`: the pull requests whose run was re-run, a JSON array                           |
+| `failed`  | with `issue`: the pull requests whose re-run failed, a JSON array                            |
 
 ## Which pull requests are bug fixes
 
@@ -83,7 +89,8 @@ not count. What is missing is named:
 
 Nothing is stored. Every run reads the pull request, its linked issues, its changed files and the files its Cause
 names as they are now, so a fixed body or a removed label clears the report on the next run, and the example's
-concurrency group cancels an older run. A linked issue's label change re-runs the pull request's check (see Use). A
+concurrency group cancels an older run. A linked issue's label change re-runs the pull request's check (see Use);
+that step is `could-not-read` only when it re-ran nothing and a failure was more than a run older than 30 days. A
 read that fails (other than a linked number with no issue, or a Cause path that is no file) is `could-not-read`, never
 a pass: `require` fails it. Bad arguments and an unforeseen error fail in `require` mode and warn in `report` mode.
 

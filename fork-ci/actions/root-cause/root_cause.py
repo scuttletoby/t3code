@@ -26,9 +26,10 @@ text reaches the log, the summary or an output.
   python3 -I root_cause.py --repo OWNER/NAME (--pr N | --issue N) [--mode report|require|off]
       [--labels bug,type:bug] [--title REGEX]
 Writes status=not-a-fix|ok|lacking|could-not-read, missing=<JSON array of part names> and issues=<JSON array of the
-bug issues' numbers> to $GITHUB_OUTPUT (with --issue: status=rerun|could-not-read and rerun=<JSON array of the pull
-requests whose run was re-run>). report (the default) never fails; require exits 1 when the status is lacking or
-could-not-read (and on bad arguments or an unforeseen error); off checks nothing.
+bug issues' numbers> to $GITHUB_OUTPUT (with --issue: status=rerun|could-not-read, rerun=<JSON array of the pull
+requests whose run was re-run> and failed=<JSON array of those whose re-run failed>; could-not-read when nothing
+was re-run and a failure was not a run older than 30 days). report (the default) never fails; require exits 1 when
+the status is lacking or could-not-read (and on bad arguments or an unforeseen error); off checks nothing.
 """
 import argparse, json, os, re, subprocess, sys
 from urllib.parse import quote, unquote
@@ -42,6 +43,7 @@ MAX_READS = 10   # the files read to count their lines
 MAX_RERUNS = 20   # the pull requests re-run for one issue's label change
 WORKFLOW_REF = re.compile(r'^[^/]+/[^/]+/(?:[^@]*/)?(?P<file>[^/@]+\.ya?ml)@')
 NOT_FOUND = re.compile(r'\(HTTP 404\)')
+TOO_OLD = re.compile(r'over a month ago.*\(HTTP 403\)', re.DOTALL | re.IGNORECASE)   # GitHub re-runs no run older than 30 days
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 
 CAUSE_NAMES = {'cause', 'root cause'}
@@ -308,27 +310,36 @@ def judge(gh, repo, pr, labels, title):
 
 def rerun(gh, repo, issue, workflow_ref):
     """Re-runs this workflow's newest finished pull_request run for each open pull request that links `issue`, so a
-    label added to or removed from a linked issue is judged on that pull request's own check. Returns their numbers."""
+    label added to or removed from a linked issue is judged on that pull request's own check. A failure on one pull
+    request does not stop the others. Returns (re-run numbers, [(number, reason, too old)] that failed, the number of
+    linking pull requests left out by the cap)."""
     m = WORKFLOW_REF.match(workflow_ref or '')
     if not m:
         raise Unclear('GITHUB_WORKFLOW_REF names no workflow file')
     pulls = _api(gh, f'repos/{repo}/pulls?state=open&per_page=100',
                  '.[] | {number, body, sha: .head.sha} | @json', paginate=True) or []
-    done = []
+    done, failed, left = [], [], 0
     for p in pulls:
-        if len(done) >= MAX_RERUNS:
-            break
         if not isinstance(p, dict) or not p.get('sha') or issue not in linked(p.get('body') or '', repo):
             continue
-        runs = _api(gh, f'repos/{repo}/actions/workflows/{m.group("file")}/runs?event=pull_request'
-                        f'&head_sha={p.get("sha")}&per_page=1')
-        newest = ((runs or {}).get('workflow_runs') or [None])[0]
-        if not isinstance(newest, dict) or newest.get('status') != 'completed':
-            continue   # no run yet, or one still to come or running: it reads the labels as they are then
-        if _call(gh, f'repos/{repo}/actions/runs/{newest.get("id")}/rerun', '-X', 'POST') is None:
-            raise Unclear(f'the run of #{p.get("number")} could not be re-run')
+        if len(done) + len(failed) >= MAX_RERUNS:
+            left += 1
+            continue
+        try:
+            runs = _api(gh, f'repos/{repo}/actions/workflows/{m.group("file")}/runs?event=pull_request'
+                            f'&head_sha={p.get("sha")}&per_page=1')
+            newest = ((runs or {}).get('workflow_runs') or [None])[0]
+            if not isinstance(newest, dict) or newest.get('status') != 'completed':
+                continue   # no run yet, or one still to come or running: it reads the labels as they are then
+            if newest.get('conclusion') == 'action_required':
+                continue   # waits for a maintainer's approval (a first-time contributor): not ours to start
+            if _call(gh, f'repos/{repo}/actions/runs/{newest.get("id")}/rerun', '-X', 'POST') is None:
+                raise Unclear('the run was not found')
+        except Unclear as e:
+            failed.append((int(p['number']), str(e), bool(TOO_OLD.search(str(e)))))
+            continue
         done.append(int(p['number']))
-    return done
+    return done, failed, left
 
 
 def escape(text):
@@ -414,18 +425,28 @@ def cli(argv=None, env=None, gh=None, out=print):
 
 
 def cli_rerun(a, env, gh, out, level):
-    status, done, reason = 'could-not-read', [], ''
+    status, done, failed, left, reason = 'could-not-read', [], [], 0, ''
     try:
-        done, status = rerun(gh, a.repo, int(a.issue), env.get('GITHUB_WORKFLOW_REF')), 'rerun'
+        (done, failed, left), status = rerun(gh, a.repo, int(a.issue), env.get('GITHUB_WORKFLOW_REF')), 'rerun'
     except Unclear as e:
         reason = str(e)
     except Exception as e:   # noqa: BLE001 - as in cli
         reason = f'unexpected error: {type(e).__name__}: {e}'
+    for n, why, old in failed:
+        out(f'::warning::root-cause: could not re-run the check of #{n}'
+            + (' (its run is older than 30 days; its next push or edit runs it again)' if old else f': {escape(why)}'))
+    if left:
+        out(f'::warning::root-cause: {left} more open pull requests link issue #{a.issue} and were not re-run'
+            f' (at most {MAX_RERUNS} are)')
+    if status == 'rerun' and not done and any(not old for _, _, old in failed):
+        status, reason = 'could-not-read', 'no run could be re-run'
     if status == 'could-not-read':
         out(f'::{level}::root-cause: could not re-run the checks for issue #{a.issue}: {escape(reason)}')
-    out(f'root-cause: issue #{a.issue} changed; re-ran ' + (', '.join(f'#{n}' for n in done) or 'none'))
+    out(f'root-cause: issue #{a.issue} changed; re-ran ' + (', '.join(f'#{n}' for n in done) or 'none')
+        + (f'; failed {", ".join(f"#{n}" for n, _, _ in failed)}' if failed else ''))
     try:
-        append(env.get('GITHUB_OUTPUT'), f'status={status}\nrerun={json.dumps(done)}\n')
+        append(env.get('GITHUB_OUTPUT'), f'status={status}\nrerun={json.dumps(done)}\n'
+               f'failed={json.dumps([n for n, _, _ in failed])}\n')
     except OSError as e:
         out(f'::{level}::root-cause: could not write the outputs: {escape(e)}')
     return 1 if a.mode == 'require' and status == 'could-not-read' else 0

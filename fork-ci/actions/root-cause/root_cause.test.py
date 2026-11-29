@@ -38,13 +38,15 @@ WORKFLOW = 'o/r/.github/workflows/root-cause.yml@refs/heads/main'
 class FakeGh:
     """Serves repos/o/r/pulls/7 (head h1, base b0), its files, the issues given, the head tree (`tree`: path -> line
     count; `hidden` files are readable but missing from a truncated tree), the base files (`base`), the open pull
-    requests (`open_pulls`) and their workflow runs (`runs`: head sha -> run); records every call."""
+    requests (`open_pulls`) and their workflow runs (`runs`: head sha -> run; `refused`: run id -> the error its re-run
+    gets); records every call."""
 
     def __init__(self, body, issues=None, files=('apps/server/src/cache.ts', 'apps/server/src/cache.test.ts'),
-                 pr_labels=(), fail=(), tree=None, base=None, hidden=None, open_pulls=(), runs=None):
+                 pr_labels=(), fail=(), tree=None, base=None, hidden=None, open_pulls=(), runs=None,
+                 refused=None):
         self.body, self.issues, self.files, self.pr_labels, self.fail = body, issues or {}, files, pr_labels, fail
         self.tree, self.base = dict(TREE if tree is None else tree), dict(TREE if base is None else base)
-        self.hidden, self.open_pulls, self.runs = hidden or {}, open_pulls, runs or {}
+        self.hidden, self.open_pulls, self.runs, self.refused = hidden or {}, open_pulls, runs or {}, refused or {}
         self.calls = []
 
     def __call__(self, *args):
@@ -77,6 +79,8 @@ class FakeGh:
             return Result(stdout=json.dumps({'workflow_runs': [self.runs[m.group(1)]] if m.group(1) in self.runs
                                              else []}))
         m = re.fullmatch(rf'repos/{REPO}/actions/runs/([0-9]+)/rerun', path)
+        if m and int(m.group(1)) in self.refused:
+            return Result(1, stderr=self.refused[int(m.group(1))])
         if m and '-X' in args and any(r['id'] == int(m.group(1)) for r in self.runs.values()):
             return Result(stdout='')
         m = re.fullmatch(rf'repos/{REPO}/issues/([0-9]+)', path)
@@ -309,7 +313,7 @@ class ALinkedIssuesLabelChange(unittest.TestCase):
     def test_each_open_pull_request_that_links_the_issue_is_re_run(self):
         gh = FakeGh('', open_pulls=self.PULLS, runs=self.RUNS)
         code, out, lines, _ = run(gh, '--mode', 'require', target=('--issue', '5'), env={'GITHUB_WORKFLOW_REF': WORKFLOW})
-        self.assertEqual((code, out['status'], out['rerun']), (0, 'rerun', '[7, 9]'))
+        self.assertEqual((code, out['status'], out['rerun'], out['failed']), (0, 'rerun', '[7, 9]', '[]'))
         self.assertEqual([c[-1] for c in gh.reads('/rerun')], ['repos/o/r/actions/runs/70/rerun',
                                                               'repos/o/r/actions/runs/90/rerun'])
         self.assertIn('root-cause: issue #5 changed; re-ran #7, #9', lines)
@@ -324,6 +328,54 @@ class ALinkedIssuesLabelChange(unittest.TestCase):
                     got, out, lines, _ = run(gh, '--mode', mode, target=('--issue', '5'), env=env)
                     self.assertEqual((got, out['status'], out['rerun']), (code, 'could-not-read', '[]'))
                     self.assertTrue(any(line.startswith('::') and 'could not re-run' in line for line in lines))
+
+    OLD = 'gh: Unable to retry this workflow run because it was created over a month ago (HTTP 403)'
+
+    def issue(self, gh, mode='require'):
+        return run(gh, '--mode', mode, target=('--issue', '5'), env={'GITHUB_WORKFLOW_REF': WORKFLOW})
+
+    def test_a_failed_re_run_does_not_stop_the_next_pull_request(self):
+        for why, old in ((self.OLD, True), ('gh: Server Error (HTTP 502)', False), ('gh: Not Found (HTTP 404)', False)):
+            with self.subTest(why=why):
+                gh = FakeGh('', open_pulls=self.PULLS, runs=self.RUNS, refused={70: why})
+                code, out, lines, _ = self.issue(gh)
+                self.assertEqual((code, out['status'], out['rerun'], out['failed']), (0, 'rerun', '[9]', '[7]'))
+                self.assertEqual([c[-1] for c in gh.reads('/rerun')], ['repos/o/r/actions/runs/70/rerun',
+                                                                      'repos/o/r/actions/runs/90/rerun'])
+                self.assertIn('root-cause: issue #5 changed; re-ran #9; failed #7', lines)
+                warning = [line for line in lines if line.startswith('::warning::') and '#7' in line]
+                self.assertEqual(len(warning), 1, lines)
+                self.assertEqual('older than 30 days' in warning[0], old)
+
+    def test_nothing_re_run_fails_only_for_a_reason_other_than_a_too_old_run(self):
+        for refused, code, status in (({70: self.OLD, 90: self.OLD}, 0, 'rerun'),
+                                      ({70: self.OLD, 90: 'gh: Server Error (HTTP 502)'}, 1, 'could-not-read')):
+            with self.subTest(refused=refused):
+                gh = FakeGh('', open_pulls=self.PULLS, runs=self.RUNS, refused=refused)
+                got, out, lines, _ = self.issue(gh)
+                self.assertEqual((got, out['status'], out['rerun'], out['failed']), (code, status, '[]', '[7, 9]'))
+                self.assertEqual(any(line.startswith('::error::') for line in lines), code == 1, lines)
+
+    def test_a_run_waiting_for_approval_is_not_re_run(self):
+        runs = {**self.RUNS, 'h7': {'id': 70, 'status': 'completed', 'conclusion': 'action_required'},
+                'h9': {'id': 90, 'status': 'action_required'}}
+        gh = FakeGh('', open_pulls=self.PULLS, runs=runs)
+        code, out, _, _ = self.issue(gh)
+        self.assertEqual((code, out['status'], out['rerun'], out['failed']), (0, 'rerun', '[]', '[]'))
+        self.assertEqual(gh.reads('/rerun'), [])
+
+    def test_the_cap_names_how_many_pull_requests_were_left_out(self):
+        pulls = [{'number': n, 'body': 'Fixes #5', 'sha': f'h{n}'} for n in range(100, 100 + rc.MAX_RERUNS + 3)]
+        runs = {p['sha']: {'id': p['number'] * 10, 'status': 'completed'} for p in pulls}
+        gh = FakeGh('', open_pulls=pulls, runs=runs, refused={1000: 'gh: Server Error (HTTP 502)'})
+        code, out, lines, _ = self.issue(gh, 'report')
+        self.assertEqual(len(gh.reads('/rerun')), rc.MAX_RERUNS, 'a failed re-run counts toward the cap')
+        self.assertEqual((code, len(json.loads(out['rerun'])), out['failed']), (0, rc.MAX_RERUNS - 1, '[100]'))
+        self.assertIn(f'::warning::root-cause: 3 more open pull requests link issue #5 and were not re-run'
+                      f' (at most {rc.MAX_RERUNS} are)', lines)
+        gh = FakeGh('', open_pulls=pulls[:rc.MAX_RERUNS], runs=runs)
+        _, _, lines, _ = self.issue(gh, 'report')
+        self.assertFalse(any('more open pull requests' in line for line in lines))
 
     def test_a_pull_request_or_an_issue_but_not_both(self):
         for target in (('--pr', '7', '--issue', '5'), (), ('--issue', 'x'), ('--pr', '', '--issue', '')):
@@ -371,7 +423,7 @@ class ModesAndOutputs(unittest.TestCase):
         self.assertEqual(action['inputs']['title']['default'], rc.DEFAULT_TITLE)
         self.assertEqual(action['inputs']['labels']['default'], rc.DEFAULT_LABELS)
         self.assertIn("github.event_name == 'issues'", action['inputs']['issue']['default'])
-        self.assertEqual(set(action['outputs']), {'status', 'missing', 'issues', 'rerun'})
+        self.assertEqual(set(action['outputs']), {'status', 'missing', 'issues', 'rerun', 'failed'})
 
 
 if __name__ == '__main__':
