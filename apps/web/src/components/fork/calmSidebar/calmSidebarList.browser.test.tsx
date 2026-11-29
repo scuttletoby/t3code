@@ -176,6 +176,45 @@ describe("calm role rows in the sidebar's own order", () => {
     await userEvent.keyboard("{/Control}");
   });
 
+  it("role rows keep their order when a newer draft was left from elsewhere", async () => {
+    const initial = useComposerDraftStore.getState();
+    using drafts = new DisposableStack();
+    drafts.defer(() => useComposerDraftStore.setState(initial, true));
+    const stray = DraftId.make("stray-draft");
+    initial.setProjectDraftThreadId(scopeProjectRef(local, web), stray, {
+      threadId: ThreadId.make("stray-draft-thread"),
+      createdAt: "2099-01-01T00:00:00.000Z",
+    });
+    initial.setPrompt(stray, "Stray prompt");
+    const draftId = DraftId.make("unsent-draft");
+    initial.setProjectDraftThreadId(scopeProjectRef(local, web), draftId, {
+      threadId: ThreadId.make("unsent-draft-thread"),
+      createdAt: "2026-01-02T00:00:00.000Z",
+    });
+    initial.setPrompt(draftId, "Unsent prompt");
+    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER, FOLDED]);
+    const { screen } = sidebar;
+    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
+    // The folded thread is under the closed Other threads group, so it has no row.
+    expect(screen.container.textContent).not.toContain("Thread folded");
+    await userEvent.keyboard("{Control>}");
+    await expect.element(screen.getByTestId("sidebar-draft-row").getByText("Ctrl+1")).toBeVisible();
+    const hints = () =>
+      [...screen.container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map(
+        (hint) => hint.textContent,
+      );
+    await vi.waitFor(() => expect(hints()).toEqual(["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4"]));
+    // Drawn top to bottom: the draft, the assistant, the orchestrator, the open thread.
+    const rowText = [...screen.container.querySelectorAll<HTMLElement>("[data-jump-hint]")].map(
+      (hint) =>
+        hint.closest("[data-testid='sidebar-draft-row'], [data-sidebar-row]")?.textContent ?? "",
+    );
+    expect(rowText[1]).toContain("Thread assistant");
+    expect(rowText[2]).toContain("Thread lead");
+    expect(rowText[3]).toContain("Thread worker");
+    await userEvent.keyboard("{/Control}");
+  });
+
   it("shift-click from a role row selects every row between it and the clicked one", async () => {
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
     const { screen } = sidebar;
