@@ -206,6 +206,13 @@ const LINE_STALE = Duration.seconds(30);
  * seldom (a pull request watch: every 2 min) or that died so leaves no slot idle for long.
  */
 export const LINE_HOLD = Duration.seconds(15);
+/**
+ * After the host kit gives no answer (dynamic slots D8), the gate does not ask it again for this
+ * long: the gate's own rule decides alone meanwhile. A kit that hangs would otherwise cost every
+ * start its full timeout, one after another under the gate's lock (heavy's own NOT OK hold works
+ * the same way). The window starts when the failed ask ends.
+ */
+export const KIT_RETRY_AFTER = Duration.seconds(30);
 
 export interface SlotAcquireInput {
   readonly callerThreadId: ThreadId | null;
@@ -692,6 +699,8 @@ const make = Effect.gen(function* () {
   const kit = Option.getOrUndefined(yield* Effect.serviceOption(KitFacts.KitFacts));
   /** The kit gave no answer at its last ask (warned once until it answers again). */
   let kitUnavailable = false;
+  /** While the kit gives no answer: not asked again before this time (`KIT_RETRY_AFTER`). */
+  let kitRetryAtMs = 0;
 
   /**
    * A decision only wakes the writer, a fiber of its own that writes the newest peaks (the whole
@@ -1174,7 +1183,8 @@ const make = Effect.gen(function* () {
   /**
    * The kit's refusal of a start the gate's own rule allowed, or null. It cannot see this gate's
    * starts that show no run yet nor its held slots, so one piece of this kind declares their cost
-   * too (`--mb`). A kit that gives no answer: null (the gate's own rule decided), warned once.
+   * too (`--mb`). A kit that gives no answer: null (the gate's own rule decided), warned once, and
+   * not asked again for `KIT_RETRY_AFTER`.
    */
   const kitRefusal = Effect.fn("SlotGate.kitRefusal")(function* (
     kitFacts: KitFacts.KitFacts["Service"],
@@ -1192,8 +1202,10 @@ const make = Effect.gen(function* () {
       batch * costMb(undefined) +
       starting.reduce((sum, entry) => sum + costMb(entry.kind), 0) +
       held * costMb(undefined);
+    if (kitUnavailable && (yield* Clock.currentTimeMillis) < kitRetryAtMs) return null;
     const answer = yield* kitFacts.ask({ kind, mb });
     if (answer.type === "unavailable") {
+      kitRetryAtMs = (yield* Clock.currentTimeMillis) + Duration.toMillis(KIT_RETRY_AFTER);
       if (!kitUnavailable) {
         kitUnavailable = true;
         yield* Effect.logWarning(

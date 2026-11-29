@@ -2223,6 +2223,8 @@ describe("SlotGate enforce mode (the default)", () => {
             yield* warmUp;
             const answers = [];
             for (let index = 0; index < 3; index += 1) {
+              // Past the back-off after no answer, so each start asks the kit again.
+              if (index > 0) yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
               const answer = yield* ask(LIGHT_KIND);
               answers.push(answer.type);
               yield* release(answer);
@@ -2239,6 +2241,51 @@ describe("SlotGate enforce mode (the default)", () => {
           "Info: agent slots: the host kit's heavy facts answers again",
         ]);
       }),
+    );
+
+    it.effect(
+      "a kit that keeps giving no answer is not asked again before KIT_RETRY_AFTER has passed",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          // No answer twice, then busy: a hung kit must not cost each start its timeout.
+          const kit = kitSaying(
+            { type: "unavailable", reason: "heavy facts: no answer within 5 s" },
+            { type: "unavailable", reason: "heavy facts: no answer within 5 s" },
+            BUSY,
+          );
+          const answers = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              const answers: Array<string> = [];
+              const start = Effect.gen(function* () {
+                const answer = yield* ask(LIGHT_KIND);
+                answers.push(answer.type);
+                yield* release(answer);
+              });
+              // Three starts close together: only the first asks the kit.
+              yield* start;
+              yield* start;
+              yield* TestClock.adjust(Duration.millis(Duration.toMillis(SlotGate.KIT_RETRY_AFTER) - 1));
+              yield* start;
+              // The window has passed: asked again (no answer), then held off again.
+              yield* TestClock.adjust(Duration.millis(1));
+              yield* start;
+              yield* start;
+              // Past the next window, the kit answers busy and refuses the start.
+              yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              yield* start;
+              return answers;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(answers, ["allow", "allow", "allow", "allow", "allow", "refuse"]);
+          assert.strictEqual(kit.asked.length, 3);
+        }),
     );
 
     it.effect("a start the gate's own rule refuses never asks the kit", () =>

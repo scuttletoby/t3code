@@ -34,6 +34,9 @@ const parseAt = (at: unknown): number | null => {
   return Number.isNaN(ms) ? null : ms;
 };
 
+/** A JSON integer as written (no fraction, no exponent). */
+const INTEGER_SOURCE = /^-?\d+$/u;
+
 const no = (reason: string): FreeVerdict => ({ verdict: "unavailable", reason });
 
 /**
@@ -53,9 +56,18 @@ export function judgeFree(
   if (code === null) return no("no answer in time");
   if (code !== FREE_EXIT && code !== BUSY_EXIT) return no(`exit ${code}`);
   let parsed: unknown;
+  // The source text of each object's "v": JSON.parse reads `1.0` and `1e0` as 1, which the Python
+  // reader (an int only) refuses, so the version is judged on how it was written.
+  const versionSources = new WeakMap<object, string>();
   try {
     // JSON.parse refuses NaN and Infinity, as the Python reader does.
-    parsed = JSON.parse(stdout);
+    parsed = JSON.parse(
+      stdout,
+      function (this: object, key: string, value: unknown, context?: { source?: string }) {
+        if (key === "v" && context?.source !== undefined) versionSources.set(this, context.source);
+        return value;
+      },
+    );
   } catch {
     return no("stdout is not JSON");
   }
@@ -64,7 +76,15 @@ export function judgeFree(
   }
   const facts = parsed as Record<string, unknown>;
   const { v, free, reason } = facts;
-  if (typeof v !== "number" || !Number.isInteger(v) || v < 1) return no('no version "v"');
+  const versionSource = versionSources.get(facts);
+  if (
+    typeof v !== "number" ||
+    !Number.isInteger(v) ||
+    (versionSource !== undefined && !INTEGER_SOURCE.test(versionSource)) ||
+    v < 1
+  ) {
+    return no('no version "v"');
+  }
   if (v > VERSION) return no(`version ${v}, this reader knows ${VERSION}`);
   if (typeof free !== "boolean" || free !== (code === FREE_EXIT)) {
     return no(`"free" is ${JSON.stringify(free) ?? "missing"} but the exit code is ${code}`);

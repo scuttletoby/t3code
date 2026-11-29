@@ -1000,12 +1000,15 @@ has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last
 rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
 counts what the server does not see (heavy's jobs and their reservations, other users' work and
 reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
-start, the starts before it that show no run yet and the held slots, at their learned costs). A busy
-answer refuses the start (`slots_full`, with the kit's reason). A kit that gives no answer (a
-timeout, a broken answer, a path some other user could change, which is never run) leaves the
-gate's own rule to decide, with one warning in the log until it answers again. A start the rule
-refuses, `"observe"` and `"fixed"` never ask the kit. Asked under the gate's lock: a slow kit delays
-the next decision, at most 5 seconds. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
+start, the starts before it that show no run yet and the held slots, at their learned costs). The
+kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
+kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
+covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+that gives no answer (a timeout, a broken answer, a path some other user could change, which is
+never run) leaves the gate's own rule to decide, with one warning in the log until it answers
+again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
+never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
+5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
 `apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
 
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
