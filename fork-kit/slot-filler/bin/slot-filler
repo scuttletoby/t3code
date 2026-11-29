@@ -58,8 +58,13 @@ DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
                 'Read {brief} fully and do what it says. It is your whole brief.')
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
                'machine that queued this task).\n\n{preamble}{text}')
-# An absolute or ~/ path in an inlined brief: when it is a file on this machine, the other machine cannot read it.
-PATH_RE = re.compile(r'(?<![\w.~/:-])(~?/[\w.@+-]+(?:/[\w.@+-]+)+)')
+# A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
+# or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
+# $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
+PATH_RE = re.compile(r'(?<![\w.~/:$}-])((?:~|\$HOME|\$\{HOME\})(?:/[\w.@+-]+)+|/[\w.@+-]+(?:/[\w.@+-]+)+)')
+QUOTED_HOME_RE = re.compile(r'(["\'])(\$HOME|\$\{HOME\})\1(?=/)')
+PATH_MORE_RE = re.compile(r' +[\w.@+-]+(?:/[\w.@+-]+)*')
+PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 IDLE_PASSES = 3
@@ -172,6 +177,21 @@ LOG_LINES_MAX = 60
 
 def expand(p):
     return os.path.expanduser(os.path.expandvars(p)) if isinstance(p, str) else p
+
+
+def path_candidates(text):
+    """Each PATH_RE path in `text` (a quoted "$HOME"/x read as $HOME/x), then that path with each next word after a
+    space added, one at a time (a file name with spaces)."""
+    text = QUOTED_HOME_RE.sub(r'\2', text)
+    for m in PATH_RE.finditer(text):
+        p, end = m.group(1), m.end()
+        yield p
+        for _ in range(PATH_SPACES):
+            more = PATH_MORE_RE.match(text, end)
+            if not more:
+                break
+            p, end = p + more.group(0), more.end()
+            yield p
 
 
 def utc_now():
@@ -322,6 +342,11 @@ def load_config(path):
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
+    for x in sp or []:
+        if not os.path.isabs(expand(x)):
+            # compared with absolute paths, a relative one would never match
+            raise ConfigError(f'config {path}: "serverOnlyPaths" entry "{x}" is not an absolute path (start it with / '
+                              'or ~/)')
     return c
 
 
@@ -491,7 +516,9 @@ class Filler:
         # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
         sp = cfg.get('serverOnlyPaths')
         sp = ['~', self.q, self.state] if sp is None else sp
-        self.server_only = [x for x in dict.fromkeys(os.path.normpath(expand(x)) for x in sp) if x != '/']
+        # each folder as written and with its links resolved (a path is compared both ways too)
+        self.server_only = [x for x in dict.fromkeys(f(expand(x)) for x in sp for f in (os.path.normpath,
+                                                                                        os.path.realpath)) if x != '/']
 
     # --- log -------------------------------------------------------------------------------------------------
     def log(self, line):
@@ -1740,15 +1767,18 @@ class Filler:
             target['projectId'] = self.cfg['machines'][name]['projectId']
         return target
 
-    def body(self, it, name, request_id, parent, lookup=False, retry=False):
-        """The POST body. `retry`: asked again from a left-over marker, whose first try may have made the task: the
-        server finds it by the request id, so the brief is not checked again (a refusal would leave it unrecorded)."""
+    def body(self, it, name, request_id, parent, lookup=False, prompt=None):
+        """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
+        have made the task), sent again unchanged: the brief and preamble are not read again, so an edited brief
+        never rides a marker past the checks, and the text is never longer than the first try's."""
         if lookup:
             # only asks what this id started; the task text is not used
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': self.target(it, name)}}
         m = self.cfg['machines'][name]
-        if m.get('inlineBrief', bool(m.get('environmentId'))):
+        if prompt is not None:
+            pass
+        elif m.get('inlineBrief', bool(m.get('environmentId'))):
             # another machine cannot read this machine's files: the brief goes in the task text
             with open(it['brief']) as f:
                 text = f.read(MAX_INLINE + 1)
@@ -1756,15 +1786,11 @@ class Filler:
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
-                try:
-                    with open(pre) as f:
-                        preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
-                except OSError:
-                    if not retry:
-                        raise
+                with open(pre) as f:
+                    preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
             if len(preamble) + len(text) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = [] if retry else self.local_files(preamble + text)
+            local = self.local_files(preamble + text)
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
@@ -1783,12 +1809,14 @@ class Filler:
                 'task': task}
 
     def local_files(self, text):
-        """The absolute (or ~/) paths in `text` that are files in this machine's own folders, in order."""
+        """The paths in `text` (PATH_RE) that are files in this machine's own folders, in order: as written or with
+        its links resolved (a link elsewhere to a home file is a home file)."""
         out = []
-        for p in PATH_RE.findall(text):
+        for p in path_candidates(text):
             p = p.rstrip('.,;:')
-            full = os.path.normpath(expand(p))
-            if p not in out and self.server_only_path(full) and os.path.isfile(full):
+            full = expand(p)
+            if p not in out and os.path.isfile(full) and any(
+                    self.server_only_path(f(full)) for f in (os.path.normpath, os.path.realpath)):
                 out.append(p)
         return out
 
@@ -1921,13 +1949,18 @@ class Filler:
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != self.cfg['parentThreadId']
         key = f'start/{it["id"]}/{machine}'
+        # A retry resends the text its first try checked. A new start, or a marker from before the text was kept,
+        # is checked in full (a left-over marker stays when that fails: what it asked may have started).
+        kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None
         try:
-            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, retry=retry)
+            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept)
         except (OSError, BriefTooLong) as e:
-            # a left-over marker stays: what it asked may have started, so the item asks only there again
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
-        if not os.path.exists(mk):
+        if not look_only and kept is None:
+            intent['prompt'] = body['task']['task']
+            write_json(mk, intent)
+        elif not retry:
             write_json(mk, intent)
         ans = self.w.api.start(body)
         if ans.get('state') == 'started' and ans.get('taskId'):
@@ -1948,6 +1981,13 @@ class Filler:
                       f'parent {parent} (request {rid}: {code}); it is looked up there each run and never started '
                       f'again; check that thread\'s children, then delete {mk} to start it under {current}')
             return 'unknown'
+        if retry and code == 'bad_request':
+            # The server checks the body before it looks the request id up, so the first try's task may exist:
+            # the marker stays, pinned to that machine, and is not asked again until someone looks.
+            intent['stopped'] = {'code': code, 'message': msg, 'at': iso(self.w.now())}
+            write_json(mk, intent)
+            self.note(f'inflight/{it["id"]}', self.stopped_line(it['id'], intent, mk))
+            return 'unknown'
         if code in DEFINITE:
             # A clear refusal: nothing started under this id (the server looks a started one up first).
             os.remove(mk)
@@ -1959,6 +1999,13 @@ class Filler:
         self.note(key, f'no clear answer for {it["id"]} on {machine}: {code}: {msg}; it may have started there: '
                   f'asking again there with request {rid}, no other machine meanwhile; {then}')
         return 'unknown'
+
+    def stopped_line(self, iid, intent, mk):
+        st = intent['stopped']
+        return (f'stopped asking for {iid} on {intent["machine"]}: its retry was refused {st.get("code")}: '
+                f'{str(st.get("message"))[:200]}; the server checks that before it looks request '
+                f'{intent["requestId"]} up, so its first try may have started it: check that machine\'s children, '
+                f'then delete {mk} (the item then starts again with the same request id)')
 
     def finish(self, intent, ans):
         it = intent['item']
@@ -2040,6 +2087,9 @@ class Filler:
                 self.log(f'dropped the intent for {iid}: its {"backlog" if intent.get("from") else "queue"} file is '
                          'gone (if it had started, T3 shows it)')
                 continue
+            if isinstance(intent.get('stopped'), dict):
+                self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path))
+                continue        # kept, pinned to its machine, until someone looks
             if machine in self.offline:
                 continue        # kept for when it is back: the read_offline line says why
             if (intent.get('parentThreadId') or self.cfg['parentThreadId']) == self.cfg['parentThreadId']:
