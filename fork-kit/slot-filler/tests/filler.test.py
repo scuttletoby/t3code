@@ -3427,6 +3427,10 @@ MUTATIONS = {
     'memory: a start cut off before its record still counts': (
         "isinstance(intent.get('item'), dict) and young(intent.get('at'))):", "False):",
         'Memory.test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine'),
+    'memory: PSI full is pressure': (
+        "'elevated' if avg.get('some', 0) >= PSI_SOME or avg.get('full', 0) >= PSI_FULL else 'none')",
+        "'elevated' if avg.get('some', 0) >= PSI_SOME else 'none')",
+        'Memory.test_this_machine_is_read_from_meminfo_and_memory_psi'),
     'memory: pressure brakes': (
         "if r.get('pressure') in ('elevated', 'severe'):", "if False:",
         'Memory.test_memory_pressure_and_low_swap_brake_a_machine'),
@@ -4105,6 +4109,22 @@ class Memory(Base):
         self.assertIn('local: 1 agents, 1 writers live (T3), no count cap', out.getvalue())
         self.assertIn('memory 8000 MB available, 1536 MB pending, 1024 MB kept free, pressure none', out.getvalue())
         self.assertIn('north: 0 agents', out.getvalue())
+
+    def test_this_machine_is_read_from_meminfo_and_memory_psi(self):
+        mi = self.write('proc/meminfo', 'MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n'
+                        'SwapTotal:       4194304 kB\nSwapFree:        2097152 kB\n')
+        psi = self.write('proc/psi', 'some avg10=0.50 avg60=0.10 avg300=0.00 total=1\n'
+                         'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
+        self.assertEqual(sf.read_local_memory(mi, psi), {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 2048,
+                                                         'swapTotalMb': 4096, 'pressure': 'none'})
+        self.write('proc/psi', 'some avg10=5.00 avg60=1 avg300=0 total=1\nfull avg10=3.00 avg60=0 avg300=0 total=1\n')
+        self.assertEqual(sf.read_local_memory(mi, psi)['pressure'], 'elevated')
+        self.write('proc/psi', 'some avg10=40.00 avg60=1 avg300=0 total=1\nfull avg10=11.00 avg60=0 avg300=0 total=1\n')
+        self.assertEqual(sf.read_local_memory(mi, psi)['pressure'], 'severe')
+        self.assertIsNone(sf.read_local_memory(mi, psi + '.gone')['pressure'])     # a kernel without PSI
+        self.write('proc/meminfo', 'MemTotal: 16384000 kB\n')
+        with self.assertRaises(KeyError):
+            sf.read_local_memory(mi, psi)                     # no MemAvailable: this machine is skipped
 
     def test_bad_memory_settings_and_needs_are_refused(self):
         for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}):
