@@ -27,7 +27,7 @@ Also set the queue config's `lens_format_doc` (a text the gate only quotes in it
 the format: the kit's [COMMENTS.md](COMMENTS.md) at the fork tag the project pins, or the project's adapter skill
 if it links there.
 
-Check it: `python3 -I fork-kit/review/lib/review_kit.py plan --root . --changes <file>` with a
+Check it: `python3 -I fork-kit/review/lib/review_kit.py plan --root . [--settings <file>] --changes <file>` with a
 `git diff --name-status -z -M` output, or `--base origin/main` on a branch. A config the gate refuses gives a plain
 message and exit 2. Run the kit from a fork checkout at the release the project's gate pins (README.md, "Which fork
 version").
@@ -40,7 +40,8 @@ One file per lens named in the block (`.github/lenses/<lens>.md`). Each one says
 - the state question word for word (the kit settings' `state_question`), answered on a `state:` line;
 - the comment format of [COMMENTS.md](COMMENTS.md): the header line first, `covered:`, `checks:`, `state:`,
   `blocker:`, `major:`, `minor:`; a round-2 read adds `r2` to the name and writes a recap as `round 1, fixed: ...`;
-- to check the comment with `review_kit.py check --head <sha>` before posting, and never to edit a posted comment.
+- to check the comment with `review_kit.py check [--settings <file>] --head <sha>` before posting, and never to
+  edit a posted comment.
 
 Keep the project's own hints (its domain's typical bugs and attacks) in these files, not in the kit.
 
