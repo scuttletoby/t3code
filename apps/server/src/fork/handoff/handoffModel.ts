@@ -99,6 +99,13 @@ function candidatesOf(
       ];
 }
 
+/**
+ * The model policy has a say in the new session's model: it is set and not `off`. When it has none,
+ * the handoff reads no providers (a server without a policy never touches the registry).
+ */
+export const handoffModelPolicyOn = (policy: ModelPolicy | undefined): policy is ModelPolicy =>
+  policy !== undefined && modelPolicyStance(policy).mode !== "off";
+
 /** The model a handoff's new session runs on, by the model policy. */
 export function handoffModelPlan(input: {
   readonly policy: ModelPolicy | undefined;
@@ -112,7 +119,7 @@ export function handoffModelPlan(input: {
     switched: false,
     ...(note === undefined ? {} : { note }),
   });
-  if (input.policy === undefined) return kept();
+  if (!handoffModelPolicyOn(input.policy)) return kept();
   const stance = modelPolicyStance(input.policy);
   if (stance.mode === "off") return kept();
   if (stance.unreadable) {

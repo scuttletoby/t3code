@@ -38,7 +38,7 @@ import * as AccountOrder from "../../usage/accountOrder.ts";
 import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../../usage/UsageReadingsHistory.ts";
 import { handoffAccountPlan } from "./handoffAccount.ts";
-import { handoffModelPlan } from "./handoffModel.ts";
+import { handoffModelPlan, handoffModelPolicyOn } from "./handoffModel.ts";
 import {
   HANDOFF_AGENT_MARKER,
   HANDOFF_WRITE_STOP_REASON,
@@ -357,14 +357,16 @@ export const make = Effect.gen(function* () {
     // The setting, else the thread's current model, always written out in full; on the account
     // the order moves it to when that one is spent. Then the model policy decides (handoffModel.ts):
     // a model outside its rows is replaced on the same account in `enforce`.
-    const policyPlan = handoffModelPlan({
-      policy: read.modelPolicy,
-      providers: yield* providerRegistry.getProviders,
-      selection:
-        read.account?.selection ??
-        read.settings.modelSelection ??
-        read.records.thread.modelSelection,
-    });
+    // With no policy on, the providers are not read.
+    const proposed =
+      read.account?.selection ?? read.settings.modelSelection ?? read.records.thread.modelSelection;
+    const policyPlan = handoffModelPolicyOn(read.modelPolicy)
+      ? handoffModelPlan({
+          policy: read.modelPolicy,
+          providers: yield* providerRegistry.getProviders,
+          selection: proposed,
+        })
+      : { selection: proposed, switched: false, note: undefined };
     const modelSelection = policyPlan.selection;
     if (read.account?.moved !== undefined) {
       yield* Effect.logInfo("handoff moves the thread's new session to another account", {
