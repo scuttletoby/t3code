@@ -470,6 +470,9 @@ browser request (one with `Origin`) gets a plain `404`.
   to 1,500 characters. The slot filler's idle alarm uses it. It answers `200` `{state: "sent"}`, or
   `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
   parent a run) or `400` (a bad body or no text).
+- `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
+  each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
+  addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 
 ### `server.modelPolicy`
 
@@ -1497,7 +1500,8 @@ setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
 that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
-([assistant.md](assistant.md)).
+([assistant.md](assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
+marked as in Settings ([assistant.md](assistant.md#finding-the-orchestrators)); it changes nothing.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
@@ -1507,7 +1511,9 @@ connection without the right to change settings. A role the thread holds shows c
 be picked again). An archived thread can be given a role from its menu, but the role is paused (no
 role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
-sub-agent, or in another project), with Remove for each.
+sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
+The sidebar, this list and the assistant's `t3_thread_roles` read one rule
+(`packages/contracts/src/threadRoles.ts`).
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
