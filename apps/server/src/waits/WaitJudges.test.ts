@@ -296,6 +296,38 @@ describe("WaitJudges: the unit judge reads systemd", () => {
       }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
   );
 
+  it.live(
+    "at registration a unit systemd does not know is refused, unless the wait asked missing ended",
+    () =>
+      Effect.gen(function* () {
+        const atRegister = { ...context, waitId: null };
+        const unknown = yield* judgeWith("printf 'ActiveState=inactive\\nLoadState=not-found\\n'");
+        const refused = yield* unknown(unitTarget("nope.service"), atRegister);
+        assert.isTrue(
+          refused.type === "failed" && refused.permanent && refused.code === "invalid",
+          JSON.stringify(refused),
+        );
+        assert.include(failedText(refused), "does not know the unit nope.service");
+        assert.include(failedText(refused), 'unit.missing "ended"');
+
+        const asked = yield* unknown(
+          { kind: "unit", spec: { name: "nope.service", scope: "user", missing: "ended" } },
+          atRegister,
+        );
+        assert.isTrue(asked.type === "met" && asked.outcome === "ended", JSON.stringify(asked));
+
+        // A known unit at registration is judged as before: inactive is met, active is not yet.
+        const inactive = yield* judgeWith("printf 'ActiveState=inactive\\nLoadState=loaded\\n'");
+        assert.deepStrictEqual(yield* inactive(unitTarget("x.service"), atRegister), {
+          type: "met",
+          outcome: "ended",
+          detail: "It is inactive.",
+        });
+        const active = yield* judgeWith("printf 'ActiveState=active\\nLoadState=loaded\\n'");
+        assert.strictEqual((yield* active(unitTarget("x.service"), atRegister)).type, "notYet");
+      }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
+  );
+
   it.live("without systemd the answer is a permanent 'not available', never met", () =>
     Effect.gen(function* () {
       const notBooted = yield* judgeWith(

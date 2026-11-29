@@ -123,6 +123,17 @@ describe("validateWaitSpec (T9)", () => {
     });
   });
 
+  it("keeps a unit wait's missing ended, and leaves the default refuse out of the stored spec", () => {
+    expect(validate({ kind: "unit", unit: { name: "t3.service", missing: "ended" } })).toEqual({
+      ok: true,
+      target: { kind: "unit", spec: { name: "t3.service", scope: "system", missing: "ended" } },
+    });
+    // The same target, so the same key as a wait stored before `missing` existed.
+    expect(validate({ kind: "unit", unit: { name: "t3.service", missing: "refuse" } })).toEqual(
+      validate({ kind: "unit", unit: { name: "t3.service" } }),
+    );
+  });
+
   it("accepts arguments within the limit that match the pattern", () => {
     expect(
       validate({ kind: "check", check: { name: "lease-free", args: ["vm-1", "a/b"] } }).ok,

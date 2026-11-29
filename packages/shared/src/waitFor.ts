@@ -214,10 +214,16 @@ function validateTarget({
       if (platform !== "linux") {
         return refuse("not_supported", "Unit waits need systemd on Linux. Use a check command.");
       }
-      const { name, scope } = input.unit;
+      const { name, scope, missing } = input.unit;
       if (!UNIT_NAME_PATTERN.test(name))
         return refuse("invalid", "That is not a systemd unit name.");
-      return { ok: true, target: { kind: "unit", spec: { name, scope: scope ?? "system" } } };
+      return {
+        ok: true,
+        target: {
+          kind: "unit",
+          spec: { name, scope: scope ?? "system", ...(missing === "ended" ? { missing } : {}) },
+        },
+      };
     }
     case "check": {
       if (input.check === undefined)
@@ -296,7 +302,16 @@ export function waitKey(threadId: ThreadId, target: WaitTarget): string {
 export type Judgement =
   | { readonly type: "met"; readonly outcome: WaitOutcome; readonly detail: string }
   | { readonly type: "notYet"; readonly detail?: string }
-  | { readonly type: "failed"; readonly message: string; readonly permanent: boolean };
+  | {
+      readonly type: "failed";
+      readonly message: string;
+      readonly permanent: boolean;
+      /**
+       * At registration, a permanent failure refuses the call with this code. Without it: a unit
+       * wait's is `not_supported` (no systemd), any other's `invalid`.
+       */
+      readonly code?: "invalid";
+    };
 
 function firstLine(text: string): string {
   const line = text.split(/\r?\n/u).find((candidate) => candidate.trim() !== "") ?? "";
