@@ -1,12 +1,12 @@
 /**
- * Fork: a thread's MCP profile as the thread menu shows it, and the owner's pick there. The
- * effective profile is the resolver's own result (`resolveMcpProfile`, the server's rules) over
- * the thread's lineage as this client has it, so a child shows the set cut down to its parent's.
- * A pick writes `mcpThreadProfiles[threadId]` alone; the server merges it per key.
+ * Fork: a thread's MCP profile as the thread menu shows it, and the owner's pick there: the
+ * resolver's own result over the thread's lineage here and the server's `fork.mcpProfileFacts`
+ * (starters' picks, assistant's marks). A pick writes `mcpThreadProfiles[threadId]` alone.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
   type ContextMenuItem,
+  type ForkMcpProfileFactsAnswer,
   MCP_PROFILE_MAX_LINEAGE,
   type McpProfileResolution,
   type McpProfileSet,
@@ -35,44 +35,89 @@ export type McpProfileShell = Pick<OrchestrationV2ThreadShell, "id" | "projectId
 export type McpProfileSettingsForThread = McpProfileSettings &
   Pick<ServerSettings, "projectSettingsOverrides">;
 
-/** The thread's profile, or why this client cannot work it out. */
+/**
+ * The thread's profile, or why this client cannot work it out (`Unknown`), or the server's refusal
+ * of it for a record only the server reads (`Refused`).
+ */
 export type ThreadMcpProfile =
   | McpProfileResolution
+  | { readonly _tag: "Unknown"; readonly message: string }
+  | { readonly _tag: "Refused"; readonly message: string };
+
+/** The server's `fork.mcpProfileFacts` answer for a lineage, or why this client has none. */
+export type McpProfileFacts =
+  | { readonly _tag: "Answered"; readonly answer: ForkMcpProfileFactsAnswer }
   | { readonly _tag: "Unknown"; readonly message: string };
 
+/** The thread and its parents among `shells`, as the resolver reads them; a missing parent ends it. */
+function lineageOf(
+  self: McpProfileShell,
+  byId: ReadonlyMap<string, McpProfileShell>,
+): { readonly lineage: ReadonlyArray<McpProfileShell>; readonly parentMissing: boolean } {
+  const lineage: Array<McpProfileShell> = [self];
+  let parentId: string | null = self.lineage.parentThreadId;
+  // One past the limit, or a repeat, is kept so the resolver refuses it.
+  while (parentId !== null && lineage.length <= MCP_PROFILE_MAX_LINEAGE) {
+    const repeated = lineage.find((entry) => entry.id === parentId);
+    const parent = repeated ?? byId.get(parentId);
+    if (parent === undefined) return { lineage, parentMissing: true };
+    lineage.push(parent);
+    parentId = repeated === undefined ? parent.lineage.parentThreadId : null;
+  }
+  return { lineage, parentMissing: false };
+}
+
 /**
- * The thread's profile from its lineage among `shells` (one environment's threads), as the server
- * works it out: a parent this client does not have refuses unless the owner picked a profile for
- * the thread itself, as the server refuses a parent it cannot read.
+ * The thread ids to ask `fork.mcpProfileFacts` about for these threads: each one's lineage among
+ * `shells`, as {@link threadMcpProfile} and {@link threadPickEffect} read it, each id once.
+ */
+export function mcpProfileFactsThreadIds(
+  threadIds: ReadonlyArray<string>,
+  shells: ReadonlyArray<McpProfileShell>,
+): ReadonlyArray<string> {
+  const byId = new Map(shells.map((shell) => [shell.id as string, shell]));
+  const ids = new Set<string>();
+  for (const threadId of threadIds) {
+    const self = byId.get(threadId);
+    if (self === undefined) continue;
+    for (const entry of lineageOf(self, byId).lineage) ids.add(entry.id);
+  }
+  return [...ids].toSorted();
+}
+
+/**
+ * The thread's profile from its lineage among `shells` (one environment's threads) and the
+ * server's `facts`, as the server works it out: an unreadable record of the server's refuses as
+ * the server does; a parent this client does not have refuses unless the owner picked a profile
+ * for the thread itself, as the server refuses a parent it cannot read.
  */
 export function threadMcpProfile(
   settings: McpProfileSettingsForThread,
   threadId: string,
   shells: ReadonlyArray<McpProfileShell>,
+  facts: McpProfileFacts,
 ): ThreadMcpProfile {
   const byId = new Map(shells.map((shell) => [shell.id as string, shell]));
   const self = byId.get(threadId);
   if (self === undefined) return { _tag: "Unknown", message: "This thread has not loaded yet." };
-  const lineage: Array<McpProfileShell> = [self];
-  let parentId: string | null = self.lineage.parentThreadId;
-  let parentMissing = false;
-  // One past the limit, or a repeat, is kept so the resolver refuses it.
-  while (parentId !== null && lineage.length <= MCP_PROFILE_MAX_LINEAGE) {
-    const repeated = lineage.find((entry) => entry.id === parentId);
-    const parent = repeated ?? byId.get(parentId);
-    if (parent === undefined) {
-      parentMissing = true;
-      break;
-    }
-    lineage.push(parent);
-    parentId = repeated === undefined ? parent.lineage.parentThreadId : null;
+  if (facts._tag === "Unknown") return facts;
+  const { starterPicks, assistantMarks } = facts.answer;
+  // The server reads its marks before anything else: a list it cannot read refuses every thread.
+  if (assistantMarks.state === "unknown") {
+    return { _tag: "Refused", message: assistantMarks.reason ?? "" };
   }
+  const marked = new Set<string>(assistantMarks.threadIds ?? []);
+  const picks = new Map<string, string>(
+    (starterPicks.picks ?? []).map((pick) => [pick.threadId, pick.profile]),
+  );
+  const { lineage, parentMissing } = lineageOf(self, byId);
   const top = lineage[lineage.length - 1]!;
   const carried = parentMissing ? undefined : (top.delegatedFrom?.mcpProfile ?? undefined);
   const resolved = resolveMcpProfile(
     settings,
     lineage.map((shell) => {
       const project = settings.projectSettingsOverrides[shell.projectId];
+      const starterPick = picks.get(shell.id);
       return {
         threadId: shell.id,
         delegated: isDelegatedAppThread({
@@ -83,10 +128,21 @@ export function threadMcpProfile(
           mcpProfile: project?.mcpProfile,
           mcpSubagentProfile: project?.mcpSubagentProfile,
         },
+        ...(marked.has(shell.id) ? { assistantMarked: true } : {}),
+        ...(starterPick === undefined ? {} : { starterPick }),
       };
     }),
     carried,
   );
+  // A pick record the server cannot read may narrow a thread of the lineage: it refuses, never
+  // widens; only the owner's pick for the thread itself stands.
+  if (
+    starterPicks.state === "unknown" &&
+    resolved._tag === "Resolved" &&
+    resolved.source !== "thread-pick"
+  ) {
+    return { _tag: "Refused", message: starterPicks.reason ?? "" };
+  }
   if (parentMissing && resolved._tag === "Resolved" && resolved.source !== "thread-pick") {
     return {
       _tag: "Unknown",
@@ -113,6 +169,7 @@ function parentLimit(
   settings: McpProfileSettingsForThread,
   self: McpProfileShell,
   shells: ReadonlyArray<McpProfileShell>,
+  facts: McpProfileFacts,
 ):
   | { readonly kind: "none" }
   | { readonly kind: "set"; readonly name: string; readonly profile: McpProfileSet }
@@ -130,7 +187,7 @@ function parentLimit(
         }
       : { kind: "unknown", why: "the profile the delegating machine sent cannot be read here" };
   }
-  const parent = threadMcpProfile(settings, parentId, shells);
+  const parent = threadMcpProfile(settings, parentId, shells, facts);
   if (parent._tag === "Resolved") {
     return { kind: "set", name: `the parent's ${parent.name}`, profile: parent.profile };
   }
@@ -152,6 +209,7 @@ export function threadPickEffect(
   threadId: string,
   name: string,
   shells: ReadonlyArray<McpProfileShell>,
+  facts: McpProfileFacts,
 ): ThreadPickEffect {
   // The pick is final, so the thread alone decides; its lineage plays no part.
   const picked = resolveMcpProfile(
@@ -172,7 +230,7 @@ export function threadPickEffect(
       widerThanParent: false,
     };
   }
-  const limit = parentLimit(settings, self, shells);
+  const limit = parentLimit(settings, self, shells, facts);
   if (limit.kind === "none") return { text: gets, widerThanParent: false };
   if (limit.kind === "unknown") {
     return {
@@ -188,9 +246,19 @@ export function threadPickEffect(
   };
 }
 
+/** Said of a thread in the assistant's lineage, which gets the owner rule whatever its profile. */
+const MCP_ASSISTANT_OWNER_RULE_NOTE =
+  "The assistant's owner rule applies: it acts only on what the owner asks.";
+
 /** One line on the thread's profile. */
 export const threadMcpProfileText = (profile: ThreadMcpProfile): string =>
-  profile._tag === "Unknown" ? profile.message : effectiveMcpProfileText(profile);
+  profile._tag === "Unknown"
+    ? profile.message
+    : profile._tag === "Refused"
+      ? `Cannot apply: ${profile.message}`
+      : profile._tag === "Resolved" && profile.assistantLineage
+        ? `${effectiveMcpProfileText(profile)}. ${MCP_ASSISTANT_OWNER_RULE_NOTE}`
+        : effectiveMcpProfileText(profile);
 
 const MCP_PROFILE_MENU = "mcp-profile";
 const MCP_PROFILE_MENU_CLEAR = "mcp-profile:clear";
@@ -218,6 +286,7 @@ export function mcpProfileMenuState(
   settings: McpProfileSettingsForThread,
   threadId: string,
   shells: ReadonlyArray<McpProfileShell>,
+  facts: McpProfileFacts,
   canWrite: boolean,
 ): McpProfileMenuState {
   const stored = Object.hasOwn(settings.mcpThreadProfiles, threadId)
@@ -226,7 +295,7 @@ export function mcpProfileMenuState(
   const pick = stored?.trim() || null;
   return {
     threadId,
-    profile: threadMcpProfile(settings, threadId, shells),
+    profile: threadMcpProfile(settings, threadId, shells, facts),
     pick,
     blankPick: stored !== undefined && pick === null,
     choices: mcpProfileChoices(settings),
@@ -239,7 +308,7 @@ const shortName = (profile: ThreadMcpProfile) =>
     ? profile.narrowedByParent
       ? `${profile.name}, cut down to the parent's`
       : profile.name
-    : profile._tag === "CannotApply"
+    : profile._tag === "CannotApply" || profile._tag === "Refused"
       ? "cannot apply"
       : "unknown";
 

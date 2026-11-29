@@ -19,6 +19,9 @@ const state = vi.hoisted(() => ({
   update: vi.fn((_patch: unknown, _options?: UpdateOptions) => {}),
   writeAllowed: true,
   shells: [] as Array<object>,
+  /** The server's `fork.mcpProfileFacts`: the starters' picks, and the threads last asked about. */
+  starterPicks: {} as Record<string, string>,
+  factsAskedFor: [] as ReadonlyArray<string>,
 }));
 
 const shellOf = (id: string, title: string, parent: string | null = null) => ({
@@ -93,6 +96,25 @@ vi.mock(import("../../../state/entities"), async (original) => ({
   useThreadShells: (() => state.shells) as never,
   useProjects: (() => []) as never,
 }));
+vi.mock(import("../../fork/mcpProfile/mcpProfileFactsAtom"), async (original) => ({
+  ...(await original()),
+  useMcpProfileFacts: ((_environmentId: string, threadIds: ReadonlyArray<string>) => {
+    state.factsAskedFor = threadIds;
+    return {
+      _tag: "Answered",
+      answer: {
+        starterPicks: {
+          state: "answered",
+          picks: Object.entries(state.starterPicks).map(([threadId, profile]) => ({
+            threadId,
+            profile,
+          })),
+        },
+        assistantMarks: { state: "answered", threadIds: [] },
+      },
+    };
+  }) as never,
+}));
 vi.mock(import("../../../state/session"), async (original) => ({
   ...(await original()),
   useEnvironmentsWithScope: ((environments: ReadonlyArray<{ environmentId: string }>) =>
@@ -108,6 +130,8 @@ function setup(file: object) {
   state.environments = [{ environmentId: "env-a", providers: [] }];
   state.writeAllowed = true;
   state.shells = [shellOf("thread-1", "Fix the login page")];
+  state.starterPicks = {};
+  state.factsAskedFor = [];
   state.update.mockReset();
 }
 
@@ -282,6 +306,36 @@ describe("McpProfileSettings", () => {
       .toBeVisible();
     // The parent's own pick is within everything: no note for it.
     expect(screen.getByText(/That is more than/).elements()).toHaveLength(1);
+    expect(state.update).not.toHaveBeenCalled();
+  });
+
+  it("counts a parent's profile as its starter narrowed it, as the server applies it", async () => {
+    setup({
+      mcpProfiles: { narrow: { servers: ["docs"], t3Tools: "all" } },
+      mcpThreadProfiles: { sub: "all" },
+    });
+    // The helper's starter picked `narrow` for it; only the server knows (fork.mcpProfileFacts).
+    state.starterPicks = { helper: "narrow" };
+    state.shells = [
+      shellOf("lead", "Lead"),
+      shellOf("helper", "Helper", "lead"),
+      shellOf("sub", "Sub", "helper"),
+    ];
+    await using screen = await render(<McpProfileSettings isProjectScope={false} />);
+    await expect
+      .element(
+        screen.getByText("Under Advanced: 1 thread pick gives more than the thread's parent has."),
+      )
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await expect
+      .element(
+        screen.getByText(
+          "With this pick the thread gets Servers: all · T3 tools: all. That is more than the parent's narrow (Servers: docs · T3 tools: all): a pick is never cut down to the parent's, so this thread gets the wider set.",
+        ),
+      )
+      .toBeVisible();
+    expect(state.factsAskedFor).toEqual(["helper", "lead", "sub"]);
     expect(state.update).not.toHaveBeenCalled();
   });
 
