@@ -1,0 +1,62 @@
+// Fork (MCP profiles, fork issue 875): the thread menu's builder takes the MCP profile entry.
+import { ServerSettings } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  buildThreadActionMenuItems,
+  type ThreadActionMenuState,
+} from "../../threadActionMenu.logic";
+import { type McpProfileShell, mcpProfileMenuState } from "./threadMcpProfile.logic";
+
+const baseState: ThreadActionMenuState = {
+  canOperate: true,
+  branch: null,
+  projectFilter: null,
+  isPinned: false,
+  isSettled: false,
+  autoSettleEnabled: true,
+  isSnoozed: false,
+  canSnoozeNow: true,
+  isRegeneratingTitle: false,
+  isRunning: false,
+  hasCompletedRun: true,
+  supports: {
+    settlement: true,
+    autoSettleOptOut: true,
+    snooze: true,
+    pinning: true,
+    titleRegeneration: true,
+  },
+  snoozePresets: [],
+};
+
+const shell = {
+  id: "t1",
+  projectId: "project-1",
+  lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "t1" },
+} as unknown as McpProfileShell;
+
+const settings = Schema.decodeSync(ServerSettings)({
+  mcpProfiles: { docs: { servers: ["docs"], t3Tools: "all" } },
+});
+
+describe("the thread menu's MCP profile entry", () => {
+  it("is in the menu, just before Copy, when its caller fills it", () => {
+    const forkMcpProfile = mcpProfileMenuState(
+      settings,
+      "t1",
+      [shell],
+      { _tag: "Unknown", message: "Reading which MCP profile the server applies." },
+      true,
+    );
+    const ids = buildThreadActionMenuItems({ ...baseState, forkMcpProfile }).map((item) => item.id);
+    expect(ids).toContain("mcp-profile");
+    expect(ids[ids.indexOf("mcp-profile") + 1]).toBe("copy");
+  });
+
+  it("is not in the menu when its caller leaves it out", () => {
+    const ids = buildThreadActionMenuItems(baseState).map((item) => item.id);
+    expect(ids).not.toContain("mcp-profile");
+  });
+});
