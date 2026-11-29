@@ -2240,6 +2240,13 @@ class Filler:
                                        if c.get('live', c.get('status') not in SETTLED)}
         return rec.get('taskId') in self.other_live[parent]
 
+    def runs_named_like(self, bid, ids):
+        """The ids of `ids` named like the runs (<bid>.r<n>) of a repeating backlog item `bid`: such an item and a run
+        would share one started/ and requests/ record. The timer refuses that repeating item while one is there;
+        `slot-filler add` refuses either side before it is written, with this same rule."""
+        run = re.compile(re.escape(bid) + r'\.r\d+')
+        return sorted(i for i in ids if run.fullmatch(i))
+
     def collect_backlog(self, queue_ids):
         """The backlog's items that may start now, each as the run it would be: a one-off keeps its id and moves to
         started/ like a queue item; a repeating one stays and each run is <id>.r<n>, never two runs at once."""
@@ -2263,7 +2270,7 @@ class Filler:
                 self.note(key, f'not starting backlog/{name}: it expired at {it["expires"]}; delete it')
                 continue
             rep = it.get('repeat')
-            clash = sorted(i for i in others if rep is not None and re.fullmatch(re.escape(bid) + r'\.r\d+', i))
+            clash = self.runs_named_like(bid, others) if rep is not None else []
             if clash:
                 self.note(key, f'refused backlog/{name}: another item is named like its runs ({", ".join(clash)}), '
                           'so they would share one started/ record: rename that item; kept')
@@ -2673,6 +2680,26 @@ def add_problem(f, it, backlog):
                 'name another kind or other machines')
     if os.path.exists(os.path.join(f.inflight_dir, name)):
         return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
+    queue_ids = {os.path.basename(p)[:-5] for p in f.queue_files()}
+    backlog_paths = f.queue_files(f.backlog_dir)
+    backlog_ids = {os.path.basename(p)[:-5] for p in backlog_paths}
+    # The timer refuses a repeating backlog item while another queue or backlog item is named like its runs
+    # (collect_backlog, the same runs_named_like): refuse both sides here, so the timer never has to.
+    if backlog and it.get('repeat') is not None:
+        clash = f.runs_named_like(iid, queue_ids | backlog_ids)
+        if clash:
+            return (f'it repeats, and its runs would be named like {", ".join(clash)[:200]} (they would share one '
+                    'started/ record, so the timer would refuse it): use a new id, or rename that item')
+    for path in backlog_paths:
+        bid = os.path.basename(path)[:-5]
+        if bid == iid or bid in queue_ids or not f.runs_named_like(bid, {iid}):
+            continue
+        other, bad = f.read_item(path, backlog=True)
+        exp = parse_time((other or {}).get('expires'))
+        if bad or other.get('repeat') is None or (exp is not None and f.w.now() >= exp):
+            continue        # the timer never runs that one, so it checks no clash for it
+        return (f'{iid} is named like the runs of the repeating backlog item {bid} (backlog/{bid}.json): they would '
+                f'share one started/ record, and the timer would refuse {bid} from then on: use a new id')
     if backlog:
         if os.path.exists(os.path.join(f.q, name)):
             return f'the queue has an item with the id {iid}: use a new id'
@@ -2693,14 +2720,32 @@ def same_item(path, item):
         return False
 
 
+def same_started(path, it):
+    """Whether started/<id>.json is the start of this checked item: every field an item has is as the timer read
+    it (defaults filled in), except `account`, which the start may have picked (one of the item's, or a default)."""
+    try:
+        rec = read_json(path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    gone = object()
+    if any(rec.get(k, gone) != it.get(k, gone) for k in ADD_FIELDS + ADD_BACKLOG_FIELDS if k != 'account'):
+        return False
+    return it.get('account') is None or rec.get('account') in account_list(it['account'])
+
+
 def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, wait_s=ADD_LOCK_WAIT_S):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
     be), 3 refused (nothing written), 4 a filler run held the lock for wait_s seconds (nothing written).
 
     It holds the timer's run lock from the check to the write, so no run starts or moves an item of that id
-    in between (a run that finds the lock held exits and the next one goes on)."""
+    in between (a run that finds the lock held exits and the next one goes on). --check takes no lock and creates
+    nothing (no stateDir, no lock file): it writes nothing, so a run in between can only make its answer stale."""
     out, err = out or sys.stdout, err or sys.stderr
+    if check:
+        return add_locked(cfg, text, backlog, check, world, out, err)
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -2738,6 +2783,11 @@ def add_locked(cfg, text, backlog, check, world, out, err):
     if not isinstance(iid, str) or not ID_RE.match(iid):
         return refuse('"id" is required and uses only letters, digits, . _ - (at most 100)')
     it, why = f.check_item(json.loads(text), iid, backlog=backlog)   # a copy: the file keeps what was given
+    done = os.path.join(f.started_dir, iid + '.json')
+    if not why and (not backlog or it.get('repeat') is None) and same_started(done, it):
+        # a retry after the timer started it (say after a timeout): the same item, nothing to do
+        print(f'{iid}: already started, the same item ({done})', file=out)
+        return 0
     why = why or add_problem(f, it, backlog)
     folder = f.backlog_dir if backlog else f.q
     path = os.path.join(folder, iid + '.json')

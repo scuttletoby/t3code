@@ -1408,7 +1408,12 @@ class AddItem(Base):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1'])
-        rc, _, err = self.add(it)                                  # it ran already: a new id is needed
+        before = self.snapshot()
+        rc, out, err = self.add(it)                                # a retry after the start: the same item
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w1: already started, the same item', out)
+        self.assertEqual(self.snapshot(), before)                  # nothing written, nothing starts again
+        rc, _, err = self.add(dict(it, title='Another task'))      # other content: a new id is needed
         self.assertEqual(rc, 3)
         self.assertIn('started/w1.json exists (already started): use a new id', err)
         self.write('state/inflight/w2.json', '{}')
@@ -1418,15 +1423,18 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), ['started'])
 
     def test_check_writes_nothing(self):
+        it = self.spec('w1')
         before = self.snapshot()
-        rc, out, _ = self.add(self.spec('w1'), check=True)
+        rc, out, _ = self.add(it, check=True)
         self.assertEqual(rc, 0)
         self.assertIn('w1: ok, would be added to the queue', out)
-        after = self.snapshot()
-        after.pop(os.path.join(self.state, 'filler.lock'), None)
-        after = {k: v for k, v in after.items() if not k.endswith('briefs/w1.md')}
-        self.assertEqual(after, before)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(os.path.exists(self.state))               # no state folder, no lock file
         self.assertEqual(self.queue_names(), [])
+        rc, _, err = self.add(dict(it, kind='nope'), check=True)
+        self.assertEqual(rc, 3)
+        self.assertIn('"kind" must be one of', err)
+        self.assertEqual(self.snapshot(), before)
 
     def test_a_file_written_meanwhile_is_never_replaced(self):
         it = self.spec('w1')
@@ -1483,6 +1491,40 @@ class AddItem(Base):
         self.assertEqual(self.add(self.spec('w1'))[0], 0)
         rc, _, err = self.add(self.spec('w1'), backlog=True)
         self.assertIn('the queue has an item with the id w1', err)
+
+    def timer_refuses_runs_of(self, bid):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        return any(f'refused backlog/{bid}.json: another item is named like its runs' in l for l in self.log_lines())
+
+    def test_an_id_named_like_the_runs_of_a_repeating_backlog_item_is_refused(self):
+        self.assertEqual(self.add(self.spec('foo', repeat=30), backlog=True)[0], 0)
+        self.assertEqual(self.add(self.spec('once'), backlog=True)[0], 0)          # a one-off: no runs named .r<n>
+        for it, backlog in ((self.spec('foo.r3'), False), (self.spec('foo.r1', repeat=5), True)):
+            with self.subTest(id=it['id'], backlog=backlog):
+                rc, out, err = self.add(it, backlog=backlog)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn(f'{it["id"]} is named like the runs of the repeating backlog item foo', err)
+        self.assertEqual(self.queue_names(), [])
+        self.assertEqual(self.add(self.spec('once.r1'))[0], 0)
+        self.assertEqual(self.add(self.spec('foo.rx'))[0], 0)                      # not <id>.r<n>
+        self.assertFalse(self.timer_refuses_runs_of('foo'))                        # the standing item still runs
+        self.item('foo.r3')                                                        # the refused one, by hand
+        self.assertTrue(self.timer_refuses_runs_of('foo'))                         # the timer refuses the same clash
+
+    def test_a_repeating_backlog_item_whose_runs_an_item_is_named_like_is_refused(self):
+        self.assertEqual(self.add(self.spec('bar.r1'))[0], 0)
+        self.assertEqual(self.add(self.spec('baz.r2'), backlog=True)[0], 0)
+        for bid, other in (('bar', 'bar.r1'), ('baz', 'baz.r2')):
+            with self.subTest(id=bid):
+                rc, out, err = self.add(self.spec(bid, repeat=30), backlog=True)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn(f'its runs would be named like {other}', err)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'backlog', 'bar.json')))
+        self.assertEqual(self.add(self.spec('bar'), backlog=True)[0], 0)           # a one-off: no runs
+        os.remove(os.path.join(self.tmp, 'backlog', 'bar.json'))
+        self.item('bar', folder=os.path.join(self.tmp, 'backlog'), repeat=30)     # the refused one, by hand
+        self.assertTrue(self.timer_refuses_runs_of('bar'))                         # the timer refuses the same clash
 
     def test_add_from_the_command_line(self):
         path = self.write('cfg.json', json.dumps(self.cfg))
@@ -3558,6 +3600,21 @@ MUTATIONS = {
         'AddItem.test_a_running_filler_holds_the_add_until_it_ends'),
     'add refuses a field it does not know': (
         "    if odd:\n", "    if False:\n", 'AddItem.test_bad_fields_are_refused_at_once_and_nothing_is_written'),
+    'add refuses an id named like the runs of a repeating backlog item': (
+        "bid in queue_ids or not f.runs_named_like(bid, {iid}):", "True:",
+        'AddItem.test_an_id_named_like_the_runs_of_a_repeating_backlog_item_is_refused'),
+    'add refuses a repeating backlog item an item is named like the runs of': (
+        "        clash = f.runs_named_like(iid, queue_ids | backlog_ids)\n", "        clash = []\n",
+        'AddItem.test_a_repeating_backlog_item_whose_runs_an_item_is_named_like_is_refused'),
+    'the timer refuses a repeating backlog item an item is named like the runs of': (
+        "            clash = self.runs_named_like(bid, others) if rep is not None else []\n", "            clash = []\n",
+        'AddItem.test_a_repeating_backlog_item_whose_runs_an_item_is_named_like_is_refused'),
+    'add of the same item after its start is fine': (
+        "is None) and same_started(done, it):", "is None) and False:",
+        'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
+    'add --check takes no lock': (
+        "    if check:\n        return add_locked(", "    if False:\n        return add_locked(",
+        'AddItem.test_check_writes_nothing'),
     'an item asks for its own capacityMb': (
         "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
         'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),
