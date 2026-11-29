@@ -151,6 +151,7 @@ fork-kit/gardener/tests/checks.test.py unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
+fork-kit/labels/tests/labels.test.py unittest
 fork-kit/golive/tests/back.test.py ~100s unittest
 fork-kit/golive/tests/check.test.py unittest
 fork-kit/golive/tests/contract.test.py unittest
