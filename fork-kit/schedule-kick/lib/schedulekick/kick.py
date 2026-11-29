@@ -48,10 +48,12 @@ REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
 ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
 HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass'}
-KEEP_ON_KEYS = {'repo', 'workflows'}
+KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
 MAX_KEEP_ON_WORKFLOWS = 20
+MAX_KEEP_ON_OFF = 100                       # an `every` entry's workflows meant to be off
+MAX_OFF_REASON = 200
 
 USAGE = """usage: schedule-kick tick [--config FILE] [--state-dir DIR]
        schedule-kick keep-on [--config FILE] [--state-dir DIR]
@@ -61,7 +63,8 @@ USAGE = """usage: schedule-kick tick [--config FILE] [--state-dir DIR]
 
 tick    start each listed workflow whose last cron slot has no run yet (one workflow_dispatch at most per entry),
         then, for each `heads` entry, dispatch the workflow for trusted heads that have no run (at most maxPerPass)
-keep-on turn each workflow a `keepOn` entry names back on if it was switched off (never switches one off)
+keep-on turn each workflow a `keepOn` entry names (or, with `every`, each one not in its `off` list) back on if it
+        was switched off (never switches one off)
 check   read the config and print each entry's last slot; no network
 status  print the last tick's status file (--keep-on: the last keep-on pass's); exit 1 unless it was fine
 late-check  in a GitHub Actions job of a listed workflow: skip=true in $GITHUB_OUTPUT when this is the first
@@ -97,8 +100,11 @@ class HeadsEntry:
 
 
 class KeepOnEntry:
-    def __init__(self, repo, workflows):
-        self.repo, self.workflows = repo, workflows
+    """`workflows`: the named workflows kept on. `every`: every workflow of the repository is kept on except the
+    ones `off` names, each with the reason it is meant to be off."""
+
+    def __init__(self, repo, workflows, every=False, off=None):
+        self.repo, self.workflows, self.every, self.off = repo, workflows, every, dict(off or {})
 
 
 class Config:
@@ -282,7 +288,25 @@ def _heads_entry(raw, n):
 def _keep_on_entry(raw, n):
     where = f'keepOn[{n}]'
     _object(raw, where, KEEP_ON_KEYS)
-    repo, workflows = _repo(raw, where), raw.get('workflows')
+    repo, workflows, every = _repo(raw, where), raw.get('workflows'), raw.get('every', False)
+    if type(every) is not bool:
+        raise ConfigError(f'{where}.every must be true or false')
+    if every:
+        if 'workflows' in raw:
+            raise ConfigError(f'{where}: give "workflows" or "every": true, not both')
+        off = raw.get('off')
+        if not isinstance(off, dict) or len(off) > MAX_KEEP_ON_OFF:
+            raise ConfigError(f'{where}.off must be an object of at most {MAX_KEEP_ON_OFF} workflow file names, '
+                              'each with the reason it is meant to be off ({} when none is: "every" turns on all the '
+                              'others)')
+        for name, why in off.items():
+            _workflow(name, f'{where}.off name')
+            if not isinstance(why, str) or not why.strip() or len(why) > MAX_OFF_REASON:
+                raise ConfigError(f'{where}.off[{name!r}] must be the reason it is meant to be off '
+                                  f'(1 to {MAX_OFF_REASON} characters)')
+        return KeepOnEntry(repo, [], True, off)
+    if 'off' in raw:
+        raise ConfigError(f'{where}.off goes with "every": true (a named entry keeps on only what it names)')
     if not isinstance(workflows, list) or not 1 <= len(workflows) <= MAX_KEEP_ON_WORKFLOWS:
         raise ConfigError(f'{where}.workflows must be a list of 1 to {MAX_KEEP_ON_WORKFLOWS} workflow file names')
     names = [_workflow(w, f'{where}.workflows[{i}]') for i, w in enumerate(workflows)]
@@ -678,7 +702,11 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             print(f'{h.repo} {h.workflow}: heads without a run get one dispatch after {h.grace.seconds // 60} min, '
                   f'at most {h.per_pass} a pass', file=out)
         for k in cfg.keep_on:
-            print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}', file=out)
+            if k.every:
+                off = f'{len(k.off)} meant to be off: {", ".join(sorted(k.off))}' if k.off else 'none meant to be off'
+                print(f'{k.repo}: keep-on turns back on every workflow ({off})', file=out)
+            else:
+                print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}', file=out)
         print(f'config fine: {len(cfg.entries)} entries, {len(cfg.heads)} heads, {len(cfg.keep_on)} keepOn, '
               f'auth {cfg.auth[0]}', file=out)
         return 0

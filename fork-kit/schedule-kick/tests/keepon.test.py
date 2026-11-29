@@ -8,7 +8,9 @@ The rules: only the named workflows, only from the off states it knows, never a 
 call); one list call per entry a pass. The state question: runs again (on: no call; two passes at once: the second
 does nothing), stops half-way (turned on, state not written: the next pass finds it on), old, broken or empty state
 (read as empty), a target that is gone or in a state it does not know (error, alert at most once an hour), and API
-errors (error and alert; a rate limit pauses). RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
+errors (error and alert; a rate limit pauses). `every` entries (class Every): each workflow but the ones `off`
+names, the owner told of a first re-enable, a full page refused, and the config's reasons.
+RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
 """
 import datetime, fcntl, io, json, os, re, shutil, sys, tempfile, unittest, urllib.error
@@ -61,6 +63,19 @@ class KeepOn(unittest.TestCase):
         self.assertIn(f'schedule-kick keep-on: ALERT {REPO} fork-tests.yml: was disabled_manually: turned back on', out)
         self.assertEqual(self.status()['targets'][f'{REPO} fork-tests.yml']['result'], 're-enabled')
         self.assertEqual(self.alerts, [])                       # routine: the journal line, no message to the owner
+
+    def test_a_re_enable_says_what_github_tells_about_who_switched_it_off(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually',
+                                                'fork-follow': 'disabled_inactivity'})}
+        code, out = self.keep_on()
+        self.assertEqual(code, 0, out)
+        self.assertIn('fork-tests.yml: was disabled_manually: turned back on (re-enable number 1 since the state '
+                      'began); GitHub says a person or a token switched it off (the repository API does not say who; '
+                      "the owner's security log does: action:workflows.disable_workflow)", out)
+        self.assertIn('fork-follow.yml: was disabled_inactivity: turned back on (re-enable number 1 since the state '
+                      'began); GitHub switched it off itself, after 60 days without activity', out)
+        self.assertIn('GitHub says a person or a token',
+                      self.status()['targets'][f'{REPO} fork-tests.yml']['message'])
 
     def test_only_the_named_workflows_are_touched(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active',
@@ -222,6 +237,105 @@ class KeepOn(unittest.TestCase):
         self.assertIn('no keepOn', out.getvalue())
 
 
+class Every(unittest.TestCase):
+    """`"every": true`: every workflow of the repository is kept on except the ones `off` names with a reason."""
+
+    OFF = {'ci.yml': "upstream's CI; the fork runs fork-tests", 'release.yml': "upstream's release"}
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='schedule-kick-every-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.folder = kick.state_folder(os.path.join(self.tmp, 'state'))
+        self.api = FakeApi(NOW)
+        self.alerts = []
+        self.cfg = kick.Config('cfg.json', ('tokenFile', '/x'), [], [],
+                               [kick.KeepOnEntry(REPO, [], True, self.OFF)])
+
+    def send(self, text):
+        self.alerts.append(text)
+        return True, ''
+
+    def keep_on(self, now=NOW):
+        out, err = io.StringIO(), io.StringIO()
+        code = keepon.run(self.cfg, self.folder, self.api, now, out, err, kick.write_json, kick.waiting_until,
+                          kick.pause, kick.epoch, kick.MIN_REMAINING, send=self.send)
+        return code, out.getvalue() + err.getvalue()
+
+    def status(self):
+        with open(os.path.join(self.folder, 'keep-on-status.json')) as f:
+            return json.load(f)['targets']
+
+    def enables(self):
+        return [c[2] for c in self.api.calls if c[0] == 'enable']
+
+    def test_every_workflow_is_kept_on_but_the_ones_meant_to_be_off(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'nightly': 'disabled_inactivity',
+                                                'ci': 'disabled_manually', 'release': 'active',
+                                                'old': 'deleted', 'fork-follow': 'active'})}
+        code, out = self.keep_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(self.enables()), [1, 2])        # ci stays off, release is never switched off
+        st = self.status()
+        self.assertEqual(st[f'{REPO} ci.yml'], {'result': 'off', 'message': 'disabled_manually, as meant: '
+                                                 "upstream's CI; the fork runs fork-tests"})
+        self.assertIn('listed as off but active', st[f'{REPO} release.yml']['message'])
+        self.assertEqual(st[f'{REPO} fork-follow.yml']['result'], 'on')
+        self.assertNotIn(f'{REPO} old.yml', st)                 # a deleted workflow is not kept on
+        self.assertIn(f'ALERT {REPO} nightly.yml: was disabled_inactivity: turned back on', out)
+
+    def test_the_owner_hears_of_the_first_re_enable_of_each_workflow_only(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'ci': 'disabled_manually'})}
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn(f'{REPO} fork-tests.yml: keep-on turned it back on', self.alerts[0])
+        self.assertIn('add it to "off" with the reason', self.alerts[0])
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'      # switched off again: routine now
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
+        self.assertEqual((len(self.enables()), len(self.alerts)), (2, 1))
+
+    def test_a_full_page_is_an_error_since_it_cannot_tell_it_saw_every_workflow(self):
+        self.api.workflow_rows = {REPO: [{'id': n, 'path': f'.github/workflows/w{n}.yml', 'state': 'disabled_manually'}
+                                         for n in range(1, github.LIST_LIMIT + 1)]}
+        code, out = self.keep_on()
+        self.assertEqual((code, self.enables()), (1, []))
+        self.assertIn('a full page', self.alerts[0])
+        self.assertIn(f'{REPO} (every workflow)', self.alerts[0])
+
+    def test_a_list_error_names_the_whole_entry(self):
+        self.api.fail['workflows'] = github.ApiError('HTTP 502', status=502)
+        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual(self.status()[f'{REPO} *']['result'], 'error')
+        self.assertIn(f'{REPO} (every workflow): keep-on cannot keep it on: cannot list', self.alerts[0])
+
+    def test_the_config_needs_the_off_list_and_a_reason_for_each(self):
+        path, token = os.path.join(self.tmp, 'config.json'), os.path.join(self.tmp, 'token')
+        with open(token, 'w') as f:
+            f.write('t0ken\n')
+        os.chmod(token, 0o600)
+
+        def load(entry):
+            with open(path, 'w') as f:
+                json.dump({'version': 1, 'auth': {'tokenFile': token}, 'keepOn': [entry]}, f)
+            return kick.load_config(path)
+        got = load({'repo': REPO, 'every': True, 'off': {'ci.yml': 'upstream CI'}}).keep_on[0]
+        self.assertEqual((got.every, got.off, got.workflows), (True, {'ci.yml': 'upstream CI'}, []))
+        self.assertFalse(load({'repo': REPO, 'workflows': ['a.yml']}).keep_on[0].every)
+        for bad, why in (({'repo': REPO, 'every': True}, '.off must be an object'),
+                         ({'repo': REPO, 'every': True, 'off': {'ci.yml': ' '}}, 'the reason it is meant to be off'),
+                         ({'repo': REPO, 'every': True, 'off': {'ci.yml': 3}}, 'the reason it is meant to be off'),
+                         ({'repo': REPO, 'every': True, 'off': {'../x.yml': 'r'}}, 'is not a workflow file name'),
+                         ({'repo': REPO, 'every': True, 'off': {}, 'workflows': ['a.yml']}, 'not both'),
+                         ({'repo': REPO, 'workflows': ['a.yml'], 'off': {'b.yml': 'r'}}, 'goes with "every"'),
+                         ({'repo': REPO, 'every': 'yes', 'off': {}}, 'every must be true or false')):
+            with self.assertRaises(kick.ConfigError, msg=bad) as e:
+                load(bad)
+            self.assertIn(why, str(e.exception))
+        load({'repo': REPO, 'every': True, 'off': {'ci.yml': 'upstream CI'}})
+        out = io.StringIO()
+        self.assertEqual(kick.main(['check', '--config', path], out=out, err=io.StringIO()), 0)
+        self.assertIn(f'{REPO}: keep-on turns back on every workflow (1 meant to be off: ci.yml)', out.getvalue())
+
+
 class Clients(unittest.TestCase):
     """The REST calls of TokenApi, read off a fake opener (no socket), and gh-as's arguments."""
 
@@ -320,6 +434,16 @@ class RedCheck(unittest.TestCase):
             'a pause is never shortened': ('kick', '    if current is not None and current > until:\n        return\n',
                                            '',
                                            'KeepOn.test_a_low_budget_never_shortens_a_rate_limit_pause'),
+            'every: the off list': ('keepon', 'if name not in entry.off and', 'if',
+                                    'Every.test_every_workflow_is_kept_on_but_the_ones_meant_to_be_off'),
+            'every: a deleted file': ('keepon', "and by_file[name]['state'] != GONE]", ']',
+                                      'Every.test_every_workflow_is_kept_on_but_the_ones_meant_to_be_off'),
+            'every: first re-enable only': ('keepon', "if entry.every and t['reenabled'] == 1:", 'if entry.every:',
+                                            'Every.test_the_owner_hears_of_the_first_re_enable_of_each_workflow_only'),
+            'every: a full page': ('keepon', 'if len(rows) >= LIST_LIMIT:', 'if False:',
+                                   'Every.test_a_full_page_is_an_error_since_it_cannot_tell_it_saw_every_workflow'),
+            'every: reasons': ('kick', 'if not isinstance(why, str) or not why.strip() or', 'if',
+                               'Every.test_the_config_needs_the_off_list_and_a_reason_for_each'),
             'status code kept': ('github', 'retry_after, e.code) from None', 'retry_after) from None',
                                  'Clients.test_token_api_keeps_the_status_of_a_refusal'),
         })

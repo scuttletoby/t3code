@@ -50,12 +50,19 @@ with placeholder names:
     }
   ],
   "heads": [{ "repo": "OWNER/REPO", "workflow": "tests.yml", "graceMinutes": 10, "maxPerPass": 3 }],
-  "keepOn": [{ "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"] }]
+  "keepOn": [
+    { "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"] },
+    {
+      "repo": "OWNER/OTHER",
+      "every": true,
+      "off": { "release.yml": "upstream's release; this fork never publishes" }
+    }
+  ]
 }
 ```
 
 `entries`, `heads` and `keepOn` are each optional, but a config needs at least one entry in one of them. `heads`
-and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and [Keep-on](#keep-on-turn-named-workflows-back-on).
+and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and [Keep-on](#keep-on-turn-workflows-back-on).
 
 - `cron` is a copy of the workflow's own `schedule` line. Each field takes a number, `*`, `A-B`, `*/N`, `A-B/N`
   or a comma list of those. Anything else (names such as `MON`, `@daily`, `?`, `L`, six fields, `5/15`) is
@@ -164,7 +171,7 @@ the tick. With `ghAs` the App needs Actions write and read access to pull reques
 
 Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) plus at most `maxPerPass` dispatches.
 
-## Keep-on: turn named workflows back on
+## Keep-on: turn workflows back on
 
 `schedule-kick keep-on` (its own timer, every 15 seconds) makes one workflow-list call per `keepOn` entry and turns
 back on (`PUT .../enable`) each workflow the entry names that is `disabled_manually` or `disabled_inactivity`. Each
@@ -178,6 +185,21 @@ per re-enable. `schedule-kick status --keep-on` prints the last pass. Runs again
 two passes at once: the second does nothing (its own lock). Stopped after a re-enable, before the state is written:
 the next pass finds it on. A broken state file reads as empty. A rate limit pauses keep-on until GitHub's reset
 (or `retry-after`); a low budget seen later in the same pass never shortens that pause.
+
+Each re-enable line also says what GitHub's state tells about who switched it off: `disabled_manually` is a person or
+a token (the repository's API does not say which; the owner's security log does, `action:workflows.disable_workflow`),
+`disabled_inactivity` is GitHub itself, after 60 days without activity in the repository.
+
+**Every workflow of a repository.** An entry with `"every": true` and an `off` object, in place of `workflows`, keeps
+every workflow of the repository on except the ones `off` names, each with the reason it is meant to be off (1 to 200
+characters, at most 100 names). `off` is required: `{}` is the owner's word that none is meant to be off. Before
+switching an entry to `every`, list each workflow that is off today on purpose (`gh workflow list --all -R
+OWNER/REPO`), including the ones whose file is gone but that GitHub still lists: otherwise the first pass turns them
+on. A workflow in `off` is left as it is (keep-on never switches one off; one that is on reads `listed as off but
+active` in the status). A workflow GitHub lists as `deleted` is skipped. The first re-enable of each workflow also
+sends an alert-channel message ("if it is meant to be off, add it to off with the reason"); later ones are journal
+lines, as for named entries. The entry reads one page of the list (100 workflows): a full page is an error, since it
+cannot tell it saw them all. The status names a list error as `OWNER/REPO (every workflow)`.
 
 ## Late schedule runs
 

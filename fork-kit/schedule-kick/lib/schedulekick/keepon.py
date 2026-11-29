@@ -9,18 +9,32 @@ counts in keep-on-status.json; a target it cannot turn back on (missing, a state
 is an error line, exit 1, and an alert through the machine's alert channel (fork-kit/common/README.md), at most once
 an hour for each target.
 
+An entry with `"every": true` keeps every workflow of its repository on except the ones its `off` list names, each
+with the reason it is meant to be off. The first time it turns one back on, the owner also gets an alert-channel
+message (a workflow switched off on purpose but missing from `off` is noticed, not kept on silently). It reads one
+page of the list; a full page is an error, since it cannot tell it saw every workflow.
+
+Each re-enable says what GitHub's state tells about who switched it off (WHO): `disabled_manually` is a person or a
+token (the repository's API does not say which), `disabled_inactivity` is GitHub itself.
+
 It never switches a workflow off, and it never touches a workflow its entry does not name: the GitHub client has no
-call that switches one off (github.py), and only the named rows are read.
+call that switches one off (github.py), and only the named rows (or, with `every`, the rows not in `off`) are acted on.
 """
 import datetime, fcntl, json, os, subprocess
 
-from .github import ApiError, iso
+from .github import LIST_LIMIT, ApiError, iso
 
 TURNED_ON = ('disabled_manually', 'disabled_inactivity')   # the off states keep-on turns back on
 ALERT_EVERY = datetime.timedelta(hours=1)                    # one alert channel message per target and hour at most
 VERSION = 1
 KIT = 'schedule-kick'
 EVENT = 'workflow-off'
+WHO = {   # what GitHub's workflow state says about who switched a workflow off
+    'disabled_manually': 'GitHub says a person or a token switched it off (the repository API does not say who; '
+                         "the owner's security log does: action:workflows.disable_workflow)",
+    'disabled_inactivity': 'GitHub switched it off itself, after 60 days without activity in the repository',
+}
+GONE = 'deleted'          # a workflow whose file is gone: nothing to keep on
 
 
 def _load(path, warn):
@@ -75,7 +89,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     path = os.path.join(folder, 'keep-on.json')
     state = _load(path, lambda m: print(f'schedule-kick keep-on: {m}', file=err))
     keys = {f'{e.repo.lower()} {w}' for e in cfg.keep_on for w in e.workflows}
-    state['targets'] = {k: v for k, v in state['targets'].items() if k in keys}
+    every = tuple(f'{e.repo.lower()} ' for e in cfg.keep_on if e.every)
+    state['targets'] = {k: v for k, v in state['targets'].items() if k in keys or k.startswith(every)}
     status, failed = {}, False
     paused = waiting_until(state.get('pauseUntil'), now)
 
@@ -93,7 +108,9 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         status[key] = {'result': 'error', 'message': message}
 
     for entry in cfg.keep_on:
-        targets = [(f'{entry.repo.lower()} {w}', f'{entry.repo} {w}', w) for w in entry.workflows]
+        prefix = f'{entry.repo.lower()} '
+        whole = (f'{prefix}*', f'{entry.repo} (every workflow)', None)
+        targets = [(f'{prefix}{w}', f'{entry.repo} {w}', w) for w in entry.workflows] if not entry.every else [whole]
         if paused is not None:
             for key, _, _ in targets:
                 status[key] = {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'}
@@ -113,6 +130,22 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         for r in rows:
             if r['path'].startswith('.github/workflows/'):
                 by_file.setdefault(r['path'][len('.github/workflows/'):], r)
+        if entry.every:
+            if len(rows) >= LIST_LIMIT:
+                problem(whole[0], whole[1], f'{len(rows)} workflows listed, a full page: keep-on reads one page and '
+                        'cannot tell it saw them all (name the workflows instead)')
+                failed = True
+                continue
+            for name, why in entry.off.items():
+                r = by_file.get(name)
+                note = ('listed as off but not in the repository (renamed or deleted? the entry can drop it)'
+                        if r is None else f'listed as off but {r["state"]}: keep-on never switches a workflow off'
+                        if r['state'] == 'active' else f'{r["state"]}, as meant: {why}')
+                status[f'{prefix}{name}'] = {'result': 'off', 'message': note}
+            targets = [(f'{prefix}{name}', f'{entry.repo} {name}', name) for name in sorted(by_file)
+                       if name not in entry.off and by_file[name]['state'] != GONE]
+            kept = {key for key, _, _ in targets}
+            state['targets'] = {k: v for k, v in state['targets'].items() if not k.startswith(prefix) or k in kept}
         for key, label, workflow in targets:
             if paused is not None:          # a rate limit earlier in this pass: no more calls
                 status[key] = {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'}
@@ -146,8 +179,15 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             t['reenabled'] = int(t.get('reenabled', 0)) + 1 if type(t.get('reenabled', 0)) is int else 1
             t['lastReenabled'] = iso(now)
             t['lastState'] = r['state']
-            message = f'was {r["state"]}: turned back on (re-enable number {t["reenabled"]} since the state began)'
+            message = (f'was {r["state"]}: turned back on (re-enable number {t["reenabled"]} since the state began); '
+                       f'{WHO[r["state"]]}')
             print(f'schedule-kick keep-on: ALERT {label}: {message}', file=out)
+            if entry.every and t['reenabled'] == 1:
+                sent, why = send(f'{label}: keep-on turned it back on. It was {r["state"]} and is not in the entry\'s '
+                                 f'"off" list; {WHO[r["state"]]}. If it is meant to be off, add it to "off" with the '
+                                 'reason.')
+                if not sent:
+                    print(f'schedule-kick keep-on: {label}: {why}', file=err)
             status[key] = {'result': 're-enabled', 'message': message}
         remaining = getattr(api, 'remaining', None)
         if remaining is not None and remaining < min_remaining:
