@@ -365,19 +365,27 @@ fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort,
 lens on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
-and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens, `weightRunners` per weight); a field written out while `preset` is `off` does nothing. A
+and reports of at most 60000 characters, with no second reviewer. A field written out wins over the
+preset's (`lensRunners` per lens, `weightRunners` and `secondReviewers` per weight); a field written out while `preset` is `off` does nothing. A
 fork update may change the preset's values; write the fields out to keep them fixed. Efforts an
 agent may not use are the model policy's, not this setting's.
 
-Fields: `runner` and each `lensRunners` and `weightRunners` entry are `{driver, model, effort}` (a
+Fields: `runner` and each `lensRunners`, `weightRunners` and `secondReviewers` entry are `{driver, model, effort}` (a
 driver kind, not a provider instance), and a lens name is not a built-in object key such as
 `constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight the repo's
 config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A lens runs
 on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its change's
 `weightRunners` entry, else `runner`; the preset sets no weight runner, so without the field every
 lens keeps `runner`. To run normal changes at `medium` and every lens of a critical change at
-`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`. An
+`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`.
+`secondReviewers` (also by weight) adds a second reviewer, for example from another model family:
+with `secondReviewers: {"critical": {"driver": "codex", …}}`, `lens_start` also starts the lens
+`second-review` (the config's prompt of that name, else a built-in one) on that runner, with the
+other lenses of a critical change, and alone when they already read the head. The gate does not
+require it, but once it has posted, the gate reads it as any other lens: an open blocker or major
+holds the head, and it must read each new head, so `lens_start` starts it again on a new head even
+after its weight's entry is gone (then on the lens's usual runner). The model policy checks its
+runner as any lens's. A weight without an entry starts no second reviewer. An
 unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
 `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
 rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
