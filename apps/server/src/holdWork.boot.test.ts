@@ -398,6 +398,9 @@ const FORK_LAYER_SPANS = [
   // The `threadRoles` save check's thread lookup in `ForkLayers.layerRuntimeServices`. Without it
   // the app refuses every new role ("cannot be checked here") and nothing else fails.
   "ThreadRoleTargets.make",
+  // The assistant id for sender notes in `ForkLayers.layerRuntimeServices`. Without it the
+  // assistant's messages read as any agent's and nothing else fails.
+  "AssistantSenderRole.make",
   // The facts read's `factsCommand` runs in `ForkLayers.layerRuntimeServices`. Without them every
   // machine with a `factsCommand` reads "no process runner here" and nothing else fails.
   "FactsCommands.make",
