@@ -68,7 +68,10 @@ it.effect("fork tool context matches the fork's committed budget", () =>
     expect(
       measured,
       "Set forkAgentContextBudget.json to the measured value. Before you cut text to fit, run the evals that cover it (evals/README.md).",
-    ).toEqual({ mcpToolListJsonBytes: budget.mcpToolListJsonBytes });
+    ).toEqual({
+      mcpToolListJsonBytes: budget.mcpToolListJsonBytes,
+      laneToolsJsonBytesWhenLanesOn: budget.laneToolsJsonBytesWhenLanesOn,
+    });
   }).pipe(Effect.provide(layerForkTools)),
 );
 
