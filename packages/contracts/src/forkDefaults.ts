@@ -362,6 +362,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     reason: "Each device shows upstream's side panel until its owner turns the work panel on.",
     decidedIn: "#1136",
   },
+  {
+    scope: "client",
+    key: "assistantChatView",
+    default: true,
+    off: true,
+    reason:
+      "On, but it changes only the thread holding the assistant role, and no thread holds it until server.assistant (off) is turned on; so an untouched machine looks as upstream's.",
+    decidedIn: "#879",
+  },
 ];
 
 const FIELDS: Readonly<Record<ForkSettingScope, Readonly<Record<string, Schema.Top>>>> = {

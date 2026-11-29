@@ -60,6 +60,27 @@ const sameFields = (
   }
 };
 
+// Does a device's client settings file, old or new, draw the assistant's thread as texting, and
+// can a save turn it off?
+describe("assistantChatView", () => {
+  const decodeClient = Schema.decodeUnknownSync(ClientSettingsSchema);
+  const decodeClientPatch = Schema.decodeUnknownSync(ClientSettingsPatch);
+
+  it("is on for a device whose file never named it", () => {
+    expect(decodeClient({}).assistantChatView).toBe(true);
+  });
+
+  it("keeps a device's saved off", () => {
+    expect(decodeClient({ assistantChatView: false }).assistantChatView).toBe(false);
+  });
+
+  it("is a field a settings save may name, and a save without it leaves it out", () => {
+    expect(decodeClientPatch({ assistantChatView: false })).toEqual({ assistantChatView: false });
+    expect(decodeClientPatch({})).not.toHaveProperty("assistantChatView");
+    expect(() => decodeClientPatch({ assistantChatView: "no" })).toThrow();
+  });
+});
+
 // Does a device's client settings file, old or new, open the owner-questions page, and can a save
 // turn it off (fork issue 828)?
 describe("ownerQuestionsPage", () => {
