@@ -2147,6 +2147,8 @@ switch.
 - [playtest.md](playtest.md): the playtest adapter contract (steps, environment, exit codes).
 - [handoff.md](handoff.md): handoff instead of compaction (when, the quiet rule, the message).
 - [assistant.md](assistant.md): the assistant thread (setup, its profile, what it cannot do yet).
+- [phone-build.md](phone-build.md): the fork's Android app build (its own id and key, the owner's
+  one-time key set-up, limits).
 - [run-records.md](run-records.md): one record per agent run (usage, time, labels) and the weekly
   summary.
 - [delegate-prepare.md](delegate-prepare.md): set up a checkout (merge, install, baseline tests)
