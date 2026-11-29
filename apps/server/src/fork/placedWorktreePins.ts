@@ -127,11 +127,10 @@ export const makePlacedWorktreePins: Effect.Effect<PlacedWorktreePins | undefine
       Effect.map((pins) => (typeof pins === "string" ? new Map<string, PinRecord>() : pins)),
     );
     return {
-      get: (key) =>
-        Effect.gen(function* () {
-          const now = yield* DateTime.now;
-          return unexpired(yield* read, now).get(key)?.commitSha;
-        }),
+      get: Effect.fn("PlacedWorktreePins.get")(function* (key: string) {
+        const now = yield* DateTime.now;
+        return unexpired(yield* read, now).get(key)?.commitSha;
+      }),
       pin: (key, commitSha) =>
         lock.withPermits(1)(
           Effect.gen(function* () {
