@@ -481,8 +481,10 @@ class SharedVectors(unittest.TestCase):
     def test_the_unicode_table_is_this_pythons(self):   # T3 refuses text whose code points its Unicode assigns otherwise
         """Is py_unicode the table of the Unicode the gate pins (lens.PY_UNICODE), as far as this Python can tell? On a
         Python of that Unicode, every code point; on a newer one, each code point the table lists is assigned here (a
-        Unicode never unassigns one); on an older one, each code point assigned here is listed. The vectors' expected
-        reads use the table, never this Python's own Unicode, so they hold on any Python."""
+        Unicode never unassigns one); on an older one, each code point assigned here is listed. So another Unicode
+        checks one direction only: a newer Python cannot catch a table missing a code point, an older one cannot catch
+        an extra one. Only a Python of the pinned Unicode (CI's) catches both. The vectors' expected reads use the table,
+        never this Python's own Unicode, so they hold on any Python."""
         import unicodedata
         u = VECTORS['py_unicode']
         self.assertEqual(u['version'], lens.PY_UNICODE,

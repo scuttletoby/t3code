@@ -42,7 +42,10 @@ async function primaryGet(
 export type PromptMirrorRead =
   /** The thread is on another environment: this app cannot ask its server. */
   | { readonly type: "elsewhere" }
-  /** An older server without the route, a refused or failed call, or an answer of another shape. */
+  /**
+   * An older server without the route, a refused or failed call, an answer of another shape, or no
+   * primary environment known yet (read again later: the thread may be on it).
+   */
   | { readonly type: "failed" }
   | { readonly type: "read"; readonly mirror: PromptMirror };
 
@@ -50,7 +53,9 @@ export async function readPromptMirror(
   threadRef: ScopedThreadRef,
   options: { readonly signal?: AbortSignal } = {},
 ): Promise<PromptMirrorRead> {
-  if (readPrimaryEnvironmentId() !== threadRef.environmentId) return { type: "elsewhere" };
+  const primary = readPrimaryEnvironmentId();
+  if (primary === null) return { type: "failed" };
+  if (primary !== threadRef.environmentId) return { type: "elsewhere" };
   try {
     const response = await primaryGet(
       PROMPT_MIRROR_PATH,
