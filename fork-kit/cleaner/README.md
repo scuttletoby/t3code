@@ -241,35 +241,45 @@ For each repository listed in the machine file: the folders directly in `root` t
 clone **of that GitHub repository** (by the `origin` URL in the folder's own git config). Other folders in the same
 `root` are not looked at. One goes only when all of this holds:
 
-| Kept as                        | When                                                                                                                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `locked`                       | `git worktree lock` was used on it                                                                                                          |
-| `no branch`                    | HEAD is detached                                                                                                                            |
-| `no commit`                    | its branch has no commit: deleted under the worktree, or never had one                                                                      |
-| `open PR`                      | an open pull request has its branch                                                                                                         |
-| `base branch`                  | it is GitHub's default branch (`git ls-remote --symref`), or a pull request merges into its branch                                          |
-| `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                               |
-| `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                   |
-| `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                       |
-| `branch not listed`            | `branches` is set and the branch matches none of its patterns                                                                               |
-| `used under 24 h ago`          | in the last `usedHours` (24 or more): a file in it, its HEAD reflog, `HEAD`, `index`, `ORIG_HEAD`, `FETCH_HEAD` or `COMMIT_EDITMSG` changed |
-| `uncommitted or untracked`     | `git status` shows anything                                                                                                                 |
-| `ignored files`                | a file git ignores is in it that is not build output (see `regenerable`)                                                                    |
-| `hidden from git status`       | a file is marked skip-worktree or assume-unchanged                                                                                          |
-| `unfinished git operation`     | a merge, rebase, cherry-pick, revert or bisect is under way, or `index.lock`                                                                |
-| `refs of its own`              | it has `refs/worktree/*`, `refs/bisect/*` or `refs/rewritten/*`                                                                             |
-| `commits only in its reflog`   | worktree: a commit made with no branch checked out, that no branch ever held                                                                |
-| `worktrees hang off it`        | clone: git still lists a worktree whose folder is there (anywhere), or locked                                                               |
-| `stash entries`                | clone: `git stash list` is not empty                                                                                                        |
-| `commits GitHub does not have` | clone: a commit on any branch, tag or reflog that no ref on GitHub (`git ls-remote`) or listed pull request holds                           |
-| `tags GitHub does not have`    | clone: a tag GitHub does not have with the same name and object                                                                             |
-| `origin on this machine`       | clone: a URL git really uses for `origin` (after `insteadOf`) is a folder or host on this machine                                           |
-| `git: unpushed commits`, ...   | a submodule repository in its git folder (also after `git submodule deinit`) holds work that is only here                                   |
-| `another git folder inside`    | a nested clone or submodule                                                                                                                 |
-| `in use`, `KEEP file`, ...     | every refusal of the list above                                                                                                             |
-| `could not read`               | git or GitHub gave no full answer; an unreadable merge time or folder; a moved worktree                                                     |
-| `orphaned worktree`            | its `.git` file names a git folder that is gone (main repository removed): kept, but no error (exit 0)                                      |
-| `unknown parent`               | tmp: its git folder is not there but may be elsewhere (see [`tmp`](#tmp)): kept, but no error (exit 0)                                      |
+| Kept as                        | When                                                                                                                                                                   |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `locked`                       | `git worktree lock` was used on it                                                                                                                                     |
+| `no branch`                    | HEAD is detached                                                                                                                                                       |
+| `no commit`                    | its branch has no commit: deleted under the worktree, or never had one                                                                                                 |
+| `open PR`                      | an open pull request has its branch                                                                                                                                    |
+| `base branch`                  | it is GitHub's default branch (`git ls-remote --symref`), or a pull request merges into its branch                                                                     |
+| `no commits of its own`        | its branch was only made, rebased or moved here, and its tip is in the base or no ended PR's head (fork-kit/common/branch_work.py)                                     |
+| `reflog cannot tell`           | as above, but its reflog cannot tell: cut short by expiry, or a reset to `HEAD@{n}` or onto a name like the base (`feature/main`)                                      |
+| `reflog cannot tell`           | as `no commits of its own`, but the reflog cannot tell: cut short by expiry, a reset to `HEAD@{n}`, or a reset onto a branch only named like the base (`feature/main`) |
+| `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                                                          |
+| `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                                              |
+| `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                                                  |
+| `branch not listed`            | `branches` is set and the branch matches none of its patterns                                                                                                          |
+| `used under 24 h ago`          | in the last `usedHours` (24 or more): a file in it, its HEAD reflog, `HEAD`, `index`, `ORIG_HEAD`, `FETCH_HEAD` or `COMMIT_EDITMSG` changed                            |
+| `uncommitted or untracked`     | `git status` shows anything                                                                                                                                            |
+| `ignored files`                | a file git ignores is in it that is not build output (see `regenerable`)                                                                                               |
+| `hidden from git status`       | a file is marked skip-worktree or assume-unchanged                                                                                                                     |
+| `unfinished git operation`     | a merge, rebase, cherry-pick, revert or bisect is under way, or `index.lock`                                                                                           |
+| `refs of its own`              | it has `refs/worktree/*`, `refs/bisect/*` or `refs/rewritten/*`                                                                                                        |
+| `commits only in its reflog`   | worktree: a commit made with no branch checked out, that no branch ever held                                                                                           |
+| `worktrees hang off it`        | clone: git still lists a worktree whose folder is there (anywhere), or locked                                                                                          |
+| `stash entries`                | clone: `git stash list` is not empty                                                                                                                                   |
+| `commits GitHub does not have` | clone: a commit on any branch, tag or reflog that no ref on GitHub (`git ls-remote`) or listed pull request holds                                                      |
+| `tags GitHub does not have`    | clone: a tag GitHub does not have with the same name and object                                                                                                        |
+| `origin on this machine`       | clone: a URL git really uses for `origin` (after `insteadOf`) is a folder or host on this machine                                                                      |
+| `git: unpushed commits`, ...   | a submodule repository in its git folder (also after `git submodule deinit`) holds work that is only here                                                              |
+| `another git folder inside`    | a nested clone or submodule                                                                                                                                            |
+| `in use`, `KEEP file`, ...     | every refusal of the list above                                                                                                                                        |
+| `could not read`               | git or GitHub gave no full answer; an unreadable merge time or folder; a moved worktree                                                                                |
+| `orphaned worktree`            | its `.git` file names a git folder that is gone (main repository removed): kept, but no error (exit 0)                                                                 |
+| `unknown parent`               | tmp: its git folder is not there but may be elsewhere (see [`tmp`](#tmp)): kept, but no error (exit 0)                                                                 |
+
+`no commits of its own` says which case it is: the tip is in the base, it is no ended pull request's head, or
+there is no base here to compare it with (neither `origin/<default>` nor `<default>`). "In the base" trusts this
+folder's own `origin/<default>` and `<default>`: a branch made from another ref (`upstream/main`, a `FETCH_HEAD` of
+GitHub's main) whose tip is a merged pull request's head counts as that pull request's work, even when GitHub's main
+holds it. Nothing is lost: it still needs that pull request's branch name, a clean tree and every later check, and
+the tip is on GitHub.
 
 A pull request closed without a merge finishes its branch's worktree as a merged one does (#982): GitHub keeps
 its head (`refs/pull/<n>/head`), and the branch stays in the clone, so the same checks show nothing is only there.
@@ -880,7 +890,23 @@ words:
 | 2    | refused: run mode with an old timer on or unknown, or the plan refused                                                                       |
 | 3    | compare mode: every step worked, and the compare found "new only" paths (each a bug until explained)                                         |
 
-A 1 always wins over a 3: exit 3 never hides a real failure. An orphaned worktree in a repository's folder
+A 1 always wins over a 3: exit 3 never hides a real failure.
+
+**Alert.** Any exit but 0 (a machine file it cannot use too) also goes through the machine's
+[alert channel](../common/README.md#the-alert-channel), event `daily-failed`, with the summary line as the text: a
+timer that fails every day is never only in the journal. Without a channel the line `alert not sent: no alert
+channel in the machine file (journal only)` follows; an alert that cannot be sent changes no exit code (the run
+failed already, so the unit stays failed and the gardener's `units` check sees it). A crash (a bug: an exception)
+alerts too (`fork-cleaner daily crashed: ...`) and then ends as before, with a traceback and exit 1. A
+`fork-cleaner daily` run by hand alerts the same way. A failure that lasts sends one alert a day, one per run.
+
+The timer runs as a user, and the channel's command runs as that user: its secret must be readable by it (owned by
+that user, mode 600; see [Who runs it](../common/README.md#the-alert-channel)). `fork-cleaner-install install --timer`
+refuses while the channel names a command or `readsFiles` file only root can use, and `fork-cleaner plan` exits 2,
+naming what to fix and planning nothing, while the user who runs it cannot run the command or read those files. Run
+`fork-cleaner plan` as the timer's user after setting up the channel.
+
+An orphaned worktree in a repository's folder
 (`orphaned worktree` above) is kept and is no failure; in the temp folder the `tmp` rule takes it by age.
 
 ## The compare
