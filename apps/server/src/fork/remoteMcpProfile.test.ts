@@ -527,6 +527,25 @@ it.effect("refuses a narrower profile to a Codex instance on a machine set to re
   ),
 );
 
+it.effect(
+  "sends no task from a parent marked outside input, nothing asked or launched (#885)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // The machine there reads its own settings, which hold no mark of this thread.
+        const harness = yield* makeHarness(
+          { hostToolsOutsideInput: { [parentThreadId]: true } },
+          "carries",
+        );
+        const exit = yield* Effect.exit(harness.delegate);
+        assert.include(JSON.stringify(exit), "capability_denied");
+        assert.include(JSON.stringify(exit), "a task delegated to another machine would not carry");
+        assert.deepStrictEqual(harness.launched, []);
+        assert.deepStrictEqual(harness.asks, []);
+      }),
+    ),
+);
+
 it.effect("sends all, which cuts nothing, to a Codex instance without asking for drivers", () =>
   Effect.scoped(
     Effect.gen(function* () {

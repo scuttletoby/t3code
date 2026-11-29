@@ -1910,9 +1910,29 @@ Threads marked **outside input** ([#885](https://github.com/scuttletoby/t3code/i
 [host-tools.md](host-tools.md) §4.3 rule 9): threads that mostly read outside text (outside
 contributions, public issues, web research). Such a thread gets the host tools that only read
 (`host_status`, `host_list`, `host_stat`, `host_read`, `host_search`, `host_observe`) and no tool that
-writes or acts. So does every thread it started, at any depth: a marked thread cannot get the write
-tools back by delegating. No host tool exists yet, so nothing reads the setting yet; the thread-menu
-pick and marks set by a launcher come later.
+writes or acts. No host tool exists yet, so nothing checks a call against it yet; the thread-menu pick
+and marks set by a launcher for outside work come later.
+
+The mark follows the threads a marked thread starts, at any depth:
+
+- A `delegate_task` child and a `t3_thread_transfer` fork reach it through their parent.
+- A thread started with `t3_thread_launch` or `create_threads`, or a fork of another thread, is
+  marked itself before it is made, as the assistant's launches are marked. When that mark cannot
+  be saved (past the 500 marks, or a settings file that cannot be written), the thread is not
+  started: it would get the write tools.
+- A start that cannot carry the mark is refused: a scheduled task whose runs start a new thread
+  (bind it to the thread instead), and a thread, a scheduled task or a delegated task on another
+  machine (that machine reads its own settings).
+- A thread with a deleted or unreadable thread above it counts as marked: that thread's mark may
+  have been removed with it.
+
+Not covered: what a marked thread asks a thread that is already running to do (`t3_thread_send`, a
+change to a task bound to another thread). A launcher that marks threads for outside work must
+refuse the launch when saving the mark fails, never start the thread unmarked.
+
+The mark of a deleted thread is removed, when it is deleted and for threads already deleted when the
+server starts, so the 500 marks do not fill with gone threads. A mark for a thread the server does
+not have is kept (a launch marks its thread before making it).
 
 The value maps a thread id to `true`; `"*"` marks every thread. Only the person can change it. A
 save changes one mark per thread: `true` marks it, `null` removes the mark, and a save for one thread
@@ -1924,9 +1944,10 @@ A value written another way in the file reads so that no thread loses its mark, 
 id with spaces at the ends is read trimmed, a mark whose value is not `true` (`false` included) reads
 as marked, and a list of ids reads as those ids. A value that names no thread it can trust (`null`,
 text, a number, a list with an item that is not text) reads as every thread. The next save writes
-the marks it was read as. `hostToolsAccess` checks it last, after the project: a write tool is
-refused (`outsideInput`) when the call names no thread or the calling thread or one of its parents
-is marked.
+the marks it was read as, and a mark for the thread id `__proto__` is kept like any other.
+`hostToolsAccess` checks it last, after the project: a write tool is refused (`outsideInput`) when
+the call names no thread, the calling thread or one above it is marked, or a thread above it is
+deleted or cannot be read.
 
 ```json
 {

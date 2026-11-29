@@ -200,15 +200,18 @@ function readOutsideInput(raw: unknown): {
   if (typeof raw !== "object" || raw === null) {
     return { marks: EVERY_THREAD, problem: `${raw === null ? "null" : typeof raw}, not a map` };
   }
-  const marks: Record<string, true> = {};
+  const ids: Array<string> = [];
   const odd: Array<string> = [];
   for (const [key, value] of Object.entries(raw)) {
     if (value === null || value === undefined) continue;
     const id = key.trim();
     if (id.length === 0) continue;
     if (value !== true || id !== key) odd.push(JSON.stringify(key));
-    marks[id] = true;
+    ids.push(id);
   }
+  // `Object.fromEntries` defines own keys, so a thread id `__proto__` stays a mark (`marks[id] =`
+  // on a plain object would set its prototype instead and drop the mark).
+  const marks = Object.fromEntries(ids.map((id) => [id, true as const]));
   return odd.length === 0
     ? { marks }
     : { marks, problem: `read as marked: ${odd.slice(0, 5).join(", ")}` };
@@ -253,15 +256,30 @@ export const HostToolsOutsideInputPatch = Schema.Record(
 export type HostToolsOutsideInputPatch = typeof HostToolsOutsideInputPatch.Type;
 
 /**
- * The marked thread a call's lineage meets first, `*` when every thread is marked, none when no
- * thread of it is marked. `lineage` is the calling thread, then its parent, and so on up.
+ * The marked thread `threads` (a lineage's ids) meets first, `*` when every thread is marked, none
+ * when no thread of it is marked.
  */
 export function hostToolsOutsideInputMark(
   marks: HostToolsOutsideInput,
-  lineage: ReadonlyArray<string>,
+  threads: ReadonlyArray<string>,
 ): string | undefined {
   if (Object.hasOwn(marks, HOST_TOOLS_OUTSIDE_INPUT_ALL)) return HOST_TOOLS_OUTSIDE_INPUT_ALL;
-  return lineage.find((threadId) => Object.hasOwn(marks, threadId));
+  return threads.find((threadId) => Object.hasOwn(marks, threadId));
+}
+
+/**
+ * A call's thread and the threads above it, as the server reads them from its store. A thread with
+ * no parent (`t3_thread_launch`, `create_threads`) carries its starter's mark on itself, set before
+ * it is made; a child (`delegate_task`) and a fork reach their starter's through this list.
+ */
+export interface HostToolsLineage {
+  /** The calling thread, then its parent, and so on up; empty when the call names no thread. */
+  readonly threads: ReadonlyArray<string>;
+  /**
+   * False when the list stops at a thread that is deleted or cannot be read (its id is the last
+   * one): that thread's mark may have been cleared with it, so a write is refused.
+   */
+  readonly complete: boolean;
 }
 
 /** Why host tools may not be used for one call, as `hostToolsAccess` answers. */
@@ -272,21 +290,27 @@ export type HostToolsAccess =
       /**
        * `time`: `now` is not a finite time, so no switch can be checked; `setting`: the value is
        * bad; `computer`: switched off there; `project`: not allowed; `outsideInput`: a write tool
-       * from a thread marked outside input (or one started under such a thread), or from no thread.
+       * from a thread marked outside input (or one started under such a thread), from no thread,
+       * or from a thread with a deleted or unreadable thread above it.
        */
       readonly kind: "time" | "setting" | "computer" | "project" | "outsideInput";
       readonly reason: string;
       /** `computer` only: the time the computer's `offUntil` ends. */
       readonly until?: string;
-      /** `outsideInput` only: the marked thread (`*`: every thread); absent when no thread was named. */
+      /**
+       * `outsideInput` only: the marked thread (`*`: every thread), or the deleted or unreadable one
+       * above the caller; absent when no thread was named.
+       */
       readonly thread?: string;
     };
 
+// The routes that carry a mark to what a thread starts, and the ones not covered
+// (`t3_thread_send`), are in the server's `fork/outsideInputMarks.ts`.
 /**
  * May a call from `projectId` use host tools on `environmentId` at `now` (epoch ms)? Checked in
- * order: a finite `now` (`x > NaN` is false), a readable setting, the computer, the project, then
- * for any tool but `read`: a named thread, none of its `lineage` marked outside input. The
- * computer's own pause and kill switch still win there.
+ * order: a finite `now`, a readable setting, the computer, the project, then for any tool but
+ * `read`: a named thread, none of its `lineage` marked outside input, read up to its top thread.
+ * The computer's own pause and kill switch still win there.
  */
 export function hostToolsAccess(
   settings: HostToolsSettings,
@@ -296,8 +320,8 @@ export function hostToolsAccess(
     readonly now: number;
     /** The tool's kind (design §9): `read` tools only read; every other tool counts as a write. */
     readonly tool: "read" | "write";
-    /** The calling thread, then its parent, and so on up; empty when the call names no thread. */
-    readonly lineage: ReadonlyArray<string>;
+    /** The calling thread and the threads above it. */
+    readonly lineage: HostToolsLineage;
     /** The `hostToolsOutsideInput` setting. */
     readonly outsideInput: HostToolsOutsideInput;
   },
@@ -345,7 +369,8 @@ export function hostToolsAccess(
     };
   }
   if (input.tool !== "read") {
-    if (input.lineage.length === 0) {
+    const { threads, complete } = input.lineage;
+    if (threads.length === 0) {
       return {
         ok: false,
         kind: "outsideInput",
@@ -353,7 +378,7 @@ export function hostToolsAccess(
           "a host tool that writes needs the calling thread, to check its outside input mark; this call names none",
       };
     }
-    const thread = hostToolsOutsideInputMark(input.outsideInput, input.lineage);
+    const thread = hostToolsOutsideInputMark(input.outsideInput, threads);
     if (thread !== undefined) {
       return {
         ok: false,
@@ -361,10 +386,19 @@ export function hostToolsAccess(
         reason:
           thread === HOST_TOOLS_OUTSIDE_INPUT_ALL
             ? "every thread is marked outside input in Settings, so host tools may only read"
-            : thread === input.lineage[0]
+            : thread === threads[0]
               ? `thread ${thread} is marked outside input, so its host tools may only read`
-              : `thread ${thread} is marked outside input and this call comes from a thread it started (${input.lineage[0]}), so host tools may only read`,
+              : `thread ${thread} is marked outside input and this call comes from a thread it started (${threads[0]}), so host tools may only read`,
         thread,
+      };
+    }
+    if (!complete) {
+      const cut = threads[threads.length - 1]!;
+      return {
+        ok: false,
+        kind: "outsideInput",
+        reason: `thread ${cut}, above the calling thread, is deleted or cannot be read, so its outside input mark cannot be checked; host tools may only read`,
+        thread: cut,
       };
     }
   }

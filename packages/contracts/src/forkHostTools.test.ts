@@ -19,7 +19,7 @@ const access = (hostTools: unknown, environmentId: string, projectId: string | u
     projectId,
     now: NOW,
     tool: "read",
-    lineage: ["thread-1"],
+    lineage: { threads: ["thread-1"], complete: true },
     outsideInput: {},
   });
 
@@ -208,7 +208,11 @@ describe("hostToolsAccess", () => {
       for (const environmentId of ["env-pc", "env-laptop"]) {
         const input = { environmentId, projectId: "p", now, tool: "read" as const };
         expect(
-          hostToolsAccess(settings, { ...input, lineage: [], outsideInput: {} }),
+          hostToolsAccess(settings, {
+            ...input,
+            lineage: { threads: [], complete: true },
+            outsideInput: {},
+          }),
         ).toMatchObject({
           ok: false,
           kind: "time",

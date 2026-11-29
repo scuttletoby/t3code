@@ -71,6 +71,23 @@ describe("hostToolsOutsideInput patch", () => {
     expect(encodeServer(next).hostToolsOutsideInput).toEqual({ "thread-1": true });
   });
 
+  it("keeps a mark for the thread id __proto__ through saves, and removes it by null", () => {
+    const marked = save(
+      decodeServer({}),
+      JSON.parse('{"hostToolsOutsideInput": {"__proto__": true}}'),
+    );
+    expect(Object.hasOwn(marked.hostToolsOutsideInput, "__proto__")).toBe(true);
+    const other = save(marked, { hostToolsOutsideInput: { "thread-1": true } });
+    expect(Object.keys(other.hostToolsOutsideInput).toSorted()).toEqual(["__proto__", "thread-1"]);
+    const written = encodeServer(save(other, { activityProbe: true })).hostToolsOutsideInput;
+    expect(Object.hasOwn(written as object, "__proto__")).toBe(true);
+    // Read back from the file, it is still a mark.
+    const reread = decodeServer(JSON.parse(JSON.stringify({ hostToolsOutsideInput: written })));
+    expect(Object.keys(reread.hostToolsOutsideInput).toSorted()).toEqual(["__proto__", "thread-1"]);
+    const removed = save(other, JSON.parse('{"hostToolsOutsideInput": {"__proto__": null}}'));
+    expect(Object.keys(removed.hostToolsOutsideInput)).toEqual(["thread-1"]);
+  });
+
   it("refuses a save past the most marks, never dropping one to make room", () => {
     const full = decodeServer({
       hostToolsOutsideInput: Object.fromEntries(

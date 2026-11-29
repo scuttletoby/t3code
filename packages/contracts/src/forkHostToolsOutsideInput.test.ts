@@ -24,15 +24,16 @@ const EVERY = { [HOST_TOOLS_OUTSIDE_INPUT_ALL]: true as const };
 const call = (
   outsideInput: unknown,
   tool: "read" | "write",
-  lineage: ReadonlyArray<string>,
+  threads: ReadonlyArray<string>,
   projects: ReadonlyArray<string> = ["project-a"],
+  complete = true,
 ) =>
   hostToolsAccess(decodeServer({ hostTools: { projects } }).hostTools, {
     environmentId: "env-pc",
     projectId: "project-a",
     now: NOW,
     tool,
-    lineage,
+    lineage: { threads, complete },
     outsideInput: marksOf(outsideInput),
   });
 
@@ -73,6 +74,24 @@ describe("hostToolsOutsideInput settings", () => {
     for (const bad of [null, "thread-1", 7, true, false, ["thread-1", 7]]) {
       expect(marksOf(bad)).toEqual(EVERY);
     }
+  });
+
+  it("keeps a mark for the thread id __proto__ through a read and the next save", () => {
+    const raw = JSON.parse('{"__proto__": true, "thread-1": true}') as unknown;
+    const settings = decodeServer({ hostToolsOutsideInput: raw });
+    expect(Object.keys(settings.hostToolsOutsideInput).toSorted()).toEqual([
+      "__proto__",
+      "thread-1",
+    ]);
+    expect(hostToolsOutsideInputMark(settings.hostToolsOutsideInput, ["__proto__"])).toBe(
+      "__proto__",
+    );
+    const written = encodeServer(settings).hostToolsOutsideInput as object;
+    expect(Object.hasOwn(written, "__proto__")).toBe(true);
+    expect(JSON.parse(JSON.stringify(written))).toEqual(raw);
+    // Written another way (not `true`), it still reads as marked.
+    const odd = marksOf(JSON.parse('{"__proto__": false}'));
+    expect(Object.hasOwn(odd, "__proto__")).toBe(true);
   });
 
   it("is a person's setting only", () => {
@@ -164,6 +183,23 @@ describe("hostToolsAccess with outside input", () => {
     expect(answer).toMatchObject({ ok: false, kind: "outsideInput" });
     expect(answer.ok === false && answer.thread).toBeUndefined();
     expect(call({}, "read", [])).toEqual({ ok: true });
+  });
+
+  it("refuses a write when a thread up the lineage is deleted or cannot be read", () => {
+    // Its mark may have been cleared with it (marks of deleted threads are removed).
+    const answer = call({}, "write", ["child", "gone-parent"], ["project-a"], false);
+    expect(answer).toEqual({
+      ok: false,
+      kind: "outsideInput",
+      reason:
+        "thread gone-parent, above the calling thread, is deleted or cannot be read, so its outside input mark cannot be checked; host tools may only read",
+      thread: "gone-parent",
+    });
+    expect(call({}, "read", ["child", "gone-parent"], ["project-a"], false)).toEqual({ ok: true });
+    // A mark found below the cut names that thread.
+    expect(call({ child: true }, "write", ["child", "gone"], ["project-a"], false)).toMatchObject({
+      thread: "child",
+    });
   });
 
   it("asks the project first", () => {
