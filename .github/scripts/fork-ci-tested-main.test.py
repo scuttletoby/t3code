@@ -69,8 +69,8 @@ class TestedStep(unittest.TestCase):
             git(self.repo.path, 'checkout', '-q', '--detach', checkout)
         out = self.dir / 'output'
         out.write_text('')
-        full = {'EVENT': '', 'BASE_REF': '', 'PR_HEAD': '', 'BRANCH': '', 'DEFAULT_BRANCH': 'main', 'REF': '',
-                'HEAD_RUN': 'false', 'RESOLVED': '', 'RUN_SHA': '', **env}
+        full = {'EVENT': '', 'BASE_REF': '', 'PR_HEAD': '', 'RUN_REF': '', 'DEFAULT_BRANCH': 'main', 'REF': '',
+                'HEAD_RUN': 'false', 'RESOLVED': '', 'PR_BASE': '', 'RUN_SHA': '', **env}
         r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step('changes', 'Tested main')['run']],
                            cwd=cwd or self.repo.path, env={**BASE_ENV, **GIT_ENV, **full, 'GITHUB_OUTPUT': str(out)},
                            capture_output=True, text=True)
@@ -78,12 +78,12 @@ class TestedStep(unittest.TestCase):
         return dict(line.split('=', 1) for line in out.read_text().splitlines())
 
     def test_pull_request_into_main_records_the_merge_commits_first_parent(self):
-        o = self.run_step(EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head, BRANCH='7/merge',
+        o = self.run_step(EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head, RUN_REF='refs/pull/7/merge',
                           RUN_SHA=self.repo.merge)
         self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_pull_request_whose_merge_commit_is_not_for_its_head_records_none(self):
-        o = self.run_step(EVENT='pull_request', BASE_REF='main', PR_HEAD='1' * 40, BRANCH='7/merge')
+        o = self.run_step(EVENT='pull_request', BASE_REF='main', PR_HEAD='1' * 40, RUN_REF='refs/pull/7/merge')
         self.assertEqual(o, {'tested_main': ''})
 
     def test_pull_request_checkout_that_is_no_merge_commit_records_none(self):
@@ -95,45 +95,76 @@ class TestedStep(unittest.TestCase):
         self.assertEqual(o, {'tested_main': ''})
 
     def test_push_to_main_records_the_commit_itself(self):
-        o = self.run_step(checkout=self.repo.main, EVENT='push', BRANCH='main', RUN_SHA=self.repo.main)
+        o = self.run_step(checkout=self.repo.main, EVENT='push', RUN_REF='refs/heads/main', RUN_SHA=self.repo.main)
         self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_push_elsewhere_records_none(self):
-        o = self.run_step(checkout=self.repo.head, EVENT='push', BRANCH='feature', RUN_SHA=self.repo.head)
+        o = self.run_step(checkout=self.repo.head, EVENT='push', RUN_REF='refs/heads/feature', RUN_SHA=self.repo.head)
         self.assertEqual(o, {'tested_main': ''})
 
     def test_head_run_on_a_pull_request_branch_records_its_merge_commits_first_parent(self):
-        o = self.run_step(checkout=self.repo.head, EVENT='workflow_dispatch', BRANCH='feature', REF=self.repo.head,
-                          HEAD_RUN='true', RESOLVED=self.repo.merge, RUN_SHA=self.repo.head)
+        o = self.run_step(checkout=self.repo.head, EVENT='workflow_dispatch', RUN_REF='refs/heads/feature', REF=self.repo.head,
+                          HEAD_RUN='true', RESOLVED=self.repo.merge, PR_BASE='main', RUN_SHA=self.repo.head)
         self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_head_run_whose_merge_commit_is_not_for_its_head_records_none(self):
-        o = self.run_step(checkout=self.repo.head, EVENT='workflow_dispatch', BRANCH='feature', REF=self.repo.head,
-                          HEAD_RUN='true', RESOLVED=self.repo.merge, RUN_SHA='1' * 40)
+        o = self.run_step(checkout=self.repo.head, EVENT='workflow_dispatch', RUN_REF='refs/heads/feature', REF=self.repo.head,
+                          HEAD_RUN='true', RESOLVED=self.repo.merge, PR_BASE='main', RUN_SHA='1' * 40)
         self.assertEqual(o, {'tested_main': ''})
 
     def test_head_run_on_main_records_the_commit_itself(self):
-        o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', BRANCH='main', REF=self.repo.main,
+        o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', RUN_REF='refs/heads/main', REF=self.repo.main,
                           HEAD_RUN='true', RESOLVED=self.repo.main, RUN_SHA=self.repo.main)
         self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_release_run_of_main_by_name_records_the_resolved_commit(self):
-        o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', BRANCH='main', REF='main',
+        o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', RUN_REF='refs/heads/main', REF='main',
                           RESOLVED=self.repo.main, RUN_SHA=self.repo.main)
         self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_train_or_release_of_another_ref_records_none(self):
         for ref in ('train/20261129T000000Z', self.repo.main, 'v1.0.0'):
             with self.subTest(ref=ref):
-                o = self.run_step(checkout=self.repo.merge, EVENT='workflow_dispatch', BRANCH='main', REF=ref,
+                o = self.run_step(checkout=self.repo.merge, EVENT='workflow_dispatch', RUN_REF='refs/heads/main', REF=ref,
                                   RESOLVED=self.repo.merge, RUN_SHA=self.repo.main)
+                self.assertEqual(o, {'tested_main': ''})
+
+    def test_head_run_of_a_stacked_pull_request_records_none(self):
+        # Its merge commit's first parent is the parent branch's head, not a main commit (Neon security lens, #1263).
+        for base in ('other', ''):
+            with self.subTest(pr_base=base):
+                o = self.run_step(checkout=self.repo.head, EVENT='workflow_dispatch', RUN_REF='refs/heads/feature',
+                                  REF=self.repo.head, HEAD_RUN='true', RESOLVED=self.repo.merge, PR_BASE=base,
+                                  RUN_SHA=self.repo.head)
+                self.assertEqual(o, {'tested_main': ''})
+
+    def test_release_run_of_main_dispatched_on_a_branch_records_none(self):
+        # It tests main's tip, but its green check lands on the branch's head (merge-path lens, #1263).
+        o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', RUN_REF='refs/heads/feature', REF='main',
+                          RESOLVED=self.repo.main, RUN_SHA=self.repo.head)
+        self.assertEqual(o, {'tested_main': ''})
+
+    def test_main_run_whose_tested_commit_is_not_its_own_records_none(self):
+        # main moved between the dispatch (or push) and the checkout: the checks land on another commit.
+        for env in ({'EVENT': 'push'}, {'EVENT': 'workflow_dispatch', 'REF': 'main'},
+                    {'EVENT': 'workflow_dispatch', 'REF': self.repo.main, 'HEAD_RUN': 'true'}):
+            with self.subTest(**env):
+                o = self.run_step(checkout=self.repo.main, RUN_REF='refs/heads/main', RESOLVED=self.repo.main,
+                                  RUN_SHA=self.repo.head, **env)
+                self.assertEqual(o, {'tested_main': ''})
+
+    def test_a_tag_named_like_main_records_none(self):
+        for env in ({'EVENT': 'push'}, {'EVENT': 'workflow_dispatch', 'REF': 'main'}):
+            with self.subTest(**env):
+                o = self.run_step(checkout=self.repo.main, RUN_REF='refs/tags/main', RESOLVED=self.repo.main,
+                                  RUN_SHA=self.repo.main, **env)
                 self.assertEqual(o, {'tested_main': ''})
 
     def test_no_repository_or_no_default_branch_records_none_and_never_fails(self):
         empty = self.dir / 'empty'
         empty.mkdir()
-        self.assertEqual(self.run_step(cwd=empty, EVENT='push', BRANCH='main'), {'tested_main': ''})
-        self.assertEqual(self.run_step(checkout=self.repo.main, EVENT='push', BRANCH='main', DEFAULT_BRANCH=''),
+        self.assertEqual(self.run_step(cwd=empty, EVENT='push', RUN_REF='refs/heads/main'), {'tested_main': ''})
+        self.assertEqual(self.run_step(checkout=self.repo.main, EVENT='push', RUN_REF='refs/heads/main', DEFAULT_BRANCH=''),
                          {'tested_main': ''})
 
 
@@ -147,10 +178,18 @@ class Wiring(unittest.TestCase):
         self.assertEqual(tested['id'], 'tested')
         self.assertEqual(changes['outputs']['tested_main'], '${{ steps.tested.outputs.tested_main }}')
         self.assertEqual(tested['env']['RESOLVED'], '${{ steps.resolve.outputs.sha }}')
+        self.assertEqual(tested['env']['PR_BASE'], '${{ steps.resolve.outputs.pr_base }}')
+        self.assertIn('pr_base=', step('changes', 'Resolve the commit to test')['run'])
         post = step('fork_ci_result', 'Tested main')
         self.assertEqual(post['env'], {'TESTED_MAIN': '${{ needs.changes.outputs.tested_main }}'})
-        self.assertNotIn('if', post)
+        self.assertNotIn('if', post, 'the notice step must run only when every step before it passed')
         self.assertIn('changes', jobs()['fork_ci_result']['needs'])
+
+    def test_the_notice_is_fork_ci_results_last_step(self):
+        # A step after it that fails (a missing test record, say) would leave a red result carrying the notice.
+        steps = jobs()['fork_ci_result']['steps']
+        self.assertEqual(steps[-1].get('name'), 'Tested main')
+        self.assertEqual([s.get('name') for s in steps].count('Tested main'), 1)
 
 
 class Notice(unittest.TestCase):
