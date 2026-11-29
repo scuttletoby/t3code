@@ -7,6 +7,7 @@ import { assertSameLink } from "../../linkOrigin.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertTargetWithinLimits, type Caller, unavailable } from "../../threadAccess.ts";
 import { armedRowsFor } from "../../../fork/armedSweep/armedRows.ts";
+import { lensArmCall } from "../../../fork/reviewRules/lensArmTool.ts";
 import { lensReportCall } from "../../../fork/reviewRules/lensReportTool.ts";
 import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
 import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
@@ -104,6 +105,7 @@ const handlers = {
   lens_start: McpToolAccess.actsAsCaller((input) => lensStartCall(input)),
   lens_report: McpToolAccess.actsAsCaller((input) => lensReportCall(input)),
   t3_thread_roles: McpToolAccess.reads(() => threadRolesCall()),
+  lens_arm: McpToolAccess.actsAsCaller((input) => lensArmCall(input)),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(WaitsToolkit, handlers);
