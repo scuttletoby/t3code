@@ -1,0 +1,5 @@
+- Change: a workflow (fork-mobile-android.yml, by hand on main) builds the phone app as an Android release APK with its own id (`com.t3tools.t3code.fork`) and name, over-the-air updates off, signed with the fork's own key in a job of its own (refused without it), kept on the run.
+- Why: the owner wants the fork's assistant on the phone too, next to the stock app.
+- Setting: none
+- Default: when run by hand
+- PR: [#879](https://github.com/scuttletoby/t3code/issues/879), [#1339](https://github.com/scuttletoby/t3code/pull/1339)
