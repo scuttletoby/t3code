@@ -48,10 +48,16 @@ class FakeApi:
         self.crash_after_start = False
         self.notified = []      # (parent, requestId, text) of every message sent
         self.notify_refuse = None   # None: sent; 'gone': this T3 has no notify route; else a refusal code
+        self.others = {}        # another parent's children (an old parent after a handover)
+        self.gone = set()       # parents that are gone or archived (404 parent_missing)
 
     def children(self, parent):
         if self.down:
             raise sf.ApiError('GET /api/fork/delegate: connection refused')
+        if parent in self.gone:
+            raise sf.ApiError(f'parent thread {parent}: parent_missing', 'parent_missing')
+        if parent in self.others:
+            return {'children': list(self.others[parent]), 'parentSettled': True}
         return {'children': list(self.live), 'parentSettled': self.settled}
 
     def start(self, body):
@@ -1179,6 +1185,105 @@ class Backlog(Base):
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertFalse(os.path.exists(self.backlog))                             # never made by the filler
 
+    def test_a_repeat_still_live_under_the_old_parent_is_not_run_again_after_a_handover(self):
+        self.standing('r', repeat=30)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1'])
+        old = self.w.api.live
+        self.w.api.live, self.w.api.others = [], {'thread-orch': old}   # r.r1 runs on under the old parent
+        self.cfg['parentThreadId'] = 'thread-new'
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1'])
+        self.assertTrue(any('waiting backlog/r.json: its last run r.r1 is still live' in l for l in self.log_lines()))
+        self.settle_all()
+        for c in old:
+            c['status'], c['live'] = 'completed', False
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['r.r1', 'r.r2'])
+
+    def test_a_repeat_whose_old_parent_is_gone_runs_again(self):
+        self.standing('r', repeat=30)
+        self.run_filler()
+        self.w.api.live, self.w.api.gone = [], {'thread-orch'}          # the old parent was archived
+        self.cfg['parentThreadId'] = 'thread-new'
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['r.r1', 'r.r2'])
+
+    def test_a_queue_item_backing_off_keeps_its_slot_from_the_backlog(self):
+        self.item('w1')
+        self.standing('b1')
+        self.w.api.refuse_next = [('parent_not_active', 'no run')]
+        self.run_filler()                                   # w1 refused: 60 s backoff on local
+        self.assertEqual(self.started_ids(), [])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()                                   # still backing off: the slot stays w1's
+        self.assertEqual(self.started_ids(), [])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=61)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_queue_item_refused_for_good_keeps_no_slot_and_says_so_once(self):
+        self.item('w1')
+        self.standing('b1')
+        self.standing('b2', priority=-1)
+        self.w.api.refuse_next = [('model_unavailable', 'no such model')]
+        self.run_filler()                                   # w1 refused for a reason that never clears
+        self.assertEqual(self.started_ids(), ['b1'])        # the backlog takes the slot in the same run
+        self.settle_all()
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()                                   # w1 still backs off: no slot kept for it
+        self.assertEqual(self.started_ids(), ['b1', 'b2'])
+        lines = [l for l in self.log_lines() if 'not keeping a slot on local for w1: refused model_unavailable' in l]
+        self.assertEqual(len(lines), 1)
+        self.assertFalse(any('keeping a slot on local for w1' in l and 'not' not in l for l in self.log_lines()))
+
+    def test_a_queue_item_refused_for_usage_keeps_no_slot_in_the_same_run(self):
+        self.meter('claude-anne', 40)
+        self.item('w1', account=['claude-anne'])
+        self.standing('b1')
+        self.w.api.refuse_next = [('usage_pacing_hold', 'claude-anne is ahead of pace')]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1'])        # only the account backs off; the slot is free
+        self.assertFalse(any('keeping a slot' in l for l in self.log_lines()))   # neither kept nor "not kept"
+
+    def test_a_queue_item_named_like_a_repeat_run_is_refused_not_overwritten(self):
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.standing('r', repeat=30)
+        self.item('r.r1')
+        self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)
+        rec = json.load(open(os.path.join(self.q, 'started', 'r.r1.json')))
+        self.assertNotIn('backlog', rec)                    # the queue item's record is not overwritten
+        self.assertTrue(any('refused backlog/r.json: another item is named like its runs (r.r1)' in l
+                            for l in self.log_lines()))
+
+    def test_old_runs_of_a_repeating_item_are_pruned(self):
+        self.standing('r', repeat=0)
+        for i in range(8):
+            self.w.now = lambda i=i: NOW + datetime.timedelta(minutes=i)
+            self.run_filler()
+            self.settle_all()
+        self.assertEqual(self.started_ids(), ['r.r4', 'r.r5', 'r.r6', 'r.r7', 'r.r8'])   # the last 5 runs
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=9)
+        self.run_filler()
+        self.assertIn('r.r9', self.started_ids())
+
+    def test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires(self):
+        self.standing('b1', expires='2026-11-21T12:00:30Z')
+        self.w.api.refuse_next = [('orchestration_error', 'the machine stopped answering')]
+        self.run_filler()                                   # unclear: the marker stays, backoff until 12:01:00
+        asked = len(self.w.api.starts)
+        for s in (40, 45, 50):                              # expired now, the backoff still holds
+            self.w.now = lambda s=s: NOW + datetime.timedelta(seconds=s)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.starts), asked)
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=61)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), asked + 1)
+        self.assertEqual(self.w.api.starts[-1]['requestId'], self.w.api.starts[0]['requestId'])
+
 
 class IdleAlarm(Base):
     """Free slots with nothing ready for them: one message to the parent after 3 runs in a row, at most every 15
@@ -1315,6 +1420,17 @@ class IdleAlarm(Base):
         self.assertIn('T3: no answer', out.getvalue())
         self.assertIn('idle: local', out.getvalue())
 
+    def test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap(self):
+        self.item('r', folder=os.path.join(self.tmp, 'backlog'), repeat=60)
+        self.runs(1)                                        # r.r1 starts at 12:00
+        for c in self.w.api.live:
+            c['status'], c['live'] = 'completed', False
+        self.runs(3, start=1)
+        self.assertEqual(len(self.w.api.notified), 1)
+        text = self.w.api.notified[0][2]
+        self.assertNotIn('queue+backlog empty', text)
+        self.assertIn('backlog/r.json repeats every 60 min, next after 2026-11-21T13:00:00Z', text)
+
     def test_status_from_the_command_line(self):
         self.cfg['server'] = {'url': 'http://127.0.0.1:9', 'tokenFile': self.write('tok', 'x'), 'timeoutSeconds': 2}
         os.chmod(self.cfg['server']['tokenFile'], 0o600)
@@ -1399,18 +1515,50 @@ MUTATIONS = {
         "        usage = bool(account) and code.startswith('usage_')\n", "        usage = False\n",
         'AccountFallback.test_a_pacing_hold_on_the_first_moves_to_the_second_while_its_meter_is_low'),
     'queue items go first': (
-        "        self.fill(queue, counts, pinned, full, wanted)     # queue items always go first\n"
+        "        backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,\n"
+        "        self.hold(backing, counts)                                   # also while they back off\n"
         "        self.fill(backlog, counts, pinned, full, wanted)",
         "        self.fill(backlog, counts, pinned, full, wanted)     # swapped\n"
-        "        self.fill(queue, counts, pinned, full, wanted)",
+        "        backing = self.fill(queue, counts, pinned, full, wanted)\n"
+        "        self.hold(backing, counts)",
         'Backlog.test_queue_items_go_before_backlog_items'),
     'a repeat waits for its live run': (
-        "                if last is not None and last.get('taskId') in self.live_tasks:\n",
+        "                if last is not None and self.run_live(last):\n",
         "                if False:\n",
         'Backlog.test_a_repeating_item_runs_again_only_after_its_last_run_and_gap'),
     'a one-off backlog item moves to started': (
         "                run, keep = dict(it, backlog=bid), False\n", "                run, keep = dict(it, backlog=bid), True\n",
         'Backlog.test_a_backlog_item_killed_half_way_is_never_started_twice'),
+    'a repeat under an old parent is looked up there': (
+        "        if parent == self.cfg['parentThreadId']:\n            return rec.get('taskId') in self.live_tasks\n",
+        "        if True:\n            return rec.get('taskId') in self.live_tasks\n",
+        'Backlog.test_a_repeat_still_live_under_the_old_parent_is_not_run_again_after_a_handover'),
+    'a gone old parent shows no live runs': (
+        "                if e.code != 'parent_missing':\n", "                if True:\n",
+        'Backlog.test_a_repeat_whose_old_parent_is_gone_runs_again'),
+    'a backing-off queue item keeps its slot': (
+        "        self.hold(backing, counts)                                   # also while they back off\n", "",
+        'Backlog.test_a_queue_item_backing_off_keeps_its_slot_from_the_backlog'),
+    'a refusal that never clears keeps no slot': (
+        "        return code not in DEFINITE or code in CLEARS\n", "        return True\n",
+        'Backlog.test_a_queue_item_refused_for_good_keeps_no_slot_and_says_so_once'),
+    'a usage refusal keeps no slot': (
+        "        if code and code.startswith('usage_'):\n            return None                   # quiet",
+        "        if False:\n            return None                   # quiet",
+        'Backlog.test_a_queue_item_refused_for_usage_keeps_no_slot_in_the_same_run'),
+    'repeat run ids may not clash': (
+        "            if clash:\n", "            if False:\n",
+        'Backlog.test_a_queue_item_named_like_a_repeat_run_is_refused_not_overwritten'),
+    'old runs are pruned': (
+        "            self.prune_runs(it['backlog'])\n", "            pass\n",
+        'Backlog.test_old_runs_of_a_repeating_item_are_pruned'),
+    'an in-flight start keeps its backoff': (
+        "keep = queued | backlog_ids | set(pinned)", "keep = queued | backlog_ids",
+        'Backlog.test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires'),
+    'the alarm names waiting repeats': (
+        "                     if waits else '; queue+backlog empty for those machines')",
+        "                     if False else '; queue+backlog empty for those machines')",
+        'IdleAlarm.test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap'),
     'the alarm waits for its runs': (
         "        ripe = [n for n, v in idle.items() if v['passes'] >= passes]\n",
         "        ripe = list(idle)\n",

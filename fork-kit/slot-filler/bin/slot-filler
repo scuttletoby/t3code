@@ -51,6 +51,7 @@ IDLE_EVERY_S = 15 * 60
 NOTIFY_MAX = 1500
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
+KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
 # Refusals T3 gives before anything is dispatched: nothing started. Any other answer (orchestration_error, a linked
 # machine that stopped answering, a code this does not know) is unclear: the start may have happened there.
 DEFINITE = frozenset((
@@ -58,6 +59,11 @@ DEFINITE = frozenset((
     'runtime_mode_escalation_denied', 'interaction_mode_escalation_denied', 'task_not_found', 'thread_not_found',
     'run_not_found', 'thread_not_sendable', 'invalid_request', 'thread_credential_required', 'target_required',
     'usage_pacing_hold', 'slots_full', 'parent_missing', 'request_rejected', 'bad_request'))
+# Definite refusals that clear on their own (a parent run starts, a provider comes back, a new request id): a queue
+# item refused with one keeps a slot while it backs off. Any other definite refusal (model_unavailable,
+# capability_denied, invalid_request, ...) is about the item itself and does not clear, and a usage refusal holds
+# only that account: neither keeps a slot. An unclear answer (not in DEFINITE) keeps one: it may clear.
+CLEARS = frozenset(('parent_not_active', 'provider_unavailable', 'thread_not_sendable', 'request_rejected'))
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
                       'Read {rules} fully and follow it. It is your whole brief.\n')
 
@@ -156,7 +162,12 @@ class BriefTooLong(Exception):
 
 
 class ApiError(Exception):
-    """No answer from T3 (down, 5xx, unreadable): nothing is known, so nothing more starts this run."""
+    """No answer from T3 (down, 5xx, unreadable): nothing is known, so nothing more starts this run. `code` is the
+    refusal code when T3 answered one (`parent_missing`: that thread is gone or archived)."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class Api:
@@ -203,7 +214,7 @@ class Api:
         """The answer: {'children': [...], 'parentSettled': bool}."""
         status, data = self._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.request.quote(parent, safe=''))
         if status != 200:
-            raise ApiError(f'parent thread {parent}: {data.get("code", status)}')
+            raise ApiError(f'parent thread {parent}: {data.get("code", status)}', data.get('code'))
         return data
 
     def start(self, body):
@@ -251,6 +262,8 @@ class Filler:
         self.backlog_dir = cfg.get('backlogDir') or os.path.join(os.path.dirname(self.q.rstrip('/')), 'backlog')
         self.idle_path = os.path.join(self.state, 'idle.json')
         self.live_tasks = set()
+        self.other_live = {}      # an old parent's live task ids (after a handover), read once per run
+        self.waiting_repeats = []  # (backlog file, machines, why): repeats that wait only for their gap or last run
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
         self.notes_path = os.path.join(self.state, 'notes.json')
@@ -665,6 +678,14 @@ class Filler:
         """Why the item waits on this machine after refusals, or None."""
         return self.backoff(iid, ('machines', name), name)
 
+    def keeps_slot(self, code):
+        """Whether a queue item backing off after this code keeps a slot on that machine (see CLEARS)."""
+        return code not in DEFINITE or code in CLEARS
+
+    def last_code(self, iid, name):
+        m = ((self.read_request(iid) or {}).get('machines') or {}).get(name)
+        return m.get('lastCode') if isinstance(m, dict) else None
+
     def held(self, iid, name, account):
         """Why this account waits on this machine after the server's usage refusals, or None."""
         return self.backoff(iid, ('accounts', name, account), f'{account} on {name}')
@@ -782,6 +803,8 @@ class Filler:
                    requestId=intent['requestId'], parentThreadId=intent.get('parentThreadId'),
                    startedAt=iso(self.w.now()))
         write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
+        if intent.get('keep') and it.get('backlog'):
+            self.prune_runs(it['backlog'])
         if not intent.get('keep'):
             try:
                 os.remove(self.source(intent))
@@ -793,6 +816,16 @@ class Filler:
         frm = ' from the backlog' if it.get('backlog') else ''
         self.log(f'started {it["id"]}{frm} on {intent["machine"]} as {self.accounts(it)[0]}{skipped}: task '
                  f'{ans["taskId"]} ({it["kind"]}, "{it["title"][:80]}")')
+
+    def prune_runs(self, bid):
+        """Keeps the newest KEEP_RUNS records of a repeating item's runs: the newest is its last run (the live and
+        gap checks read it) and the next number follows it. Runs start one at a time, so older ones have ended."""
+        for n, rec in self.backlog_runs(bid)[:-KEEP_RUNS]:
+            if rec.get('backlog') == bid:     # never a queue item's record that happens to share the name
+                try:
+                    os.remove(os.path.join(self.started_dir, f'{bid}.r{n}.json'))
+                except FileNotFoundError:
+                    pass
 
     def forget_request(self, iid):
         try:
@@ -884,11 +917,32 @@ class Filler:
                         out.append((int(n[len(prefix):-5]), {}))
         return sorted(out, key=lambda x: x[0])
 
+    def run_live(self, rec):
+        """Whether a started record's task is live in T3. After a handover it runs under its old parent, whose
+        children the current parent's list does not show: they are looked up there (once per run). An old parent
+        that is gone or archived shows nothing any more: its runs count as ended."""
+        parent = rec.get('parentThreadId') or self.cfg['parentThreadId']
+        if parent == self.cfg['parentThreadId']:
+            return rec.get('taskId') in self.live_tasks
+        if parent not in self.other_live:
+            try:
+                kids = self.w.api.children(parent).get('children') or []
+            except ApiError as e:
+                if e.code != 'parent_missing':
+                    raise
+                kids = []
+            self.other_live[parent] = {c.get('taskId') for c in kids
+                                       if c.get('live', c.get('status') not in SETTLED)}
+        return rec.get('taskId') in self.other_live[parent]
+
     def collect_backlog(self, queue_ids):
         """The backlog's items that may start now, each as the run it would be: a one-off keeps its id and moves to
         started/ like a queue item; a repeating one stays and each run is <id>.r<n>, never two runs at once."""
         items, run_ids = [], set()
-        for path in self.queue_files(self.backlog_dir):
+        paths = self.queue_files(self.backlog_dir)
+        # ids a repeat's run ids (<id>.r<n>) could clash with: they would share its started/ and requests/ files
+        others = set(queue_ids) | {os.path.basename(p)[:-5] for p in paths}
+        for path in paths:
             name = os.path.basename(path)
             key = f'backlog/{name}'
             it, why = self.read_item(path, backlog=True)
@@ -904,6 +958,11 @@ class Filler:
                 self.note(key, f'not starting backlog/{name}: it expired at {it["expires"]}; delete it')
                 continue
             rep = it.get('repeat')
+            clash = sorted(i for i in others if rep is not None and re.fullmatch(re.escape(bid) + r'\.r\d+', i))
+            if clash:
+                self.note(key, f'refused backlog/{name}: another item is named like its runs ({", ".join(clash)}), '
+                          'so they would share one started/ record: rename that item; kept')
+                continue
             if rep is None:
                 if os.path.exists(os.path.join(self.started_dir, name)):
                     self.note(key, f'refused backlog/{name}: started/{name} exists (a one-off ran already; give it '
@@ -916,13 +975,17 @@ class Filler:
                 run, keep = dict(it, id=f'{bid}.r{n}', backlog=bid), True
                 run_ids.add(run['id'])
                 last = runs[-1][1] if runs else None
-                if last is not None and last.get('taskId') in self.live_tasks:
-                    self.note(key, f'waiting backlog/{name}: its last run {bid}.r{n - 1} is still live')
+                if last is not None and self.run_live(last):
+                    why = f'its last run {bid}.r{n - 1} is still live'
+                    self.note(key, f'waiting backlog/{name}: {why}')
+                    self.waiting_repeats.append((f'backlog/{name}', it.get('machines'), why))
                     continue
                 at = parse_time((last or {}).get('startedAt'))
                 if at is not None and (self.w.now() - at).total_seconds() < rep * 60:
                     nxt = iso(at + datetime.timedelta(minutes=rep))
-                    self.note(key, f'waiting backlog/{name}: repeats every {rep:g} min, next after {nxt}')
+                    why = f'repeats every {rep:g} min, next after {nxt}'
+                    self.note(key, f'waiting backlog/{name}: {why}')
+                    self.waiting_repeats.append((f'backlog/{name}', it.get('machines'), why))
                     continue
             run_ids.add(run['id'])
             items.append((run, os.path.getmtime(path), key, path, keep))
@@ -930,8 +993,11 @@ class Filler:
 
     def fill(self, items, counts, pinned, full, wanted):
         """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
-        per machine, the kinds of the ready items that could run there (the idle alarm reads it)."""
+        per machine, the kinds of the ready items that could run there (the idle alarm reads it). Returns the
+        items that did not start because a machine backs off for them (or refused them just now): [(item, the
+        first such machine)], so the queue pass can keep that slot from the backlog."""
         items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
+        backing = []
         for it, _, key, src, keep in items:
             if len(full) == len(self.cfg['machines']):
                 break
@@ -949,7 +1015,7 @@ class Filler:
             for name in allowed:
                 if not (it.get('isolation') == 'worktree' and not self.worktree_ok(name)):
                     wanted.setdefault(name, set()).add(it['kind'])
-            reasons = []
+            reasons, backed = [], None
             for name in allowed:
                 if name in full:
                     reasons.append(f'{name} full')
@@ -960,6 +1026,7 @@ class Filler:
                 backoff = self.waiting_on(it['id'], name)
                 if backoff:
                     reasons.append(backoff)
+                    backed = backed or self.hold_on(it, name, self.last_code(it['id'], name))
                     continue
                 r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'])
                 account = skipped = None
@@ -985,9 +1052,38 @@ class Filler:
                     raise ApiError('the parent thread is gone; nothing more starts')
                 if got == 'slots_full':
                     full.add(name)
+                elif got != 'brief':
+                    backed = backed or self.hold_on(it, name, got)    # backs off there now
                 reasons.append(f'{name} refused {got}')
             else:
                 self.note(key, f'waiting {it["id"]}: no machine has room ({"; ".join(reasons)})')
+                if backed:
+                    backing.append((it, backed))
+        return backing
+
+    def hold_on(self, it, name, code):
+        """The machine a queue item backing off after `code` keeps a slot on, or None: a usage refusal keeps none
+        (it holds only that account; it may last hours and other accounts' backlog work can run), nor does a
+        refusal that never clears on its own (logged once). Both are definite codes outside CLEARS."""
+        if code and code.startswith('usage_'):
+            return None                   # quiet: the account's wait is logged where it is set
+        if not self.keeps_slot(code):
+            self.note(f'nohold/{it["id"]}', f'not keeping a slot on {name} for {it["id"]}: refused {code}, which '
+                      'does not clear on its own; fix or remove the queue item')
+            return None
+        return name
+
+    def hold(self, backing, counts):
+        """Queue items always go first, also while they back off (1 to 15 minutes): each keeps one slot on the
+        machine it waits for, so backlog work does not take it for a whole run. Usage waits and refusals that
+        never clear keep none (see hold_on)."""
+        for it, name in backing:
+            c = counts.setdefault(name, {'agents': 0, 'writers': 0})
+            c['agents'] += 1
+            if it['kind'] == 'writer':
+                c['writers'] += 1
+            self.note(f'hold/{it["id"]}', f'keeping a slot on {name} for {it["id"]} while it backs off there: '
+                      'backlog work does not take it')
 
     # --- idle alarm ------------------------------------------------------------------------------------------
     def alarm_cfg(self):
@@ -1050,10 +1146,14 @@ class Filler:
         ripe = [n for n, v in idle.items() if v['passes'] >= passes]
         last = old.get('lastAlarmAt')
         if enabled and ripe and not (isinstance(last, (int, float)) and 0 <= now.timestamp() - last < every):
+            # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
+            waits = [f'{f} {why}' for f, machines, why in self.waiting_repeats
+                     if not machines or set(machines) & set(ripe)]
+            empty = ('; nothing else ready for those machines (repeats waiting: ' + '; '.join(waits) + ')'
+                     if waits else '; queue+backlog empty for those machines')
             text = ('[slot filler] slots idle: ' + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}'
                                                              for n in ripe)
-                    + '; queue+backlog empty for those machines. Queue work (queue/ or backlog/ of the slot '
-                    'filler) or lower their caps.')[:NOTIFY_MAX]
+                    + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
             rid = f'idle-alarm:{int(now.timestamp())}'
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one
@@ -1092,11 +1192,14 @@ class Filler:
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
         backlog, backlog_ids = self.collect_backlog(queued)
         if os.path.isdir(self.requests_dir):
+            # a start still in flight keeps its request file (its backoff) whatever its item does meanwhile
+            keep = queued | backlog_ids | set(pinned)
             for n in os.listdir(self.requests_dir):
-                if n.endswith('.json') and n[:-5] not in queued and n[:-5] not in backlog_ids:
+                if n.endswith('.json') and n[:-5] not in keep:
                     self.forget_request(n[:-5])   # its queue or backlog file is gone
         full, wanted = set(), {}
-        self.fill(queue, counts, pinned, full, wanted)     # queue items always go first
+        backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
+        self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
         self.idle_check(counts, wanted)
 
