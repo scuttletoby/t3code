@@ -413,13 +413,15 @@ describe("makeClaudeMcpProfiles", () => {
         assert.deepStrictEqual(planned.servers, "all");
         assert.strictEqual(T3ToolSets.t3ToolSetFor("t"), before);
         // The new process opens: its options are read, and the new set applies from then.
-        // The lean profile adds no options of its own: only the model policy's Agent and Skill hook.
+        // The lean profile adds no options of its own: only the model policy's Agent and Skill
+        // hook, and its slash command hook.
         const options = planned.options;
         assert.deepStrictEqual(Object.keys(options), ["hooks"]);
         assert.deepStrictEqual(
           options.hooks?.PreToolUse?.map((matcher) => matcher.matcher),
           ["^(Agent|Task|Skill)$"],
         );
+        assert.lengthOf(options.hooks?.UserPromptExpansion ?? [], 1);
         const set = T3ToolSets.t3ToolSetFor("t");
         assert.deepStrictEqual(set?._tag === "Groups" ? [...(set.groups as Set<string>)] : set, []);
       }).pipe(
