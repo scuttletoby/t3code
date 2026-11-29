@@ -86,6 +86,12 @@ Refused:
     fields, --input) or curl/wget (-d, --json, --post-data ..), and such a write whose body the guard cannot read.
     A write that keeps or adds checks passes
   - everything rule 3 cannot prove and rule 5 catches (see there)
+  - a shell or interpreter that runs text a stage before it changed (#1208): `base64 -d x | bash`, `rev x | sh`,
+    `tr .. < x | sh`, `gzip -dc x.gz | bash`, `jq -r .cmd x.json | bash` (CHANGERS: decoders, unpackers, tr, rev,
+    cut ..), also when the text goes to a file the same command runs (`base64 -d x > y.sh; bash y.sh`). The guard
+    does not read what the change gives: decode into a file in one Bash call and run it in another, where the file
+    is read. A file that cat (also head, tail, sort, grep: LINE_READERS) hands down a pipe to a shell is read as
+    the script the shell runs (`cat a.sh | bash` as `bash < a.sh`)
   - `gh` with a word that is no gh command when the gh config holds YAML outside the small subset this reader
     follows (`!!str` tags, `? ` keys, anchors, flow maps ..), or sits in a folder the guard cannot read
     (GH_CONFIG_DIR, XDG_CONFIG_HOME or HOME from a variable): the word may be an alias
@@ -131,7 +137,7 @@ Known over-refusals (harmless, but not provable from the text; the message says 
     same command: the owner marker, or write the body file in a command before
 
 Not covered (a text guard cannot): a value hidden in a variable, file or command output that the command gets at
-run time (a download, base64, a file renamed by a tool other than cp/mv/ln/install/dd/rsync or a sed/awk program), code
+run time (a download, base64 decoded by $(..) or <(..), a file renamed by a tool other than cp/mv/ln/install/dd/rsync or a sed/awk program), code
 that builds the words at run time or loads them from another file (import, require), a file of commands that is no
 shell script and does not look like code, written by an earlier command and handed to a tool the guard does not
 know (`at -f job.txt`, `make -f x.mk`, a Makefile, package.json scripts), a gh copy made by an earlier command when
@@ -150,6 +156,8 @@ action; closed by the token layer):
     would save some ms, a larger design (#930 item 12)
   - a command kept in a variable and run as the command word (`read -r c <<< '..'; $c`)
   - a script changed by the same command before it runs it (mv, ln, >, >>, sed -i, then bash)
+  - a line reader into a shell that picks lines out of a file's heredoc or quotes (`tail -n 2 a.sh | bash`): the
+    file is read whole as the shell would run it, not each line on its own (#1208)
 A guarded call only in a script 5 or more levels deep (a.sh -> b.sh -> c.sh -> d.sh -> e.sh) passes as an unknown program
 unless other text in the command flows on.
 gh has no request hook, so this hook is the command-text layer; the wall is a token that cannot do it.
@@ -2726,6 +2734,13 @@ READERS = {'cat', 'head', 'tail', 'tac', 'sed', 'tee'}              # data words
 TEXT_FILTERS = READERS | {'sort', 'uniq', 'cut', 'paste', 'column', 'fold', 'fmt', 'nl', 'rev', 'comm', 'join', 'diff',
                           'grep', 'egrep', 'fgrep', 'rg', 'jq', 'base64', 'xxd', 'od'}
 COPIERS = {'cp', 'mv', 'ln'}                                        # data words that give a file another name
+# data words that hand a file's lines on whole, so a shell they pipe into runs lines of those files (#1208)
+LINE_READERS = {'cat', 'head', 'tail', 'tac', 'sort', 'uniq', 'grep', 'egrep', 'fgrep', 'rg'}
+# words that change the text they hand on (decode, unpack, reverse, swap or cut letters): a shell or interpreter
+# that runs their output runs text the guard never reads (#1208: base64 -d x | bash, rev x | bash)
+CHANGERS = frozenset('''rev tr cut fold fmt paste column nl comm join diff jq od base64 base32 basenc xxd uudecode
+    iconv openssl gzip gunzip zcat gzcat bzip2 bunzip2 bzcat xz unxz xzcat lzma unlzma lzcat zstd unzstd zstdcat lz4
+    unlz4 lz4cat brotli'''.split())
 NO_SINK = {'tee', 'read'}   # data words that hand piped text on (a file, a variable) instead of ending it
 AWKS = {'awk', 'gawk', 'mawk', 'nawk'}
 # Words behind an unknown command word that the guard reads as the start of a command of their own
@@ -4083,6 +4098,19 @@ def segment_reason(toks, ctx, loose):
     how, proven = ctx.get('writes'), False
     # echo .. | tee x.sh; sh x.sh: a pipe into a word that writes a file the text runs carries the script too
     how = how or (ctx.get('feeds_script') if kind in READERS | {'echo', 'printf'} else '')
+    # base64 -d x | bash, rev x > y.sh; sh y.sh (a pipe or a file only: $(..) in a text that runs a hidden word is
+    # feeds_code too, and `cut` or `iconv` there is how scripts build their data)
+    if kind in CHANGERS and (ctx.get('feeds_pipe') or how):
+        return reason(f'`{kind}` changes the text it hands on (it decodes, unpacks, reverses or swaps letters), and '
+                      'a shell or a program that runs code gets that text (down a pipe, or in a file the same command '
+                      'runs), so the guard cannot read what would run',
+                      f'Write the changed text to a file in a Bash call of its own (`{kind} .. > out.sh`), then run '
+                      'that file in a separate Bash call: the guard reads the file there.')
+    if ctx.get('feeds_shell') and kind in LINE_READERS:   # cat a.sh | bash: the shell runs the files' text
+        # a file whose tokens the data reading already refuses keeps that refusal and its way out (data_gate)
+        read = [read_named(a, ctx) for a in toks[h + 1:] if not a.startswith('-') and not hidden(a)
+                and not std_stream(a) and not data_token(a, ctx, runs=True)]
+        texts.append(''.join(t for t in read if t))   # as cat joins them: a file need not end its last line
     if how and h is not None:   # echo/printf/tee .. > x.sh; sh x.sh: the words are the script
         said = toks[h + 1:]
         filed, made = [], []
@@ -5534,6 +5562,13 @@ def decide_text(text, ctx, scan_raw=True):
             feeds_at[k] = any(stdin_runs(runs[j][1][0], hows[j], loose) for j in spans[k]) or \
                 (h is not None and os.path.basename(nxt[h]) == 'sed' and sed_runs_input(nxt[h + 1:])) or \
                 (feeds_at[k + 1] and bool(runs[k + 1][0].get('pipe')) and pure_word(runs[k + 1][1]))
+    # the same, into a shell only (cat a.sh | bash, through data filters: cat a.sh | tee log | sh): there a file a
+    # stage reads is the script the shell runs, read as shell text (segment_reason)
+    feeds_shell = [False] * len(runs)
+    for k in range(len(runs) - 2, -1, -1):
+        if runs[k][0].get('pipe'):
+            feeds_shell[k] = any(reads_stdin_as_shell(t) for j in spans[k] for t in runs[j][1] if t) or \
+                (feeds_shell[k + 1] and bool(runs[k + 1][0].get('pipe')) and pure_word(runs[k + 1][1]))
     sub_runs = any(not cmd.get('sub') and runs_hidden(variants[0], cmd) for cmd, variants in runs)
     outs = list(hows)   # cat p.txt | tee ~/.local/bin/ls; ls: the text a pipe carries into such a write
     for k in range(len(runs) - 2, -1, -1):
@@ -5598,6 +5633,7 @@ def decide_text(text, ctx, scan_raw=True):
                     return r
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
+                  feeds_shell=feeds_shell[k], feeds_pipe=feeds_at[k],
                   feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks
                                                         for h in [head(toks)[0]] if h is not None

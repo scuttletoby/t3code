@@ -4775,5 +4775,73 @@ class Pr1261Round5Test(Case):
         self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
 
 
+class Issue1208PipeIntoShellTest(Case):
+    """#1208, text piped into a shell: a shell that reads its script on stdin runs the text the stage before it gives.
+    `cat FILE | bash` runs FILE as `bash < FILE` does, so FILE is read as shell (it was read for tokens only: a FILE
+    that runs another script passed). A stage that changes the text (base64 -d, rev, tr, gzip -d ..) gives a shell
+    text the guard does not read, so it is refused, also when the text goes to a file the same command runs. Each
+    refused shape here passed on main 2bc86aba45."""
+    DIS = 'gh workflow dis' + 'able 1'
+
+    def files(self):
+        import base64, gzip
+        w = self.write
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        w('a.sh', '#!/bin/sh\nbash {off,zz}.sh\n')       # names no token itself, runs off.sh
+        w('half.sh', 'bash {off,', 0o644)                 # cat joins it with the next file: bash {off,zz}.sh
+        w('rest.sh', 'zz}.sh\n', 0o644)
+        w('ok.sh', '#!/bin/sh\necho ok\n')
+        w('x.b64', base64.b64encode(f'{self.DIS}\n'.encode()).decode() + '\n', 0o644)
+        w('x.rev', self.DIS[::-1] + '\n', 0o644)
+        w('x.hex', f'{self.DIS}\n'.encode().hex() + '\n', 0o644)
+        w('x.rot', self.DIS.translate(str.maketrans('abcdefghijklmnopqrstuvwxyz',
+                                                    'nopqrstuvwxyzabcdefghijklm')) + '\n', 0o644)
+        with open(os.path.join(self.dir, 'x.gz'), 'wb') as f:
+            f.write(gzip.compress(f'{self.DIS}\n'.encode()))
+
+    def check(self, cmds, refused):
+        self.files()
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                got = self.decide(cmd)
+                (self.assertIsNotNone if refused else self.assertIsNone)(got, cmd)
+
+    def test_a_file_cat_into_a_shell_is_read_as_its_script(self):
+        # Question: is a file cat into a shell read as the script the shell runs, also through tee and with --?
+        self.check(['cat a.sh | bash', 'cat a.sh | sh', 'cat -- a.sh | bash', 'cat a.sh | sh -s x',
+                    'cat a.sh | bash /dev/stdin', 'cat a.sh | tee log.txt | bash', 'cat ok.sh a.sh | bash',
+                    'cat half.sh rest.sh | bash', 'cat a.sh | sudo -s'], True)
+
+    def test_a_harmless_file_cat_into_a_shell_still_passes(self):
+        self.check(['cat ok.sh | bash', 'cat a.sh', 'cat a.sh | wc -l', 'cat a.sh | grep bash',
+                    'cat half.sh | bash', 'cat ok.sh | tee log.txt | sh'], False)
+
+    def test_text_a_stage_changes_into_a_shell_is_refused(self):
+        # Question: is a decoder, a reverser or a letter swap whose output a shell runs refused?
+        self.check(['base64 -d x.b64 | bash', 'base64 --decode x.b64 | sh', 'cat x.b64 | base64 -d | bash',
+                    'base64 -d < x.b64 | bash', 'rev x.rev | bash', 'tr a-z n-za-m < x.rot | bash',
+                    'gzip -dc x.gz | bash', 'zcat x.gz | bash', 'gunzip -c x.gz | sh', 'xxd -r -p x.hex | bash',
+                    'base64 -d x.b64 | tee log.txt | bash', 'base64 -d x.b64 | python3 -',
+                    'rev x.rev | sh -s'], True)
+
+    def test_changed_text_written_to_a_file_the_command_runs_is_refused(self):
+        # Question: is the same text refused when it goes to a file that the same command then runs?
+        self.check(['base64 -d x.b64 > y.sh; bash y.sh', 'rev x.rev > y.sh && sh y.sh',
+                    'gzip -dc x.gz > y.sh; bash y.sh', 'base64 -d x.b64 > y.sh; chmod +x y.sh; ./y.sh'], True)
+
+    def test_changed_text_that_no_shell_runs_still_passes(self):
+        # the way out the refusal names: decode to a file in one call, run the file in a separate call (read there)
+        self.check(['base64 -d x.b64 > y.sh', 'base64 -d x.b64', 'rev x.rev', 'gzip -dc x.gz | wc -c',
+                    'base64 -d x.b64 | grep gh', 'tr a-z A-Z < x.rot > up.txt', 'echo hi | base64'], False)
+        self.write('y.sh', f'{self.DIS}\n')            # what the first call wrote: the next call reads it
+        self.assertIsNotNone(self.decide('bash y.sh'))
+
+    def test_the_refusal_says_what_and_what_to_do(self):
+        self.files()
+        why = self.decide('base64 -d x.b64 | bash')
+        for part in ('`base64`', 'changes the text', 'What to do instead:', 'separate Bash call'):
+            self.assertIn(part, why)
+
+
 if __name__ == '__main__':
     unittest.main()
