@@ -19,7 +19,8 @@ from .facts import Facts, Unreadable, Untouched
 
 USAGE = ('usage: fork-cleaner plan | run | report [--out FILE] [--no-mark] | compare | daily   '
          '(fork-cleaner --help says more)')
-HELP = '''fork-cleaner plan     print what a run would delete and what it keeps; changes nothing
+HELP = '''fork-cleaner plan     print what a run would delete and what it keeps; changes nothing. It first checks that
+                      this user can use the machine file's alert channel (exit 2 when not, saying what to fix)
 fork-cleaner run      delete it, one log line per delete
 fork-cleaner report   one line: GB per class on this host, and what runs freed since the last report
                       --out FILE: append the line to FILE first; the mark moves only once it is there
@@ -32,8 +33,9 @@ What may go is decided by four rules (worktrees, docker, tmp, agent-scratch) and
 file; two more delete no content: compress-cold replaces cold files in the folders it names by a checked zstd copy,
 and dedupe turns files with the same bytes in the folders it names into hard links of one of them.
 What must stay is decided by the code and cannot be turned off. Exit code: 0 done, 1 something could not be read or
-deleted (it was kept), 2 wrong command or no usable machine file (nothing was done), 3 (compare and daily only)
-every step worked and the compare found paths only fork-cleaner would delete.'''
+deleted (it was kept), 2 wrong command, no usable machine file or (plan) an alert channel this user cannot use
+(nothing was done), 3 (compare and daily only) every step worked and the compare found paths only fork-cleaner would
+delete.'''
 NEW = os.O_CREAT | os.O_NOFOLLOW        # the lock and the log are made when missing, and are never reached by a link
 STAMP = re.compile(rb'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')   # how every line of the cleaner's log starts
 HALF = ('an earlier run stopped while deleting it, so it may be partly gone; nothing judges it again until you '
@@ -442,18 +444,35 @@ def main(argv, say=print):
         # As root `~` is root's home, so the must-keep paths would not name the user's agent folders.
         say('fork-cleaner: refuses to run as root; run it as the user whose files it cleans')
         return 2  # root
+    if command == 'daily':
+        from . import daily         # a failed daily run alerts, a machine file it cannot use too
+        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell)), say)
+    if command == 'plan':
+        from . import daily         # the alert channel the daily run needs: said now, not at 3 am
+        problems = daily.channel_problems()
+        if problems:
+            for problem in problems:
+                say(f'fork-cleaner: alert channel: {problem}')
+            say('fork-cleaner: the machine file\'s alert channel cannot be used by this user, so a failed daily run '
+                'would not be heard: fix the above (fork-kit/common/README.md, The alert channel): nothing planned')
+            return 2  # alert channel
+    return _with_config(say, lambda cfg: _command(cfg, command, out, mark, say))
+
+
+def _with_config(say, then):
     try:
         cfg = config.load()
     except machine_file.MachineFileError as ex:
         say(f'fork-cleaner: {ex}')
         return 2  # config
+    return then(cfg)
+
+
+def _command(cfg, command, out, mark, say):
     if command == 'report':
         from . import report        # report.py, compare.py and daily.py build on this module
         return report.report(cfg, say, out=out, mark=mark)
     if command == 'compare':
         from . import compare
         return compare.compare(cfg, Facts(cfg), say)
-    if command == 'daily':
-        from . import daily
-        return daily.daily(cfg, say)
     return execute(cfg, Facts(cfg), command == 'run', say)
