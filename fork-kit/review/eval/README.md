@@ -85,8 +85,12 @@ check, the CI test runner). Hits of each confirmed blocker or major bug, out of 
    sub-agent has its transcript under `<session>/subagents/` or `<session>/subagents/workflows/wf_*/` (the example
    config globs those too). The sub-agents a run starts count toward that run: for a run that is the session, every
    transcript under `<session>/subagents/`; for a run that is a sub-agent, those whose `agent-<id>.meta.json` names
-   it (or one of them) as `parentAgentId`. Each message is priced at its own model, so a sub-agent on another model
-   needs that model under `prices` too. `review_eval.py
+   it (or one of them) as `parentAgentId`. A sub-agent transcript is an `agent-<id>.jsonl` right in `subagents/` or in
+   `subagents/workflows/wf_*/`; a folder named `subagents` higher up the path is no sign. When a sub-agent run's
+   session has agents whose meta file is missing or names no parent below depth 1, the output names them (they are
+   not counted, so that run's cost may be low). When two transcripts start with the same `RUN-ID:` (a run started
+   again, or a resumed copy), only the one that ended last is costed, and the output names the others. Each message
+   is priced at its own model, so a sub-agent on another model needs that model under `prices` too. `review_eval.py
    analyze` gives per config the blocker and major recall (mean and worst run), recall of all findings, false
    positives, $ and minutes, the union of every pair of configs, and which known bugs each config missed.
 6. **Rule:** use the cheapest setting whose worst-case blocker and major recall equals the best setting's. Check it

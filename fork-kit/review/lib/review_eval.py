@@ -16,6 +16,7 @@ Safe to run again (the same input gives the same files and output) and to stop a
 to a temporary name and renamed, a case folder is built beside its final name and renamed when complete, and a run
 map or case that would change under existing results is refused, never overwritten.
 """
+import fnmatch
 import glob
 import hashlib
 import io
@@ -306,41 +307,92 @@ def _stamp(s):
     return datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp()
 
 
+AGENT_FILE = 'agent-*.jsonl'   # a sub-agent's transcript, at any depth of <session>/subagents/
+
+
 def _meta(f):
-    """A sub-agent transcript's meta file (agent-<id>.meta.json beside it) as a dict, or {}."""
+    """A sub-agent transcript's meta file (agent-<id>.meta.json beside it) as a dict, or None when it is missing or
+    cannot be read as a JSON object (the caller names it: whose agent it is is then unknown)."""
     try:
         with open(f[:-len('.jsonl')] + '.meta.json', encoding='utf-8') as fh:
             m = json.load(fh)
-        return m if isinstance(m, dict) else {}
+        return m if isinstance(m, dict) else None
     except (OSError, ValueError):
-        return {}
+        return None
+
+
+def _subagents_dir(f):
+    """The session's subagents/ folder when `f` is a sub-agent transcript, else None (`f` is a session file). Only
+    Claude Code's own layout counts: <session>/subagents/agent-<id>.jsonl, or
+    <session>/subagents/workflows/wf_*/agent-<id>.jsonl for a workflow agent. A folder named subagents higher up the
+    path (a home or a project folder) says nothing about the file."""
+    if not fnmatch.fnmatchcase(os.path.basename(f), AGENT_FILE):
+        return None
+    up = os.path.dirname(f)
+    if os.path.basename(up) == 'subagents':
+        return up
+    workflows = os.path.dirname(up)
+    if (os.path.basename(up).startswith('wf_') and os.path.basename(workflows) == 'workflows'
+            and os.path.basename(os.path.dirname(workflows)) == 'subagents'):
+        return os.path.dirname(workflows)
+    return None
+
+
+def _agents(tree):
+    """Every sub-agent transcript under a session's subagents/ folder, at any depth, sorted."""
+    return sorted(glob.glob(os.path.join(glob.escape(tree), '**', AGENT_FILE), recursive=True))
 
 
 def _own_files(f):
-    """The run's transcript `f` and every sub-agent transcript that is its cost, each once. Claude Code keeps every
-    sub-agent of a session in <session>/subagents/, flat whatever its depth (workflow agents under
-    subagents/workflows/wf_*/), each with agent-<id>.meta.json naming its parentAgentId when a sub-agent started it.
-    A run that is the session: every one of them. A run that is itself a sub-agent: those whose parentAgentId is the
-    run's agent id or one of theirs, at any depth."""
+    """(files, unknown). files: the run's transcript `f` and every sub-agent transcript that is its cost, each once.
+    Claude Code keeps every sub-agent of a session in <session>/subagents/, flat whatever its depth (workflow agents
+    under subagents/workflows/wf_*/), each with agent-<id>.meta.json naming its parentAgentId when a sub-agent started
+    it. A run that is the session: every one of them. A run that is itself a sub-agent: those whose parentAgentId is
+    the run's agent id or one of theirs, at any depth. unknown: for a run that is a sub-agent, the session's other
+    sub-agent transcripts whose parent the meta file cannot say (_parent_unknown), so they may be its cost and are not
+    counted."""
     if not f.endswith('.jsonl'):
-        return [f]
-    if 'subagents' not in os.path.normpath(f).split(os.sep)[:-1]:   # the session file: <session>.jsonl
-        tree = os.path.join(f[:-len('.jsonl')], 'subagents')
-        return [f, *sorted(glob.glob(os.path.join(glob.escape(tree), '**', '*.jsonl'), recursive=True))]
-    tree = os.path.dirname(f)
-    while os.path.basename(tree) != 'subagents':   # the session's subagents/ folder, above workflows/wf_*/
-        tree = os.path.dirname(tree)
-    agents = {os.path.basename(g)[len('agent-'):-len('.jsonl')]: g
-              for g in sorted(glob.glob(os.path.join(glob.escape(tree), '**', 'agent-*.jsonl'), recursive=True))}
+        return [f], []
+    tree = _subagents_dir(f)
+    if tree is None:   # the session file: <session>.jsonl
+        return [f, *_agents(os.path.join(f[:-len('.jsonl')], 'subagents'))], []
+    agents = {os.path.basename(g)[len('agent-'):-len('.jsonl')]: g for g in _agents(tree)}
+    metas = {aid: _meta(g) for aid, g in agents.items()}
     own, ids, grew = [f], {os.path.basename(f)[len('agent-'):-len('.jsonl')]}, True
     while grew:
         grew = False
         for aid, g in agents.items():
-            if aid not in ids and _meta(g).get('parentAgentId') in ids:
+            if aid not in ids and (metas[aid] or {}).get('parentAgentId') in ids:
                 ids.add(aid)
                 own.append(g)
                 grew = True
-    return own
+    return own, [g for aid, g in agents.items() if aid not in ids and _parent_unknown(metas[aid])]
+
+
+def _parent_unknown(m):
+    """A meta file that cannot say whose sub-agent this is: none, or one deeper than depth 1 without a parentAgentId."""
+    if m is None:
+        return True
+    depth = m.get('spawnDepth')
+    return isinstance(depth, int) and not isinstance(depth, bool) and depth > 1 and not m.get('parentAgentId')
+
+
+def _last_stamp(path):
+    """The latest timestamp in a transcript, or None."""
+    last = None
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    t = _stamp(e['timestamp']) if isinstance(e, dict) and isinstance(e.get('timestamp'), str) else None
+                except (ValueError, KeyError):
+                    continue
+                if t is not None and (last is None or t > last):
+                    last = t
+    except OSError:
+        return None
+    return last
 
 
 def _usage_tokens(u):
@@ -354,16 +406,26 @@ def _usage_tokens(u):
 
 def cost(c, out):
     runs = {r['id']: r for r in read_runs(c)}
-    files = {}
+    starts = {}   # run id: the transcripts that start with its RUN-ID line, each once (by real path)
     for pattern in c['transcripts']:
         for f in sorted(glob.glob(pattern)):
             m = RUN_RE.match(_first_user_text(f).lstrip())   # the run's own session starts with its RUN-ID line
-            if m and m.group(1) in runs:
-                # ... and the sub-agents it started are its cost too (_own_files). Each file once, however many
-                # patterns find it.
-                for g in _own_files(f):
-                    if g not in files.setdefault(m.group(1), []):
-                        files[m.group(1)].append(g)
+            if m and m.group(1) in runs and os.path.realpath(f) not in starts.setdefault(m.group(1), []):
+                starts[m.group(1)].append(os.path.realpath(f))
+    files, notes = {}, []
+    for rid, fs in sorted(starts.items()):
+        # A run started again (a re-run after a stop, a resumed copy) has a transcript per attempt: only the one that
+        # ended last is the run's cost, never their sum. The others are named.
+        f = max(fs, key=lambda x: (_last_stamp(x) or 0, x))
+        if len(fs) > 1:
+            notes.append(f'{rid}: {len(fs)} transcripts start with its RUN-ID; costed from the one that ended last '
+                         f'({f}), not from {", ".join(x for x in fs if x != f)}')
+        # ... and the sub-agents it started are its cost too (_own_files). Each file once.
+        own, unknown = _own_files(f)
+        files[rid] = list(dict.fromkeys(own))
+        if unknown:
+            notes.append(f'{rid}: no meta file names the parent of {", ".join(unknown)}, so whether they are this run\'s '
+                         f'sub-agents is unknown: not counted, the cost may be low')
     result, unpriced = {}, set()
     for rid, fs in sorted(files.items()):
         usage, times, model = {}, [], None
@@ -408,6 +470,8 @@ def cost(c, out):
     write(gt(c, 'cost.json'), dump(result))
     missing = sorted(set(runs) - set(result))
     print(f'{len(result)} runs costed; no transcript: {", ".join(missing) or "none"}', file=out)
+    for n in notes:
+        print(f'note: {n}', file=out)
     if unpriced:
         print(f'no price for {", ".join(sorted(unpriced))}: add it under prices', file=out)
 
