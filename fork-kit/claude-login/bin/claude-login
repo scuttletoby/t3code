@@ -38,6 +38,12 @@ LINK_RE = re.compile(r'https://\S*oauth/authorize\S*')
 ERROR_WORDS = re.compile(r'\b(error|invalid|failed|expired)\b', re.I)
 # The sign-in's shell prints this when claude ends; the code holds no space, so a pasted code never reads as it.
 EXITED_RE = re.compile(r'claude-login: claude exited (\d+)')
+# tmux's words when the server it reached went away before it ran the command: the server ends once its last
+# session does (start --again kills the only sign-in), and a call made then can reach it on its way out. All tmux
+# state ends with its server, so the call is made again (on a new server); a failure with any other words is the
+# answer.
+LOST_SERVER = 'server exited unexpectedly'
+LOST_SERVER_TRIES = 5
 NEW_LOGIN_MS = 3600000  # proof of a new login: its end moved on by more than this (a refresh never moves it that far)
 SIGN_IN_LIMIT_S = 1800  # a sign-in session older than this is stale: ended, so it never hides check's issues for long
 DAY_MS = 86400000
@@ -194,7 +200,11 @@ def tmux(cfg, *args, input=None):
     # SHELL: the session's command is sh text, and a tmux started with no SHELL may find no shell to run it.
     # TMUX: run inside another tmux, the calls would go to that server, and check (from systemd) to the default one.
     env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
-    return run(['tmux', '-L', PROG, '-f', os.devnull, *args], cfg, dict(env, SHELL='/bin/sh'), input)
+    for tries in range(LOST_SERVER_TRIES, 0, -1):
+        r = run(['tmux', '-L', PROG, '-f', os.devnull, *args], cfg, dict(env, SHELL='/bin/sh'), input)
+        if tries == 1 or not (r and r.returncode and LOST_SERVER in r.stderr):
+            return r
+        time.sleep(0.1)
 
 
 def session(acct):
