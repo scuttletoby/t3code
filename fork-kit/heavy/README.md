@@ -686,13 +686,36 @@ Two thin callers come with it:
   an older copy, for one, counts no reservations). **A NOT OK holds 20 s** for the same question (kind and MB): an
   OK read within that time is `NOT OK: held: ...`, so a check that flips between OK and NOT OK within seconds never
   lets work start just before it turns NOT OK again (the time starts at each NOT OK read from the machine; a held
-  answer does not extend it). heavy's own check before a job holds the same way (Capacity first, above). It is kept
+  answer does not extend it, and askers who read one cached NOT OK start it from that reading, not each from its
+  own now). A caller working in a reservation's folder (that reservation does not hold it back, so it reads more
+  free memory) has its own question: a NOT OK read outside it does not hold it. **The line of waiters:** with many
+  askers one of them read nearly every dip, so a question whose free memory hovered at its need stayed held for
+  good (the workspace host 11-28: `t3-capacity 3072` NOT OK for 10-20+ minutes with ~7 GB available), and the first to ask
+  after 20 s without one got in, not the one waiting longest. Each caller that is held or told NOT OK now keeps a
+  place in that question's line, named by its cgroup (one agent's commands all run in its `t3code-*.scope`, so an
+  agent has one place however often it asks; a place is kept 30 minutes after its last ask). Callers that share
+  one cgroup (commands not run in their own `t3code-*.scope`, such as those of one shared service unit) share one
+  place: one turn ends the wait of all of them, so none starves, but their order among themselves is not kept. A
+  held question still
+  lets one waiter in, at most once per 20 s: the first in line of those that asked in the last 90 s (one that is
+  away blocks nobody and keeps its place), once it has waited 20 s itself, on a reading that is free now and at
+  least 5 s after the last NOT OK (never the dip's reading or the one next to it: the ask and the reading both,
+  since a cached reading can be 5 s older than the ask). Its OK says why in a note
+  (`held, but this caller's turn: ...`) and is its one turn: asked again, it is at the back. A held caller's
+  reason names its place (`place 2 of 5 in line, waited 40 s`). A turn that cannot be written is not given, a
+  caller without a cgroup to name it or past a full line (64 places) is held as before, and a question that is not
+  held is OK for everyone, as before. heavy's own check before a job holds the same way (Capacity first, above). It is kept
   in `t3-capacity-hold.json` in heavy facts' cache folder, read and written under `t3-capacity-hold.lock` (two NOT
-  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note); one that
+  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note, and no
+  turn, so two callers never both take one: the one whose turn it is asks again); one that
   cannot be read (broken, another owner's, a link, open to others) holds 20 s from when it last changed and is
   written again, and when it cannot be written either (a folder it may not write) it holds no longer than that; a
   time in the future (the clock went back) holds and starts again, and where it cannot start again (nothing can be
-  written) it does not hold, with a note, so no hold lasts past 20 s; no cache folder: no hold, with a note.
+  written) it does not hold, with a note, so no hold lasts past 20 s (a place's times and a turn's start again
+  too, so no turn comes from the future); no cache folder: no hold, with a note. The line is kept in the same file
+  (`turns` and `waiting` beside `busy`, still version 1: an older kit reads its hold from it and drops the line,
+  which then starts again); a line that cannot be read (broken, too long) is a file that cannot be read: it holds
+  and gives no turn.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
   its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
@@ -830,7 +853,7 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/run/user/<uid>/heavy-facts-*.json`                       | `heavy facts`' 5 s cache (tmpfs), one per version and settings            |
 | `/tmp/heavy-facts-<uid>/heavy-facts-*.json`                | the same, for a user without `/run/user/<uid>` (no user manager)          |
 | `~/.cache/heavy-facts-<host>-<machine>/heavy-facts-*.json` | the same, when the temporary one is taken or cannot be written            |
-| `<that folder>/t3-capacity-hold.json`                      | `t3-capacity`'s 20 s hold of a NOT OK                                     |
+| `<that folder>/t3-capacity-hold.json`                      | `t3-capacity`'s 20 s hold of a NOT OK and its line of waiters             |
 | `~/.config/t3-capacity/reserve.d/*.conf`                   | each user's reservations for `heavy facts` and its callers                |
 
 ## Install (owner, as root)
