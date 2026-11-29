@@ -30,6 +30,7 @@
           ".github/fork-ci-release*.json",
           ".github/fork-ci-rerun.json",
           ".github/fork-fleet.json",
+          ".github/fork-merge-skip.json",
           ".github/fork-owned-paths.txt",
           ".github/fork-pr-queue.json",
           ".github/fork-removed-workflows.txt",
