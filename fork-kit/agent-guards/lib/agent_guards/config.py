@@ -14,7 +14,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "capacityPipe":   {"commands": ["t3-capacity"]},
     "memoryIndex":    {"maxChars": 6000, "maxLine": 160, "stateDir": "~/.cache/memory-index-guard"},
     "bgGuard":        {"skipSessionsFiles": [], "maxBlocks": 3, "stateDir": "~/.local/state/bg-guard"},
-    "agentSlots":     {"sessionsFile": "", "queue": "", "readyHeading": "## Ready", "maxAlive": 10,
+    "agentSlots":     {"sessionsFile": "", "queue": "", "t3ServerState": "", "readyHeading": "## Ready", "maxAlive": 10,
                        "processName": "claude", "note": ""},
     "leakGuard":      {"patternsFile": "/etc/fork-kit/leak-patterns", "maxPushBytes": 20000000, "repos": []},
     "facts":          {"dirs": [], "staleDays": 30, "maxRows": 60, "indexLines": 40, "indexChars": 4000,
@@ -199,6 +199,7 @@ SPEC = {
     'agentSlots': {
         'sessionsFile': (str, '', _path),
         'queue': (str, '', _path),
+        't3ServerState': (str, '', _path),
         'readyHeading': (str, '## Ready', None),
         'maxAlive': (int, 10, _positive),
         'processName': (str, 'claude', lambda v: None if COMMAND_RE.match(v) else 'must be a process name'),
