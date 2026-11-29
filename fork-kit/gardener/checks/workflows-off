@@ -2,21 +2,89 @@
 """workflows-off: GitHub Actions workflows that are switched off (by hand or for inactivity). One `gh api` call per
 repository. Report only, even with "fix": a workflow someone switched off on purpose is never switched on by a tool.
 
+With `keepOnStatus`, it also reads the last pass of schedule-kick's keep-on (keep-on-status.json; it makes no call
+for it), so the daily report is the one place that shows each keep-on entry of these repositories: a keeper that
+stopped (the status is missing, unreadable or older than `keepOnMaxAgeMinutes`), an entry's errors and pauses, its
+warnings, a repository keep-on has no entry for, and each off workflow as keep-on sees it: off on purpose (its "off"
+list, with the reason: a note, not a warning) or held since an `every` entry's first pass.
+
 Options:
-  repos    [OWNER/REPO] (default: the project's repo)
-  ignore   [workflow file name, e.g. "old-deploy.yml"] that are meant to be off
+  repos                [OWNER/REPO] (default: the project's repo)
+  ignore               [workflow file name, e.g. "old-deploy.yml"] that are meant to be off
+  keepOnStatus         keep-on's status file: an absolute path or "~/..." (default: none, keep-on is not read)
+  keepOnMaxAgeMinutes  1 to 10080 (default 30): an older last pass means keep-on has stopped
 """
-import json, os, shlex, subprocess, sys
+import datetime, json, os, shlex, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
+
+KEEP_ON_VERSION = 1     # the keep-on-status.json version this check reads (fork-kit/schedule-kick, keepon.py)
 
 ctx = read_context()
 opt = ctx['options']
 repos = opt.get('repos') or ([ctx['project']['repo']] if ctx['project']['repo'] else [])
 ignore = set(opt.get('ignore') or [])
+status_path = opt.get('keepOnStatus')
+if status_path is not None and (not isinstance(status_path, str) or not (os.path.isabs(status_path)
+                                                                         or status_path.startswith('~/'))):
+    sys.exit('keepOnStatus must be an absolute path or start with "~/"')
+max_age = opt.get('keepOnMaxAgeMinutes', 30)
+if type(max_age) is not int or not 1 <= max_age <= 10080:
+    sys.exit('keepOnMaxAgeMinutes must be a whole number of minutes from 1 to 10080')
 if not repos:
     emit('workflows.no-repo', 'info', 'no repository to read: the project has no "repo" and the check no "repos"',
          '')
+
+
+def keep_on(path):
+    """keep-on's targets of these repositories ({lower-case key: target}), or None when it cannot be read."""
+    shown = os.path.expanduser(path)
+    try:
+        with open(shown, encoding='utf-8') as f:
+            status = json.load(f)
+        if not isinstance(status, dict) or not isinstance(status.get('targets'), dict):
+            raise ValueError('not a keep-on status')
+        if status.get('version') != KEEP_ON_VERSION:
+            raise ValueError(f'version {status.get("version")!r}, this check reads {KEEP_ON_VERSION}')
+        at = datetime.datetime.strptime(status.get('at') or '', '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=datetime.timezone.utc)
+    except (OSError, ValueError, TypeError) as e:
+        emit('workflows.keep-on-unreadable', 'warn', f'keep-on\'s status cannot be read ({e}): nothing is known to '
+             'turn a switched-off workflow back on', path, 'systemctl --user status schedule-kick-keep-on.timer; '
+             'schedule-kick status --keep-on')
+        return None
+    age = datetime.datetime.now(datetime.timezone.utc) - at
+    if age > datetime.timedelta(minutes=max_age):
+        emit('workflows.keep-on-stale', 'warn', f'keep-on\'s last pass was at {status["at"]}, '
+             f'{int(age.total_seconds() // 60)} minutes ago (more than {max_age}): keep-on has stopped, and a '
+             'workflow switched off since then stays off', path,
+             'systemctl --user status schedule-kick-keep-on.timer; journalctl --user -u schedule-kick-keep-on')
+    mine = {r.lower() for r in repos}
+    names = {r.lower(): r for r in repos}
+    targets = {}
+    for key, t in status['targets'].items():
+        repo, _, name = key.partition(' ')
+        if repo.lower() in mine and isinstance(t, dict):
+            targets[key.lower()] = t
+            label = f'{names[repo.lower()]} {"(every workflow)" if name == "*" else name}'
+            message = str(t.get('message') or '')
+            if t.get('result') == 'error':
+                emit('workflows.keep-on-error', 'warn', f'keep-on cannot keep it on: {message}', label,
+                     'schedule-kick status --keep-on; journalctl --user -u schedule-kick-keep-on')
+            elif t.get('result') == 'paused':
+                emit('workflows.keep-on-paused', 'info', f'keep-on is paused: {message}', label)
+    for w in status.get('warnings') or []:
+        if isinstance(w, str) and w.partition(':')[0].lower() in mine:
+            emit('workflows.keep-on-warning', 'info', f'keep-on: {w}', path)
+    for repo in repos:
+        if not any(key.startswith(f'{repo.lower()} ') for key in targets):
+            emit('workflows.keep-on-none', 'info', 'keep-on has no entry for this repository: a workflow switched '
+                 'off there stays off until someone turns it on', repo,
+                 'add a keepOn entry for it to schedule-kick\'s config (an "every" entry keeps all of them on)')
+    return targets
+
+
+targets = keep_on(status_path) if status_path is not None else None
 for repo in repos:
     p = subprocess.run([ctx['gh'], 'api', f'repos/{repo}/actions/workflows?per_page=100'], capture_output=True,
                        text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -27,6 +95,17 @@ for repo in repos:
         name = os.path.basename(path)
         if state == 'active' or name in ignore or not path.startswith('.github/workflows/'):
             continue
-        emit('workflows.off', 'warn', f'workflow {w.get("name") or name} is {state}', f'{repo}: {path}',
-             f'gh workflow enable {shlex.quote(name)} -R {shlex.quote(repo)} (or add it to this check\'s "ignore" '
-             'if it is meant to be off)')
+        t = (targets or {}).get(f'{repo.lower()} {name.lower()}') or {}
+        label = w.get('name') or name
+        if t.get('result') == 'off':        # keep-on's "off" list matches without case, as here
+            emit('workflows.off-meant', 'info', f'workflow {label} is off on purpose (keep-on\'s "off" list): '
+                 f'{t.get("message")}', f'{repo}: {path}')
+            continue
+        enable = f'gh workflow enable {shlex.quote(name)} -R {shlex.quote(repo)}'
+        if t.get('result') == 'held':
+            emit('workflows.off', 'warn', f'workflow {label} is {state}; keep-on holds it: {t.get("message")}',
+                 f'{repo}: {path}', 'add it to the keep-on entry\'s "off" list with the reason if it is meant to be '
+                 f'off; else what keep-on\'s message says lets it on (or {enable})')
+            continue
+        emit('workflows.off', 'warn', f'workflow {label} is {state}', f'{repo}: {path}',
+             f'{enable} (or add it to this check\'s "ignore" if it is meant to be off)')
