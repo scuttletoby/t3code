@@ -425,6 +425,47 @@ class Engine(Case):
         self.assertEqual(code, 0, lines)
         self.assertFalse(os.path.lexists(d))
 
+    @unittest.skipIf(os.getuid() == 0, 'root reads and deletes any folder anyway')
+    def test_a_folder_of_its_own_it_may_not_read_or_enter_never_stops_a_delete_half_way(self):
+        """A folder its owner may not read or enter (`dr--------`, `d-wx------`, `d---------`, all with files in
+        them) is refused up front by the plan (the guard cannot read it), so nothing in it is touched. One that gets
+        such a mode after the last check (the mode is no part of what the check compares) is given u+rwx by the
+        delete, through a descriptor of that very folder, and goes whole. Before, the delete gave only the write bit
+        and stopped half way: EACCES on the stat in a `dr--------` folder, or on the open of a `d---------` one."""
+        modes = (0o400, 0o300, 0o000)
+        cfg = self.tmp_cfg({'job-*': 7})
+        early = self.old_dir('job-early')
+        for mode in modes:
+            self.file(os.path.join(early, f'shut-{mode:o}', 'f'))
+        self.age(early, 30)
+        for mode in modes:
+            os.chmod(os.path.join(early, f'shut-{mode:o}'), mode)
+        if os.access(os.path.join(early, 'shut-0'), os.R_OK):
+            self.skipTest('runs as a user who reads every folder')
+        late = self.old_dir('job-late')
+        for mode in modes:
+            self.file(os.path.join(late, 'opt', f'shut-{mode:o}', 'f'))
+        self.age(late, 30)
+        real = self.c.rules.recheck
+
+        def shut_after_the_check(cfg, facts, item):
+            refusal = real(cfg, facts, item)
+            if refusal is None and item.path == late:
+                for mode in modes:
+                    os.chmod(os.path.join(late, 'opt', f'shut-{mode:o}'), mode)
+                os.chmod(os.path.join(late, 'opt'), 0o000)
+            return refusal
+        with mock.patch.object(self.c.rules, 'recheck', shut_after_the_check):
+            code, lines = self.run_cleaner(cfg)
+        text = '\n'.join(lines)
+        self.assertIn(f'kept {early} (tmp: could not read', text)
+        self.assertEqual(code, 1, lines)                                     # what it could not read
+        self.assertEqual([line for line in lines if line.startswith('FAILED ')], [])
+        self.assertFalse(os.path.lexists(late), lines)
+        for mode in modes:
+            os.chmod(os.path.join(early, f'shut-{mode:o}'), 0o700)
+            self.assertTrue(os.path.isfile(os.path.join(early, f'shut-{mode:o}', 'f')))
+
     def test_a_half_deleted_temp_entry_is_judged_again(self):
         """A temp entry an earlier run began to delete (its journal line) is finished when every check of the rule
         still passes for what is left; one the rule does not take now (too young, a KEEP file) stays half deleted,
@@ -958,6 +999,12 @@ MUTATIONS = {
                                               'test_a_read_only_folder_of_its_own_is_deleted_whole'),
     'delete: a read-only folder inside': ('rules', 'writable(sub, sst)', 'pass', Engine,
                                           'test_a_read_only_folder_of_its_own_is_deleted_whole'),
+    'delete: u+rwx, not only the write bit': ('rules', 'os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)',
+                                              'os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)', Engine,
+                                              'test_a_folder_of_its_own_it_may_not_read_or_enter_never_stops_a_delete_half_way'),
+    'delete: a folder it may not open': ('rules', '    except PermissionError:\n        if st.st_uid != os.geteuid():\n            raise',
+                                         '    except ArithmeticError:\n        if st.st_uid != os.geteuid():\n            raise', Engine,
+                                         'test_a_folder_of_its_own_it_may_not_read_or_enter_never_stops_a_delete_half_way'),
     'half deleted: a temp entry judged again': ('rules', "FINISH = {SCRATCH: finish_scratch, 'tmp': finish_tmp}",
                                                 'FINISH = {SCRATCH: finish_scratch}', Engine,
                                                 'test_a_half_deleted_temp_entry_is_judged_again'),

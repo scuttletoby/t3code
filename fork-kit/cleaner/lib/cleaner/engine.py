@@ -465,7 +465,9 @@ def main(argv, say=print):
         return 2  # root
     if command == 'daily':
         from . import daily         # a failed daily run alerts, a machine file it cannot use too
-        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly)), say)
+        memory = daily.Memory()     # outDir, once the machine file is read: one alert per failure, not one an hour
+        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly,
+                                                                                      memory=memory)), say, memory=memory)
     if command == 'plan':
         from . import daily         # the alert channel the daily run needs: said now, not at 3 am
         problems = daily.channel_problems()

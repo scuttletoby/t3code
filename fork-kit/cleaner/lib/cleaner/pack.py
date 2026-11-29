@@ -11,7 +11,8 @@ the owner's call. At every moment the folder or a checked archive is there, neve
 - killed after the archive got its name, or half-way through removing the folder: both are there; the next run
   reads the archive back against what is left of the folder and removes the rest only when every file left is in
   it with the same bytes. An archive already there must have been quiet for QUIET_HOURS, is synced to the disk
-  before it is read back, and must list each name once and nothing outside the folder. An archive beside a folder that holds anything else (made by somebody else, or the folder
+  before it is read back, and must list each name once, in normal form, never below a link it holds, and nothing
+  outside the folder. An archive beside a folder that holds anything else (made by somebody else, or the folder
   changed since) keeps both, and the plan names it;
 - a folder that changed in the last QUIET_HOURS, is in use, holds a KEEP file, a git folder, a mount or another
   owner's file is kept as it is (guard.examine), and a disk without room for the archive plus
@@ -353,11 +354,22 @@ def _file_sha(parent_dir, name, st):
         os.close(fd)
 
 
+def member_name(member):
+    """The member's name, when it is written the one way the read-back can compare: no `./`, `.`, `..` or empty part
+    (`//`), not absolute, and no trailing `/` but on a folder (tarfile takes that off a folder). Else Untouched: GNU
+    tar restores `top/./x` or `top//x` over `top/x`, so a second copy under such a name would never be compared."""
+    name = member.name
+    if name.startswith('/') or name.endswith('/') or any(part in ('', '.', '..') for part in name.split('/')):
+        raise Untouched(f'the archive holds {name!r}, a name not in normal form (./, //, .. or a trailing /; a restore '
+                        'may write it over another file): both stay (compare them by hand)')
+    return name
+
+
 def verify(archive_fd, path, look, size, exact=True):
     """Reads the whole archive back (zstd checks its own checksum on the way) and compares it with the folder as it
     is now: every folder, link and file in the folder must be in the archive with the same kind, link target, size
-    and sha256. Each name must be in it once (a tar with a name twice restores the last copy) and nothing outside
-    the folder. `exact` (an archive this run just wrote): nothing else either. Not exact (an archive already there):
+    and sha256. Each name must be in it once (a tar with a name twice restores the last copy), in normal form
+    (member_name), never below a link member (a restore writes through the link) and nothing outside the folder. `exact` (an archive this run just wrote): nothing else either. Not exact (an archive already there):
     more names in the folder do not matter, since an earlier run may have removed part of the folder. Raises
     Untouched when anything differs or cannot be read. Pages are dropped from the cache first: the bytes come from
     the disk."""
@@ -371,17 +383,24 @@ def verify(archive_fd, path, look, size, exact=True):
     pipe = _Pipe([[zstd(), '-q', '-d', '-c']], archive_fd, deadline(size), 'reading the archive back')
     left = dict(tree)
     top = os.path.basename(path)
-    names = set()
+    names, links, above = set(), set(), set()
     try:
         try:
             with tarfile.open(fileobj=pipe.out, mode='r|') as tar:
                 for member in tar:
-                    name = member.name.rstrip('/')
-                    name = name[2:] if name.startswith('./') else name
+                    name = member_name(member)
                     if name in names:
                         raise Untouched(f'{name} is in the archive more than once (a restore brings back the last '
                                         'copy): both stay (compare them by hand)')
                     names.add(name)
+                    parts = name.split('/')
+                    through = [p for p in ('/'.join(parts[:i]) for i in range(1, len(parts))) if p in links]
+                    if through or (member.issym() and name in above):
+                        raise Untouched(f'{name} is below a link in the archive ({through[0] if through else name}; a '
+                                        'restore writes through it): both stay (compare them by hand)')
+                    above.update('/'.join(parts[:i]) for i in range(1, len(parts)))
+                    if member.issym():
+                        links.add(name)
                     if name != top and not name.startswith(top + '/'):
                         raise Untouched(f'the archive holds {name}, which is not in {top}: both stay')
                     want = left.pop(name, None)

@@ -92,7 +92,7 @@ class Case(fx.Case):
     def source(self, name='old-retention', pattern=OLD_PATTERN):
         return {'name': name, 'command': [self.old, 'plan'], 'pattern': pattern}
 
-    def daily(self, cfg, at=None, free=1000, hourly=False):
+    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None):
         """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads. No alert: that is
         `alerting`, around it (class Alert)."""
         lines = []
@@ -100,7 +100,7 @@ class Case(fx.Case):
             cfg, say, docker=lambda: {}, host='host-1', mounts=lambda: {'/'}, out=out,
             disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30))
         code = self.c.daily.daily(cfg, lines.append, facts=self.facts, systemctl=self.systemctl, report=report,
-                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly)
+                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly, memory=memory)
         return code, lines
 
     def status(self):
@@ -529,6 +529,71 @@ class Alert(Case):
                 self.assertEqual(sent, [f'fork-cleaner daily exit {code}: last line'])
                 self.assertEqual(lines, ['step one', 'last line'])
 
+    def hourly(self, cfg, hour, sent, free=1000, by_hand=False):
+        """(exit code, lines) of the timer's start `hour` hours from now, inside `alerting` as the command runs it;
+        what it sends goes to `sent`."""
+        lines, memory = [], self.c.daily.Memory()
+        at = self.now // fx.DAY * fx.DAY + (hour + 0.5) * fx.HOUR         # hour 0: half past midnight of today
+
+        def job(tell):
+            code, said = self.daily(cfg, at=at, free=free, hourly=not by_hand, memory=memory)
+            for line in said:
+                tell(line)
+            return code
+        code = self.c.daily.alerting(job, lines.append, send=lambda text: (sent.append(text), (True, ''))[1],
+                                     memory=memory, now=lambda: at)
+        return code, lines
+
+    def test_one_lasting_failure_alerts_once_a_day_and_a_new_one_at_once(self):
+        """The timer starts it every hour, and a run-mode refusal writes no run file, so every start runs whole and
+        fails the same way: one alert, not one an hour. A different failure is news; after a day the same one goes
+        again; a start that ends 0 forgets it."""
+        self.old_dir('job-1')
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        sent = []
+        for hour in range(5):
+            code, lines = self.hourly(cfg, hour, sent)
+            self.assertEqual(code, 2, lines)
+        self.assertEqual(len(sent), 1, sent)
+        self.assertIn('refuses to delete while an old timer is on', sent[0])
+        self.assertIn('alert not sent again: the same one went at', lines[-1])
+        self.assertTrue(os.path.isfile(self.path('state', 'daily', 'last-alert.json')))
+        self.set_units({'fail': True})                                      # another failure: sent at once
+        self.assertEqual(self.hourly(cfg, 5, sent)[0], 2)
+        self.assertEqual(len(sent), 2, sent)
+        self.assertIn('cannot tell whether the old timers are on', sent[1])
+        self.assertEqual(self.hourly(cfg, 6, sent)[0], 2)
+        self.assertEqual(len(sent), 2, sent)
+        self.assertEqual(self.hourly(cfg, 6 + 24, sent)[0], 2)               # a day later: once more
+        self.assertEqual(len(sent), 3, sent)
+        self.set_units(OFF)                                                 # it works: the file goes
+        self.assertEqual(self.hourly(cfg, 31, sent)[0], 0)
+        self.assertFalse(os.path.lexists(self.path('state', 'daily', 'last-alert.json')))
+        self.set_units({'fail': True})                                      # the same failure again: news again
+        self.assertEqual(self.hourly(cfg, 32, sent, by_hand=True)[0], 2)
+        self.assertEqual(len(sent), 4, sent)
+        self.assertEqual(sent[3], sent[2])
+
+    def test_a_low_disk_that_keeps_failing_alerts_once(self):
+        """Run mode on a low disk starts again every hour; a failure that stays (here a half-deleted entry the rule
+        no longer takes) ends each start 1 with the same words, but another file name of the day: one alert. An
+        hourly start with nothing to do (the disk not low) is no success and forgets nothing."""
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        self.set_units(OFF)
+        young = self.mkdir('tmp', 'job-young')
+        os.makedirs(os.path.dirname(cfg.journal_file), exist_ok=True)
+        with open(cfg.journal_file, 'w') as f:
+            f.write(json.dumps({'kind': 'path', 'path': young, 'rule': 'tmp', 'at': '2026-01-01T00:00:00Z'}) + '\n')
+        sent = []
+        for hour, free in ((0, 1000), (1, 10), (2, 1000), (3, 10), (4, 10)):
+            code, lines = self.hourly(cfg, hour, sent, free=free)
+            self.assertEqual(code, 0 if free == 1000 and hour else 1, lines)
+        self.assertTrue(os.path.isdir(young))
+        self.assertTrue(os.path.exists(self.path('state', 'daily', f'run-{self.today()}.4.txt')))
+        self.assertEqual(len(sent), 1, sent)
+        self.assertIn('exit 1: something failed', sent[0])
+
     def test_an_alert_that_cannot_be_sent_is_a_line_and_no_other_exit_code(self):
         lines = []
         got = self.c.daily.alerting(lambda tell: 2, lines.append, send=lambda text: (False, 'no channel'))
@@ -627,6 +692,23 @@ class Alert(Case):
         self.assertEqual([json.loads(line)['text'] for line in read(state + '.sent').splitlines()],
                          ['fork-cleaner daily crashed: RuntimeError: a bug in a rule'])
 
+    def test_the_command_alerts_once_for_one_lasting_failure(self):
+        """The command keeps the last alert in outDir: the same failure twice (the second run writes plan-<day>.2.txt
+        and compare-<day>.2.txt, the same words otherwise) sends one alert and says why the second is not sent."""
+        command, state = self.stub('alert', STUB_ALERT, {})
+        self.old_dir('job-1')
+        self.set_old([], code=5)
+        path = self.machine({'command': [command]},
+                            {**self.section, 'tmp': {'root': self.tmp, 'patterns': {'*': 7}},
+                             'daily': {'outDir': self.path('state', 'daily'), 'compare': [self.source()]}})
+        for n in (1, 2):
+            with mock.patch.object(self.c.facts, 'UNIT_DIRS', (self.mkdir(f'units-{n}'),)):
+                code, lines = self.main_daily(path)
+            self.assertEqual(code, 1, lines)
+        self.assertEqual(len(read(state + '.sent').splitlines()), 1)
+        self.assertIn('alert not sent again', lines[-1])
+        self.assertTrue(os.path.exists(self.path('state', 'daily', f'plan-{self.today()}.2.txt')))
+
     def main_plan(self, path):
         lines = []
         with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
@@ -660,9 +742,24 @@ class Alert(Case):
 MUTATIONS = {
     'daily: a failed run alerts': ('daily', '    if code != 0:\n        alert(', '    if False:\n        alert(',
                                    Alert, 'test_every_exit_but_0_alerts_with_the_last_line'),
+    'daily: the same alert once a day': ('daily', "if last is not None and _same(last['text']) == _same(text) and 0 <= now() - last['at'] < DAY:",
+                                         'if False:', Alert, 'test_one_lasting_failure_alerts_once_a_day_and_a_new_one_at_once'),
+    'daily: a changed alert is news': ('daily', "_same(last['text']) == _same(text) and", 'True and', Alert,
+                                       'test_one_lasting_failure_alerts_once_a_day_and_a_new_one_at_once'),
+    'daily: after a day the same alert again': ('daily', "0 <= now() - last['at'] < DAY:", 'True:', Alert,
+                                                'test_one_lasting_failure_alerts_once_a_day_and_a_new_one_at_once'),
+    'daily: a start that ends 0 forgets the alert': ('daily', '        _remember(memory, None, say)        # it works', '        pass        # it works',
+                                                     Alert, 'test_one_lasting_failure_alerts_once_a_day_and_a_new_one_at_once'),
+    'daily: nothing to do forgets nothing': ('daily', '                memory.ran = False      # no success', '                pass      # no success',
+                                             Alert, 'test_a_low_disk_that_keeps_failing_alerts_once'),
+    'daily: the day\'s file names do not count': ('daily', "return DAY_FILE.sub(r'\\1<day>.txt', text)", 'return text', Alert,
+                                                'test_a_low_disk_that_keeps_failing_alerts_once'),
+    'daily: the command keeps the last alert': ('engine', "say, memory=memory)", 'say)', Alert,
+                                                'test_the_command_alerts_once_for_one_lasting_failure'),
     'daily: a failed alert is said': ('daily', "            say(f'fork-cleaner daily: alert not sent: {why}')", '            pass',
                                       Alert, 'test_an_alert_that_cannot_be_sent_is_a_line_and_no_other_exit_code'),
-    'daily: the command alerts': ('engine', "        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly)), say)",
+    'daily: the command alerts': ('engine', "        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly,\n"
+                                            "                                                                                      memory=memory)), say, memory=memory)",
                                   "        return _with_config(say, lambda cfg: daily.daily(cfg, say, hourly=hourly))", Alert,
                                   'test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too'),
     'daily: the alert kit and event': ('daily', "env=channel.environment(KIT, EVENT)", "env=channel.environment('cleaner', 'other')",

@@ -755,7 +755,7 @@ def _clear(top, names, look, shown):
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(name, dir_fd=here)
                 continue
-            sub = os.open(name, DIR_FLAGS, dir_fd=here)
+            sub = open_folder(name, here, st)
             sst = os.fstat(sub)
             if (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
                 os.close(sub)
@@ -785,14 +785,36 @@ def clock():
 
 
 def writable(fd, st):
-    """Gives an open folder of this user's that its owner may not write (a test's or a build's read-only folder,
-    `dr-x------`) its owner's write bit, so the names in it can be removed: without it the delete stopped half way
-    (EACCES) and the folder stayed "half deleted" for good. It runs in every rule's delete (_clear, remove_tree:
-    tmp, clones, agent-scratch, pack), inside a tree the guard already judged. Only the folder the descriptor holds
-    (never through a name, so never through a link), only this user's own, and only after its identity was
-    checked. A delete that stops half way leaves the folders it touched with the new mode."""
-    if st.st_uid == os.geteuid() and not st.st_mode & stat.S_IWUSR:
-        os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
+    """Gives an open folder of this user's that its owner may not read, enter or write (a test's or a build's
+    read-only folder, `dr-x------`, `dr--------`) its owner's read, enter and write bits (u+rwx), so the names in it
+    can be stat'ed and removed: without them the delete stopped half way (EACCES) and the folder stayed "half
+    deleted" for good. It runs in every rule's delete (_clear, remove_tree: tmp, clones, agent-scratch, pack), inside
+    a tree the guard already judged (the guard's walk refuses up front a folder it cannot read or enter). Only the
+    folder the descriptor holds (never through a name, so never through a link), only this user's own, and only
+    after its identity was checked. A delete that stops half way leaves the folders it touched with the new mode."""
+    if st.st_uid == os.geteuid() and st.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+
+
+def open_folder(name, dir_fd, st):
+    """A reading descriptor of the folder `name` in the open folder `dir_fd`, never through a link. A folder its
+    owner may not read (`d-wx------`, `d---------`: its mode changed after the last check) cannot be opened that way;
+    when it is this user's and still the folder `st` describes, it gets u+rwx first, through an O_PATH descriptor of
+    that folder itself (never through a name), so the delete does not stop half way. Anything else raises as before."""
+    try:
+        return os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+    except PermissionError:
+        if st.st_uid != os.geteuid():
+            raise
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        now = os.fstat(held)
+        if (now.st_dev, now.st_ino, now.st_uid) != (st.st_dev, st.st_ino, os.geteuid()):
+            raise PermissionError(errno.EACCES, f'{name}: changed while it was opened')
+        os.chmod(f'/proc/self/fd/{held}', stat.S_IMODE(now.st_mode) | stat.S_IRWXU)   # the inode `held` holds
+        return os.open('.', DIR_FLAGS, dir_fd=held)
+    finally:
+        os.close(held)
 
 
 def remove_tree(path, look, last=None):
@@ -815,7 +837,7 @@ def remove_tree(path, look, last=None):
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(name, dir_fd=parent)
                 return
-            top = os.open(name, DIR_FLAGS, dir_fd=parent)
+            top = open_folder(name, parent, st)
         except Untouched:
             raise
         except OSError as ex:

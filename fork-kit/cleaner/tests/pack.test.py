@@ -327,6 +327,85 @@ class Pack(Case):
         self.assertFalse(os.path.lexists(self.archive_of(gone)))
         self.assertEqual([n for n in os.listdir(self.backups) if n.endswith('.cleaner-part')], [])
 
+    def crafted(self, folder, *extra):
+        """The tar bytes GNU tar makes of the folder, then `extra` members appended: (name, b'bytes') for a file,
+        (name, '->target') for a link."""
+        tar_path = self.path(f'{os.path.basename(folder)}.tar')
+        with open(tar_path, 'wb') as f:
+            f.write(subprocess.run(['/usr/bin/tar', '--create', '--file=-', '--hard-dereference', '-C', self.backups,
+                                    os.path.basename(folder)], check=True, capture_output=True).stdout)
+        with tarfile.open(tar_path, 'a') as tar:
+            for name, body in extra:
+                info = tarfile.TarInfo(name)
+                if isinstance(body, str):
+                    info.type, info.linkname = tarfile.SYMTYPE, body[2:]
+                    tar.addfile(info)
+                else:
+                    info.size = len(body)
+                    tar.addfile(info, io.BytesIO(body))
+        with open(tar_path, 'rb') as f:
+            return f.read()
+
+    def odd_names(self, name):
+        """Archives a person could make that pass a check by name but restore other bytes over a file (state lens
+        and security lens, round 2): a second copy under a name written another way, or written through a link."""
+        evil = b'EVIL\n'
+        return {'./': [(f'./{name}/userdata/state.sqlite', evil)],
+                '.': [(f'{name}/./userdata/state.sqlite', evil)],
+                '//': [(f'{name}/userdata//state.sqlite', evil)],
+                '..': [(f'{name}/userdata/logs/../state.sqlite', evil)],
+                'trailing /': [(f'{name}/userdata/new.txt/', evil)],
+                'through a link': [(f'{name}/zz', '->userdata'), (f'{name}/zz/state.sqlite', evil)],
+                'a link over a folder': [(f'{name}/yy/state.sqlite', evil), (f'{name}/yy', '->userdata')]}
+
+    def test_a_name_not_in_normal_form_or_below_a_link_keeps_the_folder_in_both_modes(self):
+        """The read-back refuses (the folder stays) any member name not in normal form (`./`, `.`, `//`, `..`, a
+        trailing `/` on a file) and any member below a link member, both for an archive already there and for one
+        this run wrote. Before, an archive already there passed with them, the folder went, and a plain `tar -x`
+        then restored EVIL over userdata/state.sqlite."""
+        folder = self.backup(STAMPS[0])
+        name = os.path.basename(folder)
+        cfg = self.pack_cfg()
+        look = self.c.guard.examine(cfg, self.facts(cfg), folder, 'pack')
+        self.assertIsNone(look.refusal)
+        for n, (case, extra) in enumerate(self.odd_names(name).items()):
+            archive = self.tar_by_hand(folder, archive=self.path(f'odd-{n}.tar.zst'), tar=self.crafted(folder, *extra))
+            for exact in (False, True):
+                with self.subTest(case=case, exact=exact):
+                    fd = os.open(archive, os.O_RDONLY)
+                    try:
+                        # this run's own archive refuses any name the folder lacks; the odd names are refused first
+                        why = 'normal form|below a link' + ('|not in the folder' if exact else '')
+                        with self.assertRaisesRegex(self.c.facts.Untouched, why):
+                            self.c.pack.verify(fd, folder, look, look.size, exact=exact)
+                    finally:
+                        os.close(fd)
+        plain = self.tar_by_hand(folder, archive=self.path('plain.tar.zst'))
+        fd = os.open(plain, os.O_RDONLY)
+        try:
+            self.c.pack.verify(fd, folder, look, look.size, exact=False)     # GNU tar's own names pass
+        finally:
+            os.close(fd)
+
+    def test_an_archive_already_there_with_odd_names_keeps_its_folder(self):
+        cases = self.odd_names('x')
+        stamps = [f'202610{day:02d}T010000Z' for day in range(1, len(cases) + 1)]
+        folders = {case: self.backup(stamp) for case, stamp in zip(cases, stamps)}
+        self.backup(STAMPS[2])
+        self.backup(STAMPS[3])
+        for case, folder in folders.items():
+            name = os.path.basename(folder)
+            self.tar_by_hand(folder, tar=self.crafted(folder, *self.odd_names(name)[case]))
+        code, lines = self.run_cleaner(self.pack_cfg())
+        self.assertEqual(code, 1, lines)
+        failed = [line for line in lines if line.startswith('FAILED ')]
+        self.assertEqual(len(failed), len(cases), lines)
+        for case, folder in folders.items():
+            with self.subTest(case=case):
+                self.assertTrue(os.path.isdir(folder))
+                with open(os.path.join(folder, 'userdata', 'state.sqlite')) as f:
+                    self.assertNotIn('EVIL', f.read())
+
     def test_a_folder_changed_in_the_last_hour_is_kept(self):
         young = self.backup(STAMPS[0], hours=0.5)
         self.backup(STAMPS[1])
@@ -414,6 +493,14 @@ MUTATIONS = {
                                           'test_an_archive_already_there_is_quiet_and_synced_before_it_is_trusted'),
     'pack: each name once': ('pack', 'if name in names:', 'if False:', Pack,
                              'test_an_archive_with_a_name_twice_or_one_the_folder_lacks_keeps_both'),
+    'pack: names in normal form': ('pack', "    if name.startswith('/') or name.endswith('/') or any(part in ('', '.', '..') for part in name.split('/')):",
+                                   '    if False:', Pack, 'test_a_name_not_in_normal_form_or_below_a_link_keeps_the_folder_in_both_modes'),
+    'pack: normal form before the folder is gone': ('pack', "    if name.startswith('/') or name.endswith('/') or any(part in ('', '.', '..') for part in name.split('/')):",
+                                                    '    if False:', Pack, 'test_an_archive_already_there_with_odd_names_keeps_its_folder'),
+    'pack: never below a link member': ('pack', 'if through or (member.issym() and name in above):', 'if member.issym() and name in above:',
+                                        Pack, 'test_a_name_not_in_normal_form_or_below_a_link_keeps_the_folder_in_both_modes'),
+    'pack: never a link over a folder member': ('pack', 'if through or (member.issym() and name in above):', 'if through:',
+                                                Pack, 'test_a_name_not_in_normal_form_or_below_a_link_keeps_the_folder_in_both_modes'),
     'pack: nothing beside the folder': ('pack', "if name != top and not name.startswith(top + '/'):", 'if False:', Pack,
                                         'test_an_archive_with_a_name_twice_or_one_the_folder_lacks_keeps_both'),
     'pack: what this run wrote, exactly': ('pack', 'if exact:\n                            raise', 'if False:\n                            raise',

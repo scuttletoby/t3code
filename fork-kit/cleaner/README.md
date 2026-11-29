@@ -62,9 +62,12 @@ agent session's folder is also stopped by anything whose inode time is after the
 the inode number alone does not show a file made during the delete. A file with several hard links is let
 through (deleting one name changes the others' inode time). A worktree is checked the same way just before
 `git worktree remove` runs. In every rule's delete (temp, clones, agent-scratch, the folder pack-backups removes),
-a folder of this user's that its owner may not write (`dr-x------`, as a test or a module cache leaves) gets its
-owner's write bit, through the descriptor just checked and never through a name, so the names in it can be
-removed; without it the delete stopped half-way. A folder of another owner is never changed. When a delete stops
+a folder of this user's that its owner may not read, enter or write (`dr-x------`, as a test or a module cache
+leaves, or `dr--------`) gets u+rwx, through a descriptor of the folder just checked and never through a name, so
+the names in it can be removed; without it the delete stopped half-way. A folder it cannot even open (`d---------`,
+`d-wx------`) gets u+rwx through an O_PATH descriptor of that folder (via /proc/self/fd) when it is still the one
+checked. Such a folder at the plan is refused up front (`could not read`: the check cannot see inside it), so nothing
+in it is touched. A folder of another owner is never changed. When a delete stops
 half-way, the folders it already touched keep the new mode.
 
 It refuses to run as root (exit 2): `~` would then be root's home, and the must-keep paths would miss the
@@ -829,7 +832,9 @@ and nothing of a backup's contents is ever printed.
   for an hour (at the plan and again just before the read-back) and has been synced to the disk; it must not change
   while it is read back.
 - An archive beside a folder that differs from it, lacks a file of it, lists a name twice (a restore brings back the
-  last copy), holds a name outside the folder, or cannot be read as tar keeps both and is named in the plan (exit 1).
+  last copy), holds a name not in normal form (`./`, `.`, `//` or `..` in it, or a trailing `/` on a file: GNU tar
+  restores `top//x` over `top/x`) or a name below a link it holds (a restore writes through the link), holds a name
+  outside the folder, or cannot be read as tar keeps both and is named in the plan (exit 1).
   An archive the run has just written must match the folder exactly; one already there may hold names the folder
   no longer has (an earlier run removed part of the folder).
 
@@ -981,10 +986,13 @@ timer that fails every day is never only in the journal. Without a channel the l
 channel in the machine file (journal only)` follows; an alert that cannot be sent changes no exit code (the run
 failed already, so the unit stays failed and the gardener's `units` check sees it). A crash (a bug: an exception)
 alerts too (`fork-cleaner daily crashed: ...`) and then ends as before, with a traceback and exit 1. A
-`fork-cleaner daily` run by hand alerts the same way. Each start that does not end 0 sends one alert: a failure
-that lasts sends one a day, but a refusal writes no run file, so the hourly timer runs whole again and alerts again
-each hour until it is fixed (as does a low-disk run that keeps failing). A start that does nothing (ran today already)
-ends 0 and sends none.
+`fork-cleaner daily` run by hand alerts the same way. One alert per failure: a refusal writes no run file, so the
+hourly timer runs whole again each hour (and a low-disk run that keeps failing runs again too), but the last alert
+sent is kept in outDir (`last-alert.json`, written whole) and the same text is not sent again for a day (the
+timer's own period; `alert not sent again` says so in the journal). The day's file names in it (`run-<day>.2.txt`)
+do not count; any other change is sent at once. A start that ends 0 after it ran removes the file, so the next
+failure is news; one that does nothing (ran today already) ends 0, sends none and keeps it. A machine file that
+cannot be read names no outDir, so that failure alerts at every start until it is fixed.
 
 The timer runs as a user, and the channel's command runs as that user: its secret must be readable by it (owned by
 that user, mode 600; see [Who runs it](../common/README.md#the-alert-channel)). `fork-cleaner-install install --timer`
