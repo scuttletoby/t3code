@@ -39,7 +39,7 @@ const CHILD_LINK_SOURCES: ReadonlySet<ThreadPullRequestLink["source"]> = new Set
 type PullRequestKey = Pick<ThreadPullRequestLink, "host" | "repository" | "number">;
 
 /** One child and PR, once. */
-export const handledKey = (childThreadId: ThreadId, link: PullRequestKey): string =>
+const handledKey = (childThreadId: ThreadId, link: PullRequestKey): string =>
   JSON.stringify([
     childThreadId,
     link.host.toLowerCase(),
@@ -51,7 +51,7 @@ export const handledKey = (childThreadId: ThreadId, link: PullRequestKey): strin
  * The child's links its parent should start watching now: made by the child, linked within
  * {@link CHILD_LINK_FRESH_MS}, not handled before, and not on the parent's own list.
  */
-export const childLinksToWatch = (input: {
+const childLinksToWatch = (input: {
   readonly childThreadId: ThreadId;
   readonly childLinks: ReadonlyArray<ThreadPullRequestLink>;
   readonly parentLinks: ReadonlyArray<ThreadPullRequestLink>;
