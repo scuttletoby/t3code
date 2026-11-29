@@ -35,16 +35,35 @@ the repository, or `--max` is below 0.
 ## Nothing personal reaches an issue
 
 The issues are public, and the explorer reads transcripts and machines. So `check` refuses every text field
-(`title`, `what`, `proposal`, `evidence[].what`, `evidence[].where`, `looked[].what`) that carries:
+(`title`, `what`, `proposal`, `evidence[].what`, `evidence[].where`, `looked[].what`) and the `key` (it goes into the
+body) that carries:
 
-- a home path: `/home/NAME`, `/Users/NAME`, `/root`, `C:\Users\...`
-- an IPv4 or IPv6 address, or an email address
+- a home path: a `home` or `Users` folder with a name after it, or `root`, anywhere in a path that starts at a root,
+  behind any folders and with either slash: `/home/NAME`, `/Users/NAME`, `/root`, `/var/home/NAME`,
+  `/mnt/c/Users/NAME`, `C:\Users\NAME`, `\\wsl.localhost\Ubuntu\home\NAME`, `\\wsl$\...`, `../home/NAME`,
+  `file:///home/NAME`. A web link counts as a path too (`https://github.com/o/r/blob/main/home/x`): name the file
+  as `home/x` instead. A `home` folder inside a relative path (`src/home/page`) is fine.
+- an IPv4 address (with dots or dashes, glued to a word, with leading zeros: `ip-10-0-0-5`, `vm10.0.0.5`), an IPv6
+  address, or an email address
 - something shaped like a secret: `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` and `github_pat_` tokens, `sk-` keys, `AKIA`/`ASIA`
   keys, Slack `xox?-` tokens, private key blocks, a hex run of 32 or more characters (a 40 character commit id is
-  allowed) and a base64 run of 32 or more with upper case, lower case and digits
-- a word or phrase of the deny file, matched whole and in any case: `--deny FILE`, or the path in `$BLINDSPOT_DENY`.
-  One per line (names, host names, project words); blank lines and `#` comments are skipped. The file must be
-  outside this repository, so the words are never committed; one inside it is refused with exit 2.
+  allowed only as a word of its own: after a space, a bracket, a quote or `commit/`, so `token=<40 hex>` is refused)
+  and a base64 run of 32 or more with upper case, lower case and digits, `+` and `/` included (a run with `/` and no
+  `+` counts when 1 in 5 neighbouring letters or more change case, so `apps/web/src/ChatView2Panel` is a path and
+  `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` is a secret)
+- an `@login` mention (`@alice`, `@org/team`), which would notify a real person, and a reference to another
+  repository's issue or pull request (`owner/repo#N`, `github.com/owner/repo/issues/N` or `/pull/N`), which would put
+  a back-link on it, upstream included. `#N` and references to the findings' own `repo` are fine, and so is either
+  one inside a `code span`, where GitHub neither notifies nor links (`` `@types/node` ``).
+- a word or phrase of the deny file, in any case and anywhere, inside a longer word too (`buildbox` refuses
+  `mybuildbox2`): `--deny FILE`, or the path in `$BLINDSPOT_DENY`. One per line (names, host names, project words);
+  blank lines and `#` comments are skipped. The file must be outside this repository, so the words are never
+  committed; one inside it is refused with exit 2.
+
+Every check looks at the text as GitHub shows it: HTML entities (`&#47;`) and %-escapes (`%2F`) decoded, NFKC (a
+full-width `＠` is `@`), format characters dropped (zero-width spaces and joiners, soft hyphens), and the Cyrillic and
+Greek letters that look like Latin ones read as those (`/hоme` with a Cyrillic `о` is `/home`). The deny words are
+read the same way.
 
 The refusal names the field and what it found, not the text itself. Just before it writes, `file` checks the exact
 title, body and note it is about to post again, and when any of it fails it posts nothing and exits 1.

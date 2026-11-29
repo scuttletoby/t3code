@@ -11,15 +11,16 @@ the only part that writes to GitHub.
   every command also takes --deny FILE (or $BLINDSPOT_DENY): project words, one per line, that must never reach a
   public issue; the file lives outside the repository
 
-The issues are public, so every text field is refused when it carries a home path, an IP address, an email address
-or something shaped like a token or key, or a word of the deny file; `file` checks the exact text again just before
-it posts and posts nothing when any of it fails.
+The issues are public, so every text field and the key are refused when they carry a home path, an IP address, an
+email address, something shaped like a token or key, an @-mention, a reference to another repository's issue, or a
+word of the deny file (also when written with look-alike letters, entities or zero-width characters); `file` checks
+the exact text again just before it posts and posts nothing when any of it fails.
 
 A finding is new when no issue with the label carries its key (open or closed: a closed one was decided). The format
 (version 1) is in README.md next to this file. Python standard library only; `file` runs `gh` with the caller's login.
 Exit 2: the findings or the deny file cannot be read, or the findings are not JSON.
 """
-import argparse, ipaddress, json, os, re, subprocess, sys, urllib.parse
+import argparse, html, ipaddress, json, os, re, subprocess, sys, unicodedata, urllib.parse
 
 VERSION = 1
 KINDS = ('manual-work', 'copies', 'waste', 'feedback-loop')
@@ -48,10 +49,15 @@ DENY_ENV = 'BLINDSPOT_DENY'
 LOCK_ENV = 'BLINDSPOT_LOCK'
 
 # What must never reach a public issue. Each entry: what it is (named in the refusal; the text itself is not echoed)
-# and a pattern. A 40 character hex run is a commit id and is allowed; other hex runs of 32 or more are refused.
+# and a pattern. Every pattern looks at normalised text (see _norm), so a look-alike letter, a full-width sign, a
+# zero-width space, an HTML entity or a %-escape does not hide what GitHub shows.
+# A home path: a `home` or `Users` folder with a name after it, or `root`, anywhere in a path that starts at a root
+# (`/`, `\`, `\\host`, `X:`, `./`, `../`), behind any folders (`/var/home/NAME`, `/mnt/c/Users/NAME`,
+# `\\wsl.localhost\Ubuntu\home\NAME`) and with either slash. A folder named home inside a relative path (`src/home/x`)
+# is not one.
+_PATH_START = r'(?<![\w~-])(?:[A-Za-z]:)?[\\/]+(?:[^\s\\/]+[\\/]+)*?'
 PRIVATE = (
-    ('a home path', re.compile(r'(?<![\w.-])/(?:home|Users)/[^/\s]+|(?<![\w.-])/root(?![\w.-])'
-                               r'|(?<![A-Za-z])[A-Za-z]:[\\/]+Users(?![A-Za-z])', re.I)),
+    ('a home path', re.compile(_PATH_START + r'(?:(?:home|Users)[\\/]+[^\\/\s]+|root(?![\w.-]))', re.I)),
     ('an email address', re.compile(r'(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+')),
     ('a GitHub token', re.compile(r'(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})')),
     ('an API key', re.compile(r'(?<![A-Za-z0-9])sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}')),
@@ -60,9 +66,39 @@ PRIVATE = (
     ('a private key', re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----')),
 )
 HEX = re.compile(r'(?<![0-9A-Za-z])[0-9A-Fa-f]{32,}(?![0-9A-Za-z])')
-BASE64 = re.compile(r'(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{32,}={0,2}')
-IPV4 = re.compile(r'(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)')
+# A 40 character hex run is allowed only as a word of its own: a commit id after a space, a bracket, a quote or
+# `commit/`, and before a space, a bracket, a quote, `,.;:#` or the end. `token=<40 hex>` is a secret.
+LONE_COMMIT = re.compile(r'(?:(?<=^)|(?<=[\s(\["\'`])|(?<=commit/)|(?<=commits/))[0-9A-Fa-f]{40}'
+                         r'(?=$|[\s)\]"\'`,.;:#])')
+BASE64 = re.compile(r'(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}')
+# IPv4 written with dots or dashes (`ip-10-0-0-5`), glued to a word (`vm10.0.0.5`), leading zeros too.
+IPV4 = re.compile(r'(?<![\d.])(?<!\d-)(\d{1,3})([.-])(\d{1,3})\2(\d{1,3})\2(\d{1,3})(?!\d|\.\d)')
 IPV6 = re.compile(r'(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?:%\w+)?(?![\w:])')
+# A public issue must not ping people nor put a back-link on another repository's issue or pull request (upstream
+# included). Text in a `code span` does neither, so it is not looked at for these two.
+CODE_SPAN = re.compile(r'`[^`\n]+`')
+MENTION = re.compile(r'(?<![\w`])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9_.-]+)?')
+XREF = re.compile(r'(?<![\w.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+'
+                  r'|github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull|discussions)/\d+', re.I)
+
+# Look-alikes of the Latin letters, digits and signs the checks look for (Cyrillic and Greek letters that GitHub
+# shows the same, and slashes and dots that NFKC keeps). A confusables-lite map, not the whole Unicode table.
+LOOKALIKE = str.maketrans(
+    'аеорсухіјѕԁһӏԛԝьɡıАВЕКМНОРСТХУЅІЈҮԁαορνυικχϲϳΑΒΕΖΗΙΚΜΝΟΡΤΥΧ∕⁄⧸⧵∖。',
+    'aeopcyxijsdhlqwbgiABEKMHOPCTXYSIJYdaopvuikxcjABEZHIKMNOPTYX///\\\\.')
+
+
+def _norm(text):
+    """The text as GitHub shows it, for matching: HTML entities and %-escapes decoded, NFKC (full-width ＠ is @),
+    format characters (Cf: zero-width spaces and joiners, soft hyphens, BOM) dropped, look-alike letters mapped."""
+    for _ in range(3):   # double-escaped text too
+        decoded = urllib.parse.unquote(html.unescape(text))
+        if decoded == text:
+            break
+        text = decoded
+    text = unicodedata.normalize('NFKC', text)
+    text = ''.join(ch for ch in text if unicodedata.category(ch) != 'Cf')
+    return unicodedata.normalize('NFKC', text.translate(LOOKALIKE))
 
 
 def _is_ip(text, version):
@@ -72,21 +108,43 @@ def _is_ip(text, version):
         return False
 
 
-def private(text, deny=()):
-    """What in text must not reach a public issue, as names ('a home path', ...); [] when nothing does."""
+def _case_changes(run):
+    """The share of neighbouring letters that change case: about half in random base64, little in a camelCase path."""
+    pairs = [(a, b) for a, b in zip(run, run[1:]) if a.isalpha() and b.isalpha()]
+    return sum(a.isupper() != b.isupper() for a, b in pairs) / max(len(pairs), 1)
+
+
+def _base64_secret(run):
+    if not (re.search(r'[a-z]', run) and re.search(r'[A-Z]', run) and re.search(r'\d', run)):
+        return False
+    # A run with / and no + may be a path (apps/web/src/ChatView2Panel): it counts when 1 in 5 letter pairs or more
+    # change case, as in an AWS secret key (wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY).
+    return '/' not in run or '+' in run or _case_changes(run) >= 0.2
+
+
+def private(text, deny=(), repo=None):
+    """What in text must not reach a public issue, as names ('a home path', ...); [] when nothing does. repo: the
+    repository the issue goes to (owner/name); its own issue references are fine, any other repository's are not."""
+    text = _norm(text)
     found = [what for what, pattern in PRIVATE if pattern.search(text)]
     rest = text   # the generic shapes look only at what the named ones did not already name
     for _, pattern in PRIVATE:
         rest = pattern.sub(' ', rest)
-    if any(len(m) != 40 for m in HEX.findall(rest)):
+    if HEX.search(LONE_COMMIT.sub(' ', rest)):
         found.append('a long hex secret')
-    if any(re.search(r'[a-z]', m) and re.search(r'[A-Z]', m) and re.search(r'\d', m) for m in BASE64.findall(rest)):
+    if any(_base64_secret(m) for m in BASE64.findall(rest)):
         found.append('a long base64 secret')
-    if any(_is_ip(m, 4) for m in IPV4.findall(text)):
+    if any(all(int(m[i]) <= 255 for i in (0, 2, 3, 4)) for m in IPV4.findall(text)):
         found.append('an IPv4 address')
     if any(re.search(r'[0-9A-Fa-f]', m) and _is_ip(m, 6) for m in IPV6.findall(text)):
         found.append('an IPv6 address')
-    lines = [n for n, word in deny if re.search(r'(?<![A-Za-z0-9])' + re.escape(word) + r'(?![A-Za-z0-9])', text, re.I)]
+    prose = CODE_SPAN.sub(' ', text)
+    if MENTION.search(prose):
+        found.append('an @-mention')
+    if any((m.group(1) or m.group(2)).lower() != (repo or '').lower() for m in XREF.finditer(prose)):
+        found.append('a reference to another repository')
+    # A deny word matches anywhere, inside a longer word too (buildbox in mybuildbox2), in any case.
+    lines = [n for n, word in deny if _norm(word).casefold() in text.casefold()]
     if lines:
         found.append('a word of the deny file (line ' + ', '.join(map(str, lines)) + ')')
     return found
@@ -123,7 +181,7 @@ def read_deny(path):
     return [(n, line.strip()) for n, line in enumerate(lines, 1) if line.strip() and not line.strip().startswith('#')]
 
 
-def _text(problems, where, value, required=True, limit=TEXT_MAX, deny=()):
+def _text(problems, where, value, required=True, limit=TEXT_MAX, deny=(), repo=None):
     if value is None and not required:
         return
     if not isinstance(value, str) or not value.strip():
@@ -131,8 +189,12 @@ def _text(problems, where, value, required=True, limit=TEXT_MAX, deny=()):
         return
     if len(value) > limit:
         problems.append(f'{where} is longer than {limit} characters: keep it short, link the rest')
+    _private(problems, where, value, deny, repo)
+
+
+def _private(problems, where, value, deny, repo):
     problems += [f'{where} has {what}: the issue is public, so leave it out (say "the build machine", "a home '
-                 f'folder")' for what in private(value, deny)]
+                 f'folder")' for what in private(value, deny, repo)]
 
 
 def _keys(problems, where, raw, allowed, required):
@@ -160,6 +222,7 @@ def check(found, deny=()):
         problems.append('repo must be the repository the issues go to, owner/name')
     if not isinstance(found.get('date'), str) or not DATE.match(found['date']):
         problems.append('date must be the day of the run, YYYY-MM-DD')
+    repo = found['repo'] if isinstance(found.get('repo'), str) else None
 
     looked = found.get('looked')
     if not isinstance(looked, list) or not looked:
@@ -169,7 +232,7 @@ def check(found, deny=()):
         where = f'looked[{i}]'
         if _keys(problems, where, entry, LOOKED_KEYS, LOOKED_KEYS):
             _one_of(problems, f'{where}.source', entry.get('source'), SOURCES)
-            _text(problems, f'{where}.what', entry.get('what'), deny=deny)
+            _text(problems, f'{where}.what', entry.get('what'), deny=deny, repo=repo)
 
     findings = found.get('findings')
     if not isinstance(findings, list):
@@ -188,12 +251,14 @@ def check(found, deny=()):
             problems.append(f'{where}.key {key} is used twice')
         else:
             seen.add(key)
+        if isinstance(key, str):   # the key goes into the body (the marker and "Key `...`"), so the same rules
+            _private(problems, f'{where}.key', key, deny, repo)
         _one_of(problems, f'{where}.kind', f.get('kind'), KINDS)
-        _text(problems, f'{where}.title', f.get('title'), limit=TITLE_MAX, deny=deny)
-        _text(problems, f'{where}.what', f.get('what'), deny=deny)
+        _text(problems, f'{where}.title', f.get('title'), limit=TITLE_MAX, deny=deny, repo=repo)
+        _text(problems, f'{where}.what', f.get('what'), deny=deny, repo=repo)
         _one_of(problems, f'{where}.size', f.get('size'), SIZES)
         _one_of(problems, f'{where}.type', f.get('type'), TYPES)
-        _text(problems, f'{where}.proposal', f.get('proposal'), required=False, deny=deny)
+        _text(problems, f'{where}.proposal', f.get('proposal'), required=False, deny=deny, repo=repo)
         evidence = f.get('evidence')
         if not isinstance(evidence, list) or not evidence:
             problems.append(f'{where}.evidence must list at least one thing seen (a finding without evidence is a '
@@ -204,8 +269,8 @@ def check(found, deny=()):
         for j, e in enumerate(evidence):
             ewhere = f'{where}.evidence[{j}]'
             if _keys(problems, ewhere, e, EVIDENCE_KEYS, EVIDENCE_KEYS):
-                _text(problems, f'{ewhere}.what', e.get('what'), deny=deny)
-                _text(problems, f'{ewhere}.where', e.get('where'), limit=300, deny=deny)
+                _text(problems, f'{ewhere}.what', e.get('what'), deny=deny, repo=repo)
+                _text(problems, f'{ewhere}.where', e.get('where'), limit=300, deny=deny, repo=repo)
     return problems
 
 
@@ -346,9 +411,9 @@ def _run_file(found, cmd, max_issues, label, note_issue, dry_run, say, deny):
         return 1
     # The last look before anything public: the exact title, body and note text, checked again.
     refused = [(f'the issue for {item["key"]}', what) for item in p['file']
-               for what in private(item['title'] + '\n' + item['body'], deny)]
+               for what in private(item['title'] + '\n' + item['body'], deny, repo)]
     if p['note'] is not None:
-        refused += [('the quiet-run note', what) for what in private(p['note'], deny)]
+        refused += [('the quiet-run note', what) for what in private(p['note'], deny, repo)]
     if refused:
         for name, what in refused:
             say(f'blindspot: {name} has {what}; nothing was posted', file=sys.stderr)

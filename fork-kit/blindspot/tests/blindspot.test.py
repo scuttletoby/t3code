@@ -1,9 +1,10 @@
 """blindspot.py: the blind-spot explorer's findings and how they are filed (#869). The example holds; each rule refuses
 the findings that break it and names the problem; a key an issue already carries (open or closed) is never filed
 again, and only a body's first-line marker is a key; every labelled issue is read (page by page); no home path,
-address, email, secret or deny-file word reaches an issue, checked again just before posting; a held lock stops a
-second run; at most --max issues per run; a run with nothing new posts one note (once per day) instead of issues; a
-failed write stops the run; the command line's exit codes; and README.md names exactly the format's keys.
+address, email, secret, @-mention, other-repository reference or deny-file word reaches an issue (nor its key), also
+written with look-alike letters, entities or zero-width characters, checked again just before posting; a held lock
+stops a second run; at most --max issues per run; a run with nothing new posts one note (once per day) instead of
+issues; a failed write stops the run; the command line's exit codes; and README.md names exactly the format's keys.
 
   python3 -I -B fork-kit/blindspot/tests/blindspot.test.py
 """
@@ -131,17 +132,84 @@ class Private(unittest.TestCase):
     def test_ordinary_text_is_not_a_leak(self):
         for text in ('commit 2a7b189e9bd2d36264515fc31090e5d96b84ad75', 'issue #12, run 19876543210',
                      'fork-kit/blindspot/tests/blindspot.test.py', 'at 11:24:30 on 2026-11-29', 'std::vector',
-                     'node 22.11.0', 'packages/contracts/src/orchestration', '@types/node', 'the home folder'):
+                     'node 22.11.0', 'packages/contracts/src/orchestration', '`@types/node`', 'the home folder'):
             self.assertEqual(blindspot.private(text), [], text)
 
-    def test_deny_words_are_refused_whole_and_any_case(self):
+    def test_deny_words_are_refused_in_any_case_and_inside_longer_words(self):
         deny = [(2, 'buildbox'), (3, 'Acme Corp')]
         self.assertEqual(blindspot.private('ran on BuildBox twice', deny), ['a word of the deny file (line 2)'])
         self.assertEqual(blindspot.private('for acme corp', deny), ['a word of the deny file (line 3)'])
-        self.assertEqual(blindspot.private('buildboxes and acme', deny), [])
+        self.assertEqual(blindspot.private('buildboxes and mybuildbox2', deny), ['a word of the deny file (line 2)'])
+        self.assertEqual(blindspot.private('build box and acme', deny), [])
         problems = blindspot.check(found(lambda r: r['findings'][1].update(title='slow on buildbox')), deny)
         self.assertEqual(problems, ['findings[1].title has a word of the deny file (line 2): the issue is public, so '
                                     'leave it out (say "the build machine", "a home folder")'])
+
+H40 = '2a7b189e9bd2d36264515fc31090e5d96b84ad75'
+
+
+class PrivateRound2(unittest.TestCase):
+    """Lens round 2: home paths behind any folder and either slash, look-alike text, the key, more secret shapes,
+    mentions and links to other repositories."""
+    LEAKS = {
+        'a home path': ['/var/home/alice/x', '/mnt/home/alice', '/mnt/c/Users/bob/src', r'C:\Users\carol',
+                        r'\\wsl.localhost\Ubuntu\home\dan\x', r'\\wsl$\Ubuntu\home\erin', 'logs in /root',
+                        '/var/root/x', 'see ../home/alice', 'in (/home/alice)', 'path=/home/alice',
+                        'file:///home/alice/x', r'D:\data\Users\frank', '/HOME/ALICE',
+                        'https://github.com/o/r/blob/main/home/x'],
+        'a long base64 secret': [
+                                 # Made-up values (the first is the AWS documentation's example), not real ones.
+                                 'wJalrXUtnFEMI/K7MDENG/' 'bPxRfiCYEXAMPLEKEY', 'aB3+dE5/gH7+jK9/mN1+pQ3/sT5+vW7xYz'],  # gitleaks:allow
+        'an IPv4 address': ['ip-10-0-0-5', 'host 1-2-3-4', 'vm10.0.0.5', '10.0.0.5v2', '010.000.000.005'],
+        'a long hex secret': [f'token={H40}', f'key:{H40}', f'x-{H40}-y'],
+        'an @-mention': ['thanks @alice', 'cc @org/team', '(@carol)', 'npm @types/node', '@bob-2.'],
+        'a reference to another repository': ['see other/repo#12', 'https://github.com/other/repo/issues/3',
+                                              'github.com/Other/Repo/pull/4', 'like upstream-owner/t3code#5'],
+    }
+    LOOKALIKES = {
+        'a home path': ['/ho\u200bme/alice', '&#47;home&#47;alice', '%2Fhome%2Falice',
+                        '\uff0f\uff48\uff4f\uff4d\uff45\uff0falice', '/h\u043eme/alice'],
+        'an email address': ['alice\uff20example.com', 'alice@ex\u0430mple.com', 'alice&#64;example.com',
+                             'ali\u200dce@example\u00ad.com'],
+        'an @-mention': ['\uff20alice', '&#64;alice'],
+    }
+    DENY_LOOKALIKES = ['build\u200bbox', 'bu\u0456ldbox', '\uff42\uff55\uff49\uff4c\uff44\uff42\uff4f\uff58',
+                       '&#98;uildbox', 'BUILD\u2060BOX', 'buildb\u043ex', 'buil\u0501box']
+
+    def test_each_leak_is_refused_alone_and_in_every_field(self):
+        for what, texts in list(self.LEAKS.items()) + list(self.LOOKALIKES.items()):
+            for text in texts:
+                self.assertEqual(blindspot.private(text, repo='owner/name'), [what], text)
+                for put in Private.FIELDS:
+                    problems = blindspot.check(found(lambda r: put(r, text)))
+                    self.assertTrue(any(what in p and 'the issue is public' in p for p in problems), (text, problems))
+
+    def test_deny_words_are_found_through_look_alikes(self):
+        deny = [(1, 'buildbox')]
+        for text in self.DENY_LOOKALIKES:
+            self.assertEqual(blindspot.private(f'ran on {text}', deny), ['a word of the deny file (line 1)'], text)
+        self.assertEqual(blindspot.private('ran on buildbox', [(1, 'bu\u0456ld\u200bbox')]),
+                         ['a word of the deny file (line 1)'], 'a look-alike in the deny file matches too')
+
+    def test_what_stays_allowed(self):
+        for text in (f'commit {H40}', f'({H40})', f'https://github.com/owner/name/commit/{H40}', 'issue #12',
+                     'owner/name#12', 'https://github.com/owner/name/issues/3', 'OWNER/Name#4', '`other/repo#12`',
+                     'mail is `@alice`', 'a @ b', 'apps/web/src/components/ChatView2Panel',
+                     'apps/desktop/src/v2/ElectronMain', 'apps/web/src/home/page', 'src/Users/list',
+                     'on 2026-11-29, version 22.11.0', 'run of 2026-11-29-10-30', 'Windows 10.0.22631.4460',
+                     'r\u00e9sum\u00e9 caf\u00e9'):
+            self.assertEqual(blindspot.private(text, repo='owner/name'), [], text)
+
+    def test_a_same_repository_reference_needs_the_repository(self):
+        self.assertEqual(blindspot.private('owner/name#12'), ['a reference to another repository'])
+        self.assertEqual(blindspot.check(found(lambda r: r['findings'][0].update(what='as owner/name#12 says'))), [])
+
+    def test_check_checks_the_key_too(self):
+        problems = blindspot.check(found(lambda r: r['findings'][0].update(key='devbox7-disk')), [(1, 'devbox7')])
+        self.assertEqual(problems, ['findings[0].key has a word of the deny file (line 1): the issue is public, so '
+                                    'leave it out (say "the build machine", "a home folder")'])
+        problems = blindspot.check(found(lambda r: r['findings'][0].update(key='disk-on-10-0-0-5')))
+        self.assertTrue(any(p.startswith('findings[0].key has an IPv4 address') for p in problems), problems)
 
 
 class Plan(unittest.TestCase):
@@ -308,6 +376,17 @@ class File(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.calls('issue comment'), [])
         self.assertIn('the quiet-run note has an email address; nothing was posted', err)
+
+    def test_the_last_look_refuses_mentions_and_other_repositories_but_not_this_one(self):
+        code, _, err = self.run_file(found(lambda r: r['findings'][0].update(what='as @alice said')))
+        self.assertEqual((code, self.calls('issue create')), (1, []))
+        self.assertIn('the issue for manual-label-sync has an @-mention; nothing was posted', err)
+        code, _, err = self.run_file(found(lambda r: r['findings'][0].update(what='as other/repo#3 says')))
+        self.assertEqual((code, self.calls('issue create')), (1, []))
+        self.assertIn('has a reference to another repository; nothing was posted', err)
+        code, _, err = self.run_file(found(lambda r: r['findings'][0].update(what='as owner/name#3 says')))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.calls('issue create')), 2)
 
     def test_a_note_marker_quoted_in_a_comment_does_not_count(self):
         self.write_state(comments=[{'body': 'last time: <!-- blindspot-note:2026-11-29 --> was posted'}])
