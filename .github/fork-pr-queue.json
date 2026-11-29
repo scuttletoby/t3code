@@ -9,7 +9,7 @@
   "bot_logins": [],
   "lens_author_associations": ["OWNER"],
   "override": { "prefix": "override for head", "author_association": "OWNER" },
-  "ready_command": "gh pr merge {pr} --auto --squash",
+  "ready_command": "python3 -I fork-kit/review/lib/review_kit.py merge --settings .github/fork-review-kit.json --repo scuttletoby/t3code --pr {pr}",
   "push_command": "git push",
   "lens_format_doc": "fork-ci/actions/pr-queue/README.md, section Lens comments",
   "head_check": "head_check",
