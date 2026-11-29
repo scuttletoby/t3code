@@ -166,6 +166,13 @@ All report only, and none needs root. Options as in each script's header.
   itself) is not "merged". Fix hints quote every name and keep a leading `~/` expandable. With `fix`, it runs
   `git worktree prune` (records of worktrees whose folder is gone) and nothing
   else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's job, or a person's.
+- **units**: systemd units whose last run failed (`units.failed`, error: its result, exit status and since when),
+  so a timer's daily job that fails every day is in the daily report instead of only in its journal. `units`
+  names the services to check (the service a timer starts, not the timer; one the manager does not know is
+  `units.missing`, warn); without it, every failed unit of `scopes` (`["user"]`, also `"system"`). `ignore`: unit
+  name patterns. A oneshot job stays failed until its next run, and the next good run clears the finding. A service
+  manager that cannot answer fails the check, never "nothing failed". Findings have no `where`, so the issue only
+  counts them; the local report names each unit and how to read its log. Never fixes (no start, stop or reset).
 - **workflows-off**: GitHub Actions workflows of `repos` (default the project's `repo`) that are switched off, by
   hand or for inactivity; `ignore` lists workflow files meant to be off. One API call per repository. Never fixes:
   a workflow someone switched off is never switched on by a tool.
