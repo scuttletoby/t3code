@@ -14,6 +14,7 @@ import {
   buildRequest,
   NODES_MAX,
   parseAnswer,
+  SEARCH_PAGE,
   searchQueries,
   type SearchCursor,
 } from "./armedGitHub.ts";
@@ -27,8 +28,12 @@ import {
 } from "./armedJudge.ts";
 import { EMPTY_STATE, readState, SENT_KEEP_MS, type SweepState, writeState } from "./armedState.ts";
 
-/** At most this many requests per sweep (pages of a long search); past it the sweep stops. */
+/** At most this many requests per sweep: pages of the searches, chunks of the followed ids. */
 const MAX_REQUESTS = 4;
+/** A repository with more of our open pull requests than this many pages is read in part. */
+const SEARCH_PAGES_MAX = MAX_REQUESTS;
+/** A set of wakes the engine rejected this many times is given up (logged), not sent again. */
+const MAX_ATTEMPTS = 3;
 /** Lines of one joined message; the rest are counted. */
 const MESSAGE_LINES = 20;
 
@@ -83,8 +88,10 @@ export interface ArmedWorld {
   readonly fallback: (projectId: ProjectId) => Effect.Effect<ThreadId | null, ArmedWorldError>;
   /** `retry`: not sent now (no agent slot); asked again next sweep. */
   readonly send: (wake: ArmedWake) => Effect.Effect<"sent" | "retry", ArmedWorldError>;
-  /** The engine took this command (a receipt that is not a rejection). */
-  readonly accepted: (commandId: string) => Effect.Effect<boolean, ArmedWorldError>;
+  /** The engine's receipt of this command: taken, rejected, or none (it never got there). */
+  readonly receipt: (
+    commandId: string,
+  ) => Effect.Effect<"accepted" | "rejected" | "none", ArmedWorldError>;
   readonly readState: Effect.Effect<string | null, ArmedWorldError>;
   readonly writeState: (text: string) => Effect.Effect<void, ArmedWorldError>;
   readonly log: (message: string, fields?: Record<string, unknown>) => Effect.Effect<void>;
@@ -94,6 +101,8 @@ export interface SweepReport {
   readonly mode: "dry" | "on";
   readonly sweptAt: number;
   readonly error?: string;
+  /** Repositories this sweep read in part or not at all; the rest were judged. */
+  readonly warning?: string;
   readonly pullRequests: ReadonlyArray<ArmedRow>;
 }
 
@@ -164,31 +173,44 @@ export const makeSweep = (world: ArmedWorld) => {
     } satisfies Owner;
   });
 
-  /** Every page of every search, plus the followed ids, in at most MAX_REQUESTS requests. */
+  /**
+   * Every page of every search, and the followed ids in chunks, in at most MAX_REQUESTS requests.
+   * A repository whose search fails or runs past SEARCH_PAGES_MAX is left out alone (`skipped`);
+   * a followed id not asked (past the chunks) or not resolved is never read as gone.
+   */
   const list = Effect.fn("ArmedSweep.list")(function* (
     repositories: ReadonlyArray<string>,
     ids: ReadonlyArray<string>,
   ) {
-    let searches: ReadonlyArray<SearchCursor> = searchQueries(repositories).map((query) => ({
-      query,
-      after: null,
-    }));
-    let followed = ids.slice(0, NODES_MAX);
+    let searches: ReadonlyArray<SearchCursor> = searchQueries(repositories);
+    const chunks: Array<ReadonlyArray<string>> = [];
+    for (let start = 0; start < ids.length; start += NODES_MAX) {
+      chunks.push(ids.slice(start, start + NODES_MAX));
+    }
     const pulls = new Map<string, ArmedPull>();
-    for (let request = 0; searches.length > 0 || followed.length > 0; request++) {
+    const asked = new Set<string>();
+    const skipped: string[] = [];
+    for (let request = 0; searches.length > 0 || request < chunks.length; request++) {
       if (request >= MAX_REQUESTS) {
-        return yield* new ArmedWorldError({
-          message: "the open pull requests take too many pages",
-        });
+        for (const search of searches) {
+          skipped.push(
+            `${search.repository}: more than ${SEARCH_PAGES_MAX * SEARCH_PAGE} open pull requests of ours, the rest not read`,
+          );
+        }
+        const left = ids.length - asked.size;
+        if (left > 0) skipped.push(`${left} followed pull requests not asked this sweep`);
+        break;
       }
+      const followed = chunks[request] ?? [];
       const answer = yield* world.graphql(buildRequest(searches, followed));
       const parsed = parseAnswer(searches, answer);
       if ("error" in parsed) return yield* new ArmedWorldError({ message: parsed.error });
+      for (const id of followed) asked.add(id);
       for (const pull of parsed.pulls) if (!pulls.has(pull.id)) pulls.set(pull.id, pull);
+      for (const failed of parsed.failed) skipped.push(`${failed.repository}: ${failed.message}`);
       searches = parsed.more;
-      followed = [];
     }
-    return pulls;
+    return { pulls, asked, skipped };
   });
 
   const sweep = Effect.fn("ArmedSweep.sweep")(function* (
@@ -209,11 +231,31 @@ export const makeSweep = (world: ArmedWorld) => {
     if (read.type === "empty" && read.warning !== null) yield* world.log(read.warning);
     const loaded = read.type === "ok" ? read.state : EMPTY_STATE;
 
-    // 1. Settle what a sweep that stopped half-way was sending.
+    // 1. Settle what a sweep that stopped half-way was sending. A try the engine rejected is
+    // sent again with a new id (the engine answers a rejected id with its rejection for good).
     const sent: Record<string, number> = { ...loaded.sent };
+    const attempts = new Map<string, number>();
     for (const pending of loaded.pending) {
-      if (yield* world.accepted(pending.commandId)) {
+      const receipt = yield* world.receipt(pending.commandId);
+      if (receipt === "accepted") {
         for (const key of pending.keys) sent[key] ??= nowMs;
+      } else if (receipt === "rejected") {
+        const attempt = pending.attempt + 1;
+        if (attempt >= MAX_ATTEMPTS) {
+          yield* world.log("armed sweep: the engine rejected a wake every try; given up", {
+            commandId: pending.commandId,
+            wakes: pending.keys,
+          });
+          for (const key of pending.keys) sent[key] ??= nowMs;
+        } else {
+          yield* world.log("armed sweep: the engine rejected a wake; it is sent again", {
+            commandId: pending.commandId,
+            wakes: pending.keys,
+          });
+          attempts.set(hashOf(pending.keys), attempt);
+        }
+      } else {
+        attempts.set(hashOf(pending.keys), pending.attempt);
       }
     }
 
@@ -221,7 +263,9 @@ export const makeSweep = (world: ArmedWorld) => {
     const sources = yield* world.sources(settings.scope);
     const repositories = new Set(sources.repositories.map((entry) => entry.repository));
     for (const link of sources.links) repositories.add(link.repository);
-    const pulls = yield* list([...repositories], Object.keys(loaded.tracked));
+    const { pulls, asked, skipped } = yield* list([...repositories], Object.keys(loaded.tracked));
+    const warning = skipped.length === 0 ? undefined : `left out: ${skipped.join("; ")}`;
+    if (warning !== undefined) yield* world.log(`armed sweep: ${warning}`);
 
     // 3. Judge each followed or armed pull request.
     const tracked: Record<string, Tracked> = {};
@@ -233,9 +277,24 @@ export const makeSweep = (world: ArmedWorld) => {
       const head = key.slice(0, key.lastIndexOf(":"));
       perHead.set(head, (perHead.get(head) ?? 0) + 1);
     }
+    /** Last wakes (closed, disarmed) kept followed until their key is in `sent`. */
+    const finals = new Map<string, string>();
     for (const previous of Object.values(loaded.tracked)) {
-      // Not in the answer (GitHub no longer resolves it): kept as it was, nothing said on a guess.
-      if (!pulls.has(previous.id)) tracked[previous.id] = previous;
+      if (pulls.has(previous.id)) continue;
+      // Not asked this sweep: kept as it was. Asked and not resolved (a deleted repository): kept,
+      // nothing said on a guess, until it has been missing as long as a sent key is kept.
+      if (!asked.has(previous.id)) {
+        tracked[previous.id] = previous;
+        continue;
+      }
+      const missingSince = previous.missingSince ?? nowMs;
+      if (nowMs - missingSince >= SENT_KEEP_MS) {
+        yield* world.log("armed sweep: a followed pull request GitHub no longer has; forgotten", {
+          pullRequest: `${previous.repository}#${previous.number}`,
+        });
+        continue;
+      }
+      tracked[previous.id] = { ...previous, missingSince };
     }
     for (const pull of pulls.values()) {
       const previous = loaded.tracked[pull.id];
@@ -245,6 +304,9 @@ export const makeSweep = (world: ArmedWorld) => {
       if (owner === null) continue;
       const judged = judgePull({ pull, previous, nowMs, settings });
       if (judged.next !== null) tracked[pull.id] = judged.next;
+      if (judged.final === true && judged.verdict.type === "wake") {
+        finals.set(pull.id, wakeKey(pull, judged.verdict.reason));
+      }
       const verdict: Verdict = judged.verdict;
       if (verdict.type === "green" || verdict.type === "drop") continue;
       const row: ArmedRow = {
@@ -268,6 +330,9 @@ export const makeSweep = (world: ArmedWorld) => {
         }
         if ((perHead.get(head) ?? 0) >= settings.maxWakesPerHead) {
           rows.push({ ...row, wake: "capped" });
+          // A last wake the cap holds is never sent: nothing more to follow.
+          finals.delete(pull.id);
+          delete tracked[pull.id];
           continue;
         }
         if (owner.type === "none") {
@@ -289,8 +354,18 @@ export const makeSweep = (world: ArmedWorld) => {
     }
 
     // 4. Send: one joined message per thread, pending first.
-    let pending: Array<{ commandId: string; keys: ReadonlyArray<string> }> = [];
+    let pending: Array<{ commandId: string; keys: ReadonlyArray<string>; attempt: number }> = [];
     const save = (next: SweepState) => world.writeState(writeState(next));
+    /** A last wake's pull request is forgotten once its wake is sent (this sweep or before). */
+    const settleFinals = () => {
+      for (const [id, key] of finals) {
+        if (sent[key] !== undefined) {
+          delete tracked[id];
+          finals.delete(id);
+        }
+      }
+    };
+    settleFinals();
     const pruned = () => {
       const heads = new Set(Object.values(tracked).map(headKey));
       return Object.fromEntries(
@@ -312,9 +387,13 @@ export const makeSweep = (world: ArmedWorld) => {
         mark(keys, "would-send");
         continue;
       }
-      const id = `${threadId}:${hashOf(keys)}`;
+      const hash = hashOf(keys);
+      const attempt = attempts.get(hash) ?? 0;
+      // The first try's id is fixed (the engine dedupes it if the state file is lost); a try after
+      // a rejection gets its own, or the engine would answer it with that rejection again.
+      const id = `${threadId}:${hash}${attempt === 0 ? "" : `:${attempt}`}`;
       const commandId = `server:armed-sweep:${id}`;
-      pending.push({ commandId, keys });
+      pending.push({ commandId, keys, attempt });
       yield* save({ tracked, sent: pruned(), pending });
       const shown = lines.slice(0, MESSAGE_LINES).map((entry) => entry.line);
       const more = lines.length - shown.length;
@@ -351,8 +430,14 @@ export const makeSweep = (world: ArmedWorld) => {
         mark(keys, "retry");
       }
     }
+    settleFinals();
     yield* save({ tracked, sent: pruned(), pending });
-    return { mode, sweptAt: nowMs, pullRequests: rows } satisfies SweepReport;
+    return {
+      mode,
+      sweptAt: nowMs,
+      ...(warning === undefined ? {} : { warning }),
+      pullRequests: rows,
+    } satisfies SweepReport;
   });
 
   return { sweep };

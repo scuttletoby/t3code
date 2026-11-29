@@ -42,6 +42,9 @@ const tracked = (overrides: Partial<Tracked> = {}): Tracked => ({
   head: "a".repeat(40),
   notGreenSince: null,
   offSince: null,
+  failedAt: null,
+  rerunSince: null,
+  missingSince: null,
   ...overrides,
 });
 
@@ -59,6 +62,8 @@ interface Row {
   readonly verdict: string;
   readonly notGreenSince?: number | null;
   readonly forgotten?: true;
+  /** A last wake: remembered only until it is sent. */
+  readonly final?: true;
 }
 
 const rows: ReadonlyArray<Row> = [
@@ -157,11 +162,11 @@ const rows: ReadonlyArray<Row> = [
     verdict: "waiting",
   },
   {
-    name: "auto-merge off for the grace wakes disarmed and forgets it",
+    name: "auto-merge off for the grace wakes disarmed, followed only until that is sent",
     pull: pull({ armed: false }),
     previous: tracked({ offSince: NOW - DISARM_GRACE_MS }),
     verdict: "wake:disarmed",
-    forgotten: true,
+    final: true,
   },
   {
     name: "armed again clears the off time",
@@ -170,11 +175,11 @@ const rows: ReadonlyArray<Row> = [
     verdict: "green",
   },
   {
-    name: "closed while followed wakes closed",
+    name: "closed while followed wakes closed, followed only until that is sent",
     pull: pull({ state: "closed" }),
     previous: tracked(),
     verdict: "wake:closed",
-    forgotten: true,
+    final: true,
   },
   {
     name: "closed, never followed: not ours",
@@ -199,6 +204,7 @@ describe("judgePull", () => {
     expect(verdict).toBe(row.verdict);
     if (row.forgotten === true) expect(judged.next).toBeNull();
     else expect(judged.next).not.toBeNull();
+    expect(judged.final).toBe(row.final);
     if (row.notGreenSince !== undefined) {
       expect(judged.next?.notGreenSince).toBe(row.notGreenSince);
     }
@@ -218,6 +224,33 @@ describe("judgePull", () => {
       settings,
     });
     expect(second.next?.offSince).toBe(NOW);
+  });
+
+  it("the one re-run gets its own stall time: no stalled at 30 min on the head while it runs", () => {
+    // A first run fails at +13, fork-ci re-runs it at +25; the head is 30 min old at +30.
+    const at = (minutes: number) => NOW + minutes * MIN;
+    const step = (previous: Tracked | undefined, minutes: number, checks: ArmedCheck[]) =>
+      judgePull({ pull: pull({ checks }), previous, nowMs: at(minutes), settings });
+    const first = step(undefined, 0, [pending("test")]);
+    const failedRun = { name: "test", state: "failure" as const, completedAt: at(13) };
+    const red = step(first.next!, 13, [failedRun]);
+    expect(red.verdict.type).toBe("waiting");
+    const rerun = step(red.next!, 25, [pending("test")]);
+    expect(rerun.verdict.type).toBe("waiting");
+    const at30 = step(rerun.next!, 30, [pending("test")]);
+    expect(at30.verdict).toMatchObject({ type: "waiting" });
+    expect(at30.next?.notGreenSince).toBe(at(0));
+    // The re-run ends red: red after its grace, never stalled first.
+    const rerunFailed = { name: "test", state: "failure" as const, completedAt: at(37) };
+    expect(step(at30.next!, 37, [rerunFailed]).verdict.type).toBe("waiting");
+    const after = step(step(at30.next!, 37, [rerunFailed]).next!, 49, [rerunFailed]);
+    expect(after.verdict).toMatchObject({ type: "wake", reason: "red" });
+    // A re-run that hangs still stalls, 30 min after it started.
+    expect(step(at30.next!, 54, [pending("test")]).verdict.type).toBe("waiting");
+    expect(step(at30.next!, 55, [pending("test")]).verdict).toMatchObject({
+      type: "wake",
+      reason: "stalled",
+    });
   });
 
   it("names every failing check in the detail", () => {

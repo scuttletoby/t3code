@@ -1,13 +1,11 @@
 /**
- * Fork (issue 880): the armed PR sweep's one GitHub request: every open pull request of the swept
- * repositories (aliased searches) and, by id, the ones the last sweep followed, so a closed or
- * merged one is seen without a read of its own. Pure: build the request, read the answer.
+ * Fork (issue 880): the armed PR sweep's GitHub request: our open pull requests of each swept
+ * repository (aliased searches, `author:@me`) and, by id, the ones the last sweep followed, so a
+ * closed or merged one is seen without a read of its own. Pure: build the request, read the answer.
  */
 import type { ArmedCheck, ArmedPull, CheckState } from "./armedJudge.ts";
 
-/** GitHub refuses a search query longer than this. */
-const SEARCH_QUERY_MAX = 256;
-const SEARCH_PAGE = 50;
+export const SEARCH_PAGE = 50;
 /** GitHub's own cap on `nodes(ids:)`. */
 export const NODES_MAX = 100;
 const CHECKS_MAX = 100;
@@ -25,26 +23,24 @@ export const PULL_FIELDS = `
 /** Repository names GitHub accepts in a `repo:` qualifier; anything else is never sent. */
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-/** The search queries for these repositories: as few as fit GitHub's query length. */
-export function searchQueries(repositories: ReadonlyArray<string>): ReadonlyArray<string> {
-  const base = "is:pr is:open archived:false";
-  const queries: string[] = [];
-  let current = base;
-  for (const repository of [...new Set(repositories)]
+/**
+ * One search per repository, for its open pull requests by the signed-in gh account only: never
+ * every open pull request, so a repository with thousands of them (an upstream one) costs what
+ * ours cost. A followed pull request is asked by id, whoever wrote it.
+ */
+export function searchQueries(repositories: ReadonlyArray<string>): ReadonlyArray<SearchCursor> {
+  return [...new Set(repositories)]
     .filter((name) => REPOSITORY.test(name))
-    .toSorted()) {
-    const part = ` repo:${repository}`;
-    if (current !== base && current.length + part.length > SEARCH_QUERY_MAX) {
-      queries.push(current);
-      current = base;
-    }
-    current += part;
-  }
-  if (current !== base) queries.push(current);
-  return queries;
+    .toSorted()
+    .map((repository) => ({
+      repository,
+      query: `is:pr is:open archived:false author:@me repo:${repository}`,
+      after: null,
+    }));
 }
 
 export interface SearchCursor {
+  readonly repository: string;
   readonly query: string;
   readonly after: string | null;
 }
@@ -72,6 +68,10 @@ export interface ParsedAnswer {
   readonly pulls: ReadonlyArray<ArmedPull>;
   /** Searches with another page: their next cursors. */
   readonly more: ReadonlyArray<SearchCursor>;
+  /** Searches GitHub answered with an error: that repository only is left out of this sweep. */
+  readonly failed: ReadonlyArray<{ readonly repository: string; readonly message: string }>;
+  /** Followed ids GitHub resolved to a pull request. */
+  readonly resolved: ReadonlyArray<string>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -155,45 +155,64 @@ export function pullOf(raw: unknown): ArmedPull | null {
   };
 }
 
+const messageOf = (error: unknown) =>
+  isRecord(error) && typeof error.message === "string" ? error.message.slice(0, 200) : "";
+
 /**
  * The answer's pull requests, each once (a search and the followed list can both have one), and
- * the searches with another page. An answer without its `data`, or with a GraphQL error, is
- * refused whole: a partial list would read the missing pull requests as gone.
+ * the searches with another page. An answer without its `data` (an HTTP refusal: a rate limit, a
+ * login), or with an error outside one search or the followed list, is refused whole. An error in
+ * one search leaves that repository out; nothing is ever read as gone from a missing answer.
  */
 export function parseAnswer(
   searches: ReadonlyArray<SearchCursor>,
   answer: unknown,
 ): ParsedAnswer | { readonly error: string } {
-  if (!isRecord(answer) || !isRecord(answer.data)) return { error: "GitHub gave no data" };
-  // A followed id GitHub no longer resolves (a deleted repository) is an error on `followed`
-  // only: that pull request reads as unknown. Any other error refuses the answer.
-  const refused = (Array.isArray(answer.errors) ? answer.errors : []).find(
-    (error) => !(isRecord(error) && Array.isArray(error.path) && error.path[0] === "followed"),
-  );
-  if (refused !== undefined) {
-    const message = isRecord(refused) && typeof refused.message === "string" ? refused.message : "";
-    return { error: `GitHub refused the list: ${message.slice(0, 200)}` };
+  if (!isRecord(answer) || !isRecord(answer.data)) {
+    const first = isRecord(answer) && Array.isArray(answer.errors) ? answer.errors[0] : undefined;
+    const why = (isRecord(answer) ? messageOf(answer) : "") || messageOf(first);
+    return { error: `GitHub gave no data${why === "" ? "" : `: ${why}`}` };
   }
+  const errors = Array.isArray(answer.errors) ? answer.errors : [];
+  const pathOf = (error: unknown) =>
+    isRecord(error) && Array.isArray(error.path) ? String(error.path[0]) : "";
+  // A followed id GitHub no longer resolves (a deleted repository) is an error on `followed`
+  // only: that pull request reads as unknown. An error in search `sN`: that repository only.
+  const refused = errors.find(
+    (error) => pathOf(error) !== "followed" && !/^s\d+$/.test(pathOf(error)),
+  );
+  if (refused !== undefined) return { error: `GitHub refused the list: ${messageOf(refused)}` };
   const data = answer.data;
   const byId = new Map<string, ArmedPull>();
   const more: SearchCursor[] = [];
+  const failed: Array<{ repository: string; message: string }> = [];
   for (const [index, search] of searches.entries()) {
     const result = data[`s${index}`];
-    if (!isRecord(result) || !Array.isArray(result.nodes)) return { error: "GitHub gave no list" };
+    const error = errors.find((entry) => pathOf(entry) === `s${index}`);
+    if (error !== undefined || !isRecord(result) || !Array.isArray(result.nodes)) {
+      failed.push({
+        repository: search.repository,
+        message: error === undefined ? "GitHub gave no list" : messageOf(error),
+      });
+      continue;
+    }
     for (const node of result.nodes) {
       const pull = pullOf(node);
       if (pull !== null) byId.set(pull.id, pull);
     }
     const info = isRecord(result.pageInfo) ? result.pageInfo : {};
     if (info.hasNextPage === true && typeof info.endCursor === "string") {
-      more.push({ query: search.query, after: info.endCursor });
+      more.push({ ...search, after: info.endCursor });
     }
   }
+  const resolved: string[] = [];
   if (Array.isArray(data.followed)) {
     for (const node of data.followed) {
       const pull = pullOf(node);
-      if (pull !== null && !byId.has(pull.id)) byId.set(pull.id, pull);
+      if (pull === null) continue;
+      resolved.push(pull.id);
+      if (!byId.has(pull.id)) byId.set(pull.id, pull);
     }
   }
-  return { pulls: [...byId.values()], more };
+  return { pulls: [...byId.values()], more, failed, resolved };
 }
