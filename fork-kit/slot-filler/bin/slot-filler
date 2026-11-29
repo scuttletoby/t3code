@@ -25,7 +25,14 @@ Each run (one at a time: a flock; a second run exits at once):
  5. when no ready queue item fits a free slot, starts the highest-priority ready item of the backlog folder
     (backlogDir, default: `backlog/` next to the queue folder) by the same rules: standing items, optionally
     `repeat` (minutes between runs) and `expires`. Queue items always go first;
- 6. counts idle machines: free agent slots that no ready queue or backlog item fits, while a usage meter would
+ 6. queues a fix-red writer for a red PR nobody works on: an item (or lens-watch file) waits for a PR to go
+    green, the newest run of its CI check on the PR's head FAILED (not pending), and no queued or live writer
+    names the PR: one writer item `fix-red-<pr>-<head7>` per head (config `fixRed`: its brief template, the
+    waiting items' machines, a priority above every lens). After `fixRed.maxRuns` (2) such runs on red heads,
+    the PR is listed in `slot-filler status` instead. Our queued one whose head turned green, moved or closed is
+    moved to the cancelled folder (marked as ours); one dropped by hand (moved there, or deleted) is not queued
+    again for that head;
+ 7. counts idle machines: free agent slots that no ready queue or backlog item fits, while a usage meter would
     let an account start there. After idleAlarm.passes such runs in a row (3) it sends the parent ONE message
     (POST /api/fork/delegate/notify), at most every idleAlarm.everyMinutes (15), and logs every alarm.
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
@@ -89,6 +96,29 @@ def refusal_case(code, msg):
     if UNREACHABLE_RE.search(msg or ''):
         return 'machine unreachable'
     return ''
+
+
+FIX_RED_RE = re.compile(r'^fix-red-([0-9]+)-[0-9a-f]{7}$')
+FIX_RED_KEYS = re.compile(r'\{(pr|head|head7|repo|check|conclusion|waiting|runs)\}')
+FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed in status instead
+FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
+
+
+def names_pr(item, iid, n, brief_text=''):
+    """Whether a queue item or started record names PR n: its `pr` field, an id like `w-fix-<n>`, `#<n>` in its
+    title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief (the same test as catch-up-rebase)."""
+    if item.get('pr') == n:
+        return True
+    if re.search(rf'(^|-){n}(-|$)', iid):
+        return True
+    if re.search(rf'#{n}(?![0-9])', str(item.get('title') or '')):
+        return True
+    return re.search(rf'(#|/pull/|\bPR\s+#?){n}(?![0-9])', brief_text) is not None
+
+
+def title_names_pr(title, n):
+    """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`."""
+    return re.search(rf'(#|\bpull/|\bPR\s+#?){n}(?![0-9])', str(title or '')) is not None
 
 
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
@@ -378,9 +408,9 @@ class Filler:
             return None, f'brief {brief} is missing'
         it['brief'] = brief
         rw = it.get('readyWhen') or {'type': 'none'}
-        if rw.get('type') not in ('none', 'pr-green', 'pr-merged') or (
+        if rw.get('type') not in ('none', 'pr-green', 'pr-merged', 'pr-red') or (
                 rw['type'] != 'none' and not (isinstance(rw.get('pr'), int) and rw['pr'] > 0)):
-            return None, '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged","pr":<n>}'
+            return None, '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged"|"pr-red","pr":<n>}'
         it['readyWhen'] = rw
         pr = it.get('priority', 0)
         if isinstance(pr, bool) or not isinstance(pr, (int, float)):
@@ -427,8 +457,18 @@ class Filler:
             runs = self.w.gh(['api', f'repos/{self.cfg["repo"]}/commits/{p["head"]}/check-runs?check_name={name}'
                               '&filter=latest&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
             newest = max(runs, key=lambda r: r.get('id') or 0) if runs else None
+            p['newest'] = newest
             p['green'] = bool(newest and newest.get('status') == 'completed' and newest.get('conclusion') == 'success')
         return p['green']
+
+    def ci_failed(self, n):
+        """The conclusion of the newest run of the CI check on the PR's head when it failed (one of
+        fixRed.conclusions, default failure), else None: green, pending (a rerun) or no run yet."""
+        self.ci_green(n)
+        newest = self.pr(n).get('newest') or {}
+        bad = (self.cfg.get('fixRed') or {}).get('conclusions') or ['failure']
+        c = newest.get('conclusion')
+        return c if newest.get('status') == 'completed' and c in bad else None
 
     def ready(self, it):
         """None when ready, else why not."""
@@ -446,6 +486,9 @@ class Filler:
                 return f'PR #{n} is {str(p["state"]).lower()}'
             if rw.get('head') and rw['head'] != p['head']:
                 return f'PR #{n} head moved from {rw["head"][:7]} to {str(p["head"])[:7]}'
+            if rw['type'] == 'pr-red':
+                return None if self.ci_failed(n) else (f'PR #{n} {self.cfg.get("ciCheck", "fork-ci-result")} not '
+                                                       f'failed on {str(p["head"])[:7]}')
             return None if self.ci_green(n) else f'PR #{n} {self.cfg.get("ciCheck", "fork-ci-result")} not green on {str(p["head"])[:7]}'
         except Exception as e:  # noqa: BLE001 - GitHub down: wait, log it
             return f'PR #{n} unreadable ({str(e)[:120]})'
@@ -510,6 +553,262 @@ class Filler:
                 item[k] = lw[k]
         write_json(target, item)
         self.log(f'queued {iid}: PR #{pr} green on {head[:7]}, lens {lens["lens"]} (from lens-watch)')
+
+    # --- fix-red writers -------------------------------------------------------------------------------------
+    def fix_red_cfg(self):
+        """The `fixRed` block, or None when there is none (an old config) or it is off."""
+        fr = self.cfg.get('fixRed')
+        return fr if isinstance(fr, dict) and fr.get('enabled', True) is not False else None
+
+    def fix_red_path(self):
+        return os.path.join(self.state, 'fix-red.json')
+
+    def read_fix_red(self):
+        try:
+            st = read_json(self.fix_red_path())
+        except (OSError, ValueError):
+            return {}
+        return st if isinstance(st, dict) else {}
+
+    def cancelled_dir(self):
+        d = expand((self.cfg.get('fixRed') or {}).get('cancelledDir'))
+        return d or os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'cancelled')
+
+    def raw_items(self, d):
+        """[(id, object, path)] of the JSON object files in d; broken ones are left out (read_item logs them)."""
+        out = []
+        for path in self.queue_files(d):
+            try:
+                it = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(it, dict):
+                out.append((str(it.get('id') or os.path.basename(path)[:-5]), it, path))
+        return out
+
+    def brief_of(self, path, cache):
+        if not isinstance(path, str) or not path:
+            return ''
+        if path not in cache:
+            try:
+                with open(expand(path), errors='replace') as f:
+                    cache[path] = f.read(65536)
+            except OSError:
+                cache[path] = ''
+        return cache[path]
+
+    def red_waiters(self, queued, started_ids):
+        """{pr: [(label, machines or None, priority, pinned head or None)]}: the queue items that wait for the PR to
+        go green (readyWhen pr-green) and the lens-watch files (each waits for green to render its lenses)."""
+        out = {}
+        for iid, it, _ in queued:
+            rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
+            if rw.get('type') == 'pr-green' and isinstance(rw.get('pr'), int) and iid not in started_ids:
+                out.setdefault(rw['pr'], []).append((iid, it.get('machines'), it.get('priority'), rw.get('head')))
+        for path in self.queue_files(os.path.join(self.q, 'lens-watch')):
+            try:
+                lw = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(lw, dict) and isinstance(lw.get('pr'), int) and lw.get('lenses'):
+                out.setdefault(lw['pr'], []).append((f'lens-watch/{os.path.basename(path)}', lw.get('machines'),
+                                                     lw.get('priority'), None))
+        return out
+
+    def fix_red_busy(self, n, children, queued, started, briefs):
+        """Who works on PR n already: a queued item that names it (not a lens, and not one that only waits for it
+        to go green or be merged), a started record that names it whose task is live, or a live child whose
+        title names it (one the orchestrator started itself)."""
+        busy = []
+        for iid, it, _ in queued:
+            rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
+            if it.get('kind') == 'lens' or (rw.get('type') in ('pr-green', 'pr-merged') and rw.get('pr') == n):
+                continue
+            if names_pr(it, iid, n, self.brief_of(it.get('brief'), briefs)):
+                busy.append(f'queued {iid}')
+        ours = set()
+        for iid, rec, _ in started:
+            if not rec.get('taskId'):
+                continue
+            ours.add(rec['taskId'])
+            if rec.get('kind') != 'lens' and names_pr(rec, iid, n, self.brief_of(rec.get('brief'), briefs)) \
+                    and self.run_live(rec):
+                busy.append(f'started {iid}')
+        for c in children:
+            if c.get('taskId') in ours or not c.get('live', c.get('status') not in SETTLED):
+                continue
+            if title_names_pr(c.get('title'), n):
+                busy.append(f'live child "{str(c.get("title"))[:80]}"')
+        return busy
+
+    def cancel_fix_red(self, path, it, iid, why):
+        """Moves our queued item to the cancelled folder, marked as ours (`cancelled.by`): the marked copy is
+        written first (atomically), then the queue file removed, so there is never an unmarked copy of ours there
+        (an unmarked one is a drop by hand)."""
+        d = self.cancelled_dir()
+        os.makedirs(d, exist_ok=True)
+        write_json(os.path.join(d, iid + '.json'),
+                   dict(it, cancelled={'by': FIX_RED_BY, 'why': why, 'at': iso(self.w.now())}))
+        os.remove(path)
+        self.log(f'cancelled {iid}: {why}; moved to {d}')
+
+    def dropped_by_hand(self, iid):
+        """The path of cancelled/<iid>.json when someone other than the filler put it there (moved by hand, a
+        queue file deleted by hand, or a file from before the `cancelled.by` mark), else None."""
+        path = os.path.join(self.cancelled_dir(), iid + '.json')
+        if not os.path.exists(path):
+            return None
+        try:
+            c = read_json(path)
+        except (OSError, ValueError):
+            return path
+        mark = c.get('cancelled') if isinstance(c, dict) else None
+        return None if isinstance(mark, dict) and mark.get('by') == FIX_RED_BY else path
+
+    def note_deleted_fix_red(self, known, pinned):
+        """{iid: head} of our fix-red items still queued (or being started). One we queued whose queue file is
+        gone with no started record, cancelled file or start in flight was deleted by hand: it is recorded as
+        cancelled/<iid>.json (unmarked), so that head is dropped like one moved there by hand."""
+        out = {}
+        for iid, head in sorted(known.items()):
+            if not FIX_RED_RE.match(str(iid)):
+                continue
+            if os.path.exists(os.path.join(self.q, iid + '.json')) or iid in pinned:
+                out[iid] = head
+                continue
+            if os.path.exists(os.path.join(self.started_dir, iid + '.json')) or \
+                    os.path.exists(os.path.join(self.cancelled_dir(), iid + '.json')):
+                continue                  # started, or cancelled (by us or by hand)
+            d = self.cancelled_dir()
+            os.makedirs(d, exist_ok=True)
+            n = int(FIX_RED_RE.match(iid).group(1))
+            write_json(os.path.join(d, iid + '.json'),
+                       {'id': iid, 'fixRed': {'pr': n, 'head': head},
+                        'droppedByHand': f'its queue file was deleted by hand (seen {iso(self.w.now())})'})
+            self.log(f'{iid} was deleted from the queue by hand: recorded in {d}; PR #{n} gets no fix-red writer '
+                     f'for {str(head)[:7]} (a new head gets one)')
+        return out
+
+    def queue_fix_red(self, children):
+        """A red PR never waits silently: when an item waits for PR n to go green, the newest run of the CI check
+        on n's head failed, and nobody works on n, one writer item fix-red-<n>-<head7> is queued for that head
+        (readyWhen pr-red, so a rerun of the check makes it wait). Our queued one whose head turned green, moved
+        or closed is moved to the cancelled folder, marked as ours. A PR whose fix-red ran on this head, was dropped
+        by hand for this head, or ran maxRuns times on red heads, is not queued again: it is noted once and kept in
+        fix-red.json for `slot-filler status`."""
+        fr = self.fix_red_cfg()
+        if fr is None:
+            return
+        check = self.cfg.get('ciCheck', 'fork-ci-result')
+        pinned = self.pinned()
+        for iid, it, path in self.raw_items(self.q):
+            m, fx = FIX_RED_RE.match(iid), it.get('fixRed')
+            if not m or not isinstance(fx, dict) or iid in pinned:
+                continue                  # not ours, or being started: left alone
+            n = int(m.group(1))
+            try:
+                p = self.pr(n)
+                why = (f'PR #{n} is {str(p["state"]).lower()}' if p['state'] != 'OPEN' else
+                       f'PR #{n} head moved to {str(p["head"])[:7]}' if p['head'] != fx.get('head') else
+                       f'PR #{n} {check} is green on {str(p["head"])[:7]}' if self.ci_green(n) else None)
+            except Exception:  # noqa: BLE001 - GitHub unreadable: nothing is known, keep it (ready() logs it)
+                continue
+            if why:
+                self.cancel_fix_red(path, it, iid, why)
+        state = self.read_fix_red()
+        old_known = state.get('queued') if isinstance(state.get('queued'), dict) else {}
+        known = self.note_deleted_fix_red(old_known, pinned)
+        queued = self.raw_items(self.q)
+        started = self.raw_items(self.started_dir)
+        for iid, it, path in queued:   # ours still queued (also one written by a run that stopped before its state)
+            if FIX_RED_RE.match(iid) and isinstance(it.get('fixRed'), dict) and \
+                    os.path.basename(path) == iid + '.json':
+                known[iid] = it['fixRed'].get('head')
+        waiters = self.red_waiters(queued, {i for i, _, _ in started})
+        num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+        lens_prios = [num(it.get('priority', 0)) for _, it, _ in queued if it.get('kind') == 'lens']
+        lens_prios += [num(w[2] if w[2] is not None else 0) for ws in waiters.values() for w in ws
+                       if w[0].startswith('lens-watch/')]
+        old = state.get('stuck')
+        old = old if isinstance(old, dict) else {}
+        stuck, briefs = {}, {}
+        max_runs = int(fr.get('maxRuns') or FIX_RED_RUNS)
+        for n in sorted(waiters):
+            key = f'fix-red/{n}'
+            try:
+                p = self.pr(n)
+                ws = sorted(w for w in waiters[n] if not w[3] or w[3] == p['head'])
+                conclusion = self.ci_failed(n) if p['state'] == 'OPEN' and ws else None
+            except Exception:  # noqa: BLE001 - GitHub unreadable: keep what the last run knew
+                if str(n) in old:
+                    stuck[str(n)] = old[str(n)]
+                continue
+            if not conclusion:
+                continue
+            head = p['head']
+            iid = f'fix-red-{n}-{head[:7]}'
+            if os.path.exists(os.path.join(self.q, iid + '.json')):
+                continue                  # queued for this head: it waits or starts
+            dropped = self.dropped_by_hand(iid)
+            if dropped:
+                why = f'{iid} was dropped by hand ({dropped}); a new head gets a new one'
+                stuck[str(n)] = {'head': head, 'why': why}
+                self.note(key, f'not queueing a fix-red writer for PR #{n}: {why}')
+                continue
+            busy = self.fix_red_busy(n, children, queued, started, briefs)
+            if busy:
+                self.note(key, f'not queueing a fix-red writer for PR #{n}: {"; ".join(busy)} works on it')
+                continue
+            runs = sorted(i for i, _, _ in started if (FIX_RED_RE.match(i) or [None, None])[1] == str(n))
+            why = (f'{iid} ran on this head and it is still red (a new head gets a new one)' if iid in runs else
+                   f'{len(runs)} fix-red runs on red heads already ({", ".join(runs)}); not queued again: look at '
+                   'it by hand' if len(runs) >= max_runs else None)
+            if why:
+                stuck[str(n)] = {'head': head, 'why': why}
+                self.note(key, f'not queueing a fix-red writer for PR #{n}: {why}')
+                continue
+            template = expand(fr.get('brief'))
+            if not isinstance(template, str) or not os.path.isabs(template) or not os.path.isfile(template):
+                self.note('fix-red/brief', f'not queueing fix-red writers: the brief template fixRed.brief '
+                          f'({template}) is missing (an absolute path is needed)')
+                continue
+            machines = []
+            for _, ms, _, _ in ws:
+                if not isinstance(ms, list) or not ms:
+                    machines = None   # a waiting item that may run anywhere: so may its fix-red writer
+                    break
+                machines += [m for m in ms if m in self.cfg['machines'] and m not in machines]
+            if machines == []:            # every waiting item names machines, none of them in the config
+                named = sorted({str(m) for w in ws for m in w[1]})
+                self.note(key, f'not queueing a fix-red writer for PR #{n}: the items waiting on it name only '
+                          f'machines that are not in the config ({", ".join(named)})')
+                continue
+            prios = [x for x in [num(w[2] if w[2] is not None else 0) for w in ws] + lens_prios if x is not None]
+            priority = max(num(fr.get('priority')) or 0, max(prios) + 1 if prios else 0)
+            labels = ', '.join(w[0] for w in ws)
+            with open(template, errors='replace') as f:
+                text = f.read()
+            vals = {'pr': str(n), 'head': head, 'head7': head[:7], 'repo': str(self.cfg.get('repo')), 'check': check,
+                    'conclusion': conclusion, 'waiting': labels, 'runs': str(len(runs))}
+            brief = os.path.join(self.q, 'briefs', iid + '.md')
+            os.makedirs(os.path.dirname(brief), exist_ok=True)
+            with open(brief + '.tmp', 'w') as f:
+                f.write(FIX_RED_KEYS.sub(lambda mt: vals[mt.group(1)], text))
+            os.replace(brief + '.tmp', brief)
+            item = {'id': iid, 'title': f'Fix the red CI of #{n} ({head[:7]})', 'kind': 'writer', 'pr': n,
+                    'brief': brief, 'priority': priority, 'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
+                    'fixRed': {'pr': n, 'head': head, 'for': [w[0] for w in ws]}}
+            if machines:
+                item['machines'] = machines
+            for k in ('account', 'model', 'effort', 'role', 'isolation'):
+                if k in fr:
+                    item[k] = fr[k]
+            write_json(os.path.join(self.q, iid + '.json'), item)
+            known[iid] = head
+            self.log(f'queued {iid}: PR #{n} {check} {conclusion} on {head[:7]} and nobody works on it (waiting on '
+                     f'it: {labels}; run {len(runs) + 1} of {max_runs})')
+        if stuck != old or known != old_known:
+            write_json(self.fix_red_path(), {'stuck': stuck, 'queued': known})
 
     # --- slots -----------------------------------------------------------------------------------------------
     def worktree_ok(self, name):
@@ -1286,6 +1585,7 @@ class Filler:
         self.render_lenses()
         # Slots are counted from T3's live children (never from started/ files, which only give a child's kind).
         self.live_tasks = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)}
+        self.queue_fix_red(children)   # a red PR that items wait on gets a writer, before the queue is read
         counts = self.count(children)
         pinned = self.pinned()
         for name in pinned.values():   # an unclear start may hold a slot there that T3 does not show yet
@@ -1376,6 +1676,13 @@ def status(cfg, world=None, out=None):
                   f'nothing ready for it{alarm}', file=out)
     else:
         print(f'idle: none (last run){alarm}', file=out)
+    stuck = f.read_fix_red().get('stuck')
+    stuck = stuck if isinstance(stuck, dict) else {}
+    for n, v in sorted(stuck.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0):
+        v = v if isinstance(v, dict) else {}
+        print(f'fix-red: PR #{n} red on {str(v.get("head"))[:7]}: {v.get("why")}', file=out)
+    if not stuck and f.fix_red_cfg() is not None:
+        print('fix-red: no red PR left without a writer (last run)', file=out)
     return rc
 
 
