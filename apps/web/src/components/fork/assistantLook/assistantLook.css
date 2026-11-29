@@ -1,5 +1,5 @@
 /*
- * Fork (assistant texting look, #879 item 17). Applies only inside a timeline whose root has
+ * Fork (assistant texting look). Applies only inside a timeline whose root has
  * data-fork-look="assistant" (useForkAssistantLook.ts): the assistant's replies and the text it sent
  * with send_to_user are drawn as bubbles on the left with a small face, the user's own messages keep
  * upstream's bubbles on the right. No animation: a still face costs nothing to paint.

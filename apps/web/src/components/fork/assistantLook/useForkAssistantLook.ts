@@ -1,9 +1,7 @@
 /**
- * Fork (assistant texting look, #879 item 17): `"assistant"` while a timeline shows the thread that
- * holds the assistant role now (the calm sidebar's rule) and this device's `assistantChatView` is
- * on; else `undefined`, so the timeline's root has no `data-fork-look` and looks as upstream's. The
- * look is CSS only (assistantLook.css): the same rows, drawn as text bubbles with the assistant's
- * face, so the backend and the transcript do not change.
+ * Fork (assistant texting look): `"assistant"` while a timeline shows the thread holding the
+ * assistant role now and this device's `assistantChatView` is on; else `undefined`, so the timeline
+ * has no `data-fork-look` and is upstream's DOM. The look itself is CSS (assistantLook.css).
  */
 import "./assistantLook.css";
 
