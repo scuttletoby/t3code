@@ -1921,7 +1921,7 @@ settings file, so the switch is kept per device in the fork's own key-value stor
 off, and the group as closed. With it on, the home list shows:
 
 - the role threads first (assistant, then orchestrators), drawn with the list's own row;
-- **Other threads (N)** (or "Other threads in *project* (N)" while a project is picked), with "W
+- **Other threads (N)** (or "Other threads in _project_ (N)" while a project is picked), with "W
   waiting" as on the web. Tapping it opens or folds the group; it starts closed;
 - upstream's rows without the role threads and, while the group is closed, without the folded ones.
   Only the threads above upstream's shelves fold: the Working, Snoozed and Settled shelves stay as

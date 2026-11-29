@@ -156,7 +156,7 @@ describe("calm home view: on", () => {
     const closedGroup = closed.groupItem;
     const openGroup = open.groupItem;
     if (closedGroup === null || openGroup === null) throw new Error("group expected");
-    expect(closedGroup.type).toBe("v2-thread");
+    if (closedGroup.type !== "v2-thread") throw new Error("thread row expected");
     expect(closedGroup.showTrailingDivider).toBe(false);
     expect(closedProps.getItemType?.(closedGroup)).toBe("fork-calm-group-row");
     const [closedFirst] = closed.data;
