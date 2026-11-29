@@ -72,6 +72,7 @@ export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
 export * from "./forkIssuesConfig.ts";
+export * from "./forkMcpProfileFacts.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkWorkPanel.ts";
