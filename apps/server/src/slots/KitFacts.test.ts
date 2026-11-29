@@ -102,6 +102,28 @@ describe("KitFacts: the host kit's heavy facts", () => {
     }),
   );
 
+  it.live("locate, for the work panel: missing, present or unsafe, and nothing is run", () =>
+    Effect.gen(function* () {
+      const dir = scratch();
+      const missing = NodePath.join(dir, "current", "bin", "heavy");
+      assert.deepStrictEqual(yield* KitFacts.locateKit(missing, UID), {
+        type: "absent",
+        path: missing,
+      });
+      const path = kitIn(dir, `printf '{"v":1,"free":true,"at":"%s"}' "$now"`);
+      assert.deepStrictEqual(yield* KitFacts.locateKit(path, UID), { type: "present", path });
+      NodeFS.chmodSync(NodePath.join(dir, "current"), 0o777);
+      const unsafe = yield* KitFacts.locateKit(path, UID);
+      assert.strictEqual(unsafe.type, "unsafe");
+      if (unsafe.type === "unsafe") {
+        assert.strictEqual(unsafe.path, path);
+        assert.include(unsafe.reason, "may be changed by others");
+      }
+      // Finding it never runs it (the fake kit notes each run in `asked`).
+      assert.isFalse(NodeFS.existsSync(NodePath.join(dir, "asked")));
+    }),
+  );
+
   it.live("a folder others may change: never run", () =>
     Effect.gen(function* () {
       const dir = scratch();
