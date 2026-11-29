@@ -356,7 +356,8 @@ checks: ran the tests
 So does `not safe to merge` hard-wrapped over the lines of one paragraph, read as GitHub renders it: a trailing
 backslash (a hard line break), a `<br>`, or a link or tag over the line end still reads as the words it shows. A blank
 line, a heading, a table row or a new list item ends a paragraph, so words split over two of them are no wrapped
-sentence. A wrapped `safe to merge` also makes a comment look like a report, as it does on one line.
+sentence. A wrapped `safe to merge` also makes a comment look like a report, as it does on one line. Words inside a multi-line
+HTML comment (`<!--` ... `-->`) still count, though GitHub hides them: the rule fails closed there.
 
 The gate reads: `reads nothing, no lens marker`
 
