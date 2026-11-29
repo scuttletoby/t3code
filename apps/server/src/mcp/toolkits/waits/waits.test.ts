@@ -20,6 +20,7 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
+import { ProjectService } from "../../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import type { WaitDelivery } from "../../../waits/WaitDelivery.ts";
 import * as WaitService from "../../../waits/WaitService.ts";
@@ -101,7 +102,8 @@ const toolsLayer = (input: {
   const base = Layer.mergeAll(
     ServerSettingsService.layerTest(input.settings ?? {}),
     threadsLayer(input.shells ?? new Map([[CALLER, callerShell()]])),
-    // task_list's and playtest's services; these tests never call them.
+    // task_list's, playtest's and t3_thread_roles' services; these tests never call them.
+    Layer.mock(ProjectService)({}),
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(Playtest)({ filePath: "unused" }),
@@ -713,9 +715,10 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "playtest",
               "lens_start",
               "lens_report",
+              "t3_thread_roles",
             ],
           );
-          // task_list, playtest, lens_start and lens_report share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, lens_start, lens_report and t3_thread_roles share the toolkit; their budget is ForkAgentContextBudget's.
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);
