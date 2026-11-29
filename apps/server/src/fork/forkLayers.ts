@@ -29,6 +29,7 @@ import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
+import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
@@ -78,6 +79,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
+  // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
+  ModelPolicyRoutesMarker.layer,
 );
 
 /**
