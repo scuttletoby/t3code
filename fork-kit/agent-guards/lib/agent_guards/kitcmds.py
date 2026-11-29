@@ -195,14 +195,44 @@ A blob-less clone (file contents download on demand) at DIR/NAME; DIR is $FORK_W
 is URL, else $FORK_CLONE_REPO, else the origin of the checkout you are in. BRANCH: checked out when the remote has it,
 else made from the remote's default branch. With a pnpm-lock.yaml: when another clone in DIR has the same lockfile
 and its own installed node_modules, the install is offline from the package store those use (seconds); else one
-install. Run again: a clone of the same repository at DIR/NAME is fetched and reused; its checked-out branch is
-fast-forwarded to the remote's when it has no uncommitted changes and no commits of its own (else it is left as it
-was, with a note); the install runs again when it did not finish or when pnpm-lock.yaml is not the one installed. A
-folder that is something else is never touched. A clone stopped half-way is made again."""
+install, with vp, else pnpm, else corepack's pnpm. Run again: a clone of the same repository at DIR/NAME is fetched
+and reused; its checked-out branch is fast-forwarded to the remote's when it has no uncommitted changes and no commits
+of its own (else it is left as it was, with a note); the install runs again when it did not finish or when
+pnpm-lock.yaml is not the one installed. A folder that is something else is never touched. A clone stopped half-way
+is made again."""
 
 
-def _install_cmd():
-    return ['vp', 'install', '--frozen-lockfile'] if shutil.which('vp') else ['pnpm', 'install', '--frozen-lockfile']
+# corepack: never a download prompt (it would wait for an answer no one gives)
+COREPACK = ['env', 'COREPACK_ENABLE_DOWNLOAD_PROMPT=0', 'corepack', 'pnpm']
+NO_INSTALLER = 'none of vp, pnpm or corepack is on PATH: install Node.js (it brings corepack) or pnpm'
+
+
+def installer():
+    """The command that installs a checkout's packages: vp, else pnpm, else corepack's pnpm; None when none is on
+    PATH. The one place the kit picks it (fork-clone's install, and fork-precheck's vp when vp is not on PATH)."""
+    if shutil.which('vp'):
+        return ['vp']
+    if shutil.which('pnpm'):
+        return ['pnpm']
+    return list(COREPACK) if shutil.which('corepack') else None
+
+
+def vp_cmd(top):
+    """vp for fork-precheck: on PATH, else the checkout's own (node_modules/.bin/vp, the vite-plus devDependency an
+    install puts there); (None, why) when neither is there."""
+    if shutil.which('vp'):
+        return ['vp'], None
+    own = os.path.join(top, 'node_modules', '.bin', 'vp')
+    if os.path.isfile(own) and os.access(own, os.X_OK):
+        return [own], None
+    inst = installer()
+    return None, (f'vp is not on PATH and not installed in {top}/node_modules: ' +
+                  (f'run `{shown(inst)} install` there' if inst else NO_INSTALLER))
+
+
+def shown(cmd):
+    """A command as a person types it (corepack's without the env prefix)."""
+    return ' '.join(cmd[2:] if cmd[:2] == COREPACK[:2] else cmd)
 
 
 def same_lock_sibling(work, dest):
@@ -236,7 +266,11 @@ def _install(prog, work, dest):
         _say(prog, f'{mods} is a link to {os.readlink(mods)}: an install would write into that clone; remove the '
                    'link and run fork-clone again', err=True)
         return None
-    sib, cmd = same_lock_sibling(work, dest), _install_cmd()
+    inst = installer()
+    if inst is None:
+        _say(prog, f'cannot install the dependencies: {NO_INSTALLER}; then run fork-clone again', err=True)
+        return None
+    sib, cmd = same_lock_sibling(work, dest), inst + ['install', '--frozen-lockfile']
     started = time.monotonic()
     if sib:
         code, _, err = _run(cmd + ['--offline'], cwd=dest, capture=False)
@@ -245,7 +279,7 @@ def _install(prog, work, dest):
         _say(prog, f'note: the offline install failed (exit {code}): installing online')
     code, _, _ = _run(cmd, cwd=dest, capture=False)
     if code != 0:
-        _say(prog, f'{" ".join(cmd)} failed (exit {code}): run fork-clone again to retry', err=True)
+        _say(prog, f'{shown(cmd)} failed (exit {code}): run fork-clone again to retry', err=True)
         return None
     return f'installed ({time.monotonic() - started:.0f} s)'
 
@@ -587,7 +621,7 @@ def touched_tests(top, files):
     return tests
 
 
-def test_commands(tests):
+def test_commands(tests, vp=('vp',)):
     vitest, cmds = [], []
     for t in tests:
         ext = TEST_FILE.search(t)[1]
@@ -599,7 +633,7 @@ def test_commands(tests):
             cmds.append(['node', '--test', t])
         else:
             vitest.append(t)
-    return ([['vp', 'test', 'run', *vitest]] if vitest else []) + cmds
+    return ([[*vp, 'test', 'run', *vitest]] if vitest else []) + cmds
 
 
 def fetch_base(prog, top, base, push=False):
@@ -677,12 +711,17 @@ def precheck(argv):
                        f'{", ..." if len(differ) > 5 else ""}): fmt and lint read the working tree, the push sends '
                        'the commit; commit or undo them, then run again', err=True)
             failed.append(f'uncommitted changes to {len(differ)} checked file(s)')
-    fmt = ['vp', 'fmt', '--check'] if push else ['vp', 'fmt']
-    for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', ['vp', 'lint'])):
-        _say(prog, ' '.join(step))
-        code, _, _ = _run(step + ['--no-error-on-unmatched-pattern'] + paths, cwd=top, capture=False)
-        if code != 0:
-            failed.append(f'{label} (exit {code})')
+    vp, why = vp_cmd(top)
+    if vp is None:
+        _say(prog, why, err=True)
+        failed.append('fmt and lint (no vp)')
+    else:
+        fmt = vp + (['fmt', '--check'] if push else ['fmt'])
+        for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', vp + ['lint'])):
+            _say(prog, ' '.join(step))
+            code, _, _ = _run(step + ['--no-error-on-unmatched-pattern'] + paths, cwd=top, capture=False)
+            if code != 0:
+                failed.append(f'{label} (exit {code})')
     code, dirty, _ = _run([GIT, '-C', top, 'status', '--porcelain', '--untracked-files=no'], timeout=60)
     if push and not differ and code == 0 and dirty.strip():
         _say(prog, 'note: uncommitted changes to other files are not in the push and not checked')
@@ -717,7 +756,7 @@ def precheck(argv):
             _say(prog, f'capacity check: {last}')
         else:
             _say(prog, 'note: no t3-capacity on this machine: the tests run without a capacity check')
-        for cmd in test_commands(tests):
+        for cmd in test_commands(tests, vp or ['vp']):
             _say(prog, ' '.join(cmd))
             code, _, _ = _run(cmd, cwd=top, capture=False)
             if code != 0:
