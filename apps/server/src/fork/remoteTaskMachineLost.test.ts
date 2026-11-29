@@ -23,7 +23,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 import * as MachineLost from "./remoteTaskMachineLost.ts";
+import { slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
 
 const parentThreadId = ThreadId.make("thread:machine-lost-parent");
 const taskId = NodeId.make("node:machine-lost-task");
@@ -34,7 +37,13 @@ const childThread = ThreadId.make("thread:machine-lost-child");
 type Command = OrchestrationV2ServerCommand;
 type MessageDispatch = Extract<Command, { type: "message.dispatch" }>;
 
-const makeWorld = (options: { readonly secondTask?: boolean } = {}) => {
+const makeWorld = (
+  options: {
+    readonly secondTask?: boolean;
+    /** The server's agent slot gate; without one the host runs none. */
+    readonly gate?: SlotGate.SlotGate["Service"];
+  } = {},
+) => {
   const world = {
     there: "answers" as MachineLost.Probe,
     probes: 0,
@@ -108,6 +117,7 @@ const makeWorld = (options: { readonly secondTask?: boolean } = {}) => {
             : Option.none(),
         ),
     }),
+    options.gate === undefined ? Layer.empty : Layer.succeed(SlotGate.SlotGate, options.gate),
   );
   const probe: MachineLost.ProbeMachine = () =>
     Effect.sync(() => {
@@ -127,6 +137,39 @@ const makeWorld = (options: { readonly secondTask?: boolean } = {}) => {
 };
 
 const minutes = (n: number) => TestClock.adjust(Duration.minutes(n));
+const seconds = (n: number) => TestClock.adjust(Duration.seconds(n));
+
+const lostId = (episode: number, task: NodeId = taskId) =>
+  `server:remote-task-machine-lost:${parentThreadId}:${task}:${episode}`;
+const backId = (episode: number) =>
+  `server:remote-task-machine-back:${parentThreadId}:${taskId}:${episode}`;
+
+const BUSY = ThreadId.make("thread:machine-lost-busy");
+const LATER = ThreadId.make("thread:machine-lost-later");
+
+/** The server's real slot gate, one slot on this machine; `running` is what it counts. */
+const oneSlotGate = (running: ReturnType<typeof slotWorld>) =>
+  SlotGate.SlotGate.pipe(
+    Effect.provide(
+      slotGateOver(running, ProviderInstanceId.make("codex")).pipe(
+        Layer.provide(
+          ServerSettings.layerTest({ agentSlots: { enabled: true, maxPerMachine: 1 } }),
+        ),
+      ),
+    ),
+  );
+
+/** A wake-up of another idle thread that asks every 5 s from its own place in line. */
+const laterAsks = (gate: SlotGate.SlotGate["Service"]) =>
+  gate
+    .acquire({
+      callerThreadId: LATER,
+      targetInstanceId: ProviderInstanceId.make("codex"),
+      intoThreadId: LATER,
+      keepsHeld: true,
+      place: { key: "later" },
+    })
+    .pipe(Effect.map((outcome) => outcome.type));
 
 describe("a parent whose task runs on a linked machine that stops answering", () => {
   it.effect("hears nothing before 10 minutes, then one notice, however often it is probed", () =>
@@ -146,10 +189,7 @@ describe("a parent whose task runs on a linked machine that stops answering", ()
       yield* watcher.tick;
       const [lost, ...more] = notices();
       assert.deepStrictEqual(more, []);
-      assert.strictEqual(
-        lost?.commandId,
-        `server:remote-task-machine-lost:${parentThreadId}:${taskId}`,
-      );
+      assert.strictEqual(lost?.commandId, lostId(1));
       assert.deepStrictEqual(lost?.dispatchMode, { type: "queue_after_active" });
       assert.deepStrictEqual(lost?.notification?.source, {
         kind: "delegated_task",
@@ -198,17 +238,86 @@ describe("a parent whose task runs on a linked machine that stops answering", ()
       const [lost, back, ...more] = notices();
       assert.deepStrictEqual(more, []);
       assert.include(lost?.commandId, "remote-task-machine-lost:");
-      assert.strictEqual(
-        back?.commandId,
-        `server:remote-task-machine-back:${parentThreadId}:${taskId}`,
-      );
+      assert.strictEqual(back?.commandId, backId(1));
       assert.include(back?.text, "box answers again");
-      // Lost again later: each kind is told once per task.
+    }),
+  );
+
+  it.effect("lost again after a back notice: told again, once per outage", () =>
+    Effect.gen(function* () {
+      const { world, start, notices } = makeWorld();
+      const watcher = yield* start;
+      for (let outage = 1; outage <= 2; outage += 1) {
+        world.there = "silent";
+        yield* watcher.tick;
+        yield* minutes(10);
+        yield* watcher.tick;
+        yield* minutes(5);
+        yield* watcher.tick;
+        world.there = "answers";
+        yield* watcher.tick;
+        yield* watcher.tick;
+      }
+      assert.deepStrictEqual(
+        notices().map((notice) => notice.commandId),
+        [lostId(1), backId(1), lostId(2), backId(2)],
+      );
+      // Each sent once, not resent for the engine to drop.
+      assert.deepStrictEqual(world.sent, [lostId(1), backId(1), lostId(2), backId(2)]);
+    }),
+  );
+
+  it.effect("a restart after a back notice: the next outage is a new one, told once", () =>
+    Effect.gen(function* () {
+      const { world, start, notices } = makeWorld();
+      const first = yield* start;
       world.there = "silent";
-      yield* watcher.tick;
+      yield* first.tick;
       yield* minutes(10);
-      yield* watcher.tick;
-      assert.strictEqual(notices().length, 2);
+      yield* first.tick;
+      world.there = "answers";
+      yield* first.tick;
+      // Restarted while the machine answers: nothing owed, nothing sent.
+      const second = yield* start;
+      yield* second.tick;
+      assert.strictEqual(world.sent.length, 2);
+      world.there = "silent";
+      yield* second.tick;
+      yield* minutes(10);
+      yield* second.tick;
+      // Restarted mid-outage, after its lost notice: none again, and its back notice once.
+      const third = yield* start;
+      yield* third.tick;
+      yield* minutes(10);
+      yield* third.tick;
+      world.there = "answers";
+      yield* third.tick;
+      assert.deepStrictEqual(
+        notices().map((notice) => notice.commandId),
+        [lostId(1), backId(1), lostId(2), backId(2)],
+      );
+      assert.deepStrictEqual(world.sent, [lostId(1), backId(1), lostId(2), backId(2)]);
+    }),
+  );
+
+  it.effect("two server processes on one engine: one notice of each kind per outage", () =>
+    Effect.gen(function* () {
+      const { world, start, notices } = makeWorld();
+      const one = yield* start;
+      const two = yield* start;
+      const both = Effect.andThen(one.tick, two.tick);
+      for (let outage = 1; outage <= 2; outage += 1) {
+        world.there = "silent";
+        yield* both;
+        yield* minutes(10);
+        yield* both;
+        world.there = "answers";
+        yield* both;
+      }
+      assert.deepStrictEqual(
+        notices().map((notice) => notice.commandId),
+        [lostId(1), backId(1), lostId(2), backId(2)],
+      );
     }),
   );
 
@@ -248,10 +357,7 @@ describe("a parent whose task runs on a linked machine that stops answering", ()
       assert.strictEqual(world.probes, 2);
       assert.deepStrictEqual(
         notices().map((notice) => notice.commandId),
-        [
-          `server:remote-task-machine-lost:${parentThreadId}:${taskId}`,
-          `server:remote-task-machine-lost:${parentThreadId}:${secondTaskId}`,
-        ],
+        [lostId(1), lostId(1, secondTaskId)],
       );
     }),
   );
@@ -300,6 +406,87 @@ describe("a parent whose task runs on a linked machine that stops answering", ()
       yield* watcher.tick;
       assert.deepStrictEqual(notices(), []);
       assert.strictEqual(world.probes, 1);
+    }),
+  );
+});
+
+describe("a notice waits for an agent slot in the gate's one line", () => {
+  it.effect("all slots full: it keeps its place over its 1 min ticks and goes first", () =>
+    Effect.gen(function* () {
+      const running = slotWorld([BUSY]);
+      const gate = yield* oneSlotGate(running);
+      const { world, start, notices } = makeWorld({ gate });
+      const watcher = yield* start;
+      world.there = "silent";
+      yield* watcher.tick;
+      yield* minutes(10);
+      // Refused: the one slot runs BUSY.
+      yield* watcher.tick;
+      assert.deepStrictEqual(notices(), []);
+      // A wake-up that joins later asks every 5 s; the notice asks again once a minute.
+      for (let tick = 0; tick < 2; tick += 1) {
+        for (let s = 0; s < 55; s += 5) {
+          yield* seconds(5);
+          assert.strictEqual(yield* laterAsks(gate), "refuse");
+        }
+        yield* seconds(5);
+        yield* watcher.tick;
+      }
+      assert.deepStrictEqual(notices(), []);
+      assert.deepStrictEqual(yield* gate.line, [`remote-task-machine:${lostId(1)}`, "later"]);
+      // BUSY ends just after a tick: the later wake-up asks first, and the slot is the notice's.
+      yield* seconds(5);
+      running.running = [];
+      assert.strictEqual(yield* laterAsks(gate), "refuse");
+      yield* seconds(5);
+      assert.strictEqual(yield* laterAsks(gate), "refuse");
+      yield* seconds(5);
+      yield* watcher.tick;
+      assert.deepStrictEqual(
+        notices().map((notice) => notice.commandId),
+        [lostId(1)],
+      );
+      // Sent: it left the line.
+      assert.deepStrictEqual(yield* gate.line, ["later"]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      what: "the machine answers before it is sent",
+      end: (world: ReturnType<typeof makeWorld>["world"]) => {
+        world.there = "answers";
+      },
+    },
+    {
+      what: "its task ends",
+      end: (world: ReturnType<typeof makeWorld>["world"]) => {
+        world.task.status = "completed";
+        world.task.result = "done";
+      },
+    },
+    {
+      what: "its machine's link cannot be used any more",
+      end: (world: ReturnType<typeof makeWorld>["world"]) => {
+        world.there = "unjudged";
+      },
+    },
+  ])("it leaves the line once it is no longer owed: $what", ({ end }) =>
+    Effect.gen(function* () {
+      const gate = yield* oneSlotGate(slotWorld([BUSY]));
+      const { world, start, notices } = makeWorld({ gate });
+      const watcher = yield* start;
+      world.there = "silent";
+      yield* watcher.tick;
+      yield* minutes(10);
+      yield* watcher.tick;
+      assert.deepStrictEqual(yield* gate.line, [`remote-task-machine:${lostId(1)}`]);
+      end(world);
+      // Asked sooner than its place goes stale by itself.
+      yield* seconds(20);
+      yield* watcher.tick;
+      assert.deepStrictEqual(yield* gate.line, []);
+      assert.deepStrictEqual(notices(), []);
     }),
   );
 });
