@@ -48,6 +48,15 @@ class Base(unittest.TestCase):
         self.env.update(GIT_ENV, PATH=f'{self.bin}:{SYSTEM_PATH}', HOME=self.tmp, FAKE_LOG=self.log,
                         GIT_CONFIG_GLOBAL=os.path.join(self.tmp, 'gitconfig'))
 
+    def only_these_tools(self):
+        """PATH: the stand-ins and links to git, env, sh and python3 only, so no real vp, pnpm or corepack the
+        machine has is found (CI's and the workspace host's differ)."""
+        sysbin = os.path.join(self.tmp, 'sysbin')
+        os.makedirs(sysbin, exist_ok=True)
+        for t in ('git', 'env', 'sh', 'python3'):
+            os.symlink(shutil.which(t, path=SYSTEM_PATH), os.path.join(sysbin, t))
+        self.env['PATH'] = f'{self.bin}:{sysbin}'
+
     def fake(self, name, body=''):
         write(os.path.join(self.bin, name), f'#!{sys.executable}\n{LOGGER}{body}\n', 0o755)
 
@@ -188,6 +197,13 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
 
 # fork-clone -----------------------------------------------------------------------------------------------------
 
+INSTALL = '''
+if os.environ.get('FAKE_INSTALL_FAIL') or ('--offline' in sys.argv and os.environ.get('FAKE_OFFLINE_FAIL')):
+    sys.exit(1)
+os.makedirs('node_modules', exist_ok=True)
+open('node_modules/.modules.yaml', 'w').close()'''
+
+
 class Clone(Base):
     def setUp(self):
         super().setUp()
@@ -205,11 +221,7 @@ class Clone(Base):
         self.work = os.path.join(self.tmp, 'work')
         # vp install: logged; makes node_modules/.modules.yaml as a real install would. FAKE_INSTALL_FAIL fails it,
         # FAKE_OFFLINE_FAIL fails only an offline one.
-        self.fake('vp', '''
-if os.environ.get('FAKE_INSTALL_FAIL') or ('--offline' in sys.argv and os.environ.get('FAKE_OFFLINE_FAIL')):
-    sys.exit(1)
-os.makedirs('node_modules', exist_ok=True)
-open('node_modules/.modules.yaml', 'w').close()''')
+        self.fake('vp', INSTALL)
 
     def clone(self, *args, env=None):
         return self.run_cmd('fork-clone', *args, '--repo', self.url, '--into', self.work, env=env)
@@ -347,6 +359,57 @@ open('node_modules/.modules.yaml', 'w').close()''')
         self.assertEqual(r.returncode, 2)
         self.assertIn('no repository', r.stderr)
         self.assertEqual(self.run_cmd('fork-clone', '../x', '--into', self.work).returncode, 2)
+
+    def test_without_vp_it_installs_with_pnpm_else_with_corepack_s_pnpm(self):
+        """Which tool installs when vp is not on PATH (the workspace host has only corepack, which Node.js brings)?"""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.fake('pnpm', INSTALL)
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls('pnpm'), [['pnpm', os.path.join(self.work, 'a'), 'install', '--frozen-lockfile']])
+        os.unlink(os.path.join(self.bin, 'pnpm'))
+        self.fake('corepack', 'assert os.environ.get("COREPACK_ENABLE_DOWNLOAD_PROMPT") == "0", "a prompt waits"\n'
+                              + INSTALL)
+        r = self.clone('b')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c[2:] for c in self.calls('corepack')], [['pnpm', 'install', '--frozen-lockfile',
+                                                                    '--offline']])
+        self.assertIn('dependencies: offline from the store a uses', r.stdout)
+
+    def test_no_installer_on_path_says_what_is_missing_and_the_next_run_installs(self):
+        """With none of vp, pnpm or corepack: a clear message (no traceback), and the clone is not counted as
+        installed, so the run after the tool is there installs it."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('none of vp, pnpm or corepack is on PATH', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        dest = os.path.join(self.work, 'a')
+        self.assertTrue(os.path.exists(os.path.join(dest, '.git', 'fork-clone-pending')))
+        self.fake('corepack', INSTALL)
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c[2:] for c in self.calls('corepack')], [['pnpm', 'install', '--frozen-lockfile']])
+        self.assertIn('dependencies: installed', r.stdout)
+
+    def test_a_clone_installed_by_hand_is_installed_again_by_the_tool_there(self):
+        """A clone someone installed by hand (`corepack pnpm install`, no record of it): fork-clone installs it
+        again (into the same node_modules, never a link) and records it, so the run after keeps it."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.fake('corepack', INSTALL)
+        dest = os.path.join(self.work, 'a')
+        git('clone', '-q', self.url, dest, cwd=self.tmp)
+        os.makedirs(os.path.join(dest, 'node_modules'))
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls('corepack')), 1)
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('dependencies: kept (already installed)', r.stdout)
+        self.assertEqual(len(self.calls('corepack')), 1)
 
     def test_two_runs_for_one_name_do_not_overlap(self):
         os.makedirs(self.work)
@@ -658,6 +721,23 @@ class Precheck(Base):
         git('commit', '-q', '-m', 'formatted', cwd=self.repo)
         r = self.precheck('--push')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_without_vp_on_path_the_checkout_s_own_vp_runs_else_it_says_how_to_get_it(self):
+        """Where does vp come from when it is not on PATH (the workspace host)? The checkout's node_modules/.bin/vp, which its
+        install puts there; with none, fmt and lint fail with what to run, not a bare `vp: not found`."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.fake('corepack')
+        r = self.precheck('--no-tests', '--no-fork-checks')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('vp is not on PATH and not installed in', r.stderr)
+        self.assertIn('run `corepack pnpm install` there', r.stderr)
+        self.assertIn('FAILED: fmt and lint (no vp)', r.stdout)
+        write(os.path.join(self.repo, 'node_modules', '.bin', 'vp'), f'#!{sys.executable}\n{LOGGER}', 0o755)
+        r = self.precheck('--no-tests', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([w[0] for w in self.words('vp')], ['fmt', 'lint'])
+        self.assertTrue(all(c[1] == self.repo for c in self.calls('vp')))
 
     def test_push_fails_when_the_base_cannot_be_fetched(self):
         self.fake('vp', 'sys.exit(0)')
