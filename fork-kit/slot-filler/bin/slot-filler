@@ -627,14 +627,25 @@ class Filler:
         if u.get('guardConfig'):
             try:
                 g = read_json(expand(u['guardConfig']))
-                for k in ('maxUsedPercent', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts'):
+                for k in ('maxUsedPercent', 'maxUsedPercentByAccount', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts'):
                     u.setdefault(k, g.get(k))
             except (OSError, ValueError):
                 return None
         return u
 
     def usage(self, name, account, model):
-        """None when the account has usage left on that machine, else why not (as usage-guard decides)."""
+        """None when the account has usage left on that machine, else why not (as usage-guard decides). A hold file
+        `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds the account on every machine until then, also
+        for accounts no meter covers (an unreadable one holds too: fail closed)."""
+        hold = os.path.join(self.state, 'holds', account + '.json')
+        if os.path.exists(hold):
+            try:
+                until = datetime.datetime.fromisoformat(read_json(hold)['until'].replace('Z', '+00:00'))
+                active = until > self.w.now()          # a time without a zone cannot compare: unreadable
+            except Exception:  # noqa: BLE001 - an unreadable hold holds (fail closed)
+                return f'{account} hold file {hold} unreadable'
+            if active:
+                return f'{account} out of usage until {iso(until)} (hold file)'
         if not account.startswith('claude'):
             return None
         u = self.usage_cfg()
@@ -654,7 +665,7 @@ class Filler:
             return f'no usage reading for {meter}'
         now = self.w.now()
         fam = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in model.lower()), '')
-        maxp = u.get('maxUsedPercent') or 95
+        maxp = (u.get('maxUsedPercentByAccount') or {}).get(meter) or u.get('maxUsedPercent') or 95
         for w in lim.get('windows') or []:
             wid = w.get('id', '')
             scoped = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in wid), None)
@@ -692,7 +703,8 @@ class Filler:
         d = self.cfg['defaults']
         target = {'providerInstanceId': self.accounts(it)[0],
                   'model': it.get('model') or d.get('model', 'claude-opus-5-5'),
-                  'options': [{'id': 'effort', 'value': it.get('effort') or d.get('effort', 'high')}]}
+                  'options': [{'id': d.get('effortOptionIds', {}).get(self.accounts(it)[0], 'effort'),
+                               'value': it.get('effort') or d.get('effort', 'high')}]}
         if self.cfg['machines'].get(name, {}).get('environmentId'):
             target['environmentId'] = self.cfg['machines'][name]['environmentId']
         if self.cfg['machines'].get(name, {}).get('projectId'):
