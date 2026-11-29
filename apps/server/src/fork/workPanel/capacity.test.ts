@@ -7,7 +7,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { REASON_GATE_UNREAD, REASON_SLOTS_OFF } from "../environmentFacts.ts";
 import { capacityFromFacts, REASON_NO_HOST_READ, REASON_OVER_LIMIT } from "./capacity.ts";
 import { makeRepoQueueCache } from "./repoQueue.ts";
-import { makeRead } from "./workPanel.ts";
+import { makeRead, withHostKit } from "./workPanel.ts";
 
 const MB = 1024 * 1024;
 const host = {
@@ -123,6 +123,22 @@ describe("the work panel's two reads", () => {
       const answer = yield* read({});
       assert.deepStrictEqual(answer, { answeredAt: 5, repoQueues: [], pullRequests: [], capacity });
       assert.deepStrictEqual([calls, familyReads], [0, 0]);
+    }),
+  );
+});
+
+describe("the host kit line (dynamic slots D8)", () => {
+  it.effect("the capacity carries the slot gate's host kit status as it reads it", () =>
+    Effect.gen(function* () {
+      const capacity = capacityFromFacts({ hostResources: host });
+      const hostKit = {
+        kit: "present",
+        path: "/usr/local/libexec/heavy/current/bin/heavy",
+        asks: true,
+        last: { at: 4, kind: "agent-writer", answer: "busy", reason: "agent-writer: budget" },
+      } as const;
+      const answer = yield* withHostKit(Effect.succeed(capacity), Effect.succeed(hostKit));
+      assert.deepStrictEqual(answer, { ...capacity, hostKit });
     }),
   );
 });

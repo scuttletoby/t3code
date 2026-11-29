@@ -7,6 +7,7 @@
 import type {
   EnvironmentId,
   ForkCapacityPart,
+  ForkHostKit,
   ForkRepoQueue,
   ForkWorkPanelAnswer,
   ServerProviderUsageWindow,
@@ -55,6 +56,8 @@ export interface MachineCapacity {
   readonly agents: ForkCapacityPart;
   readonly memoryMb: ForkCapacityPart;
   readonly memoryFloorMb: number | null;
+  /** The host kit's line (`hostKitText`); null: none to show (no answer, or no kit looked for). */
+  readonly hostKit: string | null;
 }
 
 export const REASON_UNREACHABLE = "Not connected to this machine.";
@@ -92,7 +95,7 @@ export function machineCapacity(machine: FleetMachine, now: number): MachineCapa
               );
   if (reason !== null || status.kind !== "answered" || status.answer.capacity === undefined) {
     const part = unknown(reason ?? REASON_OLD_VERSION);
-    return { ...base, agents: part, memoryMb: part, memoryFloorMb: null };
+    return { ...base, agents: part, memoryMb: part, memoryFloorMb: null, hostKit: null };
   }
   const { capacity } = status.answer;
   return {
@@ -100,7 +103,39 @@ export function machineCapacity(machine: FleetMachine, now: number): MachineCapa
     agents: capacity.agents,
     memoryMb: capacity.memoryMb,
     memoryFloorMb: capacity.memoryFloorMb ?? null,
+    hostKit:
+      capacity.hostKit === undefined
+        ? null
+        : hostKitText(capacity.hostKit, status.answer.answeredAt),
   };
+}
+
+/**
+ * The host kit's line (dynamic slots D8): whether the slot gate finds and asks it, and its last
+ * answer, aged by the server's own clock (`answeredAt`), so the client's skew does not count.
+ * Null where the server looks for no kit (only Linux has it).
+ */
+export function hostKitText(kit: ForkHostKit, answeredAt: number): string | null {
+  if (kit.kit === "absent") {
+    return kit.path === null ? null : "Host kit: not installed; the slot gate's own rule decides.";
+  }
+  if (kit.kit === "unsafe") {
+    return `Host kit: never run, ${kit.problem ?? "its path is not safe"}; the slot gate's own rule decides.`;
+  }
+  const asked = kit.asks
+    ? "Host kit: asked before each start the slot gate allows."
+    : "Host kit: installed, not asked (agent slots are not in enforce mode).";
+  const last = kit.last;
+  if (last === null) return kit.asks ? `${asked} Not asked yet.` : asked;
+  const ago = `${formatAge(answeredAt - last.at)} ago`;
+  const said =
+    last.answer === "free"
+      ? `free ${ago} (${last.kind})`
+      : last.answer === "busy"
+        ? `busy ${ago} (${last.kind}): ${last.reason ?? "no reason given"}`
+        : `no answer ${ago} (${last.reason ?? "no reason given"}); the gate's own rule decided`;
+  const retry = kit.retryAt === undefined ? "" : " Not asked again for a few seconds.";
+  return `${asked} Last answer: ${said}.${retry}`;
 }
 
 const answered = (part: ForkCapacityPart) =>
