@@ -12,7 +12,7 @@ const SEARCH_PAGE = 50;
 export const NODES_MAX = 100;
 const CHECKS_MAX = 100;
 
-const PULL_FIELDS = `
+export const PULL_FIELDS = `
   id number url title state merged headRefOid mergeable
   repository { nameWithOwner }
   autoMergeRequest { enabledAt }

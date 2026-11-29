@@ -470,6 +470,36 @@ browser request (one with `Origin`) gets a plain `404`.
   `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
   parent a run) or `400` (a bad body or no text).
 
+### Pull request steps route (`/api/fork/pr-steps`)
+
+Tells a program (the slot filler) each open pull request's next step, so it starts that step itself
+(#862, fix 2). No setting: the route needs a session token with `orchestration:read`, and a browser
+request (one with `Origin`) gets a plain `404`. It stores nothing: the caller keeps its own
+once-per-head record.
+
+- `POST /api/fork/pr-steps` `{repository, configPath?, rerunGraceMinutes?, labels?}` (`configPath`
+  defaults to `.github/fork-pr-queue.json`, read at the default branch; `rerunGraceMinutes` to the
+  armed sweep's 12; `labels` to `{ready: "fork:merge-ready", blocked: "fork:merge-blocked", skip:
+  ["do-not-touch"]}`) answers `200` `{state: "ok", sweptAt, cut, steps: [{number, url, title, head,
+  step}]}`, or `{state: "refused", code, message}` with `400` (a bad body) or `502` (GitHub refused
+  or gave part of an answer: nothing is judged then). `cut`: more than 200 open pull requests, the
+  rest were not read.
+- One sweep is two kinds of `gh api graphql` request: the list (50 per page, with each head's checks,
+  labels and draft flag, and the queue config) and, for the green heads only, their last 40 comments
+  and reviews and their files (20 pull requests per request). The same request within two minutes
+  gets the kept answer, and one sweep runs at a time.
+- The steps, in order: closed, merged, draft or a `skip` label: `skip`. The `ready` label (without
+  `blocked`): `wait`. The `blocked` label or a conflict: `rebase`. Then the config's required checks
+  but its head check, judged by the armed sweep's judge: running or not started, or red inside the
+  re-run grace: `wait`; red after it: `fix` with the failed check runs and their pages. A green head
+  goes to the review rules of the config (the gate's ports): the lenses of its files; a lens report
+  counts as the gate counts it (a lens author, no bot, not edited or hidden, naming this head). No
+  report on this head: `lens` with the round the gate will count (`last` at `rounds.max`), or, after
+  the last round's fix, `label`. Some reported: `lens` with the missing ones. All reported: any
+  blocker or major is a `fixRound` with the findings; none is `label` once GitHub says it merges.
+  A report without a findings section, a file rename (GitHub names no old path), more than 100 files
+  or a config the gate refuses is a `skip` saying why: a person decides.
+
 ### `server.modelPolicy`
 
 Which models (and efforts) agents may pick, per provider driver. `mode` is `off` (agents pick any

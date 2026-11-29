@@ -19,6 +19,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
+import * as PrSteps from "./armedSweep/prStepsRoute.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -136,6 +137,8 @@ export const layerRoutes = Layer.mergeAll(
   PromptMirror.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
   ArmedSweep.layer,
+  // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
+  PrSteps.layer,
 );
 
 /**
