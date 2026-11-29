@@ -360,8 +360,16 @@ class Run(unittest.TestCase):
     def path(self, name):
         return os.path.join(self.d, name)
 
+    def note(self, name, value):
+        """Code that writes value (a Python expression) to the file name whole, at once: written under another name and
+        renamed. open(name, "w").write() makes the file (empty) before it writes, and wait_for() returns once it is
+        there, so a test that then read it could read '' (a CI run: int('') failed)."""
+        path = self.path(name)
+        return (f'import os\nwith open({path + ".part"!r}, "w") as f: f.write({value})\n'
+                f'os.replace({path + ".part"!r}, {path!r})\n')
+
     def until(self, name):
-        code = (f'import os, time\nopen({self.path(name + ".in")!r}, "w").write(str(os.getpid()))\n'
+        code = (f'import os, time\n{self.note(name + ".in", "str(os.getpid())")}'
                 f'while not os.path.exists({self.path(name + ".go")!r}): time.sleep(0.02)\n')
         return code
 
@@ -409,7 +417,7 @@ class Run(unittest.TestCase):
         # process the command started runs on. Can an alone lane get the server under it? No: the claim holds until
         # the lane's group's last process ends.
         code = ('import os, subprocess, sys, time\n'
-                f'open({self.path("mid")!r}, "w").write(str(os.getpid()))\n'
+                f'{self.note("mid", "str(os.getpid())")}'
                 f'subprocess.Popen([sys.executable, "-c", {self.until("one")!r}])\n'
                 'time.sleep(600)\n')
         a = self.lane('one', '--server', 'api', code=code)
@@ -451,7 +459,7 @@ class Run(unittest.TestCase):
                 f'def bye(*_):\n    open({self.path(name + ".term")!r}, "w").close()\n    time.sleep(0.5)\n'
                 '    sys.exit(0)\n'
                 'signal.signal(signal.SIGTERM, bye)\n'
-                f'open({self.path(name + ".in")!r}, "w").write(str(os.getpid()))\n'
+                f'{self.note(name + ".in", "str(os.getpid())")}'
                 'while True: time.sleep(0.02)\n')
 
     def ended(self, pid):
