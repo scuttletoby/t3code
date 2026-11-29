@@ -375,7 +375,12 @@ class Verdict(Case):
         self.assertEqual(self.run_with(call={'parts': ['fork-kit/'], 'shard': '1/1'}), 'failure')
 
     def test_records_of_a_narrower_call(self):
-        self.assertEqual(self.run_with(call={'parts': ['fork-kit/gh-apps/'], 'shard': '1/1'}), 'failure')
+        self.tick()
+        self.launcher.finish(self.unit(PR1, 'kit-1', 1), {'state': 'done', 'exit': 0, 'records': records(
+            PR1, 'kit', 1, 2, 1, call={'parts': ['fork-kit/gh-apps/'], 'shard': '1/2'})})   # the right shard
+        self.launcher.pass_all()
+        self.tick()
+        self.assertEqual(self.conclusion(PR1), 'failure')
 
     def test_an_owed_test_without_a_result(self):
         self.assertEqual(self.run_with(results=[result('t1')]), 'failure')
