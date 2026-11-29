@@ -545,9 +545,8 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
       );
       // Another event's input reaching this hook passes; a check that throws refuses.
       const matcher = yield* expansionMatcherFor(ENFORCE);
-      const signal = { signal: new AbortController().signal };
       assert.deepStrictEqual(
-        yield* Effect.promise(() => matcher.hooks[0]!(callInput({}), undefined, signal)),
+        yield* Effect.promise((signal) => matcher.hooks[0]!(callInput({}), undefined, { signal })),
         {},
       );
       const throwing = {
@@ -556,7 +555,9 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
           throw new Error("malformed hook input");
         },
       } as unknown as HookInput;
-      const output = yield* Effect.promise(() => matcher.hooks[0]!(throwing, undefined, signal));
+      const output = yield* Effect.promise((signal) =>
+        matcher.hooks[0]!(throwing, undefined, { signal }),
+      );
       assert.strictEqual(blocked(output), "block");
       assert.include(blockReason(output), "could not check this call");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
