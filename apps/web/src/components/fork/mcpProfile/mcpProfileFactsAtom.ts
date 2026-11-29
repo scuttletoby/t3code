@@ -5,6 +5,11 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
+import {
+  ConnectionBlockedError,
+  ConnectionTransientError,
+} from "@t3tools/client-runtime/connection";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
@@ -13,7 +18,9 @@ import {
   FORK_MCP_PROFILE_FACTS_METHOD,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
@@ -28,6 +35,20 @@ const forkMcpProfileFactsAtom = createEnvironmentRpcQueryAtomFamily(connectionAt
   staleTimeMs: FACTS_REFRESH_MS / 2,
   refreshIntervalMs: FACTS_REFRESH_MS,
   idleTtlMs: 0,
+});
+
+/** How long a menu read's answer counts as fresh, and how long its call is kept after the read. */
+const MENU_FACTS_FRESH_MS = FACTS_REFRESH_MS / 2;
+
+/**
+ * The same query for the menu's one-time reads, kept a short while after each: a call that outlasts
+ * the menu's limit still lands, so the next open within that while takes its answer at once.
+ */
+const forkMcpProfileMenuFactsAtom = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "environment-data:fork:mcp-profile-facts:menu",
+  tag: FORK_MCP_PROFILE_FACTS_METHOD,
+  staleTimeMs: MENU_FACTS_FRESH_MS,
+  idleTtlMs: MENU_FACTS_FRESH_MS,
 });
 
 const NOTHING_TO_ASK: McpProfileFacts = {
@@ -55,21 +76,32 @@ function factsBeforeAsking({ environmentId, threadIds }: FactsKey): McpProfileFa
   return null;
 }
 
-const factsQuery = (environmentId: EnvironmentId, threadIds: ReadonlyArray<string>) =>
-  forkMcpProfileFactsAtom({
-    environmentId,
-    input: { threadIds: threadIds.map((id) => ThreadId.make(id)) },
-  });
+const factsTarget = (environmentId: EnvironmentId, threadIds: ReadonlyArray<string>) => ({
+  environmentId,
+  input: { threadIds: threadIds.map((id) => ThreadId.make(id)) },
+});
 
 const READING_MESSAGE = "Reading which MCP profile the server applies.";
 
 const LATE_MESSAGE =
   "The server did not answer in time, so the MCP profile it applies is not known here.";
 
+const isUnreachable = Schema.is(
+  Schema.Union([ConnectionTransientError, ConnectionBlockedError, EnvironmentRpcUnavailableError]),
+);
+
 type FactsResult = AsyncResult.AsyncResult<ForkMcpProfileFactsAnswer, unknown>;
 
+/** Why a failed call leaves the profile unknown: the server cannot be reached, or did not say. */
+const failedFacts = (failure: AsyncResult.Failure<unknown, unknown>): McpProfileFacts => ({
+  _tag: "Unknown",
+  message: isUnreachable(Cause.squash(failure.cause))
+    ? "The server cannot be reached now (offline or not connected), so the MCP profile it applies is not known here."
+    : "The server did not say which MCP profile it applies here (it may run an older T3).",
+});
+
 /** The answer, or the last one while a refresh fails; with none, why it is not known. */
-function factsOf(result: FactsResult, readingMessage = READING_MESSAGE): McpProfileFacts {
+function factsOf(result: FactsResult): McpProfileFacts {
   const success = AsyncResult.isFailure(result)
     ? Option.getOrUndefined(result.previousSuccess)
     : AsyncResult.isSuccess(result)
@@ -77,12 +109,8 @@ function factsOf(result: FactsResult, readingMessage = READING_MESSAGE): McpProf
       : undefined;
   if (success !== undefined) return { _tag: "Answered", answer: success.value };
   return AsyncResult.isFailure(result)
-    ? {
-        _tag: "Unknown",
-        message:
-          "The server did not say which MCP profile it applies here (it may run an older T3).",
-      }
-    : { _tag: "Unknown", message: readingMessage };
+    ? failedFacts(result)
+    : { _tag: "Unknown", message: READING_MESSAGE };
 }
 
 /**
@@ -94,13 +122,28 @@ const mcpProfileFactsFamily = Atom.family((key: string) => {
   return Atom.make((get): McpProfileFacts => {
     const early = factsBeforeAsking(parsed);
     if (early !== null) return early;
-    return factsOf(get(factsQuery(parsed.environmentId!, parsed.threadIds)));
+    return factsOf(
+      get(forkMcpProfileFactsAtom(factsTarget(parsed.environmentId!, parsed.threadIds))),
+    );
   }).pipe(Atom.withLabel(`web-fork-mcp-profile-facts:${key}`));
 });
 
 /**
- * One read of the facts, for a menu that is built once as it opens: the server's answer, or
- * unknown when it has not answered within `timeoutMs` (or cannot answer: an older server).
+ * The menu read's answer from this result, or null while it waits for one. Only a fresh answer
+ * counts: a cached one older than {@link MENU_FACTS_FRESH_MS} is refreshed first, and a failure
+ * is unknown even with an earlier answer kept, so the menu never shows an old answer.
+ */
+function freshFacts(result: FactsResult, now: number): McpProfileFacts | null {
+  if (result.waiting || AsyncResult.isInitial(result)) return null;
+  if (AsyncResult.isFailure(result)) return failedFacts(result);
+  return now - result.timestamp < MENU_FACTS_FRESH_MS
+    ? { _tag: "Answered", answer: result.value }
+    : null;
+}
+
+/**
+ * One read of the facts, for a menu that is built once as it opens: the server's fresh answer, or
+ * unknown when it has not answered within `timeoutMs` (whatever is cached) or cannot answer.
  */
 export function readMcpProfileFacts(
   environmentId: EnvironmentId,
@@ -109,7 +152,7 @@ export function readMcpProfileFacts(
 ): Promise<McpProfileFacts> {
   const early = factsBeforeAsking({ environmentId, threadIds });
   if (early !== null) return Promise.resolve(early);
-  const query = factsQuery(environmentId, threadIds);
+  const query = forkMcpProfileMenuFactsAtom(factsTarget(environmentId, threadIds));
   return new Promise((resolve) => {
     let done = false;
     let unsubscribe: (() => void) | undefined;
@@ -120,14 +163,12 @@ export function readMcpProfileFacts(
       unsubscribe?.();
       resolve(facts);
     };
-    const timer = setTimeout(
-      () => finish(factsOf(appAtomRegistry.get(query), LATE_MESSAGE)),
-      timeoutMs,
-    );
+    const timer = setTimeout(() => finish({ _tag: "Unknown", message: LATE_MESSAGE }), timeoutMs);
     unsubscribe = appAtomRegistry.subscribe(
       query,
       (result) => {
-        if (!result.waiting && !AsyncResult.isInitial(result)) finish(factsOf(result));
+        const facts = freshFacts(result, Date.now());
+        if (facts !== null) finish(facts);
       },
       { immediate: true },
     );

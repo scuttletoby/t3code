@@ -134,6 +134,22 @@ describe("reading the entry as the sidebar's menu opens", () => {
     expect(await label("child")).toBe("MCP profile: unknown");
   });
 
+  it("a sub-agent its starter narrowed: a pick wider than its parent's says so before the click", async () => {
+    state.settings = fromFile({
+      mcpProfiles: { narrow: { servers: ["docs"], t3Tools: "all" } },
+      mcpThreadProfiles: { parent: "narrow" },
+    });
+    state.facts.mockResolvedValue(answered({ child: "narrow" }));
+    const { mcpProfileMenuItems } = await import("./threadMcpProfile.logic");
+    const [entry] = mcpProfileMenuItems(await readMcpProfileMenuState(ref("child")));
+    expect(entry!.label).toBe("MCP profile: narrow");
+    const all = entry!.children!.find((item) => item.id === "mcp-profile:pick:all")!;
+    expect(all.label).toBe("all (wider than its parent's)");
+    expect(all.detail).toMatch(
+      /^With this pick the thread gets .*That is more than the parent's narrow .*: a pick is never cut down to the parent's/,
+    );
+  });
+
   it("unreadable starter picks: cannot apply, as the server refuses it", async () => {
     state.facts.mockResolvedValue({
       _tag: "Answered",
