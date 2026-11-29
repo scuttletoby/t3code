@@ -1095,6 +1095,187 @@ class Holds(Case):
         self.assertEqual(held, {'ci-slice': (6144, 2000)})
         self.assertFalse([n for n in d['notes'] if 'memory.max' in n], d['notes'])
 
+    # #949: a slice in a user's own systemd manager (a "CI light" slice for small tooling steps)
+    LIGHT = f'user.slice/user-{UID}.slice/user@{UID}.service/ci-light.slice'
+
+    def light(self, anon_mb, limit=str(2048 * MB)):
+        self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')
+        if limit is not None:
+            self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.max', f'{limit}\n')
+
+    def test_a_user_manager_slice_in_use_holds_its_budget_less_its_use(self):
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        self.light(500)                             # busy: every caller keeps what it can still grow to
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (2048, 500)}), d['notes'])
+        self.assertEqual(d['memory']['holdMb'], 2048 - 500)
+        self.light(10)                              # idle (at most inUseFromMb): holds nothing
+        code, d, held = self.held()
+        self.assertEqual((held, d['memory']['holdMb']), ({}, 0))
+        self.light(500, 'max')                      # no limit of its own: the hold's budgetMb
+        self.assertEqual(self.held()[2], {'ci-light': (6144, 500)})
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64, 'users': [hf.user_name()]})
+        self.assertEqual(self.held()[2], {}, 'its own users are not held back, as with every hold')
+
+    def test_a_nested_user_manager_slice_is_accepted(self):
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
+
+    def test_a_missing_user_manager_slice_is_idle(self):
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        code, d, held = self.held()                 # the slice is not there
+        self.assertEqual((code, held), (0, {}), d['notes'])
+        other = 'user.slice/user-4242.slice/user@4242.service/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': other, 'inUseFromMb': 64})
+        os.unlink(self.m.cache)                     # other settings start "elevated" (#945): a first call here
+        code, d, held = self.held()                 # its user manager is not there either
+        self.assertEqual((code, held), (0, {}), d['notes'])
+
+    def test_an_unreadable_user_manager_slice_holds_its_whole_budget(self):
+        # fails closed, as an unreadable hold outside user.slice does: there, but its use cannot be known
+        self.holds({'label': 'ci-light', 'cgroup': self.LIGHT, 'inUseFromMb': 64})
+        os.makedirs(f'{self.m.root}/sys/fs/cgroup/{self.LIGHT}')    # there, no memory.stat (no memory controller)
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-light: no memory controller') and 'whole budget 6144 MB' in n
+                            for n in d['notes']), d['notes'])
+        self.m.write(f'/sys/fs/cgroup/{self.LIGHT}/memory.stat', 'anon 1')     # cut short: its use is not known
+        code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any('memory.stat cannot be read' in n and 'whole budget' in n for n in d['notes']), d['notes'])
+        self.light(500)
+        hold = dict(label='ci-light', cgroup=self.LIGHT, inUseFromMb=64, budgetMb=6144, users=[])
+        with mock.patch.object(hf, 'ROOT', self.m.root), \
+                mock.patch.object(hf.rd, 'read_piece_demand', side_effect=PermissionError(13, 'denied')):
+            held, notes = hf.held_cgroups(hf.rd.RealHost(self.m.root), [hold], 'someone')
+        self.assertEqual([(r['name'], r['mb'], r['useMb']) for r in held], [('ci-light', 6144, 0)],
+                         'a read error never crashes the answer and holds the whole budget')
+        self.assertTrue(any('cannot be read' in n and 'whole budget 6144 MB' in n for n in notes), notes)
+
+    def test_a_user_manager_slice_that_is_counted_already_is_not_held(self):
+        # heavy's own slice and T3's agent slices are pieces of the ledger: holding them too would count them twice
+        manager = f'user.slice/user-{UID}.slice/user@{UID}.service'
+        self.m.write(f'{MANAGER}/heavy.slice/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.m.agent('a', 3000)
+        for cgroup in (manager + '/heavy.slice', manager + '/heavy.slice/x.slice', manager + '/app.slice',
+                       manager + '/app.slice/app-t3code.slice', manager + '/app.slice/app-t3code.slice/z.slice'):
+            with self.subTest(cgroup=cgroup):
+                self.holds({'label': 'x', 'cgroup': cgroup})
+                self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+                code, d, held = self.held()
+                self.assertEqual(held, {}, d['notes'])
+                self.assertTrue(any(n.startswith('hold x: ') and 'counted already' in n for n in d['notes']))
+        self.m.write(f'{MANAGER}/other.slice/t3code-x-1.scope/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.m.write(f'{MANAGER}/other.slice/memory.stat', f'anon {3000 * MB}\nshmem 0\n')
+        self.holds({'label': 'x', 'cgroup': manager + '/other.slice'})
+        code, d, held = self.held()
+        self.assertEqual(held, {}, 'it holds an agent scope: counted already')
+        self.assertTrue(any(n.startswith('hold x: ') and 'counted already' in n for n in d['notes']), d['notes'])
+
+    @contextlib.contextmanager
+    def closed(self, rel, mode=0o600):
+        """The cgroup folder rel (below the cgroup root) can't be entered: chmod for a non-root caller (below
+        user@<uid>.service the folders are its user's, who can chmod them); as root (chmod does not stop root) its
+        stat and scandir fail with EACCES for it and everything below it, as the kernel does for others."""
+        path = f'{self.m.root}/sys/fs/cgroup/{rel}'
+        if os.geteuid() != 0:
+            os.chmod(path, mode)
+            try:
+                yield
+            finally:
+                os.chmod(path, 0o755)
+            return
+        real_stat, real_scandir = os.stat, os.scandir
+
+        def denied(p, below_only):
+            p = os.fspath(p) if not isinstance(p, int) else ''
+            return p.startswith(path + '/') or (not below_only and p == path)
+
+        def fake_stat(p, *a, **k):
+            if denied(p, True):
+                raise PermissionError(13, 'Permission denied', p)
+            return real_stat(p, *a, **k)
+
+        def fake_scandir(p='.'):
+            if denied(p, False):
+                raise PermissionError(13, 'Permission denied', p)
+            return real_scandir(p)
+        with mock.patch.object(os, 'stat', fake_stat), mock.patch.object(os, 'scandir', fake_scandir):
+            yield
+
+    def test_a_user_manager_slice_whose_parent_cannot_be_entered_holds_its_whole_budget(self):
+        # code lens: a busy light slice whose parent its user chmods is there but unreadable, never "not there"
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.holds({'label': 'ci-light', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
+        with self.closed(f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'):
+            code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-light: ') and 'whole budget 6144 MB' in n for n in d['notes']),
+                        d['notes'])
+
+    def test_held_cgroups_holds_a_slice_behind_a_closed_folder(self):
+        # state lens: held_cgroups itself, a non-owner caller, the parent ci.slice 0600
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice/ci-light.slice'
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{2048 * MB}\n')
+        hold = dict(label='ci-light', cgroup=cgroup, inUseFromMb=64, budgetMb=2048, users=[])
+
+        def held():
+            with mock.patch.object(hf, 'ROOT', self.m.root):
+                out, notes = hf.held_cgroups(hf.rd.RealHost(self.m.root), [hold], 'someone', '/heavy.slice')
+            return [(r['name'], r['mb'], r['useMb']) for r in out], notes
+        self.assertEqual(held()[0], [('ci-light', 2048, 500)])
+        with self.closed(f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'):
+            out, notes = held()
+        self.assertEqual(out, [('ci-light', 2048, 0)], 'there but unreadable: its whole budget')
+        self.assertTrue(any(n.startswith('hold ci-light: ') and 'cannot be read' in n for n in notes), notes)
+        with self.closed(f'user.slice/user-{UID}.slice'):       # far up: still there, still unreadable
+            self.assertEqual(held()[0], [('ci-light', 2048, 0)])
+        shutil.rmtree(f'{self.m.root}/sys/fs/cgroup/{cgroup}')
+        self.assertEqual(held(), ([], []), 'not there (ENOENT): idle, no note')
+        shutil.rmtree(f'{self.m.root}/sys/fs/cgroup/{os.path.dirname(cgroup)}')
+        self.m.write(f'/sys/fs/cgroup/{os.path.dirname(cgroup)}', 'a file')     # ENOTDIR below it: not there
+        self.assertEqual(held(), ([], []))
+
+    def test_a_hold_outside_user_slice_behind_a_closed_folder_holds_its_whole_budget(self):
+        self.holds({'label': 'ci-slice', 'cgroup': 'ci.slice/ci-runners.slice'})
+        self.runners(2000)
+        self.assertEqual(self.held()[2], {'ci-slice': (4096, 2000)})
+        with self.closed('ci.slice'):
+            code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci-slice': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci-slice: ') and 'cannot be read' in n for n in d['notes']), d['notes'])
+
+    def test_a_user_manager_slice_with_a_sub_slice_it_cannot_list_holds_its_whole_budget(self):
+        # code lens: counted_already never skips a sub-slice it can't list (a T3 scope there would count twice)
+        cgroup = f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'
+        self.holds({'label': 'ci', 'cgroup': cgroup, 'inUseFromMb': 64})
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.stat', f'anon {500 * MB}\nshmem 0\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/memory.max', f'{1024 * MB}\n')
+        self.m.write(f'/sys/fs/cgroup/{cgroup}/sub.slice/memory.stat', f'anon {100 * MB}\nshmem 0\n')
+        self.assertEqual(self.held()[2], {'ci': (1024, 500)})
+        with self.closed(cgroup + '/sub.slice', 0):
+            code, d, held = self.held()
+        self.assertEqual((code, held), (0, {'ci': (6144, 0)}), d['notes'])
+        self.assertTrue(any(n.startswith('hold ci: ') and 'cannot be listed' in n and 'whole budget 6144 MB' in n
+                            for n in d['notes']), d['notes'])
+
+    def test_a_user_manager_cgroup_that_is_not_a_slice_of_it_is_refused(self):
+        for cgroup in ('user.slice/x', f'user.slice/user-{UID}.slice', f'user.slice/user-{UID}.slice/session-1.scope',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service',
+                       f'user.slice/user-{UID}.slice/user@{UID + 1}.service/ci-light.slice',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service/x.service',
+                       f'user.slice/user-{UID}.slice/user@{UID}.service/ci-light.slice/x.scope'):
+            with self.subTest(cgroup=cgroup):
+                self.holds({'label': 'x', 'cgroup': cgroup})
+                self.assertEqual(self.facts('--fresh'), (1, None))
+
     def test_at_most_8_holds(self):
         many = [{'label': f'r{i}', 'cgroup': f'r{i}.slice'} for i in range(9)]   # 9 distinct labels and cgroups
         self.holds(*many[:8])
@@ -2958,6 +3139,20 @@ class RedCheck(Case):
                           "   # no kind label: a writer\n", '                pass\n')
         self.assertGreater(self.failing(Ledger, 'test_agent_scopes_count_as_writers', mod), 0)
         self.assertEqual(self.failing(Ledger, 'test_agent_scopes_count_as_writers', hf), 0)
+
+    def test_without_the_closed_folder_checks_the_hold_tests_fail(self):
+        # #949: a closed folder above a hold, or one in it that cannot be listed, is there but unreadable
+        for line, instead, names in (
+                ("        return False if e.errno in (errno.ENOENT, errno.ENOTDIR) else e\n", "        return False\n",
+                 ('test_held_cgroups_holds_a_slice_behind_a_closed_folder',
+                  'test_a_user_manager_slice_whose_parent_cannot_be_entered_holds_its_whole_budget',
+                  'test_a_hold_outside_user_slice_behind_a_closed_folder_holds_its_whole_budget')),
+                ("    if errors:\n        return None, errors[0]\n", "",
+                 ('test_a_user_manager_slice_with_a_sub_slice_it_cannot_list_holds_its_whole_budget',))):
+            mod = self.broken(line, instead)
+            for name in names:
+                self.assertGreater(self.failing(Holds, name, mod), 0, name)
+                self.assertEqual(self.failing(Holds, name, hf), 0, name)
 
     def test_without_unknown_kinds_as_jobs_the_kinds_tests_fail(self):
         mod = self.broken("    return rule['unknownKinds']['job']\n\n\ndef folder_prefixes",
