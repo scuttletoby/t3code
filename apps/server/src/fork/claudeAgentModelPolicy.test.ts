@@ -81,20 +81,67 @@ const withSettings =
       Effect.provide(NodeServices.layer),
     );
 
-/** The matcher a query opens with, under these settings. */
+/** The PreToolUse matcher a query opens with, under these settings. */
 const matcherFor = (modelPolicy: Settings) =>
-  Effect.flatten(makeClaudeAgentModelPolicyHook).pipe(withSettings(modelPolicy));
+  Effect.flatten(makeClaudeAgentModelPolicyHook).pipe(
+    Effect.map((hooks) => hooks.PreToolUse),
+    withSettings(modelPolicy),
+  );
+
+/** The UserPromptExpansion matcher a query opens with, under these settings. */
+const expansionMatcherFor = (modelPolicy: Settings) =>
+  Effect.flatten(makeClaudeAgentModelPolicyHook).pipe(
+    Effect.map((hooks) => hooks.UserPromptExpansion),
+    withSettings(modelPolicy),
+  );
 
 /** The hook's answer for one call, under these settings. */
 const answer = (modelPolicy: Settings, toolInput: unknown, tool = "Agent", place = NOWHERE) =>
   Effect.gen(function* () {
-    const matcher = yield* Effect.flatten(makeClaudeAgentModelPolicyHook);
+    const matcher = (yield* Effect.flatten(makeClaudeAgentModelPolicyHook)).PreToolUse;
     return yield* Effect.promise(() =>
       matcher.hooks[0]!(callInput(toolInput, tool, place), "toolu_agent", {
         signal: new AbortController().signal,
       }),
     );
   }).pipe(withSettings(modelPolicy));
+
+/** A slash command Claude Code expands (`/name args`), as its UserPromptExpansion hook gets it. */
+const expansionInput = (
+  name: unknown,
+  place = NOWHERE,
+  type: "slash_command" | "mcp_prompt" = "slash_command",
+) =>
+  ({
+    hook_event_name: "UserPromptExpansion",
+    expansion_type: type,
+    command_name: name,
+    command_args: "go",
+    command_source: "projectSettings",
+    prompt: `/${String(name)} go`,
+    session_id: "s",
+    transcript_path: place.transcript,
+    cwd: place.cwd,
+  }) as unknown as HookInput;
+
+/** The UserPromptExpansion hook's answer for one command, under these settings. */
+const expansionAnswer = (
+  modelPolicy: Settings,
+  name: unknown,
+  place = NOWHERE,
+  type: "slash_command" | "mcp_prompt" = "slash_command",
+) =>
+  Effect.gen(function* () {
+    const matcher = yield* expansionMatcherFor(modelPolicy);
+    return yield* Effect.promise(() =>
+      matcher.hooks[0]!(expansionInput(name, place, type), undefined, {
+        signal: new AbortController().signal,
+      }),
+    );
+  });
+
+const blocked = (output: unknown) => (output as { decision?: string }).decision;
+const blockReason = (output: unknown) => (output as { reason?: string }).reason ?? "";
 
 const decision = (output: unknown) =>
   (output as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput
@@ -286,12 +333,17 @@ describe("the Agent tool under the model policy (#128)", () => {
     Effect.gen(function* () {
       for (const settings of [ENFORCE, ADVISE, "unreadable"] as const) {
         assert.strictEqual((yield* matcherFor(settings)).onFailure, "block", String(settings));
+        const expansion = yield* expansionMatcherFor(settings);
+        assert.strictEqual(expansion.onFailure, "block", String(settings));
       }
       // Off: left out, so a Claude Code too old to know the option still opens its queries.
       for (const settings of [OFF, "no-settings"] as const) {
         assert.isUndefined((yield* matcherFor(settings)).onFailure, String(settings));
+        assert.notProperty(yield* expansionMatcherFor(settings), "onFailure", String(settings));
       }
       assert.strictEqual((yield* matcherFor(ENFORCE)).matcher, "^(Agent|Task|Skill)$");
+      // Every command: a matcher there would be read against the command's name.
+      assert.notProperty(yield* expansionMatcherFor(ENFORCE), "matcher");
     }),
   );
 });
@@ -427,6 +479,87 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
       assert.include(context(advised) ?? "", "Model policy (advise): T3 does not find the skill");
       assert.deepStrictEqual(yield* skill(OFF, "fork-sonnet", session), {});
       assert.deepStrictEqual(yield* skill("no-settings", "simplify", session), {});
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // `/name` in a turn's text (a `$name` mention becomes one) runs the skill, forked on
+  // its frontmatter model, without a Skill tool call, so PreToolUse never sees it.
+  it.effect("a slash command that expands a skill is checked as a Skill call", () =>
+    Effect.gen(function* () {
+      const { session, subagent } = yield* fixture;
+      // Inside the rows, or inline and naming no model: it runs.
+      for (const name of ["fork-opus", "project-alias", "inline", "no-frontmatter"]) {
+        for (const place of [session, subagent]) {
+          assert.isUndefined(blocked(yield* expansionAnswer(ENFORCE, name, place)), name);
+        }
+      }
+      for (const [name, why] of [
+        ["fork-sonnet", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["fork-none", "the call names no model"],
+        ["inline-model", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["project-fork", "claude-haiku-5-5 (claudeAgent) is in no row"],
+      ] as const) {
+        // Runs again: the same answer.
+        for (const _ of [1, 2]) {
+          const output = yield* expansionAnswer(ENFORCE, name, session);
+          assert.strictEqual(blocked(output), "block", name);
+          assert.include(blockReason(output), `Model policy refused this pick: ${why}.`, name);
+          assert.include(blockReason(output), "the skill's frontmatter: model", name);
+        }
+      }
+      // Fails closed: a command T3 does not find (bundled, built in, a legacy command) or cannot
+      // read is refused under enforce, as a Skill call naming it is.
+      for (const [name, why] of [
+        ["simplify", "T3 does not find the skill simplify among Claude's skills"],
+        ["init", "T3 does not find the skill init among Claude's skills"],
+        ["", "the slash command names no skill"],
+        [undefined, "the slash command names no skill"],
+        ["late", "T3 cannot read the frontmatter of the skill late"],
+      ] as const) {
+        const output = yield* expansionAnswer(ENFORCE, name, session);
+        assert.strictEqual(blocked(output), "block", String(name));
+        assert.include(blockReason(output), `Model policy refused this call (fail closed): ${why}`);
+      }
+      // An inside pick runs with its row's useFor as context, like a Skill call.
+      const inside = yield* expansionAnswer(ENFORCE, "fork-opus", session);
+      const tool = yield* skill(ENFORCE, "fork-opus", session);
+      assert.isDefined(context(tool));
+      assert.strictEqual(context(inside), context(tool));
+      {
+        assert.strictEqual(
+          (inside as { hookSpecificOutput?: { hookEventName?: string } }).hookSpecificOutput
+            ?.hookEventName,
+          "UserPromptExpansion",
+        );
+      }
+      // Advise runs it with a note; off and a host without settings read nothing.
+      const advised = yield* expansionAnswer(ADVISE, "fork-sonnet", session);
+      assert.isUndefined(blocked(advised));
+      assert.include(context(advised) ?? "", "Model policy (advise)");
+      assert.deepStrictEqual(yield* expansionAnswer(OFF, "fork-sonnet", session), {});
+      assert.deepStrictEqual(yield* expansionAnswer("no-settings", "simplify", session), {});
+      // An MCP server's prompt runs inline on the session's model: not read.
+      assert.deepStrictEqual(
+        yield* expansionAnswer(ENFORCE, "fork-sonnet", session, "mcp_prompt"),
+        {},
+      );
+      // Another event's input reaching this hook passes; a check that throws refuses.
+      const matcher = yield* expansionMatcherFor(ENFORCE);
+      assert.deepStrictEqual(
+        yield* Effect.promise((signal) => matcher.hooks[0]!(callInput({}), undefined, { signal })),
+        {},
+      );
+      const throwing = {
+        hook_event_name: "UserPromptExpansion",
+        get expansion_type(): string {
+          throw new Error("malformed hook input");
+        },
+      } as unknown as HookInput;
+      const output = yield* Effect.promise((signal) =>
+        matcher.hooks[0]!(throwing, undefined, { signal }),
+      );
+      assert.strictEqual(blocked(output), "block");
+      assert.include(blockReason(output), "could not check this call");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

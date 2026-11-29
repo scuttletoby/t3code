@@ -319,66 +319,93 @@ describe("ClaudeAdapterV2 MCP profile", () => {
     }),
   );
 
-  it.effect("every query carries the model policy's check of Claude's Agent tool once (#128)", () =>
-    Effect.gen(function* () {
-      const modelPolicy = {
-        mode: "enforce",
-        allow: [{ driver: "claudeAgent", model: "claude-opus-5-5", efforts: ["high"] }],
-      } as never;
-      const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
-      // With no profile, and with a profile that adds its own PreToolUse hooks.
-      for (const settings of [
-        { modelPolicy },
-        { modelPolicy, mcpProfile: "t3-only" },
-        { modelPolicy, mcpProfile: "bare", mcpProfiles: { bare } },
-      ] as ReadonlyArray<McpSettings>) {
-        // Runs again: a second turn on the same thread.
-        const { opened, refusal } = yield* runTurns(
-          settings,
-          settings.mcpProfile === "t3-only" ? [] : "unexpected",
-          [settings],
-        );
-        assert.isUndefined(refusal);
-        assert.isAtLeast(opened.length, 1);
-        const reasons = (answers: ReadonlyArray<unknown>) =>
-          answers.map(
-            (answer) =>
-              (answer as { hookSpecificOutput?: { permissionDecisionReason?: string } })
-                .hookSpecificOutput?.permissionDecisionReason,
+  it.effect(
+    "every query carries the model policy's check of Claude's Agent tool and slash commands once (#128, #987)",
+    () =>
+      Effect.gen(function* () {
+        const modelPolicy = {
+          mode: "enforce",
+          allow: [{ driver: "claudeAgent", model: "claude-opus-5-5", efforts: ["high"] }],
+        } as never;
+        const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
+        // With no profile, and with a profile that adds its own PreToolUse hooks.
+        for (const settings of [
+          { modelPolicy },
+          { modelPolicy, mcpProfile: "t3-only" },
+          { modelPolicy, mcpProfile: "bare", mcpProfiles: { bare } },
+        ] as ReadonlyArray<McpSettings>) {
+          // Runs again: a second turn on the same thread.
+          const { opened, refusal } = yield* runTurns(
+            settings,
+            settings.mcpProfile === "t3-only" ? [] : "unexpected",
+            [settings],
           );
-        for (const options of opened) {
-          // Once per query, first, refusing when it cannot answer: never stacked.
-          const policyHooks = (options.hooks?.PreToolUse ?? []).filter(
-            (matcher) => matcher.matcher === "^(Agent|Task|Skill)$",
-          );
-          assert.lengthOf(policyHooks, 1, JSON.stringify(settings));
-          assert.strictEqual(options.hooks?.PreToolUse?.[0], policyHooks[0]);
-          assert.strictEqual(policyHooks[0]?.onFailure, "block");
-          const refused = yield* preToolUse(options, "Agent", undefined, {
-            model: "sonnet",
-            effort: "high",
-          });
-          assert.lengthOf(
-            reasons(refused).filter((text) =>
-              text?.startsWith(
-                "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+          assert.isUndefined(refusal);
+          assert.isAtLeast(opened.length, 1);
+          const reasons = (answers: ReadonlyArray<unknown>) =>
+            answers.map(
+              (answer) =>
+                (answer as { hookSpecificOutput?: { permissionDecisionReason?: string } })
+                  .hookSpecificOutput?.permissionDecisionReason,
+            );
+          for (const options of opened) {
+            // Once per query, first, refusing when it cannot answer: never stacked.
+            const policyHooks = (options.hooks?.PreToolUse ?? []).filter(
+              (matcher) => matcher.matcher === "^(Agent|Task|Skill)$",
+            );
+            assert.lengthOf(policyHooks, 1, JSON.stringify(settings));
+            assert.strictEqual(options.hooks?.PreToolUse?.[0], policyHooks[0]);
+            assert.strictEqual(policyHooks[0]?.onFailure, "block");
+            const refused = yield* preToolUse(options, "Agent", undefined, {
+              model: "sonnet",
+              effort: "high",
+            });
+            assert.lengthOf(
+              reasons(refused).filter((text) =>
+                text?.startsWith(
+                  "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+                ),
               ),
-            ),
-            1,
-            JSON.stringify(settings),
-          );
-          // Inside the rows: the policy's hook lets it run (builtinTools "none" refuses Agent anyway).
-          const inside = yield* preToolUse(options, "Agent", undefined, {
-            model: "opus",
-            effort: "high",
-          });
-          assert.isFalse(
-            reasons(inside).some((text) => text?.startsWith("Model policy")),
-            JSON.stringify(settings),
-          );
+              1,
+              JSON.stringify(settings),
+            );
+            // Inside the rows: the policy's hook lets it run (builtinTools "none" refuses Agent anyway).
+            const inside = yield* preToolUse(options, "Agent", undefined, {
+              model: "opus",
+              effort: "high",
+            });
+            assert.isFalse(
+              reasons(inside).some((text) => text?.startsWith("Model policy")),
+              JSON.stringify(settings),
+            );
+            // A slash command that expands a skill is checked too, once, first.
+            const expansions = options.hooks?.UserPromptExpansion ?? [];
+            assert.lengthOf(expansions, 1, JSON.stringify(settings));
+            assert.strictEqual(expansions[0]?.onFailure, "block");
+            const expanded = yield* Effect.promise(() =>
+              expansions[0]!.hooks[0]!(
+                {
+                  hook_event_name: "UserPromptExpansion",
+                  expansion_type: "slash_command",
+                  command_name: "simplify",
+                  command_args: "",
+                  prompt: "/simplify",
+                  session_id: NATIVE_THREAD,
+                  transcript_path: "/tmp/transcript.jsonl",
+                  cwd: "/workspace",
+                } as unknown as HookInput,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            );
+            assert.strictEqual((expanded as { decision?: string }).decision, "block");
+            assert.include(
+              (expanded as { reason?: string }).reason ?? "",
+              "Model policy refused this call (fail closed)",
+            );
+          }
         }
-      }
-    }),
+      }),
   );
 
   it.effect("t3-only opens Claude in strict MCP mode", () =>
