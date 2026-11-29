@@ -34,6 +34,13 @@ describe("hostTools patch", () => {
     expect(encodeServer(next).hostTools).toEqual(bad);
   });
 
+  it("keeps two computer keys that trim to one id as written, every computer off", () => {
+    const colliding = { computers: { "env-pc": "off", "env-pc ": "on" }, projects: ["project-a"] };
+    const next = save(decodeServer({ hostTools: colliding }), { activityProbe: true });
+    expect(next.hostTools).toMatchObject({ unreadable: colliding, computers: {}, projects: [] });
+    expect(encodeServer(next).hostTools).toEqual(colliding);
+  });
+
   it("replaces a kept unreadable value with a saved one", () => {
     const current = decodeServer({ hostTools: bad });
     const next = save(current, { hostTools: { computers: {}, projects: ["project-a"] } });

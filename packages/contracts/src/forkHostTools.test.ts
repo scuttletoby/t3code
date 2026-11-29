@@ -64,6 +64,37 @@ describe("hostTools settings", () => {
     }
   });
 
+  it("reads computer keys that are not trimmed, or that trim to one id, as unreadable", () => {
+    for (const hostTools of [
+      { computers: { "env-pc": "off", "env-pc ": "on" }, projects: ["p"] },
+      { computers: { "env-pc ": "off", "env-pc": "on" }, projects: ["p"] },
+      { computers: { " env-pc": "off" }, projects: ["p"] },
+    ]) {
+      const settings = decodeServer({ hostTools });
+      expect(settings.hostTools, JSON.stringify(hostTools)).toMatchObject({
+        computers: {},
+        projects: [],
+        unreadable: hostTools,
+      });
+      expect(settings.hostTools.problem).toMatch(/trimmed/);
+      expect(encodeServer(settings).hostTools).toEqual(hostTools);
+      expect(access(hostTools, "env-pc", "p")).toMatchObject({ ok: false, kind: "setting" });
+    }
+  });
+
+  it("reads an offUntil day the month does not have as unreadable, never rolled over", () => {
+    for (const offUntil of ["2027-02-31T00:00Z", "2026-02-29T08:00:00Z", "2026-04-31T08:00:00Z"]) {
+      const hostTools = { computers: { "env-pc": { offUntil } }, projects: ["p"] };
+      expect(decodeServer({ hostTools }).hostTools, offUntil).toMatchObject({
+        computers: {},
+        projects: [],
+        unreadable: hostTools,
+      });
+    }
+    const leap = { computers: { "env-pc": { offUntil: "2028-02-29T08:00:00Z" } }, projects: ["p"] };
+    expect(decodeServer({ hostTools: leap }).hostTools).toEqual(leap);
+  });
+
   it("is a person's setting only", () => {
     expect(FORK_PERSON_ONLY_KEYS).toContain("hostTools");
   });
@@ -95,6 +126,24 @@ describe("hostTools save", () => {
     ]) {
       expect(() => decodePatch({ hostTools }), JSON.stringify(hostTools)).toThrow();
     }
+  });
+
+  it("refuses computer keys that are not trimmed, or that trim to one id", () => {
+    for (const computers of [
+      { "env-pc": "off", "env-pc ": "on" },
+      { "env-pc ": "off", "env-pc": "on" },
+      { " env-pc": "off" },
+    ]) {
+      expect(
+        () => decodePatch({ hostTools: { computers, projects: [] } }),
+        JSON.stringify(computers),
+      ).toThrow(/trimmed/);
+    }
+  });
+
+  it("refuses an offUntil day the month does not have", () => {
+    const hostTools = { computers: { "env-pc": { offUntil: "2027-02-31T00:00Z" } }, projects: [] };
+    expect(() => decodePatch({ hostTools })).toThrow();
   });
 });
 
@@ -142,6 +191,20 @@ describe("hostToolsAccess", () => {
     const answer = access(bad, "env-laptop", "project-a");
     expect(answer).toMatchObject({ ok: false, kind: "setting" });
     expect(answer.ok === false && answer.reason).toMatch(/hostTools setting is not valid/);
+  });
+
+  it("refuses when now is not a finite time", () => {
+    const settings = decodeServer({
+      hostTools: { computers: { "env-pc": { offUntil: "2026-12-01T08:00:00Z" } }, projects: ["p"] },
+    }).hostTools;
+    for (const now of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      for (const environmentId of ["env-pc", "env-laptop"]) {
+        expect(hostToolsAccess(settings, { environmentId, projectId: "p", now })).toMatchObject({
+          ok: false,
+          kind: "time",
+        });
+      }
+    }
   });
 
   it("does not read an inherited key as a computer entry", () => {

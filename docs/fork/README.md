@@ -1831,11 +1831,13 @@ switch win over these. No host tool exists yet, so nothing reads the setting yet
   (new projects are off), and a call from no project is refused.
 
 Only the person can change it, and a save replaces the value whole: it must name both fields, and a
-bad time or id, a project listed twice or an unknown key is refused. A bad value in the file (a hand
-edit, an unknown key or a bad entry included) reads as every computer off and no project allowed,
+bad time or id, a day the month does not have (`2027-02-31`), a computer id with spaces at the ends
+(which would merge with another entry), a project listed twice or an unknown key is refused. A bad
+value in the file (a hand edit, an unknown key or a bad entry included) reads as every computer off
+and no project allowed,
 with a warning; the text is kept as written until the key is saved. `hostToolsAccess` in
-`packages/contracts/src/forkHostTools.ts` answers one call: a bad setting first, then the computer,
-then the project.
+`packages/contracts/src/forkHostTools.ts` answers one call: a `now` that is not a finite time first,
+then a bad setting, then the computer, then the project.
 
 ```json
 {
