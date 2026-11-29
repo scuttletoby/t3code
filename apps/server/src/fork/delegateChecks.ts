@@ -15,6 +15,8 @@ import {
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type ProjectId,
+  type ProviderInstanceId,
   type ProviderOptionSelection,
   type RuntimeMode,
   type ServerProvider,
@@ -320,6 +322,21 @@ const NO_HOLD: DelegateHold = { started: () => Effect.void, release: Effect.void
  * server runs them; they are optional so no test of the host has to provide them (server.ts
  * refuses to compile without them).
  */
+/**
+ * The account order that applies to a project's delegated tasks: the project's own when it has one
+ * (an empty one too: nothing moves there; null is unset), else the server's. Undefined only when neither names one
+ * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
+ * any account with room, as before there was an order. Read by the order and the pacing gate.
+ */
+export const orderThatApplies = (
+  settings: Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides">,
+  projectId: ProjectId,
+): ReadonlyArray<ProviderInstanceId> | undefined => {
+  const own = settings.projectSettingsOverrides[projectId]?.accountOrder;
+  if (own !== undefined && own !== null) return own;
+  return settings.accountOrder.length === 0 ? undefined : settings.accountOrder;
+};
+
 export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -512,9 +529,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     settings: ServerSettingsValue,
   ) {
     const unchanged: BeforeWorkspaceResult = { target: input.target };
-    const accountOrder =
-      settings.projectSettingsOverrides[input.parent.thread.projectId]?.accountOrder ??
-      settings.accountOrder;
+    const accountOrder = orderThatApplies(settings, input.parent.thread.projectId) ?? [];
     if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
       return unchanged;
     }
@@ -569,7 +584,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The usage pacing gate (`usagePacingGate` setting, off by default). A setting or a pace that
    * cannot be read lets the task through as asked. The pacer moves a task only to a target with
-   * the same runtime mode, so the mode the caller checked on the requested target still holds.
+   * the same runtime mode, so the mode the caller checked on the requested target still holds, and
+   * only within the account order that applies to the task, when one is set.
    */
   const gateTarget = Effect.fn("DelegateChecks.gateTarget")(function* (
     input: BeforeWorkspaceInput,
@@ -591,6 +607,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
       instanceId,
       pinned: input.requested?.providerInstanceId !== undefined,
       providers,
+      order: orderThatApplies(settings, input.parent.thread.projectId),
       descriptors:
         provider === undefined
           ? undefined
