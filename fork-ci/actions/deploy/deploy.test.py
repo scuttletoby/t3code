@@ -36,9 +36,14 @@ STEPS = {
 }
 
 # A service a step starts: it leaves the step's session and drops its DEPLOY_STEP_ID, so it is not the step's. It takes
-# a moment to get there (a real one loads before it detaches), and until then it is still the step's.
-SERVICE = ('( sleep 0.3; exec setsid env -u DEPLOY_STEP_ID sleep 30 ) </dev/null >/dev/null 2>&1 &'
-           ' echo $! > "$CTL/service.pid"')
+# a moment to get there (a real one loads before it detaches), and until then it is still the step's: a step that ended
+# before would leave it as its own process, which deploy stops. So the service writes $CTL/service.pid only once it has
+# detached (from its own shell, after setsid and env), and the step waits for that file before it goes on.
+SERVICE = ('rm -f "$CTL/service.pid";'
+           ' ( sleep 0.3; exec setsid env -u DEPLOY_STEP_ID sh -c'
+           ' \'echo $$ > "$CTL/service.pid.new" && mv "$CTL/service.pid.new" "$CTL/service.pid"; exec sleep 30\''
+           ' ) </dev/null >/dev/null 2>&1 &'
+           ' i=0; while [ ! -s "$CTL/service.pid" ]; do i=$((i + 1)); [ "$i" -lt 500 ] || exit 1; sleep 0.02; done')
 
 
 class Base(unittest.TestCase):
