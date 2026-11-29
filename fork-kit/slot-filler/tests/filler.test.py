@@ -1910,6 +1910,92 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d', 'old-1'])
 
+    def cancelled(self, iid):
+        with open(os.path.join(self.tmp, 'cancelled', iid + '.json')) as f:
+            return json.load(f)
+
+    def test_a_fix_red_deleted_or_cancelled_by_hand_stays_dropped_for_that_head(self):
+        self.cfg['machines']['local']['maxAgents'] = 0       # nothing starts: the items stay queued
+        self.w.prs[7] = red()
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'fix-red-7-a1b2c3d.json'))   # deleted by hand
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.queued_ids(), ['l7'])
+        self.assertEqual(self.cancelled_ids(), ['fix-red-7-a1b2c3d'])   # recorded as dropped by hand
+        self.assertNotIn('cancelled', self.cancelled('fix-red-7-a1b2c3d'))
+        self.assertEqual(sum('not queueing a fix-red writer for PR #7: fix-red-7-a1b2c3d was dropped by hand' in l
+                             for l in self.log_lines()), 1)
+        self.assertIn('fix-red: PR #7 red on a1b2c3d: fix-red-7-a1b2c3d was dropped by hand', self.status_text())
+        self.w.prs[7] = red(HEAD2)                           # a new head gets one again
+        self.run_filler()
+        self.assertEqual(self.queued_ids(), ['fix-red-7-bbbbbbb', 'l7'])
+        os.replace(os.path.join(self.q, 'fix-red-7-bbbbbbb.json'),     # moved to cancelled/ by hand
+                   os.path.join(self.tmp, 'cancelled', 'fix-red-7-bbbbbbb.json'))
+        self.run_filler()
+        self.assertEqual(self.queued_ids(), ['l7'])
+        self.assertNotIn('cancelled', self.cancelled('fix-red-7-bbbbbbb'))
+        self.w.prs[7] = red(HEAD3)
+        self.run_filler()
+        self.assertEqual(self.queued_ids(), ['fix-red-7-ccccccc', 'l7'])
+        self.assertNotIn('fix-red: PR #7', self.status_text())
+        self.w.prs[7] = green(HEAD3)                         # our own cancel is marked as ours ...
+        self.run_filler()
+        self.assertEqual(self.cancelled('fix-red-7-ccccccc')['cancelled']['by'], 'slot-filler')
+        self.w.prs[7] = red(HEAD3)                           # ... so a rerun that fails again queues it again
+        self.run_filler()
+        self.assertEqual(self.queued_ids(), ['fix-red-7-ccccccc', 'l7'])
+
+    def test_a_stop_during_our_cancel_and_old_unmarked_cancelled_files(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.w.prs[7] = red()
+        self.run_filler()
+        with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
+            it = json.load(f)
+        os.makedirs(os.path.join(self.tmp, 'cancelled'))
+        with open(os.path.join(self.tmp, 'cancelled', 'fix-red-7-a1b2c3d.json'), 'w') as f:
+            json.dump(dict(it, cancelled={'by': 'slot-filler', 'why': 'green'}), f)   # a stop: marked copy written,
+        self.w.prs[7] = green()                                                     # queue file not yet removed
+        self.run_filler()
+        self.assertEqual((self.queued_ids(), self.cancelled_ids()), (['l7'], ['fix-red-7-a1b2c3d']))
+        self.w.prs[7] = red()
+        self.run_filler()
+        self.assertEqual(self.queued_ids(), ['fix-red-7-a1b2c3d', 'l7'])   # ours: not a drop
+        self.w.prs[8] = red()                                 # a cancelled file from before the marker: a drop
+        self.item('l8', kind='lens', readyWhen={'type': 'pr-green', 'pr': 8})
+        with open(os.path.join(self.tmp, 'cancelled', 'fix-red-8-a1b2c3d.json'), 'w') as f:
+            json.dump({'id': 'fix-red-8-a1b2c3d', 'fixRed': {'pr': 8, 'head': HEAD}}, f)
+        self.run_filler()
+        self.assertNotIn('fix-red-8-a1b2c3d', self.queued_ids())
+
+    def test_a_hand_started_child_named_pr_n_or_pull_n_holds_it_back(self):
+        self.w.prs[7] = red()
+        for title in ('PR 7: fix CI', 'Look at example/app/pull/7'):
+            self.w.api.live.append({'taskId': 'task-by-hand', 'status': 'running', 'live': True, 'title': title})
+            self.run_filler()
+            self.assertEqual(self.started_ids(), [])
+            self.assertTrue(any(f'live child "{title}" works on it' in l for l in self.log_lines()))
+            self.settle_all()
+        self.w.api.live.append({'taskId': 'task-other', 'status': 'running', 'live': True, 'title': 'PR 70: x'})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+
+    def test_waiters_naming_only_unknown_machines_queue_nothing(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}],
+                                                            'machines': ['south']}))
+        self.w.prs[7] = red()
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual((self.queued_ids(), self.started_ids()), ([], []))
+        self.assertEqual(sum('not queueing a fix-red writer for PR #7' in l and 'south' in l
+                             for l in self.log_lines()), 1)
+
+    def test_the_ready_when_refusal_names_pr_red(self):
+        self.item('bad', readyWhen={'type': 'pr-red'})
+        self.run_filler()
+        self.assertTrue(any('refused bad.json' in l and '"pr-red"' in l for l in self.log_lines()))
+
 
 MUTATIONS = {
     'settled children free their slot': (
@@ -2086,7 +2172,7 @@ MUTATIONS = {
         "                return None if self.ci_failed(n) else", "                return None if True else",
         'FixRed.test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it'),
     'fix-red: green, moved or closed cancels ours': (
-        "            if why:\n                self.cancel_fix_red(path, iid, why)\n", "",
+        "            if why:\n                self.cancel_fix_red(path, it, iid, why)\n", "",
         'FixRed.test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it'),
     'fix-red: a start in flight is never cancelled': (
         "if not m or not isinstance(fx, dict) or iid in pinned:", "if not m or not isinstance(fx, dict):",
@@ -2103,6 +2189,29 @@ MUTATIONS = {
         "        return fr if isinstance(fr, dict) and fr.get('enabled', True) is not False else None\n",
         "        return fr if isinstance(fr, dict) else {'brief': '/nonexistent'}\n",
         'FixRed.test_old_missing_and_half_written_state'),
+    'fix-red: a drop by hand holds that head back': (
+        "            if dropped:\n", "            if False:\n",
+        'FixRed.test_a_fix_red_deleted_or_cancelled_by_hand_stays_dropped_for_that_head'),
+    'fix-red: a deleted queue item counts as a drop': (
+        "        known = self.note_deleted_fix_red(old_known, pinned)\n", "        known = {}\n",
+        'FixRed.test_a_fix_red_deleted_or_cancelled_by_hand_stays_dropped_for_that_head'),
+    'fix-red: our own cancels are marked': (
+        "dict(it, cancelled={'by': FIX_RED_BY, 'why': why, 'at': iso(self.w.now())})", "it",
+        'FixRed.test_a_fix_red_deleted_or_cancelled_by_hand_stays_dropped_for_that_head'),
+    'fix-red: a marked cancel is not a drop': (
+        "        return None if isinstance(mark, dict) and mark.get('by') == FIX_RED_BY else path\n",
+        "        return path\n",
+        'FixRed.test_a_stop_during_our_cancel_and_old_unmarked_cancelled_files'),
+    'fix-red: a child titled PR n or pull/n': (
+        "    return re.search(rf'(#|\\bpull/|\\bPR\\s+#?){n}(?![0-9])', str(title or '')) is not None\n",
+        "    return re.search(rf'#{n}(?![0-9])', str(title or '')) is not None\n",
+        'FixRed.test_a_hand_started_child_named_pr_n_or_pull_n_holds_it_back'),
+    'fix-red: never an item without machines': (
+        "            if machines == []:", "            if False:",
+        'FixRed.test_waiters_naming_only_unknown_machines_queue_nothing'),
+    'the readyWhen refusal names pr-red': (
+        '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',
+        'FixRed.test_the_ready_when_refusal_names_pr_red'),
 }
 
 
