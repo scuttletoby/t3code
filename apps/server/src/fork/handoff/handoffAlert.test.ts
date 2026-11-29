@@ -46,6 +46,7 @@ import type { AgentAwarenessThread } from "../../orchestration-v2/ProjectionStor
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as AgentAwarenessRelay from "../../relay/AgentAwarenessRelay.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as HandoffService from "./HandoffService.ts";
@@ -172,6 +173,8 @@ const world = Effect.fnUntraced(function* (usage: {
     Effect.flatMap((service) => service.start()),
     Effect.provide(
       Layer.mergeAll(
+        // No account order here: the handoff never reads the providers.
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({
           streamDomainEvents: Stream.fromQueue(events),
           dispatch,
