@@ -208,6 +208,25 @@ describe("lens_arm arms only a head the gate passes", () => {
     );
   });
 
+  it("with no why, an unread or findings refusal carries how the head was judged; with a why it does not (#888)", () => {
+    const posts = [
+      post("code", A, "state: fine\nblocker: none\nmajor: the write is lost on retry"),
+    ];
+    const plan = arm({ posts });
+    assert.deepStrictEqual(plan.kind === "refused" && plan.judged, {
+      round: 1,
+      cap: 4,
+      overCap: false,
+      unread: [],
+      findings: [["code", "major", "major: the write is lost on retry"]],
+      unjudged: [],
+    });
+    const older = arm({ posts: [post("code", B)] });
+    assert.deepStrictEqual(older.kind === "refused" && older.judged?.unread, ["code"]);
+    const vouched = arm({ posts, why: "it is fine" });
+    assert.isTrue(vouched.kind === "refused" && vouched.judged === undefined);
+  });
+
   it("a person's override for the head (a login in override_authors) clears the finding: armed", () => {
     const posts = [
       post("code", A, "state: fine\nblocker: none\nmajor: x"),
