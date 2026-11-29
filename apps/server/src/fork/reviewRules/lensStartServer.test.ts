@@ -605,21 +605,38 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
             stdout: JSON.stringify({ total_count: checkRuns.length, check_runs: checkRuns }),
           };
         }
-        const workflowRun = /^repos\/owner\/repo\/actions\/runs\/(\d+)(\/jobs\?.*)?$/u.exec(
-          args[1] ?? "",
-        );
-        if (args[0] === "api" && workflowRun !== null) {
-          const id = Number(workflowRun[1]);
-          const jobs = checkRuns
-            .filter((run) => String(run.details_url).includes(`/actions/runs/${id}/job/`))
-            .map((run) => ({ id: run.id }));
-          return {
-            stdout: JSON.stringify(
-              workflowRun[2] === undefined
-                ? { id, workflow_id: workflowOf.get(id) ?? id, status: "completed" }
-                : { total_count: jobs.length, jobs },
+        const workflowRunIds = () => [
+          ...new Set(
+            checkRuns.map((run) =>
+              Number(/\/actions\/runs\/(\d+)\//u.exec(String(run.details_url))?.[1]),
             ),
+          ),
+        ];
+        if (args[0] === "api" && args[1]?.startsWith("repos/owner/repo/actions/runs?head_sha=")) {
+          const ids = workflowRunIds();
+          return {
+            stdout: JSON.stringify({
+              total_count: ids.length,
+              workflow_runs: ids.map((id) => ({
+                id,
+                workflow_id: workflowOf.get(id) ?? id,
+                status: "completed",
+                run_attempt: 1,
+              })),
+            }),
           };
+        }
+        const latestJobs = /^repos\/owner\/repo\/actions\/runs\/(\d+)\/jobs\?/u.exec(args[1] ?? "");
+        if (args[0] === "api" && latestJobs !== null) {
+          const jobs = checkRuns
+            .filter((run) =>
+              String(run.details_url).includes(`/actions/runs/${latestJobs[1]}/job/`),
+            )
+            .map((run) => ({ id: run.id }));
+          return { stdout: JSON.stringify({ total_count: jobs.length, jobs }) };
+        }
+        if (args[0] === "api" && args[1] === "repos/owner/repo/pulls/7") {
+          return { stdout: JSON.stringify({ number: 7, head: { sha: HEAD } }) };
         }
         if (args.includes("POST") && args.some((arg) => arg.includes("/actions/jobs/"))) {
           reruns.push(args);
@@ -779,18 +796,23 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
                 `repos/owner/repo/commits/${HEAD}/check-runs?check_name=head_check&filter=all&per_page=100`,
             ),
           );
-          // And each workflow run's workflow and latest jobs.
-          for (const id of [1, 2, 3, 4]) {
-            assert.isTrue(
-              gh.asked.some((args) => args[1] === `repos/owner/repo/actions/runs/${id}`),
-            );
-            assert.isTrue(
-              gh.asked.some(
-                (args) =>
-                  args[1] === `repos/owner/repo/actions/runs/${id}/jobs?filter=latest&per_page=100`,
-              ),
-            );
-          }
+          // One list of the head's workflow runs, read again right before each of the two POSTs, and the latest
+          // jobs of only each workflow's newest red run: none of the superseded or green ones.
+          const listRead = `repos/owner/repo/actions/runs?head_sha=${HEAD}&per_page=100`;
+          assert.strictEqual(gh.asked.filter((args) => args[1] === listRead).length, 3);
+          assert.deepStrictEqual(
+            gh.asked.filter((args) => args[1]?.includes("/jobs?")).map((args) => args[1]),
+            [1, 2].map(
+              (id) => `repos/owner/repo/actions/runs/${id}/jobs?filter=latest&per_page=100`,
+            ),
+          );
+          assert.isFalse(
+            gh.asked.some((args) =>
+              /^repos\/owner\/repo\/actions\/runs\/\d+$/u.test(args[1] ?? ""),
+            ),
+          );
+          // The head is read again with one REST call before the POSTs.
+          assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
           // The old red run of the third workflow is not re-run: its newer run passed.
           assert.deepStrictEqual(gh.reruns, [
             ["api", "--method", "POST", "repos/owner/repo/actions/jobs/501/rerun"],
