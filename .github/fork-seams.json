@@ -1001,6 +1001,7 @@
     "apps/server/src/cloud/autoUpdate*",
     "apps/server/src/cloud/holdWorkConnect*",
     "apps/server/src/holdWork.boot.test.ts",
+    "apps/server/src/hostTools/",
     "apps/server/src/mcp/OrchestratorMcpService.slotGate.test.ts",
     "apps/server/src/mcp/OrchestratorMcpService.usageGate.test.ts",
     "apps/server/src/mcp/toolkits/waits/",
