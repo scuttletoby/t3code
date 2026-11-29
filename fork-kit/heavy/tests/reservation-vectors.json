@@ -28,9 +28,7 @@
             "fileTimeFuture": false
           }
         ],
-        "gardener": [
-          "reservations.active"
-        ]
+        "gardener": ["reservations.active"]
       }
     },
     {
@@ -54,9 +52,7 @@
             "endsFrom": "default"
           }
         ],
-        "gardener": [
-          "reservations.expired"
-        ]
+        "gardener": ["reservations.expired"]
       }
     },
     {
@@ -80,9 +76,7 @@
             "endsFrom": "default"
           }
         ],
-        "gardener": [
-          "reservations.ending"
-        ]
+        "gardener": ["reservations.ending"]
       }
     },
     {
@@ -106,9 +100,7 @@
             "endsFrom": "until"
           }
         ],
-        "gardener": [
-          "reservations.active"
-        ]
+        "gardener": ["reservations.active"]
       }
     },
     {
@@ -132,9 +124,7 @@
             "endsFrom": "until"
           }
         ],
-        "gardener": [
-          "reservations.ending"
-        ]
+        "gardener": ["reservations.ending"]
       }
     },
     {
@@ -158,9 +148,7 @@
             "endsFrom": "until"
           }
         ],
-        "gardener": [
-          "reservations.expired"
-        ]
+        "gardener": ["reservations.expired"]
       }
     },
     {
@@ -191,10 +179,7 @@
             "endsFrom": "until"
           }
         ],
-        "gardener": [
-          "reservations.active",
-          "reservations.expired"
-        ]
+        "gardener": ["reservations.active", "reservations.expired"]
       }
     },
     {
@@ -209,10 +194,7 @@
       "expect": {
         "holdsMb": 3072,
         "expired": 0,
-        "notes": [
-          "until= not read",
-          "until= not read"
-        ],
+        "notes": ["until= not read", "until= not read"],
         "entries": [
           {
             "file": "r.conf",
@@ -229,10 +211,7 @@
             "endsFrom": "default"
           }
         ],
-        "gardener": [
-          "reservations.active",
-          "reservations.active"
-        ]
+        "gardener": ["reservations.active", "reservations.active"]
       }
     },
     {
@@ -256,9 +235,7 @@
             "endsFrom": "ttl"
           }
         ],
-        "gardener": [
-          "reservations.ending"
-        ]
+        "gardener": ["reservations.ending"]
       }
     },
     {
@@ -289,10 +266,7 @@
             "endsFrom": "until"
           }
         ],
-        "gardener": [
-          "reservations.active",
-          "reservations.active"
-        ]
+        "gardener": ["reservations.active", "reservations.active"]
       }
     },
     {
@@ -388,9 +362,7 @@
             "state": "unreadable"
           }
         ],
-        "gardener": [
-          "reservations.unreadable"
-        ]
+        "gardener": ["reservations.unreadable"]
       }
     },
     {
@@ -413,10 +385,7 @@
             "folderMissing": true
           }
         ],
-        "gardener": [
-          "reservations.active",
-          "reservations.folder-missing"
-        ]
+        "gardener": ["reservations.active", "reservations.folder-missing"]
       }
     },
     {
@@ -441,10 +410,7 @@
             "fileTimeFuture": true
           }
         ],
-        "gardener": [
-          "reservations.active",
-          "reservations.file-time-future"
-        ]
+        "gardener": ["reservations.active", "reservations.file-time-future"]
       }
     },
     {
@@ -468,9 +434,7 @@
             "fileTimeFuture": false
           }
         ],
-        "gardener": [
-          "reservations.active"
-        ]
+        "gardener": ["reservations.active"]
       }
     },
     {
@@ -522,10 +486,7 @@
             "until": "2026-12-31"
           }
         ],
-        "gardener": [
-          "reservations.active",
-          "reservations.expired"
-        ]
+        "gardener": ["reservations.active", "reservations.expired"]
       }
     }
   ]
