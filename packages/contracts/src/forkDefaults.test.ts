@@ -97,6 +97,7 @@ describe("settings saved by an older build", () => {
         "server.assistant",
         "server.stopFinishedChildren",
         "server.lanes",
+        "server.hostTools",
         "projectOverride.waitChecks",
         "projectOverride.mcpProfile",
         "projectOverride.mcpSubagentProfile",
