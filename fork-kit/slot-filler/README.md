@@ -79,6 +79,61 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 it") and queues one `lens` item pinned to that head, with role `review`. A new head is a new round; at most
 `maxRounds` rounds per lens. Delete the watch file when the PR is done.
 
+## Autostep (each pull request's next step)
+
+With `"autostep": {"enabled": true, ...}` the filler starts each open pull request's next step itself, from its
+state on GitHub (fork issue #862). Every `everyMinutes` (5) it asks T3 `POST /api/fork/pr-steps` (the same session
+token; it needs `orchestration:read`) for `repository` (default `repo`). T3 reads GitHub once for that (one list
+request, then one detail request for the green heads; an answer is kept two minutes) and judges each pull request
+with the merge gate's own rules (docs/fork/README.md, "Pull request steps route"). The filler acts on each step
+once per pull request and head:
+
+| Step            | When                                                                                     | What the filler queues                                                                                                                                                      |
+| --------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lens`          | green, and this round's lenses have not reported on this head                            | one `lens` item per lens and reviewer: `reviewers.<weight>` (normal and light: Opus medium; critical, i.e. data loss, deploy, security, approvals: Opus high and Neon high) |
+| `fix`           | red after the re-run grace                                                               | one writer with the failed runs and the error lines of up to 3 job logs                                                                                                     |
+| `fixRound`      | a lens reported a blocker or major on this head                                          | one writer with the findings; round 2 says it is the last                                                                                                                   |
+| `label`         | the lenses are clean (minors only) on a green, mergeable head, or round 2's fix is green | no item: it adds the ready label (`fork:merge-ready`)                                                                                                                       |
+| `rebase`        | conflicting, or labelled `fork:merge-blocked`                                            | one writer to merge the base in (never force)                                                                                                                               |
+| `skip` / `wait` | closed, draft, `do-not-touch`, labelled ready, CI running, ...                           | nothing (logged once)                                                                                                                                                       |
+
+Item ids are `auto-<pr>-<head7>-<step>[-r<round>][-<lens>-<reviewer>]`, with `"autostep": {"pr", "head", "key"}`.
+Each brief (`<queueDir>/briefs/<id>.md`) inlines the rules file (`writerRules` for writers, `lensRules` for
+lenses), so a child on another machine gets the whole text. The items have no `readyWhen`: the step was judged
+from the head that minute.
+
+- **Work by hand still goes first:** a pull request with other work in flight (a queue item, a start without a
+  clear answer, or a live child naming it: `readyWhen.pr`, or the first `#<n>` of its title) waits; so does a
+  later step of the same head while an earlier one runs (the label waits for the second reviewer).
+- **Cancelled:** a queued (not yet starting) autostep item moves to `cancelledDir` (default `cancelled/` next to
+  the queue) when its pull request's head moved, or it was closed, made a draft or labelled `do-not-touch`. Its
+  step is then forgotten, so it is queued again if it is wanted later. A sweep cut short (`cut`: more than four
+  pages of open pull requests) cancels nothing for the pull requests it did not reach.
+
+```json
+"autostep": {
+  "enabled": true,
+  "everyMinutes": 5,
+  "repository": "owner/repo",
+  "configPath": ".github/fork-pr-queue.json",
+  "writerRules": "/abs/path/writer-rules.md",
+  "lensRules": "/abs/path/lens-rules.md",
+  "reviewers": {
+    "critical": [
+      { "tag": "opus", "model": "claude-opus-5-5", "effort": "high" },
+      { "tag": "neon", "account": "antigravity", "model": "gemini-4-neon", "effort": "high", "machines": ["main"] }
+    ]
+  },
+  "writer": { "model": "claude-opus-5-5", "effort": "high" },
+  "priority": { "fix": 2, "fixRound": 2, "rebase": 2, "lens": 1 },
+  "labels": { "ready": "fork:merge-ready", "blocked": "fork:merge-blocked", "skip": ["do-not-touch"] }
+}
+```
+
+`configPath`, `rerunGraceMinutes` and `labels` go to T3 as they are (T3 has the defaults shown). A reviewer or
+`writer` may name `account`, `model`, `effort` and `machines` like a queue item; `reviewers.<weight>` replaces
+that weight's list. The done steps are in `stateDir/autostep.json`.
+
 ## Backlog
 
 `<backlogDir>/<id>.json` (default: `backlog/` next to the queue folder): standing items in the queue's format, plus
@@ -238,6 +293,15 @@ checkout:
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
+  (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
+  all its items were queued or its label added. The item ids come from the pull request, head and step, so a step
+  whose items are already in the queue, `started/` or `inflight/` is never queued again: a run that stopped
+  half-way queues only the missing items (each brief and item is written atomically), and a missing, empty or
+  broken state file (logged once) starts again empty without starting anything twice. `lastSweepAt` is written
+  before T3 is asked, so a failing route is asked once per `everyMinutes`, logged once, and the filling goes on.
+  A state file of a newer version is not swept and not written. Done steps older than 30 days are dropped. A
+  label that GitHub refused is tried again next sweep (adding a label twice changes nothing).
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
 - **Parent thread gone:** the run stops, logs it and starts nothing.
