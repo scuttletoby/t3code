@@ -24,6 +24,7 @@ Every kit follows the same pattern:
 | [golive](golive/README.md)                   | Move a T3 boot service to a new build with a cold copy first, and back; installs from `ci-release` (Linux)                                                                                                                 |
 | [heavy](heavy/README.md)                     | `heavy <command>`: run builds and tests in a capped slice, stop what they leave behind (Linux, systemd)                                                                                                                    |
 | [homelab](homelab/README.md)                 | `homelab check` of the private machine file's machines, and test-machine leases any project can take; from a checkout for now (Linux, macOS)                                                                               |
+| [labels](labels/README.md)                   | One general issue label set and a project's labels on top, from its `.t3code/issues.json`: `sync` (create and fix, never delete) and `relabel` (a reviewed list); no installer, used from a checkout                       |
 | [model-guard](model-guard/README.md)         | A Claude Code hook that keeps agents' model picks (T3 tools and `Agent`) inside a policy file (Linux)                                                                                                                      |
 | [pc-agents](pc-agents/README.md)             | Run T3's agents on a Windows PC in a walled WSL2 distro, checked before every start (WSL2)                                                                                                                                 |
 | [placement-facts](placement-facts/README.md) | Example `factsCommand` programs for placement (Linux, macOS, Windows): busy file, busy programs, battery, `gpu`, `ci-runner`; no installer, copied by hand                                                                 |
@@ -36,6 +37,6 @@ Every kit follows the same pattern:
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
 bootstrap of the agent-guards, claude-login, cleaner, gardener, golive, schedule-kick and update-policy kits.
 
-[review](review/README.md) and [placement-facts](placement-facts/README.md) have no installer: review is a skill,
+[review](review/README.md), [labels](labels/README.md) and [placement-facts](placement-facts/README.md) have no installer: review is a skill,
 docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports;
 placement-facts holds example scripts a person copies and edits.
