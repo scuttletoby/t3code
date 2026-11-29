@@ -9,28 +9,43 @@ import type { RawPost } from "../reviewRules/lensStartRun.ts";
 import type { FailedRun, StepPull } from "./prSteps.ts";
 
 const SEARCH_PAGE = 50;
-const LABELS_MAX = 20;
+/** One page each: a pull request with more is not read whole, and is a skip (never judged on part). */
+const LABELS_MAX = 100;
 const CHECKS_MAX = 100;
-/** Comments and reviews read per pull request: lens reports are the newest, so the last ones. */
-export const POSTS_MAX = 40;
+/** Label events read per pull request (the newest): when the ready and blocked labels were added. */
+const LABEL_EVENTS_MAX = 50;
+/** Comments and reviews read per pull request (one page; more: not read whole, a skip). */
+const POSTS_MAX = 100;
+/** Inline review threads, and comments per thread (one page each; more: a skip). */
+const THREADS_MAX = 50;
+const THREAD_COMMENTS_MAX = 50;
 /** One page of files: a pull request with more is a skip (a person picks the lenses). */
-export const FILES_MAX = 100;
+const FILES_MAX = 100;
 
 const POST_FIELDS =
   "body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
 
 const LIST_FIELDS = `${PULL_FIELDS}
-  isDraft
-  labels(first: ${LABELS_MAX}) { nodes { name } }
-  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: ${CHECKS_MAX}) { nodes {
-    __typename
-    ... on CheckRun { name status conclusion completedAt detailsUrl }
-  } } } } } }`;
+  isDraft isCrossRepository baseRefName
+  labels(first: ${LABELS_MAX}) { totalCount nodes { name } }
+  timelineItems(last: ${LABEL_EVENTS_MAX}, itemTypes: [LABELED_EVENT]) { nodes {
+    ... on LabeledEvent { createdAt label { name } }
+  } }
+  commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: ${CHECKS_MAX}) {
+    pageInfo { hasNextPage }
+    nodes {
+      __typename
+      ... on CheckRun { name status conclusion completedAt detailsUrl }
+    }
+  } } } } }`;
 
 const DETAIL_FIELDS = `
   id headRefOid
-  comments(last: ${POSTS_MAX}) { nodes { createdAt ${POST_FIELDS} } }
-  reviews(last: ${POSTS_MAX}) { nodes { state submittedAt ${POST_FIELDS} } }
+  comments(last: ${POSTS_MAX}) { pageInfo { hasPreviousPage } nodes { createdAt ${POST_FIELDS} } }
+  reviews(last: ${POSTS_MAX}) { pageInfo { hasPreviousPage } nodes { state submittedAt ${POST_FIELDS} } }
+  reviewThreads(first: ${THREADS_MAX}) { pageInfo { hasNextPage } nodes {
+    comments(first: ${THREAD_COMMENTS_MAX}) { pageInfo { hasNextPage } nodes { createdAt ${POST_FIELDS} } }
+  } }
   files(first: ${FILES_MAX}) { totalCount nodes { path changeType } }`;
 
 const REPOSITORY = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
@@ -96,11 +111,65 @@ function failedRunsOf(raw: Record<string, unknown>): ReadonlyArray<FailedRun> {
   return [...byName.values()];
 }
 
-export type Listed = Omit<StepPull, "posts" | "changes">;
+export type Listed = Omit<StepPull, "posts" | "changes" | "changeOf"> & {
+  /** The base branch (the own-change compare reads against it); null: not read. */
+  readonly base: string | null;
+};
+
+const timeOf = (value: unknown): number | null => {
+  if (typeof value !== "string") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+/** Why a list node is not read whole (a page of labels or checks with more after it), or null. */
+function cutOf(node: Record<string, unknown>): string | null {
+  const labels = node.labels;
+  if (
+    !isRecord(labels) ||
+    typeof labels.totalCount !== "number" ||
+    labels.totalCount > nodesOf(labels).length
+  ) {
+    return `its labels were not all read (more than ${LABELS_MAX}, or none said)`;
+  }
+  const commit = nodesOf(node.commits)[0];
+  const rollup =
+    isRecord(commit) && isRecord(commit.commit) ? commit.commit.statusCheckRollup : null;
+  // No rollup: no check has reported yet (the required ones are then pending).
+  if (rollup === null || rollup === undefined) return null;
+  const contexts = isRecord(rollup) ? rollup.contexts : null;
+  const info = isRecord(contexts) ? contexts.pageInfo : null;
+  if (!isRecord(info) || info.hasNextPage !== false) {
+    return `its checks were not all read (more than ${CHECKS_MAX}, or no page said)`;
+  }
+  return null;
+}
+
+/** When each label was last added, from the newest label events. */
+function labelledAtOf(node: Record<string, unknown>): ReadonlyMap<string, number> {
+  const out = new Map<string, number>();
+  for (const event of nodesOf(node.timelineItems)) {
+    if (!isRecord(event) || !isRecord(event.label) || typeof event.label.name !== "string") {
+      continue;
+    }
+    const at = timeOf(event.createdAt);
+    if (at !== null && at > (out.get(event.label.name) ?? -Infinity)) {
+      out.set(event.label.name, at);
+    }
+  }
+  return out;
+}
+
+const committedAtOf = (node: Record<string, unknown>): number | null => {
+  const commit = nodesOf(node.commits)[0];
+  return isRecord(commit) && isRecord(commit.commit) ? timeOf(commit.commit.committedDate) : null;
+};
 
 export interface ListAnswer {
   readonly pulls: ReadonlyArray<Listed>;
   readonly more: SearchCursor | null;
+  /** Nodes GitHub gave that are no pull request read whole: the list is then not whole either. */
+  readonly dropped: number;
   /** The queue config's text; null when not asked or not there. */
   readonly config: string | null;
 }
@@ -124,15 +193,24 @@ export function parseListAnswer(
   const result = answer.data.s0;
   if (!isRecord(result) || !Array.isArray(result.nodes)) return { error: "GitHub gave no list" };
   const pulls: Listed[] = [];
+  let dropped = 0;
   for (const node of result.nodes) {
     const pull = pullOf(node);
-    if (pull === null || !isRecord(node)) continue;
+    if (pull === null || !isRecord(node)) {
+      dropped += 1;
+      continue;
+    }
     pulls.push({
       pull,
-      draft: node.isDraft === true,
+      draft: node.isDraft !== false,
       labels: nodesOf(node.labels).flatMap((label) =>
         isRecord(label) && typeof label.name === "string" ? [label.name] : [],
       ),
+      crossRepository: typeof node.isCrossRepository === "boolean" ? node.isCrossRepository : null,
+      cut: cutOf(node),
+      headCommittedAt: committedAtOf(node),
+      labelledAt: labelledAtOf(node),
+      base: typeof node.baseRefName === "string" ? node.baseRefName : null,
       failedRuns: failedRunsOf(node),
     });
   }
@@ -140,9 +218,10 @@ export function parseListAnswer(
   const object = isRecord(answer.data.config) ? answer.data.config.object : null;
   return {
     pulls,
+    dropped,
     more:
       info.hasNextPage === true && typeof info.endCursor === "string"
-        ? { query: search.query, after: info.endCursor }
+        ? { ...search, after: info.endCursor }
         : null,
     config: isRecord(object) && typeof object.text === "string" ? object.text : null,
   };
@@ -150,7 +229,8 @@ export function parseListAnswer(
 
 export interface Detail {
   readonly head: string;
-  readonly posts: ReadonlyArray<RawPost>;
+  /** Text: why they were not all read (a page with more). */
+  readonly posts: ReadonlyArray<RawPost> | string;
   /** Why they cannot be planned, as text. */
   readonly changes: ReadonlyArray<ReadonlyArray<string>> | string;
 }
@@ -197,6 +277,28 @@ function changesOf(files: unknown): ReadonlyArray<ReadonlyArray<string>> | strin
   return changes;
 }
 
+const morePages = (connection: unknown, key: "hasNextPage" | "hasPreviousPage") => {
+  const info = isRecord(connection) ? connection.pageInfo : null;
+  return !isRecord(info) || info[key] !== false;
+};
+
+/** Why a pull request's posts were not all read (a page with more, or no page said), or null. */
+function postsCut(node: Record<string, unknown>, threads: ReadonlyArray<unknown>): string | null {
+  if (morePages(node.comments, "hasPreviousPage")) {
+    return `more than ${POSTS_MAX} comments, or no page said`;
+  }
+  if (morePages(node.reviews, "hasPreviousPage")) {
+    return `more than ${POSTS_MAX} reviews, or no page said`;
+  }
+  if (morePages(node.reviewThreads, "hasNextPage")) {
+    return `more than ${THREADS_MAX} inline review threads, or no page said`;
+  }
+  if (threads.some((thread) => !isRecord(thread) || morePages(thread.comments, "hasNextPage"))) {
+    return `an inline review thread with more than ${THREAD_COMMENTS_MAX} comments, or no page said`;
+  }
+  return null;
+}
+
 /** The details by pull request id. Any GraphQL error refuses them whole. */
 export function parseDetailAnswer(
   answer: unknown,
@@ -216,9 +318,17 @@ export function parseDetailAnswer(
     const reviews = nodesOf(node.reviews).flatMap((review) =>
       isRecord(review) && review.state !== "PENDING" ? [postOf(review, review.submittedAt)] : [],
     );
+    const threads = nodesOf(node.reviewThreads);
+    const inline = threads.flatMap((thread) =>
+      isRecord(thread)
+        ? nodesOf(thread.comments).flatMap((comment) =>
+            isRecord(comment) ? [postOf(comment, comment.createdAt)] : [],
+          )
+        : [],
+    );
     details.set(node.id, {
       head: node.headRefOid,
-      posts: [...comments, ...reviews],
+      posts: postsCut(node, threads) ?? [...comments, ...reviews, ...inline],
       changes: changesOf(node.files),
     });
   }

@@ -6,17 +6,27 @@
  */
 import { AuthOrchestrationReadScope } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ProcessRunner from "../../processRunner.ts";
-import { DEFAULT_LABELS, type StepLabels } from "./prSteps.ts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- the own-change key must be a deterministic digest.
+import * as NodeCrypto from "node:crypto";
+
+import {
+  DEFAULT_LABELS,
+  DEFAULT_REVIEWERS,
+  type StepLabels,
+  type StepReviewers,
+} from "./prSteps.ts";
 import {
   StepsError,
   sweepSteps,
@@ -25,17 +35,24 @@ import {
   type StepsWorld,
 } from "./prStepsSweep.ts";
 
-export const PR_STEPS_PATH = "/api/fork/pr-steps";
+const PR_STEPS_PATH = "/api/fork/pr-steps";
 /** How long one sweep's answer is given again for the same request. */
-export const CACHE_MS = 120_000;
+const CACHE_MS = 120_000;
 /** The armed sweep's default: a red head waits this long for its one automatic re-run. */
-export const DEFAULT_RERUN_GRACE_MINUTES = 12;
-export const DEFAULT_CONFIG_PATH = ".github/fork-pr-queue.json";
+const DEFAULT_RERUN_GRACE_MINUTES = 12;
 
 const GH_TIMEOUT = Duration.seconds(60);
 const LABEL = /^[^\n\r]{1,50}$/u;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const CONFIG_PATH = /^(?!\/)(?!.*\.\.)[A-Za-z0-9_.\-/]{1,200}$/u;
+const TAG = /^[A-Za-z0-9][A-Za-z0-9-]{0,30}$/u;
+/** Answers kept at most (one per request); the oldest go first. */
+const CACHE_MAX = 32;
+/** Own-change keys kept (by repository, base and commit), and how long: main can be rewritten. */
+const CHANGE_CACHE_MAX = 2_000;
+const CHANGE_CACHE_MS = 60 * 60_000;
+/** GitHub's compare lists at most this many files: at this many the change is not known whole. */
+const COMPARE_FILES_MAX = 300;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -43,14 +60,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 /** The request, or what is wrong with it. */
 export function readStepsRequest(raw: unknown): StepsRequest | string {
   if (!isRecord(raw)) return "body must be a JSON object";
-  const { repository, configPath, rerunGraceMinutes, labels } = raw;
+  const { repository, configPath, rerunGraceMinutes, labels, reviewers } = raw;
   if (typeof repository !== "string" || !REPOSITORY.test(repository)) {
     return "repository must be owner/name";
   }
-  if (
-    configPath !== undefined &&
-    (typeof configPath !== "string" || !CONFIG_PATH.test(configPath))
-  ) {
+  // No default: the caller names its repository's queue config (the app names no fork file).
+  if (typeof configPath !== "string" || !CONFIG_PATH.test(configPath)) {
     return "configPath must be a repo-relative path";
   }
   if (
@@ -78,14 +93,41 @@ export function readStepsRequest(raw: unknown): StepsRequest | string {
     named = {
       ready: labels.ready as string,
       blocked: labels.blocked as string,
-      skip: labels.skip as string[],
+      // The default hands-off labels always hold: a request adds to them, never drops one.
+      skip: [...new Set([...DEFAULT_LABELS.skip, ...(labels.skip as string[])])],
+    };
+  }
+  let asked: StepReviewers = DEFAULT_REVIEWERS;
+  if (reviewers !== undefined) {
+    const tags = (value: unknown, least: number) =>
+      Array.isArray(value) &&
+      value.length <= 10 &&
+      value.every((tag) => typeof tag === "string" && TAG.test(tag)) &&
+      new Set(value.map((tag) => (tag as string).toLowerCase())).size === value.length &&
+      value.length >= least;
+    if (
+      !isRecord(reviewers) ||
+      !tags(reviewers.critical, 2) ||
+      !tags(reviewers.normal, 1) ||
+      !tags(reviewers.light, 1)
+    ) {
+      return (
+        "reviewers must be { critical: [2 or more tags], normal: [tags], light: [tags] } " +
+        "(a tag: letters, digits and -)"
+      );
+    }
+    asked = {
+      critical: reviewers.critical as string[],
+      normal: reviewers.normal as string[],
+      light: reviewers.light as string[],
     };
   }
   return {
     repository,
-    configPath: (configPath as string | undefined) ?? DEFAULT_CONFIG_PATH,
+    configPath,
     labels: named,
     rerunGraceMinutes: (rerunGraceMinutes as number | undefined) ?? DEFAULT_RERUN_GRACE_MINUTES,
+    reviewers: asked,
   };
 }
 
@@ -97,11 +139,8 @@ const json = (status: number, body: unknown) =>
 type Auth = Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
 
 /** The route over a world (tests give a fake GraphQL call). */
-export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
-  auth: Auth,
-  world: StepsWorld,
-) {
-  const one = yield* Effect.makeSemaphore(1);
+const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (auth: Auth, world: StepsWorld) {
+  const one = yield* Semaphore.make(1);
   const cache = new Map<string, { readonly at: number; readonly answer: StepsAnswer }>();
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -123,7 +162,19 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
     if (typeof input === "string") {
       return json(400, { state: "refused", code: "bad_request", message: input });
     }
-    const key = JSON.stringify(input);
+    // The request is plain JSON data (readStepsRequest built it): one key per request.
+    const key = [
+      input.repository,
+      input.configPath,
+      input.rerunGraceMinutes,
+      input.labels.ready,
+      input.labels.blocked,
+      ...input.labels.skip,
+      "|",
+      input.reviewers.critical.join(","),
+      input.reviewers.normal.join(","),
+      input.reviewers.light.join(","),
+    ].join("\u0000");
     const answer = yield* one
       .withPermits(1)(
         Effect.gen(function* () {
@@ -134,6 +185,7 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
           for (const [old, entry] of cache) if (now - entry.at >= CACHE_MS) cache.delete(old);
           const swept = yield* sweepSteps(world, input, now);
           cache.set(key, { at: now, answer: swept });
+          while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
           return { at: now, ...swept };
         }),
       )
@@ -142,14 +194,43 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
       return json(502, { state: "refused", code: "github", message: answer.failure.message });
     }
     const { at, steps, cut } = answer.success;
-    return json(200, { state: "ok", sweptAt: new Date(at).toISOString(), cut, steps });
+    const sweptAt = DateTime.formatIso(DateTime.makeUnsafe(at));
+    return json(200, { state: "ok", sweptAt, cut, steps });
   });
 });
+
+/**
+ * The own-change key of GitHub's compare of a pull request's base with one of its commits (from
+ * their merge base): the files' names, statuses and patches with the hunk headers dropped (they
+ * move when the base edits other lines), else the file's blob. Null: not known whole.
+ */
+export function ownChangeKey(answer: unknown): string | null {
+  if (!isRecord(answer) || !Array.isArray(answer.files)) return null;
+  if (answer.files.length >= COMPARE_FILES_MAX) return null;
+  const parts: string[] = [];
+  for (const file of answer.files) {
+    if (!isRecord(file) || typeof file.filename !== "string" || typeof file.status !== "string") {
+      return null;
+    }
+    const body =
+      typeof file.patch === "string"
+        ? `patch\u0000${file.patch.replace(/^@@.*$/gmu, "@@")}`
+        : typeof file.sha === "string"
+          ? `blob\u0000${file.sha}`
+          : null;
+    if (body === null) return null;
+    const from = typeof file.previous_filename === "string" ? file.previous_filename : "";
+    parts.push(`${file.filename}\u0000${from}\u0000${file.status}\u0000${body}`);
+  }
+  parts.sort();
+  return `change:${NodeCrypto.createHash("sha256").update(parts.join("\u0001")).digest("hex")}`;
+}
 
 /** `gh api graphql` as the server's own gh login. */
 const liveWorld = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
+  const changes = new Map<string, { readonly at: number; readonly key: string }>();
   const world: StepsWorld = {
     graphql: Effect.fn("PrSteps.graphql")(function* (document: string) {
       const out = yield* runner
@@ -166,14 +247,53 @@ const liveWorld = Effect.gen(function* () {
           ),
         );
       if (out.timedOut) return yield* new StepsError({ message: "gh timed out" });
-      // gh exits non-zero on a GraphQL error but still prints the answer: the parser judges it.
+      // gh exits non-zero on a GraphQL error but still prints the answer: the parser judges it
+      // (an answer without errors from a gh that failed is refused there too: see below).
       const parsed = decodeJson(out.stdout);
+      if (
+        Option.isSome(parsed) &&
+        out.code !== 0 &&
+        !(isRecord(parsed.value) && Array.isArray(parsed.value.errors))
+      ) {
+        return yield* new StepsError({
+          message: `gh api graphql exited ${String(out.code)}: ${out.stderr.trim().slice(0, 300)}`,
+        });
+      }
       if (Option.isNone(parsed)) {
         return yield* new StepsError({
           message: `gh api graphql failed: ${out.stderr.trim().slice(0, 300)}`,
         });
       }
       return parsed.value;
+    }),
+    ownChange: Effect.fn("PrSteps.ownChange")(function* (repository, base, sha) {
+      const id = `${repository}\u0000${base}\u0000${sha}`;
+      const now = yield* Clock.currentTimeMillis;
+      const kept = changes.get(id);
+      if (kept !== undefined && now - kept.at < CHANGE_CACHE_MS) return kept.key;
+      const out = yield* runner
+        .run({
+          command: "gh",
+          args: [
+            "api",
+            "--hostname",
+            "github.com",
+            `repos/${repository}/compare/${encodeURIComponent(base)}...${sha}`,
+          ],
+          cwd: config.stateDir,
+          timeout: GH_TIMEOUT,
+          timeoutBehavior: "timedOutResult",
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(out) || out.value.timedOut || out.value.code !== 0) return null;
+      const parsed = decodeJson(out.value.stdout);
+      const key = Option.isSome(parsed) ? ownChangeKey(parsed.value) : null;
+      // Only a known key is kept: an unknown one is asked again next sweep.
+      if (key !== null) {
+        changes.set(id, { at: now, key });
+        while (changes.size > CHANGE_CACHE_MAX) changes.delete(changes.keys().next().value!);
+      }
+      return key;
     }),
   };
   return world;

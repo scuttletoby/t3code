@@ -74,10 +74,16 @@ const pull = (overrides: Partial<ArmedPull> = {}): ArmedPull => ({
   ...overrides,
 });
 
-const report = (lens: string, sha: string, findings = "blocker: none\nmajor: none"): RawPost => ({
-  body: `lens: ${lens} · reviewer: x · read at: ${sha}\n${findings}`,
-  when: `2026-11-2${sha === HEAD ? 9 : sha === R2 ? 8 : 7}T10:00:00Z`,
-  url: `https://example.test/c/${lens}-${sha.slice(0, 4)}`,
+const report = (
+  lens: string,
+  sha: string,
+  findings = "blocker: none\nmajor: none",
+  reviewer = "opus",
+  minute = 0,
+): RawPost => ({
+  body: `lens: ${lens} · reviewer: ${reviewer} · read at: ${sha}\n${findings}`,
+  when: `2026-11-2${sha === HEAD ? 9 : sha === R2 ? 8 : 7}T10:${String(minute).padStart(2, "0")}:00Z`,
+  url: `https://example.test/c/${lens}-${sha.slice(0, 4)}-${reviewer}`,
   login: "owner",
   bot: false,
   association: "OWNER",
@@ -89,6 +95,10 @@ const input = (overrides: Partial<StepPull> = {}): StepPull => ({
   pull: pull(),
   draft: false,
   labels: [],
+  crossRepository: false,
+  cut: null,
+  headCommittedAt: null,
+  labelledAt: new Map(),
   failedRuns: [],
   posts: [],
   changes: [["M", "apps/server/src/thing.ts"]],
@@ -112,8 +122,8 @@ describe("pull request steps: who is skipped", () => {
     });
   });
 
-  it("leaves a ready pull request to the conveyor", () => {
-    expect(step({ labels: ["fork:merge-ready"] }).type).toBe("wait");
+  it("leaves a ready pull request whose head has a clean round to the conveyor", () => {
+    expect(step({ labels: ["fork:merge-ready"], posts: [report("code", HEAD)] }).type).toBe("wait");
   });
 
   it("skips every green head when the queue config cannot be read", () => {
@@ -129,6 +139,7 @@ describe("pull request steps: rebase", () => {
     expect(step({ pull: pull({ mergeable: "conflicting", checks: [] }) })).toEqual({
       type: "rebase",
       why: "conflicts with its base",
+      conflicting: true,
     });
   });
 
@@ -136,6 +147,7 @@ describe("pull request steps: rebase", () => {
     expect(step({ labels: ["fork:merge-ready", "fork:merge-blocked"] })).toEqual({
       type: "rebase",
       why: "labelled fork:merge-blocked",
+      conflicting: false,
     });
   });
 });
@@ -185,6 +197,7 @@ describe("pull request steps: lenses", () => {
       last: false,
       weight: "normal",
       lenses: ["code"],
+      pairs: [{ lens: "code", reviewer: null }],
     });
   });
 
@@ -192,23 +205,36 @@ describe("pull request steps: lenses", () => {
     expect(step({ changes: [["M", ".github/workflows/ci.yml"]] })).toMatchObject({
       type: "lens",
       weight: "critical",
-      lenses: ["merge-path", "state", "code"],
+      lenses: ["merge-path", "state"],
     });
   });
 
   it("starts only the lenses of this head that have not reported yet", () => {
     const changes = [["M", ".github/workflows/ci.yml"]];
+    // Opus read state on this head: state still needs its second reviewer (critical).
     expect(step({ changes, posts: [report("state", HEAD)] })).toMatchObject({
       type: "lens",
       round: 1,
-      lenses: ["merge-path", "code"],
+      lenses: ["merge-path", "state"],
+      pairs: [
+        { lens: "merge-path", reviewer: "opus" },
+        { lens: "merge-path", reviewer: "neon" },
+        { lens: "state", reviewer: "neon" },
+      ],
     });
   });
 
   it("starts round 2, the last, on a new head after round 1's fix", () => {
     expect(
       step({ posts: [report("code", R1, "blocker: x is lost on restart\nmajor: none")] }),
-    ).toEqual({ type: "lens", round: 2, last: true, weight: "normal", lenses: ["code"] });
+    ).toEqual({
+      type: "lens",
+      round: 2,
+      last: true,
+      weight: "normal",
+      lenses: ["code"],
+      pairs: [{ lens: "code", reviewer: "opus" }],
+    });
   });
 
   it("skips a pull request whose files cannot be planned, and one the rules refuse", () => {
@@ -222,10 +248,12 @@ describe("pull request steps: lenses", () => {
     expect(step({ posts: [bot, outsider] })).toMatchObject({ type: "lens", round: 1 });
   });
 
-  it("starts the lens again when its report on this head was edited", () => {
+  it("skips a head whose newest report of a lens was edited or hidden: a person reads it", () => {
     expect(step({ posts: [{ ...report("code", HEAD), edited: true }] })).toMatchObject({
-      type: "lens",
-      lenses: ["code"],
+      type: "skip",
+    });
+    expect(step({ posts: [{ ...report("code", HEAD), hidden: true }] })).toMatchObject({
+      type: "skip",
     });
   });
 });
@@ -243,16 +271,17 @@ describe("pull request steps: findings", () => {
         {
           lens: "code",
           kind: "major",
-          line: "the state file is read half-written",
-          url: "https://example.test/c/code-aaaa",
+          line: "major: the state file is read half-written",
+          url: "https://example.test/c/code-aaaa-opus",
+          reviewer: "opus",
         },
       ],
     });
   });
 
-  it("marks the fix round of round 2 as the last", () => {
+  it("starts no fix round past the last round: round 2's findings are a person's call", () => {
     const posts = [report("code", R1), report("code", HEAD, "major: still lost\nblocker: none")];
-    expect(step({ posts })).toMatchObject({ type: "fixRound", round: 2, last: true });
+    expect(step({ posts })).toMatchObject({ type: "skip" });
   });
 
   it("skips a report without a findings section: a person reads it", () => {
@@ -272,20 +301,238 @@ describe("pull request steps: the ready label", () => {
       step({ pull: pull({ mergeable: "unknown" }), posts: [report("code", HEAD)] }),
     ).toMatchObject({ type: "wait" });
   });
-
-  it("labels a green head after round 2's fix without a third round", () => {
-    const posts = [
-      report("code", R1, "major: lost\nblocker: none"),
-      report("code", R2, "major: still lost\nblocker: none"),
-    ];
-    expect(step({ posts })).toEqual({ type: "label", why: "green after round 2's fix" });
-  });
 });
 
 describe("pull request steps: once per head", () => {
   it("keys a step by pull request, head, step and round; nothing for a skip or a wait", () => {
     expect(stepKey(7, HEAD, step())).toBe(`7@${HEAD}:lens:r1`);
-    expect(stepKey(7, HEAD, { type: "rebase", why: "x" })).toBe(`7@${HEAD}:rebase`);
+    expect(stepKey(7, HEAD, { type: "rebase", why: "x", conflicting: true })).toBe(
+      `7@${HEAD}:rebase`,
+    );
     expect(stepKey(7, HEAD, { type: "wait", why: "x" })).toBeNull();
+  });
+});
+
+// Fix round 1 (the security and merge-path lenses of round 1): each of these labelled, started or
+// ignored something it must not on the first head.
+const CRITICAL = [["M", ".github/workflows/ci.yml"]];
+const T = (iso: string) => Date.parse(iso);
+
+describe("pull request steps: never label an unreviewed head", () => {
+  it("asks a person past the round cap instead of labelling a head no lens read", () => {
+    const posts = [
+      report("code", R1, "major: lost\nblocker: none"),
+      report("code", R2, "major: still lost\nblocker: none"),
+    ];
+    const got = step({ posts });
+    expect(got.type).toBe("skip");
+    expect(got).toMatchObject({ why: expect.stringContaining("past the round cap") });
+  });
+
+  it("does not count a head that only merged its base as a round", () => {
+    // R1's own change is HEAD's (HEAD merged main only): still round 1, so lens round 1 again.
+    const changeOf = new Map([
+      [R1, "change:one"],
+      [HEAD, "change:one"],
+    ]);
+    expect(
+      step({ posts: [report("code", R1, "blocker: lost\nmajor: none")], changeOf }),
+    ).toMatchObject({ type: "lens", round: 1, last: false });
+    // Round 2 read R2; HEAD is R2 merged with main: round 2 again, not a third (a person's) round.
+    const twice = new Map([
+      [R1, "change:one"],
+      [R2, "change:two"],
+      [HEAD, "change:two"],
+    ]);
+    expect(
+      step({
+        posts: [report("code", R1, "blocker: lost\nmajor: none"), report("code", R2)],
+        changeOf: twice,
+      }),
+    ).toMatchObject({ type: "lens", round: 2 });
+  });
+
+  it("never starts anything for a pull request from another repository, or one not known", () => {
+    expect(step({ crossRepository: true, posts: [report("code", HEAD)] })).toMatchObject({
+      type: "skip",
+    });
+    expect(step({ crossRepository: null, posts: [report("code", HEAD)] })).toMatchObject({
+      type: "skip",
+    });
+    expect(step({ crossRepository: true, pull: pull({ mergeable: "conflicting" }) })).toMatchObject(
+      { type: "skip" },
+    );
+  });
+
+  it("skips a pull request whose labels, checks or comments were not read whole", () => {
+    expect(
+      step({ cut: "its labels were not all read", posts: [report("code", HEAD)] }),
+    ).toMatchObject({ type: "skip" });
+    expect(step({ posts: "more than 100 comments" })).toMatchObject({ type: "skip" });
+  });
+
+  it("skips when the review gate is not enforced (shadow mode)", () => {
+    const shadow = config();
+    const given = { config: { ...shadow, review: { ...shadow.review!, mode: "shadow" as const } } };
+    expect(step({ posts: [report("code", HEAD)] }, given)).toMatchObject({ type: "skip" });
+  });
+});
+
+describe("pull request steps: every reviewer of a critical change", () => {
+  const both = (findings: Record<string, string> = {}) =>
+    ["merge-path", "state"].flatMap((lens, i) => [
+      report(
+        lens,
+        HEAD,
+        findings[`${lens}/neon`] ?? "blocker: none\nmajor: none",
+        "Gemini 4 Neon",
+        i,
+      ),
+      report(lens, HEAD, findings[`${lens}/opus`] ?? "blocker: none\nmajor: none", "opus", 10 + i),
+    ]);
+
+  it("labels a critical head only once each of its reviewers reported each lens clean", () => {
+    expect(step({ changes: CRITICAL, posts: both() })).toMatchObject({ type: "label" });
+  });
+
+  it("asks the missing reviewer of a critical head instead of labelling on one reviewer", () => {
+    const opusOnly = ["merge-path", "state"].map((lens) => report(lens, HEAD));
+    expect(step({ changes: CRITICAL, posts: opusOnly })).toMatchObject({
+      type: "lens",
+      lenses: ["merge-path", "state"],
+      pairs: [
+        { lens: "merge-path", reviewer: "neon" },
+        { lens: "state", reviewer: "neon" },
+      ],
+    });
+  });
+
+  it("never lets a newer clean report of one reviewer clear another's blocker", () => {
+    // Neon's blocker on merge-path is older than Opus's clean merge-path report of the same head.
+    const got = step({
+      changes: CRITICAL,
+      posts: both({ "merge-path/neon": "blocker: lost\nmajor: none" }),
+    });
+    expect(got).toMatchObject({
+      type: "fixRound",
+      findings: [{ lens: "merge-path", kind: "blocker", line: "blocker: lost", reviewer: "neon" }],
+    });
+    // A normal change too: reviewer A's blocker, then reviewer B's clean report of this head.
+    expect(
+      step({
+        posts: [
+          report("code", HEAD, "blocker: lost\nmajor: none", "neon", 1),
+          report("code", HEAD, "blocker: none\nmajor: none", "opus", 2),
+        ],
+      }),
+    ).toMatchObject({ type: "fixRound" });
+  });
+
+  it("asks the same reviewer again for an earlier blocker, never clears it by another's report", () => {
+    const posts = [
+      report("code", R1, "blocker: lost\nmajor: none", "neon"),
+      report("code", HEAD, "blocker: none\nmajor: none", "opus"),
+    ];
+    expect(step({ posts })).toMatchObject({
+      type: "lens",
+      round: 2,
+      pairs: [{ lens: "code", reviewer: "neon" }],
+    });
+  });
+
+  it("asks a person for an earlier blocker by a reviewer it cannot ask", () => {
+    const posts = [
+      report("code", R1, "blocker: lost\nmajor: none", "someone"),
+      report("code", HEAD, "blocker: none\nmajor: none", "opus"),
+    ];
+    expect(step({ posts })).toMatchObject({ type: "skip" });
+  });
+});
+
+describe("pull request steps: every report counts", () => {
+  it("skips a report the gate reads as broken (a prose first line, then a header)", () => {
+    const broken: RawPost = {
+      ...report("code", HEAD, "blocker: lost"),
+      body: `Here is my review.\nlens: code · reviewer: opus · read at: ${HEAD}\nblocker: lost`,
+    };
+    expect(step({ posts: [report("code", HEAD), broken] })).toMatchObject({ type: "skip" });
+  });
+
+  it("counts a blocker of a lens the rules do not require", () => {
+    const posts = [report("code", HEAD), report("security", HEAD, "blocker: leaks\nmajor: none")];
+    expect(step({ posts })).toMatchObject({
+      type: "fixRound",
+      findings: [{ lens: "security", kind: "blocker", line: "blocker: leaks" }],
+    });
+  });
+});
+
+describe("pull request steps: the labels on a moved head", () => {
+  const ready = ["fork:merge-ready"];
+
+  it("takes the ready label off a head whose own change no lens read", () => {
+    const changeOf = new Map([
+      [R1, "change:one"],
+      [HEAD, "change:two"],
+    ]);
+    expect(step({ labels: ready, posts: [report("code", R1)], changeOf })).toMatchObject({
+      type: "unlabel",
+    });
+    // No own-change read at all: the head is a change of its own, the label comes off too.
+    expect(step({ labels: ready, posts: [report("code", R1)] })).toMatchObject({
+      type: "unlabel",
+    });
+  });
+
+  it("keeps the ready label on a head that only merged its base", () => {
+    const changeOf = new Map([
+      [R1, "change:one"],
+      [HEAD, "change:one"],
+    ]);
+    expect(step({ labels: ready, posts: [report("code", R1)], changeOf })).toMatchObject({
+      type: "wait",
+    });
+  });
+
+  it("takes the ready label off when a blocker lands on the labelled head", () => {
+    const posts = [
+      report("code", HEAD, "blocker: none\nmajor: none", "opus", 1),
+      report("code", HEAD, "blocker: lost\nmajor: none", "neon", 2),
+    ];
+    expect(step({ labels: ready, posts })).toMatchObject({ type: "unlabel" });
+  });
+
+  it("keeps a person's label past the cap while the head is older than it, not after", () => {
+    const posts = [
+      report("code", R1, "major: lost\nblocker: none"),
+      report("code", R2, "major: still lost\nblocker: none"),
+    ];
+    const labelledAt = new Map([["fork:merge-ready", T("2026-11-29T12:00:00Z")]]);
+    expect(
+      step({ labels: ready, posts, labelledAt, headCommittedAt: T("2026-11-29T11:00:00Z") }),
+    ).toMatchObject({ type: "skip" });
+    expect(
+      step({ labels: ready, posts, labelledAt, headCommittedAt: T("2026-11-29T13:00:00Z") }),
+    ).toMatchObject({ type: "unlabel" });
+  });
+
+  it("takes the blocked label off once a newer head merges, so a blocked PR does not loop", () => {
+    const labels = ["fork:merge-blocked"];
+    const labelledAt = new Map([["fork:merge-blocked", T("2026-11-29T12:00:00Z")]]);
+    expect(step({ labels, labelledAt, headCommittedAt: T("2026-11-29T13:00:00Z") })).toMatchObject({
+      type: "unblock",
+    });
+    // The same head as when it was blocked, or a conflict: a rebase.
+    expect(step({ labels, labelledAt, headCommittedAt: T("2026-11-29T11:00:00Z") })).toMatchObject({
+      type: "rebase",
+    });
+    expect(
+      step({
+        labels,
+        labelledAt,
+        headCommittedAt: T("2026-11-29T13:00:00Z"),
+        pull: pull({ mergeable: "conflicting" }),
+      }),
+    ).toMatchObject({ type: "rebase", conflicting: true });
   });
 });

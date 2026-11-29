@@ -1,10 +1,9 @@
 /**
- * Fork (issue 862, fix 2): each open pull request's next step, from its state, so the slot filler
- * starts it without a person: a lens round, a fix writer, a fix round, the ready label, a rebase.
- * Pure. Green and red are the armed sweep's own judge (judgePull); the lenses, rounds and findings
- * are the review gate's ports (reviewRules). The rules: docs/fork/README.md, `/api/fork/pr-steps`.
+ * Fork (issue 862, fix 2): each open pull request's next step from its state (pure; the gate's
+ * ports judge lenses, rounds and findings). Anything unknown, cut short or unreadable is a skip or
+ * a wait that says why, never the ready label. Rules: docs/fork/README.md, `/api/fork/pr-steps`.
  */
-import { lensEntries } from "../reviewRules/lensComment.ts";
+import { NO_HEADER, lensEntries, olderThan, type LensEntry } from "../reviewRules/lensComment.ts";
 import {
   ciChecksOf,
   lensPosts,
@@ -15,6 +14,9 @@ import { readFindings, type FindingKind } from "../reviewRules/findings.ts";
 import { ReviewPlanError, planReview, type ReviewWeight } from "../reviewRules/plan.ts";
 import { judgeRounds, requiredLenses } from "../reviewRules/rounds.ts";
 import { judgePull, latestChecks, type ArmedCheck, type ArmedPull } from "./armedJudge.ts";
+import * as Schema from "effect/Schema";
+
+const isPlanError = Schema.is(ReviewPlanError);
 
 /** A failed check run: its name and the page of its job (the filler reads the job's log from it). */
 export interface FailedRun {
@@ -27,12 +29,28 @@ export interface StepPull {
   readonly pull: ArmedPull;
   readonly draft: boolean;
   readonly labels: ReadonlyArray<string>;
+  /** GitHub's isCrossRepository; null: not read. Only false is ours. */
+  readonly crossRepository: boolean | null;
+  /** Why the list read of this pull request is not whole (labels or checks cut at a page); null: whole. */
+  readonly cut: string | null;
+  /** The head commit's committedDate (ms); null: not read. */
+  readonly headCommittedAt: number | null;
+  /** When each label was last added (ms), from the timeline; a label not in it: unknown. */
+  readonly labelledAt: ReadonlyMap<string, number>;
   /** Failed check runs at the head, any name (the required check is often only their sum). */
   readonly failedRuns: ReadonlyArray<FailedRun>;
-  /** Comments then reviews, in the gate's order; null: not read (only a green head's are). */
-  readonly posts: ReadonlyArray<RawPost> | null;
+  /**
+   * Comments, reviews, then inline review comments, in the gate's order; text: why they were not
+   * all read; null: not read (only a green or labelled head's are).
+   */
+  readonly posts: ReadonlyArray<RawPost> | string | null;
   /** `[status, path]` as planReview reads them; text: why they were not (all) read; null: not read. */
   readonly changes: ReadonlyArray<ReadonlyArray<string>> | string | null;
+  /**
+   * What the pull request itself changes at each read commit (lower-case full sha to a key), so a
+   * head that only merges its base is no new round. A sha not in it: a change of its own.
+   */
+  readonly changeOf?: ReadonlyMap<string, string>;
 }
 
 export interface StepLabels {
@@ -50,11 +68,37 @@ export const DEFAULT_LABELS: StepLabels = {
   skip: ["do-not-touch"],
 };
 
+/**
+ * The reviewers (lens report `reviewer:` field, matched by tag) a weight needs. A critical change
+ * needs a clean report of every lens from each of its reviewers on the head; a normal or light one
+ * needs one report of each lens, from any reviewer. Every tag here is a known reviewer: an earlier
+ * finding of one is asked again of that reviewer.
+ */
+export interface StepReviewers {
+  readonly critical: ReadonlyArray<string>;
+  readonly normal: ReadonlyArray<string>;
+  readonly light: ReadonlyArray<string>;
+}
+
+export const DEFAULT_REVIEWERS: StepReviewers = {
+  critical: ["opus", "neon"],
+  normal: ["opus"],
+  light: ["opus"],
+};
+
 export interface Finding {
   readonly lens: string;
   readonly kind: FindingKind;
   readonly line: string;
   readonly url: string | null;
+  /** The reviewer tag of the report, or null when it names no known one. */
+  readonly reviewer: string | null;
+}
+
+/** One lens report to start: a lens and the reviewer (tag) it is asked of; null: any of the weight's. */
+export interface LensPair {
+  readonly lens: string;
+  readonly reviewer: string | null;
 }
 
 export type Step =
@@ -70,6 +114,8 @@ export type Step =
       readonly weight: ReviewWeight;
       /** The lens names to start, in the rules' order. */
       readonly lenses: ReadonlyArray<string>;
+      /** Each report this head still needs: a lens and who is asked. */
+      readonly pairs: ReadonlyArray<LensPair>;
     }
   | { readonly type: "fix"; readonly failing: ReadonlyArray<FailedRun> }
   | {
@@ -79,7 +125,11 @@ export type Step =
       readonly findings: ReadonlyArray<Finding>;
     }
   | { readonly type: "label"; readonly why: string }
-  | { readonly type: "rebase"; readonly why: string };
+  /** Take the ready label off: the head it is on has no clean round. */
+  | { readonly type: "unlabel"; readonly why: string }
+  /** Take the blocked label off: a newer head merges, so it goes on to CI and lenses. */
+  | { readonly type: "unblock"; readonly why: string }
+  | { readonly type: "rebase"; readonly why: string; readonly conflicting: boolean };
 
 export interface StepRules {
   /** The repo's queue config at its default branch; null: none, or one the gate refuses. */
@@ -90,6 +140,7 @@ export interface StepRules {
   readonly configPath: string;
   readonly labels: StepLabels;
   readonly rerunGraceMinutes: number;
+  readonly reviewers?: StepReviewers;
 }
 
 const skip = (why: string): Step => ({ type: "skip", why });
@@ -107,26 +158,52 @@ function ciChecks(pull: ArmedPull, names: ReadonlyArray<string>): ReadonlyArray<
   ];
 }
 
+type Listed = Omit<StepPull, "posts" | "changes" | "changeOf">;
+
+/** The pull request carries the ready label (and not the blocked one): its lenses are read again. */
+const labelledReady = (input: Listed, rules: StepRules) =>
+  input.labels.includes(rules.labels.ready) && !input.labels.includes(rules.labels.blocked);
+
 /**
- * Everything decided before the lenses: null when the head is green and the lenses decide.
- * In order: closed, draft, a skip label, the ready label, a conflict or the blocked label, then CI.
+ * Everything decided before the lenses: null when the lenses decide (a green head, or one with
+ * the ready label). In order: closed, not ours, cut reads, draft, a skip label, the blocked label
+ * or a conflict, the ready label, then CI.
  */
-export function judgeState(
-  input: Omit<StepPull, "posts" | "changes">,
-  rules: StepRules,
-  nowMs: number,
-): Step | null {
+export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step | null {
   const { pull, labels } = input;
   if (pull.state !== "open") return skip(pull.state);
+  if (input.crossRepository !== false) {
+    return skip(
+      input.crossRepository === true
+        ? "its head is in another repository: never ours to start"
+        : "GitHub did not say whether its head is in this repository",
+    );
+  }
+  if (input.cut !== null) return skip(`its state was not read whole (${input.cut})`);
   if (input.draft) return skip("draft");
   const skipped = rules.labels.skip.find((label) => labels.includes(label));
   if (skipped !== undefined) return skip(`labelled ${skipped}`);
   const blocked = labels.includes(rules.labels.blocked);
-  if (labels.includes(rules.labels.ready) && !blocked) {
-    return wait(`labelled ${rules.labels.ready}: the conveyor has it`);
+  if (blocked) {
+    const at = input.labelledAt.get(rules.labels.blocked);
+    if (
+      pull.mergeable === "mergeable" &&
+      at !== undefined &&
+      input.headCommittedAt !== null &&
+      input.headCommittedAt > at
+    ) {
+      return { type: "unblock", why: `its head is newer than ${rules.labels.blocked} and merges` };
+    }
+    return {
+      type: "rebase",
+      why: `labelled ${rules.labels.blocked}`,
+      conflicting: pull.mergeable === "conflicting",
+    };
   }
-  if (blocked) return { type: "rebase", why: `labelled ${rules.labels.blocked}` };
-  if (pull.mergeable === "conflicting") return { type: "rebase", why: "conflicts with its base" };
+  if (labelledReady(input, rules)) return null;
+  if (pull.mergeable === "conflicting") {
+    return { type: "rebase", why: "conflicts with its base", conflicting: true };
+  }
   if (rules.config === null) return skip(`no queue config: ${rules.configProblem}`);
   const judged = judgePull({
     pull: { ...pull, armed: true, checks: ciChecks(pull, ciChecksOf(rules.config)) },
@@ -148,21 +225,110 @@ export function judgeState(
 export function judgeStep(input: StepPull, rules: StepRules, nowMs: number): Step {
   const before = judgeState(input, rules, nowMs);
   if (before !== null) return before;
-  const config = rules.config!;
+  const labelled = labelledReady(input, rules);
+  const config = rules.config;
+  const unread = (why: string) =>
+    skip(labelled ? `labelled ${rules.labels.ready}, but ${why}: left as it is` : why);
+  if (config === null) return unread(`no queue config: ${rules.configProblem}`);
   const review = config.review;
-  if (review === null) return skip("the queue config has no review block");
-  if (input.changes === null) return skip("its files were not read");
+  if (review === null) return unread("the queue config has no review block");
+  if (review.mode !== "enforce") {
+    return unread(`the review gate is not enforced (mode ${review.mode ?? "unset"})`);
+  }
+  if (input.changes === null) return unread("its files were not read");
   if (typeof input.changes === "string") {
-    return skip(`its lenses cannot be planned (${input.changes}): a person picks them`);
+    return unread(`its lenses cannot be planned (${input.changes}): a person picks them`);
   }
-  if (input.posts === null) return skip("its comments were not read");
+  if (input.posts === null) return unread("its comments were not read");
+  if (typeof input.posts === "string") {
+    return unread(`its comments were not all read (${input.posts})`);
+  }
   try {
-    return judgeLenses(input, rules, input.changes, input.posts);
+    if (!labelled) return judgeLenses(input, rules, input.changes, input.posts, sameHead(input));
+    return judgeLabelled(input, rules, input.changes, input.posts);
   } catch (error) {
-    if (error instanceof ReviewPlanError)
-      return skip(`the review rules refuse it: ${error.reason}`);
-    return skip(`its lens comments cannot be read: ${String(error).slice(0, 200)}`);
+    if (isPlanError(error)) {
+      return unread(`the review rules refuse it: ${error.reason}`);
+    }
+    return unread(`its lens comments cannot be read: ${String(error).slice(0, 200)}`);
   }
+}
+
+const sameHead = (input: StepPull): ReadonlySet<string> => new Set([input.pull.head.toLowerCase()]);
+
+/** The head, and every read commit with the same own change (the head merged with its base only). */
+function sameChange(input: StepPull): ReadonlySet<string> {
+  const head = input.pull.head.toLowerCase();
+  const key = input.changeOf?.get(head);
+  const out = new Set([head]);
+  if (key === undefined) return out;
+  for (const [sha, change] of input.changeOf ?? []) if (change === key) out.add(sha);
+  return out;
+}
+
+/**
+ * A pull request with the ready label: it keeps it while this head (or a commit with the same own
+ * change: a merge of its base) has a clean round; else the label comes off. Past the round cap a
+ * person decides: their label stays while the head is older than it.
+ */
+function judgeLabelled(
+  input: StepPull,
+  rules: StepRules,
+  changes: ReadonlyArray<ReadonlyArray<string>>,
+  raw: ReadonlyArray<RawPost>,
+): Step {
+  const ready = rules.labels.ready;
+  const judged = judgeLenses(input, rules, changes, raw, sameChange(input));
+  if (judged.type === "label" || (judged.type === "wait" && judged.why.startsWith("lens round"))) {
+    return wait(`labelled ${ready}: the conveyor has it`);
+  }
+  const at = input.labelledAt.get(ready);
+  if (
+    judged.type === "skip" &&
+    judged.why.startsWith(OVER_CAP) &&
+    at !== undefined &&
+    input.headCommittedAt !== null &&
+    input.headCommittedAt < at
+  ) {
+    return skip(
+      `labelled ${ready} past the round cap on a head older than the label: a person's call`,
+    );
+  }
+  const said =
+    judged.type === "lens"
+      ? `lens ${judged.pairs.map(pairText).join(", ")} has no report on this head`
+      : judged.type === "fixRound"
+        ? `this head has ${judged.findings.length} open blocker or major`
+        : "why" in judged
+          ? judged.why
+          : judged.type;
+  return { type: "unlabel", why: `labelled ${ready}, but ${said.slice(0, 300)}` };
+}
+
+const pairText = (pair: LensPair) =>
+  pair.reviewer === null ? pair.lens : `${pair.lens} (${pair.reviewer})`;
+
+const OVER_CAP = "past the round cap";
+
+const REVIEWER_RE = /\breviewer\s*:\s*([^\n]*?)\s*(?:[·—,]|\bread[\s-]*at\b|$)/iu;
+
+/** The reviewer a lens report names: a known tag (one only), else `?` and its words (no tag). */
+function reviewerOf(body: string, tags: ReadonlyArray<string>): string {
+  const first = body.split(/\r\n|\r|\n/u).find((line) => line.trim() !== "") ?? "";
+  const field = REVIEWER_RE.exec(first)?.[1] ?? "";
+  const words = field
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+  const hits = [...new Set(tags.map((tag) => tag.toLowerCase()))].filter((tag) =>
+    words.includes(tag),
+  );
+  return hits.length === 1 ? hits[0]! : `?${words.join(" ")}`;
+}
+
+interface Report extends LensEntry {
+  readonly key: string;
+  readonly reviewer: string;
 }
 
 function judgeLenses(
@@ -170,62 +336,128 @@ function judgeLenses(
   rules: StepRules,
   changes: ReadonlyArray<ReadonlyArray<string>>,
   raw: ReadonlyArray<RawPost>,
+  accept: ReadonlySet<string>,
 ): Step {
   const config = rules.config!;
   const review = config.review!;
+  const reviewers = rules.reviewers ?? DEFAULT_REVIEWERS;
+  const known = [...new Set([...reviewers.critical, ...reviewers.normal, ...reviewers.light])];
   const head = input.pull.head.toLowerCase();
+  const onHead = (sha: string | null) => sha !== null && accept.has(sha.toLowerCase());
   const plan = planReview(review, changes, rules.configPath);
   const posts = lensPosts(raw, config);
-  const { history, entries } = lensEntries(posts, config.overridePrefix);
-  const onHead = history.some(([, sha]) => sha?.toLowerCase() === head);
+  const { history, entries, headers } = lensEntries(posts, config.overridePrefix);
+  // A post the gate reads as a broken report (a prose first line, then a header): a person reads it.
+  const broken = [...entries.keys()].find((key) => key.startsWith(NO_HEADER));
+  if (broken !== undefined) return skip(`a report the gate cannot read: ${broken.slice(0, 240)}`);
+  const changeOf = (sha: string) => input.changeOf?.get(sha) ?? sha;
+  const counted = history.some(([, sha]) => onHead(sha));
   // The round this head is (or would be once its lenses report): what the gate will count.
   const rounds = judgeRounds(
     review,
-    onHead ? history : [...history, ["autostep", head]],
+    counted ? history : [...history, ["autostep", head]],
     {},
     false,
-    undefined,
+    changeOf,
     config.overridePrefix,
   );
-  const required = requiredLenses(review, plan, rounds);
   const max = review.rounds.max;
-  const reported = [...required].filter(([key]) => entries.get(key)?.sha?.toLowerCase() === head);
-  const missing = [...required].filter(([key]) => !reported.some(([done]) => done === key));
-  const lens = (lenses: ReadonlyArray<string>): Step => ({
-    type: "lens",
-    round: rounds.round,
-    last: rounds.round >= max,
-    weight: plan.weight,
-    lenses,
-  });
-  const ready = (why: string): Step =>
-    input.pull.mergeable === "mergeable"
-      ? { type: "label", why }
-      : wait(`${why}, but GitHub has not said it merges yet`);
-
-  if (missing.length > 0) {
-    // Some lenses of this head reported: only the missing ones start (the round is the same).
-    if (reported.length > 0) return lens(missing.map(([, name]) => name));
-    // A head after the last round's fix: green is enough (no third round).
-    if (rounds.round > max) return ready(`green after round ${max}'s fix`);
-    return lens(missing.map(([, name]) => name));
+  if (rounds.overCap) {
+    return skip(`${OVER_CAP} (round ${rounds.round} of ${max}): a person decides`);
   }
-
-  const findings: Finding[] = [];
-  for (const [key, name] of required) {
-    const entry = entries.get(key)!;
-    const [said, section] = readFindings(entry.body);
-    if (said.length === 0 && !section) {
-      return skip(`lens ${name}'s report on this head has no findings section: a person reads it`);
+  const required = requiredLenses(review, plan, rounds);
+  // Each (lens, reviewer)'s newest report: one reviewer's newer report never stands for another's.
+  const newest = new Map<string, Report>();
+  for (const header of headers) {
+    const reviewer = reviewerOf(header.body, known);
+    const id = `${header.key}\u0000${reviewer}`;
+    const was = newest.get(id);
+    if (was === undefined || !olderThan(header.at, was.at)) newest.set(id, { ...header, reviewer });
+  }
+  const reports = [...newest.values()];
+  const held = reports.find((report) => report.why !== null);
+  if (held !== undefined) {
+    return skip(
+      `lens ${header(held)}'s newest report reads nothing (${held.why}): a person reads it`,
+    );
+  }
+  const pairs: LensPair[] = [];
+  const ask = (pair: LensPair) => {
+    if (!pairs.some((had) => had.lens === pair.lens && had.reviewer === pair.reviewer)) {
+      pairs.push(pair);
     }
-    const url = postUrl(raw, entry.body);
-    for (const [kind, line] of said) findings.push({ lens: name, kind, line, url });
+  };
+  for (const [key, name] of required) {
+    if (plan.weight === "critical") {
+      for (const tag of reviewers.critical) {
+        const got = newest.get(`${key}\u0000${tag}`);
+        if (got === undefined || !onHead(got.sha)) ask({ lens: name, reviewer: tag });
+      }
+    } else if (!reports.some((report) => report.key === key && onHead(report.sha))) {
+      ask({ lens: name, reviewer: null });
+    }
   }
+  const findings: Finding[] = [];
+  for (const report of reports) {
+    const [said, section] = readFindings(report.body);
+    const tag = report.reviewer.startsWith("?") ? null : report.reviewer;
+    if (onHead(report.sha)) {
+      if (said.length === 0 && !section) {
+        return skip(
+          `lens ${header(report)}'s report on this head has no findings section: a person reads it`,
+        );
+      }
+      const url = postUrl(raw, report.body);
+      for (const [kind, line] of said) {
+        findings.push({ lens: report.name!, kind, line, url, reviewer: tag });
+      }
+    } else if (said.length > 0) {
+      // An earlier blocker stands until the same reviewer reports this head of that lens.
+      if (tag === null) {
+        return skip(
+          `lens ${header(report)} reported a ${said[0]![0]} on an earlier head, and its reviewer is ` +
+            "no known one to ask again: a person reads it",
+        );
+      }
+      ask({ lens: report.name!, reviewer: tag });
+    }
+  }
+  const lens = (asked: ReadonlyArray<LensPair>): Step => {
+    // A report asked of a named reviewer also stands for "any reviewer" of that lens.
+    const kept = asked.filter(
+      (pair) =>
+        pair.reviewer !== null ||
+        !asked.some((other) => other.lens === pair.lens && other.reviewer !== null),
+    );
+    return {
+      type: "lens",
+      round: rounds.round,
+      last: rounds.round >= max,
+      weight: plan.weight,
+      lenses: [...new Set(kept.map((pair) => pair.lens))],
+      pairs: kept,
+    };
+  };
+  if (pairs.length > 0) return lens(pairs);
   if (findings.length > 0) {
-    return { type: "fixRound", round: rounds.round, last: rounds.round >= max, findings };
+    if (rounds.round >= max) {
+      return skip(
+        `round ${rounds.round} of ${max} has ${findings.length} open blocker or major: no more rounds; ` +
+          "a person decides",
+      );
+    }
+    return { type: "fixRound", round: rounds.round, last: false, findings };
   }
-  return ready(`lens round ${rounds.round} clean on this head`);
+  const why = `lens round ${rounds.round} clean on this head`;
+  return input.pull.mergeable === "mergeable"
+    ? { type: "label", why }
+    : wait(`${why}, but GitHub has not said it merges yet`);
 }
+
+const header = (report: Report) =>
+  report.reviewer.startsWith("?")
+    ? `${report.name} (reviewer ${report.reviewer.slice(1) || "unnamed"})`
+    : `${report.name} (${report.reviewer})`;
 
 /** The url of the post with this body (the newest such), for the fix writer to read. */
 function postUrl(raw: ReadonlyArray<RawPost>, body: string): string | null {
