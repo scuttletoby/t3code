@@ -62,6 +62,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                    | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
 | [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":false}`                     | no  | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)     |
+| [`server.antigravityUsageLimits`](#serverantigravityusagelimits)             | `true`                                  | no  | [#1149](https://github.com/scuttletoby/t3code/issues/1149) |
 | [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                             | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
@@ -79,6 +80,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`projectOverride.mcpSubagentProfile`](#projectoverridemcpsubagentprofile)   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
 | [`projectOverride.handoff`](#projectoverridehandoff)                         | not set                                 | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
 | [`projectOverride.placementNeeds`](#projectoverrideplacementneeds)           | not set                                 | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`projectOverride.accountOrder`](#projectoverrideaccountorder)               | not set                                 | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
 | [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
 | [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
@@ -227,6 +229,10 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   account and why. Holding it is the pacing gate's call (`usagePacingGate`), which runs after the
   order on wherever the order left the task.
 - An instance the agent named itself is never moved.
+- A project may have its own order, which replaces this one for its tasks
+  ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
+- Only `delegate_task` on this server reads an order. Remote handoffs and `create_threads` read no
+  account order yet, neither a project's nor the server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -360,12 +366,19 @@ lens on `claude-fable-5-2` at `high`, the state question "What happens when this
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
 and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens); a field written out while `preset` is `off` does nothing. A fork update may change the
-preset's values; write the fields out to keep them fixed. Efforts an agent may not use are the model
-policy's, not this setting's.
+per lens, `weightRunners` per weight); a field written out while `preset` is `off` does nothing. A
+fork update may change the preset's values; write the fields out to keep them fixed. Efforts an
+agent may not use are the model policy's, not this setting's.
 
-Fields: `runner` and each `lensRunners` entry are `{driver, model, effort}` (a driver kind, not a
-provider instance), and a lens name is not a built-in object key such as `constructor`;
+Fields: `runner` and each `lensRunners` and `weightRunners` entry are `{driver, model, effort}` (a
+driver kind, not a provider instance), and a lens name is not a built-in object key such as
+`constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight the repo's
+config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A lens runs
+on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its change's
+`weightRunners` entry, else `runner`; the preset sets no weight runner, so without the field every
+lens keeps `runner`. To run normal changes at `medium` and every lens of a critical change at
+`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`. An
+unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
 `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
 rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
 `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
@@ -995,6 +1008,22 @@ thread, setting or install. Never more often than the provider status refresh.
 
 Switch off in `settings.json`: `"headlessUsageRefreshInterval": 0`.
 
+### `server.antigravityUsageLimits`
+
+Shows a Google account Antigravity instance's plan limits, read from the CLI's own `/usage` report
+(CLI 1.5.18 or later; it normally spends no model turn, and T3 calls no Google API). On by default. Each run
+reads that instance's own sign-in through a copy in a throwaway home folder, so it never reads or
+writes the real `~/.gemini` or the instance's own sign-in file; a sign-in to another account hides
+the old reading at once. A business account whose sign-in lives in the system keyring (no file of
+its own) is not read, as that keyring is shared with other accounts. Runs at most every 10 minutes, and
+only while [`headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) is on and the host
+may do background work (not locked, on battery or in low power, as the background activity
+settings say); a refresh of the provider or a turn that hits a usage limit asks again after a
+minute. A CLI that answers `/usage` with a model turn is not asked again until its version changes,
+also after a restart. API key and Vertex instances are not affected.
+
+Switch off in `settings.json`: `"antigravityUsageLimits": false`.
+
 ### `server.mcpProfiles`
 
 Named MCP profiles. A profile says which outside MCP servers (`servers`) and which groups of T3's
@@ -1328,6 +1357,40 @@ The profile a delegated child gets when nobody picked one for it. `inherit` (the
 its parent's profile. A child never gets more than its parent, also a task delegated from another
 machine (see `server.mcpProfiles`).
 
+#### A narrower profile picked by the starter (`delegate_task` `narrowMcpProfile`)
+
+A thread that delegates may name a profile for its sub-agent (`narrowMcpProfile` on `delegate_task`,
+[#875](https://github.com/scuttletoby/t3code/issues/875) PR 6, owner decision
+[#102](https://github.com/scuttletoby/t3code/issues/102)) to give it fewer tools, never more. It is
+checked last before the child is made: a name with no profile (or one this version cannot read) is
+refused `invalid_request`, and a profile that keeps anything the sub-agent would not get without it
+(this setting, cut to the parent's) is refused `capability_denied`, naming what it keeps. Nothing
+starts on a refusal. A pick that passes is recorded for the child's thread in
+`starter-mcp-profiles.json` in the server's state folder last before the child is made (after the
+agent slot gate, so a `slots_full` refusal writes nothing), and a call that stops before its child
+is made removes it again. Every read of the child's profile (its turns, its T3 tools, its own
+sub-agents and its tasks on other machines) cuts the pick to what the child would get without it,
+so a later change in Settings can never make it wider. The person's pick for the child
+(`mcpThreadProfiles`) still wins over it. Calls with the same `clientRequestId` agree on one pick:
+while one is starting the child, another that names a different pick (or none, against a pick) is
+refused; once the child is made, a retry keeps the first pick, and one that names a different pick
+is refused. A retry that names none drops a pick a stopped server left for a child it never made.
+A child counts as made when the thread store has it or its command has a receipt; when neither
+can be read, the call is refused and the record left as it is (a record only narrows). A task sent
+to another machine carries the pick, checked within the parent's profile, instead of the parent's.
+Per `clientRequestId` the first pick sent there stands, recorded once every check there passed: a
+retry (or a call at the same time) that names another is refused, and one that names none sends the
+first again.
+
+A pick whose profile is later deleted or broken refuses the child's turn; it never falls back to the
+wider default. While the file cannot be read (or a server has no state folder to read it from),
+every `delegate_task` child (and its own sub-agents) is refused its turn, and a new pick is refused; deleting the file gives each sub-agent the profile
+it would get without its starter's pick (never more than its parent's). Records stay after their
+thread is gone (a few dozen bytes each). A server downgraded to a version from before this ignores
+the file, so a running child with a pick gets the profile it would get without it, which is still
+never more than its parent's. The thread menu in the app shows a child's profile without the pick
+for now.
+
 ### `server.mcpThreadProfiles`
 
 The person's pick of profile per thread, by thread id. A pick wins over every default. At most 500
@@ -1432,6 +1495,8 @@ settings, not a tag on the thread, so a project has at most one orchestrator and
 setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/138)). The default,
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
 that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
+The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
+([assistant.md](assistant.md)).
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
@@ -1671,6 +1736,22 @@ server's needs, never none), and its text is kept. A project save that leaves th
 client) keeps the stored value, and one that sends back the kept text unchanged keeps it too (other
 text is refused); only `null` clears it, as for `playtest`.
 
+### `projectOverride.accountOrder`
+
+A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
+server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
+that project's tasks never move by order, even when the server has one. The order only decides
+moves by order: with `usagePacingGate` on, the pacing gate runs after it, reads no order, and can
+still move a task to another account of the same provider that has room. Remote handoffs and
+`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
+not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
+either is refused. A project save that leaves this key out (an older client) keeps the stored
+value; only `null` clears it, as for `playtest`.
+
+Set: the project's screen in **Settings → Fork**, section Account order. Its reset gives the project
+the server's order again.
+
 ### `client.calmSidebarEnabled`
 
 Turns on the calm sidebar on this device: the threads in `server.threadRoles` go to the top, and the
@@ -1777,6 +1858,9 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   reason, the slot gate's first; the counts stay. With `agentSlots` off it is `true`, with a
   reason and no counts: the machine sets no limit and does not count its agents. With no
   `factsCommand` set, only the slots decide.
+- `usage` (fork issue 1146): this machine's provider accounts for the fleet's Usage tab, below.
+  Left out on a server without a provider registry or usage hubs. Placement never reads it: a
+  `usage` it cannot decode never refuses a machine.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a
@@ -1810,6 +1894,42 @@ rule passes, ranked last; a linked machine without them is not. Its weight still
 or an unknown word keeps it out), and so does upstream's 5 % free-memory limit when memory was
 measured. With agent slots on, its gate checks again at launch; with them off, nothing checks,
 as in upstream's own launch on this machine.
+
+## Usage across linked machines
+
+Fork issue 1146. While the server the app is connected to has a linked machine (Linked
+environments in Settings → Labs, and at least one link), the Usage tab's limits start with
+**Across linked machines**: every provider account of that server and of every linked machine,
+once each. Without a linked machine nothing is added and the tab is upstream's.
+
+- **Read where they live.** Each machine reports its own accounts in its `t3_environment_read`
+  answer (`usage`, above): its providers with limits (as its own Limits show them) and the
+  accounts of its usage hubs. The server the app is connected to asks each linked machine for that
+  read over the existing link, the read placement makes: no new tool, credential or token. Sources
+  are one list in `apps/server/src/fork/fleetUsage/usageSnapshot.ts`; a new kind of usage (such as
+  the Antigravity usage command) joins it as one more entry.
+- **Once each, without the id.** An account is matched across machines by a hash of its stable id
+  (the provider's e-mail or credential fingerprint, with the workspace, as upstream's Limits key
+  it); no e-mail, fingerprint or instance id leaves the machine. It is named as the provider shows
+  it (the instance's name and the plan). A machine that reports the login without its workspace
+  (Codex reads it only with its limits) counts as the same account when that login has one known
+  workspace, as upstream's Limits match it; with two it is shown per machine (also from a machine
+  on an older version, which sends no hash without the workspace). An account with no
+  stable id is shown per machine, never merged. The hash is not salted (every machine must compute the same one), so it hides the id
+  from a casual reader, not from someone who already guesses the e-mail.
+- **Fresh or unknown.** The shown reading is the freshest one from a machine that answered now; its
+  age counts on that machine's own clock, so machines with different clocks are not mixed. A
+  reading older than 30 minutes, an account the provider gives no limits for, and an account only
+  on a machine that did not answer are grey "unknown" with why, never 0 or 100. A machine that
+  does not answer within 10 seconds, or whose version does not report usage, is unknown with why;
+  its accounts from its last answer stay listed, unknown. When the server the app is connected to
+  stops answering, the tab keeps its last answer but ages it on the app's own clock, which ticks
+  every minute: past 30 minutes an account is unknown, never its old numbers, and from a missed
+  refresh on the machine lines say how long they have not been refreshed. A machine relinked while a round runs is
+  unknown until the next round (at most a minute).
+- **Cost.** Nothing runs while nobody looks. One round asks every linked machine at once and serves
+  every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the
+  last answers live in memory until the server stops.
 
 ## Install the fork today
 

@@ -1,7 +1,8 @@
 /**
  * Fork: the agent slot gate on `delegate_task` and every route that starts an agent. `fixed` reads
  * only the settings; `observe` runs the capacity rule beside it; `enforce` (default) lets it decide.
- * Memory only; held slots come from the wait store (`attachReservations`).
+ * Memory only; held slots come from the wait store (`attachReservations`), and the agent costs
+ * learned from finished runs from `agent-peaks.json` (`AgentPeaksFile`, dynamic slots D5).
  */
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -64,6 +65,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
@@ -71,10 +73,13 @@ import * as Semaphore from "effect/Semaphore";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
+import * as AgentPeaksFile from "./AgentPeaksFile.ts";
 import { makeSlotObserver } from "./SlotObserver.ts";
 
 /** `enforce`: how often the gate reads the machine between asks. */
 const ENFORCE_SAMPLE_INTERVAL = Duration.seconds(30);
+/** How long a stop waits for the learned agent costs to reach the disk (a hung disk: no longer). */
+const PEAKS_SAVE_ON_STOP_TIMEOUT = Duration.seconds(2);
 
 /**
  * Settings that cannot be read: the gate keeps the fixed limit of agents on this machine (the
@@ -672,9 +677,54 @@ const make = Effect.gen(function* () {
   const runPeaks = new Map<string, number>();
   /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
-   * D5). Memory only: a restart learns again from the rule's start costs, never lower ones.
+   * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
+   * over `layerOver` without it keeps them in memory only), so a restart goes on from them.
    */
-  let agentPeaks: AgentPeaks = {};
+  const peaksFile = yield* Effect.serviceOption(AgentPeaksFile.AgentPeaksFile);
+  let agentPeaks: AgentPeaks = Option.isSome(peaksFile)
+    ? yield* peaksFile.value.load(CAPACITY_RULE)
+    : {};
+  /**
+   * A decision only wakes the writer, a fiber of its own that writes the newest peaks (the whole
+   * history) one write at a time, so a slow or hung disk never delays an admission. A stop writes
+   * what is still new within `PEAKS_SAVE_ON_STOP_TIMEOUT`; a crash leaves the file runs behind.
+   */
+  const wakeWriter = yield* Queue.sliding<void>(1);
+  if (Option.isSome(peaksFile)) {
+    const file = peaksFile.value;
+    const writing = yield* Semaphore.make(1);
+    /** The peaks on disk (or read from it): the newest are written only when they differ. */
+    let written = agentPeaks;
+    const writeNewest = Effect.suspend(() => {
+      const peaks = agentPeaks;
+      return peaks === written
+        ? Effect.void
+        : file.save(peaks).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                written = peaks;
+              }),
+            ),
+          );
+    }).pipe(writing.withPermits(1));
+    yield* Queue.take(wakeWriter).pipe(
+      Effect.andThen(writeNewest),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+    // Added after the writer, so it runs first at a stop: the writer's write ends, then this one.
+    yield* Effect.addFinalizer(() =>
+      writeNewest.pipe(
+        Effect.timeout(PEAKS_SAVE_ON_STOP_TIMEOUT),
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            "agent slots: the newest learned agent costs could not be kept on disk before the stop",
+            { cause },
+          ),
+        ),
+      ),
+    );
+  }
 
   /** A child the gate started is no longer running or starting: its run's peak teaches its kind. */
   const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
@@ -683,14 +733,32 @@ const make = Effect.gen(function* () {
     if (peakMb === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
     const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
+    if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
     const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     if (afterMb !== beforeMb) {
       yield* Effect.logInfo("agent slots: an agent kind's cost learned from its last runs", {
         kind,
         peakMb,
+        runs: agentPeaks[kind]?.length ?? 0,
         beforeMb,
         afterMb,
       });
+    }
+  });
+
+  /**
+   * Started children neither named by a start entry nor shown running (`visible`) have ended: each
+   * run's peak teaches its kind. After every decision's and every 30 s sample's reading, so an end is
+   * seen within a sample (a child resumed before a decision would merge two runs). Under the semaphore.
+   */
+  const endFinishedRuns = Effect.fn("SlotGate.endFinishedRuns")(function* (
+    visible: ReadonlySet<string>,
+  ) {
+    const named = new Set((yield* Ref.get(entries)).flatMap((entry) => entry.childThreadId ?? []));
+    for (const [threadId, kind] of kinds) {
+      if (named.has(threadId) || visible.has(threadId)) continue;
+      kinds.delete(threadId);
+      yield* runEnded(threadId, kind);
     }
   });
 
@@ -757,12 +825,7 @@ const make = Effect.gen(function* () {
       read.running.map((agent) => agent.threadId),
       nowMs,
     );
-    const named = new Set((yield* Ref.get(entries)).flatMap((entry) => entry.childThreadId ?? []));
-    for (const [threadId, kind] of kinds) {
-      if (named.has(threadId) || read.visible.has(threadId)) continue;
-      kinds.delete(threadId);
-      yield* runEnded(threadId, kind);
-    }
+    yield* endFinishedRuns(read.visible);
     const state = ruleState;
     const peaks = agentPeaks;
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
@@ -1540,6 +1603,8 @@ const make = Effect.gen(function* () {
     const running = yield* readRunning;
     const nowMs = yield* Clock.currentTimeMillis;
     yield* readAndStep(running?.running.map((agent) => agent.threadId) ?? [], nowMs);
+    // A count read that failed shows no runs: none is taken for ended on it.
+    if (running !== undefined) yield* endFinishedRuns(running.visible);
   }).pipe(
     semaphore.withPermits(1),
     // A failure or a crash (a defect) of one reading only waits for the next: the timer never ends.
@@ -1641,11 +1706,18 @@ const make = Effect.gen(function* () {
   });
 });
 
-/** The gate over a given read of the running agents (tests give their own). */
+/**
+ * The gate over a given read of the running agents (tests give their own). With no
+ * `AgentPeaksFile` to read, the learned agent costs are memory only.
+ */
 export const layerOver = Layer.effect(SlotGate, make);
 
 /**
- * The server's gate, reading the running agents through `ActiveRunShells`. One constant, so
- * runtimeLayer.ts and server.ts share one gate (layers memoize by reference).
+ * The server's gate, reading the running agents through `ActiveRunShells` and keeping the learned
+ * agent costs in the state folder (`AgentPeaksFile`, a requirement here so a server wired without
+ * it is a type error, not a gate that forgets on every restart). One constant, so runtimeLayer.ts
+ * and server.ts share one gate (layers memoize by reference).
  */
-export const layer = layerOver.pipe(Layer.provide(ActiveRunShells.layer));
+export const layer = layerOver.pipe(
+  Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer)),
+);
