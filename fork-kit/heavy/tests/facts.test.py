@@ -1167,7 +1167,7 @@ class Holds(Case):
                 self.light(uid, 500)                # idle (at most inUseFromMb, 1024): holds nothing
                 self.assertEqual(self.held()[2], {})
                 self.light(uid, 1500)
-                code, out, _ = self.cli([T3CAP, '64'])   # t3-capacity, the callers' command, names it
+                code, out, _ = self.cli([T3CAP, '--long', '64'])   # t3-capacity, the callers' command, names it
                 self.assertEqual(code, 0, out)
                 self.assertEqual(out.splitlines()[1], 'reservations: ci-light:2048MB(using 1500,holding 548)')
                 self.holds({'label': 'ci-light', 'cgroup': cgroup, 'users': [hf.user_name()]})
