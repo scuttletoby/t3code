@@ -607,18 +607,7 @@
         "const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)",
         "forkMcpProfile, // Fork (MCP profile)",
         "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import * as ForkCalmList from \"./fork/calmSidebar/calmSidebarList\"; // Fork (calm sidebar)",
-          "readonly forkTop?: ForkCalmList.Top; // Fork (calm sidebar): role rows, drawn above the list",
-          "...ForkCalmList.topThreads(input.forkTop), // Fork (calm sidebar): role rows lead, as drawn",
-          "ForkCalmList.setTopSections(sectionByThreadKey, input.forkTop); // Fork (calm sidebar)",
-          "...ForkCalmList.parkedKeys(input.forkTop, settledThreads, snoozedThreads), // Fork (calm sidebar)",
-          "...forkCalm.topRows(renderThreadRow), // Fork (calm sidebar): after the drafts, as jumps go"
-        ]
-      }
+      ]
     },
     "apps/web/src/components/chat/ChatHeader.tsx": {
       "why": "The thread header shows the thread's role badge, Assistant or Orchestrator (calm sidebar, #878 CAL3): one import and one element after upstream's linked-environment badge, hidden while the title is renamed; the badge and its rule are in fork/calmSidebar/ForkThreadRoleBadge.tsx.",
