@@ -998,6 +998,23 @@ margin, not 150 % of it), so it never keeps the gate "elevated" for good; while 
 pressure seen, such a reading keeps the 150 % bar. A reading of the 30-second timer that fails or
 crashes is logged and the timer goes on. Settings that cannot be read give the fixed 10 too (with a
 warning), never no limit.
+
+**The host kit (#882 D8).** On Linux with the host kit installed (`fork-kit/heavy`: its release in use
+has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last, for a start the
+rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
+counts what the server does not see (heavy's jobs and their reservations, other users' work and
+reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
+start, the starts before it that show no run yet and the held slots, at their learned costs). The
+kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
+kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
+covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+that gives no answer (a timeout, a broken answer, a path some other user could change, which is
+never run) leaves the gate's own rule to decide, with one warning in the log until it answers
+again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
+never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
+5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
 switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
