@@ -90,16 +90,19 @@ def prepare(android_dir, app_name):
         raise Refused(f"{strings} has no single app_name string")
     escaped = app_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "\\'")
     strings.write_text(pattern.sub(lambda m: m.group(1) + escaped + m.group(3), text))
+    root = ET.parse(manifest).getroot()
+    # Only <application>'s own meta-data: expo-updates reads ENABLED there and nowhere else.
     metas = [(m.get(ANDROID_NS + "name", ""), m.get(ANDROID_NS + "value", ""))
-             for m in ET.parse(manifest).getroot().iter("meta-data")]
+             for m in (root.findall("application/meta-data") if root.tag == "manifest" else [])]
     # An early check only: the one that counts reads the built APK's merged manifest (verify_apk).
     return {"strings": str(strings), "updates_entries": updates_off(metas, manifest)}
 
 
 def updates_off(metas, where):
-    """`metas` are a manifest's meta-data (name, value) pairs. expo-updates is in the app, so its ENABLED
-    entry must be there exactly once and be false; no entry means its config moved, not that it is off.
-    Returns how many updates entries there are."""
+    """`metas` are the (name, value) pairs of the meta-data directly under a manifest's <application>,
+    the only ones expo-updates reads (a missing ENABLED there means on). expo-updates is in the app, so its
+    ENABLED entry must be there exactly once and be false; no entry means its config moved, not that it
+    is off. Returns how many updates entries there are."""
     updates = [(n, v) for n, v in metas if n.startswith(UPDATES_PREFIX)]
     enabled = [v for n, v in updates if n == UPDATES_PREFIX + "ENABLED"]
     if enabled != ["false"]:
@@ -110,14 +113,20 @@ def updates_off(metas, where):
 
 
 def xmltree_metas(text):
-    """The meta-data (name, value) pairs of `aapt2 dump xmltree --file AndroidManifest.xml` output. A value
-    is what aapt2 compiled: a boolean prints bare (false), a string quoted ("false"); a reference or any
-    other kind is kept as printed, so it never reads as false."""
-    metas, current = [], None
-    for line in text.splitlines():
-        line = line.strip()
+    """The (name, value) pairs of the meta-data directly under <manifest><application> in `aapt2 dump
+    xmltree --file AndroidManifest.xml` output; meta-data anywhere else (an activity's, a service's) is
+    not read, as expo-updates does not read it. aapt2 indents an element deeper than its parent, so the
+    indent gives each element's path. A value is what aapt2 compiled: a boolean prints bare (false), a
+    string quoted ("false"); a reference or any other kind is kept as printed, so it never reads as false."""
+    metas, current, path = [], None, []  # path: (indent, element name) from the root down
+    for raw in text.splitlines():
+        line = raw.strip()
         if line.startswith("E: "):
-            current = {} if line.split()[1] == "meta-data" else None
+            indent = len(raw) - len(raw.lstrip())
+            while path and path[-1][0] >= indent:
+                path.pop()
+            path.append((indent, line.split()[1]))
+            current = {} if [name for _, name in path] == ["manifest", "application", "meta-data"] else None
             if current is not None:
                 metas.append(current)
         elif line.startswith("A: ") and current is not None:
