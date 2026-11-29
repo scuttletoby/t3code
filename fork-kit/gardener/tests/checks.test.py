@@ -980,6 +980,83 @@ class ReviewTiers(Check):
             self.assertNotIn('secret words', f.read())
 
 
+HEAVY = os.path.join(os.path.dirname(gf.KIT), 'heavy')
+T3CAP = os.path.join(HEAVY, 'bin', 't3-capacity')
+sys.path.insert(0, os.path.join(HEAVY, 'tests'))
+import reservation_vectors as rv  # noqa: E402
+
+
+class Reservations(Check):
+    """The daily reminder of memory reservations, over the heavy kit's own t3-capacity --reservations from this
+    checkout, run on fork-kit/heavy/tests/reservation-vectors.json: the rules of a line, one source with the gate."""
+
+    def setUp(self):
+        super().setUp()
+        self.doc = rv.load()
+        self.now = rv.now(self.doc)
+        self.reserve = os.path.join(self.tmp, 'reserve.d')
+        self.env = {'HEAVY_TESTING': '1', 'T3_CAPACITY_NOW': self.doc['now'], 'T3_CAPACITY_RESERVE_DIR': self.reserve}
+
+    def test_every_vector_case(self):
+        for case in self.doc['cases']:
+            with self.subTest(case=case['name']):
+                shutil.rmtree(self.reserve, ignore_errors=True)
+                rv.write_case(case, self.reserve, self.now, os.path.join(self.tmp, 'work'),
+                              os.path.join(self.tmp, 'gone'))
+                found = self.run_check('reservations', {'command': T3CAP, 'soonDays': self.doc['soonDays']})
+                self.assertEqual(self.ids(found), sorted(case['expect']['gardener']), found)
+                for f in found:
+                    self.assertTrue(f['where'].startswith(self.reserve + os.sep), f)
+                    self.assertTrue(f['fix'], f)
+
+    def test_the_finding_names_the_line_its_size_folder_and_end(self):
+        work = os.path.join(self.tmp, 'work')
+        os.makedirs(self.reserve)
+        os.makedirs(work)
+        with open(os.path.join(self.reserve, 'game.conf'), 'w') as f:
+            f.write(f'1536 {work}/ until=2026-12-24\n')
+        [f] = self.run_check('reservations', {'command': T3CAP})
+        self.assertEqual((f['id'], f['severity']), ('reservations.active', 'info'))
+        self.assertEqual(f['text'], f'reservation game.conf:1 holds 1536 MB for {work}/ until 2026-12-24')
+        self.assertEqual(f['where'], os.path.join(self.reserve, 'game.conf'))
+
+    def test_soon_days_decides_ending(self):
+        rv.write_case({'files': {'r.conf': {'text': '1 {work} until=2026-12-01\n', 'ageHours': 1}}}, self.reserve,
+                      self.now, os.path.join(self.tmp, 'work'), '')
+        self.assertEqual(self.ids(self.run_check('reservations', {'command': T3CAP})), ['reservations.active'])
+        self.assertEqual(self.ids(self.run_check('reservations', {'command': T3CAP, 'soonDays': 4})),
+                         ['reservations.ending'])
+        for bad in (-1, 366, 'two', True):
+            with self.subTest(bad=bad):
+                self.run_check('reservations', {'command': T3CAP, 'soonDays': bad}, code=1)
+                self.assertIn('soonDays', self.last_stderr)
+
+    def test_reserve_dir_option_names_the_folder(self):
+        other = os.path.join(self.tmp, 'other.d')
+        rv.write_case({'files': {'r.conf': {'text': '1 /x until=2026-11-01\n', 'ageHours': 1}}}, other, self.now,
+                      os.path.join(self.tmp, 'work'), '')
+        found = self.run_check('reservations', {'command': T3CAP, 'reserveDir': other})
+        self.assertEqual([(f['id'], f['where']) for f in found], [('reservations.expired', other + '/r.conf')])
+        self.run_check('reservations', {'command': T3CAP, 'reserveDir': 'relative/dir'}, code=1)
+
+    def test_no_folder_and_not_installed(self):
+        self.assertEqual(self.run_check('reservations', {'command': T3CAP}), [])
+        found = self.run_check('reservations', {'command': os.path.join(self.tmp, 'no-t3-capacity')})
+        self.assertEqual(self.ids(found), ['reservations.not-installed'])
+
+    def test_a_tool_that_fails_or_prints_no_listing_fails_the_check(self):
+        for name, body, why in (
+                ('crash', 'import sys; sys.exit(3)', 'exited with 3'),
+                ('wrapper', 'print("OK: free=1MB need=1MB available=1MB swapfree=0MB disk=off")', 'gave no listing'),
+                ('other', 'print(\'{"v": 2, "entries": []}\')', 'gave no listing'),
+                ('state', 'print(\'{"v": 1, "at": "2026-11-28T12:00:00+00:00", "entries": [{"state": "odd"}]}\')',
+                 "state 'odd'")):
+            with self.subTest(name=name):
+                tool = self.script(name, body)
+                self.run_check('reservations', {'command': tool}, code=1)
+                self.assertIn(why, self.last_stderr)
+
+
 class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
@@ -1001,6 +1078,16 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
+    'reservations: an entry that ends within soonDays is ending': (
+        'checks/reservations', "    if left <= datetime.timedelta(days=soon_days):", "    if False:",
+        'Reservations.test_soon_days_decides_ending'),
+    'reservations: an expired entry is a warning of its own': (
+        'checks/reservations', "    if state == 'expired':", "    if state == 'never':",
+        'Reservations.test_every_vector_case'),
+    'reservations: a missing folder is reported': (
+        'checks/reservations', "    if e.get('folderMissing'):", "    if False:", 'Reservations.test_every_vector_case'),
+    'reservations: a listing that is not one is a failed check': (
+        'checks/reservations', "listing.get('v') == 1 and", "True and", 'Reservations.test_a_tool_that_fails_or_prints_no_listing_fails_the_check'),
     'review-tiers: only lens comments from before the merge count': (
         'checks/review-tiers', "        keep = [c for c in comments if ((c.get('createdAt') or '') <= merged) == before]",
         "        keep = comments if before else []",
