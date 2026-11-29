@@ -948,6 +948,9 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     # tip is the head of a merged or closed pull request of this repository is that pull request's work, but only
     # outside the base: a worktree made from main whose tip such a head happens to be is still no work. Outside means
     # git says "not in" for each of origin's and the local base branch that exists; no base branch, or no answer, keeps.
+    # In a shallow clone git can wrongly say "not in" for a pull request's head that main does hold (the history that
+    # links them was not fetched). That is harmless: it only lets the branch on to the checks below, which still need
+    # that pull request to be named like the branch and ended, a clean tree, no refs of its own, and the rest.
     upstream = git(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
     subjects = git(path, 'reflog', 'show', '--format=%gs', f'refs/heads/{branch}').splitlines()
     bases = [ref for ref in (f'refs/remotes/origin/{default}', f'refs/heads/{default}')
@@ -959,8 +962,10 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         doubt = branch_work.no_work_doubt(subjects, default)
         if doubt:
             return Refusal('reflog cannot tell', f'{branch}: no commit of its own in its reflog, but {doubt}')
-        return Refusal('no commits of its own', f'{branch} was only made, rebased or moved here, and its tip is in '
-                       f'{default} or no merged or closed pull request\'s head')
+        tip = (f'there is no {default} here to compare its tip with' if not bases else
+               f'its tip is in {default}' if not outside else
+               'its tip is no merged or closed pull request\'s head')
+        return Refusal('no commits of its own', f'{branch} was only made, rebased or moved here, and {tip}')
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.

@@ -274,6 +274,13 @@ clone **of that GitHub repository** (by the `origin` URL in the folder's own git
 | `orphaned worktree`            | its `.git` file names a git folder that is gone (main repository removed): kept, but no error (exit 0)                                                                 |
 | `unknown parent`               | tmp: its git folder is not there but may be elsewhere (see [`tmp`](#tmp)): kept, but no error (exit 0)                                                                 |
 
+`no commits of its own` says which case it is: the tip is in the base, it is no ended pull request's head, or
+there is no base here to compare it with (neither `origin/<default>` nor `<default>`). "In the base" trusts this
+folder's own `origin/<default>` and `<default>`: a branch made from another ref (`upstream/main`, a `FETCH_HEAD` of
+GitHub's main) whose tip is a merged pull request's head counts as that pull request's work, even when GitHub's main
+holds it. Nothing is lost: it still needs that pull request's branch name, a clean tree and every later check, and
+the tip is on GitHub.
+
 A pull request closed without a merge finishes its branch's worktree as a merged one does (#982): GitHub keeps
 its head (`refs/pull/<n>/head`), and the branch stays in the clone, so the same checks show nothing is only there.
 A full clone still goes only when GitHub has every commit in it, and a closed pull request's head counts as on
