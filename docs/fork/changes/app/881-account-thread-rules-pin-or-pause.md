@@ -2,4 +2,4 @@
 - Why: The person keeps one thread on its account while the rest follow the order.
 - Setting: `server.accountThreadRules`
 - Default: off (no rules: every thread follows the order)
-- PR: [#0](https://github.com/scuttletoby/t3code/pull/0)
+- PR: [#1376](https://github.com/scuttletoby/t3code/pull/1376)
