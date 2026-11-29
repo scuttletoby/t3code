@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - the thin real file-system adapter at the end opens handles with node:fs.
 // Fork only (host tools, design docs/fork/host-tools.md §9): the reader, stage 1.4. The core of `host_read`,
-// `host_stat` and `host_list` (no tool wiring yet). It follows the path layer's contract (hostPath.ts): resolve, decide,
-// open `real` without following a link at its last part, then read the opened handle's own final path and run it
-// through `resolveHostPath` and `decide` again, refusing any change (a link swapped in between the two calls), and
-// check the handle itself: a file for a read (link count 1, no hard links), a folder for a listing. A file system
-// that cannot say what it opened is refused (fail closed). Every file system call is injected, so it runs on any CI.
+// `host_stat` and `host_list` (no tool wiring yet). It follows the path layer's contract (hostPath.ts): resolve, decide
+// (also the keys a path refusal carries, so nothing below a secret tells what exists there), open `real` as a bare
+// handle that reads nothing (Linux O_PATH: no device, pipe or cloud file is opened, a link at the last part is the
+// link itself), then read the handle's own final path and run it through `resolveHostPath` again, refusing any change
+// (a link swapped in between the two calls), and check the handle itself: a file for a read (link count 1, no hard
+// links), a folder for a listing. Only then is it read, through that handle. A file system that cannot say what it
+// opened is refused before any open (`unsupported`). Every file system call is injected, so it runs on any CI.
 import * as NodeFSP from "node:fs/promises";
 
 import {
@@ -30,7 +32,7 @@ export const HOST_READ_MAX_BYTES = 1024 * 1024;
 export const HOST_LIST_MAX_ENTRIES = 2000;
 
 export interface HostHandleStat {
-  /** What the handle is ("link" never: a handle is opened on the target, and the open refuses a link). */
+  /** What the handle is ("link": a link swapped in at the last part, opened as itself). */
   readonly kind: EntryKind;
   /** Hard link count. */
   readonly links: number;
@@ -43,24 +45,26 @@ export interface HostListEntry {
   readonly kind: EntryKind;
 }
 
-/** One opened file or folder. */
+/** One opened file or folder; `read` and `list` are called only after `stat` said it is a file or a folder. */
 export interface HostReadHandle {
   /** The OS's own final path of this handle (Linux /proc/self/fd), or undefined when this computer cannot say. */
   readonly finalPath: () => Promise<string | undefined>;
   readonly stat: () => Promise<HostHandleStat>;
-  /** Up to `length` bytes from `position` (fewer at the end of the file). */
+  /** Up to `length` bytes from `position` (fewer at the end of the file), read from this very file. */
   readonly read: (position: number, length: number) => Promise<Uint8Array>;
-  /** A folder's entries, links not followed. */
+  /** This very folder's entries, links not followed. */
   readonly list: () => Promise<ReadonlyArray<HostListEntry>>;
   readonly close: () => Promise<void>;
 }
 
 export interface HostReadFs extends HostPathFs {
+  /** Whether `finalPath` can say what a handle is. When false, every request is refused before anything is opened. */
+  readonly confirmsHandles: boolean;
   /**
-   * Opens `real` read only, never following a link at its last part (refused with code ELOOP), never waiting on a pipe.
-   * `dir` asks for a folder (ENOTDIR otherwise), `any` takes a file or a folder.
+   * Opens `real` as a bare handle that reads nothing and has no side effect of an open (a device, a pipe or a cloud
+   * file is not opened): a link at its last part is the link itself (or the open fails with ELOOP).
    */
-  readonly open: (real: string, as: "file" | "dir" | "any") => Promise<HostReadHandle>;
+  readonly open: (real: string) => Promise<HostReadHandle>;
 }
 
 export interface HostReaderOptions {
@@ -81,8 +85,14 @@ export type HostReadRefusalKind =
   /** The path layer refused the path, or the request is malformed. */
   | "path"
   | "missing"
-  /** The opened handle is not the path that was decided (a link swapped in), or this computer cannot say. */
+  /** The account may not open or read it (EACCES, EPERM). */
+  | "denied"
+  /** The open or read failed otherwise (EIO and the rest); the code is in the reason. */
+  | "io"
+  /** The opened handle is not the path that was decided (a link swapped in), or the file changed while it was read. */
   | "changed"
+  /** This computer cannot confirm which file a handle is, so host tools never open anything here (macOS, Windows). */
+  | "unsupported"
   | "not-file"
   | "not-dir"
   | "hard-link"
@@ -110,7 +120,9 @@ export type HostReadResult =
       readonly ok: true;
       readonly op: "read";
       readonly real: string;
+      /** The file's size and modified time when this page was read: a change between pages shows in them. */
       readonly size: number;
+      readonly modifiedMs: number;
       readonly offset: number;
       readonly bytes: Uint8Array;
       /** More of the file is left after these bytes (read again from `offset + bytes.length`). */
@@ -128,7 +140,10 @@ export type HostReadResult =
       readonly ok: true;
       readonly op: "list";
       readonly real: string;
-      /** Sorted by name, at most `HOST_LIST_MAX_ENTRIES`. */
+      /**
+       * Sorted by name, at most `HOST_LIST_MAX_ENTRIES`; no paging past them (`host_search` reaches the rest). The
+       * whole folder is read and sorted first.
+       */
       readonly entries: ReadonlyArray<HostListed>;
       /** How many entries the folder has; more than `entries.length` when the listing was cut. */
       readonly total: number;
@@ -145,6 +160,23 @@ const codeOf = (error: unknown): string | undefined => {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" ? code : undefined;
 };
+
+/** An open or read that threw. */
+function failed(error: unknown, real: string, what: "opened" | "read"): HostReadRefusal {
+  const code = codeOf(error);
+  // The path layer checked every folder above and the last part: one of them changed since.
+  if (code === "ELOOP" || code === "ENOTDIR") {
+    return refusal(
+      "changed",
+      `${real} changed after it was checked (a part became a link or a file); refused. Ask again to check it anew.`,
+    );
+  }
+  if (code === "ENOENT") return refusal("missing", `Nothing is at ${real}.`);
+  if (code === "EACCES" || code === "EPERM") {
+    return refusal("denied", `This account may not open ${real} (${code}).`);
+  }
+  return refusal("io", `${real} could not be ${what}${code === undefined ? "" : ` (${code})`}.`);
+}
 
 /** The keys of one name inside an already checked folder, as `resolveHostPath` would make them. */
 function childKeys(
@@ -205,46 +237,37 @@ export async function hostRead(
       ? {}
       : { caseSensitiveVolume: options.caseSensitiveVolume }),
   };
-  const resolved = await resolveHostPath(request.path, resolveOptions);
-  if (!resolved.ok) return refusal("path", `Host tools refuse this path: ${resolved.reason}.`);
-  // A stat shows what a read would: it is decided as a read.
+  if (options.fs.confirmsHandles !== true) {
+    return refusal(
+      "unsupported",
+      "Host tools cannot yet confirm which file they open on this computer, so they open nothing here.",
+    );
+  }
   const decideOp = op === "list" ? "list" : "read";
-  const first = checkDecision(decideOp, resolved, options);
-  if (first !== null) return first;
+  const resolved = await resolveHostPath(request.path, resolveOptions);
+  if (!resolved.ok) {
+    // What the path layer says may depend on what exists there: a policy refusal of those keys comes first.
+    for (const keys of resolved.decideFirst) {
+      const refused = checkDecision(decideOp, keys, options);
+      if (refused !== null) return refused;
+    }
+    return refusal("path", `Host tools refuse this path: ${resolved.reason}.`);
+  }
+  // A stat shows what a read would: it is decided as a read.
+  const refused = checkDecision(decideOp, resolved, options);
+  if (refused !== null) return refused;
   if (resolved.missing > 0) return refusal("missing", `Nothing is at ${resolved.real}.`);
 
   let handle: HostReadHandle;
   try {
-    handle = await options.fs.open(
-      resolved.real,
-      op === "list" ? "dir" : op === "read" ? "file" : "any",
-    );
+    handle = await options.fs.open(resolved.real);
   } catch (error) {
-    const code = codeOf(error);
-    if (code === "ELOOP") {
-      return refusal(
-        "changed",
-        `${resolved.real} became a link after it was checked; refused. Ask again to follow the new link.`,
-      );
-    }
-    if (code === "ENOENT") return refusal("missing", `Nothing is at ${resolved.real}.`);
-    if (code === "ENOTDIR") return refusal("not-dir", `${resolved.real} is not a folder.`);
-    if (code === "EISDIR") {
-      return refusal("not-file", `${resolved.real} is a folder; list it instead.`);
-    }
-    return refusal(
-      "path",
-      `${resolved.real} could not be opened${code === undefined ? "" : ` (${code})`}.`,
-    );
+    return failed(error, resolved.real, "opened");
   }
   try {
     return await readOpened(handle, op, offset, resolved, resolveOptions, options);
   } catch (error) {
-    const code = codeOf(error);
-    return refusal(
-      "path",
-      `${resolved.real} could not be read${code === undefined ? "" : ` (${code})`}.`,
-    );
+    return failed(error, resolved.real, "read");
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -258,11 +281,19 @@ async function readOpened(
   resolveOptions: Parameters<typeof resolveHostPath>[1],
   options: HostReaderOptions,
 ): Promise<HostReadResult> {
-  // The contract's second way: what was opened must be what was decided, checked again against the current policy.
+  const stat = await handle.stat();
+  if (stat.kind !== "file" && stat.kind !== "dir") {
+    return refusal(
+      "changed",
+      `${resolved.real} became ${stat.kind === "link" ? "a link" : "a device, pipe or socket"} after it was checked; refused. Ask again to check it anew.`,
+    );
+  }
+  // The contract's second way: what was opened must be what was decided. Same keys under the same policy is the same
+  // decision (`decide` is pure), so it is not decided again.
   const final = await handle.finalPath();
   if (final === undefined) {
     return refusal(
-      "changed",
+      "unsupported",
       "This computer cannot confirm which file was opened, so host tools refuse to read it.",
     );
   }
@@ -278,11 +309,7 @@ async function readOpened(
       `What was opened for ${resolved.real} is another place (${final}); a link was swapped in after the check. Refused.`,
     );
   }
-  const decideOp = op === "list" ? "list" : "read";
-  const second = checkDecision(decideOp, again, options);
-  if (second !== null) return second;
 
-  const stat = await handle.stat();
   if (op === "list") {
     if (stat.kind !== "dir") return refusal("not-dir", `${resolved.real} is not a folder.`);
     const all = [...(await handle.list())].sort((a, b) =>
@@ -297,13 +324,8 @@ async function readOpened(
     });
     return { ok: true, op, real: again.real, entries, total: all.length };
   }
-  if (stat.kind !== "file" && !(op === "stat" && stat.kind === "dir")) {
-    return refusal(
-      stat.kind === "dir" ? "not-file" : "path",
-      stat.kind === "dir"
-        ? `${resolved.real} is a folder; list it instead.`
-        : `${resolved.real} is a device, pipe or socket; refused.`,
-    );
+  if (op === "read" && stat.kind === "dir") {
+    return refusal("not-file", `${resolved.real} is a folder; list it instead.`);
   }
   // A hard link is another name of a file that may sit in a secret place; it cannot be seen by path.
   if (stat.kind === "file" && stat.links > 1) {
@@ -324,11 +346,22 @@ async function readOpened(
   }
   const length = Math.max(0, Math.min(HOST_READ_MAX_BYTES, stat.size - offset));
   const bytes = length === 0 ? new Uint8Array(0) : await handle.read(offset, length);
+  if (length > 0) {
+    // A write during the read can mix two versions in one page.
+    const after = await handle.stat();
+    if (after.size !== stat.size || after.modifiedMs !== stat.modifiedMs) {
+      return refusal(
+        "changed",
+        `${resolved.real} changed while it was read; read it again (from offset 0 if earlier pages matter).`,
+      );
+    }
+  }
   return {
     ok: true,
     op,
     real: again.real,
     size: stat.size,
+    modifiedMs: stat.modifiedMs,
     offset,
     bytes,
     truncated: offset + bytes.length < stat.size,
@@ -342,27 +375,43 @@ const kindOf = (entry: {
 }): EntryKind =>
   entry.isSymbolicLink() ? "link" : entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "other";
 
+// Linux O_PATH (asm-generic value): a bare handle that opens nothing. The few architectures with another value (alpha,
+// parisc, sparc) are not ones Node ships for; anything not listed below is refused as unsupported.
+const O_PATH = 0o10000000;
+const O_PATH_ARCHES = new Set([
+  "x64",
+  "arm64",
+  "arm",
+  "ia32",
+  "ppc64",
+  "s390x",
+  "riscv64",
+  "loong64",
+]);
+
 /**
- * The real file system of this computer for the reader. Only Linux can say what a handle is (/proc/self/fd), so on
- * macOS and Windows `finalPath` is undefined and every read is refused until their own ways (F_GETPATH,
- * GetFinalPathNameByHandleW) are added.
+ * The real file system of this computer for the reader. Only Linux can say what a handle is (/proc/self/fd) and open
+ * one that reads nothing (O_PATH), so on macOS and Windows every request is refused before any open until their own
+ * ways (F_GETPATH, GetFinalPathNameByHandleW, and an open without side effects) are added.
  */
-export function makeNodeHostReadFs(base: HostPathFs, platform: NodeJS.Platform): HostReadFs {
+export function makeNodeHostReadFs(
+  base: HostPathFs,
+  platform: NodeJS.Platform,
+  arch: NodeJS.Architecture,
+): HostReadFs {
   const flags = NodeFSP.constants;
+  const confirmsHandles = platform === "linux" && O_PATH_ARCHES.has(arch);
   return {
     ...base,
-    open: async (real, as) => {
-      // O_NOFOLLOW: a link at the last part fails with ELOOP. O_NONBLOCK: a pipe swapped in does not hang the open.
-      const mode =
-        flags.O_RDONLY |
-        (flags.O_NOFOLLOW ?? 0) |
-        (flags.O_NONBLOCK ?? 0) |
-        (flags.O_NOCTTY ?? 0) |
-        (as === "dir" ? (flags.O_DIRECTORY ?? 0) : 0);
-      const file = await NodeFSP.open(real, mode);
+    confirmsHandles,
+    open: async (real) => {
+      if (!confirmsHandles) throw Object.assign(new Error("no bare handles"), { code: "ENOSYS" });
+      // O_PATH | O_NOFOLLOW: a link at the last part is opened as the link itself, nothing is read or opened for real.
+      const file = await NodeFSP.open(real, O_PATH | flags.O_NOFOLLOW);
+      // The handle's own magic link: reopening it reaches this very file, whatever its path is now.
       const proc = `/proc/self/fd/${file.fd}`;
       return {
-        finalPath: async () => (platform === "linux" ? NodeFSP.readlink(proc) : undefined),
+        finalPath: () => NodeFSP.readlink(proc),
         stat: async () => {
           const stat = await file.stat();
           return {
@@ -373,14 +422,19 @@ export function makeNodeHostReadFs(base: HostPathFs, platform: NodeJS.Platform):
           };
         },
         read: async (position, length) => {
-          const buffer = new Uint8Array(length);
-          const { bytesRead } = await file.read(buffer, 0, length, position);
-          return buffer.subarray(0, bytesRead);
+          const reader = await NodeFSP.open(
+            proc,
+            flags.O_RDONLY | flags.O_NOCTTY | flags.O_NONBLOCK,
+          );
+          try {
+            const buffer = new Uint8Array(length);
+            const { bytesRead } = await reader.read(buffer, 0, length, position);
+            return buffer.subarray(0, bytesRead);
+          } finally {
+            await reader.close();
+          }
         },
         list: async () => {
-          // Reads the opened folder itself, never its path again (a swapped path cannot change what is listed).
-          if (platform !== "linux")
-            throw Object.assign(new Error("no fd listing"), { code: "ENOSYS" });
           const entries = await NodeFSP.readdir(proc, { withFileTypes: true });
           return entries.map((entry) => ({ name: entry.name, kind: kindOf(entry) }));
         },

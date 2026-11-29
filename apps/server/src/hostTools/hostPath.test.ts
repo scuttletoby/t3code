@@ -621,9 +621,14 @@ describe("hostTools.resolveHostPath", () => {
         ...LINUX.fs,
         kind: async () => Promise.reject(Object.assign(new Error("x"), { code: "EACCES" })),
       };
+      // A refusal carries the keys to decide first: the typed path, then each folder walked and the name it stopped at.
       expect(await resolveHostPath("/home/bob", { platform: "linux", fs })).toEqual({
         ok: false,
         reason: "the path could not be read (EACCES)",
+        decideFirst: [
+          { compareKey: "/home/bob", secretKey: "/home/bob" },
+          { compareKey: "/home", secretKey: "/home" },
+        ],
       });
       const gone = {
         ...LINUX.fs,
@@ -631,9 +636,13 @@ describe("hostTools.resolveHostPath", () => {
       };
       expect(
         await resolveHostPath("/home/bob/proj/keys/id_rsa", { platform: "linux", fs: gone }),
-      ).toEqual({
+      ).toMatchObject({
         ok: false,
         reason: "the path could not be read (ENOENT)",
+        // The real place the links reach (`proj/keys` is a link to `.ssh`), not the typed one.
+        decideFirst: expect.arrayContaining([
+          { compareKey: "/home/bob/.ssh/id_rsa", secretKey: "/home/bob/.ssh/id_rsa" },
+        ]),
       });
     });
   });

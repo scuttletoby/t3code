@@ -31,6 +31,8 @@ interface FakeOptions {
   readonly finalPaths?: Record<string, string | null>;
   /** The open fails with this code for a path (a link at the last part is ELOOP). */
   readonly openErrors?: Record<string, string>;
+  /** Paths that are a link by the time they are opened (the handle is the link itself). */
+  readonly linksNow?: ReadonlyArray<string>;
 }
 
 const fakeFs = (
@@ -52,13 +54,13 @@ const fakeFs = (
     readLink: enoent,
     longName: async () => undefined,
     realPath: async (path) => (kindOf(path) === "missing" ? enoent() : path),
-    open: async (real, as) => {
+    confirmsHandles: true,
+    open: async (real) => {
       counts.opened.push(real);
       const code = options.openErrors?.[real];
       if (code !== undefined) throw Object.assign(new Error(code), { code });
-      const kind = kindOf(real);
+      const kind = options.linksNow?.includes(real) ? "link" : kindOf(real);
       if (kind === "missing") throw Object.assign(new Error("x"), { code: "ENOENT" });
-      if (as === "dir" && kind !== "dir") throw Object.assign(new Error("x"), { code: "ENOTDIR" });
       const file = files[real];
       const bytes = new TextEncoder().encode(file?.content ?? "");
       const size = file?.size ?? bytes.length;
@@ -224,6 +226,39 @@ describe("hostRead: reads", () => {
     expect(counts.opened).toEqual([]);
   });
 
+  it("gives the same refusal below a secret folder whatever exists there (no existence leak)", async () => {
+    const { counts, options } = setup();
+    const { "/home/me/.ssh/id_ed25519": _key, ...rest } = TREE.files;
+    const without = fakeFs([...TREE.dirs, "/home/me/.ssh"], rest);
+    const absent = { ...options, fs: without.fs };
+    for (const path of [
+      "/home/me/.ssh/id_ed25519/x",
+      "/home/me/.ssh/id_ed25519/..",
+      "/home/me/.ssh/id_ed25519/../../docs/notes.txt",
+    ]) {
+      for (const op of ["read", "stat", "list"] as const) {
+        const there = await hostRead({ op, path }, options);
+        expect(there).toMatchObject({ ok: false, kind: "secret" });
+        expect(await hostRead({ op, path }, absent)).toEqual(there);
+      }
+    }
+    // Another name in the same folder, also refused as a secret (the pattern is the name's own).
+    expect(await hostRead({ op: "stat", path: "/home/me/.ssh/nothere/x" }, options)).toMatchObject({
+      ok: false,
+      kind: "secret",
+    });
+    expect([...counts.opened, ...without.counts.opened]).toEqual([]);
+  });
+
+  it("returns the file's size and modified time with each page", async () => {
+    const { options } = setup();
+    expect(await hostRead({ op: "read", path: "/home/me/docs/notes.txt" }, options)).toMatchObject({
+      ok: true,
+      size: 16,
+      modifiedMs: 1_700_000_000_000,
+    });
+  });
+
   it("reads a relative path from the base folder", async () => {
     const { options } = setup();
     expect(
@@ -262,7 +297,7 @@ describe("hostRead: what was opened is what was checked", () => {
     const { counts, options } = setup({ finalPaths: { [path]: null } });
     expect(await hostRead({ op: "read", path }, options)).toMatchObject({
       ok: false,
-      kind: "changed",
+      kind: "unsupported",
       reason: expect.stringContaining("cannot confirm"),
     });
     expect(counts.reads).toEqual([]);
@@ -298,14 +333,14 @@ describe("hostRead: what was opened is what was checked", () => {
     const { fs, counts } = fakeFs(TREE.dirs, TREE.files);
     const failing: HostReadFs = {
       ...fs,
-      open: async (real, as) => ({
-        ...(await fs.open(real, as)),
+      open: async (real) => ({
+        ...(await fs.open(real)),
         read: () => Promise.reject(Object.assign(new Error("x"), { code: "EIO" })),
       }),
     };
     expect(
       await hostRead({ op: "read", path }, { fs: failing, policy: NO_POLICY, context }),
-    ).toMatchObject({ ok: false, kind: "path", reason: expect.stringContaining("(EIO)") });
+    ).toMatchObject({ ok: false, kind: "io", reason: expect.stringContaining("(EIO)") });
     expect(counts.closed).toBe(1);
   });
 });
@@ -397,7 +432,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         await NodeFSP.rm(dir, { recursive: true, force: true });
       }
     };
-    const realFs = makeNodeHostReadFs(nodeHostPathFs, "linux");
+    const realFs = makeNodeHostReadFs(
+      nodeHostPathFs,
+      "linux",
+      HostProcess.Architecture.defaultValue(),
+    );
 
     it("reads, lists and refuses links, hard links and pipes on a real file system", async () => {
       await withTemp(async (dir) => {
@@ -440,10 +479,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
           { ok: false, kind: "hard-link" },
         );
 
-        // The no-follow open: a link at the last part fails, whatever it points to.
-        await expect(realFs.open(`${dir}/keylink`, "any")).rejects.toMatchObject({ code: "ELOOP" });
+        // The no-follow bare open: a link at the last part is the link itself, whatever it points to.
+        const link = await realFs.open(`${dir}/keylink`);
+        try {
+          expect((await link.stat()).kind).toBe("link");
+        } finally {
+          await link.close();
+        }
         // The handle's own path is the real one, so a swapped path cannot pass the re-check.
-        const handle = await realFs.open(`${dir}/docs/notes.txt`, "file");
+        const handle = await realFs.open(`${dir}/docs/notes.txt`);
         try {
           expect(await handle.finalPath()).toBe(`${dir}/docs/notes.txt`);
           await NodeFSP.rename(`${dir}/docs/notes.txt`, `${dir}/docs/moved.txt`);
@@ -451,33 +495,186 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         } finally {
           await handle.close();
         }
-        // A pipe swapped in after the check does not hang the open; its handle is "other".
+        // A pipe swapped in after the check is not opened (no hang, no writer woken); its handle is "other".
         NodeChildProcess.execFileSync("mkfifo", [`${dir}/docs/pipe`]);
-        const pipe = await realFs.open(`${dir}/docs/pipe`, "file");
+        const pipe = await realFs.open(`${dir}/docs/pipe`);
         try {
           expect((await pipe.stat()).kind).toBe("other");
         } finally {
           await pipe.close();
         }
-        await expect(realFs.open(`${dir}/docs/moved.txt`, "dir")).rejects.toMatchObject({
+        await expect(realFs.open(`${dir}/docs/moved.txt/x`)).rejects.toMatchObject({
           code: "ENOTDIR",
         });
       });
     });
+
+    it("does not reveal whether a secret exists through a path below it (real adapter)", async () => {
+      await withTemp(async (dir) => {
+        await NodeFSP.mkdir(NodePath.join(dir, ".ssh"));
+        await NodeFSP.writeFile(NodePath.join(dir, ".ssh", "id_rsa"), "KEY");
+        const home = await resolveHostPath(dir, { platform: "linux", fs: nodeHostPathFs });
+        if (!home.ok) throw new Error(home.reason);
+        const options = {
+          fs: realFs,
+          policy: NO_POLICY,
+          context: { platform: "linux" as const, home },
+        };
+        const paths = ["x", "..", "../../a.txt"].map((tail) => `${dir}/.ssh/id_rsa/${tail}`);
+        const there = await Promise.all(
+          paths.map((path) => hostRead({ op: "stat", path }, options)),
+        );
+        for (const got of there) expect(got).toMatchObject({ ok: false, kind: "secret" });
+        await NodeFSP.rm(NodePath.join(dir, ".ssh", "id_rsa"));
+        const absent = await Promise.all(
+          paths.map((path) => hostRead({ op: "stat", path }, options)),
+        );
+        expect(absent).toEqual(there);
+        expect(
+          await hostRead({ op: "stat", path: `${dir}/.ssh/nothere/x` }, options),
+        ).toMatchObject({ ok: false, kind: "secret" });
+      });
+    });
+
+    it("refuses a folder or file swapped for a link after the check as changed", async () => {
+      await withTemp(async (dir) => {
+        await NodeFSP.mkdir(NodePath.join(dir, "sub"));
+        await NodeFSP.mkdir(NodePath.join(dir, "other"));
+        await NodeFSP.writeFile(NodePath.join(dir, "a.txt"), "x");
+        const home = await resolveHostPath(dir, { platform: "linux", fs: nodeHostPathFs });
+        if (!home.ok) throw new Error(home.reason);
+        // The swap happens between the check and the open.
+        const swapping: HostReadFs = {
+          ...realFs,
+          open: async (real) => {
+            await NodeFSP.rm(real, { recursive: true });
+            await NodeFSP.symlink(NodePath.join(dir, "other"), real);
+            return realFs.open(real);
+          },
+        };
+        const options = {
+          fs: swapping,
+          policy: NO_POLICY,
+          context: { platform: "linux" as const, home },
+        };
+        expect(await hostRead({ op: "list", path: `${dir}/sub` }, options)).toMatchObject({
+          ok: false,
+          kind: "changed",
+        });
+        expect(await hostRead({ op: "read", path: `${dir}/a.txt` }, options)).toMatchObject({
+          ok: false,
+          kind: "changed",
+        });
+      });
+    });
+
+    it.skipIf(process.getuid?.() === 0)(
+      "stats a file it cannot read without opening it for reading, and refuses the read as denied",
+      async () => {
+        await withTemp(async (dir) => {
+          await NodeFSP.writeFile(NodePath.join(dir, "locked.txt"), "12345");
+          await NodeFSP.chmod(NodePath.join(dir, "locked.txt"), 0o000);
+          const home = await resolveHostPath(dir, { platform: "linux", fs: nodeHostPathFs });
+          if (!home.ok) throw new Error(home.reason);
+          const options = {
+            fs: realFs,
+            policy: NO_POLICY,
+            context: { platform: "linux" as const, home },
+          };
+          expect(await hostRead({ op: "stat", path: `${dir}/locked.txt` }, options)).toMatchObject({
+            ok: true,
+            kind: "file",
+            size: 5,
+          });
+          expect(await hostRead({ op: "read", path: `${dir}/locked.txt` }, options)).toMatchObject({
+            ok: false,
+            kind: "denied",
+          });
+        });
+      },
+    );
 
     it("refuses every read on a computer whose handles cannot say their path", async () => {
       await withTemp(async (dir) => {
         await NodeFSP.writeFile(NodePath.join(dir, "a.txt"), "x");
         const home = await resolveHostPath(dir, { platform: "linux", fs: nodeHostPathFs });
         if (!home.ok) throw new Error(home.reason);
-        const blind = makeNodeHostReadFs(nodeHostPathFs, "darwin");
+        // Linux on an architecture whose O_PATH value is not known cannot open a bare handle either.
+        expect(makeNodeHostReadFs(nodeHostPathFs, "linux", "mips").confirmsHandles).toBe(false);
+        const blind = makeNodeHostReadFs(nodeHostPathFs, "darwin", "arm64");
         expect(
           await hostRead(
             { op: "read", path: `${dir}/a.txt` },
             { fs: blind, policy: NO_POLICY, context: { platform: "linux", home } },
           ),
-        ).toMatchObject({ ok: false, kind: "changed" });
+        ).toMatchObject({ ok: false, kind: "unsupported" });
       });
     });
   },
 );
+
+describe("hostRead: round 1 (written failing first)", () => {
+  it("refuses as unsupported, before any open, where handles cannot be confirmed", async () => {
+    const { fs, counts } = fakeFs(TREE.dirs, TREE.files);
+    const blind = { ...fs, confirmsHandles: false };
+    for (const op of ["read", "stat", "list"] as const) {
+      expect(
+        await hostRead(
+          { op, path: "/home/me/docs/notes.txt" },
+          { fs: blind, policy: NO_POLICY, context },
+        ),
+      ).toMatchObject({ ok: false, kind: "unsupported" });
+    }
+    expect(counts.opened).toEqual([]);
+  });
+
+  it("splits open and read errors: no permission, an I/O error, a part swapped for a file", async () => {
+    const path = "/home/me/docs/notes.txt";
+    for (const [code, kind] of [
+      ["EACCES", "denied"],
+      ["EPERM", "denied"],
+      ["EIO", "io"],
+      ["ENOTDIR", "changed"],
+    ] as const) {
+      const { options } = setup({ openErrors: { [path]: code } });
+      expect(await hostRead({ op: "read", path }, options)).toMatchObject({ ok: false, kind });
+    }
+  });
+
+  it("refuses a last part that became a link or a device after the check, without reading it", async () => {
+    for (const path of ["/home/me/docs/notes.txt", "/home/me/docs/empty"]) {
+      const { counts, options } = setup({ linksNow: [path] });
+      for (const op of ["read", "stat", "list"] as const) {
+        expect(await hostRead({ op, path }, options)).toMatchObject({
+          ok: false,
+          kind: "changed",
+          reason: expect.stringContaining("became a link"),
+        });
+      }
+      expect(counts.reads).toEqual([]);
+    }
+  });
+
+  it("refuses a file that changed while it was read", async () => {
+    const path = "/home/me/docs/notes.txt";
+    const { fs } = fakeFs(TREE.dirs, TREE.files);
+    let reads = 0;
+    const changing: HostReadFs = {
+      ...fs,
+      open: async (real) => {
+        const handle = await fs.open(real);
+        return {
+          ...handle,
+          read: async (position, length) => {
+            reads++;
+            return handle.read(position, length);
+          },
+          stat: async () => ({ ...(await handle.stat()), modifiedMs: 1_700_000_000_000 + reads }),
+        };
+      },
+    };
+    expect(
+      await hostRead({ op: "read", path }, { fs: changing, policy: NO_POLICY, context }),
+    ).toMatchObject({ ok: false, kind: "changed", reason: expect.stringContaining("while") });
+  });
+});

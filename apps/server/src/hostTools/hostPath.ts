@@ -26,6 +26,9 @@
 //   - `~` is never expanded: `~/.ssh` with a base is a folder literally named `~`. The caller expands it first.
 // - `parts` are `compareKey`'s names after the root; the last `missing` of them do not exist yet (a name for stat or
 //   search). Their parent exists and is real; a missing name is kept as typed, never guessed.
+// - A refusal can depend on what exists (a file where a folder was needed, `..` after a missing name, a link loop), so
+//   it carries `decideFirst`: the caller decides those keys first and gives a policy refusal instead, so a path below a
+//   secret gets the same answer whatever exists there.
 // - Every call reads the file system again; nothing is cached, so a link changed between two calls is followed anew.
 // - The reader (1.4) must, because `decide` is pure and cannot re-check:
 //   - open `real` with no link followed at any part (Linux openat2 RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS, macOS
@@ -72,7 +75,19 @@ export type ResolvedPath =
       readonly parts: ReadonlyArray<string>;
       readonly missing: number;
     }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      /**
+       * The keys a caller must `decide` before it gives `reason`, and give that refusal instead (the reason may tell
+       * what exists below a secret): the typed path with `..` applied to what was walked, then each folder the walk
+       * went through, from the root down, and the name it stopped at. Empty when the walk never started.
+       */
+      readonly decideFirst: ReadonlyArray<{
+        readonly compareKey: string;
+        readonly secretKey: string;
+      }>;
+    };
 
 const MAX_LINKS = 40;
 const MAX_STEPS = 4096;
@@ -241,7 +256,14 @@ function checkInput(input: string, platform: HostPlatform): void {
     refuse(`the path is longer than ${maxLength(platform)} characters`);
 }
 
-async function walk(start: Parsed, options: ResolveOptions) {
+/** Where a walk is: what was walked (real) and what is left (as typed or read from links). */
+interface Trail {
+  root: string;
+  done: ReadonlyArray<string>;
+  rest: ReadonlyArray<string>;
+}
+
+async function walk(start: Parsed, options: ResolveOptions, trail: { at?: Trail }) {
   const { platform, fs } = options;
   const sep = platform === "win32" ? "\\" : "/";
   let root = start.root;
@@ -265,6 +287,7 @@ async function walk(start: Parsed, options: ResolveOptions) {
     ) {
       done.push("private");
     }
+    trail.at = { root, done: [...done], rest: [name, ...todo] };
     if (done.length < 4) refuseSpecial([...done, name], platform);
     const here = at([...done, name]);
     const kind = await fs.kind(here);
@@ -308,12 +331,36 @@ const compareKeyOf = (root: string, names: ReadonlyArray<string>, options: Resol
   return { parts, key: (options.platform === "win32" ? `${root[0]}:/` : "/") + parts.join("/") };
 };
 
+const secretKeyOf = (root: string, names: ReadonlyArray<string>, platform: HostPlatform) =>
+  (platform === "win32" ? `${root[0]!.toLowerCase()}:/` : "/") + names.map(secretFold).join("/");
+
+/** `decideFirst` of a refused walk (see `ResolvedPath`). */
+function decideFirstOf(trail: Trail | undefined, options: ResolveOptions) {
+  if (trail === undefined) return [];
+  const keys = (names: ReadonlyArray<string>) => {
+    const formed = options.platform === "darwin" ? macFirmlinks(names) : names;
+    return {
+      compareKey: compareKeyOf(trail.root, formed, options).key,
+      secretKey: secretKeyOf(trail.root, formed, options.platform),
+    };
+  };
+  const typed: string[] = [];
+  for (const name of [...trail.done, ...trail.rest]) {
+    if (name === "..") typed.pop();
+    else typed.push(name);
+  }
+  const next = trail.rest[0];
+  const reached = next === undefined || next === ".." ? trail.done : [...trail.done, next];
+  return [keys(typed), ...reached.map((_, i) => keys(reached.slice(0, i + 1)))];
+}
+
 /** Resolves a path a host tool was given to its real target, or refuses it with a plain reason. Never caches. */
 export async function resolveHostPath(
   input: string,
   options: ResolveOptions,
 ): Promise<ResolvedPath> {
   const { platform, fs } = options;
+  const trail: { at?: Trail } = {};
   try {
     checkInput(input, platform);
     let path = input;
@@ -323,9 +370,10 @@ export async function resolveHostPath(
       if (!isAbsolute(options.base!, platform)) refuse("the base folder must be an absolute path");
       path = `${options.base}${platform === "win32" ? "\\" : "/"}${input}`;
     }
-    const walked = await walk(parse(path, platform, true), options);
+    const walked = await walk(parse(path, platform, true), options, trail);
     const sep = platform === "win32" ? "\\" : "/";
     const done = platform === "darwin" ? macFirmlinks(walked.done) : walked.done;
+    trail.at = { root: walked.root, done, rest: walked.missing };
     // The OS is the authority for the part that exists: its answer must give the same key, or the path is refused.
     const existing = walked.root + done.join(sep);
     const os = await fs.realPath(existing);
@@ -347,15 +395,16 @@ export async function resolveHostPath(
     if (real.length > maxLength(platform))
       refuse(`the real path is longer than ${maxLength(platform)} characters`);
     const { parts, key } = compareKeyOf(walked.root, names, options);
-    const secretRoot = platform === "win32" ? `${walked.root[0]!.toLowerCase()}:/` : "/";
-    const secretKey = secretRoot + names.map(secretFold).join("/");
+    const secretKey = secretKeyOf(walked.root, names, platform);
     return { ok: true, real, compareKey: key, secretKey, parts, missing: walked.missing.length };
   } catch (error) {
-    if (isRefused(error)) return { ok: false, reason: error.reason };
+    const decideFirst = decideFirstOf(trail.at, options);
+    if (isRefused(error)) return { ok: false, reason: error.reason, decideFirst };
     const code = (error as { code?: unknown })?.code;
     return {
       ok: false,
       reason: `the path could not be read${typeof code === "string" ? ` (${code})` : ""}`,
+      decideFirst,
     };
   }
 }
