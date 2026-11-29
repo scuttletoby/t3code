@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -IB
+"""units: systemd units whose last run failed. The daily report is then the alert for a timer's job that fails
+every day in silence (a daily cleaner refused for five days and nobody was told). Report only: it never starts,
+stops or resets a unit.
+
+  units.failed    error  a unit is in the failed state, or its last run's result is not "success": the result,
+                         the exit status of its main process and since when
+  units.missing   warn   a unit named in `units` that the scope's service manager does not know (a typo, or the
+                         unit was removed: drop it from the list)
+
+A oneshot job started by a timer stays failed until its next run, so a job that fails every day is reported every
+day, and the next good run clears it by itself. Each finding has no `where`, so the report issue only counts them;
+the local report names each unit, and the fix says how to read its log.
+
+Options:
+  units      unit names to check (for example "example-cleaner.service": name the service a timer starts, not the
+             timer); default: every failed unit of the scopes
+  scopes     ["user"]: whose service manager is asked: "user" (systemctl --user) and "system"
+  ignore     unit name patterns (shell style) never reported, for example ["snap-*"]
+  systemctl  "/usr/bin/systemctl": an absolute path
+
+A service manager that cannot answer (no user bus, say) fails the check: one gardener.check-failed finding, never
+"nothing failed"."""
+import fnmatch, os, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+PROPS = ('Id', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 'StateChangeTimestamp')
+SCOPES = ('user', 'system')
+
+ctx = read_context()
+opt = ctx['options']
+
+
+def names(key, default):
+    v = opt.get(key, default)
+    if not (isinstance(v, list) and all(isinstance(x, str) and x and not x.startswith('-') and x.strip() == x
+                                        and '\0' not in x for x in v)):
+        sys.exit(f'{key} must be a list of names')
+    return v
+
+
+units = names('units', None) if 'units' in opt else None
+scopes = names('scopes', ['user'])
+if not scopes or any(s not in SCOPES for s in scopes) or len(set(scopes)) != len(scopes):
+    sys.exit(f'scopes must name one or both of {", ".join(SCOPES)}')
+ignore = names('ignore', [])
+tool = opt.get('systemctl', '/usr/bin/systemctl')
+if not (isinstance(tool, str) and os.path.isabs(tool)):
+    sys.exit('systemctl must be an absolute path')
+
+
+def systemctl(scope, *args):
+    r = subprocess.run([tool, f'--{scope}', '--no-pager', *args], capture_output=True, text=True, timeout=60,
+                       stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        sys.exit(f'systemctl --{scope} {args[0]} exited with {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}')
+    return r.stdout
+
+
+def show(scope, wanted):
+    """{unit: {property: value}} of each unit, as systemctl show tells it (blocks in the order asked)."""
+    out = systemctl(scope, 'show', '--property=' + ','.join(PROPS), '--', *wanted)
+    got = {}
+    for block in out.strip().split('\n\n'):
+        p = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        if p.get('Id'):
+            got[p['Id']] = p
+    return got
+
+
+for scope in scopes:
+    if units is None:
+        wanted = [line.split()[0] for line in systemctl(scope, 'list-units', '--state=failed', '--all', '--plain',
+                                                        '--no-legend').splitlines() if line.strip()]
+    else:
+        wanted = list(units)
+    wanted = [u for u in wanted if not any(fnmatch.fnmatchcase(u, g) for g in ignore)]
+    if not wanted:
+        continue
+    got = show(scope, wanted)
+    for unit in wanted:
+        p = got.get(unit)
+        if p is None:
+            sys.exit(f'systemctl --{scope} show said nothing of {unit}')
+        log = f'journalctl --{scope} -u {unit} -n 20'
+        if p.get('LoadState') == 'not-found':
+            emit('units.missing', 'warn', f'{unit} ({scope}) is not a unit this service manager knows', '',
+                 f'fix the name in the units option, or drop it once the unit is gone (systemctl --{scope} list-units)')
+            continue
+        if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':
+            since = p.get('StateChangeTimestamp') or 'an unknown time'
+            emit('units.failed', 'error', f'{unit} ({scope}) failed: {p.get("Result") or "unknown result"}, exit '
+                 f'status {p.get("ExecMainStatus") or "unknown"}, since {since}', '',
+                 f'read why ({log}) and fix the cause; the next good run clears this (or systemctl --{scope} '
+                 f'reset-failed {unit})')
