@@ -22,6 +22,8 @@ const state = vi.hoisted(() => ({
   /** The server's `fork.mcpProfileFacts`: the starters' picks, and the threads last asked about. */
   starterPicks: {} as Record<string, string>,
   factsAskedFor: [] as ReadonlyArray<string>,
+  /** Set when the server's facts are late or unknown: the profile logic then has none. */
+  factsUnknown: null as string | null,
 }));
 
 const shellOf = (id: string, title: string, parent: string | null = null) => ({
@@ -100,6 +102,7 @@ vi.mock(import("../../fork/mcpProfile/mcpProfileFactsAtom"), async (original) =>
   ...(await original()),
   useMcpProfileFacts: ((_environmentId: string, threadIds: ReadonlyArray<string>) => {
     state.factsAskedFor = threadIds;
+    if (state.factsUnknown !== null) return { _tag: "Unknown", message: state.factsUnknown };
     return {
       _tag: "Answered",
       answer: {
@@ -132,6 +135,7 @@ function setup(file: object) {
   state.shells = [shellOf("thread-1", "Fix the login page")];
   state.starterPicks = {};
   state.factsAskedFor = [];
+  state.factsUnknown = null;
   state.update.mockReset();
 }
 
@@ -306,6 +310,35 @@ describe("McpProfileSettings", () => {
       .toBeVisible();
     // The parent's own pick is within everything: no note for it.
     expect(screen.getByText(/That is more than/).elements()).toHaveLength(1);
+    expect(state.update).not.toHaveBeenCalled();
+  });
+
+  it("says a pick may give more than its parent has when the server's facts are not known", async () => {
+    setup({
+      mcpProfiles: { narrow: { servers: ["docs"], t3Tools: "all" } },
+      mcpThreadProfiles: { parent: "narrow", child: "all" },
+    });
+    state.shells = [shellOf("parent", "Lead"), shellOf("child", "Helper", "parent")];
+    state.factsUnknown =
+      "The server did not answer in time, so the MCP profile it applies is not known here.";
+    await using screen = await render(<McpProfileSettings isProjectScope={false} />);
+    await expect
+      .element(
+        screen.getByText(
+          "Under Advanced: 1 thread pick may give more than the thread's parent has (it cannot be told here).",
+        ),
+      )
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await expect
+      .element(
+        screen.getByText(
+          "With this pick the thread gets Servers: all · T3 tools: all. Whether that is more than its parent has cannot be told (its parent's profile cannot be worked out here); a pick is never cut down to the parent's.",
+        ),
+      )
+      .toBeVisible();
+    // The parent is a top thread: no note for its pick. (The line above the fold says "cannot be told" too.)
+    expect(screen.getByText(/^With this pick .* cannot be told/).elements()).toHaveLength(1);
     expect(state.update).not.toHaveBeenCalled();
   });
 
