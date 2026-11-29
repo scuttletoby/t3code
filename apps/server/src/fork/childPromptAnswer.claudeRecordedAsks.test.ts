@@ -1,7 +1,7 @@
 // Fork: a real Claude CLI's recorded asks (raw `can_use_tool` requests, CLI 2.1.326, no allow rules;
-// fixtures/claudeRecordedAsks, made by its record.mjs), through the adapter's presentation, are never
-// an approval an orchestrator may accept: none carries decision_reason_type "mode" or
-// requires_user_interaction, the only signals a mark could read, so Claude approvals stay the owner's.
+// fixtures/claudeRecordedAsks), through the adapter's presentation, are never an approval an
+// orchestrator may accept: none carries decision_reason_type "mode" or requires_user_interaction,
+// the only signals a mark could read, so Claude approvals stay the owner's.
 import {
   ProviderSessionId,
   RuntimeRequestId,
