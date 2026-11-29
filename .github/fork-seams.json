@@ -921,6 +921,7 @@
     "apps/server/src/usage/HeadlessUsageRefresher*",
     "apps/server/src/usage/UsagePac*",
     "apps/server/src/usage/UsageReadingsHistory*",
+    "apps/server/src/usage/accountOrder*",
     "apps/server/src/waits/",
     "apps/server/src/workAdmission*",
     "apps/web/src/clientPersistenceStorage.removedKeys.test.ts",
