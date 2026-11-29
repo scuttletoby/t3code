@@ -177,7 +177,7 @@ const LensReportTool = Tool.make("lens_report", {
 // pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
 const LensArmTool = Tool.make("lens_arm", {
   description:
-    "Turn on auto-merge for a PR, pinned to its head, only if the review gate would pass it. `why`: T3 first posts an override for a nit-only fix no lens read.",
+    "Turn on auto-merge for a PR only if the review gate passes its head. `why`: first post T3's override for a nit-only fix no lens read.",
   parameters: LensArmToolInput,
   success: LensArmToolResult,
   failure: OrchestratorMcpFailure,

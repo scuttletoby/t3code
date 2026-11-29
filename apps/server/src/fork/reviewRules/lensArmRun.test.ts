@@ -6,7 +6,14 @@ import { assert, describe, it } from "@effect/vitest";
 import { effectiveReviewRules } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
-import { runLensArm, type AutoMergeAnswer, type LensArmWorld } from "./lensArmRun.ts";
+import type { PostedOverride } from "./lensArmOverrides.ts";
+import {
+  drivenByAnotherAgent,
+  requiredCheckNames,
+  runLensArm,
+  type AutoMergeAnswer,
+  type LensArmWorld,
+} from "./lensArmRun.ts";
 import { LensReadError, type PullRead, type RawPost } from "./lensStartRun.ts";
 import type { ReviewBlock } from "./plan.ts";
 
@@ -48,7 +55,20 @@ interface Fake {
   headAfterPost: string | null;
   merge: AutoMergeAnswer;
   readFails: boolean;
-  lensChild: boolean;
+  /** Another agent drives the calling thread. */
+  delegated: boolean;
+  /** The check names GitHub requires on the base. */
+  required: string[];
+  /** A lens report that goes up right after T3's override (a lens posts between the two reads). */
+  racePost: RawPost | null;
+  /** GitHub refuses to hide a comment. */
+  hideFails: boolean;
+  /** The record of T3's posted overrides cannot be read. */
+  storeFails: boolean;
+  stored: PostedOverride[];
+  /** The ids of comments GitHub holds (a deleted one is gone). */
+  live: Set<number>;
+  hidden: string[];
   posted: string[];
   merged: Array<{ pr: number; head: string; method: string }>;
 }
@@ -83,7 +103,14 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
     headAfterPost: null,
     merge: { type: "on" },
     readFails: false,
-    lensChild: false,
+    delegated: false,
+    required: ["test", "head_check"],
+    racePost: null,
+    hideFails: false,
+    storeFails: false,
+    stored: [],
+    live: new Set(),
+    hidden: [],
     posted: [],
     merged: [],
     ...over,
@@ -106,16 +133,42 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
     readFile: (ref, path) =>
       Effect.succeed(ref === "main" && path === CONFIG_PATH ? f.config : null),
     readChanges: () => Effect.succeed([["M", "src/x.ts"]]),
-    callerIsLensChild: Effect.sync(() => f.lensChild),
+    callerDelegated: Effect.sync(() => f.delegated),
     poster: Effect.succeed(POSTER),
+    requiredChecks: () => Effect.sync(() => f.required),
     postComment: (_pr, body) =>
       Effect.sync(() => {
         f.posted.push(body);
         const post = comment(body, { login: POSTER, association: f.association });
         if (!f.postLags) f.posts.push(post);
+        f.live.add(clock);
+        if (f.racePost !== null) f.posts.push(f.racePost);
         if (f.headAfterPost !== null) f.head = f.headAfterPost;
-        return post.url;
+        return { id: clock, nodeId: `IC_${clock}`, url: post.url };
       }),
+    commentExists: (id) => Effect.sync(() => f.live.has(id)),
+    hideComment: (nodeId) =>
+      f.hideFails
+        ? Effect.fail(new LensReadError({ message: "Resource not accessible" }))
+        : Effect.sync(() => {
+            f.hidden.push(nodeId);
+            const url = `#issuecomment-${nodeId.slice(3)}`;
+            for (const [i, post] of f.posts.entries()) {
+              if (post.url?.endsWith(url)) f.posts[i] = { ...post, hidden: true };
+            }
+          }),
+    postedOverrides: {
+      find: (key) =>
+        f.storeFails
+          ? Effect.fail(new LensReadError({ message: "lens-arm-overrides.json cannot be read" }))
+          : Effect.sync(
+              () =>
+                f.stored.findLast(
+                  (o) => o.repo === key.repo && o.pr === key.pr && o.head === key.head,
+                ) ?? null,
+            ),
+      add: (posted) => Effect.sync(() => void f.stored.push(posted)),
+    },
     autoMerge: (args) =>
       Effect.sync(() => {
         f.merged.push(args);
@@ -181,11 +234,17 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
     }),
   );
 
-  it.effect("an override GitHub took but does not list yet: failed, and the repeat finds it", () =>
+  it.effect("an override GitHub took but does not list yet: failed, never posted twice", () =>
     Effect.gen(function* () {
       const { fake: f, world } = fake({ posts: [lens("code", B)], postLags: true });
       const first = yield* runLensArm(world, { pr: 7, why: "typo fix" });
       assert.strictEqual(first.state, "failed", first.next);
+      assert.deepStrictEqual(f.merged, []);
+      // A repeat while GitHub still does not list it: asked by its id, it is there, so none is posted again.
+      const early = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(early.state, "failed", early.next);
+      assert.include(early.next, "does not list it yet");
+      assert.strictEqual(f.posted.length, 1);
       assert.deepStrictEqual(f.merged, []);
       // GitHub lists it now.
       f.postLags = false;
@@ -246,13 +305,114 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
     }),
   );
 
-  it.effect("a lens child never arms", () =>
+  it.effect("a thread another agent drives never arms or posts", () =>
     Effect.gen(function* () {
-      const { fake: f, world } = fake({ posts: [lens("code", A)], lensChild: true });
-      const result = yield* runLensArm(world, { pr: 7 });
+      const { fake: f, world } = fake({ posts: [lens("code", B)], delegated: true });
+      const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
       assert.strictEqual(result.state, "refused");
       assert.strictEqual(result.code, "call");
+      assert.deepStrictEqual([f.posted, f.merged], [[], []]);
+    }),
+  );
+
+  it.effect("a deleted override is taken back: never posted again, nothing armed", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({ posts: [lens("code", B)], association: "CONTRIBUTOR" });
+      const first = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(first.code, "notCounted", first.next);
+      // A person deletes it: GitHub neither lists it nor finds it by its id.
+      f.posts = f.posts.filter((post) => !post.body.startsWith(PREFIX));
+      f.live.clear();
+      f.association = "OWNER";
+      const again = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(again.state, "refused", again.next);
+      assert.strictEqual(again.code, "withdrawn");
+      assert.strictEqual(f.posted.length, 1);
       assert.deepStrictEqual(f.merged, []);
+    }),
+  );
+
+  it.effect(
+    "a lens posts a major between the plans: refused, and T3 hides the override it posted",
+    () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({ posts: [lens("code", B)] });
+        f.racePost = lens("code", A, "state: fine\nblocker: none\nmajor: the retry loses a write");
+        const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.strictEqual(result.state, "refused", result.next);
+        assert.strictEqual(result.code, "findings");
+        assert.include(result.next, "T3 hid the override");
+        assert.strictEqual(f.hidden.length, 1);
+        assert.isTrue(f.posts.find((post) => post.body.startsWith(PREFIX))?.hidden);
+        assert.deepStrictEqual(f.merged, []);
+        // A repeat finds the hidden one and posts none again.
+        f.racePost = null;
+        const again = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.strictEqual(again.state, "refused");
+        assert.strictEqual(f.posted.length, 1);
+      }),
+  );
+
+  it.effect("an override T3 cannot hide again: failed, saying to hide it, nothing armed", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({ posts: [lens("code", B)], hideFails: true });
+      f.racePost = lens("code", A, "state: fine\nblocker: none\nmajor: the retry loses a write");
+      const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(result.state, "failed", result.next);
+      assert.include(result.next, "hide it on GitHub");
+      assert.deepStrictEqual(f.merged, []);
+    }),
+  );
+
+  it.effect(
+    "T3's login in review.override_authors or bot_logins: no override posted, nothing armed",
+    () =>
+      Effect.gen(function* () {
+        for (const config of [
+          configOf({}, { ...basic, override_authors: [POSTER.toUpperCase()] }),
+          configOf({ bot_logins: [POSTER] }),
+        ]) {
+          const { fake: f, world } = fake({ posts: [lens("code", B)], config });
+          const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+          assert.strictEqual(result.state, "refused", result.next);
+          assert.strictEqual(result.code, "poster");
+          assert.deepStrictEqual([f.posted, f.merged], [[], []]);
+        }
+      }),
+  );
+
+  it.effect("GitHub does not require the head check on the base: nothing posted or armed", () =>
+    Effect.gen(function* () {
+      for (const why of [undefined, "typo fix"]) {
+        const posts = [lens("code", why === undefined ? A : B)];
+        const { fake: f, world } = fake({ posts, required: ["test"] });
+        const result = yield* runLensArm(world, { pr: 7, ...(why === undefined ? {} : { why }) });
+        assert.strictEqual(result.code, "gate", result.next);
+        assert.include(result.next, "keeps auto-merge on after a later push");
+        assert.deepStrictEqual([f.posted, f.merged], [[], []]);
+      }
+    }),
+  );
+
+  it.effect("the record of T3's overrides cannot be read: nothing posted or armed", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({ posts: [lens("code", B)], storeFails: true });
+      const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+      assert.strictEqual(result.state, "failed", result.next);
+      assert.deepStrictEqual([f.posted, f.merged], [[], []]);
+    }),
+  );
+
+  it.effect("the armed answer says a later push stays armed and the head check holds it", () =>
+    Effect.gen(function* () {
+      const { world } = fake({ posts: [lens("code", A)] });
+      const result = yield* runLensArm(world, { pr: 7 });
+      assert.strictEqual(result.state, "armed", result.next);
+      assert.notInclude(result.next, "turns it off");
+      assert.include(
+        result.next,
+        "A later push leaves auto-merge on; the required head_check holds",
+      );
     }),
   );
 
@@ -310,4 +470,60 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
       assert.deepStrictEqual(f.merged, []);
     }),
   );
+});
+
+describe("who may arm, and what GitHub requires", () => {
+  const lineage = (over: Record<string, unknown> = {}) =>
+    ({ parentThreadId: null, relationshipToParent: null, rootThreadId: "t", ...over }) as never;
+  it("a thread another agent drives, read from its own record", () => {
+    // The orchestrator itself, and a thread a person forked: theirs to arm.
+    assert.isFalse(drivenByAnotherAgent({ lineage: lineage() }));
+    assert.isFalse(drivenByAnotherAgent({ lineage: lineage(), delegatedFrom: null as never }));
+    assert.isFalse(
+      drivenByAnotherAgent({
+        lineage: lineage({ parentThreadId: "p", relationshipToParent: "fork" }),
+      }),
+    );
+    // A delegate_task lens or writer, a lens's own sub-agent, a lens_start child whose id was never stored or no
+    // longer is: each a sub-agent in its own lineage, whatever any list holds.
+    assert.isTrue(
+      drivenByAnotherAgent({
+        lineage: lineage({ parentThreadId: "p", relationshipToParent: "subagent" }),
+      }),
+    );
+    // A task a linked environment delegated here, and a workflow run's agent step.
+    assert.isTrue(
+      drivenByAnotherAgent({
+        lineage: lineage(),
+        delegatedFrom: { environmentId: "e", threadId: "t", title: "x" } as never,
+      }),
+    );
+    assert.isTrue(drivenByAnotherAgent({ lineage: lineage({ workflowStep: true }) }));
+  });
+
+  it("required checks: the rulesets' and classic protection's, none from another shape", () => {
+    const rules = [
+      { type: "pull_request", parameters: {} },
+      {
+        type: "required_status_checks",
+        parameters: { required_status_checks: [{ context: "ci" }, { context: "head_check" }] },
+      },
+    ];
+    assert.deepStrictEqual(requiredCheckNames(rules, {}), ["ci", "head_check"]);
+    assert.deepStrictEqual(
+      requiredCheckNames([], {
+        protection: {
+          required_status_checks: { contexts: ["legacy"], checks: [{ context: "x" }] },
+        },
+      }),
+      ["legacy", "x"],
+    );
+    assert.deepStrictEqual(
+      requiredCheckNames([], {
+        protection: { required_status_checks: { enforcement_level: "off", contexts: ["off"] } },
+      }),
+      [],
+    );
+    assert.deepStrictEqual(requiredCheckNames({ message: "Not Found" }, null), []);
+  });
 });

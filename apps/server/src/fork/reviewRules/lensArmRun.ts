@@ -1,13 +1,19 @@
 /**
- * Fork: one `lens_arm` call (review rules T5, part 2) over the reads and writes its server gives it
- * (lensStartServer.ts). It reads the pull request, the config at its base and the login T3 posts as, and plans with
- * lensArm.ts. A planned override is posted once, the posts are read back and planned again, and auto-merge is turned
- * on only from that second plan, pinned to its head (`--match-head-commit`). It never arms from the gate's verdict.
+ * Fork: one `lens_arm` call (review rules T5, part 2) over its server's reads and writes (lensStartServer.ts): plan
+ * (lensArm.ts), post T3's override once, read back, plan again, and arm only from that second plan. A later push leaves
+ * auto-merge on, so it arms only where the base requires the gate check: that check holds a later head. Threads another
+ * agent drives, and posters the gate reads as a person or a bot, are refused.
  */
-import type { EffectiveReviewRules } from "@t3tools/contracts";
+import {
+  isDelegatedAppThread,
+  type EffectiveReviewRules,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import { planLensArm, type LensArmCode, type LensArmPlan, type MergeMethod } from "./lensArm.ts";
+import type { PostedOverrides } from "./lensArmOverrides.ts";
 import { sameLogin } from "./lensStart.ts";
 import {
   LensReadError,
@@ -24,6 +30,13 @@ export type AutoMergeAnswer =
   | { readonly type: "on" }
   | { readonly type: "refused"; readonly reason: string };
 
+/** The comment T3 posted: its REST id and GraphQL node id (to hide it), and its URL; null: GitHub gave none. */
+export interface PostedComment {
+  readonly id: number | null;
+  readonly nodeId: string | null;
+  readonly url: string | null;
+}
+
 export interface LensArmWorld {
   readonly rules: EffectiveReviewRules;
   /** owner/name of the calling thread's project; null: it has none. */
@@ -35,12 +48,23 @@ export interface LensArmWorld {
     base: string,
     head: string,
   ) => Effect.Effect<ReadonlyArray<ReadonlyArray<string>>, LensReadError>;
-  /** The calling thread is a lens child lens_start started: it never arms the pull request it reviews. */
-  readonly callerIsLensChild: Effect.Effect<boolean>;
+  /**
+   * The calling thread is one another agent drives (a sub-agent, a lens, a task delegated from a linked environment,
+   * a workflow step), read from that thread's own record: it never arms a pull request.
+   */
+  readonly callerDelegated: Effect.Effect<boolean>;
   /** The GitHub login T3's posts go up as (`gh api user`); null: not known. */
   readonly poster: Effect.Effect<string | null, LensReadError>;
-  /** Posts one new issue comment; its URL, or null when GitHub gave none. */
-  readonly postComment: (pr: number, body: string) => Effect.Effect<string | null, LensReadError>;
+  /** The check names GitHub requires on a branch (its rulesets and branch protection). */
+  readonly requiredChecks: (branch: string) => Effect.Effect<ReadonlyArray<string>, LensReadError>;
+  /** Posts one new issue comment. */
+  readonly postComment: (pr: number, body: string) => Effect.Effect<PostedComment, LensReadError>;
+  /** Whether an issue comment is still on GitHub (asked by its id, not from the listed posts). */
+  readonly commentExists: (id: number) => Effect.Effect<boolean, LensReadError>;
+  /** Hides (minimizes, as outdated) a comment: the gate counts no hidden post. */
+  readonly hideComment: (nodeId: string) => Effect.Effect<void, LensReadError>;
+  /** The overrides T3 posted (lensArmOverrides.ts). */
+  readonly postedOverrides: PostedOverrides;
   /** `gh pr merge <pr> --auto --<method> --match-head-commit <head>`. */
   readonly autoMerge: (args: {
     readonly pr: number;
@@ -63,7 +87,13 @@ export type LensArmRunCode =
   /** The project has no GitHub repository. */
   | "repo"
   /** T3's own override is on the pull request, but the gate does not count it. */
-  | "notCounted";
+  | "notCounted"
+  /** T3's own override for the head was deleted: taken back, never posted again. */
+  | "withdrawn"
+  /** T3 posts as a login whose override the gate would read as a person's, or never reads (bot_logins). */
+  | "poster"
+  /** GitHub does not require the config's head check on the base: nothing would hold a later push. */
+  | "gate";
 
 export interface LensArmResult {
   readonly pr: number;
@@ -80,6 +110,49 @@ export interface LensArmResult {
 }
 
 const short = (sha: string) => sha.slice(0, 7);
+
+/**
+ * Whether another agent drives a thread, read from its own record: a sub-agent (delegate_task's or a provider's, a
+ * lens's own too), a task delegated from a linked environment, or a workflow run's agent step. Such a thread never
+ * arms a pull request: a lens could otherwise vouch for the head it reviews.
+ */
+export const drivenByAnotherAgent = (
+  shell: Pick<OrchestrationV2ThreadShell, "lineage" | "delegatedFrom">,
+): boolean => isDelegatedAppThread(shell) || shell.lineage.workflowStep === true;
+
+const isRecordOf = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * The check names GitHub requires on a branch, from `GET rules/branches/<branch>` (the rulesets' required status
+ * checks) and `GET branches/<branch>` (classic protection's contexts and checks). An answer of another shape names
+ * none, so nothing is armed on it.
+ */
+export function requiredCheckNames(rules: unknown, branch: unknown): ReadonlyArray<string> {
+  const names = new Set<string>();
+  for (const rule of Array.isArray(rules) ? rules : []) {
+    if (!isRecordOf(rule) || rule.type !== "required_status_checks") continue;
+    const parameters = isRecordOf(rule.parameters) ? rule.parameters : {};
+    for (const check of Array.isArray(parameters.required_status_checks)
+      ? parameters.required_status_checks
+      : []) {
+      if (isRecordOf(check) && typeof check.context === "string") names.add(check.context);
+    }
+  }
+  const protection = isRecordOf(branch) && isRecordOf(branch.protection) ? branch.protection : {};
+  const classic = isRecordOf(protection.required_status_checks)
+    ? protection.required_status_checks
+    : {};
+  if (classic.enforcement_level !== "off") {
+    for (const context of Array.isArray(classic.contexts) ? classic.contexts : []) {
+      if (typeof context === "string") names.add(context);
+    }
+    for (const check of Array.isArray(classic.checks) ? classic.checks : []) {
+      if (isRecordOf(check) && typeof check.context === "string") names.add(check.context);
+    }
+  }
+  return [...names];
+}
 
 /** What one plan needs, read from GitHub and the base. */
 interface ArmRead {
@@ -175,13 +248,53 @@ function planOf(
 }
 
 /**
- * T3's own override for the head on the pull request (`<prefix> <head>:`, any why), if there is one: posted by an
+ * T3's own override for the head on the pull request (`<prefix> <head>:`, any why), if GitHub lists it: posted by an
  * earlier call, or by this one before its answer was lost.
  */
 const ownOverride = (pull: PullRead, poster: string, lead: string) =>
   pull.posts.find(
     (post) => sameLogin(post.login ?? undefined, poster) && post.body.startsWith(lead),
   );
+
+/**
+ * Why T3 may not post an override as `poster`; null: it may. T3 never authors a person's override: one by a login
+ * `review.override_authors` lists clears findings and carries to later heads of the same change (head_check), and a
+ * login of `bot_logins` is never read, so its override would be a comment that counts for nothing.
+ */
+function posterProblem(config: QueueConfig, poster: string): string | null {
+  if (config.botLogins.some((login) => sameLogin(login, poster))) {
+    return (
+      `T3 posts as ${poster}, which the config's \`bot_logins\` lists, and the gate reads no post of it: an ` +
+      "override T3 posted would never count"
+    );
+  }
+  if ((config.review?.override_authors ?? []).some((login) => sameLogin(login, poster))) {
+    return (
+      `T3 posts as ${poster}, which \`review.override_authors\` lists, so the gate would read T3's override as ` +
+      "that person's and clear findings no person cleared. T3 never posts a person's override: that person " +
+      "writes it, or the lenses read this head (lens_start)"
+    );
+  }
+  return null;
+}
+
+/**
+ * Why the base's rules would not hold a later head; null: they do. GitHub keeps auto-merge on after a push by anyone
+ * with write access, also when it was armed with `--match-head-commit` (pr-queue README, issue 924), so once armed,
+ * only the head check GitHub requires keeps a later head no lens read from merging.
+ */
+const gateProblem = Effect.fn("lensArm.gate")(function* (
+  world: LensArmWorld,
+  config: QueueConfig,
+  base: string,
+) {
+  const required = yield* world.requiredChecks(base);
+  return required.includes(config.headCheck)
+    ? null
+    : `GitHub does not require \`${config.headCheck}\` (the config's \`head_check\`) on ${base}. GitHub keeps ` +
+        "auto-merge on after a later push by anyone with write access, and only that required check holds a " +
+        "head no lens read, so T3 arms nothing until a ruleset of the base requires it";
+});
 
 /** One `lens_arm` call. A read problem is `failed` (try again), never a partial arm. */
 export const runLensArm = Effect.fn("lensArm.run")(function* (
@@ -211,11 +324,7 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
       head,
       code: plan.code,
       override,
-      next:
-        `Nothing armed: ${plan.reason}.` +
-        (override === null
-          ? ""
-          : ` T3's override is on the pull request (${override.url ?? "?"}).`),
+      next: `Nothing armed: ${plan.reason}.`,
     });
 
   if (world.rules.preset === "off") {
@@ -230,10 +339,13 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
       next: "Nothing armed: this thread's project has no GitHub repository lens_arm can read.",
     });
   }
-  if (yield* world.callerIsLensChild) {
+  if (yield* world.callerDelegated) {
     return result("refused", {
       code: "call",
-      next: "Nothing armed: a lens child never arms a pull request; report your findings with lens_report.",
+      next:
+        "Nothing armed: another agent drives this thread (a sub-agent, a lens, a task delegated from a linked " +
+        "environment or a workflow step), and such a thread never arms a pull request or posts an override. " +
+        "Report to the thread that started you (a lens: lens_report).",
     });
   }
   const repo = world.repo;
@@ -251,12 +363,26 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
     if (first.kind === "refused") {
       return refusedPlan(first, null, read.pull?.head.toLowerCase() ?? null);
     }
+    // The plan arms only an open pull request it read with its config.
+    const config = read.config!;
+    const gate = yield* gateProblem(world, config, read.pull!.base);
+    if (gate !== null) {
+      return result("refused", { head: first.head, code: "gate", next: `Nothing armed: ${gate}.` });
+    }
     let override: LensArmResult["override"] = null;
     let plan = first;
     if (first.override !== null) {
       // poster is a login here: the plan refuses an unknown one.
       const login = poster!;
-      const lead = `${read.config!.overridePrefix} ${first.head}:`;
+      const problem = posterProblem(config, login);
+      if (problem !== null) {
+        return result("refused", {
+          head: first.head,
+          code: "poster",
+          next: `Nothing armed and nothing posted: ${problem}.`,
+        });
+      }
+      const lead = `${config.overridePrefix} ${first.head}:`;
       const earlier = ownOverride(read.pull!, login, lead);
       if (earlier !== undefined) {
         // Posted by an earlier call, and the gate still does not count it: a second one would not count either.
@@ -266,13 +392,75 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
           override: { url: earlier.url, postedNow: false },
           next:
             `Nothing armed: T3's override for ${short(first.head)} is on the pull request (${earlier.url ?? "?"}), ` +
-            "but the gate does not count it (its author association is not the config's " +
-            "`override.author_association`, or it was edited or hidden). Nothing new was posted: a person " +
-            "writes the override, or the lenses read this head (lens_start).",
+            "but it does not let this head through: its author association is not the config's " +
+            "`override.author_association`, it was edited or hidden, or a lens posted after it. Nothing new was " +
+            "posted: a person writes the override, or the lenses read this head (lens_start).",
         });
       }
-      const url = yield* world.postComment(request.pr, first.override);
-      override = { url, postedNow: true };
+      const key = { repo, pr: request.pr, head: first.head };
+      const stored = yield* world.postedOverrides.find(key);
+      if (stored !== null) {
+        // T3 posted it, and GitHub does not list it: asked by its id, it was deleted, or it is not listed yet.
+        if (!(yield* world.commentExists(stored.commentId))) {
+          return result("refused", {
+            head: first.head,
+            code: "withdrawn",
+            override: { url: stored.url, postedNow: false },
+            next:
+              `Nothing armed: T3's override for ${short(first.head)} (${stored.url ?? "?"}) was deleted, which ` +
+              "takes it back as hiding or editing it does. T3 posts none again for this head: a person writes the " +
+              "override, or the lenses read this head (lens_start).",
+          });
+        }
+        return result("failed", {
+          head: first.head,
+          override: { url: stored.url, postedNow: false },
+          next:
+            `T3's override (${stored.url ?? "?"}) is on GitHub, which does not list it yet. Call lens_arm again ` +
+            "with the same pr, head and why: it is not posted twice.",
+        });
+      }
+      const posted = yield* world.postComment(request.pr, first.override);
+      if (posted.id !== null) {
+        yield* world.postedOverrides.add({
+          ...key,
+          commentId: posted.id,
+          url: posted.url,
+          postedAt: DateTime.formatIso(yield* DateTime.now),
+        });
+      }
+      override = { url: posted.url, postedNow: true };
+      /**
+       * Posted, then not armed from it: hidden again, since the gate counts no hidden post, so it can never let
+       * through the head this call refused (a lens may have posted in between). A repeat finds it, hidden, and
+       * posts none again.
+       */
+      const withdraw = (code: LensArmRunCode, reason: string) =>
+        (posted.nodeId === null
+          ? Effect.succeed(false)
+          : world.hideComment(posted.nodeId).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            )
+        ).pipe(
+          Effect.map((hidden) =>
+            hidden
+              ? result("refused", {
+                  head: first.head,
+                  code,
+                  override,
+                  next: `Nothing armed: ${reason}. T3 hid the override it had just posted (${posted.url ?? "?"}).`,
+                })
+              : result("failed", {
+                  head: first.head,
+                  code,
+                  override,
+                  next:
+                    `Nothing armed: ${reason}. T3 posted its override (${posted.url ?? "?"}) and could not hide it ` +
+                    "again: hide it on GitHub (Hide, Outdated) so the gate never counts it.",
+                }),
+          ),
+        );
       // Read back and planned again: armed only from what GitHub holds now, pinned to the head planned first.
       const again = yield* readArm(world, request.pr);
       if (again.pull !== null && ownOverride(again.pull, login, lead) === undefined) {
@@ -280,30 +468,19 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
           head: first.head,
           override,
           next:
-            `T3 posted its override (${url ?? "?"}) but GitHub does not list it yet. Call lens_arm again with ` +
-            "the same pr, head and why: the override is found, not posted twice.",
+            `T3 posted its override (${posted.url ?? "?"}) but GitHub does not list it yet. Call lens_arm again ` +
+            "with the same pr, head and why: it is not posted twice.",
         });
       }
-      if (again.baseProblem !== null) {
-        return result("refused", {
-          head: first.head,
-          code: "base",
-          override,
-          next: `Nothing armed: ${again.baseProblem}. T3's override is on the pull request (${url ?? "?"}).`,
-        });
-      }
+      if (again.baseProblem !== null) return yield* withdraw("base", again.baseProblem);
       const second = planOf(world, repo, { ...request, head: first.head }, again, poster);
-      if (second.kind === "refused") return refusedPlan(second, override, first.head);
+      if (second.kind === "refused") return yield* withdraw(second.code, second.reason);
       if (second.override !== null) {
-        return result("refused", {
-          head: first.head,
-          code: "notCounted",
-          override,
-          next:
-            `Nothing armed: T3 posted its override (${url ?? "?"}), but the gate does not count it (its author ` +
-            "association is not the config's `override.author_association`). Call lens_arm again only after a " +
-            "person writes the override or the lenses read this head: nothing more is posted.",
-        });
+        return yield* withdraw(
+          "notCounted",
+          "the gate does not count T3's override (its author association is not the config's " +
+            "`override.author_association`); a person writes the override, or the lenses read this head",
+        );
       }
       plan = second;
     }
@@ -334,8 +511,9 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
       round: plan.round,
       notes: plan.notes,
       next:
-        `Auto-merge (${plan.mergeMethod}) is on for #${request.pr}, pinned to ${short(plan.head)}: GitHub merges ` +
-        "it when the required checks pass, and a new push turns it off. Wait on the pull request, not on this call.",
+        `Auto-merge (${plan.mergeMethod}) is on for #${request.pr}, armed at ${short(plan.head)}: GitHub merges ` +
+        `it when the required checks pass. A later push leaves auto-merge on; the required ${config.headCheck} ` +
+        "holds that head until its lenses read it. Wait on the pull request, not on this call.",
     });
   }).pipe(
     Effect.catchTags({

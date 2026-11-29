@@ -7,6 +7,7 @@ import { OrchestratorMcpFailure, PositiveInt } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { assertFullAccessNamingLink, assertNotLinked } from "../../mcp/linkOrigin.ts";
 import { callingThread } from "../../mcp/toolkits/waits/callingThread.ts";
 import { Waits } from "../../waits/WaitWorker.ts";
 import { LENS_ARM_WHY_MAX } from "./lensArm.ts";
@@ -16,7 +17,7 @@ export const LENS_ARM_OFF =
   'T3 refused "lens_arm": review rules are off for this thread\'s project (Settings: review rules). Arm nothing; say so in your answer.';
 
 export const LensArmToolInput = Schema.Struct({
-  pr: PositiveInt.annotate({ description: "PR number in this project's repository." }),
+  pr: PositiveInt.annotate({ description: "PR number." }),
   head: Schema.optionalKey(
     Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{40}$/u)).annotate({
       description: "Expected head sha; another is refused.",
@@ -24,7 +25,7 @@ export const LensArmToolInput = Schema.Struct({
   ),
   why: Schema.optionalKey(
     Schema.String.annotate({
-      description: `Nit-only fix only: one line (max ${LENS_ARM_WHY_MAX} chars) for T3's override.`,
+      description: `Nit-only fix: one line (max ${LENS_ARM_WHY_MAX} chars) for the override.`,
     }),
   ),
 });
@@ -47,9 +48,18 @@ export type LensArmToolResult = typeof LensArmToolResult.Type;
 
 /** `lens_arm` for the calling thread. */
 export const lensArmCall = Effect.fn("lensArm.call")(function* (input: LensArmToolInput) {
-  const { caller } = yield* callingThread(
+  const calling = yield* callingThread(
     "lens_arm arms a pull request for a thread. This MCP client is not running inside a T3 thread.",
   );
+  // It posts as this environment's gh login and can merge: never for a link's fenced work, never below full access
+  // (a plan-mode or approval-required thread would arm with no approval).
+  yield* assertNotLinked(calling, "post review overrides or arm auto-merge as this environment");
+  yield* assertFullAccessNamingLink(
+    calling,
+    "lens_arm posts to GitHub and turns on auto-merge, which needs a thread in full access and default mode.",
+    "arm a pull request",
+  );
+  const { caller } = calling;
   const server = (yield* Waits).lensStart;
   if (server === undefined) {
     return yield* new OrchestratorMcpFailure({

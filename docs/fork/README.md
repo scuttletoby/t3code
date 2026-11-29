@@ -448,12 +448,21 @@ head, and no round, finding, approach lens or `nit-only` hold is open. With `why
 fix no lens read yet, T3 first posts the override `<override.prefix> <head>: <why>` as an issue
 comment, reads the posts back and plans again; T3's own override covers reads but never clears a
 finding. Only that second plan arms: `gh pr merge <pr> --auto --<merge_method> --match-head-commit
-<head>`, pinned to the head the first plan read, so a push in between arms nothing. A repeat finds
-T3's override and posts none again; an override the gate does not count (T3's login lacks the
-config's `override.author_association`) is refused as `notCounted` and never posted twice. A lens
-child's thread is refused. In shadow mode lens_arm refuses, since T3 does not read the gate caller's
-`required-lenses` input. One call arms at a time. Not yet: waiting for the head's checks, and
-re-running a head check that went red before the override was posted (T5 part 3).
+<head>`. A later push leaves auto-merge on (GitHub keeps it after a push by anyone with write
+access), so lens_arm refuses (`gate`) unless the base's rules require the config's `head_check`:
+that required check holds a later head until its lenses read it. If the second plan refuses or still
+needs an override, T3 hides the override it just posted (Outdated) and says so. A repeat finds T3's
+override and posts none again. Each post is kept in `<stateDir>/lens-arm-overrides.json` (newest
+500), so a repeat before GitHub lists the post posts nothing (`failed`, call again) and an override
+a person deleted is respected (`withdrawn`), as an edited or hidden one is. An override the gate
+does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
+refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
+(`poster`): its override would count as a person's decision or not at all. Only a top-level thread
+in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
+linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
+caller's `required-lenses` input. It posts one at a time with lens_report. Not yet: waiting for
+the head's checks, and re-running a head check that went red before the override was posted (T5
+part 3).
 
 ### Slot filler route (`/api/fork/delegate`)
 
