@@ -287,11 +287,12 @@ class Cost(Fixture):
         self.put('transcripts/two.jsonl', transcript([{'type': 'text', 'text': f'RUN-ID: {b["id"]}'}], [
             turn('n1', '2026-01-01T00:00:30Z', 'model-b', output_tokens=1)]))
         self.put('transcripts/parent.jsonl', transcript(f'start the runs; RUN-ID: {a["id"]}', [
-            turn('p1', '2026-01-01T00:00:30Z', output_tokens=10 ** 6)]))   # mentions a run, is none
+            turn('p1', '2026-01-01T04:00:00Z', output_tokens=10 ** 6)]))   # mentions a run, is none; ends last
         self.put('transcripts/broken.jsonl', '{not json\n')
         out = self.ok('cost')
         self.assertIn('2 runs costed; no transcript: ', out)
         self.assertIn('no price for model-b', out)
+        self.assertNotIn('transcripts start with its RUN-ID', out)   # parent.jsonl is not a second start of run a
         with open(os.path.join(self.work, 'gt', 'cost.json')) as f:
             cost = json.load(f)
         ca = cost[a['id']]
