@@ -890,7 +890,15 @@ words:
 | 2    | refused: run mode with an old timer on or unknown, or the plan refused                                                                       |
 | 3    | compare mode: every step worked, and the compare found "new only" paths (each a bug until explained)                                         |
 
-A 1 always wins over a 3: exit 3 never hides a real failure. An orphaned worktree in a repository's folder
+A 1 always wins over a 3: exit 3 never hides a real failure.
+
+**Alert.** Any exit but 0 (a machine file it cannot use too) also goes through the machine's
+[alert channel](../common/README.md#the-alert-channel), event `daily-failed`, with the summary line as the text: a
+timer that fails every day is never only in the journal. Without a channel the line `alert not sent: no alert
+channel in the machine file (journal only)` follows; an alert that cannot be sent changes no exit code. A
+`fork-cleaner daily` run by hand alerts the same way.
+
+An orphaned worktree in a repository's folder
 (`orphaned worktree` above) is kept and is no failure; in the temp folder the `tmp` rule takes it by age.
 
 ## The compare

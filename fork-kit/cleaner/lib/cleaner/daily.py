@@ -16,6 +16,10 @@ Exit codes (the unit's status): 0 done; 1 something failed (a step could not rea
 written or trimmed, the report failed); 2 refused (run mode with an old timer on, or the plan refused); 3 compare
 mode only: everything worked and the compare found paths only fork-cleaner would delete ("new only", each a bug until
 explained). A 1 hides a 3: a real failure is never shown as "new only". The last line says the same in words.
+
+Any exit but 0, a machine file it cannot use included, also goes through the machine's alert channel
+(fork-kit/common/alert.py, event `daily-failed`) with that last line (`alerting`): a timer that fails every day is
+never only in the journal. An alert that cannot be sent is one more line and changes no exit code.
 """
 import errno, os, re, subprocess, tempfile, time
 
@@ -29,6 +33,38 @@ OFF_ACTIVE = ('inactive', 'failed')
 DATED = re.compile(r'^(?:plan|run|compare)-(\d{4}-\d\d-\d\d)(?:\.\d+)?\.txt$')
 REPORT_FILE = 'report.log'
 NEW_ONLY = comparing.NEW_ONLY           # exit code 3
+KIT, EVENT = 'cleaner', 'daily-failed'  # the alert channel's FORK_KIT_ALERT_KIT and FORK_KIT_ALERT_EVENT
+
+
+def channel_alert(text, run=subprocess.run):
+    """Send `text` through the machine file's alert channel: (sent, why). Never raises."""
+    try:
+        import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
+        from . import config
+        section = channel.read(config.MACHINE_FILE, config.MACHINE_OWNER)
+        if section is None:
+            return False, 'no alert channel in the machine file (journal only)'
+        done = run(section['command'], input=text, capture_output=True, text=True,
+                   env=channel.environment(KIT, EVENT), timeout=section['timeoutSeconds'])
+        return (True, '') if done.returncode == 0 else (False, f'the alert command exited {done.returncode}')
+    except Exception as ex:     # noqa: BLE001 - an alert that cannot be sent is a line, never another failure
+        return False, f'{type(ex).__name__}: {ex}'
+
+
+def alerting(job, say=print, send=channel_alert):
+    """Runs job(say), the whole daily command, and returns its exit code. Any code but 0 also goes to the alert
+    channel, with the last line the job said."""
+    lines = []
+
+    def tell(text):
+        lines.append(text)
+        say(text)
+    code = job(tell)
+    if code != 0:
+        sent, why = send(f'fork-cleaner daily exit {code}: {lines[-1] if lines else "it said nothing"}')
+        if not sent:
+            say(f'fork-cleaner daily: alert not sent: {why}')
+    return code
 
 
 def _ask(run, systemctl, scope, *question):

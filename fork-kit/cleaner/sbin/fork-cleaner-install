@@ -6,7 +6,7 @@
   fork-cleaner-install self-check
 
 install copies bin/fork-cleaner, sbin/fork-cleaner-install, lib/cleaner/, systemd/, README.md and
-fork-kit/common/{machine_file,kit_install}.py of one release into /usr/local/libexec/fork-cleaner/versions/<sha>/
+fork-kit/common/{machine_file,kit_install,alert}.py of one release into /usr/local/libexec/fork-cleaner/versions/<sha>/
 (with MANIFEST.sha256), checks the copy, switches the link `current` to it and links /usr/local/bin/fork-cleaner and
 /usr/local/sbin/fork-cleaner-install to it. With --timer it also writes the kit's one timer: the user units
 fork-cleaner.service and fork-cleaner.timer in /etc/systemd/user/, which run `fork-cleaner daily` once a day for each
@@ -42,7 +42,8 @@ class CleanerInstaller(kit_install.Installer):
     LINKS = {'/usr/local/bin/fork-cleaner': 'bin/fork-cleaner',
              '/usr/local/sbin/fork-cleaner-install': 'sbin/fork-cleaner-install'}
     SOURCE_FILES = ('bin/fork-cleaner', 'sbin/fork-cleaner-install', 'README.md', 'common/machine_file.py',
-                    'common/kit_install.py', 'common/branch_work.py', 'systemd/fork-cleaner.service', 'systemd/fork-cleaner.timer')
+                    'common/kit_install.py', 'common/branch_work.py', 'common/alert.py', 'systemd/fork-cleaner.service',
+                    'systemd/fork-cleaner.timer')
     EXECUTABLE = frozenset({'bin/fork-cleaner', 'sbin/fork-cleaner-install'})
     PACKAGE = 'cleaner'
     MODULES = ('__init__', 'compare', 'compress', 'config', 'daily', 'dedupe', 'engine', 'facts', 'guard', 'report',

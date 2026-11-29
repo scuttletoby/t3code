@@ -55,7 +55,7 @@ EOF
 
 One command per machine that every kit with something to say runs: the machine file's `"alert"` section, read
 by [alert.py](alert.py). A kit that alerts (today [update-policy](../update-policy/README.md), for restarts, drift
-and exposure) uses it unless its own section names a command of its own (`alertCommand`), which wins, so a file
+and exposure, and [cleaner](../cleaner/README.md), for a failed daily run) uses it unless its own section names a command of its own (`alertCommand`), which wins, so a file
 from before the channel works as before. With neither, the kit's alerts go only to the journal, and the kit's
 daily check reports the missing channel.
 

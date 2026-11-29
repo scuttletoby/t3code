@@ -442,18 +442,26 @@ def main(argv, say=print):
         # As root `~` is root's home, so the must-keep paths would not name the user's agent folders.
         say('fork-cleaner: refuses to run as root; run it as the user whose files it cleans')
         return 2  # root
+    if command == 'daily':
+        from . import daily         # a failed daily run alerts, a machine file it cannot use too
+        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell)), say)
+    return _with_config(say, lambda cfg: _command(cfg, command, out, mark, say))
+
+
+def _with_config(say, then):
     try:
         cfg = config.load()
     except machine_file.MachineFileError as ex:
         say(f'fork-cleaner: {ex}')
         return 2  # config
+    return then(cfg)
+
+
+def _command(cfg, command, out, mark, say):
     if command == 'report':
         from . import report        # report.py, compare.py and daily.py build on this module
         return report.report(cfg, say, out=out, mark=mark)
     if command == 'compare':
         from . import compare
         return compare.compare(cfg, Facts(cfg), say)
-    if command == 'daily':
-        from . import daily
-        return daily.daily(cfg, say)
     return execute(cfg, Facts(cfg), command == 'run', say)
