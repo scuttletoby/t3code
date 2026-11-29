@@ -13,6 +13,9 @@ export interface ThreadRoleTarget {
   readonly listed: boolean;
   /** True for a task a linked machine delegated here. */
   readonly delegated: boolean;
+  /** True for a thread a linked machine paired below full access started (link fencing). */
+  readonly fenced: boolean;
+  readonly archived: boolean;
 }
 
 export interface ThreadRoleTargetsShape {
