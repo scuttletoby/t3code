@@ -308,6 +308,34 @@ class Allowed(Base):
         code, out = self.run_cli('check', '--path', '.', '--require', env=self.env('github-hosted'))
         self.assertEqual(code, 0, out)
 
+    def test_checkouts_own_sparse_checkout_disable_passes(self):
+        # actions/checkout runs `git sparse-checkout disable` whenever its sparse-checkout input is empty, then unsets
+        # extensions.worktreeConfig. The runner's own git does it here: git 2.43 writes core.sparseCheckout,
+        # core.sparseCheckoutCone and index.sparse to config.worktree even in a new repository.
+        repo = self.checkout()
+        git(repo, 'sparse-checkout', 'disable')
+        git(repo, 'config', '--local', '--unset', 'extensions.worktreeConfig')
+        self.assertEqual(G.problems(repo, self.env()), [])
+        code, out = self.run_cli('check', '--path', '.', '--require', env=self.env('github-hosted'))
+        self.assertEqual(code, 0, out)
+
+    def test_checkouts_own_sparse_checkout_set_passes(self):   # the sparse-checkout input, cone and not
+        for cone in ('--cone', '--no-cone'):
+            with self.subTest(cone=cone):
+                self.rm(self.ws)
+                os.makedirs(self.ws)
+                repo = self.checkout()
+                git(repo, 'sparse-checkout', 'set', cone, 'a.txt' if cone == '--no-cone' else 'd')
+                self.assertEqual(G.problems(repo, self.env()), [])
+
+    def test_index_sparse_holds_a_boolean_only(self):
+        repo = self.checkout()
+        git(repo, 'sparse-checkout', 'disable')
+        git(repo, 'config', '--worktree', 'index.sparse', 'sh -c x')
+        found = G.problems(repo, self.env())
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("index.sparse = 'sh -c x', not a value actions/checkout writes", found[0])
+
     def test_values_are_checked_not_only_keys(self):
         for key, value in (('gc.auto', '1'), ('remote.origin.url', 'ext::sh -c touch% /tmp/x'),
                            ('filter.lfs.smudge', 'sh -c x'), ('branch.main.remote', '.'),
