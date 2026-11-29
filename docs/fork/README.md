@@ -361,27 +361,40 @@ the machine's half. While it is on, the T3 tool `lens_start` (below) reads it; w
 tool is not listed, refused if called and not found by `tool_search`.
 
 `preset` is `off` (nothing is listed, changed or checked) or `recommended`, which fills in the
-fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach`
-lens on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
+fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach` lens
+on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
-and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens, `weightRunners` per weight); a field written out while `preset` is `off` does nothing. A
-fork update may change the preset's values; write the fields out to keep them fixed. Efforts an
-agent may not use are the model policy's, not this setting's.
+and reports of at most 60000 characters, with no second reviewer. A field written out wins over the
+preset's (`lensRunners` per lens, `weightRunners` and `secondReviewers` per weight); a field written
+out while `preset` is `off` does nothing. A fork update may change the preset's values; write the
+fields out to keep them fixed. Efforts an agent may not use are the model policy's, not this
+setting's.
 
-Fields: `runner` and each `lensRunners` and `weightRunners` entry are `{driver, model, effort}` (a
-driver kind, not a provider instance), and a lens name is not a built-in object key such as
-`constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight the repo's
-config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A lens runs
-on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its change's
-`weightRunners` entry, else `runner`; the preset sets no weight runner, so without the field every
-lens keeps `runner`. To run normal changes at `medium` and every lens of a critical change at
-`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`. An
-unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
-`stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
-rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
-`configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
+Fields: `runner` and each `lensRunners`, `weightRunners` and `secondReviewers` entry are `{driver,
+model, effort}` (a driver kind, not a provider instance), and a lens name is not a built-in object
+key such as `constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight
+the repo's config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A
+lens runs on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its
+change's `weightRunners` entry, else `runner`; the preset sets no weight runner, so without the
+field every lens keeps `runner`. To run normal changes at `medium` and every lens of a critical
+change at `high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort":
+"high"}}`. `secondReviewers` (also by weight) adds a second reviewer, for example from another model
+family: with `secondReviewers: {"critical": {"driver": "codex", …}}`, `lens_start` also starts the
+lens `second-review` (the config's prompt of that name, else a built-in one) on that runner, with
+the other lenses of a critical change, and alone when they already read the head. The gate does not
+require it, but once it has posted, the gate reads it as any other lens: it must read each new head,
+and in enforce its open blocker or major holds the head, so `lens_start` starts it again on a new
+head even after its weight's entry is gone (then on the lens's usual runner). The model policy
+checks its runner as any lens's. T3 requires it where the gate does not: while a change's weight
+names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
+head with no blocker and no major, so a second reviewer still running, crashed or refused (no
+runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
+of the head newer than its newest comment decides without it. A weight without an entry starts no
+second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
+never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
+kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
+`free`; `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
 from 1000 to 65000.
 
 Only the person can change it; agents cannot. A save must name `preset` (it replaces the stored
@@ -498,6 +511,9 @@ browser request (one with `Origin`) gets a plain `404`.
   to 1,500 characters. The slot filler's idle alarm uses it. It answers `200` `{state: "sent"}`, or
   `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
   parent a run) or `400` (a bad body or no text).
+- `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
+  each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
+  addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 
 ### `server.modelPolicy`
 
@@ -669,7 +685,8 @@ default:
 
 - `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
   says where the child would run; nothing is moved) or `enforce` (not built yet: it reads as
-  `advise`, and the reply says so).
+  `advise`, and the reply says so). Either of the last two also lets a worktree child run on a
+  linked machine the caller names, from the parent's pushed commit (below).
 - `labels`: `[]`. What this machine has, as free words (`"gpu"`, `"ci-runner"`, `"owner-logins"`):
   each is one word of at most 64 characters, at most 64 labels. They are stored trimmed and
   lower-cased (`"GPU"` is `"gpu"`), a repeat dropped. There is no Unicode normalisation: `café`
@@ -720,12 +737,53 @@ status read) and all in parallel, beside this machine's own read. The placement 
 machine, and the reply's note says which one a worktree child would run on, why, the order, and
 each machine left out with the rule it fails, named by its link's label. A machine whose read ran
 out of time is marked slow or unreachable, not only "did not answer". Only a worktree child is
-placed; the note says that a shared child (no isolation) stays here, since the check is not told
-the task's isolation yet (the row that moves work passes it). The pick is logged too. Nothing is
+placed: a shared child (no isolation, or `shared`) gets no note and nothing is read for it, as it
+works in this checkout. The pick is logged too. Nothing is
 moved: the task runs where it would without placement. The advice never fails or holds the task: a slow lookup here (the link
 store, this project's repository key: 2 seconds each) drops only its own part, so the advice still
 comes; a read that fails, or advice that takes longer than 13 seconds in all, gives a note that
 says so instead.
+
+A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
+While `mode` is `advise` or `enforce`, a `delegate_task` that names a `target.environmentId` and
+asks for `isolation: "worktree"` runs there in a new worktree at the parent's commit, which
+upstream refuses (and still refuses while `mode` is `off`). First this machine checks that the
+commit is pushed to its primary remote (`origin`, else the first remote), because that is the
+remote the machine there fetches from: it fetches the parent checkout's branch there (its
+upstream's branch name, or the same name), never trusting a tracking ref it already has, and the
+commit must be that branch's tip or behind it. Otherwise the call is refused with
+`parent_not_pushed` and the reason: no branch (detached), no remote, the branch not on the remote
+(also when it is pushed only to another remote: the reason names both), the remote not readable
+now, or commits the remote lacks (a force-pushed branch that no longer holds the commit counts as
+not pushed). The child's worktree starts at exactly the checked commit, not at the branch, so a
+push after the check changes nothing for it. A force-push after the check does not move it
+either: Git servers (GitHub among them) still serve a commit a force-push left unreachable until
+they prune it, so the child starts at the commit that was checked; once it is pruned, the fetch
+there fails and the launch is refused.
+
+A retry with the same `clientRequestId` gets the first call's commit before anything is checked,
+so a commit the parent made since, or a remote that cannot be read now, never refuses it. The
+commit is recorded per key (the caller's session, the parent thread, the key) in
+`placed-worktree-pins.json` in the state folder, before the launch is sent, and the first one
+stands; pins older than 7 days are dropped at the next write, and a file this build cannot read
+gives no pins (the retry is checked again, as a new call) and is replaced at the next write. The
+machine there replays the thread it started for that key and makes no second worktree.
+
+The machine there fetches that commit from its own checkout's primary remote first when it lacks
+it, never from a URL the sender names. It does so only for a launch a linked machine sends (the
+call's link, not a `delegatedFrom` an agent there could write into its own `t3_thread_launch`),
+with a full commit id, and only while `placement.mode` is on there too; with it off, upstream's
+base check decides alone. The fetch has 60 seconds and runs into a quarantine folder in the
+checkout's Git folder, moved in only when it succeeds, so a fetch stopped part way leaves no
+`tmp_pack_*` file, and it writes no `FETCH_HEAD` and no ref. A checkout there with no commit yet
+(an unborn HEAD) is refused, since upstream's base check would let it fall back to the default
+branch. If the fetch fails or is slow, the launch is refused with the commit and the remote named,
+and the likely causes: that remote is not the one the parent pushed to, or its server does not
+serve a commit by its id (Git protocol v0 serves only branch and tag tips, so a commit behind the
+tip cannot be fetched). No thread is made. A machine there on an older build refuses it at its
+base check (the commit is not found). Uncommitted edits are not copied, as for a worktree child
+here. Each new child there gets a new branch name of its own. Nothing picks the machine yet: the
+caller names it.
 
 Threat notes for the rows that act on it (P4 and later). `placement` (and `factsCommand` with it)
 is a guard against mistakes, not against an agent that sets out to get around it: an agent with a
@@ -1024,6 +1082,23 @@ margin, not 150 % of it), so it never keeps the gate "elevated" for good; while 
 pressure seen, such a reading keeps the 150 % bar. A reading of the 30-second timer that fails or
 crashes is logged and the timer goes on. Settings that cannot be read give the fixed 10 too (with a
 warning), never no limit.
+
+**The host kit (#882 D8).** On Linux with the host kit installed (`fork-kit/heavy`: its release in use
+has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last, for a start the
+rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
+counts what the server does not see (heavy's jobs and their reservations, other users' work and
+reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
+start, the starts before it that show no run yet and the held slots, at their learned costs). The
+kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
+kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
+covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+that gives no answer (a timeout, a broken answer, a path some other user could change, which is
+never run) leaves the gate's own rule to decide, with one warning in the log until it answers
+again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
+never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
+5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
 switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
