@@ -75,6 +75,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `projects[].name`         | required                   | lower case letters, digits, `.`, `_`, `-`; names the state folder and the marker                    |
 | `repo`                    | none                       | `OWNER/REPO` the checks look at (workflows-off's default)                                           |
 | `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                        |
+| `reportLabels`            | `[]`                       | the report issue's labels: set when it is opened, a missing one added back on each update           |
 | `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                   |
 | `pull`                    | `false`                    | `git pull --ff-only` in `root` before the checks (below)                                            |
 | `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                           |
@@ -179,8 +180,12 @@ All report only, and none needs root. Options as in each script's header.
   - a kit's install record (the 3- and 6-column rows install-drift reads, and pc-agents' `sha256<TAB>path` rows);
   - a link to a file committed in a git checkout (one `git ls-files` per checkout);
   - a link into the distribution's own folders (`/usr`, `/lib`, but not `/usr/local`);
-  - a `tools` entry.
+  - a `tools` entry;
+  - a plain copy of a file committed at HEAD in one of the `sources` folders (folders in git checkouts, default
+    none; matched by content, git's own object id, so a renamed copy counts and an edited one does not).
 
+  A file named like a committed file in `sources` but with other content is `drift` (warn): a copy that drifted. A
+  `sources` folder git cannot read is a `source-unreadable` note and gives no source.
   Anything else is one warning per entry:
   - `no-source`: put there by hand, with no review, tests or history;
   - `untracked`: in a checkout, but not committed;
@@ -218,7 +223,9 @@ All report only, and none needs root. Options as in each script's header.
   counted author whose first line starts with one of `waivers` (a person decided, at any time; anyone the queue
   counts for lenses can waive, the pull request's own author too). `exemptLabels`, `exemptAuthors`. Inline review
   comments are not read; a pull request with more than 100 files is judged at the top tier (with the gate's
-  `review` block: as critical).
+  `review` block: as critical). `lensNames` `"topics"` (default `"required"`): a project whose lens names are
+  topics, not duties, is judged by how many distinct reviews (a lens and its `reviewer:`) came before the merge, and
+  no name is required: two reviewers of one lens are two reviews, one reviewer's second round is one.
   Findings: `review-tiers.skipped` (warn) no lens at all before the merge; `review-tiers.short` lenses before the
   merge, but not the ones its tier asks for (warn at the top tier or critical, else info); `review-tiers.late`
   (info) the lenses before and after the merge together are enough: reviewing a pull request after its merge
