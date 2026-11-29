@@ -71,7 +71,7 @@ def is_owner_decision(body, rule):
 
 def is_owner_decision_comment(comment, rule):
     """True when the comment (`body`, `authorAssociation`) answers: the decision's words, from a decider. A source that
-    does not say who wrote it (no `authorAssociation` key: T3's page, whose issue reads have none) is read by its
+    does not say who wrote it (no `authorAssociation` key: T3's page on a tracker other than GitHub) is read by its
     words alone; this action always reads the association, and a missing one (null) decides nothing."""
     if 'authorAssociation' in comment and comment['authorAssociation'] not in DECIDERS:
         return False
