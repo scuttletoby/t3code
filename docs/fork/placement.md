@@ -46,9 +46,10 @@ placement rows describe one machine, so they are not shown while several are sel
    Windows only an `.exe` runs). They mark the machine busy while a busy file exists, while a
    listed program runs (a game, a video call), or while it runs on battery, and add `gpu`, `cuda`
    and `ci-runner` when they find an NVIDIA GPU or a self-hosted Actions runner. Keep the program
-   in a folder only you can write to: it runs with the T3 server's rights. The panel refuses a
-   path that is not a full path on that machine's OS, and the server checks it again before it
-   runs it.
+   in a folder only you can write to: it runs with the T3 server's rights. The panel and the
+   server's save check refuse a path that is not a full path on that machine's OS, a path with
+   arguments after it (`/opt/facts.sh --json`: put them in a small wrapper instead), and on Windows
+   a program that is not an `.exe`. The server checks it again before it runs it.
 
 3. **Mode.** Set `Advise` on the machine that sends work (usually the one you talk to). A machine
    that only takes work can stay `Off`: its labels and facts command are read either way.
@@ -60,7 +61,12 @@ Under **Advanced**:
   off a machine that runs other people's CI.
 - **Weight of each linked machine**: `Prefer`, `Normal` (the default), `Less`, or `Manual only`
   (placement never picks it; an agent can still name it). These are upstream's load-balancing
-  words. A weight saved for a machine that is no longer linked is listed with Remove.
+  words. A weight saved for a machine that is no longer linked is listed with Remove. Each change
+  saves only that machine's weight, so two windows setting different machines keep both.
+
+A value the settings file cannot read shows its own text; a change then saves every field and
+replaces it. If another window fixed the value in the meantime, that save is refused (reload and
+save again), so the fix is not reset to the defaults.
 
 ## Say what a project's work needs
 

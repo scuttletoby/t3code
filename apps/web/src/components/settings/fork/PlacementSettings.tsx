@@ -42,20 +42,32 @@ import {
   placementSavePatch,
   placementWeightRows,
   unreadablePlacementText,
-  withPlacementWeight,
+  placementWeightPatch,
 } from "./placementSettings.logic";
 
 const TITLE = "Where delegated work runs";
+const { mode, labels, factsCommand, never, weights } = DEFAULT_PLACEMENT_SETTINGS;
+const DEFAULT_PLACEMENT_FIELDS = { mode, labels, factsCommand, never, weights };
 const GUIDE = "Guide: docs/fork/placement.md.";
 const ADVANCED_IDS = ["placement-never", "placement-weights"];
 
 export function PlacementSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
   return (
     <SettingsSection id="placement-section" title={TITLE}>
-      {isProjectScope ? null : <MachineRows />}
+      {isProjectScope ? null : <MachineRowsForScope />}
       <NeedsRow isProjectScope={isProjectScope} />
     </SettingsSection>
   );
+}
+
+/**
+ * {@link MachineRows} keyed by the one selected environment, so a route change to another machine
+ * remounts it: a text box's typed draft (kept while it has focus) can never save to the new machine.
+ */
+function MachineRowsForScope() {
+  const { targets } = useSettingsScope();
+  const key = targets.length === 1 ? `one:${targets[0]!.environmentId}` : "several";
+  return <MachineRows key={key} />;
 }
 
 function MachineRows() {
@@ -92,7 +104,6 @@ function MachineRows() {
     );
   const option = PLACEMENT_MODE_OPTIONS.find((candidate) => candidate.value === shown.mode);
   const weightRows = placementWeightRows(shown.weights, linked);
-  const { mode, labels, factsCommand, never, weights } = DEFAULT_PLACEMENT_SETTINGS;
 
   return (
     <>
@@ -111,7 +122,7 @@ function MachineRows() {
           isDefaultPlacement(shown) ? null : (
             <SettingResetButton
               ariaLabel="Reset placement to default"
-              onClick={() => save({ mode, labels, factsCommand, never, weights })}
+              onClick={() => save({ ...DEFAULT_PLACEMENT_FIELDS })}
             />
           )
         }
@@ -231,9 +242,7 @@ function MachineRows() {
                       size="compact"
                       variant="outline"
                       aria-label={`Remove the weight of ${row.id}`}
-                      onClick={() =>
-                        save({ weights: withPlacementWeight(shown.weights, row.id, null) })
-                      }
+                      onClick={() => save({ weights: placementWeightPatch(row.id, null) })}
                     >
                       Remove
                     </Button>
@@ -242,13 +251,7 @@ function MachineRows() {
                       value={row.weight}
                       onValueChange={(next) => {
                         if (next === null || next === row.weight) return;
-                        save({
-                          weights: withPlacementWeight(
-                            shown.weights,
-                            row.id,
-                            next as PlacementWeight,
-                          ),
-                        });
+                        save({ weights: placementWeightPatch(row.id, next as PlacementWeight) });
                       }}
                     >
                       <SelectTrigger

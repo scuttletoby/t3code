@@ -1,4 +1,5 @@
 import { DEFAULT_PLACEMENT_SETTINGS, ServerSettings } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -12,7 +13,7 @@ import {
   placementSavePatch,
   placementWeightRows,
   unreadablePlacementText,
-  withPlacementWeight,
+  placementWeightPatch,
 } from "./placementSettings.logic";
 
 const decode = Schema.decodeUnknownSync(ServerSettings);
@@ -67,6 +68,24 @@ describe("placement panel: facts command", () => {
     expect(parseFactsCommand("./facts.sh", null)).toHaveProperty("error");
   });
 
+  it("refuses what the runner would refuse: a Windows program that is not an .exe, and arguments", () => {
+    expect(parseFactsCommand("C:\\facts.cmd", "windows")).toMatchObject({
+      error: expect.stringContaining("is not an .exe"),
+    });
+    expect(parseFactsCommand("C:\\facts.exe --json", "windows")).toMatchObject({
+      error: expect.stringContaining("has arguments after the path"),
+    });
+    expect(parseFactsCommand("/opt/facts.sh --json", "linux")).toMatchObject({
+      error: expect.stringContaining("has arguments after the path"),
+    });
+    expect(parseFactsCommand("C:\\Program Files\\Kit\\facts.exe", "windows")).toEqual({
+      factsCommand: "C:\\Program Files\\Kit\\facts.exe",
+    });
+    expect(parseFactsCommand("/opt/my tools/facts", "linux")).toEqual({
+      factsCommand: "/opt/my tools/facts",
+    });
+  });
+
   it("refuses another OS's path when the server's OS is known, and leaves it to the server otherwise", () => {
     expect(parseFactsCommand("C:\\t3\\facts.exe", "linux")).toMatchObject({
       error: expect.stringContaining("not a full path on this server's OS"),
@@ -96,9 +115,22 @@ describe("placement panel: saves", () => {
     expect(unreadablePlacementText(shown)).toBe('{"mode":"advise","label":["typo"]}');
     expect(isDefaultPlacement(shown)).toBe(false);
     const patch = placementSavePatch(shown, { mode: "advise" });
-    expect(patch).toEqual({ mode: "advise", labels: [], factsCommand: "", never: [], weights: {} });
+    // It names the kept text it replaces, so the server refuses it once another window fixed it.
+    expect(patch).toEqual({
+      mode: "advise",
+      labels: [],
+      factsCommand: "",
+      never: [],
+      weights: {},
+      unreadable: { mode: "advise", label: ["typo"] },
+    });
     // The server's merge rule: a save that names every field replaces the kept text.
-    const saved = decode({ placement: patch }).placement;
+    const saved = applyServerSettingsPatch(
+      decode({ placement: { mode: "advise", label: ["typo"] } }),
+      {
+        placement: patch,
+      },
+    ).placement;
     expect(unreadablePlacementText(saved)).toBeNull();
     expect(saved.mode).toBe("advise");
   });
@@ -120,10 +152,27 @@ describe("placement panel: weights", () => {
     ]);
   });
 
-  it("drops the key for normal or remove, since no weight is normal", () => {
-    expect(withPlacementWeight({ a: "less" }, "b", "prefer")).toEqual({ a: "less", b: "prefer" });
-    expect(withPlacementWeight({ a: "less" }, "a", "normal")).toEqual({});
-    expect(withPlacementWeight({ a: "less" }, "a", null)).toEqual({});
+  it("sends only the changed machine's weight; normal or remove sends null, since no weight is normal", () => {
+    expect(placementWeightPatch("b", "prefer")).toEqual({ b: "prefer" });
+    expect(placementWeightPatch("a", "normal")).toEqual({ a: null });
+    expect(placementWeightPatch("a", null)).toEqual({ a: null });
+  });
+
+  it("keeps a weight another window set meanwhile for another machine", () => {
+    const stored = decode({ placement: { weights: { m1: "prefer" } } });
+    // This window still shows no weights when it sets m2.
+    const saved = applyServerSettingsPatch(stored, {
+      placement: placementWeightPatch("m2", "less"),
+    });
+    expect(saved.placement.weights).toEqual({ m1: "prefer", m2: "less" });
+  });
+
+  it("clears every weight with an empty map, as a reset to the defaults sends", () => {
+    const stored = decode({ placement: { mode: "advise", weights: { m1: "prefer" } } });
+    const saved = applyServerSettingsPatch(stored, {
+      placement: { ...DEFAULT_PLACEMENT_SETTINGS },
+    });
+    expect(isDefaultPlacement(saved.placement)).toBe(true);
   });
 });
 

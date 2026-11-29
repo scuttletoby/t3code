@@ -15,7 +15,7 @@ import {
   type PlacementSettings,
   type PlacementSettingsPatch,
   type PlacementWeight,
-  placementFactsCommandProblem,
+  placementFactsCommandSaveRefusal,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -111,7 +111,8 @@ const NODE_PLATFORM: Record<ExecutionEnvironmentPlatformOs, string | null> = {
 
 /**
  * The facts command the box holds (trimmed; empty is none), or why it cannot be saved: not an
- * absolute path, a control character, or (when the server's OS is known) not a full path there.
+ * absolute path, a control character, or (when the server's OS is known) one it could not run:
+ * not a full path there, arguments after it, or on Windows not an `.exe`.
  */
 export function parseFactsCommand(
   text: string,
@@ -128,7 +129,7 @@ export function parseFactsCommand(
   }
   const platform = os === null ? null : NODE_PLATFORM[os];
   const problem =
-    platform === null ? undefined : placementFactsCommandProblem(factsCommand, platform);
+    platform === null ? undefined : placementFactsCommandSaveRefusal(factsCommand, platform);
   return problem === undefined ? { factsCommand } : { error: `Not saved: ${problem}.` };
 }
 
@@ -140,17 +141,17 @@ export function unreadablePlacementText(placement: PlacementSettings): string | 
 }
 
 /**
- * The save for one change. Over a value the file could not read, the server takes only a save of
- * every field (a partial one could drop a `never` group the person wrote), so the change goes on
- * top of the defaults and replaces the kept text.
+ * The save for one change. Over a value the file could not read, every field on top of the
+ * defaults (the server takes only a whole save there), naming the kept text it replaces so the
+ * server refuses it once another window fixed the value.
  */
 export function placementSavePatch(
   shown: PlacementSettings,
   change: PlacementSettingsPatch,
 ): PlacementSettingsPatch {
-  if (unreadablePlacementText(shown) === null) return change;
+  if (!("unreadable" in shown)) return change;
   const { mode, labels, factsCommand, never, weights } = DEFAULT_PLACEMENT_SETTINGS;
-  return { mode, labels, factsCommand, never, weights, ...change };
+  return { mode, labels, factsCommand, never, weights, ...change, unreadable: shown.unreadable };
 }
 
 /** Whether the value is the default one (off, nothing set) and readable. */
@@ -192,16 +193,16 @@ export function placementWeightRows(
   return rows;
 }
 
-/** The weights with one machine's set; `normal` (what no weight means) drops its key. */
-export function withPlacementWeight(
-  weights: Readonly<Record<string, PlacementWeight>>,
+/**
+ * The weights save for one machine: only that machine's entry, so a weight another window set for
+ * another machine meanwhile stays (the server merges per machine). `normal` (what no weight means)
+ * and `null` remove the entry.
+ */
+export function placementWeightPatch(
   id: string,
   weight: PlacementWeight | null,
-): Readonly<Record<string, PlacementWeight>> {
-  const next = { ...weights };
-  if (weight === null || weight === "normal") delete next[id];
-  else next[id] = weight;
-  return next;
+): NonNullable<PlacementSettingsPatch["weights"]> {
+  return { [id]: weight === null || weight === "normal" ? null : weight };
 }
 
 /** Needs as the text box shows them; a value the file could not read shows its own text. */

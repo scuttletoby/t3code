@@ -138,7 +138,16 @@ describe("PlacementSettings", () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Placement mode" }));
     await userEvent.click(page.getByRole("option", { name: "Advise" }));
     expect(patches()).toEqual([
-      { placement: { mode: "advise", labels: [], factsCommand: "", never: [], weights: {} } },
+      {
+        placement: {
+          mode: "advise",
+          labels: [],
+          factsCommand: "",
+          never: [],
+          weights: {},
+          unreadable: { mode: "advise", label: ["typo"] },
+        },
+      },
     ]);
   });
 
@@ -153,11 +162,28 @@ describe("PlacementSettings", () => {
     await expect.element(screen.getByText("(not linked now)")).toBeVisible();
     await userEvent.click(screen.getByRole("combobox", { name: "Weight of Build box" }));
     await userEvent.click(page.getByRole("option", { name: "Prefer" }));
-    expect(patches()).toEqual([
-      { placement: { weights: { "env-gone": "manual", "env-b": "prefer" } } },
-    ]);
+    // Only that machine's weight, so another window's weight for another machine stays.
+    expect(patches()).toEqual([{ placement: { weights: { "env-b": "prefer" } } }]);
     await userEvent.click(screen.getByRole("button", { name: "Remove the weight of env-gone" }));
-    expect(patches()[1]).toEqual({ placement: { weights: {} } });
+    expect(patches()[1]).toEqual({ placement: { weights: { "env-gone": null } } });
+  });
+
+  it("never saves a typed draft to another machine after a route change with no blur", async () => {
+    setup({ placement: { mode: "advise" } });
+    const savedTo: Array<string> = [];
+    state.update.mockImplementation(() => {
+      savedTo.push(state.environmentIds.join(","));
+    });
+    await using screen = await render(<PlacementSettings isProjectScope={false} />);
+
+    // Typed in env-a, still focused; the route moves to env-b (same empty labels), no blur.
+    await userEvent.type(screen.getByRole("textbox", { name: "Placement labels" }), "gpu");
+    state.environmentIds = ["env-b"];
+    await screen.rerender(<PlacementSettings isProjectScope={false} />);
+    await expect.element(screen.getByRole("textbox", { name: "Placement labels" })).toHaveValue("");
+    await userEvent.click(screen.getByRole("textbox", { name: "Placement labels" }));
+    await userEvent.tab();
+    expect(savedTo).not.toContain("env-b");
   });
 
   it("asks for one environment when several are selected, since placement describes one machine", async () => {
