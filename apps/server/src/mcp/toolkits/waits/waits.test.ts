@@ -21,6 +21,7 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import type { WaitDelivery } from "../../../waits/WaitDelivery.ts";
 import * as WaitService from "../../../waits/WaitService.ts";
@@ -104,6 +105,7 @@ const toolsLayer = (input: {
     threadsLayer(input.shells ?? new Map([[CALLER, callerShell()]])),
     // task_list's, playtest's and t3_thread_roles' services; these tests never call them.
     Layer.mock(ProjectService)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(Playtest)({ filePath: "unused" }),
