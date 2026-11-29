@@ -732,13 +732,13 @@ saves them; they are not the setting's default, so a file without rows keeps mea
 ### `server.placement`
 
 What this machine has, and how it places delegated work on linked machines. This machine's facts
-read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `advise` is read too
-(below); `enforce`, which moves the work, comes with a later placement row. Fields, each with its
+read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `advise` and `enforce`
+are read too (below). Fields, each with its
 default:
 
 - `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
-  says where the child would run; nothing is moved) or `enforce` (not built yet: it reads as
-  `advise`, and the reply says so). Either of the last two also lets a worktree child run on a
+  says where the child would run; nothing is moved) or `enforce` (a worktree child is sent to the
+  machine the rules pick; below). Either of the last two also lets a worktree child run on a
   linked machine the caller names, from the parent's pushed commit (below).
 - `labels`: `[]`. What this machine has, as free words (`"gpu"`, `"ci-runner"`, `"owner-logins"`):
   each is one word of at most 64 characters, at most 64 labels. They are stored trimmed and
@@ -796,6 +796,33 @@ moved: the task runs where it would without placement. The advice never fails or
 store, this project's repository key: 2 seconds each) drops only its own part, so the advice still
 comes; a read that fails, or advice that takes longer than 13 seconds in all, gives a note that
 says so instead.
+
+`enforce` (placement row P8, `apps/server/src/fork/placementEnforce.ts`): a `delegate_task` worktree
+child whose call names no `target.environmentId` and no `target.projectId` goes to the machine the
+same reads and rules as `advise` pick, counting only linked machines with a full-access link. It is
+sent through upstream's own remote path, so the pushed-commit check below and the slot and pacing
+gates of the machine there apply, and it runs there on the same driver and model. A parent commit
+that is not pushed keeps it here. When the machine asked refuses with `slots_full` or
+`usage_pacing_hold` (it started nothing), the next machine in the order is tried; any other failure
+is returned as it is, because the launch there may have happened. Upstream runs the task here when
+this machine ranks first, when no machine fits (this machine's own checks then decide), and when
+the caller cannot send work to another machine (Linked environments off, no calling thread, no
+orchestration capability, no full-access link). The reply's note says where it runs and why.
+
+The pick is stored per call (the caller's session, the parent thread, the `clientRequestId`) in
+`placement-picks.json` in the state folder before the task is sent. A retry is checked first, before
+`mode`, Linked environments, the links and the model are read: it goes to the same machine, also
+after a restart or a change of `mode` (to `off` too), and moves on only after one of those two
+refusals. A pick of this machine never moves on: a retry stays here, and upstream's own checks
+decide. A call with no stored pick is checked against its receipts here: one that already ran here
+stays here, one recorded for a linked machine goes there again, and one recorded for a machine whose
+record cannot be read is refused rather than started twice. A retry to a linked machine whose link
+is no longer unexpired and full-access is refused, never sent elsewhere or run here. Picks older
+than 7 days are dropped at the next write; a file this build cannot decode gives no picks and is
+replaced at the next write. A file that is there but cannot be read is left as it is, and a call
+whose receipts do not answer is refused (nothing sent; retry). When a machine refused in the call
+and the pick of this machine cannot be stored, the call is refused rather than run here. Two tries
+of one call at the same time run one after the other.
 
 A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
 While `mode` is `advise` or `enforce`, a `delegate_task` that names a `target.environmentId` and
