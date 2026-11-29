@@ -14,6 +14,7 @@ import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 import * as AgentSlotRoutes from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots
 import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
 import * as ModelPolicyCheck from "../../../fork/modelPolicyCheck.ts"; // Fork: model policy
+import * as RoleThreadSettle from "../../../fork/roleThreadSettle.ts"; // Fork: calm sidebar
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -427,6 +428,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       if (input.action === "settle") {
+        yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar
         return yield* threads
           .settleThread({ ...common, byOwnAgent: caller?.id === projection.thread.id })
           .pipe(Effect.mapError(dispatchFailure));
