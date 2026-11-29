@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { ProjectId, ThreadId } from "./baseSchemas.ts";
+import { isListedThreadLineage, type OrchestrationV2AppThreadLineage } from "./orchestrationV2.ts";
 
 /**
  * The role pointers: the assistant thread, and one orchestrator thread per project. Each field has
@@ -75,3 +76,48 @@ export const ThreadRolesPatch = Schema.Struct({
   orchestrators: Schema.optionalKey(Schema.Record(ProjectId, Schema.NullOr(ThreadId))),
 });
 export type ThreadRolesPatch = typeof ThreadRolesPatch.Type;
+
+/** Why a pointer gives no role now; `null` (from {@link threadRoleProblem}): it does. */
+export const ThreadRoleProblem = Schema.Literals([
+  "missing",
+  "deleted",
+  "archived",
+  "child",
+  "moved",
+]);
+export type ThreadRoleProblem = typeof ThreadRoleProblem.Type;
+
+/** What the role rule reads of a thread: a live shell (dates) or a client row (text) both fit. */
+export interface ThreadRoleSubject {
+  readonly projectId: string;
+  readonly lineage: OrchestrationV2AppThreadLineage;
+  readonly delegatedFrom?: unknown;
+  readonly archivedAt?: unknown;
+  readonly deletedAt?: unknown;
+}
+
+/**
+ * The one rule for whether `thread` holds the role its pointer gives (`projectId`: the project an
+ * orchestrator pointer is for; `null` for the assistant), read by the calm sidebar, its Settings
+ * list and the assistant's `t3_thread_roles`. Checked in this order, so each pointer gets one mark:
+ * no thread, deleted, a sub-agent, side chat or delegated task, in another project, archived
+ * (archive only pauses a role). `null`: the thread holds the role.
+ */
+export function threadRoleProblem(
+  thread: ThreadRoleSubject | null | undefined,
+  projectId: string | null,
+): ThreadRoleProblem | null {
+  if (thread == null) return "missing";
+  if (thread.deletedAt != null) return "deleted";
+  if (!isListedThreadLineage(thread.lineage) || thread.delegatedFrom != null) return "child";
+  if (projectId !== null && thread.projectId !== projectId) return "moved";
+  if (thread.archivedAt != null) return "archived";
+  return null;
+}
+
+/** The title a role list shows for a pointer's thread: none for a missing or deleted thread. */
+export function threadRoleTitle(
+  thread: (ThreadRoleSubject & { readonly title: string }) | null | undefined,
+): string | null {
+  return thread == null || thread.deletedAt != null ? null : thread.title;
+}

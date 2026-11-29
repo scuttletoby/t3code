@@ -1,14 +1,16 @@
 /**
  * Fork (assistant, issue 879): `t3_thread_roles` lists the `threadRoles` pointers, each marked by
- * the calm sidebar's reader rule (calmSidebarSettings.logic.ts), so the assistant finds each
- * project's orchestrator. Read only. Docs: docs/fork/assistant.md.
+ * the rule the calm sidebar and its Settings list read (contracts threadRoles.ts), so the assistant
+ * finds each project's orchestrator. Read only. Docs: docs/fork/assistant.md.
  */
 import {
-  isListedThreadLineage,
   type OrchestrationV2ThreadShell,
   ProjectId,
   ThreadId,
+  ThreadRoleProblem,
   type ThreadRoles,
+  threadRoleProblem,
+  threadRoleTitle,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -17,16 +19,6 @@ import * as Schema from "effect/Schema";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-
-/** Why a pointer gives no role now (the Settings list's marks); `null`: it does. */
-export const ThreadRoleProblem = Schema.Literals([
-  "missing",
-  "deleted",
-  "archived",
-  "child",
-  "moved",
-]);
-export type ThreadRoleProblem = typeof ThreadRoleProblem.Type;
 
 export const ThreadRoleRow = Schema.Struct({
   role: Schema.Literals(["assistant", "orchestrator"]),
@@ -80,19 +72,6 @@ export function threadRolePointers(
   ];
 }
 
-/** The Settings list's order of checks, so both say the same about one pointer. */
-export function threadRoleProblem(
-  thread: ThreadRoleThread | null | undefined,
-  projectId: ProjectId | null,
-): ThreadRoleProblem | null {
-  if (thread == null) return "missing";
-  if (thread.deletedAt != null) return "deleted";
-  if (!isListedThreadLineage(thread.lineage) || thread.delegatedFrom != null) return "child";
-  if (projectId !== null && thread.projectId !== projectId) return "moved";
-  if (thread.archivedAt != null) return "archived";
-  return null;
-}
-
 /** One row per pointer, from the threads and project titles this server has. */
 export function threadRoleRows(
   pointers: ReadonlyArray<ThreadRolePointer>,
@@ -107,7 +86,7 @@ export function threadRoleRows(
       projectTitle:
         pointer.projectId === null ? null : (projectTitles.get(pointer.projectId) ?? null),
       threadId: pointer.threadId,
-      threadTitle: thread === null || thread.deletedAt != null ? null : thread.title,
+      threadTitle: threadRoleTitle(thread),
       problem: threadRoleProblem(thread, pointer.projectId),
     };
   });

@@ -1,8 +1,9 @@
 /**
  * Fork (assistant, issue 879 item 3): `t3_thread_roles`, the role pointers as the assistant reads
- * them. The question: does each pointer say whether its thread holds the role now, by the same
- * marks as the Settings list (missing, deleted, archived, child, moved), with the project and thread
- * titles, and does the call read the person's `threadRoles` without changing anything?
+ * them. The question: does each pointer say whether its thread holds the role now, by the rule the
+ * Settings list reads (its marks and order: packages/contracts/src/threadRoles.test.ts), with the
+ * project and thread titles, and does the call read the person's `threadRoles` without changing
+ * anything?
  */
 import { expect, it } from "@effect/vitest";
 import {
@@ -23,7 +24,6 @@ import * as Project from "../project/ProjectService.ts";
 import * as Settings from "../serverSettings.ts";
 import {
   threadRolePointers,
-  threadRoleProblem,
   threadRoleRows,
   threadRolesCall,
 } from "./threadRolesTool.ts";
@@ -41,52 +41,6 @@ const thread = (
   projectId: WEB,
   title: `Title of ${id}`,
   ...overrides,
-});
-
-const subagentLineage = (): OrchestrationV2ThreadShell["lineage"] => ({
-  rootThreadId: ThreadId.make("root"),
-  parentThreadId: ThreadId.make("root"),
-  relationshipToParent: "subagent",
-});
-
-it("marks a pointer as the Settings list does, in its order of checks", () => {
-  expect(threadRoleProblem(undefined, null)).toBe("missing");
-  expect(threadRoleProblem(null, WEB)).toBe("missing");
-  // Deleted wins over every other mark, as in the Settings list.
-  expect(threadRoleProblem(thread("t", { deletedAt: WHEN, archivedAt: WHEN }), WEB)).toBe(
-    "deleted",
-  );
-  expect(threadRoleProblem(thread("t", { lineage: subagentLineage() }), WEB)).toBe("child");
-  expect(
-    threadRoleProblem(
-      thread("t", {
-        lineage: {
-          rootThreadId: ThreadId.make("t"),
-          parentThreadId: null,
-          relationshipToParent: null,
-          sideChat: true,
-        },
-      }),
-      WEB,
-    ),
-  ).toBe("child");
-  expect(
-    threadRoleProblem(
-      thread("t", {
-        delegatedFrom: {
-          environmentId: "env-other" as never,
-          threadId: ThreadId.make("p"),
-        } as never,
-      }),
-      WEB,
-    ),
-  ).toBe("child");
-  // Moved before archived: an archived thread in another project is moved.
-  expect(threadRoleProblem(thread("t", { projectId: API, archivedAt: WHEN }), WEB)).toBe("moved");
-  expect(threadRoleProblem(thread("t", { archivedAt: WHEN }), WEB)).toBe("archived");
-  expect(threadRoleProblem(thread("t"), WEB)).toBeNull();
-  // The assistant has no project, so any project fits.
-  expect(threadRoleProblem(thread("t", { projectId: API }), null)).toBeNull();
 });
 
 it("lists the assistant first, then each orchestrator in the file's order", () => {
