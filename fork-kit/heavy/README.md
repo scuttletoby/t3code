@@ -586,6 +586,10 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
+- **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
+  through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
+  free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
+  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/README.md, `server.agentSlots`, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
@@ -616,14 +620,23 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   every kind. A box with no live piece of its own passes no box pressure (as the server's observer). A piece whose
   `memory.stat` is cut short or broken owes its whole cost.
 - **Reservations:** files `~/.config/t3-capacity/reserve.d/*.conf` (or `$T3_CAPACITY_RESERVE_DIR`), lines
-  `<MB or kind> <absolute folder> [until=YYYY-MM-DD] [ttl=DUR] [idle=DUR]` (DUR: `90s`, `30m`, `2h`, `1d`). A kind
+  `<MB or kind> <absolute folder> [until=END] [ttl=DUR] [idle=DUR]` (END: a date `2026-12-24`, held through that
+  UTC day, or an ISO time `2026-12-24T18:00Z`, an offset turned into UTC; DUR: `90s`, `30m`, `2h`, `1d`), for
+  example `1536 /srv/example/app/ until=2026-12-24`. **Every reservation ends** (a temporary one once stayed 13 days
+  and nobody was told): at its `until=` or `ttl=`, whichever is first, else (a line in the older format, without
+  either) 7 days after its file was last written. Past its end it holds nothing, and `t3-capacity` prints one line
+  on stderr (so it shows with `> /dev/null` too) `t3-capacity: reservation <file>:<line> expired: ...; it holds
+  nothing: delete the line (or give it a new until=)`. A bad `until=` or `ttl=` is a note and the line ends as
+  without it (7 days after its file was written): never for good, never at once. A file written "in the future" (a
+  clock that went back) holds, its default end counted from that time. Ends past the year 9000 are that year. A
+  kind
   in place of MB (`build /x/app/`) is sized by the rule's cost of one piece of it, learned from heavy's peaks for a
   job kind (an unknown name: the job default), so the room kept follows what that work really used. `ttl=` ends the
   line DUR after its file was last written (the writer touches the file to keep it). `idle=` lets it hold nothing
   once no process of its user works in its folder (or below it, in a deeper reservation's folder too) and its file
   was not written for DUR; it applies only where
   those processes can be seen (the caller's own reservations, or any for root), else the line holds. A bad
-  `ttl=`/`idle=` or another word after the folder is a note and the line holds as without it. The folder matches itself and what is below it, with or without a
+  `idle=` or another word after the folder is a note and the line holds as without it. The folder matches itself and what is below it, with or without a
   trailing `/`, never a sibling sharing its first letters (`/x/app` is not `/x/app-x`); its real path (links
   resolved) matches too. A reservation holds back its MB less what its user's processes working in that folder
   already use, and less what agents and heavy jobs with a process working there still owe the rule (their cost
@@ -632,7 +645,15 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   reservation only (the deepest folder that holds it, then the first by file name), and a piece's debt is split
   over its processes by their use, so with two or nested reserved folders nothing is taken off twice. A caller working
   inside the folder (its real working folder) is not held back by its own reservation. Ended, broken or unreadable
-  lines hold nothing and give a note. Every person's reservations count in the full tier too (as in the machine
+  lines (and a reservations folder that is there but cannot be read) hold nothing and give a note. A folder that no
+  longer exists still holds until the line ends (the gate stays on the safe side); the daily reminder names it.
+  **Reminder:** `t3-capacity` names each reservation that holds now with its end (the one line and `--long`, below),
+  and the [gardener](../gardener/README.md)'s `reservations` check lists them in the daily report: active ones,
+  ones ending within 2 days, expired, broken and unreadable ones, missing folders and files written in the future.
+  `t3-capacity --reservations` prints the listing it reads (one JSON object: `dir`, `at`, `defaultDays`, `entries`
+  with `file`, `line`, `state` active, expired, ignored or unreadable, `mb` or `kind`, `folder`, `until`, `endsAt`,
+  `endsFrom` until, ttl or default, `folderMissing`, `fileTimeFuture`; `notes`); it only reads, exit 1 when it
+  cannot. Every person's reservations count in the full tier too (as in the machine
   tier, above), so one person's reservation holds against another person's work; in the full tier one that cannot
   be read (a home closed to others, as most are by default) is a note, not "never free": make
   `~/.config/t3-capacity/reserve.d` and the folders above it readable to others for it to be seen.
@@ -668,7 +689,11 @@ Two thin callers come with it:
   it to see the answer: `OK: free=..MB need=..MB available=..MB swapfree=..MB disk=..GB` or `NOT OK: <why> (free=..MB
   need=..MB available=..MB swapfree=..MB disk=..GB)`, ` held=..MB` after available= when reservations hold memory back (#1151; the kit reads reserve.d itself, so
   no wrapper is needed, and a wrapper that prints its own line makes it two), ` notes=<n>` at the end when there
-  are notes; the numbers are the long output's. `-h`/`--help` prints its use (exit 0). `--long` gives the older host check's output (first line `available=..MB swapfree=..MB
+  are notes, and last ` reservations=<name>:<MB>MB/until-<end>` (`<name>:own/until-<end>` for the caller's own),
+  comma-separated, at most 6 and then `+<n>`, naming each reservation that holds now with its end (a reminder that
+  it is there); the numbers are the long output's. Each expired reservation is one more line on stderr (above).
+  `--long`'s `reservations:` line gives each one's end too: `name:1536MB(using 0,holding 1536,until 2026-12-24)`,
+  `name:own(until 2026-12-24)`. `-h`/`--help` prints its use (exit 0). `--long` gives the older host check's output (first line `available=..MB swapfree=..MB
   load=..`, available less the rule's whole reservation hold, `reserved=` what admitted jobs and agents may still
   grow into (so `available - reserved` counts each once), last line `OK` or `NOT OK: why`, exit 0 or 1), now
   from `heavy facts`. MB defaults to 3072. **Disk floor (#982):** the first line ends with `disk=<GB>GB`, the free
@@ -682,13 +707,36 @@ Two thin callers come with it:
   an older copy, for one, counts no reservations). **A NOT OK holds 20 s** for the same question (kind and MB): an
   OK read within that time is `NOT OK: held: ...`, so a check that flips between OK and NOT OK within seconds never
   lets work start just before it turns NOT OK again (the time starts at each NOT OK read from the machine; a held
-  answer does not extend it). heavy's own check before a job holds the same way (Capacity first, above). It is kept
+  answer does not extend it, and askers who read one cached NOT OK start it from that reading, not each from its
+  own now). A caller working in a reservation's folder (that reservation does not hold it back, so it reads more
+  free memory) has its own question: a NOT OK read outside it does not hold it. **The line of waiters:** with many
+  askers one of them read nearly every dip, so a question whose free memory hovered at its need stayed held for
+  good (VM106 11-28: `t3-capacity 3072` NOT OK for 10-20+ minutes with ~7 GB available), and the first to ask
+  after 20 s without one got in, not the one waiting longest. Each caller that is held or told NOT OK now keeps a
+  place in that question's line, named by its cgroup (one agent's commands all run in its `t3code-*.scope`, so an
+  agent has one place however often it asks; a place is kept 30 minutes after its last ask). Callers that share
+  one cgroup (commands not run in their own `t3code-*.scope`, such as those of one shared service unit) share one
+  place: one turn ends the wait of all of them, so none starves, but their order among themselves is not kept. A
+  held question still
+  lets one waiter in, at most once per 20 s: the first in line of those that asked in the last 90 s (one that is
+  away blocks nobody and keeps its place), once it has waited 20 s itself, on a reading that is free now and at
+  least 5 s after the last NOT OK (never the dip's reading or the one next to it: the ask and the reading both,
+  since a cached reading can be 5 s older than the ask). Its OK says why in a note
+  (`held, but this caller's turn: ...`) and is its one turn: asked again, it is at the back. A held caller's
+  reason names its place (`place 2 of 5 in line, waited 40 s`). A turn that cannot be written is not given, a
+  caller without a cgroup to name it or past a full line (64 places) is held as before, and a question that is not
+  held is OK for everyone, as before. heavy's own check before a job holds the same way (Capacity first, above). It is kept
   in `t3-capacity-hold.json` in heavy facts' cache folder, read and written under `t3-capacity-hold.lock` (two NOT
-  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note); one that
+  OKs at once are both kept; a lock that stays taken 2 s: the answer without the hold, with a note, and no
+  turn, so two callers never both take one: the one whose turn it is asks again); one that
   cannot be read (broken, another owner's, a link, open to others) holds 20 s from when it last changed and is
   written again, and when it cannot be written either (a folder it may not write) it holds no longer than that; a
   time in the future (the clock went back) holds and starts again, and where it cannot start again (nothing can be
-  written) it does not hold, with a note, so no hold lasts past 20 s; no cache folder: no hold, with a note.
+  written) it does not hold, with a note, so no hold lasts past 20 s (a place's times and a turn's start again
+  too, so no turn comes from the future); no cache folder: no hold, with a note. The line is kept in the same file
+  (`turns` and `waiting` beside `busy`, still version 1: an older kit reads its hold from it and drops the line,
+  which then starts again); a line that cannot be read (broken, too long) is a file that cannot be read: it holds
+  and gives no turn.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
   its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
@@ -739,8 +787,15 @@ for one and not for the other. A machine with the kit from before the swap trend
 - **Cost file** (`peaks.json`) missing, empty or broken: the rule's start costs, with the queue's note.
 - **Reservation file cut short** (its writer stopped half-way): its whole lines hold, the cut line is a note.
   A reservation whose processes are all gone still holds all its MB (the room is kept for them), until its
-  `until=` date, its `ttl=` or `idle=` time, or until the line is removed. A writer that stopped renewing its file
-  (killed, crashed) leaves a line with `ttl=` that ends by itself; one without it holds until it is removed.
+  `until=` end, its `ttl=` or `idle=` time, 7 days after its file was written when it has neither, or until the
+  line is removed. A writer that stopped renewing its file (killed, crashed) leaves a line with `ttl=` that ends by
+  itself; one without it ends at the default end. A line in the older format (no `until=`) keeps working: it
+  ends 7 days after its file was last written, so one written long ago is expired at once (one stderr line says
+  so); `touch` the file or give it an `until=` to keep it.
+- **Reservations, empty or broken:** an empty file, or only comments, holds nothing; a line that is not `<MB or
+  kind> <absolute folder> ...` holds nothing and is a note (never read as a smaller size); a file that is not
+  UTF-8 text holds nothing and is a note. Two `t3-capacity` runs at once only read reserve.d (nothing writes
+  there), so they read the same reservations.
 - **Machine file** missing, or without `heavy` or `capacity`: no holds. Broken (not JSON, an unknown key, a wrong
   value, a `user.slice` cgroup, a label twice, a cgroup in or the same as another hold's, more than 8 holds,
   writable by others): `heavy facts` gives no answer, so
@@ -826,7 +881,7 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/run/user/<uid>/heavy-facts-*.json`                       | `heavy facts`' 5 s cache (tmpfs), one per version and settings            |
 | `/tmp/heavy-facts-<uid>/heavy-facts-*.json`                | the same, for a user without `/run/user/<uid>` (no user manager)          |
 | `~/.cache/heavy-facts-<host>-<machine>/heavy-facts-*.json` | the same, when the temporary one is taken or cannot be written            |
-| `<that folder>/t3-capacity-hold.json`                      | `t3-capacity`'s 20 s hold of a NOT OK                                     |
+| `<that folder>/t3-capacity-hold.json`                      | `t3-capacity`'s 20 s hold of a NOT OK and its line of waiters             |
 | `~/.config/t3-capacity/reserve.d/*.conf`                   | each user's reservations for `heavy facts` and its callers                |
 
 ## Install (owner, as root)
@@ -858,6 +913,14 @@ that path and to run `heavy-install` (or check that the path is the link to
 `/usr/local/libexec/heavy/current/bin/t3-capacity`): a copy over the link would land in the release's own folder
 (`heavy-install self-check` then says `changed since install`), and one written beside it and renamed over it puts
 a plain copy back (`heavy --self-check` says the link differs and warns about the copy).
+
+**A user's own `t3-capacity` wrapper** (one in `~/.local/bin`, first on PATH, that read `reserve.d` before the kit
+did): the kit reads the same files with the same meaning (`<MB> <folder>`, a caller's own reservation does not
+hold it back) and now gives every line an end, so the wrapper only gets in the way (a second line, and no ends).
+To retire it: keep a copy (`mv ~/.local/bin/t3-capacity ~/t3-capacity.wrapper.bak`), `hash -r`, check that
+`command -v t3-capacity` is `/usr/local/bin/t3-capacity` and that `heavy --self-check` no longer warns, and point
+anything that names the wrapper's path (a slot filler's `command`, a script) at `/usr/local/bin/t3-capacity`. Its
+`reserve.d` stays where it is: lines without `until=` end 7 days after their file was written.
 
 ## Memory caps from the machine (`--memory-auto`)
 

@@ -4,7 +4,7 @@
     "stateDir": "~/.local/state/gardener",
     "gh": "gh",
     "projects": [{
-      "name": "example", "repo": "OWNER/REPO", "reportRepo": "OWNER/REPO", "root": "/srv/example/repo",
+      "name": "example", "repo": "OWNER/REPO", "reportRepo": "OWNER/REPO", "root": "/srv/example/repo", "pull": true,
       "schedule": "04:00", "quietHours": "02:00-07:00", "timeZone": "Europe/London",
       "model": {"endpoint": "http://127.0.0.1:8080/v1", "model": "example-model"},
       "checks": [{"name": "context-budget", "options": {...}},
@@ -31,8 +31,8 @@ REQ = machine_file.REQUIRED
 MachineFileError = machine_file.MachineFileError
 
 CHECKS_DIR = os.path.join(_kit, 'checks')
-GENERAL_CHECKS = ('context-budget', 'facts', 'install-drift', 'machine-tools', 'review-tiers', 'workflows-off',
-                  'worktrees')
+GENERAL_CHECKS = ('context-budget', 'facts', 'install-drift', 'machine-tools', 'reservations', 'review-tiers',
+                  'workflows-off', 'worktrees')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 TIME_RE = re.compile(r'^([01][0-9]|2[0-3]):([0-5][0-9])$')
@@ -146,12 +146,15 @@ def project(obj, where):
         'reportRepo': (str, '', _repo),
         'reportLabels': (list, None, None),
         'root': (str, '', _path_or_empty),
+        'pull': (bool, False, None),
         'schedule': (str, '', _time_or_empty),
         'quietHours': (str, '', _quiet),
         'timeZone': (str, '', _zone),
         'model': (dict, None, None),
         'checks': (list, REQ, None),
     }, where)
+    if p['pull'] and not p['root']:
+        raise MachineFileError(f'{where}.pull: needs "root" (the git checkout to bring up to date)')
     p['model'] = model(p['model'], f'{where}.model') if p['model'] is not None else None
     labels = [] if p['reportLabels'] is None else p['reportLabels']
     if not all(isinstance(x, str) and x.strip() == x and x and len(x) <= 50 and ',' not in x for x in labels) \

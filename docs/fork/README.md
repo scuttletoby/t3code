@@ -192,6 +192,11 @@ What happens when an agent starts a task with `delegate_task`. `"off"`: nothing,
 `"advise"`: the task starts as asked and the reply carries a note about the pace. `"enforce"`: a task
 on an account that is ahead of its pace moves to another account of the same provider, runs at a
 lower effort (`usagePacingLowerEffort`), or is refused for now and the agent asks again later.
+With an account order set ([`accountOrder`](#serveraccountorder), or the project's own), it moves
+only to an account in that order, the first one with room; with none, to the one with most room.
+An order that names only other providers' accounts (Claude accounts, a Codex task) counts as no
+order for that task. An agent that named its instance hears only of accounts in the order with room
+(the reply says so), though it may still name one outside it.
 
 A `delegate_task` child that a linked machine sends here runs on this machine's accounts, so this
 machine's own setting decides it, before its agent slot, as for a task started here: the
@@ -228,6 +233,12 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - With no account in the order able to take it, the task starts as asked, with a note naming each
   account and why. Holding it is the pacing gate's call (`usagePacingGate`), which runs after the
   order on wherever the order left the task.
+- With an order set (this one, or a project's own), the pacing gate moves a task only to an
+  account in it, first to last, and never past it: with no room in the order it lowers the effort
+  or holds the task. With no order anywhere it may move a task to any account of the same provider.
+  An order that names no account of the task's provider (only Claude accounts, a Codex task) is no
+  order for that task: the gate moves it as with none. An id the server does not have still counts
+  as the order's, so it never moves a task past the order.
 - An instance the agent named itself is never moved.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
@@ -361,27 +372,40 @@ the machine's half. While it is on, the T3 tool `lens_start` (below) reads it; w
 tool is not listed, refused if called and not found by `tool_search`.
 
 `preset` is `off` (nothing is listed, changed or checked) or `recommended`, which fills in the
-fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach`
-lens on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
+fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach` lens
+on `claude-fable-5-2` at `high`, the state question "What happens when this runs again, stops
 half-way, or meets existing, old or empty state?", small findings fixed in the pull request or
 dropped (`minors: "same-round"`, the review kit's default), the config at `.github/pr-queue.json`
-and reports of at most 60000 characters. A field written out wins over the preset's (`lensRunners`
-per lens, `weightRunners` per weight); a field written out while `preset` is `off` does nothing. A
-fork update may change the preset's values; write the fields out to keep them fixed. Efforts an
-agent may not use are the model policy's, not this setting's.
+and reports of at most 60000 characters, with no second reviewer. A field written out wins over the
+preset's (`lensRunners` per lens, `weightRunners` and `secondReviewers` per weight); a field written
+out while `preset` is `off` does nothing. A fork update may change the preset's values; write the
+fields out to keep them fixed. Efforts an agent may not use are the model policy's, not this
+setting's.
 
-Fields: `runner` and each `lensRunners` and `weightRunners` entry are `{driver, model, effort}` (a
-driver kind, not a provider instance), and a lens name is not a built-in object key such as
-`constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight the repo's
-config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A lens runs
-on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its change's
-`weightRunners` entry, else `runner`; the preset sets no weight runner, so without the field every
-lens keeps `runner`. To run normal changes at `medium` and every lens of a critical change at
-`high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort": "high"}}`. An
-unknown weight or a bad entry is refused on save and reads as off in the file, never as `runner`;
-`stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review kit's default and
-rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or `free`;
-`configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
+Fields: `runner` and each `lensRunners`, `weightRunners` and `secondReviewers` entry are `{driver,
+model, effort}` (a driver kind, not a provider instance), and a lens name is not a built-in object
+key such as `constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight
+the repo's config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A
+lens runs on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its
+change's `weightRunners` entry, else `runner`; the preset sets no weight runner, so without the
+field every lens keeps `runner`. To run normal changes at `medium` and every lens of a critical
+change at `high`, write `runner` with `medium` and `weightRunners: {"critical": {…, "effort":
+"high"}}`. `secondReviewers` (also by weight) adds a second reviewer, for example from another model
+family: with `secondReviewers: {"critical": {"driver": "codex", …}}`, `lens_start` also starts the
+lens `second-review` (the config's prompt of that name, else a built-in one) on that runner, with
+the other lenses of a critical change, and alone when they already read the head. The gate does not
+require it, but once it has posted, the gate reads it as any other lens: it must read each new head,
+and in enforce its open blocker or major holds the head, so `lens_start` starts it again on a new
+head even after its weight's entry is gone (then on the lens's usual runner). The model policy
+checks its runner as any lens's. T3 requires it where the gate does not: while a change's weight
+names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
+head with no blocker and no major, so a second reviewer still running, crashed or refused (no
+runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
+of the head newer than its newest comment decides without it. A weight without an entry starts no
+second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
+never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
+kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
+`free`; `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
 from 1000 to 65000.
 
 Only the person can change it; agents cannot. A save must name `preset` (it replaces the stored
@@ -441,6 +465,35 @@ finds the earlier comment and posts nothing new, including after a post whose an
 tool then says `failed`: call it again). One report posts at a time, so two calls at once post
 once. Nothing is stored.
 
+**`lens_arm {pr, head?, why?}`** (T3 tool, in the same group, hidden and refused while review rules
+are off) turns on auto-merge for a pull request only if the gate would pass its head. It reads what
+lens_start reads (the pull request, its draft flag, the config at the base, the changed paths) and
+the login gh posts as (`gh api user`), and plans with `lensArm.ts`: every required lens reads the
+head, and no round, finding, approach lens or `nit-only` hold is open. With `why`, for a nit-only
+fix no lens read yet, T3 first posts the override `<override.prefix> <head>: <why>` as an issue
+comment, reads the posts back and plans again; T3's own override covers reads but never clears a
+finding. Only that second plan arms: `gh pr merge <pr> --auto --<merge_method> --match-head-commit
+<head>`. A later push leaves auto-merge on (GitHub keeps it after a push by anyone with write
+access), so lens_arm refuses (`gate`) unless the base's rules require the config's `head_check` in a
+way that binds T3's login (an admin): a ruleset whose `current_user_can_bypass` is `never`, or
+classic protection that includes administrators. That required check holds a later head until its
+lenses read it. Whenever a plan refuses a head (also a later call's, after a restart), or T3 cannot
+confirm the override it just posted (the read back fails or does not list it yet), T3 hides its own
+override for that head (Outdated) and says so; a hide that fails answers `failed` with a "hide it"
+step, and the next call that refuses the head tries again. A repeat finds T3's override and posts
+none again. Each post is kept in `<stateDir>/lens-arm-overrides.json` (newest 500), so a repeat
+before GitHub lists the post, or after a person edited its first words, posts nothing (`notCounted`,
+hidden), and an override a person deleted is respected (`withdrawn`). A record file that cannot be
+read refuses (`record`) until a person moves it aside. An override the gate
+does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
+refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
+(`poster`): its override would count as a person's decision or not at all. Only a top-level thread
+in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
+linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
+caller's `required-lenses` input. It posts one at a time with lens_report. Not yet: waiting for
+the head's checks, and re-running a head check that went red before the override was posted (T5
+part 3).
+
 ### Slot filler route (`/api/fork/delegate`)
 
 Lets a program start a delegated task as a given parent thread, so a script (fork-kit/slot-filler)
@@ -469,6 +522,9 @@ browser request (one with `Origin`) gets a plain `404`.
   to 1,500 characters. The slot filler's idle alarm uses it. It answers `200` `{state: "sent"}`, or
   `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (`slots_full`: no slot to give the
   parent a run) or `400` (a bad body or no text).
+- `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
+  each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
+  addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 
 ### `server.modelPolicy`
 
@@ -640,7 +696,8 @@ default:
 
 - `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
   says where the child would run; nothing is moved) or `enforce` (not built yet: it reads as
-  `advise`, and the reply says so).
+  `advise`, and the reply says so). Either of the last two also lets a worktree child run on a
+  linked machine the caller names, from the parent's pushed commit (below).
 - `labels`: `[]`. What this machine has, as free words (`"gpu"`, `"ci-runner"`, `"owner-logins"`):
   each is one word of at most 64 characters, at most 64 labels. They are stored trimmed and
   lower-cased (`"GPU"` is `"gpu"`), a repeat dropped. There is no Unicode normalisation: `café`
@@ -691,12 +748,53 @@ status read) and all in parallel, beside this machine's own read. The placement 
 machine, and the reply's note says which one a worktree child would run on, why, the order, and
 each machine left out with the rule it fails, named by its link's label. A machine whose read ran
 out of time is marked slow or unreachable, not only "did not answer". Only a worktree child is
-placed; the note says that a shared child (no isolation) stays here, since the check is not told
-the task's isolation yet (the row that moves work passes it). The pick is logged too. Nothing is
+placed: a shared child (no isolation, or `shared`) gets no note and nothing is read for it, as it
+works in this checkout. The pick is logged too. Nothing is
 moved: the task runs where it would without placement. The advice never fails or holds the task: a slow lookup here (the link
 store, this project's repository key: 2 seconds each) drops only its own part, so the advice still
 comes; a read that fails, or advice that takes longer than 13 seconds in all, gives a note that
 says so instead.
+
+A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
+While `mode` is `advise` or `enforce`, a `delegate_task` that names a `target.environmentId` and
+asks for `isolation: "worktree"` runs there in a new worktree at the parent's commit, which
+upstream refuses (and still refuses while `mode` is `off`). First this machine checks that the
+commit is pushed to its primary remote (`origin`, else the first remote), because that is the
+remote the machine there fetches from: it fetches the parent checkout's branch there (its
+upstream's branch name, or the same name), never trusting a tracking ref it already has, and the
+commit must be that branch's tip or behind it. Otherwise the call is refused with
+`parent_not_pushed` and the reason: no branch (detached), no remote, the branch not on the remote
+(also when it is pushed only to another remote: the reason names both), the remote not readable
+now, or commits the remote lacks (a force-pushed branch that no longer holds the commit counts as
+not pushed). The child's worktree starts at exactly the checked commit, not at the branch, so a
+push after the check changes nothing for it. A force-push after the check does not move it
+either: Git servers (GitHub among them) still serve a commit a force-push left unreachable until
+they prune it, so the child starts at the commit that was checked; once it is pruned, the fetch
+there fails and the launch is refused.
+
+A retry with the same `clientRequestId` gets the first call's commit before anything is checked,
+so a commit the parent made since, or a remote that cannot be read now, never refuses it. The
+commit is recorded per key (the caller's session, the parent thread, the key) in
+`placed-worktree-pins.json` in the state folder, before the launch is sent, and the first one
+stands; pins older than 7 days are dropped at the next write, and a file this build cannot read
+gives no pins (the retry is checked again, as a new call) and is replaced at the next write. The
+machine there replays the thread it started for that key and makes no second worktree.
+
+The machine there fetches that commit from its own checkout's primary remote first when it lacks
+it, never from a URL the sender names. It does so only for a launch a linked machine sends (the
+call's link, not a `delegatedFrom` an agent there could write into its own `t3_thread_launch`),
+with a full commit id, and only while `placement.mode` is on there too; with it off, upstream's
+base check decides alone. The fetch has 60 seconds and runs into a quarantine folder in the
+checkout's Git folder, moved in only when it succeeds, so a fetch stopped part way leaves no
+`tmp_pack_*` file, and it writes no `FETCH_HEAD` and no ref. A checkout there with no commit yet
+(an unborn HEAD) is refused, since upstream's base check would let it fall back to the default
+branch. If the fetch fails or is slow, the launch is refused with the commit and the remote named,
+and the likely causes: that remote is not the one the parent pushed to, or its server does not
+serve a commit by its id (Git protocol v0 serves only branch and tag tips, so a commit behind the
+tip cannot be fetched). No thread is made. A machine there on an older build refuses it at its
+base check (the commit is not found). Uncommitted edits are not copied, as for a worktree child
+here. Each new child there gets a new branch name of its own. Nothing picks the machine yet: the
+caller names it.
 
 Threat notes for the rows that act on it (P4 and later). `placement` (and `factsCommand` with it)
 is a guard against mistakes, not against an agent that sets out to get around it: an agent with a
@@ -995,6 +1093,23 @@ margin, not 150 % of it), so it never keeps the gate "elevated" for good; while 
 pressure seen, such a reading keeps the 150 % bar. A reading of the 30-second timer that fails or
 crashes is logged and the timer goes on. Settings that cannot be read give the fixed 10 too (with a
 warning), never no limit.
+
+**The host kit (#882 D8).** On Linux with the host kit installed (`fork-kit/heavy`: its release in use
+has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last, for a start the
+rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
+counts what the server does not see (heavy's jobs and their reservations, other users' work and
+reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
+start, the starts before it that show no run yet and the held slots, at their learned costs). The
+kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
+kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
+covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+that gives no answer (a timeout, a broken answer, a path some other user could change, which is
+never run) leaves the gate's own rule to decide, with one warning in the log until it answers
+again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
+never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
+5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
 switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
@@ -1496,7 +1611,8 @@ setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
 that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
-([assistant.md](assistant.md)).
+([assistant.md](assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
+marked as in Settings ([assistant.md](assistant.md#finding-the-orchestrators)); it changes nothing.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
@@ -1506,7 +1622,9 @@ connection without the right to change settings. A role the thread holds shows c
 be picked again). An archived thread can be given a role from its menu, but the role is paused (no
 role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
-sub-agent, or in another project), with Remove for each.
+sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
+The sidebar, this list and the assistant's `t3_thread_roles` read one rule
+(`packages/contracts/src/threadRoles.ts`).
 
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
@@ -1714,9 +1832,15 @@ text is refused); only `null` clears it, as for `playtest`.
 
 A project's own account order, for example `["claude_second", "claude_main"]`. It replaces the
 server's `accountOrder` as a whole for the tasks delegated from that project's threads; `[]` says
-that project's tasks never move by order, even when the server has one. The order only decides
-moves by order: with `usagePacingGate` on, the pacing gate runs after it, reads no order, and can
-still move a task to another account of the same provider that has room. Remote handoffs and
+that project's tasks never move by order, even when the server has one. With `usagePacingGate` on,
+the pacing gate runs after it and moves a task only to an account in the project's order, first to
+last, so a project's `[]` keeps its tasks where they are (they run at a lower effort or are held
+instead). As with the server's order, one that names only other providers' accounts is no order
+for a task of that provider; only an empty one keeps every task. A typo there is not "unset": a
+value that is not a list, or a list of only bad entries, reads as `[]` (with a warning in the server
+log), so with the gate on that
+project's tasks are held or run at a lower effort, never moved; a well-formed id the server has no
+account for is kept and moves nothing. Remote handoffs and
 `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with

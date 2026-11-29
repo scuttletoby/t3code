@@ -26,16 +26,17 @@ answer is never free (a note says why). A signal that is
 there but unreadable is "elevated": then only the rule's floors admit, never the budget; facts that cannot be read
 admit nothing.
 
-Reservations: lines `<MB or kind> <folder> [until=YYYY-MM-DD] [ttl=DUR] [idle=DUR]` (#861: reservation_files,
-release_idle) in *.conf files of $T3_CAPACITY_RESERVE_DIR, else
+Reservations: lines `<MB or kind> <folder> [until=YYYY-MM-DD or ISO UTC time] [ttl=DUR] [idle=DUR]` (#861:
+reservation_files, line_end, release_idle) in *.conf files of $T3_CAPACITY_RESERVE_DIR, else
 ~/.config/t3-capacity/reserve.d. A folder matches itself and what is below it, never a sibling that shares its
 first letters (`/x/app` is not `/x/app-x`); its real path (links resolved) matches too. Each holds MB less what
 its user's processes working in the folder use (RssAnon + RssShmem + VmSwap), and less what the agents and heavy
 jobs with a process working in it still owe the rule (their cost less their demand: that room is held as their debt
 already, so it is counted once, #923). A process counts toward one reservation only (the deepest folder holding it,
 then the first by name), and a piece's debt is split over its processes by their use, so no debt is taken off two
-reservations (#945). It does not hold back a caller whose working folder is in it; past its until date or ttl, or
-broken, it holds nothing (a note says so). Every person's readable reservations count in the full tier too (#800).
+reservations (#945). It does not hold back a caller whose working folder is in it. Every line ends: at its until=
+or ttl=, else RESERVE_DEFAULT_DAYS (7) after its file was last written; past its end, or broken, it holds nothing (a
+note says so; t3-capacity prints the "expired" ones on a line of their own). Every person's readable reservations count in the full tier too (#800).
 
 Readings are kept 5 seconds in /run/user/<uid>/heavy-facts-v<version>-<hash of the settings>.json, one file per
 version and settings, so callers of one user with other settings (slice, queue, reservations folder) or another
@@ -62,7 +63,8 @@ import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 5                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 6                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+#                                                 6: reservations until/ends (every reservation ends)
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -268,18 +270,82 @@ def duration(text):
     return int(m.group(1)) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[m.group(2)]
 
 
-def reservation_files(cfg_dir, now, owner=None, size=None):
-    """The reservations in one reserve.d: ([{name, prefixes, mb, useMb, owedMb, uid, idleAt, procs}], notes, blind).
-    owner: None for the caller's own folder (missing or unreadable files hold nothing, as before); (name, uid) for
-    another user's (the machine tier): a folder or file that is there but cannot be read is 'blind' (never free),
-    and only plain files are read (no FIFO can stop the reading). A line is `<MB or kind> <folder> [until=DATE]
-    [ttl=DUR] [idle=DUR]` (#861): a kind is sized by size(kind), the rule's cost for it (learned from heavy's peaks);
-    ttl ends it DUR after its file was last written (touch it to renew); idle (see release_idle) lets it hold
-    nothing once nobody works in its folder and its file was not written for DUR. An unknown word is ignored with a
-    note, never read as a smaller size."""
-    today = now.date()
+RESERVE_DEFAULT_DAYS = 7                        # a line without until= ends this long after its file was written
+LAST_END_S = datetime.datetime(9000, 1, 1, tzinfo=datetime.timezone.utc).timestamp()   # every later end is this
+FUTURE_SLACK_SECONDS = 300                      # a file time this far ahead of the clock is "in the future"
+EXPIRED_RE = re.compile(r'^reservation \S+ expired\b')    # the notes t3-capacity prints on their own line
+
+
+def end_text(end_s, date_only):
+    """An end as the reservation line writes it: the date for until=YYYY-MM-DD (it holds through that UTC day), else
+    the UTC minute it ends at."""
+    t = datetime.datetime.fromtimestamp(end_s, datetime.timezone.utc)
+    if date_only:
+        return (t - datetime.timedelta(days=1)).date().isoformat()
+    return t.strftime('%Y-%m-%dT%H:%MZ')
+
+
+def until_end(value):
+    """(end in seconds since the epoch, whether it was a date) of an until= value, ValueError when it is neither
+    YYYY-MM-DD (it holds through that UTC day) nor an ISO time (Z, an offset, or none: UTC)."""
+    if re.match(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z', value):
+        d = datetime.date.fromisoformat(value)
+        return datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.timezone.utc).timestamp() + 86400, True
+    if not re.match(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:?[0-9]{2})?\Z', value):
+        raise ValueError(f'{value!r} is not a date (YYYY-MM-DD) or an ISO UTC time (YYYY-MM-DDTHH:MMZ)')
+    t = datetime.datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+    t = t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+    return t.timestamp(), False
+
+
+def line_end(words, mtime, now_s):
+    """When one reservation line ends: (end in seconds, how: 'until', 'ttl' or 'default', its text, notes). Every
+    line has an end (owner 2026-11-28: a temporary reservation stayed for 13 days and nobody was told): the earliest
+    of its until= and ttl= (from its file's time), else RESERVE_DEFAULT_DAYS after its file was last written. A bad
+    until= or ttl= is a note and the line ends as without it (never sooner than it would, never never)."""
+    ends, notes = [], []
+    for w in words[2:]:
+        key, _eq, value = w.partition('=')
+        try:
+            if key == 'until':
+                end, date_only = until_end(value)
+                ends.append((end, 'until', date_only))
+            elif key == 'ttl':
+                ends.append((mtime + duration(value), 'ttl', False))
+        except (ValueError, OverflowError) as e:
+            notes.append(f'{key}= not read ({e}): it ends as without it')
+    if not ends:
+        ends.append((mtime + RESERVE_DEFAULT_DAYS * 86400, 'default', False))
+    end, how, date_only = min(ends)
+    if end > LAST_END_S:                        # past what a date can show (until=9999-12-31, a ttl in days past year 9000)
+        end, date_only = LAST_END_S, False
+    return end, how, end_text(end, date_only), notes
+
+
+def expired_note(name, how, text):
+    """The note of a line past its end: what t3-capacity prints on a line of its own (EXPIRED_RE)."""
+    why = {'until': f'its until={text} is over',
+           'ttl': f'its ttl= since its file was last written ended {text} (touch the file to renew it)',
+           'default': f'it has no until=, so it ended {text}, {RESERVE_DEFAULT_DAYS} days after its file was last '
+                      f'written'}[how]
+    return f'reservation {name} expired: {why}; it holds nothing: delete the line (or give it a new until=)'
+
+
+def reservation_files(cfg_dir, now, owner=None, size=None, listing=None):
+    """The reservations in one reserve.d: ([{name, prefixes, mb, useMb, owedMb, uid, idleAt, procs, until, ends}],
+    notes, blind). owner: None for the caller's own folder (missing or unreadable files hold nothing, as before);
+    (name, uid) for another user's (the machine tier): a folder or file that is there but cannot be read is 'blind'
+    (never free), and only plain files are read (no FIFO can stop the reading). A line is `<MB or kind> <folder>
+    [until=DATE or ISO time] [ttl=DUR] [idle=DUR]` (#861): a kind is sized by size(kind), the rule's cost for it
+    (learned from heavy's peaks); ttl ends it DUR after its file was last written (touch it to renew); idle (see
+    release_idle) lets it hold nothing once nobody works in its folder and its file was not written for DUR. Every
+    line ends (line_end): one without until= or ttl= RESERVE_DEFAULT_DAYS after its file was last written. An
+    unknown word is ignored with a note, never read as a smaller size. listing: a list that gets one entry per line
+    and per file that cannot be read (`t3-capacity --reservations`, the gardener's reminder), the same reading."""
+    now_s = now.timestamp()
     out, notes, blind = [], [], []
     tag = f'{owner[0]}:' if owner else ''
+    listed, listing = listing is not None, [] if listing is None else listing
     try:
         files = sorted(f for f in os.listdir(cfg_dir) if f.endswith('.conf'))
     except (FileNotFoundError, NotADirectoryError):
@@ -287,6 +353,9 @@ def reservation_files(cfg_dir, now, owner=None, size=None):
     except OSError as e:
         if owner:
             blind.append(f'reservations of user {owner[0]} cannot be read ({e.strerror or e}): never free here')
+        else:
+            notes.append(f'the reservations folder cannot be read ({e.strerror or e}): its reservations hold nothing')
+        listing.append({'file': None, 'line': None, 'state': 'unreadable', 'note': f'{e.strerror or e}'})
         return out, notes, blind
     for f in files:
         try:
@@ -307,41 +376,48 @@ def reservation_files(cfg_dir, now, owner=None, size=None):
                 blind.append(f'reservation {tag}{f} cannot be read ({e.__class__.__name__}): never free here')
             else:
                 notes.append(f'reservation {f} cannot be read ({e.__class__.__name__}): holds nothing')
+            listing.append({'file': f, 'line': None, 'state': 'unreadable', 'note': e.__class__.__name__})
             continue
+        future = st.st_mtime > now_s + FUTURE_SLACK_SECONDS
         for n, line in enumerate(lines, 1):
             words = line.split()
             if not words or words[0].startswith('#'):
                 continue
-            until = [w[6:] for w in words[2:] if w.startswith('until=')]
+            entry = {'file': f, 'line': n, 'state': 'ignored', 'note': None}
+            listing.append(entry)
             try:
                 if not (len(words) >= 2 and words[1].startswith('/')
                         and (words[0].isdigit() or size is not None and KIND_RE.match(words[0]))):
                     raise ValueError('not "<MB or kind> <absolute folder>"')
-                if until and datetime.date.fromisoformat(until[0]) < today:
-                    notes.append(f'reservation {tag}{f}:{n} ended {until[0]}: holds nothing')
-                    continue
+                end, how, text, more = line_end(words, st.st_mtime, now_s)
                 mb = int(words[0]) if words[0].isdigit() else size(words[0])
-            except ValueError as e:
+            except (ValueError, OverflowError) as e:
                 notes.append(f'reservation {tag}{f}:{n} ignored ({e})')
+                entry['note'] = str(e)
                 continue
-            # ttl= and idle= only ever let a line hold less once they are read whole: a bad one is a note and the
-            # line holds as if it were not there (never less than before #861)
-            ends = {}
+            notes += [f'reservation {tag}{f}:{n}: {m}' for m in more]
+            entry.update(mb=mb, kind=None if words[0].isdigit() else words[0], folder=words[1], until=text,
+                         endsAt=datetime.datetime.fromtimestamp(end, datetime.timezone.utc).isoformat(
+                             timespec='seconds'), endsFrom=how, fileTimeFuture=future and how != 'until',
+                         folderMissing=listed and not os.path.isdir(words[1]), note='; '.join(more) or None)
+            if end <= now_s:
+                entry['state'] = 'expired'
+                notes.append(expired_note(f'{tag}{f}:{n}', how, text))
+                continue
+            entry['state'] = 'active'
+            # idle= only ever lets a line hold less once it is read whole: a bad one is a note and the line holds
+            # as if it were not there (never less than before #861)
+            idle_at = None
             for w in words[2:]:
                 key, _eq, value = w.partition('=')
-                if key in ('ttl', 'idle'):
+                if key == 'idle':
                     try:
-                        ends[key] = st.st_mtime + duration(value)
+                        idle_at = st.st_mtime + duration(value)
                     except ValueError as e:
                         notes.append(f'reservation {tag}{f}:{n}: {key}= not read ({e}): it holds as without it')
-            if ends.get('ttl') is not None and ends['ttl'] < now.timestamp():
-                notes.append(f'reservation {tag}{f}:{n} ended: its ttl= since its file was last written is over; '
-                             f'holds nothing (touch the file to renew it)')
-                continue
-            idle_at = ends.get('idle')
             out.append({'name': tag + f[:-5], 'prefixes': folder_prefixes(words[1]), 'mb': mb,
                         'useMb': 0, 'owedMb': 0, 'uid': owner[1] if owner else os.getuid(), 'idleAt': idle_at,
-                        'procs': 0})
+                        'procs': 0, 'until': text, 'ends': end})
     return out, notes, blind
 
 
@@ -1187,7 +1263,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=()):
            'queue': readings['queue'], 'cpu': {'cores': facts['cpuCores'], 'load1': readings['load1'],
                                                'pressureSome10': (readings.get('cpu') or {}).get('pressureSome10')},
            'reservations': [{'name': r['name'], 'mb': r['mb'], 'useMb': math.floor(r['useMb']),
-                             'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds)} for r in readings['reservations']],
+                             'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
+                            for r in readings['reservations']],
            'notes': list(readings['notes'])}
     if not free and roomy:
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
@@ -1447,6 +1524,15 @@ HOLD_SECONDS = 20                               # #861: a NOT OK holds this long
 HOLD_FILE = 't3-capacity-hold.json'
 HOLD_LOCK = 't3-capacity-hold.lock'           # one hold at a time (its read, then its write)
 HOLD_LOCK_SECONDS = 2
+HOLD_READ_LIMIT = 1 << 18                       # the file with its line of waiters (MAX_WAITING places at most)
+# The line of waiters (#861's queue): a hold re-armed by every asker's NOT OK let nobody in while the free memory
+# hovered at the need, as many askers read every dip (VM106 11-28: 10-20+ min NOT OK with ~7 GB available).
+TURN_SECONDS = HOLD_SECONDS                     # a held question lets one waiter in at most this often
+TURN_QUIET_SECONDS = CACHE_SECONDS              # and never on the reading of a NOT OK or the one next to it
+PLACE_SECONDS = 90                              # a waiter that asked this recently is there for its turn
+KEEP_SECONDS = 1800                             # a waiter keeps its place this long after its last ask
+MAX_WAITING = 64                                # places in all; one more asker waits as before, without a place
+CALLER_RE = re.compile(r'^[\x21-\x7e]{1,200}\Z')
 
 
 def given_folder(path):
@@ -1469,7 +1555,7 @@ def state_folder():
 def _hold_lock(folder):
     """The hold's own lock (#861 round 1: two callers' read-modify-write of the hold file must not lose a NOT OK):
     (fd or None, a note or None). Waits HOLD_LOCK_SECONDS at most, never blocking in flock; without it the hold goes
-    on unlocked, with a note (a hold is never a reason not to answer)."""
+    on unlocked, with a note (a hold is never a reason not to answer), but gives no turn."""
     path = folder.at(HOLD_LOCK)
     try:
         fd = os.open(HOLD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder.fd)
@@ -1487,18 +1573,51 @@ def _hold_lock(folder):
         time.sleep(0.01)
 
 
-def hold(question, verdict, now_ms=None, folder=None):
+def caller_id():
+    """Who asks, for the hold's line of waiters: this process's cgroup, one name for every ask of one agent (its
+    t3code-*.scope holds each command it runs) or one service (its unit), so each has one place in the line however
+    often it asks. A name longer than CALLER_RE allows is named by its hash. None when it cannot be read: that caller
+    has no place in the line and is held as before it."""
+    who = test_env('HEAVY_HOLD_CALLER')
+    if who is None:
+        try:
+            text = _read('/proc/self/cgroup', 1 << 12)
+        except OSError:
+            return None
+        who = next((line[3:].strip() for line in text.splitlines() if line.startswith('0::')), None)
+    if not who:
+        return None
+    return who if CALLER_RE.match(who) else 'h:' + hashlib.sha256(who.encode('utf-8', 'replace')).hexdigest()[:32]
+
+
+def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
     """#861: hysteresis for a capacity check that flips between OK and NOT OK within seconds, so a "check, then
     start" never starts work just before the answer turns NOT OK again. A NOT OK for a question (kind and MB) holds
     HOLD_SECONDS: within that time the same question answers NOT OK, however the machine reads. The time starts at
-    each NOT OK read from the machine (a held one does not extend it). (verdict, why it was held or None, a note or
-    None). One caller at a time (the hold lock), so two NOT OKs at once are both kept. A hold file that cannot be
-    read (broken, an older format, another owner's, a link, open to others) holds the question asked HOLD_SECONDS from
-    when that file last changed (its ctime, which no caller can set), and is written again; so a broken file in a
-    folder that cannot be written holds for HOLD_SECONDS, never for good. One that cannot even be looked at is
-    ignored, with a note. A time in the future (a clock that went back) holds and starts again; one that cannot start
-    again (its folder cannot be written) does not hold, with a note, so no hold lasts past HOLD_SECONDS (#981). No
-    folder to keep it in: no hold, with a note (as before #861)."""
+    each NOT OK read from the machine (a held one does not extend it; read_ms: when the machine was read, so callers
+    that read one cached NOT OK start it once, not each from its own now).
+
+    The line of waiters (#861's queue): with many callers asking, one of them read nearly every dip, so a question
+    whose free memory hovered at its need stayed held for good (VM106 11-28) and the first to ask after a 20 s
+    without one won, not the one waiting longest. So each caller that is held or told NOT OK keeps a place in the
+    question's line (who: caller_id(); kept KEEP_SECONDS after its last ask, so one that asks every few minutes
+    keeps it). A held question still lets one waiter in, at most once per TURN_SECONDS: the first in line of those
+    that asked in the last PLACE_SECONDS (an absent one blocks nobody), once it has waited HOLD_SECONDS itself, on a
+    reading that is free now and at least TURN_QUIET_SECONDS after the last NOT OK (never the dip's own reading or
+    the one beside it: both the ask and, when read_ms is known, the reading come that long after it, as a cached
+    reading can be older than the ask). The turn is written before it is given: one that cannot be written is not
+    given, and none is given without the hold lock (two callers could both take one). A caller
+    without a place (who None, or a line full at MAX_WAITING) is held as before. A question not held is OK for
+    everyone, as before.
+
+    (verdict, why it was held or None, a note or None). One caller at a time (the hold lock), so two NOT OKs at once
+    are both kept. A hold file that cannot be read (broken, an older format, another owner's, a link, open to
+    others) holds the question asked HOLD_SECONDS from when that file last changed (its ctime, which no caller can
+    set), gives no turn, and is written again; so a broken file in a folder that cannot be written holds for
+    HOLD_SECONDS, never for good. One that cannot even be looked at is ignored, with a note. A time in the future (a
+    clock that went back) holds and starts again (a place's times and a turn's start again too); one that cannot
+    start again (its folder cannot be written) does not hold, with a note, so no hold lasts past HOLD_SECONDS
+    (#981). No folder to keep it in: no hold, with a note (as before #861)."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     folder, why = state_folder() if folder is None else given_folder(folder)
     if folder is None:
@@ -1506,7 +1625,7 @@ def hold(question, verdict, now_ms=None, folder=None):
     try:                                        # the folder is opened once: the lock and the file are in the same one
         lock, lock_note = _hold_lock(folder)
         try:
-            verdict, why, note = _hold(question, verdict, now_ms, folder)
+            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms, lock is not None)
         finally:
             if lock is not None:
                 os.close(lock)
@@ -1515,21 +1634,39 @@ def hold(question, verdict, now_ms=None, folder=None):
     return verdict, why, '; '.join(n for n in (lock_note, note) if n) or None
 
 
-def _hold(question, verdict, now_ms, folder):
-    busy, broken, notes, path = {}, None, [], folder.at(HOLD_FILE)
+def _ints(d):
+    return isinstance(d, dict) and all(type(v) is int for v in d.values())
+
+
+def _hold_state(data):
+    """The hold file's state (busy, turns, waiting), or ValueError. turns and waiting are new (an older kit's file
+    has neither, and an older kit reads this one's busy and leaves the rest: its line starts again)."""
+    if not (isinstance(data, dict) and data.get('v') == 1 and _ints(data.get('busy'))
+            and _ints(data.get('turns', {})) and isinstance(data.get('waiting', {}), dict)):
+        raise ValueError('not a hold file of this version')
+    waiting = data.get('waiting', {})
+    for places in waiting.values():
+        if not (isinstance(places, dict) and all(
+                isinstance(w, str) and CALLER_RE.match(w) and isinstance(p, list) and len(p) == 2
+                and all(type(t) is int for t in p) for w, p in places.items())):
+            raise ValueError('not a hold file of this version')
+    if sum(map(len, waiting.values())) > MAX_WAITING:
+        raise ValueError('more places than a line has')
+    return data['busy'], data.get('turns', {}), waiting
+
+
+def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True):
+    busy, turns, waiting, broken, notes, path = {}, {}, {}, None, [], folder.at(HOLD_FILE)
     try:
         fd = os.open(HOLD_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=folder.fd)
         try:
             st = os.fstat(fd)
             if st.st_uid != os.getuid() or st.st_mode & 0o077 or not stat.S_ISREG(st.st_mode):
                 raise ValueError('not a private file of this user')
-            data = cr.loads(os.read(fd, 1 << 16).decode('utf-8'))
+            data = cr.loads(os.read(fd, HOLD_READ_LIMIT).decode('utf-8'))
         finally:
             os.close(fd)
-        if not (isinstance(data, dict) and data.get('v') == 1 and isinstance(data.get('busy'), dict)
-                and all(type(v) is int for v in data['busy'].values())):
-            raise ValueError('not a hold file of this version')
-        busy = data['busy']
+        busy, turns, waiting = _hold_state(data)
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -1540,20 +1677,60 @@ def _hold(question, verdict, now_ms, folder):
             notes.append(f'the hold file {path} cannot be read or looked at ({e.strerror}): ignored')
         else:
             busy = {question: broken}
+    before = {'busy': dict(busy), 'turns': dict(turns), 'waiting': {q: dict(p) for q, p in waiting.items()}}
     at = busy.get(question)
-    why = None
-    if verdict == 'free' and at is not None and (at > now_ms or now_ms - at < HOLD_SECONDS * 1000):
-        why = (f'held: the hold file {path} cannot be read, so a NOT OK of the last {HOLD_SECONDS} s may be in it'
-               if broken is not None else
-               f'held: NOT OK {max(0, now_ms - at) // 1000} s ago for this question; OK needs {HOLD_SECONDS} s '
-               f'without one (a check that flips must not let work start just before it turns NOT OK)')
     future = at is not None and at > now_ms
-    if verdict != 'free' or future:
-        busy[question] = now_ms                     # a NOT OK read now (or a future state): start again
+    held = verdict == 'free' and at is not None and (future or now_ms - at < HOLD_SECONDS * 1000)
+    # the line: a time in the future (the clock went back) starts again now; a place not asked for in KEEP_SECONDS goes
+    line = {q: {w: [min(s, now_ms), min(t, now_ms)] for w, (s, t) in p.items() if now_ms - t < KEEP_SECONDS * 1000}
+            for q, p in waiting.items()}
+    line = {q: p for q, p in line.items() if p}
+    turns = {q: min(t, now_ms) for q, t in turns.items() if now_ms - t < TURN_SECONDS * 1000}
+    mine = line.setdefault(question, {})
+    if who is not None and (verdict != 'free' or held):     # waiting: keep (or take) a place
+        if who in mine or sum(map(len, line.values())) < MAX_WAITING:
+            mine[who] = [mine[who][0] if who in mine else now_ms, now_ms]
+        else:
+            notes.append(f'the line of waiters is full ({MAX_WAITING}): this caller waits without a place')
+    elif who is not None and verdict == 'free':
+        mine.pop(who, None)                     # told OK: its wait is over (a next one starts at the back)
+    why = turn = None
+    if held and broken is not None:
+        why = f'held: the hold file {path} cannot be read, so a NOT OK of the last {HOLD_SECONDS} s may be in it'
+    elif held:
+        there = sorted((p[0], w) for w, p in mine.items() if now_ms - p[1] < PLACE_SECONDS * 1000)
+        place = next((i for i, (_, w) in enumerate(there, 1) if w == who), None)
+        last = turns.get(question)
+        # quiet: the free reading itself, not only the ask, comes TURN_QUIET_SECONDS after the last NOT OK (a cached
+        # reading can be up to CACHE_SECONDS older than the ask, so one made right beside the dip gives no turn)
+        quiet = now_ms - at >= TURN_QUIET_SECONDS * 1000 and (
+            read_ms is None or min(read_ms, now_ms) - at >= TURN_QUIET_SECONDS * 1000)
+        due = (place == 1 and now_ms - mine[who][0] >= HOLD_SECONDS * 1000 and not future and quiet
+               and (last is None or now_ms - last >= TURN_SECONDS * 1000))
+        if due and not locked:
+            # without the lock another caller may read the same turns and take a turn too: none now (it asks again)
+            why = (f'held: NOT OK {max(0, now_ms - at) // 1000} s ago for this question, and this caller\'s turn '
+                   'needs the hold lock, which it did not get (ask again)')
+        elif due:
+            turn = (now_ms - mine.pop(who)[0], len(there))
+            turns[question] = now_ms
+        else:
+            why = (f'held: NOT OK {max(0, now_ms - at) // 1000} s ago for this question; OK needs {HOLD_SECONDS} s '
+                   f'without one, or this caller\'s turn ('
+                   + (f'place {place} of {len(there)} in line, waited {(now_ms - mine[who][0]) // 1000} s; one turn '
+                      f'per {TURN_SECONDS} s' if place else 'no place in line')
+                   + ') (a check that flips must not let work start just before it turns NOT OK)')
+    if verdict != 'free' or future:             # a NOT OK read (or a future state): start again
+        stamp = now_ms if read_ms is None or future else max(min(read_ms, now_ms), now_ms - CACHE_SECONDS * 1000)
+        busy[question] = stamp if at is None or future else max(at, stamp)
     keep = {k: v for k, v in busy.items() if 0 <= now_ms - v < HOLD_SECONDS * 1000}
-    if keep != busy or broken is not None or verdict != 'free' or future:     # a future one starts again on disk
+    line = {q: p for q, p in line.items() if p}
+    after = {'busy': keep, 'turns': turns, 'waiting': line}
+    if after != before or broken is not None or future:     # a future one starts again on disk
+        state = {'v': 1, 'busy': keep}
+        state.update({k: after[k] for k in ('turns', 'waiting') if after[k]})
         try:
-            write_cache(folder, HOLD_FILE, {'v': 1, 'busy': keep})  # whole or not at all; old temporary files go too
+            write_cache(folder, HOLD_FILE, state)   # whole or not at all; old temporary files go too
         except OSError as e:
             notes.append(f'the hold of a NOT OK was not written ({e.strerror or e})')
             if future and verdict == 'free':
@@ -1561,7 +1738,31 @@ def _hold(question, verdict, now_ms, folder):
                 # an hour held); with nothing written it cannot be bounded to HOLD_SECONDS, so it does not hold
                 why = None
                 notes.append('a NOT OK in the future (the clock went back) cannot start again here: not held')
+            if turn:
+                # a turn not written would let the next one in at once: not given
+                why, turn = f'held: NOT OK {max(0, now_ms - at) // 1000} s ago for this question, and this ' \
+                    'caller\'s turn could not be written', None
+    if turn:
+        notes.append(f'held, but this caller\'s turn: it waited {turn[0] // 1000} s, first of {turn[1]} in line '
+                     f'(the next turn for this question in {TURN_SECONDS} s at the earliest)')
     return ('busy' if why else verdict), why, '; '.join(notes) or None
+
+
+def reserve_dir():
+    """This user's reservations folder: $T3_CAPACITY_RESERVE_DIR, else ~/.config/t3-capacity/reserve.d."""
+    return os.environ.get('T3_CAPACITY_RESERVE_DIR') or os.path.join(os.path.expanduser('~'), '.config', 't3-capacity',
+                                                                     'reserve.d')
+
+
+def reservation_listing(now=None):
+    """`t3-capacity --reservations`: every line of this user's reserve.d as reservation_files reads it, one entry
+    each (state active, expired, ignored or unreadable; MB or kind, folder, until (its end as written), endsFrom
+    (until, ttl or default), folderMissing, fileTimeFuture). Reads only; for the gardener's daily reminder."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    folder, listing = reserve_dir(), []
+    _res, notes, _blind = reservation_files(folder, now, size=lambda kind: None, listing=listing)
+    return {'v': 1, 'dir': folder, 'at': now.isoformat(timespec='seconds'), 'defaultDays': RESERVE_DEFAULT_DAYS,
+            'entries': listing, 'notes': notes}
 
 
 def facts_main(argv, slice_name, queue_root, hq, now=None):
@@ -1593,8 +1794,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             return out
         where = {'slice': slice_name, 'learned': learned,
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
-                 'reserveDir': os.environ.get('T3_CAPACITY_RESERVE_DIR') or os.path.join(
-                     os.path.expanduser('~'), '.config', 't3-capacity', 'reserve.d')}
+                 'reserveDir': reserve_dir()}
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         where['holds'] = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
@@ -1677,17 +1877,32 @@ def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False):
     return verdict, why, obj
 
 
-def question(kind, mb):
-    """The hold's key for one question: the same kind and MB is the same question for every caller."""
-    return f'{kind or ""}:{"" if mb is None else mb}'
+def question(kind, mb, own=()):
+    """The hold's key for one question: the same kind and MB is the same question for every caller that reads the
+    same numbers. own: the reservations the caller works in (they do not hold it back, so it reads more free memory
+    than a caller outside them): a NOT OK read outside them does not hold it."""
+    own = sorted({o for o in own if isinstance(o, str)})
+    return f'{kind or ""}:{"" if mb is None else mb}' + (f':own={",".join(own)}' if own else '')
+
+
+def read_at(d):
+    """When the answer's machine reading was made (its "at", whole seconds), in ms, or None."""
+    try:
+        return int(datetime.datetime.fromisoformat(d['at']).timestamp() * 1000)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS):
     """The one capacity check of t3-capacity and of heavy's own start (#866): ask(), then hold() for the same
-    question, so a NOT OK holds HOLD_SECONDS for each of them alike (#861). (verdict, why, the object or None); a
-    note of the hold goes into the object's notes."""
+    question, so a NOT OK holds HOLD_SECONDS for each of them alike (#861), and each waits in the same line for its
+    turn (this process's caller_id()). (verdict, why, the object or None); a note of the hold goes into the object's
+    notes."""
     verdict, why, d = ask(heavy, kind, mb, timeout, fresh)
-    verdict, held, note = hold(question(kind, mb), verdict)
+    d_ok = isinstance(d, dict)
+    own = [r.get('name') for r in (d.get('reservations') if d_ok and isinstance(d.get('reservations'), list) else ())
+           if isinstance(r, dict) and r.get('own') is True]
+    verdict, held, note = hold(question(kind, mb, own), verdict, who=caller_id(), read_ms=read_at(d) if d_ok else None)
     if note and d is not None and isinstance(d.get('notes'), list):     # another script's object may have none
         d['notes'].append(note)
     return verdict, held or why, d

@@ -77,6 +77,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                        |
 | `reportLabels`            | `[]`                       | the report issue's labels: set when it is opened, a missing one added back on each update           |
 | `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                   |
+| `pull`                    | `false`                    | `git pull --ff-only` in `root` before the checks (below)                                            |
 | `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                           |
 | `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                          |
 | `timeZone`                | the machine's              | for the day and the window                                                                          |
@@ -90,6 +91,17 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                      |
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
+
+`pull`: for a root that is a clone kept only for the gardener (nothing else brings it up to date), so the checks
+read the repository as it is now. A root with uncommitted changes to tracked files (`git status --porcelain
+--untracked-files=no`) is never pulled: not even moved under edits a new commit does not touch. Untracked files do
+not count (a fast-forward never changes them, and git refuses one that would). Then `git pull --ff-only --no-rebase
+--no-autostash` with `merge.autoStash` and `rebase.autoStash` off, whatever the user's git config says, and without
+a prompt. A root that is not a folder or not a git checkout, a dirty root, local commits, a change git would have to
+merge over, no upstream branch, a lock file or a remote that wants a login: the root is left as it is, and the
+report gets one warning `gardener.root-not-pulled` (what git said, and the reason, go to the local report only);
+the checks still run, on the root as it was. A dry run never pulls. The service's umask makes files the pull writes
+private to the user, so give `pull` a clone of its own, not a checkout people work in.
 
 ## Checks
 
@@ -187,6 +199,16 @@ All report only, and none needs root. Options as in each script's header.
   counts them; the local report names each one. The [machine move](../../docs/fork/machine-move.md) template starts
   from this list. Never fixes.
 
+- **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
+  (`~/.config/t3-capacity/reserve.d`, or `reserveDir`), read by the kit itself (`t3-capacity --reservations`, so
+  the rules are the gate's own; `command`, default the kit's
+  `/usr/local/libexec/heavy/current/bin/t3-capacity`, never a user's wrapper). A reservation keeps memory back from
+  all other work, so one nobody remembers starves the machine: this is the daily reminder. Each active one is a
+  note with its end (`reservations.active`); one that ends within `soonDays` (2) is a warning
+  (`reservations.ending`), and so is one past its end (`reservations.expired`: it holds nothing, delete the line),
+  a line it cannot read (`ignored`, `unreadable`), a folder that no longer exists (`folder-missing`) and a file
+  written in the future (`file-time-future`). No heavy kit: one note. Each finding's `where` is the reservation
+  file, a machine path, so the issue only counts them; the local report names each one. Never fixes.
 - **review-tiers**: merged pull requests (last `days`, 7) of the project's own repository (`repo`; there is no
   option for another one) that had less review than their tier asks for. Without options it judges by the merge
   gate's own `review` block in the queue config (`queueConfig`, default `.github/pr-queue.json`, read from git at
