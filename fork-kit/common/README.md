@@ -55,24 +55,26 @@ EOF
 
 One command per machine that every kit with something to say runs: the machine file's `"alert"` section, read
 by [alert.py](alert.py). A kit that alerts (today [update-policy](../update-policy/README.md), for restarts, drift
-and exposure) uses it unless its own section names a command of its own (`alertCommand`), which wins, so a file
-from before the channel works as before. With neither, the kit's alerts go only to the journal, and the kit's
-daily check reports the missing channel.
+and exposure, and [cleaner](../cleaner/README.md), for a failed daily run) uses it unless its own section names a
+command of its own (`alertCommand`), which wins, so a file from before the channel works as before. With neither,
+the kit's alerts go only to the journal, and the kit's daily check reports the missing channel.
 
 ```json
 {
   "version": 1,
   "alert": {
     "command": ["/usr/local/bin/notify-owner", "--topic", "machine"],
-    "timeoutSeconds": 60
+    "timeoutSeconds": 60,
+    "readsFiles": ["/etc/notify-owner/key"]
   }
 }
 ```
 
-| Key              | Default  | What                                                                   |
-| ---------------- | -------- | ---------------------------------------------------------------------- |
-| `command`        | required | a program (absolute path) and its arguments                            |
-| `timeoutSeconds` | 60       | 5 to 120; then the command is stopped and the alert counts as not sent |
+| Key              | Default  | What                                                                                             |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------ |
+| `command`        | required | a program (absolute path) and its arguments                                                      |
+| `timeoutSeconds` | 60       | 5 to 120; then the command is stopped and the alert counts as not sent                           |
+| `readsFiles`     | `[]`     | absolute paths of the files the command reads (its secret), so kits can check they can read them |
 
 The command gets the alert's text on stdin and, in a plain environment (`PATH=/usr/sbin:/usr/bin:/sbin:/bin`,
 `LANG=C.UTF-8`, nothing else of the kit's), `FORK_KIT_ALERT_KIT` (the kit's folder name), `FORK_KIT_ALERT_EVENT`
@@ -80,7 +82,20 @@ The command gets the alert's text on stdin and, in a plain environment (`PATH=/u
 may add its own names of the same. Exit 0 is sent; anything else is a failed alert, which the kit logs and
 reports. **No secrets in its arguments:** every user can read a running program's arguments in `/proc`; an
 argument that looks like a token (`ghp_...`, `github_pat_...`, `sk-...`, `xox...-`, a long hex or base64 run) is
-refused. Keep the secret in a root-only file (mode 600) the command reads.
+refused. Keep the secret in a file the command reads, and name it in `readsFiles`.
+
+**Who runs it.** Each kit runs the command as the user the kit runs as: [update-policy](../update-policy/README.md)
+as root, [cleaner](../cleaner/README.md)'s daily timer as a user. So the command and its secret must work for every
+kit of the machine that alerts:
+
+- only root-run kits alert: the secret file owned by root, mode 600;
+- a user-run kit alerts too: the secret file owned by that user, mode 600 (root reads it as well); or owned by root,
+  mode 640, with a group that user is in.
+
+A kit that runs as a user checks this before it relies on it, so a channel it cannot use is found when it is set up,
+not at the first failure: `fork-cleaner-install install --timer` refuses (nothing changed) while the command or a
+`readsFiles` file is missing or only root can use it, and `fork-cleaner plan` exits 2 and names what to fix while the
+user it runs as cannot run the command or read a `readsFiles` file. Without `readsFiles` only the command is checked.
 
 `timeoutSeconds` stops at 120 because kits alert from systemd units with a time limit: an alert that hangs must
 not use up a unit's time, or the run is killed before it saves that the alert failed. A kit also caps all the
@@ -89,7 +104,8 @@ of that is not sent and counts as failed.
 
 A broken section (no `command`, an unknown key, a relative program, a token in it) is refused like any other
 section: never taken for "no channel". After writing it, send a test alert through a kit that alerts
-(`update-policy test-alert`, as root) and check it arrived.
+(`update-policy test-alert`, as root) and check it arrived; for a user-run kit, also run `fork-cleaner plan` as that
+user.
 
 ## free/v1
 
