@@ -209,10 +209,33 @@ export const requestInLocalTask = (
   return runId !== null && openTaskRuns(task, child).has(runId);
 };
 
+type LinkCall = {
+  readonly sessionId: string;
+  readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+};
+
 /**
  * On a linked task's machine, for a link's call made for `senderThread`: that link delegated the
- * thread from that thread (`delegatedFrom`; a fork or plain launch has none), and the request is
- * in an unended run its agent started (first message, or one the link sent), not the owner's.
+ * thread from that thread (`delegatedFrom`; a fork or plain launch has none).
+ */
+export const isLinkedTaskThread = (
+  thread: Pick<OrchestrationV2ThreadProjection["thread"], "linkOrigin" | "delegatedFrom">,
+  link: LinkCall,
+): boolean => {
+  const sender = link.senderThread;
+  const from = thread.delegatedFrom;
+  return (
+    sender !== undefined &&
+    thread.linkOrigin?.sessionId === link.sessionId &&
+    from != null &&
+    from.environmentId === sender.environmentId &&
+    from.threadId === sender.threadId
+  );
+};
+
+/**
+ * There, in such a thread: the request is in an unended run that thread's agent started (its
+ * first message, or one the link sent for it), not a turn the owner or another thread started.
  */
 export const requestInLinkedTask = (
   records: Pick<
@@ -220,19 +243,10 @@ export const requestInLinkedTask = (
     "thread" | "runs" | "nodes" | "runtimeRequests" | "messages"
   >,
   requestId: RuntimeRequestId,
-  link: { readonly sessionId: string; readonly senderThread?: OrchestrationV2LinkedSender },
+  link: LinkCall,
 ): boolean => {
   const sender = link.senderThread;
-  const from = records.thread.delegatedFrom;
-  if (
-    sender === undefined ||
-    records.thread.linkOrigin?.sessionId !== link.sessionId ||
-    from == null ||
-    from.environmentId !== sender.environmentId ||
-    from.threadId !== sender.threadId
-  ) {
-    return false;
-  }
+  if (sender === undefined || !isLinkedTaskThread(records.thread, link)) return false;
   const runId = runOfRequest(records, requestId);
   const run = records.runs.find((candidate) => candidate.id === runId);
   if (run === undefined || ThreadManagement.isTerminalRunStatus(run.status)) return false;

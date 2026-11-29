@@ -5,6 +5,7 @@
  */
 import {
   type EnvironmentId,
+  isRuntimeModeAbove,
   OrchestratorMcpFailure,
   type OrchestrationV2TurnItem,
   type OrchestrationV2RuntimeRequest,
@@ -100,11 +101,41 @@ export const listApprovals = Effect.fn("fork.pendingRequestDecision.list")(funct
 const refusal = (plan: ChildPromptAnswer.ChildPromptAnswerRefused) =>
   new OrchestratorMcpFailure({
     code:
-      plan.code === "notOwnTask" || plan.code === "ownerOnly" || plan.code === "callerWouldAsk"
+      plan.code === "notOwnTask" ||
+      plan.code === "ownerOnly" ||
+      plan.code === "callerWouldAsk" ||
+      plan.code === "unattested"
         ? "capability_denied"
         : "invalid_request",
     message: `${plan.reason} (${plan.code})`,
   });
+
+const FINAL =
+  "This answer stays refused for this request (asking again gets the same); the owner answers it.";
+
+/** A rejected answer keeps its receipt under its fixed id, so say it is final, not passing. */
+const answerFailure = (error: Parameters<typeof dispatchFailure>[0]) => {
+  if (error._tag === "OrchestratorCommandPreviouslyRejectedError") {
+    return new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `${Array.from(error.detail).slice(0, 800).join("")} ${FINAL}`,
+    });
+  }
+  const failure = dispatchFailure(error);
+  return error._tag === "OrchestratorDispatchError" ||
+    error._tag === "OrchestratorCommandRejectedError"
+    ? new OrchestratorMcpFailure({ code: failure.code, message: `${failure.message} ${FINAL}` })
+    : failure;
+};
+
+const DECIDE_RECORDS = [
+  "runtimeRequests",
+  "turnItems",
+  "runs",
+  "nodes",
+  "contextTransfers",
+  "messages",
+] as const;
 
 /** `respond` with a `decision`: on the machine the approval waits on. */
 export const decide = Effect.fn("fork.pendingRequestDecision.decide")(function* (input: {
@@ -121,41 +152,56 @@ export const decide = Effect.fn("fork.pendingRequestDecision.decide")(function* 
     });
   const requestId = input.requestId;
   const caller = yield* readCaller();
-  const { threads, projection } = yield* readThread(
-    input.threadId,
-    APPROVAL_RECORDS,
-    APPROVAL_ITEMS,
-  );
+  const { threads, projection } = yield* readThread(input.threadId, DECIDE_RECORDS, APPROVAL_ITEMS);
   const item = approvalItem(projection.turnItems, requestId);
-  const plan: Omit<ChildPromptAnswer.ChildPromptAnswerInput, "callerTasks"> = {
-    caller: {
-      threadId: caller.caller?.id ?? projection.thread.id,
-      runtimeMode: caller.limits.runtimeMode,
-    },
-    target: { environmentId: null, threadId: projection.thread.id },
+  // A local thread caller under an administrator's ceiling acts as if it ran at the ceiling.
+  const ceiling = caller.scope.runtimeModeCeiling;
+  const runtimeMode =
+    ceiling !== undefined && isRuntimeModeAbove(caller.limits.runtimeMode, ceiling)
+      ? ceiling
+      : caller.limits.runtimeMode;
+  const link = caller.scope.client?.linked === true ? caller.scope.client : undefined;
+  const callerThread =
+    caller.caller !== undefined
+      ? { environmentId: null, threadId: caller.caller.id }
+      : link?.senderThread !== undefined
+        ? { environmentId: link.senderThread.environmentId, threadId: link.senderThread.threadId }
+        : undefined;
+  if (callerThread === undefined) return yield* refusal(ChildPromptAnswer.NOT_OWN_TASK);
+  const target = { environmentId: null, threadId: projection.thread.id };
+  let inTaskRun: boolean;
+  if (caller.caller !== undefined) {
+    const tasks = (yield* threads
+      .getThreadRecords(caller.caller.id, ["subagents"])
+      .pipe(Effect.mapError(unavailable))).subagents;
+    const task = ChildPromptAnswer.ownTaskOf({ caller: callerThread, callerTasks: tasks, target });
+    if (task === undefined) return yield* refusal(ChildPromptAnswer.NOT_OWN_TASK);
+    inTaskRun = ChildPromptAnswer.requestInLocalTask(task, projection, requestId);
+  } else {
+    // A linked machine's call: it checked its own task records; this link delegated the thread.
+    if (link === undefined || !ChildPromptAnswer.isLinkedTaskThread(projection.thread, link))
+      return yield* refusal(ChildPromptAnswer.NOT_OWN_TASK);
+    inTaskRun = ChildPromptAnswer.requestInLinkedTask(projection, requestId, link);
+  }
+  const planned = ChildPromptAnswer.planRequestAnswer({
+    caller: { ...callerThread, runtimeMode, interactionMode: caller.limits.interactionMode },
+    target,
     requestId,
     request: projection.runtimeRequests.find((request) => request.id === requestId),
+    inTaskRun,
     approval:
       item === undefined
         ? undefined
-        : { fullAccessOverride: item.fullAccessOverride, options: item.options },
+        : {
+            requestId: item.requestId,
+            requestKind: item.requestKind,
+            fullAccessOverride: item.fullAccessOverride,
+            options: item.options,
+          },
     answer: { type: "decision", decision },
-  };
-  const link = caller.scope.client?.linked === true ? caller.scope.client : undefined;
-  const planned =
-    caller.caller !== undefined
-      ? ChildPromptAnswer.planChildPromptAnswer({
-          ...plan,
-          callerTasks: (yield* threads
-            .getThreadRecords(caller.caller.id, ["subagents"])
-            .pipe(Effect.mapError(unavailable))).subagents,
-        })
-      : // A linked machine's call: it checked its own task records; the task is one it started.
-        link !== undefined && projection.thread.linkOrigin?.sessionId === link.sessionId
-        ? ChildPromptAnswer.planRequestAnswer(plan)
-        : ChildPromptAnswer.NOT_OWN_TASK;
+  });
   if (planned.type === "refused") return yield* refusal(planned);
-  const result = yield* threads.dispatch(planned.command).pipe(Effect.mapError(dispatchFailure));
+  const result = yield* threads.dispatch(planned.command).pipe(Effect.mapError(answerFailure));
   return { sequence: result.sequence };
 });
 
@@ -175,6 +221,7 @@ export const checkForwarded = Effect.fn("fork.pendingRequestDecision.checkForwar
     environmentId !== undefined &&
     threadId !== undefined &&
     ChildPromptAnswer.isOwnTask({
+      caller: { threadId: caller.id },
       callerTasks: (yield* threads
         .getThreadRecords(caller.id, ["subagents"])
         .pipe(Effect.mapError(unavailable))).subagents,
