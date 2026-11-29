@@ -266,6 +266,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#1156",
   },
   {
+    scope: "server",
+    key: "hostTools",
+    default: { computers: {}, projects: [] },
+    off: true,
+    reason: "No project may use host tools, so no agent reaches a linked computer through them.",
+    decidedIn: "#885",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,
