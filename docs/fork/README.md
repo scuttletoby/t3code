@@ -1935,6 +1935,27 @@ On the web, with it on:
 - While a search runs, the calm view steps aside, so the search finds every thread.
 - The project filter applies first: role rows outside it are not shown.
 
+On the phone ([#878](https://github.com/scuttletoby/t3code/issues/878), `apps/mobile/src/fork/calmSidebar`)
+the calm view has its own switch: **Settings → General → Calm view**. The phone has no client
+settings file, so the switch is kept per device in the fork's own key-value store (expo-sqlite's
+`kv-store`, its own database file), not in upstream's mobile preferences. Only the stored text
+`true` is on: a phone that never set it, a value that could not be read or any other value reads as
+off, and the group as closed. With it on, the home list shows:
+
+- the role threads first (assistant, then orchestrators), drawn with the list's own row;
+- **Other threads (N)** (or "Other threads in _project_ (N)" while a project is picked), with "W
+  waiting" as on the web. Tapping it opens or folds the group; it starts closed;
+- upstream's rows without the role threads and, while the group is closed, without the folded ones.
+  Only the threads above upstream's shelves fold: the Working, Snoozed and Settled shelves stay as
+  upstream draws them, with upstream's own "Show more" footer. The thread open in the side column is
+  never folded.
+
+A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
+object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
+`.github/fork-seams.json`): the hook call and its props spread in `HomeScreen.tsx`, and
+`<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
+count upstream's order.
+
 ### `client.ownerQuestionsPage`
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
