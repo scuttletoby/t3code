@@ -185,20 +185,31 @@ describe("hostToolsAccess with outside input", () => {
     expect(call({}, "read", [])).toEqual({ ok: true });
   });
 
-  it("refuses a write when a thread up the lineage is deleted or cannot be read", () => {
-    // Its mark may have been cleared with it (marks of deleted threads are removed).
-    const answer = call({}, "write", ["child", "gone-parent"], ["project-a"], false);
+  it("refuses a write when a thread up the lineage cannot be read", () => {
+    // A mark above it cannot be checked.
+    const answer = call({ other: true }, "write", ["child", "gone-parent"], ["project-a"], false);
     expect(answer).toEqual({
       ok: false,
       kind: "outsideInput",
       reason:
-        "thread gone-parent, above the calling thread, is deleted or cannot be read, so its outside input mark cannot be checked; host tools may only read",
+        "thread gone-parent, above the calling thread, cannot be read, so its outside input mark cannot be checked; host tools may only read",
       thread: "gone-parent",
     });
-    expect(call({}, "read", ["child", "gone-parent"], ["project-a"], false)).toEqual({ ok: true });
+    expect(call({ other: true }, "read", ["child", "gone-parent"], ["project-a"], false)).toEqual({
+      ok: true,
+    });
     // A mark found below the cut names that thread.
     expect(call({ child: true }, "write", ["child", "gone"], ["project-a"], false)).toMatchObject({
       thread: "child",
+    });
+  });
+
+  it("with no thread marked at all, an unreadable thread above refuses nothing", () => {
+    expect(call({}, "write", ["child", "gone-parent"], ["project-a"], false)).toEqual({ ok: true });
+    // Every thread marked: still refused.
+    expect(call({ "*": true }, "write", ["child", "gone"], ["project-a"], false)).toMatchObject({
+      ok: false,
+      thread: "*",
     });
   });
 

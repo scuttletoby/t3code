@@ -1,7 +1,8 @@
 /**
  * Fork (issue 885, host tools): a thread marked outside input keeps the read host tools at most in
  * what it starts. A launched thread carries the mark on itself (or the launch is refused), a child
- * of a deleted or unreadable thread counts as marked, and a deleted thread's mark is removed.
+ * of an unreadable thread counts as marked while any thread is, and a deleted thread's mark moves
+ * to its live children before it is removed.
  */
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -78,16 +79,10 @@ describe("outsideInputLineage", () => {
     }),
   );
 
-  it.effect("stops at a parent that is gone, deleted, unreadable or repeats: not complete", () =>
+  it.effect("stops at a parent that is gone, unreadable or repeats: not complete", () =>
     Effect.gen(function* () {
       // Gone from the store.
       expect(yield* outsideInputLineage(GRANDCHILD, storeOf(GRANDCHILD))).toEqual({
-        threads: ["thread:grandchild", "thread:child"],
-        complete: false,
-      });
-      // Deleted: its mark may have been removed with it.
-      const deletedChild = thread("thread:child", "thread:root", "2026-11-29T10:00:00Z");
-      expect(yield* outsideInputLineage(GRANDCHILD, storeOf(ROOT, deletedChild))).toEqual({
         threads: ["thread:grandchild", "thread:child"],
         complete: false,
       });
@@ -103,15 +98,25 @@ describe("outsideInputLineage", () => {
     }),
   );
 
-  it.effect("a child whose marked parent is deleted may not write, though the mark is gone", () =>
+  it.effect("reads through a deleted parent the store still has, up to its top thread", () =>
     Effect.gen(function* () {
-      const deletedRoot = thread("thread:root", null, "2026-11-29T10:00:00Z");
-      const lineage = yield* outsideInputLineage(CHILD, storeOf(deletedRoot));
-      // The root's mark was removed with it; the child is still refused a write.
-      expect(writeAccess({}, lineage.threads, lineage.complete)).toMatchObject({
+      const deletedChild = thread("thread:child", "thread:root", "2026-11-29T10:00:00Z");
+      const lineage = yield* outsideInputLineage(GRANDCHILD, storeOf(ROOT, deletedChild));
+      expect(lineage).toEqual({
+        threads: ["thread:grandchild", "thread:child", "thread:root"],
+        complete: true,
+      });
+      // Nothing marked: the deleted parent counts as unmarked, so a write goes.
+      expect(writeAccess({}, lineage.threads, lineage.complete)).toEqual({ ok: true });
+      // A mark above the deleted parent still reaches the child.
+      expect(writeAccess({ "thread:root": true }, lineage.threads, true)).toMatchObject({
         ok: false,
-        kind: "outsideInput",
         thread: "thread:root",
+      });
+      // The deleted parent's own mark, while it is not moved yet, reaches it too.
+      expect(writeAccess({ "thread:child": true }, lineage.threads, true)).toMatchObject({
+        ok: false,
+        thread: "thread:child",
       });
     }),
   );
@@ -125,9 +130,16 @@ describe("outsideInputCause", () => {
     });
     expect(outsideInputCause({}, lineage)).toBeUndefined();
     expect(outsideInputCause({ [HOST_TOOLS_OUTSIDE_INPUT_ALL]: true }, lineage)).toBeUndefined();
-    expect(outsideInputCause({}, { ...lineage, complete: false })).toEqual({
+    // An unreadable thread counts while some thread is marked; with none marked, nothing can be.
+    expect(outsideInputCause({ "thread:other": true }, { ...lineage, complete: false })).toEqual({
       unread: "thread:root",
     });
+    expect(outsideInputCause({}, { ...lineage, complete: false })).toBeUndefined();
+    // `everyThread` (a start `*` does not reach) counts `*` as the mark.
+    expect(
+      outsideInputCause({ [HOST_TOOLS_OUTSIDE_INPUT_ALL]: true }, lineage, { everyThread: true }),
+    ).toEqual({ marked: HOST_TOOLS_OUTSIDE_INPUT_ALL });
+    expect(outsideInputCause({}, lineage, { everyThread: true })).toBeUndefined();
     // Inherited names are not marks; an own `__proto__` key is.
     const proto = { threads: ["__proto__"], complete: true };
     expect(outsideInputCause({}, proto)).toBeUndefined();
@@ -185,14 +197,52 @@ describe("makeOutsideInputCarry", () => {
     }),
   );
 
-  it.effect("marks a thread launched by a thread whose parent is gone", () =>
+  it.effect("marks a thread launched by a thread whose parent is gone, while any is marked", () =>
     Effect.gen(function* () {
       const orphan = thread("thread:orphan", "thread:gone");
-      const { exit, marks } = yield* withCarry({}, (carry) =>
-        carry.carry(orphan, NEW, "the new thread"),
+      const other = { hostToolsOutsideInput: { "thread:other": true } } as Settings;
+      const marked = yield* withCarry(other, (carry) => carry.carry(orphan, NEW, "the new thread"));
+      expect(Exit.isSuccess(marked.exit)).toBe(true);
+      expect(marked.marks).toEqual({ "thread:other": true, "thread:new": true });
+      // No thread marked at all (the default): nothing to carry, nothing saved.
+      const none = yield* withCarry({}, (carry) => carry.carry(orphan, NEW, "the new thread"));
+      expect(Exit.isSuccess(none.exit)).toBe(true);
+      expect(none.marks).toEqual({});
+    }),
+  );
+
+  it.effect("with nothing marked, a child of a deleted thread starts anywhere, marks nothing", () =>
+    Effect.gen(function* () {
+      // The thread above was deleted (not marked, or its mark moved to this child).
+      const deletedRoot = thread("thread:root", null, "2026-11-29T10:00:00Z");
+      const carryOver = (settings: Settings) =>
+        Effect.provide(
+          Effect.gen(function* () {
+            const service = yield* ServerSettings.ServerSettingsService;
+            const carry = yield* makeOutsideInputCarry(storeOf(deletedRoot, CHILD));
+            const exit = yield* Effect.exit(
+              Effect.andThen(
+                // What `delegate_task` to another machine asks before it sends anything.
+                carry.refuse(CHILD, "a task delegated to another machine", "Delegate it here."),
+                carry.carry(CHILD, NEW, "the new thread"),
+              ),
+            );
+            return { exit, marks: (yield* service.getSettings).hostToolsOutsideInput };
+          }),
+          ServerSettings.layerTest(settings),
+        );
+      for (const settings of [{}, { hostToolsOutsideInput: { "thread:other": true } }]) {
+        const { exit, marks } = yield* carryOver(settings as Settings);
+        expect(Exit.isSuccess(exit)).toBe(true);
+        expect(marks).toEqual((settings as Settings)?.hostToolsOutsideInput ?? {});
+      }
+      // A mark on the deleted thread, not moved yet, still counts.
+      const pending = yield* carryOver({
+        hostToolsOutsideInput: { "thread:root": true },
+      } as Settings);
+      expect(failure(pending.exit)).toContain(
+        "started under thread thread:root, which is marked outside input, and a task delegated to another machine would not carry the mark",
       );
-      expect(Exit.isSuccess(exit)).toBe(true);
-      expect(marks).toEqual({ "thread:new": true });
     }),
   );
 
@@ -257,6 +307,21 @@ describe("makeOutsideInputCarry", () => {
     }),
   );
 
+  it.effect("* refuses a start it does not reach, though it is not carried", () =>
+    Effect.gen(function* () {
+      const settings = {
+        hostToolsOutsideInput: { [HOST_TOOLS_OUTSIDE_INPUT_ALL]: true },
+      } as Settings;
+      const { exit, marks } = yield* withCarry(settings, (carry) =>
+        carry.refuse(GRANDCHILD, "a thread started on another machine", "Start it here."),
+      );
+      expect(failure(exit)).toContain(
+        "Every thread is marked outside input in Settings, and a thread started on another machine would not carry the mark",
+      );
+      expect(marks).toEqual({ [HOST_TOOLS_OUTSIDE_INPUT_ALL]: true });
+    }),
+  );
+
   it.effect("refuses, never takes as unmarked, when the settings cannot be read", () =>
     Effect.gen(function* () {
       const exit = yield* Effect.exit(
@@ -278,19 +343,44 @@ describe("makeOutsideInputCarry", () => {
 });
 
 describe("makeOutsideInputClearer", () => {
+  const DELETED = "2026-11-29T10:00:00Z";
   const shells: Record<string, { readonly deletedAt: string | null } | null> = {
     "thread:live": { deletedAt: null },
-    "thread:deleted": { deletedAt: "2026-11-29T10:00:00Z" },
+    "thread:deleted": { deletedAt: DELETED },
+    "thread:deleted-child": { deletedAt: DELETED },
+    "thread:deleted-alone": { deletedAt: DELETED },
+  };
+  /** Threads by parent: `thread:deleted` started a live child, a fork and a deleted child. */
+  const children: Record<
+    string,
+    ReadonlyArray<{ readonly id: string; readonly deleted: boolean }>
+  > = {
+    "thread:deleted": [
+      { id: "thread:kid", deleted: false },
+      { id: "thread:fork", deleted: false },
+      { id: "thread:deleted-child", deleted: true },
+    ],
+    "thread:deleted-child": [{ id: "thread:grandkid", deleted: false }],
+    "thread:grandkid": [{ id: "thread:great", deleted: false }],
+    // Read as a loop: seen once.
+    "thread:fork": [{ id: "thread:deleted", deleted: true }],
   };
   const withClearer = <A, E>(
     marks: Record<string, true>,
-    use: (clearer: ReturnType<typeof makeOutsideInputClearer<never>>) => Effect.Effect<A, E>,
+    use: (
+      clearer: ReturnType<typeof makeOutsideInputClearer<never, string>>,
+    ) => Effect.Effect<A, E>,
+    options: { readonly childrenFail?: boolean } = {},
   ) =>
     Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
       const clearer = makeOutsideInputClearer({
         settings,
         readShell: (id) => Effect.succeed(shells[id] ?? null),
+        readChildren: (id) =>
+          options.childrenFail === true
+            ? Effect.fail("the store is busy")
+            : Effect.succeed(children[id] ?? []),
       });
       yield* use(clearer);
       return (yield* settings.getSettings).hostToolsOutsideInput;
@@ -320,14 +410,50 @@ describe("makeOutsideInputClearer", () => {
     }),
   );
 
-  it.effect("at start removes the marks of threads already deleted, not of unknown ones", () =>
+  it.effect("at start moves the marks of threads already deleted, not of unknown ones", () =>
     Effect.gen(function* () {
       const marks = yield* withClearer(
         { "thread:live": true, "thread:deleted": true, "thread:not-made-yet": true },
         (clearer) => clearer.sweep,
       );
       // A thread the store does not have may be one a launch marked before making it.
-      expect(marks).toEqual({ "thread:live": true, "thread:not-made-yet": true });
+      expect(marks).toEqual({
+        "thread:live": true,
+        "thread:not-made-yet": true,
+        "thread:kid": true,
+        "thread:fork": true,
+        "thread:grandkid": true,
+      });
+    }),
+  );
+
+  it.effect("a deleted thread's mark moves to its nearest live children, in one save", () =>
+    Effect.gen(function* () {
+      const marks = yield* withClearer({ "thread:deleted": true }, (clearer) =>
+        clearer.onEvent({ type: "thread.deleted", threadId: ThreadId.make("thread:deleted") }),
+      );
+      // Through the deleted child to its live one; a live child's own children reach it there.
+      expect(marks).toEqual({ "thread:kid": true, "thread:fork": true, "thread:grandkid": true });
+    }),
+  );
+
+  it.effect("keeps the mark when the children cannot be read, or the save is refused", () =>
+    Effect.gen(function* () {
+      const unread = yield* withClearer(
+        { "thread:deleted": true },
+        (clearer) =>
+          clearer.onEvent({ type: "thread.deleted", threadId: ThreadId.make("thread:deleted") }),
+        { childrenFail: true },
+      );
+      expect(unread).toEqual({ "thread:deleted": true });
+      // Moving to three children would go past the most marks: nothing is moved or removed.
+      const full: Record<string, true> = Object.fromEntries(
+        Array.from({ length: HOST_TOOLS_OUTSIDE_INPUT_MAX - 1 }, (_, i) => [`thread:${i}`, true]),
+      );
+      const refused = yield* withClearer({ ...full, "thread:deleted": true }, (clearer) =>
+        clearer.onEvent({ type: "thread.deleted", threadId: ThreadId.make("thread:deleted") }),
+      );
+      expect(refused).toEqual({ ...full, "thread:deleted": true });
     }),
   );
 
@@ -336,8 +462,9 @@ describe("makeOutsideInputClearer", () => {
       const full: Record<string, true> = Object.fromEntries(
         Array.from({ length: HOST_TOOLS_OUTSIDE_INPUT_MAX - 1 }, (_, i) => [`thread:${i}`, true]),
       );
+      // A deleted thread with no children.
       const marks = yield* withClearer(
-        { ...full, "thread:deleted": true },
+        { ...full, "thread:deleted-alone": true },
         (clearer) => clearer.sweep,
       );
       expect(Object.keys(marks)).toHaveLength(HOST_TOOLS_OUTSIDE_INPUT_MAX - 1);

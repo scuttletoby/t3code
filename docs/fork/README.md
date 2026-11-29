@@ -1922,17 +1922,33 @@ The mark follows the threads a marked thread starts, at any depth:
   started: it would get the write tools.
 - A start that cannot carry the mark is refused: a scheduled task whose runs start a new thread
   (bind it to the thread instead), and a thread, a scheduled task or a delegated task on another
-  machine (that machine reads its own settings).
-- A thread with a deleted or unreadable thread above it counts as marked: that thread's mark may
-  have been removed with it.
+  machine (that machine reads its own settings). With `"*"` set these are refused for every thread
+  too: `*` does not reach another machine, and a task's runs would lose it with `*`.
+- While any thread is marked, a thread with a thread above it the server cannot read at all (gone
+  from the store, a repeat, past 64 deep) counts as marked: the marks above it cannot be checked.
+  With no thread marked (the default `{}`), nothing is refused and nothing is marked.
 
-Not covered: what a marked thread asks a thread that is already running to do (`t3_thread_send`, a
-change to a task bound to another thread). A launcher that marks threads for outside work must
-refuse the launch when saving the mark fails, never start the thread unmarked.
+When a thread is deleted, its children keep running. A deleted marked thread's mark moves to its
+live children and forks first (through deleted ones, to the nearest live ones), in the same save
+that removes its own mark; the deleted thread then counts as unmarked, and the check reads through
+it to the threads above. This happens when it is deleted and, for threads already deleted, when the
+server starts, so the 500 marks do not fill with gone threads. When that save is refused (past the
+500 marks) or the store cannot be read, the marks stay as they are (the children still reach the
+deleted thread's mark), the server logs it, and the next server start tries again. A mark for a
+thread the server does not have is kept (a launch marks its thread before making it).
 
-The mark of a deleted thread is removed, when it is deleted and for threads already deleted when the
-server starts, so the 500 marks do not fill with gone threads. A mark for a thread the server does
-not have is kept (a launch marks its thread before making it).
+Not covered:
+
+- What a marked thread asks an existing thread to do, running or idle: `t3_thread_send` (an idle
+  thread starts a new turn), `t3_thread_transfer` `merge_back` (a marked thread's changes go into
+  another thread's worktree), a change to a task bound to another thread.
+- A mark set later does not reach back: threads a thread launched (`t3_thread_launch`,
+  `create_threads`) and unbound scheduled tasks it made before it was marked stay unmarked, and so
+  do threads started under `"*"` once `"*"` is removed (`*` is not carried). A `create_threads`
+  retry of a creation already accepted sends its prompt into the existing thread, as it is.
+
+A launcher that marks threads for outside work must refuse the launch when saving the mark fails,
+never start the thread unmarked.
 
 The value maps a thread id to `true`; `"*"` marks every thread. Only the person can change it. A
 save changes one mark per thread: `true` marks it, `null` removes the mark, and a save for one thread
@@ -1946,8 +1962,8 @@ as marked, and a list of ids reads as those ids. A value that names no thread it
 text, a number, a list with an item that is not text) reads as every thread. The next save writes
 the marks it was read as, and a mark for the thread id `__proto__` is kept like any other.
 `hostToolsAccess` checks it last, after the project: a write tool is refused (`outsideInput`) when
-the call names no thread, the calling thread or one above it is marked, or a thread above it is
-deleted or cannot be read.
+the call names no thread, the calling thread or one above it is marked, or (while any thread is
+marked) a thread above it cannot be read.
 
 ```json
 {

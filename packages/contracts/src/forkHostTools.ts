@@ -276,8 +276,9 @@ export interface HostToolsLineage {
   /** The calling thread, then its parent, and so on up; empty when the call names no thread. */
   readonly threads: ReadonlyArray<string>;
   /**
-   * False when the list stops at a thread that is deleted or cannot be read (its id is the last
-   * one): that thread's mark may have been cleared with it, so a write is refused.
+   * False when the list stops at a thread that cannot be read (its id is the last one), repeats or
+   * is past the lineage limit: the marks above it cannot be checked, so a write is refused. A
+   * deleted thread the store still has is read through (its mark moved to its live children).
    */
   readonly complete: boolean;
 }
@@ -291,25 +292,25 @@ export type HostToolsAccess =
        * `time`: `now` is not a finite time, so no switch can be checked; `setting`: the value is
        * bad; `computer`: switched off there; `project`: not allowed; `outsideInput`: a write tool
        * from a thread marked outside input (or one started under such a thread), from no thread,
-       * or from a thread with a deleted or unreadable thread above it.
+       * or from a thread with an unreadable thread above it.
        */
       readonly kind: "time" | "setting" | "computer" | "project" | "outsideInput";
       readonly reason: string;
       /** `computer` only: the time the computer's `offUntil` ends. */
       readonly until?: string;
       /**
-       * `outsideInput` only: the marked thread (`*`: every thread), or the deleted or unreadable one
+       * `outsideInput` only: the marked thread (`*`: every thread), or the unreadable one
        * above the caller; absent when no thread was named.
        */
       readonly thread?: string;
     };
 
 // The routes that carry a mark to what a thread starts, and the ones not covered
-// (`t3_thread_send`), are in the server's `fork/outsideInputMarks.ts`.
+// (`t3_thread_send`, `merge_back`), are in the server's `fork/outsideInputMarks.ts`.
 /**
- * May a call from `projectId` use host tools on `environmentId` at `now` (epoch ms)? Checked in
- * order: a finite `now`, a readable setting, the computer, the project, then for any tool but
- * `read`: a named thread, none of its `lineage` marked outside input, read up to its top thread.
+ * May a call from `projectId` use host tools on `environmentId` at `now` (epoch ms)? In order: a
+ * finite `now`, a readable setting, the computer, the project, then for a non-`read` tool a named
+ * thread with no mark up its `lineage` (an unreadable one above counts while any thread is marked).
  * The computer's own pause and kill switch still win there.
  */
 export function hostToolsAccess(
@@ -392,12 +393,12 @@ export function hostToolsAccess(
         thread,
       };
     }
-    if (!complete) {
+    if (!complete && Object.keys(input.outsideInput).length > 0) {
       const cut = threads[threads.length - 1]!;
       return {
         ok: false,
         kind: "outsideInput",
-        reason: `thread ${cut}, above the calling thread, is deleted or cannot be read, so its outside input mark cannot be checked; host tools may only read`,
+        reason: `thread ${cut}, above the calling thread, cannot be read, so its outside input mark cannot be checked; host tools may only read`,
         thread: cut,
       };
     }

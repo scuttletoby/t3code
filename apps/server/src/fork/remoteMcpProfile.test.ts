@@ -546,6 +546,19 @@ it.effect(
     ),
 );
 
+it.effect("sends no task when every thread is marked outside input (#885)", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      // `*` there would be that machine's own setting, not this one's.
+      const harness = yield* makeHarness({ hostToolsOutsideInput: { "*": true } }, "carries");
+      const exit = yield* Effect.exit(harness.delegate);
+      assert.include(JSON.stringify(exit), "Every thread is marked outside input in Settings");
+      assert.deepStrictEqual(harness.launched, []);
+      assert.deepStrictEqual(harness.asks, []);
+    }),
+  ),
+);
+
 it.effect("sends all, which cuts nothing, to a Codex instance without asking for drivers", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -723,6 +723,29 @@ describe("a thread marked outside input keeps host tools to reading in what it l
     }),
   );
 
+  it.effect("every thread marked: a launch on another machine is refused", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ "*": true });
+      const marked = harness({}, { settingsService });
+      expect(refusal(yield* marked.launch({ environmentId: THERE }))).toContain(
+        "would not carry the mark",
+      );
+      expect(marked.forwarded).toHaveLength(0);
+      // A scheduled task there, or one whose runs start new threads here, is refused too: its runs
+      // would lose the mark with `*`.
+      expect(refusal(yield* marked.schedule({ environmentId: THERE }))).toContain(
+        "Every thread is marked outside input in Settings",
+      );
+      expect(refusal(yield* marked.schedule({ bindToCurrentThread: false }))).toContain(
+        "Every thread is marked outside input in Settings",
+      );
+      expect(marked.scheduled).toHaveLength(0);
+      // A launch here is covered by `*` itself: it goes, and no mark is added.
+      expect(refusal(yield* marked.launch({}))).toBeUndefined();
+      expect(yield* marksOf(settingsService)).toEqual({ "*": true });
+    }),
+  );
+
   it.effect("a scheduled task whose runs start new threads is refused; one bound here goes", () =>
     Effect.gen(function* () {
       const settingsService = yield* sharedSettings({ [CALLER]: true });

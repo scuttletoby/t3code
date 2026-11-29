@@ -77,7 +77,7 @@ export const layerRuntimeServices = Layer.mergeAll(
   RunRecorder.layer.pipe(Layer.provide(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
-  // Host tools: the outside input marks of deleted threads are removed (issue 885).
+  // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
   ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.

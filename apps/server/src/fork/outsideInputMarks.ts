@@ -1,8 +1,8 @@
 /**
- * Fork (issue 885, host tools §4.3 rule 9): a marked thread and all it starts get the read host
- * tools at most: a child or fork through its parent, a launch or fork marked before it is made (or
- * refused), a scheduled run or another machine's start refused. Not covered: what it asks a running
- * thread to do (`t3_thread_send`, a task bound to another thread). Docs: docs/fork/README.md.
+ * Fork (issue 885, §4.3 rule 9): a marked thread and all it starts get the read host tools at most;
+ * a start that cannot carry the mark is refused (`*` counts there). Not covered: asks to an existing
+ * thread (`t3_thread_send`, `merge_back`, a task bound to another), and a later mark does not reach
+ * back. Docs: docs/fork/README.md.
  */
 import {
   HOST_TOOLS_OUTSIDE_INPUT_ALL,
@@ -19,7 +19,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -32,9 +34,9 @@ const isDeleted = (thread: object): boolean =>
   "deletedAt" in thread && thread.deletedAt !== null && thread.deletedAt !== undefined;
 
 /**
- * `thread`'s id, then its parent's, and so on up to its top thread (`complete`). It stops at a
- * parent that is deleted, cannot be read (`findThread` gives `null`, or there is none) or repeats,
- * or one past the lineage limit; that id is the last one and `complete` is false.
+ * `thread`'s id, then its parent's, up to its top thread (`complete`). A deleted parent is read
+ * through (its mark moves to its live children first). It stops, not complete, at a parent that
+ * cannot be read (`null`, or no store), repeats, or is past the lineage limit; that id is last.
  */
 export const outsideInputLineage = Effect.fn("OutsideInputMarks.lineage")(function* (
   thread: LineageThread,
@@ -50,7 +52,7 @@ export const outsideInputLineage = Effect.fn("OutsideInputMarks.lineage")(functi
       return { threads, complete: false } satisfies HostToolsLineage;
     }
     const parent = findThread === undefined ? null : yield* findThread(parentId);
-    if (parent === null || isDeleted(parent)) {
+    if (parent === null) {
       return { threads, complete: false } satisfies HostToolsLineage;
     }
     parentId = (parent.lineage as LineageThread["lineage"] | undefined)?.parentThreadId ?? null;
@@ -59,9 +61,9 @@ export const outsideInputLineage = Effect.fn("OutsideInputMarks.lineage")(functi
 });
 
 /**
- * Why a lineage counts as outside input for what it starts: the first thread of it with a mark of
- * its own, or the deleted or unreadable thread it stops at. `*` alone is not carried: it marks every
- * thread, the new one too, and carrying it would fill the 500 marks with every launch.
+ * Why a lineage counts as outside input: its first own mark, else the unreadable thread it stops at;
+ * none with no mark at all. `*` is not carried (it covers new threads here, and would fill the 500
+ * marks); `everyThread` counts it, for starts `*` does not reach (another machine, scheduled runs).
  */
 export type OutsideInputCause =
   | { readonly marked: string }
@@ -71,7 +73,12 @@ export type OutsideInputCause =
 export const outsideInputCause = (
   marks: HostToolsOutsideInput,
   lineage: HostToolsLineage,
+  options: { readonly everyThread?: boolean } = {},
 ): OutsideInputCause => {
+  if (Object.keys(marks).length === 0) return undefined;
+  if (options.everyThread === true && Object.hasOwn(marks, HOST_TOOLS_OUTSIDE_INPUT_ALL)) {
+    return { marked: HOST_TOOLS_OUTSIDE_INPUT_ALL };
+  }
   const marked = lineage.threads.find(
     (id) => id !== HOST_TOOLS_OUTSIDE_INPUT_ALL && Object.hasOwn(marks, id),
   );
@@ -81,10 +88,12 @@ export const outsideInputCause = (
 
 const describeCause = (launcherId: string, cause: NonNullable<OutsideInputCause>) =>
   "marked" in cause
-    ? cause.marked === launcherId
-      ? "This thread is marked outside input"
-      : `This thread was started under thread ${cause.marked}, which is marked outside input`
-    : `Thread ${cause.unread}, above this thread, is deleted or cannot be read, so this thread counts as marked outside input`;
+    ? cause.marked === HOST_TOOLS_OUTSIDE_INPUT_ALL
+      ? "Every thread is marked outside input in Settings"
+      : cause.marked === launcherId
+        ? "This thread is marked outside input"
+        : `This thread was started under thread ${cause.marked}, which is marked outside input`
+    : `Thread ${cause.unread}, above this thread, cannot be read, so this thread counts as marked outside input`;
 
 /** Why a save was refused: the save check's fix (the 500 marks), else the settings error. */
 const isForkSettingsWriteError = Schema.is(ForkSettingsWriteError);
@@ -107,12 +116,13 @@ export const makeOutsideInputCarry = Effect.fnUntraced(function* (findThread?: F
   const settings = yield* Effect.serviceOption(ServerSettingsService);
   const find = yield* makeLineageFindThread(findThread);
   /** The cause for `launcher`, or a refusal when the settings cannot be read (`done` ends it). */
-  const causeOf = (launcher: LineageThread, done: string) =>
+  const causeOf = (launcher: LineageThread, done: string, everyThread = false) =>
     Option.isNone(settings)
       ? Effect.succeed<OutsideInputCause>(undefined)
       : Effect.gen(function* () {
           const marks = yield* readMarks(settings.value);
-          return outsideInputCause(marks, yield* outsideInputLineage(launcher, find));
+          const lineage = yield* outsideInputLineage(launcher, find);
+          return outsideInputCause(marks, lineage, { everyThread });
         }).pipe(
           Effect.mapError(
             (reason) =>
@@ -153,7 +163,8 @@ export const makeOutsideInputCarry = Effect.fnUntraced(function* (findThread?: F
   });
   /**
    * Refuses `what`, a start that cannot carry the mark, when `launcher`'s lineage counts as
-   * outside input; `done` says what did not happen, `instead` how to go on.
+   * outside input, `*` too (it does not reach a thread on another machine, and a task's runs would
+   * lose it with `*`); `done` says what did not happen, `instead` how to go on.
    */
   const refuse = Effect.fn("OutsideInputMarks.refuse")(function* (
     launcher: LineageThread,
@@ -161,7 +172,7 @@ export const makeOutsideInputCarry = Effect.fnUntraced(function* (findThread?: F
     instead: string,
     done = "it was not started",
   ) {
-    const cause = yield* causeOf(launcher, done);
+    const cause = yield* causeOf(launcher, done, true);
     if (cause === undefined) return;
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",
@@ -176,32 +187,65 @@ type ReadShell<E> = (
   threadId: ThreadId,
 ) => Effect.Effect<{ readonly deletedAt: unknown } | null, E>;
 
+/** The threads whose parent is `threadId` (children and forks), deleted ones too. */
+type ReadChildren<E> = (
+  threadId: ThreadId,
+) => Effect.Effect<ReadonlyArray<{ readonly id: string; readonly deleted: boolean }>, E>;
+
 /**
- * Removes the marks of deleted threads: `onEvent` on a `thread.deleted` event, `sweep` for every
- * marked thread the store has as deleted. A thread the store does not have is left marked: it may
- * be one a launch marked before making it. A failed save is logged; the next deletion or start
- * tries again.
+ * Moves a deleted thread's mark (`onEvent`, and `sweep` at start) to its nearest live children and
+ * forks, in the save that removes it. A thread the store lacks stays marked (a launch marks first).
+ * A failed read or save keeps the marks (children still reach them) and is logged; the sweep at the
+ * next server start tries again.
  */
-export const makeOutsideInputClearer = <E>(deps: {
+export const makeOutsideInputClearer = <E, EC>(deps: {
   readonly settings: Settings;
   readonly readShell: ReadShell<E>;
+  readonly readChildren: ReadChildren<EC>;
 }) => {
-  const clear = (threadIds: ReadonlyArray<string>) =>
+  /** The live threads that reach `threadIds` only through deleted ones, not `threadIds` themselves. */
+  const liveBelow = Effect.fnUntraced(function* (threadIds: ReadonlyArray<string>) {
+    const seen = new Set<string>(threadIds);
+    const live: Array<string> = [];
+    let level: ReadonlyArray<string> = threadIds;
+    // Past the lineage limit a thread counts as unread (marked) anyway.
+    for (let depth = 0; level.length > 0 && depth <= MCP_PROFILE_MAX_LINEAGE; depth++) {
+      const next: Array<string> = [];
+      for (const id of level) {
+        for (const child of yield* deps.readChildren(id as ThreadId)) {
+          if (seen.has(child.id)) continue;
+          seen.add(child.id);
+          if (child.deleted) next.push(child.id);
+          else live.push(child.id);
+        }
+      }
+      level = next;
+    }
+    return live;
+  });
+  const move = (threadIds: ReadonlyArray<string>) =>
     threadIds.length === 0
       ? Effect.void
-      : deps.settings
-          .updateSettings({
-            hostToolsOutsideInput: Object.fromEntries(threadIds.map((id) => [id, null])),
-          })
-          .pipe(
-            Effect.asVoid,
-            Effect.catch((error) =>
-              Effect.logWarning(
-                "host tools: the outside input marks of deleted threads could not be removed",
-                { threadIds, cause: whyNotSaved(error) },
-              ),
+      : liveBelow(threadIds).pipe(
+          Effect.mapError((error) => `the thread store cannot be read (${String(error)})`),
+          Effect.flatMap((live) =>
+            deps.settings
+              .updateSettings({
+                hostToolsOutsideInput: {
+                  ...Object.fromEntries(live.map((id) => [id, true as const])),
+                  ...Object.fromEntries(threadIds.map((id) => [id, null])),
+                },
+              })
+              .pipe(Effect.mapError(whyNotSaved)),
+          ),
+          Effect.asVoid,
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "host tools: the outside input marks of deleted threads could not be moved to their live children; kept until the next server start",
+              { threadIds, cause },
             ),
-          );
+          ),
+        );
   const marksNow = deps.settings.getSettings.pipe(
     Effect.map((current) => current.hostToolsOutsideInput),
     Effect.orElseSucceed((): HostToolsOutsideInput => ({})),
@@ -214,7 +258,7 @@ export const makeOutsideInputClearer = <E>(deps: {
     if (event.threadId === HOST_TOOLS_OUTSIDE_INPUT_ALL || !Object.hasOwn(marks, event.threadId)) {
       return;
     }
-    yield* clear([event.threadId]);
+    yield* move([event.threadId]);
   });
   const sweep = Effect.gen(function* () {
     const marks = yield* marksNow;
@@ -224,17 +268,32 @@ export const makeOutsideInputClearer = <E>(deps: {
       const shell = yield* deps.readShell(id as ThreadId).pipe(Effect.orElseSucceed(() => null));
       if (shell !== null && isDeleted(shell)) deleted.push(id);
     }
-    yield* clear(deleted);
+    yield* move(deleted);
   }).pipe(Effect.withSpan("OutsideInputMarks.sweep"));
   return { onEvent, sweep };
 };
+
+/** The store's children of a thread, by the parent its lineage names. */
+const readChildrenFromStore = (sql: SqlClient.SqlClient): ReadChildren<unknown> =>
+  Effect.fnUntraced(function* (threadId: ThreadId) {
+    const rows = yield* sql<{ readonly thread_id: string; readonly deleted_at: string | null }>`
+      SELECT thread_id, deleted_at FROM orchestration_v2_projection_threads
+      WHERE json_extract(payload_json, '$.lineage.parentThreadId') = ${threadId}
+    `;
+    return rows.map((row) => ({ id: row.thread_id, deleted: row.deleted_at !== null }));
+  }, NodeSqliteClient.readOnly);
 
 /** Started with the server's other workers, from `ForkLayers.layerRuntimeServices`. */
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
     const settings = yield* ServerSettingsService;
-    const clearer = makeOutsideInputClearer({ settings, readShell: threads.getThreadShell });
+    const sql = yield* SqlClient.SqlClient;
+    const clearer = makeOutsideInputClearer({
+      settings,
+      readShell: threads.getThreadShell,
+      readChildren: readChildrenFromStore(sql),
+    });
     yield* forkParked(
       Stream.runForEach(threads.streamDomainEvents, (event) =>
         clearer
