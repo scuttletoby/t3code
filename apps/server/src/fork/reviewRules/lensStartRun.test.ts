@@ -295,6 +295,29 @@ describe("lens_start: refusals", () => {
     }),
   );
 
+  it.effect(
+    "some lenses started and one refused: `next` names the refused one too (review r1)",
+    () =>
+      Effect.gen(function* () {
+        const { w, started } = world({
+          changes: [["M", ".github/ci.yml"]],
+          start: (child) =>
+            child.lens === "state"
+              ? { type: "refused", code: "provider_unavailable", message: "no codex provider here" }
+              : { type: "started", taskId: "task-x", childThreadId: null },
+        });
+        const result = yield* runLensStart(w, { pr: 7 });
+        assert.strictEqual(result.state, "started");
+        assert.deepStrictEqual(
+          started.map((c) => c.lens),
+          ["code"],
+        );
+        assert.lengthOf(result.refused, 1);
+        assert.include(result.next, "lens state is not started: no codex provider here");
+        assert.include(result.next, "lens_arm");
+      }),
+  );
+
   it.effect("a runner whose effort the model policy forbids: nothing more starts on it", () =>
     Effect.gen(function* () {
       let asked = 0;

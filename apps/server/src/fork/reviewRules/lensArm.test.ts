@@ -2,7 +2,7 @@
 // Fork: lens_arm's decision (lensArm.ts, review rules T5 part 1). Its round judging replays the gate's own shared
 // `reads` vectors (review_judge.test.py runs them through head_check.review_rounds), so it cannot drift from the gate.
 import * as NodeFS from "node:fs";
-import { effectiveReviewRules } from "@t3tools/contracts";
+import { ProviderDriverKind, effectiveReviewRules } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 
 import {
@@ -743,5 +743,86 @@ describe("lens_arm answers the state question", () => {
 
   it("empty state: no lens comment at all is refused, never armed", () => {
     refusedWith(arm(), "unread", /lens code/u);
+  });
+});
+
+describe("a second reviewer by weight holds the head until it reads it clean (#888, review r1)", () => {
+  const OTHER = { driver: ProviderDriverKind.make("codex"), model: "gpt-5.5", effort: "high" };
+  const rules = effectiveReviewRules({
+    preset: "recommended",
+    secondReviewers: { critical: OTHER },
+  });
+  const critical = { changes: [["M", "src/storage/x.sql"]] as Array<[string, string]> };
+  const lenses = (sha: string) => [post("data-1", sha), post("data-2", sha)];
+  const say = /second-review.*secondReviewers\.critical/u;
+
+  it("not posted yet (running, crashed or its runner refused): refused, with or without a why", () => {
+    const posts = lenses(A);
+    refusedWith(arm({ rules, pull: critical, posts }), "unread", say);
+    refusedWith(arm({ rules, pull: critical, posts, why: "only names changed" }), "unread", say);
+    // Without a second reviewer for the weight, the same head arms.
+    assert.strictEqual(arm({ pull: critical, posts }).kind, "arm");
+  });
+
+  it("a read of an older head: refused, and T3's override, posted or planned, does not stand in for it", () => {
+    const posts = [...lenses(B), post("second-review", B)];
+    refusedWith(arm({ rules, pull: critical, posts, why: "only names changed" }), "unread", say);
+    refusedWith(
+      arm({ rules, pull: critical, posts: [...posts, overrideNow(A, POSTER)] }),
+      "unread",
+      say,
+    );
+    refusedWith(
+      arm({ rules, pull: critical, posts: [...posts, overrideNow(A, "someone")] }),
+      "unread",
+      say,
+    );
+  });
+
+  it("an edited or hidden report of the head reads nothing: refused", () => {
+    for (const over of [{ edited: true }, { hidden: true }]) {
+      const posts = [...lenses(A), post("second-review", A, CLEAN, over)];
+      refusedWith(arm({ rules, pull: critical, posts }), "unread", say);
+    }
+  });
+
+  it("a blocker, a major, NOT SAFE or no findings section: refused, also in shadow", () => {
+    const shadow = { review: { ...basic, mode: "shadow" as const } };
+    for (const rest of [
+      "state: fine\nblocker: none\nmajor: arming skips the check",
+      "state: fine\nblocker: it merges unread\nmajor: none",
+      "verdict: NOT SAFE\nstate: fine\nblocker: none\nmajor: none",
+      "state: fine",
+    ]) {
+      const posts = [...lenses(A), post("second-review", A, rest)];
+      refusedWith(arm({ rules, pull: critical, posts }), "findings");
+      refusedWith(
+        arm({ rules, pull: critical, posts, base: { ...shadow, requiredLenses: ["data-1"] } }),
+        "findings",
+        /second-review/u,
+      );
+    }
+  });
+
+  it("a clean report of the head arms; a normal change has no second reviewer", () => {
+    const posts = [...lenses(A), post("second-review", A)];
+    assert.strictEqual(arm({ rules, pull: critical, posts }).kind, "arm");
+    assert.strictEqual(arm({ rules, posts: [post("code", A)] }).kind, "arm");
+  });
+
+  it("only a person's override of the head newer than its newest comment decides without it", () => {
+    const people = { review: { ...basic, override_authors: ["owner"] } };
+    const later = [...lenses(A), personOverride(A, "Owner")];
+    assert.strictEqual(arm({ rules, pull: critical, posts: later, base: people }).kind, "arm");
+    const older = [
+      ...lenses(A),
+      personOverride(A, "Owner"),
+      post("second-review", A, "state: fine\nblocker: none\nmajor: x"),
+    ];
+    older[2] = { ...older[2]!, when: "2026-11-28T10:00:00Z" };
+    refusedWith(arm({ rules, pull: critical, posts: older, base: people }), "findings");
+    // An override of another head is no person's decision on this one.
+    const other = [...lenses(A), personOverride(B, "Owner")];
+    refusedWith(arm({ rules, pull: critical, posts: other, base: people }), "unread", say);
   });
 });

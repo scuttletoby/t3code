@@ -544,6 +544,11 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
     state: "started",
     started,
     refused: allRefused,
-    next: `Started ${started.map((s) => `lens ${s.lens}`).join(", ")} for #${request.pr} at ${short(head)}. Their results wake this thread; do not wait on them or poll them.`,
+    next:
+      `Started ${started.map((s) => `lens ${s.lens}`).join(", ")} for #${request.pr} at ${short(head)}. Their results wake this thread; do not wait on them or poll them.` +
+      // A lens refused here (a second reviewer with no runner, say) still holds the head: lens_arm arms nothing it misses.
+      (allRefused.length === 0
+        ? ""
+        : ` Not started: ${allRefused.join("; ")}. A required lens or a second reviewer among them holds the head (lens_arm arms nothing it has not read): fix what refused them, then call lens_start again.`),
   } satisfies LensStartResult;
 });
