@@ -535,6 +535,7 @@ KITS = {"agent-guards": ("kit_install", "sbin/agent-guards-install", "kit"),
         "pc-agents": ("own", "sbin/pc-agents", "top")}
 # fork-kit folders that install nothing on a host
 NO_INSTALLER = {"common": "the code and the bootstrap the kits share", "review": "a skill an agent reads",
+                "claude-settings": "one command a person runs from a checkout",
                 "homelab": "used from a checkout until its installer is added (#857)",
                 "placement-facts": "example scripts a person copies",
                 "labels": "a label tool run from a checkout or by a fork-ci action",
