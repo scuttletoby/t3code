@@ -1831,6 +1831,63 @@ class AnyMachine(Base):
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertFalse(any('refused w1' in l for l in self.log_lines()))
 
+    def test_a_retry_from_a_left_over_marker_is_not_refused_for_its_length_with_a_new_preamble(self):
+        # A brief that fit on its first try, then a preamble added before the retry: the two together are over the
+        # limit, but the first start passed the check, and a refusal now would leave its task unrecorded.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'P' * 64 + '\n')}
+        for minutes in (1, 2):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)          # one task in T3, recorded
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertFalse(any('refused w1' in l for l in self.log_lines()))
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w2', machines=['north'])                       # a new start is still checked
+        self.brief('w2', 'x' * (sf.MAX_INLINE - 10))
+        self.run_filler()
+        self.assertTrue(any('refused w2 on north: brief' in l and 'is over 100000 characters' in l
+                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w2.json')))
+
+    def test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused(self):
+        self.write('notes.md', 'notes\n')                        # a file at the top of the home folder
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=9, maxWriters=9)
+        link = os.path.join(tempfile.mkdtemp(prefix='slot-filler-link-'), 'x.md')
+        self.addCleanup(shutil.rmtree, os.path.dirname(link), True)
+        os.symlink(self.rules, link)                              # outside the home folder, to a file in it
+        forms = {'w1': '$HOME/rules/lens-rules.md', 'w2': '${HOME}/rules/lens-rules.md', 'w3': '~/notes.md',
+                 'w4': '$HOME/notes.md', 'w5': link}
+        for iid, path in forms.items():
+            self.item(iid, machines=['north'])
+            self.brief(iid, f'Read {path}, then go.\n')
+        self.item('ok', machines=['north'])                       # not files here, or not this machine's: fine
+        self.brief('ok', f'Clone into $HOME/work/x, ~/nothing.md, ${{HOME}}/no/such.md, $HOMEX/rules/lens-rules.md, '
+                         'see https://example.com/a/b, run /usr/bin/env.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task ok'])
+        for iid, path in forms.items():
+            with self.subTest(iid=iid):
+                self.assertTrue(any(f'refused {iid} on north: brief' in l
+                                    and f'names files only this machine has ({path})' in l for l in self.log_lines()))
+
+    def test_a_relative_server_only_path_is_refused_in_the_config(self):
+        for bad in (['srv'], ['./srv'], ['/srv', 'state/x'], ['$NO_SUCH_SLOT_FILLER_VAR/x']):
+            with self.subTest(bad=bad):
+                self.cfg['serverOnlyPaths'] = bad
+                with self.assertRaises(sf.ConfigError) as e:
+                    sf.load_config(self.cfg_file())
+                self.assertIn('is not an absolute path', str(e.exception))
+        self.cfg['serverOnlyPaths'] = ['/srv', '~', '$HOME/work', '~/.local/state']
+        sf.load_config(self.cfg_file())
+
     def idle_runs(self, n=3):
         for i in range(n):
             self.w.now = lambda m=i: NOW + datetime.timedelta(minutes=m)
@@ -2370,9 +2427,22 @@ MUTATIONS = {
     'a marker retry is not refused for a missing preamble': (
         "                    if not retry:\n                        raise\n", "                    raise\n",
         'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
+    'a marker retry is not refused for its length': (
+        "            if not retry and len(preamble) + len(text) > MAX_INLINE:",
+        "            if len(preamble) + len(text) > MAX_INLINE:",
+        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_length_with_a_new_preamble'),
+    'every form of a home path is a path': (
+        "((?:~|\\$HOME|\\$\\{HOME\\})(?:/[\\w.@+-]+)+|", "((?:~)(?:/[\\w.@+-]+){2,}|",
+        'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
+    'a link to a server file is a server file': (
+        "self.server_only_path(f(full)) for f in (os.path.normpath, os.path.realpath)):",
+        "self.server_only_path(f(full)) for f in (os.path.normpath,)):",
+        'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
+    'a relative serverOnlyPaths entry is refused': (
+        "        if not os.path.isabs(expand(x)):\n", "        if False:\n",
+        'AnyMachine.test_a_relative_server_only_path_is_refused_in_the_config'),
     'only files in this machine\'s own folders are server files': (
-        "if p not in out and self.server_only_path(full) and os.path.isfile(full):",
-        "if p not in out and os.path.isfile(full):",
+        "if p not in out and os.path.isfile(full) and any(\n", "if p not in out and os.path.isfile(full) and (\n",
         'AnyMachine.test_system_paths_every_machine_has_are_not_server_files'),
     'the home, queue and state folders are this machine\'s own': (
         "        sp = ['~', self.q, self.state] if sp is None else sp\n", "        sp = [] if sp is None else sp\n",

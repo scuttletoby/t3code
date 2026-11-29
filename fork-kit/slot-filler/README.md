@@ -281,12 +281,13 @@ checkout:
   every machine when it names none, has this false. When it names no machines, it runs only where this is true.
 - `inlineBrief` (default: true when the machine has an `environmentId`): the brief's text goes in the task
   text, since another machine cannot read this machine's files (at most 100,000 characters, else refused). An
-  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute or `~/` path that
-  is a file here under one of them, such as a rules file it says to read) is refused on that machine ("names files
+  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute, `~/`, `$HOME/` or
+  `${HOME}/` path that is a file here under one of them as written or with its links resolved, such as a rules file
+  it says to read) is refused on that machine ("names files
   only this machine has"), and the item goes to the next allowed machine: put that file's text in the brief
   instead. Files every machine has (`/usr/bin/env`, `/bin/sh`), paths that are not files here (a folder to clone
   into) and URLs are fine. This check is for a new start only: a start asked again from a left-over in-flight
-  marker is never refused for its brief or a missing preamble (its first try may have made the task; the same
+  marker is never refused for its brief, its length or a missing preamble (its first try may have made the task; the same
   request id finds it), and still goes only to the marker's machine. A machine where an item's brief is refused
   does not count that item as waiting work for the idle alarm.
 - `inlinePreamble` (`{kind or "default": file}`): a file of this machine whose text goes before an inlined brief
@@ -320,6 +321,7 @@ checkout:
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
+  Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
