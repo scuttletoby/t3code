@@ -98,8 +98,9 @@ const OWNER_DECISION_ASSOCIATIONS: ReadonlyArray<string> = ["OWNER", "MEMBER", "
 export interface OwnerDecisionComment {
   readonly body: string;
   /**
-   * GitHub's `author_association`. Absent when the source does not say who wrote the comment (the
-   * issue reads this page uses have none), and then the words alone count; null decides nothing.
+   * GitHub's `author_association`. Absent when the source does not say who wrote the comment (a
+   * tracker other than GitHub; T3's GitHub issue read gives it to each decision comment), and then
+   * the words alone count; null (not read) decides nothing.
    */
   readonly authorAssociation?: string | null;
   /** When it was written (ISO). A decision with no time counts only while nobody asked by label. */
