@@ -932,10 +932,36 @@ def ended_refusal(cfg, facts, path, head, here, ended, out):
     return None
 
 
-def pushed_refusal(path, branch, head, default):
+def origin_here(path):
+    """The `origin on this machine` refusal: a URL git really uses for `origin` (after the user's insteadOf rules,
+    each url and pushurl) is a folder or host on this machine, so what it answers is not GitHub's. None when every
+    one is on another machine."""
+    local = [url for url in remote_urls(path, 'origin') if not elsewhere(url)]
+    return Refusal('origin on this machine', f'{local[0]}: what it has does not count as on GitHub') if local else None
+
+
+def ends_in_repo(url, github):
+    """True when the path of `url` ends in the repository's owner/name: a GitHub URL of it, or what an insteadOf rule
+    made of one (`git@github.com:` for `https://github.com/`). A fork (someone/name) or another name does not."""
+    tail = '/'.join(re.split(r'[/:]', url.strip().rstrip('/'))[-2:])
+    return re.sub(r'\.git$', '', tail).lower() == github.lower()
+
+
+def pushed_refusal(path, github, branch, head, default):
     """`pushedToDefault` (#855): why a branch no pull request ended stays, or None when GitHub's default branch holds
     its HEAD right now. GitHub's answer is live (`git ls-remote`): the clone's remote-tracking ref may be stale, and a
-    commit this folder does not have cannot be compared (a fetch brings it)."""
+    commit this folder does not have cannot be compared (a fetch brings it). `ls-remote` asks the first URL git uses
+    for origin, after insteadOf, while the folder was matched to the repository by the last one as written: so the
+    answer counts only when every URL git uses is on another machine and every one, as written and as used, is this
+    repository's (not a mirror here, not a fork)."""
+    here = origin_here(path)
+    if here is not None:  # pushed: origin here
+        return here
+    written = git(path, 'config', '--get-all', 'remote.origin.url').splitlines()
+    used = git(path, 'remote', 'get-url', '--all', 'origin').splitlines()
+    other = [url for url in written if not same_repo(url, github)] + [url for url in used if not ends_in_repo(url, github)]
+    if other:  # pushed: another repository
+        return Refusal('origin not this repository', f'{other[0]}: what it answers is not {default} of {github}')
     main = remote_refs(path, 'origin', '--heads').get('refs/heads/' + default)
     if main is None:
         raise Unreadable(f'ls-remote: origin has no branch {default}')
@@ -1005,7 +1031,7 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         # request at all (#855). Such a branch is finished when GitHub's default branch holds its HEAD right now.
         if not repo.pushed_to_default:
             return Refusal('no merged PR', f'no merged or closed pull request of this repository has the branch {branch}')
-        refusal = pushed_refusal(path, branch, head, default)
+        refusal = pushed_refusal(path, repo.github, branch, head, default)
         if refusal is not None:
             return refusal
         out['why'] = f'its HEAD is in {default} on GitHub (pushed there, no pull request), nothing in it that is only here'
@@ -1060,9 +1086,9 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         # Removing a clone removes every branch, tag and log in it. GitHub has a commit when a branch or tag there
         # holds it right now (`git ls-remote`) or a pull request does; the clone's own remote-tracking refs may be
         # stale and do not count.
-        local = [url for url in remote_urls(path, 'origin') if not elsewhere(url)]
-        if local:  # origin here
-            return Refusal('origin on this machine', f'{local[0]}: what it has does not count as on GitHub')
+        here_refusal = origin_here(path)
+        if here_refusal is not None:  # origin here
+            return here_refusal
         refs = remote_refs(path, 'origin', '--heads', '--tags')
         has = sorted(here | present(path, refs.values()))
         alone = lonely(path, ['--all', '--reflog'], has)
@@ -1329,9 +1355,8 @@ def branch_answers(cfg, facts, repo, clone, only=None):
     if not branches:
         return []
     refusal = clone_keeps(cfg, clone)
-    here_urls = [url for url in remote_urls(clone, 'origin') if not elsewhere(url)] if refusal is None else []
-    if here_urls:
-        refusal = Refusal('origin on this machine', f'{here_urls[0]}: what it has does not count as on GitHub')
+    if refusal is None:
+        refusal = origin_here(clone)  # branch: origin here
     if refusal is not None:
         return [(name, oid, refusal, '') for name, oid in sorted(branches.items())]
     prs = facts.prs(repo.github)

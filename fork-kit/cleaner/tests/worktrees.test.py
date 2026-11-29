@@ -646,6 +646,55 @@ class PushedToDefault(Case):
         self.assertEqual(self.git(tree, 'rev-parse', 'origin/main'), self.head(other))   # the stale ref still holds it
         self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
 
+    def ahead_elsewhere(self, where):
+        """A worktree whose HEAD only `where` (a bare repository) holds in its main, GitHub's main does not."""
+        clone = self.clone('base')
+        tree = self.worktree(clone, 'fix-1')
+        self.commit(tree)
+        self.git(tree, 'push', '-q', where, 'HEAD:main')
+        self.git(tree, 'fetch', '-q', where)
+        self.assertNotEqual(self.git(self.origin(), 'rev-parse', 'main'), self.head(tree))
+        return clone, tree
+
+    def mirror(self):
+        mirror = self.path('mirror.git')
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), mirror)
+        return mirror
+
+    def test_an_insteadof_to_a_mirror_here_keeps_it(self):
+        """origin says github.com, but url.<base>.insteadOf makes `ls-remote` ask a folder on this machine."""
+        mirror = self.mirror()
+        clone, tree = self.ahead_elsewhere(mirror)
+        self.git(clone, 'config', f'url.{mirror}.insteadOf', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin on this machine', mirror)
+        code, lines = self.run_cleaner(self.pushed_cfg())
+        self.assertTrue(os.path.isdir(tree), lines)
+
+    def test_a_mirror_here_as_the_first_origin_url_keeps_it(self):
+        """Two origin URLs: `ls-remote` asks the first (a folder here), the folder is matched by the last."""
+        mirror = self.mirror()
+        clone, tree = self.ahead_elsewhere(mirror)
+        self.git(clone, 'config', '--replace-all', 'remote.origin.url', mirror)
+        self.git(clone, 'config', '--add', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin on this machine', mirror)
+        code, lines = self.run_cleaner(self.pushed_cfg())
+        self.assertTrue(os.path.isdir(tree), lines)
+
+    def test_a_fork_as_the_first_origin_url_keeps_it(self):
+        """Two origin URLs, both on GitHub: `ls-remote` asks the first, a fork whose main holds HEAD."""
+        fork = self.origin('someone/widget')
+        clone, tree = self.ahead_elsewhere(fork)
+        self.git(clone, 'config', '--replace-all', 'remote.origin.url', 'https://github.com/someone/widget.git')
+        self.git(clone, 'config', '--add', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'someone/widget')
+        code, lines = self.run_cleaner(self.pushed_cfg())
+        self.assertTrue(os.path.isdir(tree), lines)
+        # The same fork reached by an insteadOf rule: the URL as written is this repository's, the one used is not.
+        self.git(clone, 'config', '--unset-all', 'remote.origin.url')
+        self.git(clone, 'config', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
+        self.git(clone, 'config', f'url.ssh://github.invalid{fork}.insteadOf', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'someone/widget')
+
     def test_every_other_refusal_still_holds(self):
         tree = self.pushed()
         self.file(os.path.join(tree, 'notes.txt'), 'not committed\n')
@@ -1198,6 +1247,15 @@ MUTATIONS = {
                                                     'if False:', PushedToDefault, 'test_a_head_the_default_branch_does_not_hold_keeps_it'),
     'pushedToDefault: read live, commit here': ('rules', 'if main not in present(path, [main]):', 'if False:', PushedToDefault,
                                                 'test_githubs_default_branch_is_read_live_and_must_be_here'),
+    'pushedToDefault: insteadOf to a mirror here': ('rules', 'if here is not None:  # pushed: origin here', 'if False:',
+                                                    PushedToDefault, 'test_an_insteadof_to_a_mirror_here_keeps_it'),
+    'pushedToDefault: a mirror here as the first origin URL': ('rules', 'if here is not None:  # pushed: origin here',
+                                                               'if False:', PushedToDefault,
+                                                               'test_a_mirror_here_as_the_first_origin_url_keeps_it'),
+    'pushedToDefault: a fork as the first origin URL': ('rules', 'if other:  # pushed: another repository', 'if False:',
+                                                        PushedToDefault, 'test_a_fork_as_the_first_origin_url_keeps_it'),
+    'pushedToDefault: the URL git uses names the repository': ('rules', ' + [url for url in used if not ends_in_repo(url, github)]',
+                                                                '', PushedToDefault, 'test_a_fork_as_the_first_origin_url_keeps_it'),
     'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default) is False:',
                               'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
@@ -1282,7 +1340,7 @@ MUTATIONS = {
                                'test_a_deinitialised_submodule_in_a_worktree_keeps_it'),
     'submodules: a clone': ('rules', 'modules = guard.modules_refusal(path, git_dir)', 'modules = None', Clones,
                             'test_a_deinitialised_submodule_keeps_the_clone'),
-    'clone: an origin on this machine': ('rules', 'if local:  # origin here', 'if False:', Clones,
+    'clone: an origin on this machine': ('rules', 'if here_refusal is not None:  # origin here', 'if False:', Clones,
                                          'test_an_origin_that_git_turns_into_a_folder_here_keeps_the_clone'),
     'clone: a moved tag': ('rules', 'if refs.get(ref) != oid)', 'if ref not in refs)', Clones, 'test_a_tag_moved_since_it_was_pushed_keeps_the_clone'),
     'the default branch: GitHub HEAD only': ('facts', "and line.endswith('\\tHEAD')", '', Clones,
@@ -1325,7 +1383,7 @@ MUTATIONS = {
                      'test_a_branch_used_in_the_last_day_is_kept'),
     'branch: a KEEP file in the clone': ('rules', 'if os.path.lexists(keep):', 'if False:', MergedBranches,
                                          'test_the_clone_says_what_keeps_all_its_branches'),
-    'branch: an origin on this machine': ('rules', 'if here_urls:', 'if False:', MergedBranches,
+    'branch: an origin on this machine': ('rules', 'refusal = origin_here(clone)  # branch: origin here', 'pass', MergedBranches,
                                           'test_the_clone_says_what_keeps_all_its_branches'),
     'branch: the last check': ('rules', '                item.why = branch_why(why, item.oid)\n            return refusal',
                                '                item.why = branch_why(why, item.oid)\n            return None', MergedBranches,
