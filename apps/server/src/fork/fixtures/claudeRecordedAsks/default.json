@@ -1,0 +1,44 @@
+{
+  "initPermissionMode": "default",
+  "recorded": [
+    {
+      "type": "control_request",
+      "request_id": "0c1916a3-f065-4e65-a037-e2e97019b99d",
+      "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "display_name": "Bash",
+        "input": {
+          "command": "touch recorded-ask.txt",
+          "description": "Create empty file recorded-ask.txt"
+        },
+        "description": "Create empty file recorded-ask.txt",
+        "permission_suggestions": [
+          {
+            "type": "addRules",
+            "rules": [
+              {
+                "toolName": "Bash",
+                "ruleContent": "touch recorded-ask.txt"
+              }
+            ],
+            "behavior": "allow",
+            "destination": "localSettings"
+          },
+          {
+            "type": "addDirectories",
+            "directories": ["/work/project"],
+            "destination": "session"
+          },
+          {
+            "type": "setMode",
+            "mode": "acceptEdits",
+            "destination": "session"
+          }
+        ],
+        "blocked_path": "/work/project/recorded-ask.txt",
+        "tool_use_id": "toolu_015ChsK92oESpgcohfT7FVXP"
+      }
+    }
+  ]
+}
