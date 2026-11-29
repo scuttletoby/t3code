@@ -257,6 +257,23 @@ export type TargetOn<Target> =
 const HOLD = "hold this task";
 
 /**
+ * The order as it applies to a task on `current`'s provider. One that names only accounts of other
+ * providers (a Claude-only order, a Codex task) says nothing about this provider, so it reads as no
+ * order, as the order step reads it. An empty one (a project's "never move") and one with an id
+ * the server does not have still keep the task in the order.
+ */
+export function orderForProvider(
+  order: ReadonlyArray<ProviderInstanceId> | undefined,
+  current: ServerProvider | undefined,
+  providers: ReadonlyArray<ServerProvider>,
+): ReadonlyArray<ProviderInstanceId> | undefined {
+  if (order === undefined || order.length === 0 || current === undefined) return order;
+  const otherProvider = (id: ProviderInstanceId) =>
+    providers.some((provider) => provider.instanceId === id && provider.driver !== current.driver);
+  return order.every(otherProvider) ? undefined : order;
+}
+
+/**
  * The gate. `off` reads nothing. `advise` works out what `enforce` would do and only says it: its
  * outcome is always `pass`. Every note and message starts with "Usage pacing".
  */
@@ -285,6 +302,7 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
 
   const ahead = `${from} is ahead of its usage pace (${describeWindows(standing.windows)})`;
   const current = input.providers.find((provider) => provider.instanceId === from);
+  const order = orderForProvider(input.order, current, input.providers);
   let roomOn: ProviderInstanceId | undefined;
   // Accounts with room that cannot run this task, so the reply does not say none has room.
   const cannot: Array<string> = [];
@@ -307,7 +325,7 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
       (provider) =>
         provider.instanceId !== from &&
         provider.driver === current.driver &&
-        (input.order === undefined || input.order.includes(provider.instanceId)),
+        (order === undefined || order.includes(provider.instanceId)),
     );
     const paces = yield* Effect.forEach(others, (provider) => input.paceOf(provider.instanceId));
     const candidates = switchCandidates({
@@ -315,7 +333,7 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
       providers: others,
       paces: paces.filter((entry) => entry !== undefined),
       nowMs: input.nowMs,
-      order: input.order,
+      order,
     });
     for (const candidate of candidates) {
       const on = yield* input.targetOn(candidate.instanceId);
@@ -341,7 +359,7 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
   }
 
   const accounts =
-    input.order === undefined
+    order === undefined
       ? "no other account of this provider"
       : "no other account in the account order";
   const noRoom =
@@ -387,10 +405,16 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
     notBefore === null
       ? "Its reset time is not known; ask again later."
       : `With nothing more spent it clears at ${notBefore} at the earliest; ask again then.`;
+  // A named instance could still name an account outside the order on purpose: say the list is short.
+  const orderOnly =
+    input.pinned && order !== undefined
+      ? " Only accounts in the account order are named here; one outside it may still have room."
+      : "";
   const elsewhere =
-    roomOn === undefined
+    (roomOn === undefined
       ? `${noRoom[0]!.toUpperCase()}${noRoom.slice(1)}.`
-      : `${roomOn} has room: pass it as target.providerInstanceId, or name no instance and T3 picks it.`;
+      : `${roomOn} has room: pass it as target.providerInstanceId, or name no instance and T3 picks it.`) +
+    orderOnly;
   return advising
     ? {
         action: "pass",

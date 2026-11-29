@@ -1692,6 +1692,43 @@ describe("OrchestratorMcpService account order", () => {
     }),
   );
 
+  it.effect("an order of only another provider's accounts: the gate moves as before (#881)", () =>
+    Effect.gen(function* () {
+      // The server's order lists only Claude accounts; this Codex task is ahead on codex.
+      const claudeA = ProviderInstanceId.make("claude_a");
+      const claudeB = ProviderInstanceId.make("claude_b");
+      const claude = (instanceId: ProviderInstanceId, email: string): ServerProvider => ({
+        ...provider(instanceId, email, [weekly(1)]),
+        driver: ProviderDriverKind.make("claudeAgent"),
+      });
+      const providers = [
+        main(60),
+        second(40),
+        third(10),
+        claude(claudeA, "a@example.com"),
+        claude(claudeB, "b@example.com"),
+      ];
+      const { result, dispatched } = yield* delegate({
+        settings: { ...order(claudeA, claudeB), usagePacingGate: "enforce" },
+        providers,
+      });
+      assert.include(textOf(result), "runs on codex-third, which has room");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+      // A project's explicit empty order still means "never move", whatever the server's order.
+      const kept = yield* delegate({
+        settings: {
+          ...order(claudeA, claudeB),
+          usagePacingGate: "enforce",
+          projectSettingsOverrides: { [projectId]: { accountOrder: [] } },
+        },
+        providers,
+      });
+      assert.isTrue(kept.result._tag === "Failure");
+      assert.include(textOf(kept.result), "No other account in the account order has room.");
+      assert.strictEqual(kept.dispatched.length, 0);
+    }),
+  );
+
   it.effect("with no order anywhere, the pacing gate moves a task as before (#881)", () =>
     Effect.gen(function* () {
       const { result, dispatched } = yield* delegate({

@@ -763,6 +763,46 @@ describe("UsagePacingGate decide", () => {
       }),
   );
 
+  it.effect.each(MODES)(
+    "%s, ahead, an order that names only another provider's accounts reads as no order (#881)",
+    (mode) =>
+      Effect.gen(function* () {
+        // The order lists only Codex accounts; this Claude task moves as it would with no order.
+        const codexA = ProviderInstanceId.make("codex_a");
+        const codexB = ProviderInstanceId.make("codex_b");
+        const providers = [
+          main([weekly(60)]),
+          second([weekly(45)]),
+          third([weekly(10)]),
+          provider(codexA, [weekly(1)], { driver: CODEX, email: "a@example.com" }),
+          provider(codexB, [weekly(1)], { driver: CODEX, email: "b@example.com" }),
+        ];
+        const { outcome, calls } = yield* run(providers, { mode, order: [codexA, codexB] });
+        if (mode === "enforce") {
+          assert.deepStrictEqual(outcome.action === "switch" ? outcome.target : undefined, {
+            on: THIRD,
+          });
+        } else {
+          assert.strictEqual(outcome.action, "pass");
+          assert.include(noteOf(outcome), "claude_third has room");
+        }
+        assert.deepStrictEqual(calls.paceOf, [MAIN, SECOND, THIRD]);
+        assert.deepStrictEqual(calls.targetOn, [THIRD]);
+        // No room on this provider: worded as with no order, not as the order's.
+        const none = yield* run([main([weekly(60)]), ...providers.slice(3)], {
+          mode,
+          order: [codexA],
+        });
+        assert.include(noteOf(none.outcome), "o other account of this provider has room");
+        // An unknown id is not another provider's account: it still keeps the task in the order.
+        const unknown = yield* run(providers, {
+          mode,
+          order: [codexA, ProviderInstanceId.make("gone")],
+        });
+        assert.include(noteOf(unknown.outcome), "o other account in the account order has room");
+      }),
+  );
+
   it.effect(
     "enforce, ahead, an account order with no other account with room: never past it (#881)",
     () =>
@@ -792,6 +832,15 @@ describe("UsagePacingGate decide", () => {
         });
         assert.include(noteOf(pinned.outcome), "claude_third has room: pass it");
         assert.notInclude(noteOf(pinned.outcome), "claude_second");
+        // It is told the list is the order's, so it knows other accounts may have room too.
+        assert.include(
+          noteOf(pinned.outcome),
+          "Only accounts in the account order are named here; one outside it may still have room.",
+        );
+        const pinnedNone = yield* run(providers, { pinned: true, order: [] });
+        assert.include(noteOf(pinnedNone.outcome), "Only accounts in the account order are named");
+        // A caller that did not name its instance is not told: T3 picks only from the order.
+        assert.notInclude(noteOf(cannot.outcome), "Only accounts in the account order");
       }),
   );
 
