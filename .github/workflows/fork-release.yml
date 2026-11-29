@@ -187,11 +187,14 @@ jobs:
     needs: [preflight]
     # A called workflow's job may not ask for more than its caller grants, even a job that is
     # skipped: fork-tests.yml's fleet_watch asks for actions: write (it cancels a run stuck waiting
-    # for the fleet; never in a release run, which is GitHub-hosted). fork-tests.yml's own
-    # top-level permissions keep its other jobs at contents: read.
+    # for the fleet; never in a release run, which is GitHub-hosted). Its changes and
+    # fork_checks_ran jobs ask for pull-requests: read (a head run's pull request lookup; a
+    # release run never makes it). fork-tests.yml's own top-level permissions keep its other
+    # jobs at contents: read.
     permissions:
       actions: write
       contents: read
+      pull-requests: read
     uses: ./.github/workflows/fork-tests.yml
     with:
       ref: ${{ needs.preflight.outputs.ref }}
@@ -266,9 +269,11 @@ jobs:
           git checkout -q --detach FETCH_HEAD
 
       - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+          # Signed and attested output never comes from a cached node_modules.
+          cache-node-modules: "false"
 
       - name: Align package versions to release version
         shell: bash
@@ -626,9 +631,11 @@ jobs:
           git checkout -q --detach FETCH_HEAD
 
       - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
+        uses: ./.github/actions/fork-setup-ci-deps
         with:
           install-args: --filter=@t3tools/scripts...
+          # Signed and attested output never comes from a cached node_modules.
+          cache-node-modules: "false"
 
       - name: Download desktop builds
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

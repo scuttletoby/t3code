@@ -1,7 +1,7 @@
 # About this fork
 
 Fork only. This page says what the fork is, how to install and update it, what it adds today and
-what is planned. Every change, one line each, is in [FORK_CHANGES.md](../../FORK_CHANGES.md); every
+what is planned. Every change, one file each, is listed from [FORK_CHANGES.md](../../FORK_CHANGES.md); every
 setting with its default is in [README.md](README.md).
 
 ## What it is
@@ -41,6 +41,9 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
 - Usage history: the server records each account's usage-limit readings and reads them every 10
   minutes while no app is open. On by default (read only); settings file only
   (`headlessUsageRefreshInterval`).
+- Antigravity limits: a Google account Antigravity instance shows its plan limits from the CLI's
+  own `/usage` report, read with that instance's own sign-in. On by default (read only); settings
+  file only (`antigravityUsageLimits`).
 - Limit on running agents: a new sub-agent is refused above a number of running agents per machine
   or account, or below a free-memory floor, and can wait for a free slot. Settings → Fork → Limit on
   running agents.
@@ -80,11 +83,24 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
 
 - Assistant: Settings offers **Make assistant**, one thread that can reach every project.
   Settings → Fork → Assistant ([assistant.md](assistant.md)).
+- A project's repositories for issues: a committed `.t3code/issues.json` with
+  `{ "repositories": ["owner/repo"] }` narrows the repositories T3 guesses from git remotes (which,
+  in a fork checkout, include its upstream) to the named ones: only they are listed and writable.
+  The file only narrows: a name no git remote of the project names is ignored, so a file that came
+  with a clone can never add a repository to write to (an issue link there still opens read-only).
+  Without the file, T3 guesses as upstream does. A file that cannot be read lists no git-host
+  repository, never the guess; only a regular file of at most 64 KiB is read, so a symbolic link,
+  a FIFO, a device or a larger file counts as one that cannot be read. The server log says what is wrong, once per version of the file.
+  The rule is per project: another project on the same repository without the file (a clone, an
+  older branch) still lists and writes upstream, from that project only, so commit the file on the
+  branch every checkout uses.
 - Thread roles: which thread is the assistant and which is each project's orchestrator. Only you
   set them (**Make assistant** sets the assistant); the app does not show them yet. Settings file
   only (`threadRoles`).
 - Waiting on you: the Issues entry lists the open owner questions of every project on every
-  connected server, read only. Settings → Fork → Issues page turns it off for upstream's Issues page
+  connected server, each with its recommendation and an answer box. **Post answer** posts the
+  comment "Owner decision: ..." as the account the server signs in with and takes the label
+  `status:needs-owner-decision` off. Settings → Fork → Issues page turns it off for upstream's Issues page
   (on by default).
 
 **Playtesting**
@@ -171,7 +187,7 @@ From the fork's open issues, grouped. Each is one line; the issue has the detail
 - Playtest: a thread chip with an End button
   ([#889](https://github.com/scuttletoby/t3code/issues/889)) and what blocks turning it on
   ([#901](https://github.com/scuttletoby/t3code/issues/901)).
-- Waiting on you: the Issues page opens it
+- Waiting on you on the phone, and a fork-ci action that lists and labels owner questions
   ([#887](https://github.com/scuttletoby/t3code/issues/887)).
 - Every question, approval or sign-in from any machine shows up in the thread you read
   ([#808](https://github.com/scuttletoby/t3code/issues/808)).

@@ -14,7 +14,11 @@ import {
 import { useState } from "react";
 
 import { useProjects, useThreadShells } from "../../../state/entities";
-import { threadPickEffect } from "../../fork/mcpProfile/threadMcpProfile.logic";
+import { useMcpProfileFacts } from "../../fork/mcpProfile/mcpProfileFactsAtom";
+import {
+  mcpProfileFactsThreadIds,
+  threadPickEffect,
+} from "../../fork/mcpProfile/threadMcpProfile.logic";
 import { Button } from "../../ui/button";
 import { Checkbox } from "../../ui/checkbox";
 import { Input } from "../../ui/input";
@@ -32,6 +36,8 @@ import {
 import { ForkAdvanced, ForkRow, useForkRowLock } from "./ForkRow";
 import {
   MCP_ALWAYS_KEPT_NOTE,
+  MCP_NARROW_GROUPS_NOTE,
+  mcpT3GroupHint,
   MCP_NOT_A_SANDBOX_NOTE,
   MCP_BLANK_PICK_ISSUE,
   MCP_PICK_APPLIES_NOTE,
@@ -115,12 +121,15 @@ function ListOrAll<T extends string>({
   allLabel,
   value,
   options,
+  hintOf,
   onChange,
 }: {
   readonly legend: string;
   readonly allLabel: string;
   readonly value: "all" | ReadonlyArray<T>;
   readonly options: ReadonlyArray<T>;
+  /** A short note shown beside an option's name, if it has one. */
+  readonly hintOf?: (option: T) => string | null;
   readonly onChange: (next: "all" | ReadonlyArray<T>) => void;
 }) {
   const list = value === "all" ? [] : value;
@@ -149,6 +158,9 @@ function ListOrAll<T extends string>({
                 }
               />
               {option}
+              {hintOf?.(option) == null ? null : (
+                <span className="text-muted-foreground">({hintOf(option)})</span>
+              )}
             </label>
           ))}
         </div>
@@ -228,8 +240,12 @@ function ProfileEditor({
         allLabel="All T3 tools"
         value={draft.t3Tools}
         options={MCP_T3_TOOL_GROUPS}
+        hintOf={mcpT3GroupHint}
         onChange={(next) => setDraft({ ...draft, t3Tools: next })}
       />
+      {draft.t3Tools === "all" ? null : (
+        <p className="text-xs text-muted-foreground">{MCP_NARROW_GROUPS_NOTE}</p>
+      )}
       <p className="text-xs text-muted-foreground">{MCP_ALWAYS_KEPT_NOTE}</p>
       <p className="text-xs text-muted-foreground">{MCP_NOT_A_SANDBOX_NOTE}</p>
       <label className="flex items-center gap-2 text-xs">
@@ -298,6 +314,19 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
     readonly profile: string | null;
   } | null>(null);
   const [pickError, setPickError] = useState<string | null>(null);
+  // The threads of the environment these settings are for: a pick's effect depends on its parent,
+  // whose profile has the starters' picks and the assistant's marks only the server has.
+  const shells = threadShells.filter((shell) => shell.environmentId === environment?.environmentId);
+  const facts = useMcpProfileFacts(
+    environment?.environmentId,
+    mcpProfileFactsThreadIds(
+      [
+        ...Object.keys(mcpThreadProfiles),
+        ...(pickDraft === null ? [] : [pickDraft.threadId.trim()]),
+      ],
+      shells,
+    ),
+  );
 
   const settings = { mcpProfiles, mcpProfile, mcpSubagentProfile, mcpThreadProfiles };
   const labels: McpProfileLabels = {
@@ -377,11 +406,9 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   }
 
   const pickRows = mcpThreadPickRows(mcpThreadProfiles, labels.threads);
-  // The threads of the environment these settings are for: a pick's effect depends on its parent.
-  const shells = threadShells.filter((shell) => shell.environmentId === environment?.environmentId);
   const threadSettings = { ...settings, mcpCarriedProfiles, projectSettingsOverrides, threadRoles };
   const pickEffect = (threadId: string, name: string) =>
-    threadPickEffect(threadSettings, threadId, name, shells);
+    threadPickEffect(threadSettings, threadId, name, shells, facts);
   const blankPicks = pickRows.filter((row) => row.pick === null).length;
   const widerPicks = pickRows.filter(
     (row) => row.pick !== null && pickEffect(row.threadId, row.pick).widerThanParent,

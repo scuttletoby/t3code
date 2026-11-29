@@ -48,7 +48,10 @@ import {
   StopFinishedChildrenSettingsFromSettingsFile,
   StopFinishedChildrenSettingsPatch,
 } from "./stopFinishedChildren.ts";
+import { LanesSettingsFromSettingsFile, LanesSettingsPatch } from "./forkLanes.ts";
 import {
+  AccountOrder,
+  AccountOrderFromSettingsFile,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
   UsagePacingFromSettingsFile,
   UsagePacingGateMode,
@@ -67,7 +70,12 @@ import {
 export * from "./assistant.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
+export * from "./forkFleetUsage.ts";
+export * from "./forkIssuesConfig.ts";
+export * from "./forkMcpProfileFacts.ts";
 export * from "./forkOwnerQuestions.ts";
+export * from "./forkPromptMirror.ts";
+export * from "./forkWorkPanel.ts";
 export * from "./handoff.ts";
 export * from "./mcpProfile.ts";
 export * from "./mcpProfileResolve.ts";
@@ -76,6 +84,7 @@ export * from "./placement.ts";
 export * from "./playtest.ts";
 export * from "./reviewRules.ts";
 export * from "./stopFinishedChildren.ts";
+export * from "./forkLanes.ts";
 export * from "./threadRoles.ts";
 export * from "./usagePacing.ts";
 
@@ -96,6 +105,8 @@ export const ForkServerSettingsFields = {
   usagePacingLowerEffort: UsagePacingLowerEffort.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
+  accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** Waits (`wait_for`); off by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
@@ -112,6 +123,8 @@ export const ForkServerSettingsFields = {
       Effect.succeed(Duration.toMillis(DEFAULT_HEADLESS_USAGE_REFRESH_INTERVAL)),
     ),
   ),
+  /** Antigravity limits from the CLI's own `/usage` report (Google account instances). */
+  antigravityUsageLimits: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Named MCP profiles besides the built-in `all` and `t3-only`; each checked when used. */
   mcpProfiles: McpProfilesFromSettingsFile,
   /** The MCP profile a thread gets; `all` (or empty) is today's behaviour. Read leniently. */
@@ -149,6 +162,8 @@ export const ForkServerSettingsFields = {
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
+  /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
+  lanes: LanesSettingsFromSettingsFile,
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -163,11 +178,14 @@ export const ForkServerSettingsPatchFields = {
   ),
   usagePacingGate: Schema.optionalKey(UsagePacingGateMode),
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
+  /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
+  accountOrder: Schema.optionalKey(AccountOrder),
   waitFor: Schema.optionalKey(WaitForSettingsPatch),
   /** Strict: a save refuses a bad check (reading the file drops it with a warning). */
   waitChecks: Schema.optionalKey(WaitChecks),
   agentSlots: Schema.optionalKey(AgentSlotsSettingsPatch),
   headlessUsageRefreshInterval: Schema.optionalKey(Schema.DurationFromMillis),
+  antigravityUsageLimits: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad profile or a built-in name (reading the file keeps it as is). */
   mcpProfiles: Schema.optionalKey(McpProfilesPatch),
   /** A profile name, not `inherit`; the server also refuses a name no profile has. */
@@ -198,6 +216,8 @@ export const ForkServerSettingsPatchFields = {
   assistant: Schema.optionalKey(AssistantSettingsPatch),
   /** Strict: a save refuses a bad value or an unknown field. */
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
+  /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
+  lanes: Schema.optionalKey(LanesSettingsPatch),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -220,12 +240,15 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingGate: "replace",
   // A level left out of the patch is removed.
   usagePacingLowerEffort: "replace",
+  // The order is one list: a save replaces it whole.
+  accountOrder: "replace",
   waitFor: "merge-fields",
   // A check left out of the patch is removed.
   waitChecks: "replace",
   // `maxPerAccount` is one field, so a patch that names it replaces the whole map.
   agentSlots: "merge-fields",
   headlessUsageRefreshInterval: "replace",
+  antigravityUsageLimits: "replace",
   // One profile per entry, so two people editing different profiles keep both.
   mcpProfiles: { replaceEntries: {} },
   mcpProfile: "replace",
@@ -251,11 +274,13 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   threadRoles: { fields: { assistant: "replace", orchestrators: { replaceEntries: {} } } },
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
+  // One lane per entry, so two saves for different lanes keep both.
+  lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
 };
 
 /**
- * The client settings' fork fields (stored on each device, not on the server), and their patch
- * fields, spread into upstream's `ClientSettingsPatch`.
+ * The client settings' fork fields (stored on each device, not on the server). Their patch fields
+ * are {@link ForkClientSettingsPatchFields}, spread into upstream's `ClientSettingsPatch`.
  */
 export const ForkClientSettingsFields = {
   /** Calm sidebar: role threads on top, every other thread folded into one group; off. */
@@ -265,10 +290,15 @@ export const ForkClientSettingsFields = {
    * upstream's Issues page back. On (owner decision, fork issue 828).
    */
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Work panel: CI and capacity in a thread's side panel, next to its sub-agents; off. */
+  workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 };
 
+/** A client settings save's fork fields: left out keeps the stored value. */
 export const ForkClientSettingsPatchFields = {
+  calmSidebarEnabled: Schema.optionalKey(Schema.Boolean),
   ownerQuestionsPage: Schema.optionalKey(Schema.Boolean),
+  workPanelEnabled: Schema.optionalKey(Schema.Boolean),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */
@@ -285,6 +315,8 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "reviewRules",
   // A project's needs replace the server's whole.
   "placementNeeds",
+  // A project's order replaces the server's whole; an empty one moves nothing by order there.
+  "accountOrder",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 
 /** Drops a `null`: it is a save's "clear", never a project's own value. */
@@ -327,6 +359,12 @@ export const ForkProjectOverrideFields = {
    * server's), kept as written.
    */
   placementNeeds: nullReadsAsUnset(PlacementNeedsFromSettingsFile),
+  /**
+   * Read leniently, as the server's: a bad entry or a repeat is dropped, and a value that is not a
+   * list reads as empty (nothing moves by order there), never as the server's. `null` reads as left
+   * out, so the project uses the server's order.
+   */
+  accountOrder: nullReadsAsUnset(AccountOrderFromSettingsFile),
 } satisfies Record<(typeof FORK_PROJECT_SCOPED_KEYS)[number], unknown>;
 
 /**
@@ -342,6 +380,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
   handoff: null,
   reviewRules: null,
   placementNeeds: null,
+  accountOrder: null,
 } as const satisfies Partial<Record<keyof typeof ForkProjectOverrideFields, "" | null>>;
 
 /** A project's overrides of fork settings in a patch (each project's set is replaced whole). */
@@ -371,6 +410,11 @@ export const ForkProjectOverridePatchFields = {
    * the stored one). Left out keeps the stored value; `null` clears it.
    */
   placementNeeds: Schema.optionalKey(Schema.NullOr(PlacementNeedsProjectPatch)),
+  /**
+   * Strict, as the server's: a repeat or an id that is not an instance id is refused. Left out
+   * keeps the stored value; `null` clears it (the project then uses the server's order).
+   */
+  accountOrder: Schema.optionalKey(Schema.NullOr(AccountOrder)),
 } satisfies Record<keyof typeof ForkProjectOverrideFields, unknown>;
 
 /**
