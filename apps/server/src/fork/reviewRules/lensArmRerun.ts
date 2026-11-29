@@ -164,6 +164,16 @@ export interface HeadCheckReruns {
     readonly status: string;
     readonly older: HeadCheckRun;
   }>;
+  /**
+   * A workflow run whose latest jobs T3 read but whose runs of the check T3 read are none of them: the check runs were
+   * read before a new attempt (a re-run by hand, another call) that started and ended since. That attempt's jobs
+   * judge the head (one may have passed), so its older red run (`older`, its newest) is left.
+   */
+  readonly stale: ReadonlyArray<{
+    readonly workflowRun: number;
+    readonly attempt: number | null;
+    readonly older: HeadCheckRun;
+  }>;
 }
 
 const isJob = (run: HeadCheckRun): run is HeadCheckRun & { workflowRun: number; job: number } =>
@@ -231,6 +241,7 @@ export function planHeadCheckReruns(
 ): HeadCheckReruns {
   const deciding: HeadCheckRun[] = [];
   const unseen: Array<HeadCheckReruns["unseen"][number]> = [];
+  const stale: Array<HeadCheckReruns["stale"][number]> = [];
   const jobs = runs.filter(isJob);
   // Actions jobs: the newest workflow run of each workflow.
   for (const [key, workflowRun] of newestWorkflowRuns(runs, workflowRuns)) {
@@ -248,9 +259,16 @@ export function planHeadCheckReruns(
       }
       continue;
     }
-    const latest = new Set(workflowRuns.get(workflowRun)?.jobs ?? []);
+    const read = workflowRuns.get(workflowRun);
+    if (read?.jobs === undefined) {
+      // Latest jobs not read (nothing red in it, or not ended): the newest run of the check in it.
+      deciding.push(newestRun(inRun));
+      continue;
+    }
+    const latest = new Set(read.jobs);
     const current = inRun.filter((run) => latest.has(run.job));
-    deciding.push(...(current.length > 0 ? current : [newestRun(inRun)]));
+    if (current.length > 0) deciding.push(...current);
+    else stale.push({ workflowRun, attempt: read.attempt ?? null, older: newestRun(inRun) });
   }
   // Any other run: the newest of its check suite.
   const newestInSuite = new Map<string, HeadCheckRun>();
@@ -273,7 +291,7 @@ export function planHeadCheckReruns(
       blocked.push(run);
     } else rerun.push(run);
   }
-  return { rerun, reading, blocked, otherApp, unseen };
+  return { rerun, reading, blocked, otherApp, unseen, stale };
 }
 
 export type RerunAnswer =
@@ -424,6 +442,13 @@ export const rerunRedHeadChecks = Effect.fn("lensArm.rerunHeadChecks")(function*
           "red, call lens_arm again",
       );
     }
+    for (const { workflowRun, attempt, older } of plan.stale) {
+      notes.push(
+        `the latest jobs of workflow run ${workflowRun}${attempt === null ? "" : ` (attempt ${attempt})`} hold ` +
+          `none of the ${check} runs T3 read, so T3 left ${urlOf(older)}: that run ran again after T3 read its ` +
+          `${check} runs; call lens_arm again: it re-runs what is red then and posts nothing twice`,
+      );
+    }
     for (const run of plan.otherApp) {
       notes.push(
         run.app === "github-actions"
@@ -473,11 +498,27 @@ export const rerunRedHeadChecks = Effect.fn("lensArm.rerunHeadChecks")(function*
         )
         .map(([id]) => id);
       if (newer.length > 0) {
-        return (
-          `workflow run ${Math.max(...newer)} of the same workflow started on this head while T3 planned, so T3 ` +
-          `left the older red run at ${urlOf(run)}: the newer run judges the head; call lens_arm again once it ` +
-          "ends: it re-runs what is red then and posts nothing twice"
-        );
+        const id = Math.max(...newer);
+        const read = again.get(id)!;
+        const left = `so T3 left the older red run at ${urlOf(run)}`;
+        const onceItEnds =
+          "the newer run judges the head; call lens_arm again once it ends: it re-runs what is red then and posts " +
+          "nothing twice";
+        // Not late: the first list had it ended with no run of the check, and it runs again now (a re-run by hand).
+        if (read.late !== true) {
+          return (
+            `workflow run ${id} of the same workflow had ended with no ${check} run, but runs again now, ` +
+            `${left}: ${onceItEnds}`
+          );
+        }
+        if (read.status === "completed") {
+          return (
+            `workflow run ${id} of the same workflow started and ended on this head while T3 planned, before T3 ` +
+            `read its ${check} runs, ${left}: call lens_arm again now: it reads them, re-runs what is red then ` +
+            "and posts nothing twice"
+          );
+        }
+        return `workflow run ${id} of the same workflow started on this head while T3 planned, ${left}: ${onceItEnds}`;
       }
       if (now === undefined) {
         return (
