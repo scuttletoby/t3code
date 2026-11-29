@@ -60,7 +60,7 @@ export interface Rounds {
 function personWay(review: ReviewBlock, prefix = "override for head"): string {
   const who = review.override_authors ?? [];
   if (who.length === 0) {
-    // never tells an agent to write an override: it would decide nothing (#1287)
+    // never tells an agent to write an override: it would decide nothing
     return (
       "the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the " +
       "owner's login, so an override from it proves no person; the list stays empty until agents post under their " +
