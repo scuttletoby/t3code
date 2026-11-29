@@ -140,7 +140,9 @@ Each step is done by another agent than the author.
 9. **Ready:** the project's ready command (the queue config's `ready_command`) arms the head every lens read. A push
    after it leaves auto-merge on: the queue only quotes `push_command` in its comments, and nothing turns auto-merge
    off on a push. Only the required `head_check` keeps the new, unread head from merging; it needs the lenses again
-   (or an override). Merging the base in to resolve a conflict makes a new head too. A project that wants a push to
+   (or an override). Where the gate's check is not required (no gate caller, or a ruleset without it), nothing holds
+   the head at merge time: merge only with `review_kit.py merge` (README.md, "Merge"), which judges the head with the
+   gate's rules and merges it, pinned to that head, only on a pass. Merging the base in to resolve a conflict makes a new head too. A project that wants a push to
    disarm makes its push command turn auto-merge off. A pull request that is only behind its base is left to the
    queue, which updates it.
 
