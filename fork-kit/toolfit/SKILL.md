@@ -40,7 +40,8 @@ Before proposing anything, look for what already does the job: MCP servers the m
 test harnesses, the upstream product's own tools (debug modes, profilers, headless runs), and the fork's kits. Write
 each one you looked at into `checked` with a verdict: `fits` (use it, propose nothing), `partly` (say what it lacks),
 `no`. A proposal names in `considered` what it was checked against; `toolfit check` refuses one that names nothing,
-names a tool that fits, or targets a loop already rated `good`.
+names a tool that fits or one checked for none of its loops, or (while undecided) targets a loop already rated
+`good`.
 
 ## 4. Propose custom tools
 
@@ -59,6 +60,9 @@ python3 -I fork-kit/toolfit/toolfit.py issues report.json   # drafts for approve
 ```
 
 Fix every problem `check` names. Show the owner the rendered read, with the "Waiting on the owner" list as the
-question; set `approved` from the answer. File each approved proposal from its `issues` draft
-(`gh issue create --title ... --body-file ...`), write the issue number into its `issue`, and run `check` again.
-Keep the report with the project's other records (not in this repository); the next run starts from it.
+question; set `approved` from the answer. File each approved proposal from its `issues` draft: first look for an
+issue with that title already (`gh issue list --state all --search 'in:title "..."'`; a run that stopped after
+filing never wrote the number back) and use its number if there is one, else
+`gh issue create --title ... --body-file ...`. Write the issue number into its `issue`, and run `check` again. Keep the report with the project's
+other records (not in this repository); the next run starts from it: keep its decided proposals as they are, and when
+a tool comes back, update its first proposal instead of adding one under a new id (`check` refuses a second title).

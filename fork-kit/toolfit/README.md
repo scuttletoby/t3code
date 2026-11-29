@@ -57,18 +57,21 @@ data). A loop with two ways in has two entries and counts as its better one.
 
 **`proposals`**: each custom tool proposed.
 
-| Key          | What                                                                                        |
-| ------------ | ------------------------------------------------------------------------------------------- |
-| `id`         | a short slug, unique in the report                                                          |
-| `title`      | one line, also the issue title                                                              |
-| `kind`       | `bridge`, `bot`, `probe`, `visual-diff`, `replay` or `other`                                |
-| `loops`      | the loops it closes: none of them may already be rated `good`                               |
-| `considered` | names from `checked` it was weighed against: at least one, and none whose verdict is `fits` |
-| `cost`       | `{"size": "small" \| "medium" \| "big", "note": "what it takes"}`                           |
-| `benefit`    | one line                                                                                    |
-| `decision`   | `owner` or `agent`; a `medium` or `big` tool is always the owner's                          |
-| `approved`   | `null` (not decided yet), `true` or `false`                                                 |
-| `issue`      | `null`, or the issue number once filed; only an approved proposal has one                   |
+| Key          | What                                                                                                                 |
+| ------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `id`         | a short slug, unique in the report                                                                                   |
+| `title`      | one line, also the issue title; unique in the report (case and spacing aside)                                        |
+| `kind`       | `bridge`, `bot`, `probe`, `visual-diff`, `replay` or `other`                                                         |
+| `loops`      | the loops it closes: while `approved` is `null`, none of them may already be rated `good`                            |
+| `considered` | names from `checked` it was weighed against: at least one, none whose verdict is `fits`, each sharing a loop with it |
+| `cost`       | `{"size": "small" \| "medium" \| "big", "note": "what it takes"}`                                                    |
+| `benefit`    | one line                                                                                                             |
+| `decision`   | `owner` or `agent`; a `medium` or `big` tool is always the owner's                                                   |
+| `approved`   | `null` (not decided yet), `true` or `false`                                                                          |
+| `issue`      | `null`, or the issue number once filed; only an approved proposal has one                                            |
+
+A later run starts from the last report: a decided proposal stays as the record (its loop may be `good` by
+now), and a tool that comes back keeps its first proposal rather than a new id, so `issues` never drafts it twice.
 
 Every text field must say something and stays under 600 characters (names 80, titles 100): the report is a short
 read, and longer evidence belongs in a linked file.

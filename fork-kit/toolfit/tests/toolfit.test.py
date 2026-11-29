@@ -49,6 +49,15 @@ class Holds(unittest.TestCase):
         self.assertEqual(toolfit.check(report(two)), [])
         self.assertEqual(toolfit.best_ratings(report(two))['measure'], 'good')
 
+    def test_a_later_run_keeps_decided_proposals_whose_loop_turned_good(self):
+        def later(r):
+            r.update(trigger='stuck', stuck='the same match bug came back twice')
+            proposal(r, 'game-bridge').update(approved=True, issue=42)
+            proposal(r, 'frame-probe').update(approved=False)
+            for name in ('see', 'test', 'measure'):
+                loop(r, name).update(how='the filed tool', rating='good', evidence='run 31')
+        self.assertEqual(toolfit.check(report(later)), [])
+
 
 class Refuses(unittest.TestCase):
     """Each case breaks one rule, and the check names it (a fragment of its line)."""
@@ -83,6 +92,17 @@ class Refuses(unittest.TestCase):
                                                    'verdict must be one of'),
         'a proposal for a loop rated good': (lambda r: proposal(r, 'frame-probe')['loops'].append('build'),
                                              'build is already rated good'),
+        'a proposal not decided yet for a loop rated good, on a later run': (
+            lambda r: (proposal(r, 'frame-probe').update(approved=None), loop(r, 'measure').update(
+                how='a CI benchmark', rating='good', evidence='run 12')), 'measure is already rated good'),
+        'a filed tool proposed again under a new id': (
+            lambda r: (proposal(r, 'game-bridge').update(approved=True, issue=42), r['proposals'].append(
+                dict(copy.deepcopy(proposal(r, 'game-bridge')), id='game-bridge-2', title=' game BRIDGE: read the '
+                     "game's state and send input  from a test", approved=None, issue=None))),
+            "the title is also game-bridge's"),
+        'a proposal weighed against a tool for other loops': (
+            lambda r: proposal(r, 'game-bridge').update(considered=['engine profiler']),
+            'engine profiler serves none of its loops (see, test)'),
         'a proposal that checked nothing first': (lambda r: proposal(r, 'frame-probe').update(considered=[]),
                                                   'considered must name what was checked first'),
         'a proposal weighed against a tool not in checked': (
@@ -180,6 +200,16 @@ class Issues(unittest.TestCase):
         self.assertIn('**Loops it closes:** see (now manual), test (now slow).', body)
         self.assertIn('- browser MCP (partly): shows the menus', body)
         self.assertIn('**Cost:** medium:', body)
+
+    def test_a_title_already_filed_is_not_drafted_again(self):
+        # check refuses this report; issue_drafts still skips it when called on its own
+        def again(r):
+            proposal(r, 'game-bridge').update(approved=True, issue=42)
+            r['proposals'] += [dict(copy.deepcopy(proposal(r, 'game-bridge')), id=f'game-bridge-{n}', issue=None)
+                               for n in (2, 3)]
+            r['proposals'].append(dict(copy.deepcopy(proposal(r, 'frame-probe')), approved=True, id='probe-2'))
+            proposal(r, 'frame-probe').update(approved=True)
+        self.assertEqual([d['id'] for d in toolfit.issue_drafts(report(again))], ['frame-probe'])
 
     def test_nothing_approved_drafts_nothing(self):
         self.assertEqual(toolfit.issue_drafts(report()), [])

@@ -146,7 +146,7 @@ def check(report):
     if not isinstance(proposals, list):
         problems.append('proposals must be a list')
         proposals = []
-    ids = set()
+    ids, titles = set(), {}
     for i, p in enumerate(proposals):
         where = f'proposals[{i}]'
         if not _keys(problems, where, p, PROPOSAL_KEYS, ('id', 'title', 'kind', 'loops', 'considered', 'cost',
@@ -161,11 +161,20 @@ def check(report):
                 problems.append(f'{where}: the id is used twice')
             ids.add(pid)
         _text(problems, f'{where}.title', p.get('title'), limit=100)
+        if isinstance(p.get('title'), str) and p['title'].strip():
+            key = title_key(p['title'])
+            if key in titles:
+                problems.append(f'{where}: the title is also {titles[key]}\'s; a tool that comes back on a later run '
+                                f'keeps its first proposal (and its approved and issue)')
+            else:
+                titles[key] = pid if isinstance(pid, str) else where
         _one_of(problems, f'{where}.kind', p.get('kind'), PROPOSAL_KINDS)
-        for loop in _loop_list(problems, f'{where}.loops', p.get('loops')):
-            if best.get(loop) == 'good':
-                problems.append(f'{where}: {loop} is already rated good; propose tools only for a loop that is '
-                                f'missing, manual or slow')
+        loops_of = _loop_list(problems, f'{where}.loops', p.get('loops'))
+        if p.get('approved') is None:   # a decided proposal is a record: its loop may have turned good since
+            for loop in loops_of:
+                if best.get(loop) == 'good':
+                    problems.append(f'{where}: {loop} is already rated good; propose tools only for a loop that is '
+                                    f'missing, manual or slow')
         considered = p.get('considered')
         if not isinstance(considered, list) or not considered:
             problems.append(f'{where}.considered must name what was checked first (names from checked)')
@@ -177,6 +186,10 @@ def check(report):
                 elif entry.get('verdict') == 'fits':
                     problems.append(f'{where}: {name} was checked and fits; use it, or say in its note why not and '
                                     f'mark it partly')
+                elif (loops_of and isinstance(entry.get('loops'), list)
+                      and not set(loops_of) & {v for v in entry['loops'] if v in LOOPS}):
+                    problems.append(f'{where}.considered: {name} serves none of its loops ({", ".join(loops_of)}); '
+                                    f'name a tool checked for the same loop')
         cost = p.get('cost')
         if _keys(problems, f'{where}.cost', cost, COST_KEYS, COST_KEYS):
             _one_of(problems, f'{where}.cost.size', cost.get('size'), SIZES)
@@ -194,6 +207,11 @@ def check(report):
             elif approved is not True:
                 problems.append(f'{where}: only an approved proposal is filed as an issue')
     return problems
+
+
+def title_key(title):
+    """A title as compared for sameness: case and spacing do not make a new tool."""
+    return ' '.join(title.split()).casefold()
 
 
 def _cell(text):
@@ -235,13 +253,15 @@ def render(report):
 
 
 def issue_drafts(report):
-    """{"id", "title", "body"} for each approved proposal not filed yet."""
+    """{"id", "title", "body"} for each approved proposal not filed yet (nor filed under another id)."""
     by_name = {c['name']: c for c in report['checked']}
     best = best_ratings(report)
+    filed = {title_key(p['title']) for p in report['proposals'] if p['issue'] is not None}
     drafts = []
     for p in report['proposals']:
-        if p['approved'] is not True or p['issue'] is not None:
+        if p['approved'] is not True or p['issue'] is not None or title_key(p['title']) in filed:
             continue
+        filed.add(title_key(p['title']))
         loops = ', '.join(f'{loop} (now {best.get(loop)})' for loop in p['loops'])
         checked = '\n'.join(f'- {name} ({by_name[name]["verdict"]}): {by_name[name]["note"]}' for name in p['considered'])
         body = (f'From the tool-fit report of {report["date"]} ({report["trigger"]}).\n\n'
