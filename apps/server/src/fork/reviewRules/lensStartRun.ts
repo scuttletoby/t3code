@@ -87,7 +87,7 @@ export type LensWaitWhy = "provider_unavailable" | "out_of_usage";
  * disabled, not installed or has no adapter) and `usage_pacing_hold` (out of usage, with `usagePacingGate` on). Any
  * other refusal is a refusal. A waiting second reviewer is never started on another runner.
  */
-export const lensWaitWhyOf = (code: string): LensWaitWhy | null =>
+const lensWaitWhyOf = (code: string): LensWaitWhy | null =>
   code === "provider_unavailable"
     ? "provider_unavailable"
     : code === "usage_pacing_hold"
