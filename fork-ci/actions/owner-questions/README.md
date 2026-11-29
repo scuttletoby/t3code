@@ -27,9 +27,9 @@ not ask again. The defaults:
 This is the rule of T3's own pages and tools (`packages/contracts/src/forkOwnerQuestions.ts`); both copies run the
 cases in [`rule-cases.json`](rule-cases.json) (who may decide, the dated form and the re-ask rule), so they cannot
 drift. T3's "Waiting on you" page applies the re-ask rule from the issue's label events (T3's GitHub issue read marks a bot's,
-so this action's own label does not ask again there either). It applies the author check once T3's issue read carries each
-comment's association; until then it reads a comment by its words, so a stranger's `Owner decision:` can hide a
-question there that this action keeps labelled.
+so this action's own label does not ask again there either). It applies the author check too: T3's GitHub issue read asks GitHub
+who wrote each decision comment (one REST read more, only for an issue that has one), and a decision whose author it
+could not read decides nothing there, so the question shows.
 
 Known limits (the first two fail toward "waiting": the label stays, the question shows; the third toward "answered"):
 

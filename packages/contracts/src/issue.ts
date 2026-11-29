@@ -148,6 +148,7 @@ export const IssueComment = Schema.Struct({
   reactions: Schema.optional(Schema.Array(IssueReaction)),
   /** Hidden from the customer: a Jira Service Management internal note. */
   internal: Schema.optional(Schema.Boolean),
+  authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions
 });
 export type IssueComment = typeof IssueComment.Type;
 
