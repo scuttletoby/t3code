@@ -47,6 +47,8 @@ const top = (projectId: string): ThreadRoleTarget => ({
   projectId,
   listed: true,
   delegated: false,
+  fenced: false,
+  archived: false,
 });
 
 /** Threads by id; a missing id is a thread that does not exist or is deleted. */
