@@ -257,6 +257,19 @@
         "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
       ]
     },
+    "apps/server/src/orchestration-v2/Orchestrator.ts": {
+      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once (#881)",
+          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once (#881)",
+          "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
+          "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
+        ]
+      }
+    },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
       "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
       "added": [
