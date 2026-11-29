@@ -681,8 +681,14 @@ const make = Effect.gen(function* () {
   };
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
-  /** The highest memory demand read of each of those children while it runs (MB, by thread). */
-  const runPeaks = new Map<string, number>();
+  /**
+   * The highest memory demand read of each of those children while it runs (MB, by thread), and
+   * when its demand was first and last read (ms).
+   */
+  const runPeaks = new Map<
+    string,
+    { readonly mb: number; readonly firstMs: number; readonly lastMs: number }
+  >();
   /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
    * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
@@ -713,14 +719,15 @@ const make = Effect.gen(function* () {
     const writing = yield* Semaphore.make(1);
     /** The peaks on disk (or read from it): the newest are written only when they differ. */
     let written = agentPeaks;
+    /** A failed write leaves `written` behind: the next wake (a 30 s sample at the latest) or the stop tries again. */
     const writeNewest = Effect.suspend(() => {
       const peaks = agentPeaks;
       return peaks === written
         ? Effect.void
         : file.save(peaks).pipe(
-            Effect.tap(() =>
+            Effect.tap((kept) =>
               Effect.sync(() => {
-                written = peaks;
+                if (kept) written = peaks;
               }),
             ),
           );
@@ -744,13 +751,24 @@ const make = Effect.gen(function* () {
     );
   }
 
-  /** A child the gate started is no longer running or starting: its run's peak teaches its kind. */
+  /**
+   * A child the gate started is no longer running or starting: its run's peak teaches its kind. A
+   * run whose readings span less than `ENFORCE_SAMPLE_INTERVAL` (a failed start) may only raise the
+   * cost, so failed starts never lower it. A span, not a count: every ask reads all running
+   * children, so asks a moment apart (a retrying slot filler) read a failed start twice.
+   */
   const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
-    const peakMb = runPeaks.get(threadId);
+    const run = runPeaks.get(threadId);
     runPeaks.delete(threadId);
-    if (peakMb === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
+    if (run === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
+    const peakMb = run.mb;
     const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
-    agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
+    const next = recordAgentPeak(agentPeaks, kind, peakMb);
+    const lasted = run.lastMs - run.firstMs >= Duration.toMillis(ENFORCE_SAMPLE_INTERVAL);
+    if (!lasted && !(learnedAgentMb(CAPACITY_RULE, next, kind) > beforeMb)) {
+      return;
+    }
+    agentPeaks = next;
     if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
     const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     if (afterMb !== beforeMb) {
@@ -793,7 +811,12 @@ const make = Effect.gen(function* () {
       tier = read.tier;
       for (const [threadId, demandMb] of read.demand) {
         if (demandMb === null || !kinds.has(threadId)) continue;
-        runPeaks.set(threadId, Math.max(runPeaks.get(threadId) ?? 0, demandMb));
+        const run = runPeaks.get(threadId);
+        runPeaks.set(threadId, {
+          mb: Math.max(run?.mb ?? 0, demandMb),
+          firstMs: run?.firstMs ?? nowMs,
+          lastMs: nowMs,
+        });
       }
     }
     const step = enforceStep(CAPACITY_RULE, ruleState, {
@@ -1693,6 +1716,8 @@ const make = Effect.gen(function* () {
     yield* readAndStep(running?.running.map((agent) => agent.threadId) ?? [], nowMs);
     // A count read that failed shows no runs: none is taken for ended on it.
     if (running !== undefined) yield* endFinishedRuns(running.visible);
+    // A write that failed is tried again (nothing is written when the peaks are on disk).
+    if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
   }).pipe(
     semaphore.withPermits(1),
     // A failure or a crash (a defect) of one reading only waits for the next: the timer never ends.
