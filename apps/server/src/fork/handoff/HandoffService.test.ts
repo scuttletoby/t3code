@@ -17,9 +17,11 @@ import {
   type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  type ServerProvider,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -38,8 +40,10 @@ import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
+import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as HandoffService from "./HandoffService.ts";
 import * as HandoffCommand from "./handoffCommand.ts";
 import { HANDOFF_COMMAND_MAX_BYTES } from "./handoffCommand.ts";
@@ -104,6 +108,43 @@ const threadChanged = (data: OrchestrationV2ThreadProjection) =>
     payload: data.thread,
   }) as OrchestrationV2DomainEvent;
 
+/** The accounts as the provider registry lists them: one Claude login each, all with the model. */
+const accountProviders = (
+  accounts: Record<string, number | "stale"> | undefined,
+  nowMs: number,
+): ReadonlyArray<ServerProvider> =>
+  Object.entries(accounts ?? {}).map(([id, used]) => {
+    const checkedAt = DateTime.formatIso(
+      DateTime.makeUnsafe(nowMs - (used === "stale" ? 120 : 1) * MINUTE_MS),
+    );
+    return {
+      instanceId: ProviderInstanceId.make(id),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated", email: `${id}@example.com` },
+      checkedAt,
+      models: [{ slug: modelSelection.model, name: "Opus", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: used === "stale" ? 10 : used,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 3 * 24 * 60 * MINUTE_MS)),
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+      },
+    } satisfies ServerProvider;
+  });
+
 /**
  * Runs the service with mocked stores. `data` and `settings` are read at every call, so a test may
  * change them between events. Returns the commands sent and a way to wait for a number of reads.
@@ -127,6 +168,13 @@ const harness = (state: {
   threadRoles?: ServerSettingsValue["threadRoles"];
   /** The server's agent slot gate (none: a server without one). */
   gate?: Layer.Layer<SlotGate.SlotGate>;
+  /** The server's account order (none: no order, the default). */
+  accountOrder?: ReadonlyArray<ProviderInstanceId>;
+  /**
+   * Each listed account's weekly usage in percent, or `stale`; read at each pace. None: a server
+   * without a usage pacer (and no providers listed).
+   */
+  accounts?: Record<string, number | "stale">;
   /**
    * Upstream's effect outbox rows by id (the restart continuation's rows, by
    * `HandoffService.continuationEffectId`); read at each lookup. None: no row.
@@ -147,14 +195,19 @@ const harness = (state: {
     /** T3's stop (`run.interrupt`) is not honoured: the write run keeps running. */
     readonly ignoresStop?: boolean;
   };
+  /**
+   * The server just started: its active threads list the test thread, last touched this long
+   * before the start. None: the list is empty.
+   */
+  restart?: { readonly touchedAgoMs: number };
 }) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW_MS);
     const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
     const sent: Array<OrchestrationV2ServerCommand> = [];
     const commandRuns: Array<HandoffCommand.HandoffCommandInput> = [];
-    /** `text`: the reads that build a handoff's text (its transcript part). */
-    const reads = { count: 0, text: 0 };
+    /** `text`: the reads that build a handoff's text (its transcript part); `thread`: `getThread`. */
+    const reads = { count: 0, text: 0, thread: 0 };
     const ended = new Map<string, number>();
     const milestones: Array<{
       readonly name: string;
@@ -239,6 +292,23 @@ const harness = (state: {
                     : [awarenessShell(state.data, { updatedAt: state.data.updatedAt })],
               })),
         listActiveShellIndex: () => Effect.succeed([]),
+        listActiveThreads: () =>
+          Effect.sync(() =>
+            state.restart === undefined
+              ? []
+              : [
+                  {
+                    id: state.data.thread.id,
+                    projectId: state.data.thread.projectId,
+                    title: state.data.thread.title,
+                    lineage: state.data.thread.lineage,
+                    settledOverride: null,
+                    settledAt: null,
+                    snoozedUntil: null,
+                    updatedAt: at(-state.restart.touchedAgoMs),
+                  } satisfies ProjectionStore.ActiveThreadListEntry,
+                ],
+          ),
         dispatch: (command) =>
           Effect.gen(function* () {
             sent.push(command);
@@ -272,7 +342,11 @@ const harness = (state: {
           ),
       }),
       Layer.mock(ProjectionStore.ProjectionStoreV2)({
-        getThread: () => Effect.succeed(state.data.thread),
+        getThread: () =>
+          Effect.sync(() => {
+            reads.thread++;
+            return state.data.thread;
+          }),
         getThreadRecords: (_threadId, fields, options) =>
           Effect.sync(() => {
             reads.count++;
@@ -294,6 +368,7 @@ const harness = (state: {
           providerInstances: state.providerInstances ?? {},
           handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.settings },
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
+          accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -311,6 +386,32 @@ const harness = (state: {
       }),
       adapterRegistry(() => state.missing ?? new Set()),
       state.gate ?? Layer.empty,
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: DateTime.now.pipe(
+          Effect.map((now) => accountProviders(state.accounts, DateTime.toEpochMillis(now))),
+        ),
+      }),
+      state.accounts === undefined
+        ? Layer.empty
+        : Layer.mock(UsagePacer.UsagePacer)({
+            paceOf: (instanceId) =>
+              DateTime.now.pipe(
+                Effect.map((now) => {
+                  const nowMs = DateTime.toEpochMillis(now);
+                  const live = accountProviders(state.accounts, nowMs).find(
+                    (one) => one.instanceId === instanceId,
+                  );
+                  return UsagePacer.paceInstance({
+                    instanceId,
+                    provider: live,
+                    history: [],
+                    pacing: UsagePacer.DEFAULT_PACING,
+                    nowMs,
+                    staleAfterMs: 30 * MINUTE_MS,
+                  });
+                }),
+              ),
+          }),
       Layer.mock(EffectOutbox.EffectOutboxV2)({
         // As upstream's: resolves once the row is neither pending nor running (`settleEffect`).
         awaitSettled: (effectId) =>
@@ -508,6 +609,202 @@ describe("HandoffService", () => {
       expect(messages(sent)[0]?.text).toContain("no effort set (warning)");
     }),
   );
+
+  describe("the account order", () => {
+    const thread = modelSelection.instanceId;
+    const spentThread = {
+      data: projection({ usedTokens: 60_000 }),
+      settings: on,
+      providerInstances: otherInstanceConfig(true),
+      accountOrder: [thread, otherInstanceId],
+      accounts: { [thread]: 100, [otherInstanceId]: 10 } as Record<string, number | "stale">,
+    };
+
+    it.effect(
+      "the thread's account at its limit: a turn end below the size hands off to the next account",
+      () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({ ...spentThread });
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message, ...rest] = messages(sent);
+          expect(rest).toEqual([]);
+          // The turn end's own per-run ids: a second trigger for the run sends nothing new.
+          expect(message).toMatchObject({
+            commandId: `server:handoff:${threadId}:${runId}`,
+            messageId: handoffMessageId,
+            freshContext: true,
+            modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+          });
+          expect(message?.text).toContain(
+            `Account order: ${thread} is at its limit (Weekly 100% used), so the new session runs on ${otherInstanceId}, the first account in the order with room.`,
+          );
+          // The old session wrote its handoff first, on its own account.
+          expect(writes(sent)).toHaveLength(1);
+        }),
+    );
+
+    /** The other account's state changes while the old session writes its handoff. */
+    const duringWrite =
+      (state: { accounts?: Record<string, number | "stale">; data: typeof spentThread.data }) =>
+      (accounts: Record<string, number | "stale">, usedTokens?: number) =>
+      (command: OrchestrationV2ServerCommand) =>
+        Effect.sync(() => {
+          if (
+            command.type !== "message.dispatch" ||
+            !command.messageId.startsWith("handoff-write:")
+          )
+            return;
+          state.accounts = accounts;
+          if (usedTokens !== undefined)
+            state.data = { ...state.data, providerTurns: projection({ usedTokens }).providerTurns };
+        });
+
+    it.effect.each([
+      ["at its limit", 100],
+      ["unread (stale)", "stale"],
+    ] as const)(
+      "the other account %s by the send: the old session carries on, no fresh session on the spent one",
+      ([, other]) =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: other });
+          const { sent, emit } = yield* harness(state);
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(writes(sent)).toHaveLength(1);
+          expect(messages(sent)).toEqual([]);
+          // Nothing more later: the write turn is the latest run, its turn end hands off no more.
+          yield* TestClock.adjust(10 * MINUTE_MS);
+          expect(messages(sent)).toEqual([]);
+        }),
+    );
+
+    it.effect(
+      "the other account at its limit by the send, the thread past the size: the size handoff goes",
+      () =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: 100 }, 160_000);
+          const { sent, emit } = yield* harness(state);
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message, ...rest] = messages(sent);
+          expect(rest).toEqual([]);
+          expect(message?.modelSelection).toEqual(modelSelection);
+          expect(message?.text).toContain("no account in the order can take the new session");
+        }),
+    );
+
+    it.effect("after a write turn T3 stopped, an account handoff sends without another", () =>
+      Effect.gen(function* () {
+        const run9 = run({
+          id: RunId.make("run-9"),
+          ordinal: 9,
+          userMessageId: MessageId.make("message-9"),
+        });
+        const stopped = run({
+          id: RunId.make("write-2"),
+          ordinal: 2,
+          userMessageId: MessageId.make(`handoff-write:${threadId}:${runId}`),
+          status: "interrupted",
+        });
+        const { sent, emit } = yield* harness({
+          ...spentThread,
+          data: {
+            ...spentThread.data,
+            runs: [...spentThread.data.runs, stopped, run9],
+            turnItems: [
+              ...spentThread.data.turnItems,
+              turnItem(stopped.id, 20, {
+                type: "run_interrupt_request",
+                message: HANDOFF_WRITE_STOP_REASON,
+              }),
+            ],
+          },
+        });
+        yield* emit(runUpdated(run9), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        // No second slow write turn on the spent account: the fallback at once.
+        expect(writes(sent)).toEqual([]);
+        const [message, ...rest] = messages(sent);
+        expect(rest).toEqual([]);
+        expect(message?.modelSelection).toEqual({ ...modelSelection, instanceId: otherInstanceId });
+        expect(message?.text.split("\n\n")[1]).toBe(
+          `The old session's handoff did not count (the last write turn did not end in time), so this handoff has T3's state and the recent conversation only.`,
+        );
+      }),
+    );
+
+    it.effect.each([
+      ["no order (the default)", { accountOrder: [] }],
+      ["no usage pacer", { accounts: undefined }],
+      [
+        "the other account at its limit too",
+        { accounts: { [thread]: 100, [otherInstanceId]: 100 } },
+      ],
+      [
+        "the other account's usage unread (stale)",
+        { accounts: { [thread]: 100, [otherInstanceId]: "stale" } },
+      ],
+      [
+        "the thread's usage unread (stale)",
+        { accounts: { [thread]: "stale", [otherInstanceId]: 10 } },
+      ],
+      ["the thread's account with room", { accounts: { [thread]: 40, [otherInstanceId]: 10 } }],
+      ["the other account turned off", { providerInstances: otherInstanceConfig(false) }],
+    ] as const)("%s: below the size a turn end sends nothing", ([, over]) =>
+      Effect.gen(function* () {
+        const { sent, emit } = yield* harness({ ...spentThread, ...over } as typeof spentThread);
+        yield* emit(runUpdated(run()), "handOffWhenDue", 1);
+        yield* settle;
+        expect(sent).toEqual([]);
+      }),
+    );
+
+    it.effect(
+      "a size handoff whose model setting names a spent account moves to one with room",
+      () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({
+            ...spentThread,
+            data: projection({ usedTokens: 160_000 }),
+            settings: { ...on, modelSelection: { ...modelSelection, instanceId: otherInstanceId } },
+            accounts: { [thread]: 10, [otherInstanceId]: 100 },
+          });
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message] = messages(sent);
+          expect(message?.modelSelection).toEqual(modelSelection);
+          expect(message?.text).toContain(
+            `Account order: ${otherInstanceId} is at its limit (Weekly 100% used), so the new session runs on ${thread}`,
+          );
+        }),
+    );
+
+    it.effect("a size handoff with no account to move to stays and says why", () =>
+      Effect.gen(function* () {
+        const { sent, emit } = yield* harness({
+          ...spentThread,
+          data: projection({ usedTokens: 160_000 }),
+          accounts: { [thread]: 100, [otherInstanceId]: 100 },
+        });
+        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        const [message] = messages(sent);
+        expect(message?.modelSelection).toEqual(modelSelection);
+        expect(message?.text).toContain(
+          `no account in the order can take the new session (${otherInstanceId} is at its limit (Weekly 100% used)), so it stays on ${thread}.`,
+        );
+      }),
+    );
+  });
 
   it.effect("two triggers for one run send the same ids, so only one handoff runs", () =>
     Effect.gen(function* () {
@@ -2583,4 +2880,125 @@ describe("HandoffService, agent source", () => {
       }),
     );
   });
+});
+
+describe("HandoffService: the idle timer after a restart (#877)", () => {
+  /**
+   * Starts the service as a restart does, and waits until it has looked at the active threads.
+   * Without that look the wait never ends, so each test has a short timeout.
+   */
+  const restarted = (state: Parameters<typeof harness>[0]) =>
+    Effect.gen(function* () {
+      const started = yield* harness(state);
+      yield* started.emit(null, "rearm", 1);
+      return started;
+    });
+
+  it.effect.each([
+    { name: "under the size backstop", usedTokens: 100_000 },
+    // A restart is no turn end: the size backstop's handoff waits for the next one.
+    { name: "over the size backstop", usedTokens: 200_000 },
+  ])(
+    "$name: re-arms the idle timer, which sends at the window, with no event",
+    ({ usedTokens }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        const { sent } = yield* restarted(state);
+        yield* settle;
+        expect(sent).toEqual([]);
+        // The agent source starts 4 minutes before the cache expires: at 6 minutes.
+        yield* TestClock.adjust(5 * MINUTE_MS);
+        expect(sent).toEqual([]);
+        yield* TestClock.adjust(MINUTE_MS);
+        yield* settle;
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect(
+    "a turn end after the restart replaces the re-armed timer: one handoff",
+    () =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        const { sent, emit } = yield* restarted(state);
+        yield* emit(runUpdated(run()), "readThread", 3);
+        yield* TestClock.adjust(6 * MINUTE_MS);
+        yield* settle;
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    {
+      name: "its prompt cache expired",
+      change: (state: { data: OrchestrationV2ThreadProjection }) => {
+        state.data = projection({ usedTokens: 100_000, cacheExpiresInMs: -MINUTE_MS });
+      },
+    },
+    {
+      name: "its last run failed",
+      change: (state: { data: OrchestrationV2ThreadProjection }) => {
+        state.data = { ...state.data, runs: [run({ status: "failed" })] };
+      },
+    },
+    {
+      name: "its last run is a handoff",
+      change: (state: { data: OrchestrationV2ThreadProjection }) => {
+        state.data = { ...state.data, runs: [run({ userMessageId: handoffMessageId })] };
+      },
+    },
+    {
+      name: "handoff is off",
+      change: (state: { settings: Partial<HandoffSettings> }) => {
+        state.settings = {};
+      },
+    },
+  ])(
+    "sends nothing when $name",
+    ({ change }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on as Partial<HandoffSettings>,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        change(state);
+        const { sent } = yield* restarted(state);
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        yield* settle;
+        expect(sent).toEqual([]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    { name: "last touched over an hour before the start", settings: on, touchedAgoMs: 61 },
+    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1 },
+  ])(
+    "a thread $name is not read",
+    ({ settings, touchedAgoMs }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: settings as Partial<HandoffSettings>,
+          restart: { touchedAgoMs: touchedAgoMs * MINUTE_MS },
+        };
+        const { sent, reads } = yield* restarted(state);
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        expect(reads).toMatchObject({ count: 0, thread: 0 });
+        expect(sent).toEqual([]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
 });

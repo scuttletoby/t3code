@@ -22,6 +22,8 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
+import { ProjectService } from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -161,7 +163,9 @@ const toolsLayer = (
         Layer.mock(Waits)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
-        Layer.mock(Playtest)({}),
+        Layer.mock(Playtest)({ filePath: "unused" }),
+        Layer.mock(ProjectService)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
       ).pipe(Layer.provideMerge(settingsLayer)),
     ),
   );

@@ -22,6 +22,9 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
   run has finished since, that newer run decides instead. A late update of an older run (a child
   of an earlier run settling, say) does not lose the timer: the service takes over the latest
   completed run, as upstream's idle compaction does.
+- **Before the account runs out.** With an [account order](#on-the-account-order) set, at the end
+  of a turn on an account that is at its limit, a thread hands off at any size from 20,000 when an
+  account in the order has room for the new session.
 - Never after a failed or interrupted run, after a `/compact`, or after a handoff run.
 - Under 20,000 tokens never.
 
@@ -43,6 +46,39 @@ rolling back.
 
 The new session runs on `modelSelection`, else the thread's current model, as for every thread. The
 model policy (`server.modelPolicy`) checks agents' picks, not this one.
+
+## On the account order
+
+A handoff follows the account order that applies to the thread's project
+([`server.accountOrder`](README.md#serveraccountorder), or the project's own), with the same rules
+as a delegated task's: an account is at its limit when a window whose usage is current is at or
+over 100 minus its `usagePacing` reserve. There is no setting of its own: with no order (the
+default), a handoff runs as before.
+
+- When the account the new session would run on (`modelSelection`'s, else the thread's) is at its
+  limit, the new session starts on the first account in the order that has room and lists the
+  same model, with the same options. Only accounts of the same provider, never another instance of
+  the same login, never one the project turned off or the server no longer has.
+- When the thread's own account is at its limit and the new session would start on another one
+  with room, the end of a turn hands off now, below the size backstop too (the reason `account`).
+  The old session writes its handoff on its own account first, as for every handoff; that write
+  turn is short. The send reads the order again: when no account in it has room by then (its
+  usage went stale or spent during the write turn), or the thread's own account has room again,
+  nothing is sent unless the thread reached the size backstop meanwhile. The old session carries
+  on and a later turn end decides again; a fresh session on the spent account is not started.
+- An account whose usage is not current (stale, its reset passed, never read) is never moved to,
+  and a thread whose own usage is not current is not handed off for its account.
+- With no account in the order able to take it, a size or idle handoff starts where it would have,
+  and nothing hands off for the account.
+- The handoff message says in one line, `Account order: ...`, where the new session runs and
+  why, naming each account it passed over.
+- A run that already failed at the limit is not handed off (as every failed run); the thread waits
+  for a person or a later part of
+  [#877](https://github.com/scuttletoby/t3code/issues/877).
+
+Nothing is stored for it: each read of the thread (the turn end, the settle, the send) reads the
+paces again, so a restart or a second trigger decides from the usage of its own moment, and the
+handoff's per-run ids still send it at most once.
 
 ## Hand off now
 
@@ -267,10 +303,11 @@ The new session's first message has these parts:
        with T3's own reason, which tells it from a person's Stop) and waits up to a minute more
        for it to end; or its reply has no marker on the first line, is over 32 KB in UTF-8, is
        empty, or is only the marker.
-     - **Bounded.** At the size backstop, when the last write turn or handoff of the thread is a
-       write turn T3 had to stop, the next handoff skips the write turn and sends parts 1, 3 and
-       4 at once, so a slow provider cannot keep a thread growing behind write turn after write
-       turn. At the idle trigger a write turn runs again.
+     - **Bounded.** At the size backstop and for the account (the reason `account`), when the
+       last write turn or handoff of the thread is a write turn T3 had to stop, the next handoff
+       skips the write turn and sends parts 1, 3 and 4 at once, so a slow provider cannot keep a
+       thread growing behind write turn after write turn, nor spend more of a spent account. At
+       the idle trigger and at a person's press a write turn runs again.
      - **Not lost.** The write turn's handoff is sent by whichever loop finds it as the thread's
        latest run: a late update of the source run (a child settling, say), or a restart while
        it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the
@@ -353,7 +390,11 @@ written out in full. The message says when no effort is set.
 ## Limits
 
 - Timers, waits and the settle live in memory. After a server restart, the next turn end, or a late update of
-  an older run, decides again, with a fresh settle. A crash between the send and the cancel leaves a queued handoff
+  an older run, decides again, with a fresh settle. At start the service sets the idle timer again for each
+  active thread with handoff on whose last turn completed less than an hour before (no prompt cache lasts
+  longer): as the idle timer, not as a turn end, so it sleeps to the window, hands off at a quiet thread
+  while the cache is warm, and skips a cold one. A size backstop's handoff, or a wait on a busy thread, that
+  a restart cut short waits for the next turn end. A thread with a loop by then (a turn end, a press) keeps it. A crash between the send and the cancel leaves a queued handoff
   queued; it runs after the newer run.
 - A press of Hand off now lives in memory too: a restart before its settle ends forgets it, and
   the person presses again.
@@ -371,6 +412,7 @@ written out in full. The message says when no effort is set.
 
 - Fork code: `apps/server/src/fork/handoff/` (`HandoffService.ts`, `handoffDispatch.ts`,
   `handoffFacts.ts`, `handoffMessage.ts`, `handoffCommand.ts`, `handoffAgent.ts`, `handoffDecision.ts`,
+  `handoffAccount.ts` (the account order, read with `usage/accountOrder.ts`),
   `handoffQuiet.ts`,
   `handoffShell.ts`, `handoffRelayView.ts`, `handoffRoutes.ts`). Settings and the routes' shapes:
   `packages/contracts/src/handoff.ts`. The app's parts: `apps/web/src/components/fork/handoff/`

@@ -675,6 +675,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
       /** Omitted when it only restates the id. */
       label: Schema.optional(Schema.String),
       options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),
+      /** Set only on the user's favorite models. */
+      favorite: Schema.optional(Schema.Literal(true)),
     }),
   ),
   /** Models left out of `models`: unlisted visible models, or matches past the cap with `search`. */
@@ -1015,6 +1017,8 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "usage_pacing_hold",
       // Fork: the agent slot gate refused a new delegated agent; the message names the rule.
       "slots_full",
+      // Fork: a worktree child for a linked machine whose parent commit is not on its remote.
+      "parent_not_pushed",
     ]),
     message: Schema.String,
   },

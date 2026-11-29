@@ -1162,6 +1162,7 @@ describe("__fork-report settings", () => {
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
     waitChecks: "named commands; only waitFor (counted) runs them",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
+    antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",
     mcpProfile: "MCP profiles: nothing applies a profile yet",
     mcpSubagentProfile: "MCP profiles: nothing applies a profile yet",
@@ -1174,6 +1175,7 @@ describe("__fork-report settings", () => {
       "pointers only: the calm sidebar shows them, and the assistant pointer only narrows (that thread gets at most the profile assistant)",
     assistant: "only offers Make assistant; the assistant is the threadRoles.assistant thread",
     lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
+    hostTools: "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {

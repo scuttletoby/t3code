@@ -182,6 +182,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "antigravityUsageLimits",
+    default: true,
+    off: false,
+    reason:
+      "On by default: a Google account Antigravity instance shows its limits from the CLI's own `/usage` report, which spends no model turn and calls no Google API. Read-only, and only as often and when the headless usage refresh may run. false turns it off.",
+    decidedIn: "#1149",
+  },
+  {
+    scope: "server",
     key: "mcpProfiles",
     default: {},
     off: true,
@@ -255,6 +264,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "No lane can be switched on; the project's orchestrator works alone, as today.",
     decidedIn: "#1156",
+  },
+  {
+    scope: "server",
+    key: "hostTools",
+    default: { computers: {}, projects: [] },
+    off: true,
+    reason: "No project may use host tools, so no agent reaches a linked computer through them.",
+    decidedIn: "#885",
   },
   {
     scope: "projectOverride",
