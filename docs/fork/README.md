@@ -1748,6 +1748,24 @@ thread already named the assistant stays as it is. Only the person can change it
 managed policy that owns `mcpThreadProfiles` can drop the pick). More in
 [assistant.md](assistant.md).
 
+On the phone ([#879](https://github.com/scuttletoby/t3code/issues/879) item 18,
+`apps/mobile/src/fork/assistantLook`), the thread holding `threadRoles.assistant` now is drawn as
+texting, as the web's `client.assistantChatView` does (item 17): the assistant's replies and the text
+it sent with `send_to_user` are bubbles on the left with a small face (a circle with two eyes, no
+animation); your own messages keep upstream's bubbles on the right. A `send_to_user` bubble stays as
+plain as upstream's row for it: no cite, copy or time line. Its switch is **Settings → Appearance →
+Assistant chat view**, the web setting's name, and on by default as there. The phone has no client
+settings file, so the switch is kept per device in the fork's own key-value store (expo-sqlite's
+`kv-store`, its own database file), not in upstream's mobile preferences. Only the stored text
+`false` is off: a phone that never set it, a value that could not be read or any other value reads
+as on. Every other thread, and this thread with the switch off, is upstream's feed. A role pointer to
+a missing, archived or child thread counts as no role (client-runtime's rule), and when the role
+moves, the look moves with it. A change (the switch flipped, or the role moved onto or off the open
+thread) shows when the thread is opened again: rows already drawn keep the look they had, and while
+you scroll an open thread new rows can show the new look beside old ones. Two upstream files hold the seam lines (pinned in
+`.github/fork-seams.json`): eight in `ThreadFeed.tsx` and `<ForkAssistantLookSection />` on the
+Appearance page.
+
 ### `server.stopFinishedChildren`
 
 Stops a finished delegated child's provider process (a Claude process holds about 150-300 MB) once
