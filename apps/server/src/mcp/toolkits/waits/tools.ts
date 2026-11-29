@@ -31,6 +31,7 @@ import {
   LensReportToolInput,
   LensReportToolResult,
 } from "../../../fork/reviewRules/lensReportTool.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
@@ -190,6 +191,8 @@ const ThreadRolesTool = Tool.make("t3_thread_roles", {
     ThreadManagementService.ThreadManagementService,
     ProjectService.ProjectService,
     ServerSettings.ServerSettingsService,
+    // The catalog says which models have an effort control (fork/orchestratorEffort.ts).
+    ProviderRegistry.ProviderRegistry,
   ],
 })
   .annotate(Tool.Title, "List role threads")
