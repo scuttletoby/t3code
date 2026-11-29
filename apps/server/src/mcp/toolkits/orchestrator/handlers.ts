@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 
 import * as AgentSlotRoutes from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots
 import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
+import * as PlacementEnforce from "../../../fork/placementEnforce.ts"; // Fork: placement P8
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
@@ -27,6 +28,8 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const placed = yield* PlacementEnforce.delegate(scope, input, service.delegateTask); // Fork: placement P8
+      if (placed !== undefined) return placed; // Fork: placement P8 chose the machine
       return yield* service.delegateTask(scope, input);
     }),
   ),
