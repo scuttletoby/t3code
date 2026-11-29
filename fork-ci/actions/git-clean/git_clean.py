@@ -54,10 +54,17 @@ ALLOWED = tuple((re.compile(k), v if v == CREDENTIALS else re.compile(v)) for k,
     (r'core\.(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks|sparsecheckout|sparsecheckoutcone)',
      BOOL),
     (r'core\.bare', r'(?i:false|no|off|0)'),
+    # checkout runs `git sparse-checkout disable` when its sparse-checkout input is empty (and `set` when it is not),
+    # then unsets extensions.worktreeConfig; git (2.43) writes core.sparseCheckout, core.sparseCheckoutCone and
+    # index.sparse to config.worktree for it, even in a new repository. A boolean only: it runs nothing.
+    (r'index\.sparse', BOOL),
     (r'extensions\.objectformat', r'sha1|sha256'),
     (r'extensions\.worktreeconfig', BOOL),
     (r'extensions\.partialclone', r'origin'),
     (r'gc\.auto', r'0'),
+    # Fork CI's tests make each repository from .github/scripts/fork-ci-git-template, whose config turns git's auto
+    # maintenance off. Off only: a switch that runs nothing.
+    (r'maintenance\.auto|receive\.autogc', r'(?i:false|no|off|0)'),
     (r'remote\.origin\.url', URL),
     (r'remote\.origin\.fetch', r'\+?refs/[^\s:]+:refs/[^\s:]+'),
     (r'remote\.origin\.promisor', BOOL),

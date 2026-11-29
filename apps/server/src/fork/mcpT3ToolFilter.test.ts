@@ -62,6 +62,7 @@ import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
 import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
+import * as LensArm from "./reviewRules/lensArmTool.ts";
 import { LaneStore } from "./lanes/LaneStore.ts";
 import * as LaneToolsVisibility from "./lanes/laneToolsVisibility.ts";
 import * as LensReport from "./reviewRules/lensReport.ts";
@@ -552,6 +553,8 @@ const ASSISTANT_TOOLS = [
   "t3_submit_output",
   "t3_project_list",
   "t3_project_read",
+  // read (fork, issue 879): the role pointers, so it finds each project's orchestrator
+  "t3_thread_roles",
   // start
   "delegate_task",
   "create_threads",
@@ -667,10 +670,11 @@ describe("the assistant's tools: read, start and message only (#980)", () => {
   );
 });
 
-describe("lens_start and lens_report: off means off (review rules, fork issue #888)", () => {
+describe("lens_start, lens_report and lens_arm: off means off (review rules, fork issue #888)", () => {
   const LENSES = [
     { name: "lens_start", off: LensStartVisibility.LENS_START_OFF, input: { pr: 7 } },
     { name: "lens_report", off: LensReport.LENS_REPORT_OFF, input: { pr: 7, body: "x" } },
+    { name: "lens_arm", off: LensArm.LENS_ARM_OFF, input: { pr: 7 } },
   ] as const;
   const found = (reply: RpcReply) =>
     (

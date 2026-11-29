@@ -18,6 +18,9 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
 import { Playtest } from "../playtest/PlaytestLayer.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { LaneStore } from "../fork/lanes/LaneStore.ts";
 import { LANE_TOOLS } from "../fork/lanes/laneToolsVisibility.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -33,6 +36,9 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(RemoteDelegation)({}),
   Layer.mock(PeerForwarding)({}),
   Layer.mock(Playtest)({ filePath: "unused" }),
+  Layer.mock(ProjectService)({}),
+  Layer.mock(ProviderRegistry)({}),
+  Layer.mock(ServerSettingsService)({}),
 ).pipe(Layer.provideMerge(NodeServices.layer));
 
 const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");

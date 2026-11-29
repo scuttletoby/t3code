@@ -3,11 +3,17 @@
  * override, which is never a person's. Any report of this head whose `nit-only:` line is not a bare `yes` refuses,
  * cited or not; a cited quick check must be the newest, of this head, with no blocker or major.
  */
-import type { EffectiveReviewRules } from "@t3tools/contracts";
+import {
+  type EffectiveReviewRules,
+  REVIEW_SECOND_LENS,
+  reviewSecondRunner,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-import { fold, readFindings } from "./findings.ts";
+import { fold, readFindings, type FindingKind } from "./findings.ts";
 import {
+  EDITED,
+  HIDDEN,
   NO_HEADER,
   fenceStep,
   lensEntries,
@@ -41,6 +47,7 @@ import {
   UNREAD,
   judgeRounds,
   requiredLenses,
+  unjudgedProblems,
   type EntryHow,
   type Rounds,
 } from "./rounds.ts";
@@ -137,7 +144,67 @@ export type LensArmPlan =
       readonly pr: number;
       readonly code: LensArmCode;
       readonly reason: string;
+      /** How the head was judged, on an `unread` or `findings` refusal of a call with no `why` (the round step reads it). */
+      readonly judged?: LensArmJudged;
     };
+
+/** What lens_arm judged of a head it did not arm, with no `why` given: what the round step reads. */
+export interface LensArmJudged {
+  readonly round: number;
+  /** The config's `rounds.max`. */
+  readonly cap: number;
+  /** The round is past the cap and no person decided. */
+  readonly overCap: boolean;
+  /** Each lens that does not read this head yet: required, any other that posted, and this machine's second reviewer. */
+  readonly unread: ReadonlyArray<string>;
+  /** [lens key, kind, line] of every open blocker or major, the second reviewer's included. */
+  readonly findings: ReadonlyArray<readonly [string, FindingKind, string]>;
+  /** Why a report cannot be judged (it reads nothing, has no findings section) or the reads split one change. */
+  readonly unjudged: ReadonlyArray<string>;
+  /**
+   * Why a lens in `unread` posted a report of this head (or of no commit) that the gate does not count: edited,
+   * hidden, its flags unread, or no full sha. Waiting does not settle it: that lens must post again.
+   */
+  readonly uncounted: ReadonlyArray<string>;
+}
+
+/**
+ * Why a lens's newest entry is a report of `head` the gate does not count, or null: it is counted, or it names
+ * another commit (a lens that has not read this head yet). An entry that names no commit at all is taken as this head's.
+ */
+function uncountedWhy(
+  name: string,
+  entry: {
+    readonly at: PostAt;
+    readonly sha: string | null;
+    readonly why: string | null;
+    readonly body: string;
+  },
+  posts: ReadonlyArray<LensStartPost>,
+  head: string,
+  sameChange: (read: string) => boolean,
+): string | null {
+  if (entry.why === null && entry.sha !== null && SHA.test(entry.sha)) return null;
+  const read = lensHeader(entry.body)?.[1] ?? null;
+  const here =
+    read === null ||
+    (SHA.test(read)
+      ? read === head || sameChange(read)
+      : read.length >= 7 && head.startsWith(read));
+  if (!here) return null;
+  const how =
+    entry.why === EDITED
+      ? "is edited"
+      : entry.why === HIDDEN
+        ? "is hidden"
+        : entry.why !== null
+          ? "has edit and hidden flags that were not read"
+          : "names no full sha";
+  return (
+    `lens ${name}'s newest comment ${posts[entry.at[1]]!.where} of this head ${how}, so the gate does not count ` +
+    "it: that lens posts a new report"
+  );
+}
 
 /**
  * head_check.review_rounds on the posts: each lens's newest entry judged as the gate judges it (a person's override
@@ -319,6 +386,7 @@ function judge(
   readonly rounds: Rounds;
   readonly unread: ReadonlyArray<string>;
   readonly split: string | null;
+  readonly uncounted: ReadonlyArray<string>;
   readonly passes: boolean;
 } {
   const sameChange = pull.sameChange ?? (() => false);
@@ -335,14 +403,20 @@ function judge(
     const sha = reads.get(key)?.sha;
     return sha !== head && !(sha && sameChange(sha));
   };
-  const unread = passes
+  const missed: ReadonlyArray<readonly [string, string]> = passes
     ? []
     : [
-        ...[...required].filter(([key]) => off(key)).map(([, name]) => name),
+        ...[...required].filter(([key]) => off(key)),
         ...[...reads]
           .filter(([key]) => !required.has(key) && off(key))
-          .map(([key, read]) => read.name ?? key),
+          .map(([key, read]) => [key, read.name ?? key] as const),
       ];
+  const unread = missed.map(([, name]) => name);
+  const { entries } = lensEntries(posts, overridePrefix, isOverride);
+  const uncounted = missed.flatMap(([key, name]) => {
+    const entry = entries.get(key);
+    return (entry && uncountedWhy(name, entry, posts, head, sameChange)) ?? [];
+  });
   // Each lens reads this head's change, but not one commit: the gate needs one.
   const split =
     passes || unread.length > 0
@@ -352,16 +426,70 @@ function judge(
           .map(([key, read]) => `${read.name ?? key} reads ${read.sha?.slice(0, 12)}`)
           .join(", ") +
         "), and the gate needs every lens comment to name one head";
-  return { rounds, unread, split, passes: passes && rounds.problems.length === 0 };
+  return { rounds, unread, split, uncounted, passes: passes && rounds.problems.length === 0 };
+}
+
+/** A judged head as the round step reads it. */
+function judgedOf(block: ReviewBlock, now: ReturnType<typeof judge>): LensArmJudged {
+  return {
+    round: now.rounds.round,
+    cap: block.rounds.max,
+    overCap: now.rounds.overCap,
+    unread: now.unread,
+    findings: now.rounds.findings,
+    unjudged: [...unjudgedProblems(now.rounds), ...(now.split === null ? [] : [now.split])],
+    uncounted: now.uncounted,
+  };
+}
+
+/**
+ * Why the second reviewer's newest comment does not let `head` through, or null when it does: it must be a report the
+ * gate reads (not edited, not hidden), of this head or its change, with a findings section and no blocker or major.
+ */
+function secondReviewProblem(
+  entry: { readonly at: PostAt; readonly sha: string | null; readonly body: string } | undefined,
+  pull: LensArmPullRequest,
+  head: string,
+  weight: ReviewPlan["weight"],
+): readonly [LensArmCode, string] | null {
+  const lens =
+    `lens ${REVIEW_SECOND_LENS} (this machine's second reviewer for a ${weight} change, review rules: ` +
+    `secondReviewers.${weight})`;
+  const fix = "call lens_start and wait for its report; no override stands in for it";
+  if (entry === undefined)
+    return ["unread", `${lens} has posted no report of this head ${head}: ${fix}`];
+  const where = pull.posts[entry.at[1]]!.where;
+  if (entry.sha === null || !SHA.test(entry.sha)) {
+    return [
+      "unread",
+      `${lens}'s newest comment ${where} reads no head (edited, hidden or no full sha): ${fix}`,
+    ];
+  }
+  if (entry.sha !== head && !(pull.sameChange ?? (() => false))(entry.sha)) {
+    return ["unread", `${lens} reads ${entry.sha}, not this head ${head}: ${fix}`];
+  }
+  const [found, section] = readFindings(entry.body);
+  if (found.length > 0) {
+    const [kind, line] = found[0]!;
+    return ["findings", `${lens} reports a ${kind} at this head (${line}) ${where}`];
+  }
+  if (!section) {
+    return [
+      "findings",
+      `${lens}'s report ${where} has no findings section: it writes \`blocker: none\` and \`major: none\``,
+    ];
+  }
+  return null;
 }
 
 export function planLensArm(input: LensArmInput): LensArmPlan {
   const pr = input.pr.number;
-  const refuse = (code: LensArmCode, reason: string): LensArmPlan => ({
+  const refuse = (code: LensArmCode, reason: string, judged?: LensArmJudged): LensArmPlan => ({
     kind: "refused",
     pr,
     code,
     reason,
+    ...(judged === undefined ? {} : { judged }),
   });
   if (input.rules.preset === "off") {
     return refuse(
@@ -578,6 +706,65 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
           "or a person writes an override",
       );
     }
+    // This machine's second reviewer for the change's weight (`secondReviewers`): the gate does not require it, T3
+    // does. Running, crashed, refused (no runner) or not yet asked, it holds the head: only its own clean report of this
+    // head lets it through, never T3's override, posted or planned. A person's override of this head newer than its
+    // newest comment (or with none) decides without it, as a person's override decides for the gate.
+    const second = reviewSecondRunner(input.rules, plan.weight);
+    if (second !== null) {
+      const entry = entries.get(lensKey(REVIEW_SECOND_LENS));
+      const decided = pull.posts.some(
+        (post, i) => people(post) && (entry === undefined || olderThan(entry.at, [post.when, i])),
+      );
+      const problem = decided ? null : secondReviewProblem(entry, pull, head, plan.weight);
+      if (problem !== null) {
+        if (why !== undefined) return refuse(problem[0], problem[1]);
+        // The round step needs the whole head: the gate's lenses are judged too, the second reviewer added to them.
+        let judged: LensArmJudged | undefined;
+        try {
+          const all = judgedOf(
+            block,
+            judge(block, plan, named, pull.posts, pull, head, input.overridePrefix),
+          );
+          // The gate judges every lens comment, so a posted second reviewer may be counted there already.
+          const key = lensKey(REVIEW_SECOND_LENS);
+          const found = problem[0] === "findings" ? readFindings(entry!.body)[0] : [];
+          const uncounted =
+            entry &&
+            uncountedWhy(
+              REVIEW_SECOND_LENS,
+              entry,
+              pull.posts,
+              head,
+              pull.sameChange ?? (() => false),
+            );
+          const counted =
+            uncounted === null || uncounted === undefined || all.uncounted.includes(uncounted)
+              ? all
+              : { ...all, uncounted: [...all.uncounted, uncounted] };
+          judged =
+            problem[0] === "unread"
+              ? counted.unread.some((name) => lensKey(name) === key)
+                ? counted
+                : { ...counted, unread: [...counted.unread, REVIEW_SECOND_LENS] }
+              : found.length === 0
+                ? { ...all, unjudged: [...all.unjudged, problem[1]] }
+                : all.findings.some(([lens]) => lens === key)
+                  ? all
+                  : {
+                      ...all,
+                      findings: [
+                        ...all.findings,
+                        ...found.map(([kind, line]) => [key, kind, line] as const),
+                      ],
+                    };
+        } catch (error) {
+          // The gate's own reading fails: the main judge below says so; this refusal carries no judged head.
+          if (!isPyTextError(error) && !isPlanError(error)) throw error;
+        }
+        return refuse(problem[0], problem[1], judged);
+      }
+    }
     const now = judge(block, plan, named, pull.posts, pull, head, input.overridePrefix);
     const arm = (override: string | null, rounds: Rounds, notes: string[]): LensArmPlan => ({
       kind: "arm",
@@ -596,12 +783,16 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
       );
     }
     if (why === undefined) {
-      if (now.rounds.problems.length > 0) return refuse("findings", now.rounds.problems.join("; "));
-      if (now.split !== null) return refuse("unread", `${now.split}: call lens_start`);
+      const judged = judgedOf(block, now);
+      if (now.rounds.problems.length > 0) {
+        return refuse("findings", now.rounds.problems.join("; "), judged);
+      }
+      if (now.split !== null) return refuse("unread", `${now.split}: call lens_start`, judged);
       return refuse(
         "unread",
         `lens ${now.unread.join(", ")} does not read this head ${head}: call lens_start, or give \`why\` ` +
           "for an override when the fix is nit-only",
+        judged,
       );
     }
     const override = `${input.overridePrefix} ${head}: ${why}`;

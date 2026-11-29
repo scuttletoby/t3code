@@ -31,6 +31,12 @@ import {
   LensReportToolInput,
   LensReportToolResult,
 } from "../../../fork/reviewRules/lensReportTool.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
+import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
+import { RolePassToolInput, RolePassToolResult } from "../../../fork/threadRolePassTool.ts";
 import {
   LaneBoardResult,
   LaneClaimInput,
@@ -44,7 +50,6 @@ import {
   LaneToolsFailure,
 } from "../../../fork/lanes/laneTools.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
-import { ServerSettingsService } from "../../../serverSettings.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -57,7 +62,7 @@ const WaitsToolFailure = Schema.Union([WaitToolFailure, OrchestratorMcpFailure])
 
 const WaitForTool = Tool.make("wait_for", {
   description:
-    "Wait without polling for: a pull request's checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit that never started counts as ended.",
+    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once (a separate wait from one without it).',
   parameters: WaitForInput,
   success: WaitForResult,
   failure: WaitsToolFailure,
@@ -186,12 +191,81 @@ const LensReportTool = Tool.make("lens_report", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (assistant, issue 879): the role pointers, so the assistant finds each orchestrator. In the
+// threads group and the narrow read group (fork/mcpProfile.ts), so the assistant keeps it.
+const ThreadRolesTool = Tool.make("t3_thread_roles", {
+  description:
+    "List the threads that hold a role on this server: the assistant and each project's orchestrator. A row with a problem holds no role now.",
+  // No `parameters`: Tool.EmptyParams serializes to `type: "object"`; an empty Schema.Struct({})
+  // does not, and clients then reject the whole server (worktree/tools.ts).
+  success: ThreadRolesToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ProjectService.ProjectService,
+    ServerSettings.ServerSettingsService,
+    // The catalog says which models have an effort control (fork/orchestratorEffort.ts).
+    ProviderRegistry.ProviderRegistry,
+  ],
+})
+  .annotate(Tool.Title, "List role threads")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+// Fork (calm sidebar CAL6, an owner decision): a project's orchestrator passes its role on without
+// a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
+const RolePassTool = Tool.make("role_pass", {
+  description:
+    "Pass this thread's role as its project's orchestrator to another top-level thread of the project, such as the one replacing it. Only the thread holding the role can; this thread then holds none.",
+  parameters: RolePassToolInput,
+  success: RolePassToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ServerSettings.ServerSettingsService,
+  ],
+})
+  .annotate(Tool.Title, "Pass the orchestrator role")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // A repeat after a pass changes nothing.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+// Fork (review rules T5, issue 888): arm a PR head only if the gate would pass it; T3 posts its override once and
+// pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
+const LensArmTool = Tool.make("lens_arm", {
+  description:
+    "Turn on auto-merge for a PR only if the review gate passes its head. `why`: first post T3's override for a nit-only fix no lens read.",
+  parameters: LensArmToolInput,
+  success: LensArmToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Arm a reviewed PR")
+  .annotate(Tool.Readonly, false)
+  // It can merge a pull request.
+  .annotate(Tool.Destructive, true)
+  // A repeat finds T3's override, posts none again, and arms the same head.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (lanes, issue 1156): the lane tools, in their own group `lanes`; hidden while lanes are off.
 const laneDependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
   LaneStore,
-  ServerSettingsService,
+  ServerSettings.ServerSettingsService,
 ];
 
 // Each lane tool repeats safely: the same start, stop, claim or release twice changes nothing.
@@ -279,6 +353,9 @@ export const WaitsToolkit = Toolkit.make(
   PlaytestTool,
   LensStartTool,
   LensReportTool,
+  ThreadRolesTool,
+  LensArmTool,
+  RolePassTool,
   LaneStartTool,
   LaneStopTool,
   LaneBoardTool,

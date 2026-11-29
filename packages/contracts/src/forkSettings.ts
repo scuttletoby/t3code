@@ -11,6 +11,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedString } from "./baseSchemas.ts";
 import { HandoffSettingsFromSettingsFile, HandoffSettingsPatch } from "./handoff.ts";
+import { HostToolsSettingsFromSettingsFile, HostToolsSettingsPatch } from "./forkHostTools.ts";
 import {
   MCP_CARRIED_PROFILES_APPLY,
   MCP_PROFILE_ALL,
@@ -71,6 +72,9 @@ export * from "./assistant.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
+export * from "./forkHostTools.ts";
+export * from "./forkIssuesConfig.ts";
+export * from "./forkMcpProfileFacts.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkWorkPanel.ts";
@@ -82,6 +86,7 @@ export * from "./placement.ts";
 export * from "./playtest.ts";
 export * from "./reviewRules.ts";
 export * from "./stopFinishedChildren.ts";
+export * from "./forkAssistantSender.ts";
 export * from "./forkLanes.ts";
 export * from "./threadRoles.ts";
 export * from "./usagePacing.ts";
@@ -162,6 +167,11 @@ export const ForkServerSettingsFields = {
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
+  /**
+   * Host tools (issue 885): which linked computers are off and which projects may use them; no
+   * project. A bad value reads as every computer off and no project, kept as written.
+   */
+  hostTools: HostToolsSettingsFromSettingsFile,
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -216,6 +226,8 @@ export const ForkServerSettingsPatchFields = {
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
+  /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
+  hostTools: Schema.optionalKey(HostToolsSettingsPatch),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -274,6 +286,9 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   stopFinishedChildren: "merge-fields",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
+  // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
+  // sees the value that is saved; two saves at once, the last one wins.
+  hostTools: "replace",
 };
 
 /**
@@ -313,7 +328,8 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "reviewRules",
   // A project's needs replace the server's whole.
   "placementNeeds",
-  // A project's order replaces the server's whole; an empty one moves nothing by order there.
+  // A project's order replaces the server's whole, not per provider (a Claude-only one leaves its
+  // Codex tasks with no order); an empty one moves nothing by order there.
   "accountOrder",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 
