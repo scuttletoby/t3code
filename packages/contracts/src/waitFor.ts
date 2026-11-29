@@ -257,6 +257,11 @@ export type WaitKind = typeof WaitKind.Type;
 export const WaitPrUntil = Schema.Literals(["checks", "merged"]);
 export const WaitFileUntil = Schema.Literals(["exists", "gone"]);
 export const WaitUnitScope = Schema.Literals(["system", "user"]);
+/**
+ * A `unit` wait on a unit systemd does not know when the wait is asked: `refuse` (the default) the
+ * call, or `ended`: it counts as ended at once (it is known to have run and been forgotten).
+ */
+export const WaitUnitMissing = Schema.Literals(["refuse", "ended"]);
 
 const PrNumber = PositiveInt;
 const PrRepository = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
@@ -291,7 +296,12 @@ export const WaitPrSpec = Schema.Struct({
   head: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/u))),
 });
 export const WaitFileSpec = Schema.Struct({ path: FilePath, until: WaitFileUntil });
-export const WaitUnitSpec = Schema.Struct({ name: UnitName, scope: WaitUnitScope });
+export const WaitUnitSpec = Schema.Struct({
+  name: UnitName,
+  scope: WaitUnitScope,
+  /** Stored only when asked: the default `refuse` is left out, so older waits keep their key. */
+  missing: Schema.optionalKey(Schema.Literal("ended")),
+});
 export const WaitCheckSpec = Schema.Struct({
   name: WaitCheckName,
   args: Schema.Array(CheckArg),
@@ -440,7 +450,11 @@ export const WaitForInput = Schema.Struct({
     Schema.Struct({ path: FilePath, until: Schema.optionalKey(WaitFileUntil) }),
   ),
   unit: Schema.optionalKey(
-    Schema.Struct({ name: UnitName, scope: Schema.optionalKey(WaitUnitScope) }),
+    Schema.Struct({
+      name: UnitName,
+      scope: Schema.optionalKey(WaitUnitScope),
+      missing: Schema.optionalKey(WaitUnitMissing),
+    }),
   ),
   check: Schema.optionalKey(
     Schema.Struct({

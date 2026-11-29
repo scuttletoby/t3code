@@ -581,11 +581,16 @@ function parseShow(stdout: string): ReadonlyMap<string, string> {
 const UNIT_NOT_AVAILABLE =
   "Unit waits need systemd on Linux, and it is not available on this server. Use a check command.";
 
+const unitUnknownText = (name: string) =>
+  `systemd does not know the unit ${messageText(name, 200)}: it has not started yet, or it ended ` +
+  'and was forgotten. Ask again once it runs, or with unit.missing "ended" if it is known to ' +
+  "have run (it then counts as ended at once).";
+
 /**
- * Met (`ended`) when `systemctl [--user] show` says the unit is `inactive` or `failed`. A unit
- * systemd does not know counts as ended: it forgets a transient unit once it has ended. Off Linux,
- * without `systemctl`, or on a system not booted with systemd, every answer is the permanent
- * error "not available", never met. `command` is for tests.
+ * Met (`ended`) when `systemctl [--user] show` says the unit is `inactive` or `failed`, or (stored
+ * waits) systemd forgot it. At registration an unknown unit is refused unless `missing: "ended"`:
+ * one that never started would meet every wait at once. Without systemd every answer is the
+ * permanent error "not available". `command` is for tests.
  */
 export const makeUnitJudge = Effect.fn("WaitJudges.makeUnitJudge")(function* (options?: {
   readonly command?: string;
@@ -593,7 +598,7 @@ export const makeUnitJudge = Effect.fn("WaitJudges.makeUnitJudge")(function* (op
   const runner = yield* ProcessRunner.ProcessRunner;
   const platform = yield* HostProcess.Platform;
   const command = options?.command ?? "systemctl";
-  const judge: WaitJudge<"unit"> = ({ spec }) => {
+  const judge: WaitJudge<"unit"> = ({ spec }, context) => {
     if (platform !== "linux") return Effect.succeed(permanent(UNIT_NOT_AVAILABLE));
     const args = [
       ...(spec.scope === "user" ? ["--user"] : []),
@@ -627,6 +632,14 @@ export const makeUnitJudge = Effect.fn("WaitJudges.makeUnitJudge")(function* (op
             );
           }
           const unknown = values.get("LoadState") === "not-found";
+          if (unknown && context.waitId === null && spec.missing !== "ended") {
+            return {
+              type: "failed",
+              permanent: true,
+              code: "invalid",
+              message: unitUnknownText(spec.name),
+            };
+          }
           if (active === "inactive" || active === "failed") {
             return {
               type: "met",
