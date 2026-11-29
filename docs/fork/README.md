@@ -1663,6 +1663,21 @@ sub-agent, or in another project; a missing or deleted thread by its id), with R
 The sidebar, this list and the assistant's `t3_thread_roles` read one rule
 (`packages/contracts/src/threadRoles.ts`).
 
+**Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
+here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's
+assistant (the agent in T3 thread ...) sent this message, not the user" in place of upstream's
+"agent in T3 thread" note ([#879](https://github.com/scuttletoby/t3code/issues/879)). It follows the
+same rule: an archived, deleted, missing or nested `assistant` thread gives upstream's note, and an
+unarchive gives the assistant's back. The server follows the setting and that thread's archive,
+unarchive and delete as they happen. If it cannot read the thread, it gives upstream's note; if it
+loses the thread events, it gives upstream's note until it restarts. A message from a linked machine
+never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
+stored with the message. So in a later handoff transcript, an old message is labelled by who holds
+the role then: after `assistant` moves, the old assistant's earlier messages read as upstream's
+note, and the new assistant's earlier messages read as the assistant's. Both notes say "not the
+user", so no message gains the user's trust. Storing the note with each message would need a new
+field in upstream's message record, so the fork leaves it.
+
 Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
 thread (not a sub-agent, a side chat or a task delegated from a linked machine) and, for an
