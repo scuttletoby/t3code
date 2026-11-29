@@ -5,7 +5,7 @@ with each "why" filled in plans to nothing, a refused read stops the run with no
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
-import copy, json, os, subprocess, sys, tempfile, unittest
+import contextlib, copy, io, json, os, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True   # the CI runner has no -B; keep the kit folder free of __pycache__
 
@@ -17,14 +17,15 @@ EXAMPLE = os.path.join(KIT, 'github.example.json')
 R = 'owner/repo'
 
 
-def gh_ruleset(rid, name, target, include, rules, enforcement='active', exclude=(), bypass=None):
-    """A ruleset as GitHub returns it: with the fields GitHub adds and every rule parameter filled in."""
+def gh_ruleset(rid, name, target, include, rules, enforcement='active', exclude=(), bypass=()):
+    """A ruleset as GitHub returns it to an admin: with the fields GitHub adds, every rule parameter filled in and
+    `bypass_actors` (empty when nobody may bypass; `bypass=None` leaves it out, as GitHub does for a non-admin)."""
     out = {'id': rid, 'name': name, 'target': target, 'source_type': 'Repository', 'source': R,
            'enforcement': enforcement, 'node_id': f'RRS_{rid}', 'created_at': '2026-11-01T00:00:00Z',
            'current_user_can_bypass': 'never', '_links': {'self': {'href': f'https://api.github.com/x/{rid}'}},
            'conditions': {'ref_name': {'include': list(include), 'exclude': list(exclude)}}, 'rules': rules}
     if bypass is not None:
-        out['bypass_actors'] = bypass
+        out['bypass_actors'] = list(bypass)
     return out
 
 
@@ -91,6 +92,31 @@ def run(argv, gh=None):
     return code, out, err
 
 
+def template_file(d, raw):
+    path = os.path.join(d, 't.json')
+    with open(path, 'w') as f:
+        json.dump(raw, f)
+    return path
+
+
+def weakened_main(rulesets):
+    """Admins, organisation admins and an App may always bypass "main needs CI", and its CI check is not enforced
+    when a branch is created."""
+    main = next(r for r in rulesets if r['name'] == 'main needs CI')
+    main['bypass_actors'] = [{'actor_id': None, 'actor_type': 'OrganizationAdmin', 'bypass_mode': 'always'},
+                             {'actor_id': 5, 'actor_type': 'RepositoryRole', 'bypass_mode': 'always'},
+                             {'actor_id': 77, 'actor_type': 'Integration', 'bypass_mode': 'always'}]
+    next(r for r in main['rules'] if r['type'] == 'required_status_checks')['parameters'][
+        'do_not_enforce_on_create'] = True
+    return rulesets
+
+
+BYPASS_LINE = ('ruleset "main needs CI": bypass_actors [{"actor_id":null,"actor_type":"OrganizationAdmin",'
+               '"bypass_mode":"always"},{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"},'
+               '{"actor_id":77,"actor_type":"Integration","bypass_mode":"always"}] -> []')
+CREATE_LINE = 'ruleset "main needs CI": rule required_status_checks do_not_enforce_on_create true -> false'
+
+
 def example():
     with open(EXAMPLE, encoding='utf-8') as f:
         return json.load(f)
@@ -108,6 +134,9 @@ class Template(unittest.TestCase):
         code, out, _ = run(['github', 'check', '--template', EXAMPLE])
         self.assertEqual(code, 0)
         self.assertIn('3 rulesets, 3 Actions settings, 0 secrets', out[0])
+        raw = example()   # what weakens a rule is named, not left to a default
+        self.assertTrue(all(r['bypass_actors'] == [] for r in raw['rulesets']))
+        self.assertEqual(raw['rulesets'][0]['rules'][2]['parameters']['do_not_enforce_on_create'], False)
 
     def test_an_empty_template_is_allowed(self):
         self.assertEqual(adopt.parse_template({}), {'rulesets': [], 'actions': {}, 'secrets': []})
@@ -130,7 +159,7 @@ class Template(unittest.TestCase):
         self.refused(ruleset(source='x'), "unknown key 'source'")
         self.refused(ruleset(rules=None), "missing 'rules'")
         self.refused(ruleset(name=' '), '"name" must be a non-empty string')
-        self.refused(ruleset(target='push'), '"target" must be one of branch, tag')
+        self.refused(ruleset(target='file'), '"target" must be one of branch, tag')
         self.refused(ruleset(enforcement='on'), '"enforcement" must be one of')
         self.refused(ruleset(conditions={'ref_name': {'include': []}}), 'must name at least one')
         self.refused(ruleset(conditions={'ref_name': {'include': ['x'], 'exclude': 'y'}}), 'list of non-empty strings')
@@ -139,6 +168,12 @@ class Template(unittest.TestCase):
         self.refused(ruleset(rules=[{'type': 'deletion'}, {'type': 'deletion'}]), 'rule deletion is named twice')
         self.refused(ruleset(rules=[{'type': 'deletion', 'parameters': []}]), '"parameters" must be an object')
         self.refused(ruleset(rules=[{'type': 'deletion', 'params': {}}]), "unknown key 'params'")
+        self.refused(ruleset(rules=[{'type': 'non_fast_foward'}]),
+                     "rules[0]: unknown rule type 'non_fast_foward' (did you mean non_fast_forward?")
+        self.refused(ruleset(rules=[{'type': 'Deletion'}]), "unknown rule type 'Deletion'")
+        self.refused(ruleset(rules=[{'type': 'max_file_size'}]),
+                     'rule max_file_size is for push rulesets, which adopt does not handle yet')
+        self.refused(ruleset(target='push'), 'push rulesets are not handled yet')
         self.refused(ruleset(bypass_actors={}), '"bypass_actors" must be a list of objects')
         self.refused({'rulesets': [good, good]}, 'ruleset "main needs CI" is named twice')
         self.refused({'actions': {'enabled': 1}}, 'actions.enabled: must be one of true, false')
@@ -233,17 +268,43 @@ class Plan(unittest.TestCase):
                                    {'rulesets': [], 'actions': {}, 'secrets': ['RELEASE_TOKEN']})
         self.assertEqual((changes, left), ([], []))
 
-    def test_bypass_actors_count_only_when_the_template_names_them(self):
-        rulesets = matching_rulesets()
-        rulesets[1]['bypass_actors'] = [{'actor_id': 5, 'actor_type': 'RepositoryRole', 'bypass_mode': 'always'}]
-        state = {'rulesets': [adopt._repo_ruleset(r) for r in rulesets], 'actions': {}, 'secrets': []}
+    def test_a_repository_that_lets_admins_bypass_is_a_change(self):
+        gh = FakeGh(weakened_main(matching_rulesets()))
+        code, out, _ = run(['github', 'plan', '--repo', R, '--template', EXAMPLE], gh)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, [f'plan for {R} from {EXAMPLE}: 2 to change', f'1. {CREATE_LINE}', f'2. {BYPASS_LINE}'])
+
+    def test_a_template_that_leaves_them_out_means_nobody_bypasses_and_checks_hold_on_create(self):
         raw = example()
-        raw['actions'] = {}
-        self.assertEqual(adopt.plan(adopt.parse_template(raw), state), ([], []))
-        raw['rulesets'][0]['bypass_actors'] = []
-        changes, _ = adopt.plan(adopt.parse_template(raw), state)
-        self.assertEqual(changes, ['ruleset "main needs CI": bypass_actors '
-                                   '[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}] -> []'])
+        for r in raw['rulesets']:
+            del r['bypass_actors']
+        del raw['rulesets'][0]['rules'][2]['parameters']['do_not_enforce_on_create']
+        with tempfile.TemporaryDirectory() as d:
+            path = template_file(d, raw)
+            code, out, _ = run(['github', 'plan', '--repo', R, '--template', path],
+                               FakeGh(weakened_main(matching_rulesets())))
+            self.assertEqual(out[1:], [f'1. {CREATE_LINE}', f'2. {BYPASS_LINE}'])
+            self.assertEqual(code, 2)
+            code, out, _ = run(['github', 'plan', '--repo', R, '--template', path], FakeGh(matching_rulesets()))
+            self.assertEqual((code, out), (0, [f'plan for {R} from {path}: nothing to change']))
+
+    def test_named_bypass_actors_must_match(self):
+        rulesets = matching_rulesets()
+        rulesets[1]['bypass_actors'] = [{'actor_id': 5, 'actor_type': 'RepositoryRole', 'bypass_mode': 'pull_request'}]
+        raw = example()
+        raw['rulesets'][0]['bypass_actors'] = [{'actor_id': 5, 'actor_type': 'RepositoryRole',
+                                                'bypass_mode': 'pull_request'}]
+        with tempfile.TemporaryDirectory() as d:
+            code, out, _ = run(['github', 'plan', '--repo', R, '--template', template_file(d, raw)],
+                               FakeGh(rulesets))
+        self.assertEqual(code, 0, out)
+
+    def test_a_ruleset_read_without_its_bypass_actors_stops_the_run(self):
+        rulesets = matching_rulesets()
+        del rulesets[1]['bypass_actors']   # GitHub leaves them out for a caller who cannot edit the ruleset
+        code, out, err = run(['github', 'plan', '--repo', R, '--template', EXAMPLE], FakeGh(rulesets))
+        self.assertEqual((code, out), (1, []))
+        self.assertIn('ruleset "main needs CI": GitHub did not say who may bypass it', err[0])
 
     def test_a_refused_read_stops_the_run_with_nothing_guessed(self):
         for part in ('rulesets', 'actions/permissions', 'actions/secrets'):
@@ -258,6 +319,27 @@ class Plan(unittest.TestCase):
         code, _, err = run(['github', 'show', '--repo', 'owner'], gh)
         self.assertEqual((code, gh.reads), (1, []))
         self.assertIn("--repo 'owner' is not owner/name", err[0])
+        for bad in ('../..', 'owner/..', 'owner/.', './repo', 'owner/repo/x', 'owner/re po'):
+            code, _, err = run(['github', 'show', '--repo', bad], gh)
+            self.assertEqual((code, gh.reads), (1, []), bad)
+            self.assertIn('is not owner/name', err[0])
+
+    def test_a_usage_error_exits_1_not_2(self):
+        for argv in (['github', 'plan', '--repo', R], ['github'], ['github', 'check'], ['nope']):
+            with contextlib.redirect_stderr(io.StringIO()) as usage:
+                code, out, _ = run(argv)
+            self.assertEqual((code, out), (1, []), argv)
+            self.assertIn('usage:', usage.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(['github', 'plan', '--help'])[0], 0)
+
+    def test_no_gh_on_path_is_one_line_and_exit_1(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, '-I', '-B', os.path.join(KIT, 'adopt.py'), 'github', 'show',
+                                '--repo', R], capture_output=True, text=True, env={'PATH': d})
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
+        self.assertEqual(r.stderr.splitlines(), ['adopt: gh (the GitHub CLI) is not on PATH: install it from'
+                                                 ' https://cli.github.com and sign in with gh auth login'])
 
 
 class Show(unittest.TestCase):
@@ -280,6 +362,26 @@ class Show(unittest.TestCase):
             secret['why'] = 'needed'
         changes, left = adopt.plan(adopt.parse_template(shown), adopt.read_repo(gh, R))
         self.assertEqual((changes, left), ([], []))
+
+    def test_show_leaves_out_a_push_ruleset_so_check_and_plan_take_its_output(self):
+        push = gh_ruleset(8, 'no big files', 'push', [],
+                          [{'type': 'max_file_size', 'parameters': {'max_file_size': 10}}])
+        del push['conditions']   # a push ruleset has no ref_name condition
+        gh = FakeGh(weakened_main(matching_rulesets()) + [push])
+        code, out, err = run(['github', 'show', '--repo', R], gh)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, ['adopt: ruleset "no big files" left out: push rulesets are not handled yet'
+                               ' (plan lists it as left alone)'])
+        shown = json.loads('\n'.join(out))
+        self.assertEqual([r['name'] for r in shown['rulesets']], ['tags', 'main needs CI', 'release branches'])
+        self.assertEqual(len(shown['rulesets'][1]['bypass_actors']), 3)   # who may bypass is shown, to trim
+        with tempfile.TemporaryDirectory() as d:
+            path = template_file(d, shown)
+            code, out, _ = run(['github', 'check', '--template', path])
+            self.assertEqual(code, 0, out)
+            code, out, _ = run(['github', 'plan', '--repo', R, '--template', path], gh)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out[1], 'left alone (not in the template): ruleset "no big files"')
 
 
 if __name__ == '__main__':

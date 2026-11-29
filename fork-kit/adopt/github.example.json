@@ -4,13 +4,17 @@
       "name": "main needs CI",
       "target": "branch",
       "enforcement": "active",
+      "bypass_actors": [],
       "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
       "rules": [
         { "type": "deletion" },
         { "type": "non_fast_forward" },
         {
           "type": "required_status_checks",
-          "parameters": { "required_status_checks": [{ "context": "CI" }] }
+          "parameters": {
+            "required_status_checks": [{ "context": "CI" }],
+            "do_not_enforce_on_create": false
+          }
         }
       ]
     },
@@ -18,6 +22,7 @@
       "name": "release branches",
       "target": "branch",
       "enforcement": "active",
+      "bypass_actors": [],
       "conditions": { "ref_name": { "include": ["refs/heads/release/*"], "exclude": [] } },
       "rules": [{ "type": "deletion" }, { "type": "non_fast_forward" }]
     },
@@ -25,6 +30,7 @@
       "name": "tags",
       "target": "tag",
       "enforcement": "active",
+      "bypass_actors": [],
       "conditions": { "ref_name": { "include": ["~ALL"], "exclude": [] } },
       "rules": [{ "type": "deletion" }, { "type": "non_fast_forward" }, { "type": "update" }]
     }

@@ -4,20 +4,33 @@
                 names) in the template's form: the list to trim into a template, each secret with an empty "why"
                 to fill in (check refuses an empty one: every secret must say why it is there).
   github plan   compare a checked template with the repository and print what differs, numbered. Writes nothing.
-                Exit 0 when nothing differs, 2 when something does, 1 when the template or a read is refused.
+                Exit 0 when nothing differs, 2 when something does, 1 when the command line, the template or a read
+                is refused.
   github check  check a template and print a summary (no GitHub access).
 
 GitHub only, through `gh api` with the caller's token (reading rulesets, Actions settings and secret names needs
 admin on the repository). Python standard library only. Usage: README.md next to this file.
 """
-import argparse, json, re, subprocess, sys
+import argparse, difflib, json, re, subprocess, sys
 
-REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+REPOSITORY = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
 SECRET_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 TOP_KEYS = ('rulesets', 'actions', 'secrets')
 RULESET_KEYS = ('name', 'target', 'enforcement', 'conditions', 'rules', 'bypass_actors')
 TARGETS = ('branch', 'tag')
 ENFORCEMENTS = ('active', 'evaluate', 'disabled')
+# GitHub's rule types for a repository ruleset (REST API, "Create a repository ruleset"). The last four guard what a
+# push may hold and belong to push rulesets, which adopt does not handle yet.
+RULE_TYPES = ('creation', 'update', 'deletion', 'required_linear_history', 'merge_queue', 'required_deployments',
+              'required_signatures', 'pull_request', 'required_status_checks', 'non_fast_forward',
+              'commit_message_pattern', 'commit_author_email_pattern', 'committer_email_pattern',
+              'branch_name_pattern', 'tag_name_pattern', 'workflows', 'code_scanning', 'code_quality',
+              'code_coverage', 'copilot_code_review', 'license_compliance_scanning')
+PUSH_RULE_TYPES = ('file_path_restriction', 'max_file_path_length', 'file_extension_restriction', 'max_file_size')
+# Rule parameters that weaken the rule when set and that GitHub lets a ruleset leave out: a template that leaves one
+# out wants the strong value, so it is compared like a named one (and GitHub leaving it out reads as that value).
+STRONG_DEFAULTS = {'required_status_checks': {'do_not_enforce_on_create': False},
+                   'workflows': {'do_not_enforce_on_create': False}}
 # The Actions settings a template may name: key -> (allowed values, the endpoint under repos/<repo>/ that holds it).
 ACTIONS = {
     'enabled': ((True, False), 'actions/permissions'),
@@ -62,6 +75,8 @@ def _ruleset(where, raw):
     if not isinstance(name, str) or not name.strip():
         raise TemplateError(f'{where}: "name" must be a non-empty string')
     where = f'ruleset "{name}"'
+    if raw['target'] == 'push':
+        raise TemplateError(f'{where}: push rulesets are not handled yet (only branch and tag rulesets)')
     if raw['target'] not in TARGETS:
         raise TemplateError(f'{where}: "target" must be one of {", ".join(TARGETS)}')
     enforcement = raw.get('enforcement', 'active')
@@ -79,6 +94,13 @@ def _ruleset(where, raw):
         _keys(f'{where} rules[{i}]', rule, ('type', 'parameters'), ('type',))
         if not isinstance(rule['type'], str) or not rule['type']:
             raise TemplateError(f'{where} rules[{i}]: "type" must be a non-empty string')
+        if rule['type'] in PUSH_RULE_TYPES:
+            raise TemplateError(f'{where}: rule {rule["type"]} is for push rulesets, which adopt does not handle yet')
+        if rule['type'] not in RULE_TYPES:
+            near = difflib.get_close_matches(rule['type'], RULE_TYPES, n=1)
+            raise TemplateError(f'{where} rules[{i}]: unknown rule type {rule["type"]!r}'
+                                + (f' (did you mean {near[0]}?' if near else ' (')
+                                + f' GitHub\'s: {", ".join(RULE_TYPES)})')
         if rule['type'] in seen:
             raise TemplateError(f'{where}: rule {rule["type"]} is named twice')
         seen.add(rule['type'])
@@ -87,11 +109,10 @@ def _ruleset(where, raw):
         rules.append({'type': rule['type'], **({'parameters': rule['parameters']} if 'parameters' in rule else {})})
     out = {'name': name, 'target': raw['target'], 'enforcement': enforcement,
            'conditions': {'ref_name': {'include': include, 'exclude': exclude}}, 'rules': rules}
-    if 'bypass_actors' in raw:
-        actors = raw['bypass_actors']
-        if not isinstance(actors, list) or not all(isinstance(a, dict) for a in actors):
-            raise TemplateError(f'{where}: "bypass_actors" must be a list of objects')
-        out['bypass_actors'] = actors
+    actors = raw.get('bypass_actors', [])   # left out: nobody may bypass (GitHub's own default)
+    if not isinstance(actors, list) or not all(isinstance(a, dict) for a in actors):
+        raise TemplateError(f'{where}: "bypass_actors" must be a list of objects')
+    out['bypass_actors'] = actors
     return out
 
 
@@ -147,7 +168,11 @@ def load_template(path):
 # Reading the repository.
 
 def gh_run(*args):
-    return subprocess.run(['gh', *args], text=True, capture_output=True)
+    try:
+        return subprocess.run(['gh', *args], text=True, capture_output=True)
+    except FileNotFoundError:
+        raise ReadError('gh (the GitHub CLI) is not on PATH: install it from https://cli.github.com and sign in'
+                        ' with gh auth login')
 
 
 def _api(gh, path, paginate=False, jq=None):
@@ -171,7 +196,12 @@ def _repo_ruleset(raw):
                                        'exclude': list(ref.get('exclude') or [])}},
            'rules': [{'type': r.get('type', ''), **({'parameters': r['parameters']} if r.get('parameters') else {})}
                      for r in raw.get('rules') or []]}
-    if raw.get('bypass_actors'):
+    if raw.get('target') in TARGETS:
+        # GitHub returns bypass_actors only to a caller with write access to the ruleset: without them, who may
+        # bypass is unknown, and guessing "nobody" would hide a weakened rule.
+        if not isinstance(raw.get('bypass_actors'), list):
+            raise ReadError(f'ruleset "{out["name"]}": GitHub did not say who may bypass it (it lists'
+                            ' bypass_actors only for a caller with write access to the ruleset)')
         out['bypass_actors'] = raw['bypass_actors']
     return out
 
@@ -190,10 +220,14 @@ def read_repo(gh, repo):
 
 
 def show(repo_state):
-    """The repository in the template's form, to trim into a template."""
-    return {'rulesets': repo_state['rulesets'],
+    """(template, notes): the repository in the template's form, to trim into a template, and a note for each
+    ruleset left out because a template cannot hold it yet (push rulesets), so check takes the output."""
+    rulesets = [r for r in repo_state['rulesets'] if r['target'] in TARGETS]
+    notes = [f'ruleset "{r["name"]}" left out: {r["target"] or "untargeted"} rulesets are not handled yet'
+             ' (plan lists it as left alone)' for r in repo_state['rulesets'] if r['target'] not in TARGETS]
+    return {'rulesets': rulesets,
             'actions': {k: v for k, v in repo_state['actions'].items() if v is not None},   # not set: not shown
-            'secrets': [{'name': n, 'why': ''} for n in repo_state['secrets']]}
+            'secrets': [{'name': n, 'why': ''} for n in repo_state['secrets']]}, notes
 
 
 # The plan.
@@ -244,14 +278,15 @@ def _ruleset_changes(want, have):
             out.append(f'ruleset "{name}": add rule {rule["type"]}'
                        + (f' {_short(rule["parameters"])}' if rule.get('parameters') else ''))
             continue
-        params = got.get('parameters') or {}
-        for key, value in (rule.get('parameters') or {}).items():
+        strong = STRONG_DEFAULTS.get(rule['type'], {})
+        params = {**strong, **(got.get('parameters') or {})}
+        for key, value in {**strong, **(rule.get('parameters') or {})}.items():
             if key not in params or not matches(value, params[key]):
                 out.append(f'ruleset "{name}": rule {rule["type"]} {key} '
                            f'{_short(params[key]) if key in params else "(none)"} -> {_short(value)}')
     wanted = {r['type'] for r in want['rules']}
     out += [f'ruleset "{name}": remove rule {r["type"]}' for r in have['rules'] if r['type'] not in wanted]
-    if 'bypass_actors' in want and not matches(want['bypass_actors'], have.get('bypass_actors') or []):
+    if not matches(want['bypass_actors'], have.get('bypass_actors') or []):
         out.append(f'ruleset "{name}": bypass_actors {_short(have.get("bypass_actors") or [])} '
                    f'-> {_short(want["bypass_actors"])}')
     return out
@@ -299,7 +334,10 @@ def cli(argv=None, gh=None, out=print, err=None):
     pl.add_argument('--template', required=True, help='the template file (JSON)')
     c = gsub.add_parser('check', help='check a template (no GitHub access)')
     c.add_argument('--template', required=True, help='the template file (JSON)')
-    a = p.parse_args(argv)
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:   # a usage error (argparse's 2) is a refusal, not "something differs"
+        return 0 if e.code in (0, None) else 1
     try:
         if a.command in ('plan', 'check'):
             template = load_template(a.template)
@@ -309,11 +347,14 @@ def cli(argv=None, gh=None, out=print, err=None):
             for r in template['rulesets']:
                 out(f'ruleset "{r["name"]}": {_ruleset_summary(r)}')
             return 0
-        if not REPOSITORY.match(a.repo):
+        if not REPOSITORY.match(a.repo) or a.repo.split('/')[1] in ('.', '..'):
             raise TemplateError(f'--repo {a.repo!r} is not owner/name')
         state = read_repo(gh, a.repo)
         if a.command == 'show':
-            out(json.dumps(show(state), indent=2))
+            shown, notes = show(state)
+            out(json.dumps(shown, indent=2))
+            for note in notes:
+                err(f'adopt: {note}')
             return 0
         changes, left = plan(template, state)
         if changes:

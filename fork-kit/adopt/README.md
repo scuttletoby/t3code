@@ -18,10 +18,11 @@ python3 -I fork-kit/adopt/adopt.py github check --template github.json
 python3 -I fork-kit/adopt/adopt.py github plan --repo owner/name --template github.json
 ```
 
-`plan` exits 0 when nothing differs, 2 when something does, and 1 when the template or a read is refused. `gh api`
-runs with the caller's token (`GH_TOKEN` or `gh auth`). Reading rulesets, Actions settings and secret names needs
-admin on the repository. Every read must succeed: when one is refused, the run stops with the read and GitHub's
-message, and no plan is printed.
+`plan` exits 0 when nothing differs, 2 when something does, and 1 when the command line, the template or a read is
+refused (a usage error is 1 too, never 2). `gh` must be on PATH. `gh api` runs with the caller's token (`GH_TOKEN` or
+`gh auth`). Reading rulesets, Actions settings and secret names needs admin on the repository. Every read must succeed: when one is refused, the run stops with the read and GitHub's
+message, and no plan is printed. GitHub lists a ruleset's `bypass_actors` only for a caller with write access to it,
+so a ruleset read without them stops the run too: who may bypass is never guessed.
 
 ## Simplify first
 
@@ -30,22 +31,28 @@ Run `show` on the repositories you have and trim the output. Each secret comes o
 What a template leaves out is never a change: `plan` lists such rulesets and secrets as "left alone", and dropping
 them is a person's decision.
 
+`show` leaves out push rulesets (target `push`), which a template cannot hold yet, and says so for each one on
+stderr. So its output, once every `"why"` is filled in, passes `check`, and `plan` lists the push rulesets as left
+alone.
+
 ## The template
 
 [github.example.json](github.example.json) is the general starting point. Main needs CI before merge (rename the
 `CI` check to your project's required check). Release branches and tags cannot be force-pushed or deleted, and tags
-cannot be moved. The workflow token is read-only by default and cannot approve pull requests.
+cannot be moved. Nobody may bypass any of them, and the CI check holds when a branch is created. The workflow token
+is read-only by default and cannot approve pull requests.
 
-| Key        | Meaning                                                                                                                                                                                                                                                              |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rulesets` | the repository's own rulesets, in GitHub's shape: `name`, `target` (`branch`, `tag`), `enforcement` (`active` by default, `evaluate`, `disabled`), `conditions.ref_name.include` and `exclude`, `rules` (`type` and optional `parameters`), optional `bypass_actors` |
-| `actions`  | `enabled`, `allowed_actions` (`all`, `local_only`, `selected`), `default_workflow_permissions` (`read`, `write`), `can_approve_pull_request_reviews`; only the ones named are compared                                                                               |
-| `secrets`  | Actions secrets the repository needs: `name` and `why`; their values are never read or written (`plan` says which ones to add by hand)                                                                                                                               |
+| Key        | Meaning                                                                                                                                                                                                                                                                                |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rulesets` | the repository's own rulesets, in GitHub's shape: `name`, `target` (`branch`, `tag`), `enforcement` (`active` by default, `evaluate`, `disabled`), `conditions.ref_name.include` and `exclude`, `rules` (`type` and optional `parameters`), `bypass_actors` (`[]`, nobody, by default) |
+| `actions`  | `enabled`, `allowed_actions` (`all`, `local_only`, `selected`), `default_workflow_permissions` (`read`, `write`), `can_approve_pull_request_reviews`; only the ones named are compared                                                                                                 |
+| `secrets`  | Actions secrets the repository needs: `name` and `why`; their values are never read or written (`plan` says which ones to add by hand)                                                                                                                                                 |
 
 Every key may be left out. A template is refused with a plain message when it has an unknown key at any level
 (except inside a rule's `parameters`, which are GitHub's own), a wrong type, an empty include list or rule list, a
-ruleset or rule type named twice, a secret name GitHub would refuse, a secret named twice (case does not count), or a
-secret with an empty `why`.
+ruleset or rule type named twice, a rule type that is not one of GitHub's (with the nearest one named) or that
+belongs to push rulesets, a push ruleset, a secret name GitHub would refuse, a secret named twice (case does not
+count), or a secret with an empty `why`.
 
 ## How plan compares
 
@@ -56,6 +63,10 @@ secret with an empty `why`.
   differences. A list (such as `required_status_checks`) must have the same length, and each item must match a
   different item in GitHub's list, in any order. Fields GitHub adds to an item (such as a check's `integration_id`)
   do not count.
-- `bypass_actors` are compared only when the template names them. With `"bypass_actors": []`, nobody may bypass.
+- A setting that weakens a rule is never left alone because the template leaves it out. `bypass_actors` are always
+  compared: left out, they mean `[]` (nobody may bypass, GitHub's own default), so a ruleset that lets admins,
+  organisation admins or an App bypass is a change. A `required_status_checks` or `workflows` rule's
+  `do_not_enforce_on_create` left out means `false` (the check holds when a branch is created). The example names
+  both.
 - Rulesets inherited from an organisation are not read. Only the repository's own rulesets count.
 - Secret names match without regard to case, as GitHub's do.
