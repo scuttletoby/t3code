@@ -180,6 +180,8 @@ export const makeRemoteWorktree = Effect.fnUntraced(function* () {
         : [scope.requestNamespace, threadId, input.clientRequestId]
             .map(encodeURIComponent)
             .join(":");
+    // A retry's pin is read before placement: with placement turned off since, the retry still
+    // sends the first launch, so the machine there replays the task it started (see the docs).
     if (pins !== undefined && key !== undefined) {
       const first = yield* pins.get(key);
       if (first !== undefined) {
@@ -393,7 +395,7 @@ export const fetchPinnedBase = Effect.fn("PlacedWorktree.fetchPinnedBase")(funct
   const refuse = (why: string) =>
     new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: `The worktree cannot start from ${commitSha}, the parent's pushed commit that the linked machine pinned for this task: ${why} No thread was created.`,
+      message: `The worktree cannot start from ${commitSha}, the parent's pushed commit that the linked machine pinned for this task: ${why} No thread was created. A retry with the same clientRequestId sends this same commit again, so it starts once this machine can get that commit; to start from a newer commit, retry with a new clientRequestId.`,
     });
   const exits = (operation: string, gitArgs: ReadonlyArray<string>) =>
     git.value
