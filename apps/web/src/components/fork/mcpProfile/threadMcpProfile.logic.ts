@@ -277,7 +277,8 @@ export interface McpProfileMenuState {
   readonly pick: string | null;
   /** settings.json has a blank pick for this thread (a hand edit): ignored, and clearable. */
   readonly blankPick: boolean;
-  readonly choices: ReadonlyArray<string>;
+  /** Each profile the owner may pick, with what that pick gives the thread ({@link threadPickEffect}). */
+  readonly choices: ReadonlyArray<{ readonly name: string; readonly effect: ThreadPickEffect }>;
   /** False for a client that may not change settings: the entry then only shows the profile. */
   readonly canWrite: boolean;
 }
@@ -298,7 +299,13 @@ export function mcpProfileMenuState(
     profile: threadMcpProfile(settings, threadId, shells, facts),
     pick,
     blankPick: stored !== undefined && pick === null,
-    choices: mcpProfileChoices(settings),
+    // Only a client that may write gets picks, so only it works out what each would give.
+    choices: canWrite
+      ? mcpProfileChoices(settings).map((name) => ({
+          name,
+          effect: threadPickEffect(settings, threadId, name, shells, facts),
+        }))
+      : [],
     canWrite,
   };
 }
@@ -328,9 +335,13 @@ export function mcpProfileMenuItems(
     {
       ...entry,
       children: [
-        ...state.choices.map((name) => ({
+        // A pick is final, never cut down to the parent's: one wider than the parent's says so
+        // before the click, as Settings does.
+        ...state.choices.map(({ name, effect }) => ({
           id: `${PICK_PREFIX}${name}` as const,
-          label: name,
+          label: effect.widerThanParent ? `${name} (wider than its parent's)` : name,
+          detail: effect.text,
+          ...(effect.widerThanParent ? { destructive: true } : {}),
           checked: state.pick === name,
         })),
         {
