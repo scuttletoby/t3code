@@ -6,11 +6,17 @@ line with them.
            does not know. A dry run unless --apply.
   relabel  apply a reviewed TSV (issue, labels to add, labels to remove, new title) to open issues, checking each
            result against the rules. A dry run unless --apply.
+  status   `size:big` on an issue with sub-issues, `status:blocked` while an issue that blocks it ("blocked by") is
+           open, off once all are closed. A dry run unless --apply.
+  claim    claim an open issue for an agent run: one claim comment, then `status:in-progress`; refused (exit 3) when
+           another run holds it or a person put the label on.
+  release  take a claim off (with --run, only that run's).
+  stale    release claims older than --hours (24) that no open pull request mentions. A dry run unless --apply.
   check    print the config's labels, groups and required groups (no GitHub access).
 
 GitHub only, through `gh api` with the caller's token. Python standard library only. Usage: README.md next to this file.
 """
-import argparse, json, os, re, subprocess, sys, urllib.parse
+import argparse, datetime, json, os, re, subprocess, sys, time, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GENERAL = os.path.join(HERE, 'general.json')
@@ -374,9 +380,304 @@ def _check(r, repo, number):
         raise RuntimeError(f'could not change {repo}#{number}: {(r.stderr or "").strip()[:300]}')
 
 
+# status: labels from GitHub's own links (D3).
+
+BLOCKED, BIG, CLAIMED = 'status:blocked', 'size:big', 'status:in-progress'
+
+
+def _summary_count(summary, *keys):
+    return sum(int((summary or {}).get(k) or 0) for k in keys)
+
+
+def status_issues(gh, repo):
+    return _api_lines(gh, f'repos/{repo}/issues?state=open&per_page=100',
+                      '.[] | {number, pull: (.pull_request != null), labels: [.labels[].name],'
+                      ' subIssues: (.sub_issues_summary.total // 0), dependencies: .issue_dependencies_summary} | @json')
+
+
+def blockers(gh, repo, number):
+    """The issues that block this one, each with its state, from GitHub's "blocked by" links."""
+    return _api_lines(gh, f'repos/{repo}/issues/{number}/dependencies/blocked_by?per_page=100',
+                      '.[] | {number, state, repo: (.repository_url | split("/") | .[-2:] | join("/"))} | @json')
+
+
+def plan_status(issue, blocking, config):
+    """The label changes GitHub's links ask for on one open issue: `size:big` (in place of another size) while it has
+    sub-issues, and `status:blocked` while an issue that blocks it is open, off once every one is closed. A
+    `status:blocked` with no links is a person's (an outside fix): left alone. `size:big` is never taken off here:
+    an issue with no sub-issues may still be big."""
+    have = {n.lower(): n for n in issue['labels']}
+    add, remove = [], []
+    if issue['subIssues'] > 0:
+        if BIG not in have:
+            add.append(BIG)
+        # Also when size:big is on already: a run stopped between the two writes left the other size.
+        size = config['groups'].get('size')
+        if size:
+            remove += [n for n in issue['labels'] if in_group(n, size) and n.lower() != BIG]
+    if blocking is not None:
+        still = [b for b in blocking if b['state'] == 'open']
+        if still and BLOCKED not in have:
+            add.append(BLOCKED)
+        elif blocking and not still and BLOCKED in have:
+            remove.append(have[BLOCKED])
+    return add, remove
+
+
+def status(gh, repo, config, apply, out):
+    issues = [i for i in status_issues(gh, repo) if not i['pull']]
+    in_repo = {l['name'].lower() for l in repo_labels(gh, repo)}
+    plans = []
+    for issue in issues:
+        links = _summary_count(issue['dependencies'], 'blocked_by', 'total_blocked_by')
+        # The summary only says whether to look (GitHub does not document which of its counts hold closed issues);
+        # the list says which blockers are open. A labelled issue is read too, so one whose links were all closed
+        # (and perhaps no longer counted) is unblocked.
+        labelled = BLOCKED in {n.lower() for n in issue['labels']}
+        blocking = blockers(gh, repo, issue['number']) if links or labelled else None
+        add, remove = plan_status(issue, blocking, config)
+        if add or remove:
+            plans.append((issue['number'], add, remove))
+    missing = sorted({n for _, add, _ in plans for n in add if n.lower() not in in_repo})
+    for number, add, remove in plans:
+        out(f'#{number}: ' + '; '.join(([f'+ {", ".join(add)}'] if add else [])
+                                       + ([f'- {", ".join(remove)}'] if remove else [])))
+    if missing:
+        out(f'refused: not in the repository yet (run sync --apply first): {", ".join(missing)}')
+        out(f'{repo}: nothing changed')
+        return None
+    changed = 0
+    if apply:
+        for number, add, remove in plans:
+            _change_labels(gh, repo, number, add, remove)
+            changed += 1
+    out(f'{repo}: {len(plans)} issue{"s" if len(plans) != 1 else ""} to change'
+        + (f'; {changed} changed' if apply else '; dry run, nothing changed (--apply writes)'))
+    return changed
+
+
+def _change_labels(gh, repo, number, add, remove):
+    if add:
+        _check(_write(gh, 'POST', f'repos/{repo}/issues/{number}/labels', {'labels': add}), repo, number)
+    for name in remove:
+        r = _write(gh, 'DELETE', f'repos/{repo}/issues/{number}/labels/{urllib.parse.quote(name, safe="")}')
+        if r.returncode and NOT_FOUND.search(r.stderr or ''):
+            continue   # taken off by someone since the read: off, as wanted
+        _check(r, repo, number)
+
+
+# claims (D4): `status:in-progress` and one claim comment.
+
+CLAIM_MARK = re.compile(r'<!-- fork-kit-labels:claim run=([A-Za-z0-9._:/#-]{1,200}) -->')
+RUN = re.compile(r'^[A-Za-z0-9._:/#-]{1,200}$')
+# Who may hold a claim: a comment by someone who can write the repository, or by an app or bot. A stranger's comment
+# with the marker on a public repository claims nothing.
+CLAIMERS = ('OWNER', 'MEMBER', 'COLLABORATOR')
+# A claim comment on an issue without the label: younger than this (seconds), a run between its comment and its
+# label; older, left over.
+PENDING = 600
+
+
+def claim_text(run):
+    return (f'Claimed: an agent run is working on this (`{run}`). The claim is taken off when the run ends without a'
+            f' pull request, or after a day with none.\n\n<!-- fork-kit-labels:claim run={run} -->')
+
+
+def claims(gh, repo, number):
+    """The issue's claim comments, oldest first: {id, run, at}."""
+    rows = _api_lines(gh, f'repos/{repo}/issues/{number}/comments?per_page=100',
+                      '.[] | {id, body, at: .created_at, association: .author_association,'
+                      ' bot: (.user.type == "Bot")} | @json')
+    found = []
+    for row in rows:
+        m = CLAIM_MARK.search(row.get('body') or '')
+        if m and (row['bot'] or row['association'] in CLAIMERS):
+            found.append({'id': row['id'], 'run': m.group(1), 'at': row['at']})
+    return sorted(found, key=lambda c: c['id'])
+
+
+def _issue(gh, repo, number):
+    r = gh('api', f'repos/{repo}/issues/{number}', '--jq',
+           '{number, state, pull: (.pull_request != null), labels: [.labels[].name]} | @json')
+    if r.returncode:
+        raise RuntimeError(f'gh api repos/{repo}/issues/{number} failed: {(r.stderr or "").strip()[:300]}')
+    return json.loads(r.stdout)
+
+
+def claim(gh, repo, number, run, out, now):
+    """Claim an open issue for one run: one claim comment, then the label. The label is the claim and the comment
+    says whose. The same run again changes nothing; an issue another run holds is refused (exit 3), and so is a
+    `status:in-progress` with no claim comment (a person's). On an issue without the label, a claim comment older
+    than PENDING is left over (the label was taken off by hand, or a release or claim stopped half-way) and is deleted;
+    a younger one is a run between its two writes, and the oldest comment wins: a run whose comment is not the oldest
+    takes it back and is refused, before it touches the label."""
+    if not RUN.match(run or ''):
+        raise RuntimeError(f'--run {run!r}: letters, digits and ._:/#- only, at most 200')
+    # Comments before the issue: a release takes the label off before the comments, so a claim it is releasing shows
+    # here as a comment with no label (left over, or a run between its two writes), never as a label with no comment.
+    held = claims(gh, repo, number)
+    issue = _issue(gh, repo, number)
+    if issue['pull'] or issue['state'] != 'open':
+        raise RuntimeError(f'{repo}#{number} is not an open issue')
+    if CLAIMED in {n.lower() for n in issue['labels']}:
+        if not held:
+            # A person's, or a run that wrote its comment after our comment read and its label before our issue read.
+            out(f'{repo}#{number}: in progress with no claim comment (a person\'s, or a run claiming right now); left')
+            return 3
+        if held[0]['run'] != run:
+            if _persons_label(timeline(gh, repo, number), held):
+                out(f'{repo}#{number}: in progress, put on by hand after an old claim comment (a person\'s); left')
+            else:
+                out(f'{repo}#{number}: claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
+            return 3
+        return _trim(gh, repo, number, run, held, out)
+    for c in held:
+        if now - _when(c['at']) >= PENDING:
+            _delete_comment(gh, repo, c['id'])
+    held = [c for c in held if now - _when(c['at']) < PENDING]
+    if held and held[0]['run'] != run:
+        out(f'{repo}#{number}: being claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
+        return 3
+    if not held:
+        _check(_write(gh, 'POST', f'repos/{repo}/issues/{number}/comments', {'body': claim_text(run)}), repo, number)
+    held = claims(gh, repo, number)
+    if not held or held[0]['run'] != run:
+        return _lost(gh, repo, number, run, held, out)
+    try:
+        _change_labels(gh, repo, number, [CLAIMED], [])
+    except RuntimeError:
+        # A write that errored but was applied (a timeout) leaves the label with no comment: a person's to every
+        # check, taken off only by `release` without --run (README).
+        for c in held:
+            if c['run'] == run:
+                _delete_comment(gh, repo, c['id'])   # no half claim; a stop here leaves a comment that goes stale
+        raise
+    held = claims(gh, repo, number)
+    if not held or held[0]['run'] != run:
+        # Only after a stop longer than PENDING between the two writes: another run took this comment for left
+        # over. The label is left on, the other run's.
+        return _lost(gh, repo, number, run, held, out)
+    return _trim(gh, repo, number, run, held, out)
+
+
+def _lost(gh, repo, number, run, held, out):
+    for c in held:
+        if c['run'] == run:
+            _delete_comment(gh, repo, c['id'])
+    who = f'another run ({held[0]["run"]}, {held[0]["at"]})' if held else 'another run (its comment was taken off)'
+    out(f'{repo}#{number}: claimed by {who}')
+    return 3
+
+
+def _trim(gh, repo, number, run, held, out):
+    for c in [c for c in held if c['run'] == run][1:]:
+        _delete_comment(gh, repo, c['id'])   # one claim comment, however often this run claimed
+    out(f'{repo}#{number}: claimed for {run}')
+    return 0
+
+
+def _delete_comment(gh, repo, comment_id):
+    r = _write(gh, 'DELETE', f'repos/{repo}/issues/comments/{comment_id}')
+    if r.returncode and not NOT_FOUND.search(r.stderr or ''):
+        raise RuntimeError(f'could not delete comment {comment_id} in {repo}: {(r.stderr or "").strip()[:300]}')
+
+
+def release(gh, repo, number, run, out, judged=None):
+    """Take a claim off: the label, then the claim comments (a claim that reads in between sees a comment with no
+    label, which is a claim no more). With a run, only that run's claim: another run's is left
+    (exit 3, after taking back any comment of this run), and so is a label with no claim comment (whose it is cannot be
+    told). Nothing to take off is no error, so a run's end can release whatever happened before. `judged` (stale) is
+    the claim comment id judged stale: a claim with another oldest comment is newer and is left (exit 3)."""
+    if run is not None and not RUN.match(run):
+        raise RuntimeError(f'--run {run!r}: letters, digits and ._:/#- only, at most 200')
+    held = claims(gh, repo, number)
+    if judged is not None and (not held or held[0]['id'] != judged):
+        out(f'{repo}#{number}: the claim changed since it was judged stale; left')
+        return 3
+    if run is not None and held and held[0]['run'] != run:
+        for c in held:
+            if c['run'] == run:
+                _delete_comment(gh, repo, c['id'])
+        out(f'{repo}#{number}: claimed by another run ({held[0]["run"]}); left')
+        return 3
+    issue = _issue(gh, repo, number)
+    have = {n.lower(): n for n in issue['labels']}
+    released = CLAIMED in have and (held or run is None)
+    if released:
+        _change_labels(gh, repo, number, [], [have[CLAIMED]])
+    for c in held:
+        _delete_comment(gh, repo, c['id'])
+    if released:
+        out(f'{repo}#{number}: released')
+    elif CLAIMED in have:
+        out(f'{repo}#{number}: in progress with no claim comment (a person\'s, or a run claiming right now); left')
+    else:
+        out(f'{repo}#{number}: ' + ('claim comments taken off' if held else 'not claimed'))
+    return 0
+
+
+def timeline(gh, repo, number):
+    """The issue's timeline, two kinds of rows: {pr, url} for each open pull request that mentions it (GitHub's
+    cross-reference events, any repository) and {label, at} for each label put on."""
+    return _api_lines(gh, f'repos/{repo}/issues/{number}/timeline?per_page=100',
+                      '.[] | if .event == "cross-referenced" then (.source.issue'
+                      ' | select(.pull_request != null and .state == "open") | {pr: .number, url: .html_url})'
+                      ' elif .event == "labeled" then {label: .label.name, at: .created_at} else empty end | @json')
+
+
+def _persons_label(rows, held):
+    """True when `status:in-progress` last went on more than PENDING after the oldest claim comment: a claim puts it
+    on seconds after its comment, so this is a person's label over a comment left by a release stopped half-way.
+    With no `labeled` event (older than GitHub's record) the comment holds, as before."""
+    on = [_when(r['at']) for r in rows if (r.get('label') or '').lower() == CLAIMED]
+    return bool(on) and max(on) - _when(held[0]['at']) > PENDING
+
+
+def stale(gh, repo, hours, now, apply, out):
+    """Release each claim older than `hours` whose issue no open pull request mentions. A `status:in-progress` with
+    no claim comment is a person's: left alone."""
+    issues = [i for i in status_issues(gh, repo) if not i['pull'] and CLAIMED in {n.lower() for n in i['labels']}]
+    todo = []   # (number, run, comment id) judged stale
+    for issue in issues:
+        held = claims(gh, repo, issue['number'])
+        if not held:
+            out(f'#{issue["number"]}: in progress with no claim comment (a person\'s); left')
+            continue
+        age = (now - _when(held[0]['at'])) / 3600
+        if age < hours:
+            continue
+        rows = timeline(gh, repo, issue['number'])
+        if _persons_label(rows, held):
+            out(f'#{issue["number"]}: in progress, put on by hand after an old claim comment (a person\'s); left')
+            continue
+        prs = [r for r in rows if 'pr' in r]
+        if prs:
+            out(f'#{issue["number"]}: claim {age:.0f} h old, open pull request #{prs[0]["pr"]}; kept')
+            continue
+        out(f'#{issue["number"]}: claim of {held[0]["run"]} is {age:.0f} h old with no open pull request; release')
+        todo.append((issue['number'], held[0]['run'], held[0]['id']))
+    changed = 0
+    if apply:
+        for number, run, comment_id in todo:
+            # With the run and the comment judged: a claim made since (the old run released, a run claimed) is left.
+            changed += release(gh, repo, number, run, lambda _line: None, judged=comment_id) == 3
+    out(f'{repo}: {len(todo)} stale claim{"s" if len(todo) != 1 else ""}'
+        + (f'; {len(todo) - changed} released' + (f', {changed} changed since the read and left' if changed else '')
+           if apply else '; dry run, nothing changed (--apply writes)'))
+    return len(todo)
+
+
+def _when(text):
+    try:
+        t = datetime.datetime.fromisoformat(re.sub(r'Z$', '+00:00', text))
+    except (TypeError, ValueError):
+        raise RuntimeError(f'a claim time GitHub gave cannot be read: {text!r}') from None
+    return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).timestamp()
+
+
 # CLI.
 
-def cli(argv=None, gh=None, out=print):
+def cli(argv=None, gh=None, out=print, now=None):
     gh = gh or gh_run
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--config', default='.t3code/issues.json', help='the project\'s issues config')
@@ -389,6 +690,19 @@ def cli(argv=None, gh=None, out=print):
     r.add_argument('--repo', required=True, help='owner/name')
     r.add_argument('--tsv', required=True, help='number<TAB>add<TAB>remove<TAB>title rows')
     r.add_argument('--apply', action='store_true', help='write (default: a dry run)')
+    st = sub.add_parser('status', help='size:big for issues with sub-issues, status:blocked from "blocked by" links')
+    st.add_argument('--repo', required=True, help='owner/name')
+    st.add_argument('--apply', action='store_true', help='write (default: a dry run)')
+    for name, text in (('claim', 'claim an open issue for an agent run (status:in-progress and a claim comment)'),
+                       ('release', 'take a claim off')):
+        c = sub.add_parser(name, help=text)
+        c.add_argument('--repo', required=True, help='owner/name')
+        c.add_argument('--issue', required=True, type=int, help='the issue number')
+        c.add_argument('--run', required=name == 'claim', help='the run\'s id (release: only this run\'s claim)')
+    sl = sub.add_parser('stale', help='release claims older than --hours that no open pull request mentions')
+    sl.add_argument('--repo', required=True, help='owner/name')
+    sl.add_argument('--hours', type=float, default=24.0, help='age of a stale claim (default 24)')
+    sl.add_argument('--apply', action='store_true', help='write (default: a dry run)')
     sub.add_parser('check', help='print the config: labels, groups, required groups')
     a = p.parse_args(argv)
     try:
@@ -406,6 +720,19 @@ def cli(argv=None, gh=None, out=print):
             raise ConfigError(f'--repo {a.repo!r} is not owner/name')
         if a.command == 'sync':
             sync(gh, a.repo, config, a.apply, out)
+            return 0
+        if a.command == 'status':
+            return 0 if status(gh, a.repo, config, a.apply, out) is not None else 1
+        if a.command in ('claim', 'release') and a.issue < 1:
+            raise ConfigError(f'--issue {a.issue} is not an issue number')
+        if a.command == 'claim':
+            return claim(gh, a.repo, a.issue, a.run, out, time.time() if now is None else now)
+        if a.command == 'release':
+            return release(gh, a.repo, a.issue, a.run, out)
+        if a.command == 'stale':
+            if not a.hours > 0:
+                raise ConfigError(f'--hours {a.hours} must be more than 0')
+            stale(gh, a.repo, a.hours, time.time() if now is None else now, a.apply, out)
             return 0
         return 0 if relabel(gh, a.repo, config, read_tsv(a.tsv), a.apply, out) is not None else 1
     except (ConfigError, RuntimeError) as e:
