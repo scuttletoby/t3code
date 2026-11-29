@@ -12,7 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { LensReadError } from "./lensStartRun.ts";
 
-export const LENS_ARM_OVERRIDES_FILE = "lens-arm-overrides.json";
+const LENS_ARM_OVERRIDES_FILE = "lens-arm-overrides.json";
 /** The most posted overrides kept; the oldest go first. */
 const MAX_POSTED_OVERRIDES = 500;
 
