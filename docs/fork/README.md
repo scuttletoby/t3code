@@ -618,8 +618,12 @@ full id); a skill that runs inline and names neither runs on the session's model
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
 plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
 server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
-`enforce` and runs with a note in `advise`. `enforce` refuses with the rows, `advise` runs it with a
-note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
+`enforce` and runs with a note in `advise`. A slash command that expands a skill (`/name` in a turn's
+text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
+(`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
+find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
+Local commands (`/compact`, `/context`) do not expand and are not read, nor is an MCP server's prompt.
+`enforce` refuses with the rows, `advise` runs it with a note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
 pick" with route `Agent` or `Skill`. A check that fails refuses the call; while a policy is on when
 the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
 in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
