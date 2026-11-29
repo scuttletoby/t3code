@@ -1728,9 +1728,14 @@ class Launcher(unittest.TestCase):
     def env(self):
         return {'PATH': f'{self.path("bin")}:/usr/bin:/bin', 'FORK_FLEET_LAUNCH_CONF': self.path('launch.conf')}
 
-    def launch(self, *args, stdin=''):
-        return subprocess.run(['bash', LAUNCH, *args], input=stdin, env=self.env(), capture_output=True, text=True,
+    def launch(self, *args, stdin='', launcher=LAUNCH):
+        return subprocess.run(['bash', launcher, *args], input=stdin, env=self.env(), capture_output=True, text=True,
                               timeout=60)
+
+    def quick_looks(self):
+        """A copy of the launcher whose kill_unit waits 10 ms between its looks, not half a second: a test that has it
+        look all ten times takes no 5 s for each case (it counts the looks, not the time)."""
+        return self.launcher_with(KILL_LOOK='0.01')
 
     def rec_text(self, name):
         try:
@@ -1966,6 +1971,7 @@ class Launcher(unittest.TestCase):
         keeps a cgroup that is not empty): not killed, and a kill that failed says so. State: a unit that dies on the
         third look is killed, and so is one whose cgroup goes on the third look; a unit already gone when the kill
         failed (no unit to kill) is gone (#667: it said killed)."""
+        launcher = self.quick_looks()
         unit = 'fork-fleet-{}.service'
         cg = '/system.slice/' + unit + '\n'
         for i, (states, cgroups, kill_fails, says, looks) in enumerate((
@@ -1997,7 +2003,7 @@ class Launcher(unittest.TestCase):
                     self.write('rec/cgroup', cgroups.replace('{}', name), 0o644)
                 if kill_fails:
                     self.write('rec/kill-fails', '', 0o644)
-                got = self.launch('start', name, stdin=self.INPUT)
+                got = self.launch('start', name, stdin=self.INPUT, launcher=launcher)
                 self.assertNotEqual(got.returncode, 0)
                 self.assertIn(f'fork-fleet-{name}.service has TimeoutStopUSec=infinity: endless', got.stderr)
                 self.assertIn(says.replace('{}', name), got.stderr)
@@ -2111,6 +2117,7 @@ class Launcher(unittest.TestCase):
         is left in it) is not killed and says so. State: a systemd-run that never made the unit (D-Bus, say) has
         nothing to kill (the kill fails: no such unit) and nothing left: gone; and the kill can reach no other
         start's unit (a name that ran already is refused before, test_a_name_that_ran_already_is_refused)."""
+        launcher = self.quick_looks()
         unit = 'fork-fleet-{}.service'
         for i, (cgroups, kill_fails, code, says) in enumerate((
                 (None, False, 3, 'killed and refused'),
@@ -2129,7 +2136,7 @@ class Launcher(unittest.TestCase):
                     self.write('rec/cgroup', cgroups.replace('{}', name), 0o644)
                 if kill_fails:
                     self.write('rec/kill-fails', '', 0o644)
-                got = self.launch('start', name, stdin=self.INPUT)
+                got = self.launch('start', name, stdin=self.INPUT, launcher=launcher)
                 self.assertIn(f'start: fork-fleet-{name}.service failed to start (its start exited {code}): what '
                               'it started could run on, unchecked; ' + says.replace('{}', name), got.stderr)
                 self.assertEqual(got.returncode, 1 if cgroups else code, got.stderr)
@@ -2144,6 +2151,7 @@ class Launcher(unittest.TestCase):
         KillMode=process leftover shows inactive with no ControlGroup. kill_unit also asks pgrep for the runner user's
         processes (each job has a user of its own, free_user): any left, or a pgrep that fails, is "could not kill
         it". State: processes that are still there on every look are never killed."""
+        launcher = self.quick_looks()
         uid = pwd.getpwnam(self.USERS[0]).pw_uid
         for i, (leaves, says) in enumerate(((f'procs-{uid}', f'no ControlGroup; {self.USERS[0]} has processes left'),
                                             ('pgrep-fails', 'no ControlGroup; pgrep failed (2)'))):
@@ -2154,7 +2162,7 @@ class Launcher(unittest.TestCase):
                         os.remove(os.path.join(self.rec, f))
                 self.write('rec/timeouts', shown(TimeoutStopUSec='infinity'), 0o644)
                 self.write('rec/kill-leaves', leaves, 0o644)
-                got = self.launch('start', name, stdin=self.INPUT)
+                got = self.launch('start', name, stdin=self.INPUT, launcher=launcher)
                 self.assertEqual(got.returncode, 1, got.stderr)
                 self.assertIn(f'could not kill it (ActiveState=inactive, {says}): refused; kill it by hand', got.stderr)
                 self.assertEqual(len(self.rec_text('states').splitlines()), 10)
@@ -2198,6 +2206,9 @@ class Launcher(unittest.TestCase):
         self.assertGreaterEqual(mod.VERBS['start'][2] - (n['KILL_BY'] + 1 + 1 + 1), 5)
         self.assertGreaterEqual(n['START_MIN'], 10)
         self.assertTrue(1 <= n['CALL_MAX'] <= n['KILL_BY'] - n['START_BY'] - 3)
+        # kill_unit's wait between looks: half a second, as the agent's budget above counts it (tests use a copy).
+        self.assertIn('\nKILL_TRIES=10\nKILL_LOOK=0.5\n', text)
+        self.assertIn('    sleep "$KILL_LOOK"\n', text)
 
     def test_start_stop_max_is_the_walls_own(self):
         """Issue #365 item 1: start's STOP_MAX and the walls' are one number (each refuses what the other would)."""

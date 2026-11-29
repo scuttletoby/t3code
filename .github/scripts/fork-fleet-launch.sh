@@ -1435,8 +1435,10 @@ STOP_MAX=300
 # systemd before 250 has not (and so cannot add to RuntimeMaxSec either).
 JOB_SHOW=(TimeoutStopUSec TimeoutAbortUSec RuntimeMaxUSec RuntimeRandomizedExtraUSec KillMode SendSIGKILL
   FinalKillSignal Type LoadState ActiveState ControlGroup)
-# How often kill_unit looks (every half second) for the unit to be gone before it says it could not kill it.
+# How often kill_unit looks for the unit to be gone before it says it could not kill it, and how long it waits between
+# two looks (seconds; a test runs a copy with a shorter wait, so its ten looks take no 5 s each).
 KILL_TRIES=10
+KILL_LOOK=0.5
 # By when (seconds after this launcher began: bash's SECONDS) systemd-run must have returned (issue #656), and the
 # least time it may have (#667: see start). The lock wait counts: it is part of the agent's 100 s too.
 START_BY=80
@@ -1546,15 +1548,15 @@ systemctl_by() {
 }
 
 # Kills unit $1, which ran as runner user $2 (SIGKILL to all its processes, then a stop, so nothing starts them again),
-# and looks every half second, KILL_TRIES times and not past KILL_BY, until systemd shows it inactive or failed with no
-# ControlGroup (one --collect removed shows that too) and $2 has no process left. systemd keeps a stopped unit's cgroup
-# while processes are left in it (issue #656: a KillMode=process or none stops only the main one, and the unit shows
-# inactive while the rest run on), and lets it go once it is empty; older systemd lets it go anyway, so the runner
-# user's own processes are counted too (#667: free_user gives each job a user no other process has). `show --all`:
-# some systemd versions leave out a property that is empty, as ControlGroup is for a unit that is gone, unless --all
-# is given (it still prints only the -p keys). Prints "killed", or "gone" when the kill failed (no such unit: a
-# systemd-run that never made it) but nothing of it is left. Fails, printing what it last showed (nothing when show
-# failed) and whether the kill itself failed, when it never does: a kill or stop may fail (D-Bus), and then a unit
+# and looks every KILL_LOOK s (half a second), KILL_TRIES times and not past KILL_BY, until systemd shows it inactive or
+# failed with no ControlGroup (one --collect removed shows that too) and $2 has no process left. systemd keeps a stopped
+# unit's cgroup while processes are left in it (issue #656: a KillMode=process or none stops only the main one, and the
+# unit shows inactive while the rest run on), and lets it go once it is empty; older systemd lets it go anyway, so the
+# runner user's own processes are counted too (#667: free_user gives each job a user no other process has).
+# `show --all`: some systemd versions leave out a property that is empty, as ControlGroup is for a unit that is gone,
+# unless --all is given (it still prints only the -p keys). Prints "killed", or "gone" when the kill failed (no such
+# unit: a systemd-run that never made it) but nothing of it is left. Fails, printing what it last showed (nothing when
+# show failed) and whether the kill itself failed, when it never does: a kill or stop may fail (D-Bus), and then a unit
 # that ignores the stop, or what it left, runs on.
 kill_unit() {
   local out state='' cg='' line i killed=1 uid procs rc
@@ -1579,7 +1581,7 @@ kill_unit() {
       ((rc == 0)) || procs="; pgrep failed ($rc)"
     fi
     ((i + 1 < KILL_TRIES && SECONDS < KILL_BY)) || break
-    sleep 0.5
+    sleep "$KILL_LOOK"
   done
   if [[ -z $state ]]; then
     printf 'unreadable'
