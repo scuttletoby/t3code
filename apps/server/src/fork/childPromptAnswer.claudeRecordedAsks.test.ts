@@ -113,8 +113,8 @@ const approvalOf = (permissionMode: Recording["initPermissionMode"], ask: Record
     approval: {
       requestId,
       requestKind: requestKind as ProviderRequestKind,
-      fullAccessOverride: presentation.fullAccessOverride,
-      options: presentation.options,
+      // The whole presentation: a field the adapter adds later (an accept mark) reaches the planner too.
+      ...presentation,
     } satisfies NonNullable<ChildPromptAnswerInput["approval"]>,
   };
 };

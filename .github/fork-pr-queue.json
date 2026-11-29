@@ -42,13 +42,18 @@
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
           ".github/fork-windows-tests-upstream.json",
-          "apps/server/src/fork/childPromptAnswer.ts",
           "docs/fork/gate-trust.md",
           "fork-ci/**",
           "fork-kit/gh-apps/**",
           "fork-kit/review/**"
         ],
         "lenses": ["merge-path", "state"]
+      },
+      {
+        "name": "answer-rules",
+        "weight": "critical",
+        "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
+        "lenses": ["code", "merge-path", "state"]
       },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],
