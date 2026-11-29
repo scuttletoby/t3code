@@ -26,16 +26,17 @@ answer is never free (a note says why). A signal that is
 there but unreadable is "elevated": then only the rule's floors admit, never the budget; facts that cannot be read
 admit nothing.
 
-Reservations: lines `<MB or kind> <folder> [until=YYYY-MM-DD] [ttl=DUR] [idle=DUR]` (#861: reservation_files,
-release_idle) in *.conf files of $T3_CAPACITY_RESERVE_DIR, else
+Reservations: lines `<MB or kind> <folder> [until=YYYY-MM-DD or ISO UTC time] [ttl=DUR] [idle=DUR]` (#861:
+reservation_files, line_end, release_idle) in *.conf files of $T3_CAPACITY_RESERVE_DIR, else
 ~/.config/t3-capacity/reserve.d. A folder matches itself and what is below it, never a sibling that shares its
 first letters (`/x/app` is not `/x/app-x`); its real path (links resolved) matches too. Each holds MB less what
 its user's processes working in the folder use (RssAnon + RssShmem + VmSwap), and less what the agents and heavy
 jobs with a process working in it still owe the rule (their cost less their demand: that room is held as their debt
 already, so it is counted once, #923). A process counts toward one reservation only (the deepest folder holding it,
 then the first by name), and a piece's debt is split over its processes by their use, so no debt is taken off two
-reservations (#945). It does not hold back a caller whose working folder is in it; past its until date or ttl, or
-broken, it holds nothing (a note says so). Every person's readable reservations count in the full tier too (#800).
+reservations (#945). It does not hold back a caller whose working folder is in it. Every line ends: at its until=
+or ttl=, else RESERVE_DEFAULT_DAYS (7) after its file was last written; past its end, or broken, it holds nothing (a
+note says so; t3-capacity prints the "expired" ones on a line of their own). Every person's readable reservations count in the full tier too (#800).
 
 Readings are kept 5 seconds in /run/user/<uid>/heavy-facts-v<version>-<hash of the settings>.json, one file per
 version and settings, so callers of one user with other settings (slice, queue, reservations folder) or another
@@ -62,7 +63,8 @@ import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 5                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 6                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+#                                                 6: reservations until/ends (every reservation ends)
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -268,18 +270,82 @@ def duration(text):
     return int(m.group(1)) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[m.group(2)]
 
 
-def reservation_files(cfg_dir, now, owner=None, size=None):
-    """The reservations in one reserve.d: ([{name, prefixes, mb, useMb, owedMb, uid, idleAt, procs}], notes, blind).
-    owner: None for the caller's own folder (missing or unreadable files hold nothing, as before); (name, uid) for
-    another user's (the machine tier): a folder or file that is there but cannot be read is 'blind' (never free),
-    and only plain files are read (no FIFO can stop the reading). A line is `<MB or kind> <folder> [until=DATE]
-    [ttl=DUR] [idle=DUR]` (#861): a kind is sized by size(kind), the rule's cost for it (learned from heavy's peaks);
-    ttl ends it DUR after its file was last written (touch it to renew); idle (see release_idle) lets it hold
-    nothing once nobody works in its folder and its file was not written for DUR. An unknown word is ignored with a
-    note, never read as a smaller size."""
-    today = now.date()
+RESERVE_DEFAULT_DAYS = 7                        # a line without until= ends this long after its file was written
+LAST_END_S = datetime.datetime(9000, 1, 1, tzinfo=datetime.timezone.utc).timestamp()   # every later end is this
+FUTURE_SLACK_SECONDS = 300                      # a file time this far ahead of the clock is "in the future"
+EXPIRED_RE = re.compile(r'^reservation \S+ expired\b')    # the notes t3-capacity prints on their own line
+
+
+def end_text(end_s, date_only):
+    """An end as the reservation line writes it: the date for until=YYYY-MM-DD (it holds through that UTC day), else
+    the UTC minute it ends at."""
+    t = datetime.datetime.fromtimestamp(end_s, datetime.timezone.utc)
+    if date_only:
+        return (t - datetime.timedelta(days=1)).date().isoformat()
+    return t.strftime('%Y-%m-%dT%H:%MZ')
+
+
+def until_end(value):
+    """(end in seconds since the epoch, whether it was a date) of an until= value, ValueError when it is neither
+    YYYY-MM-DD (it holds through that UTC day) nor an ISO time (Z, an offset, or none: UTC)."""
+    if re.match(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z', value):
+        d = datetime.date.fromisoformat(value)
+        return datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.timezone.utc).timestamp() + 86400, True
+    if not re.match(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:?[0-9]{2})?\Z', value):
+        raise ValueError(f'{value!r} is not a date (YYYY-MM-DD) or an ISO UTC time (YYYY-MM-DDTHH:MMZ)')
+    t = datetime.datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+    t = t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+    return t.timestamp(), False
+
+
+def line_end(words, mtime, now_s):
+    """When one reservation line ends: (end in seconds, how: 'until', 'ttl' or 'default', its text, notes). Every
+    line has an end (owner 2026-11-28: a temporary reservation stayed for 13 days and nobody was told): the earliest
+    of its until= and ttl= (from its file's time), else RESERVE_DEFAULT_DAYS after its file was last written. A bad
+    until= or ttl= is a note and the line ends as without it (never sooner than it would, never never)."""
+    ends, notes = [], []
+    for w in words[2:]:
+        key, _eq, value = w.partition('=')
+        try:
+            if key == 'until':
+                end, date_only = until_end(value)
+                ends.append((end, 'until', date_only))
+            elif key == 'ttl':
+                ends.append((mtime + duration(value), 'ttl', False))
+        except (ValueError, OverflowError) as e:
+            notes.append(f'{key}= not read ({e}): it ends as without it')
+    if not ends:
+        ends.append((mtime + RESERVE_DEFAULT_DAYS * 86400, 'default', False))
+    end, how, date_only = min(ends)
+    if end > LAST_END_S:                        # past what a date can show (until=9999-12-31, a ttl in days past year 9000)
+        end, date_only = LAST_END_S, False
+    return end, how, end_text(end, date_only), notes
+
+
+def expired_note(name, how, text):
+    """The note of a line past its end: what t3-capacity prints on a line of its own (EXPIRED_RE)."""
+    why = {'until': f'its until={text} is over',
+           'ttl': f'its ttl= since its file was last written ended {text} (touch the file to renew it)',
+           'default': f'it has no until=, so it ended {text}, {RESERVE_DEFAULT_DAYS} days after its file was last '
+                      f'written'}[how]
+    return f'reservation {name} expired: {why}; it holds nothing: delete the line (or give it a new until=)'
+
+
+def reservation_files(cfg_dir, now, owner=None, size=None, listing=None):
+    """The reservations in one reserve.d: ([{name, prefixes, mb, useMb, owedMb, uid, idleAt, procs, until, ends}],
+    notes, blind). owner: None for the caller's own folder (missing or unreadable files hold nothing, as before);
+    (name, uid) for another user's (the machine tier): a folder or file that is there but cannot be read is 'blind'
+    (never free), and only plain files are read (no FIFO can stop the reading). A line is `<MB or kind> <folder>
+    [until=DATE or ISO time] [ttl=DUR] [idle=DUR]` (#861): a kind is sized by size(kind), the rule's cost for it
+    (learned from heavy's peaks); ttl ends it DUR after its file was last written (touch it to renew); idle (see
+    release_idle) lets it hold nothing once nobody works in its folder and its file was not written for DUR. Every
+    line ends (line_end): one without until= or ttl= RESERVE_DEFAULT_DAYS after its file was last written. An
+    unknown word is ignored with a note, never read as a smaller size. listing: a list that gets one entry per line
+    and per file that cannot be read (`t3-capacity --reservations`, the gardener's reminder), the same reading."""
+    now_s = now.timestamp()
     out, notes, blind = [], [], []
     tag = f'{owner[0]}:' if owner else ''
+    listed, listing = listing is not None, [] if listing is None else listing
     try:
         files = sorted(f for f in os.listdir(cfg_dir) if f.endswith('.conf'))
     except (FileNotFoundError, NotADirectoryError):
@@ -287,6 +353,9 @@ def reservation_files(cfg_dir, now, owner=None, size=None):
     except OSError as e:
         if owner:
             blind.append(f'reservations of user {owner[0]} cannot be read ({e.strerror or e}): never free here')
+        else:
+            notes.append(f'the reservations folder cannot be read ({e.strerror or e}): its reservations hold nothing')
+        listing.append({'file': None, 'line': None, 'state': 'unreadable', 'note': f'{e.strerror or e}'})
         return out, notes, blind
     for f in files:
         try:
@@ -307,41 +376,48 @@ def reservation_files(cfg_dir, now, owner=None, size=None):
                 blind.append(f'reservation {tag}{f} cannot be read ({e.__class__.__name__}): never free here')
             else:
                 notes.append(f'reservation {f} cannot be read ({e.__class__.__name__}): holds nothing')
+            listing.append({'file': f, 'line': None, 'state': 'unreadable', 'note': e.__class__.__name__})
             continue
+        future = st.st_mtime > now_s + FUTURE_SLACK_SECONDS
         for n, line in enumerate(lines, 1):
             words = line.split()
             if not words or words[0].startswith('#'):
                 continue
-            until = [w[6:] for w in words[2:] if w.startswith('until=')]
+            entry = {'file': f, 'line': n, 'state': 'ignored', 'note': None}
+            listing.append(entry)
             try:
                 if not (len(words) >= 2 and words[1].startswith('/')
                         and (words[0].isdigit() or size is not None and KIND_RE.match(words[0]))):
                     raise ValueError('not "<MB or kind> <absolute folder>"')
-                if until and datetime.date.fromisoformat(until[0]) < today:
-                    notes.append(f'reservation {tag}{f}:{n} ended {until[0]}: holds nothing')
-                    continue
+                end, how, text, more = line_end(words, st.st_mtime, now_s)
                 mb = int(words[0]) if words[0].isdigit() else size(words[0])
-            except ValueError as e:
+            except (ValueError, OverflowError) as e:
                 notes.append(f'reservation {tag}{f}:{n} ignored ({e})')
+                entry['note'] = str(e)
                 continue
-            # ttl= and idle= only ever let a line hold less once they are read whole: a bad one is a note and the
-            # line holds as if it were not there (never less than before #861)
-            ends = {}
+            notes += [f'reservation {tag}{f}:{n}: {m}' for m in more]
+            entry.update(mb=mb, kind=None if words[0].isdigit() else words[0], folder=words[1], until=text,
+                         endsAt=datetime.datetime.fromtimestamp(end, datetime.timezone.utc).isoformat(
+                             timespec='seconds'), endsFrom=how, fileTimeFuture=future and how != 'until',
+                         folderMissing=listed and not os.path.isdir(words[1]), note='; '.join(more) or None)
+            if end <= now_s:
+                entry['state'] = 'expired'
+                notes.append(expired_note(f'{tag}{f}:{n}', how, text))
+                continue
+            entry['state'] = 'active'
+            # idle= only ever lets a line hold less once it is read whole: a bad one is a note and the line holds
+            # as if it were not there (never less than before #861)
+            idle_at = None
             for w in words[2:]:
                 key, _eq, value = w.partition('=')
-                if key in ('ttl', 'idle'):
+                if key == 'idle':
                     try:
-                        ends[key] = st.st_mtime + duration(value)
+                        idle_at = st.st_mtime + duration(value)
                     except ValueError as e:
                         notes.append(f'reservation {tag}{f}:{n}: {key}= not read ({e}): it holds as without it')
-            if ends.get('ttl') is not None and ends['ttl'] < now.timestamp():
-                notes.append(f'reservation {tag}{f}:{n} ended: its ttl= since its file was last written is over; '
-                             f'holds nothing (touch the file to renew it)')
-                continue
-            idle_at = ends.get('idle')
             out.append({'name': tag + f[:-5], 'prefixes': folder_prefixes(words[1]), 'mb': mb,
                         'useMb': 0, 'owedMb': 0, 'uid': owner[1] if owner else os.getuid(), 'idleAt': idle_at,
-                        'procs': 0})
+                        'procs': 0, 'until': text, 'ends': end})
     return out, notes, blind
 
 
@@ -1187,7 +1263,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=()):
            'queue': readings['queue'], 'cpu': {'cores': facts['cpuCores'], 'load1': readings['load1'],
                                                'pressureSome10': (readings.get('cpu') or {}).get('pressureSome10')},
            'reservations': [{'name': r['name'], 'mb': r['mb'], 'useMb': math.floor(r['useMb']),
-                             'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds)} for r in readings['reservations']],
+                             'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
+                            for r in readings['reservations']],
            'notes': list(readings['notes'])}
     if not free and roomy:
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
@@ -1671,6 +1748,23 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
     return ('busy' if why else verdict), why, '; '.join(notes) or None
 
 
+def reserve_dir():
+    """This user's reservations folder: $T3_CAPACITY_RESERVE_DIR, else ~/.config/t3-capacity/reserve.d."""
+    return os.environ.get('T3_CAPACITY_RESERVE_DIR') or os.path.join(os.path.expanduser('~'), '.config', 't3-capacity',
+                                                                     'reserve.d')
+
+
+def reservation_listing(now=None):
+    """`t3-capacity --reservations`: every line of this user's reserve.d as reservation_files reads it, one entry
+    each (state active, expired, ignored or unreadable; MB or kind, folder, until (its end as written), endsFrom
+    (until, ttl or default), folderMissing, fileTimeFuture). Reads only; for the gardener's daily reminder."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    folder, listing = reserve_dir(), []
+    _res, notes, _blind = reservation_files(folder, now, size=lambda kind: None, listing=listing)
+    return {'v': 1, 'dir': folder, 'at': now.isoformat(timespec='seconds'), 'defaultDays': RESERVE_DEFAULT_DAYS,
+            'entries': listing, 'notes': notes}
+
+
 def facts_main(argv, slice_name, queue_root, hq, now=None):
     """The `heavy facts` verb. slice_name, queue_root: heavy's settings; hq: lib/heavy_queue.py (learned costs)."""
     if argv in (['--help'], ['-h']):            # also the installer's self-test: the rule must load from this copy
@@ -1700,8 +1794,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             return out
         where = {'slice': slice_name, 'learned': learned,
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
-                 'reserveDir': os.environ.get('T3_CAPACITY_RESERVE_DIR') or os.path.join(
-                     os.path.expanduser('~'), '.config', 't3-capacity', 'reserve.d')}
+                 'reserveDir': reserve_dir()}
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         where['holds'] = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
