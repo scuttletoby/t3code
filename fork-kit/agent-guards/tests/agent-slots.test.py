@@ -1,16 +1,34 @@
 """Tests of fork-kit/agent-guards/bin/agent-slots (UserPromptSubmit: a context line of agent slots and the ready
 queue; Stop: block once while slots are free and the ready queue has items), for the sessions listed in sessionsFile
-only. The process count comes from a stand-in `pgrep` on PATH. Read only: it writes nothing.
+only. The count is T3's slot gate's, from agent-slots.json beside the server-runtime.json that t3ServerState names
+(written by apps/server/src/fork/agentSlotsCountFile.ts, whose file name and interval these tests read), else a
+stand-in `pgrep` on PATH counts processes. Read only: it writes nothing.
 
   python3 -I -B fork-kit/agent-guards/tests/agent-slots.test.py
 """
-import json, os, shutil, sys, tempfile, unittest
+import datetime, json, os, re, shutil, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 
 HOOK = 'agent-slots'
 QUEUE = '# Queue\n\n## Ready\n- first item\n- second item\n\n## Later\n- not ready\n'
+SERVER_SOURCE = os.path.join(os.path.dirname(os.path.dirname(fx.KIT)), 'apps', 'server', 'src', 'fork',
+                             'agentSlotsCountFile.ts')
+
+
+def server_constants():
+    """The count file's name and its write interval in seconds, from the server's source."""
+    with open(SERVER_SOURCE) as f:
+        source = f.read()
+    name = re.search(r'AGENT_SLOTS_COUNT_FILE = "([^"]+)"', source).group(1)
+    interval = int(re.search(r'AGENT_SLOTS_COUNT_INTERVAL = Duration\.seconds\((\d+)\)', source).group(1))
+    return name, interval
+
+
+def iso(seconds_ago=0):
+    t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds_ago)
+    return t.strftime('%Y-%m-%dT%H:%M:%S.') + f'{t.microsecond // 1000:03d}Z'
 
 
 class Slots(unittest.TestCase):
@@ -39,6 +57,32 @@ class Slots(unittest.TestCase):
         section = dict({'sessionsFile': self.sessions, 'queue': self.queue, 'note': 'at most 4 build agents'},
                        **keys)
         self.machine = fx.machine_file(self.tmp, {'agentSlots': section})
+
+    def t3(self, slots=None, pid=4242, file_pid=None, age=0, runtime=True, count=True, raw=None, **keys):
+        """A T3 home: server-runtime.json for `pid`, and the server's count file beside it."""
+        home = os.path.join(self.tmp, 't3-home', 'userdata')
+        os.makedirs(home, exist_ok=True)
+        state = os.path.join(home, 'server-runtime.json')
+        name = server_constants()[0]
+        for path in (state, os.path.join(home, name)):
+            if os.path.lexists(path):
+                os.unlink(path)
+        if runtime:
+            with open(state, 'w') as f:
+                json.dump({'version': 1, 'pid': pid, 'host': '127.0.0.1', 'port': 3773, 'origin': 'x',
+                           'startedAt': iso(600)}, f)
+        if count:
+            with open(os.path.join(home, name), 'w') as f:
+                f.write(raw if raw is not None else json.dumps(
+                    {'version': 1, 'pid': pid if file_pid is None else file_pid, 'writtenAt': iso(age),
+                     'slots': slots}))
+        self.configure(t3ServerState=state, **keys)
+        return home
+
+    def context(self):
+        r = self.run_hook('UserPromptSubmit')
+        self.assertEqual((r.returncode, fx.answer(r)), (0, 'context'), r.stderr)
+        return json.loads(r.stdout)['hookSpecificOutput']['additionalContext']
 
     def run_hook(self, event, sid='orch-1', **extra):
         return fx.run_hook(HOOK, dict({'hook_event_name': event, 'session_id': sid}, **extra), self.machine,
@@ -95,6 +139,73 @@ class Slots(unittest.TestCase):
         line = json.loads(r.stdout)['hookSpecificOutput']['additionalContext']
         self.assertTrue(line.startswith('Agent slots: 3/4 codex processes alive, 1 free. Ready queue'), line)
         self.assertIn('1 item(s): only one.', line)
+
+    def test_the_count_is_t3s_slot_gate_when_t3ServerState_names_it(self):
+        self.pgrep(9)                                               # processes would say 1 free
+        self.t3({'used': 2, 'max': 6})
+        self.assertEqual(self.context(), f'Agent slots: 2/6 taken in T3\'s slot gate, 4 free (at most 4 build '
+                                         f'agents). Ready queue ({self.queue}): 2 item(s): first item; second item.')
+        self.assertEqual(fx.answer(self.run_hook('Stop')), 'refused')
+        self.t3({'used': 6, 'max': 6})                              # full in T3: a stop passes, whatever pgrep says
+        self.pgrep(0)
+        self.assert_passed(self.run_hook('Stop'))
+
+    def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
+        self.t3({'used': 6, 'max': 6})
+        self.assert_passed(self.run_hook('Stop'))
+        self.t3({'used': 5, 'max': 6})                              # the gate no longer counts the child
+        self.assertIn("5/6 taken in T3's slot gate, 1 free", self.context())
+        self.assertEqual(fx.answer(self.run_hook('Stop')), 'refused')
+
+    def test_no_machine_limit_in_t3_uses_maxAlive(self):
+        self.t3({'used': 1, 'max': None}, maxAlive=4)
+        self.assertIn("1/4 taken in T3's slot gate (no machine limit there; maxAlive here), 3 free", self.context())
+
+    def test_a_count_it_cannot_trust_falls_back_to_processes_and_says_why(self):
+        name = server_constants()[0]
+        cases = [
+            ('no server', dict(runtime=False), 'T3 is not running (no server-runtime.json)'),
+            ('no count file', dict(count=False), f'T3 wrote no {name}'),
+            ('another process', dict(file_pid=99), f'{name} is from another T3 process'),
+            ('stale', dict(age=600), f'{name} is stale (600 s old)'),
+            ('from the future', dict(age=-600), f'{name} is stale (-600 s old)'),
+            ('slots off', dict(slots=None), "T3's agent slots are off, or it could not count them"),
+            ('not json', dict(raw='{'), 'cannot read'),
+            ('other version', dict(raw=json.dumps({'version': 2})), f'{name} is not a version this hook reads'),
+            ('bad count', dict(slots={'used': -1, 'max': 6}), f'{name} holds no count this hook reads'),
+            ('bool count', dict(slots={'used': True, 'max': 6}), f'{name} holds no count this hook reads'),
+            ('zero max', dict(slots={'used': 1, 'max': 0}), f'{name} holds no count this hook reads'),
+            ('no time', dict(raw=json.dumps({'version': 1, 'pid': 4242, 'slots': {'used': 1, 'max': 6}})),
+             f'{name} has no time it was written'),
+        ]
+        for label, kw, why in cases:
+            with self.subTest(label):
+                kw.setdefault('slots', {'used': 1, 'max': 6})
+                self.t3(**kw)
+                line = self.context()
+                self.assertTrue(line.startswith('Agent slots: 3/10 claude processes alive (T3\'s slot count not '
+                                                f'read: {why}'), line)
+                self.assertIn(', 7 free (at most 4 build agents).', line)
+
+    def test_a_link_or_a_fifo_is_not_read(self):
+        home = self.t3({'used': 1, 'max': 6})
+        name = server_constants()[0]
+        real = os.path.join(self.tmp, 'elsewhere.json')
+        os.rename(os.path.join(home, name), real)
+        os.symlink(real, os.path.join(home, name))
+        self.assertIn('processes alive (T3\'s slot count not read: cannot read', self.context())
+        os.unlink(os.path.join(home, name))
+        os.mkfifo(os.path.join(home, name))                          # nobody writes: it must not wait
+        self.assertIn('processes alive (T3\'s slot count not read: cannot read', self.context())
+
+    def test_its_stale_limit_outlasts_the_servers_interval(self):
+        name, interval = server_constants()
+        self.assertEqual(name, 'agent-slots.json')
+        self.assertGreaterEqual(90, 3 * interval)
+        with open(os.path.join(fx.KIT, 'bin', HOOK)) as f:
+            hook = f.read()
+        self.assertIn(f"COUNT_FILE = '{name}'", hook)
+        self.assertIn('STALE_SECONDS = 90', hook)
 
     def test_a_missing_pgrep_or_odd_input_never_breaks_a_call(self):
         os.unlink(os.path.join(self.bin, 'pgrep'))
