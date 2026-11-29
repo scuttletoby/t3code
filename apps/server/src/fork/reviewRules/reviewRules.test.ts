@@ -163,6 +163,20 @@ describe("the shared vectors", () => {
     }
   });
 
+  // review_judge.test.py's test_a_wrapped_not_safe_to_merge_holds_only_an_unmarked_comment: only a comment without the
+  // lens marker reads `not safe to merge` prose; a lens report reads its labels and verdict.
+  it("a wrapped not safe to merge holds only an unmarked comment", () => {
+    const wrapped = V.findings.filter((f: { group: string }) => f.group === "wrapped");
+    assert.lengthOf(wrapped, 19);
+    for (const f of wrapped) {
+      assert.isTrue(f.unmarked, f.name);
+      const said = readFindings(f.body)[0].filter(([, text]) =>
+        text.startsWith("the report says NOT SAFE"),
+      );
+      assert.deepStrictEqual(said, [], f.name);
+    }
+  });
+
   it("every scan", () => {
     assert.isAtLeast(V.scans.length, 31);
     for (const s of V.scans)
@@ -183,6 +197,7 @@ describe("the shared vectors", () => {
     assert.isAtLeast(V.linear.length, 17);
     const fns: Record<string, (body: string) => unknown> = {
       read_findings: (body) => readFindings(body),
+      read_findings_unmarked: (body) => readFindings(body, true),
       lens_problem: (body) => lensProblem(body, V.override_prefix),
     };
     for (const v of V.linear) {

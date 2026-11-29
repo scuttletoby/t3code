@@ -6,7 +6,7 @@
  */
 import * as Schema from "effect/Schema";
 
-import { fold, readFindings } from "./findings.ts";
+import { fold, readFindings, readsSafeToMerge } from "./findings.ts";
 
 import {
   ALNUM,
@@ -35,7 +35,7 @@ const TAG_OPEN = /<\/?[A-Za-z]/gu;
 const TAG_NARROW = /<\/?[A-Za-z][^<>]*>/gu;
 const LINK_NARROW = /!?\[([^[\]]*)\]\([^()]*\)/gu;
 const EDGE_UNDERSCORES = new RegExp(`(?<!${ALNUM})_+|_+(?!${ALNUM})`, "gu");
-const LEADING_MARKERS = new RegExp(
+export const LEADING_MARKERS = new RegExp(
   `^${S}*(?:(?:>|[-+•](?=${S}|$)|\\p{Nd}{1,9}[.)](?=${S}|$)|#{1,6}(?=${S}|$)|~{3,}|\\[[ xX]\\](?=${S}|$))${S}*)*`,
   "u",
 );
@@ -134,7 +134,7 @@ function stripLinks(text: string): string {
 }
 
 /** Markdown that can hide a word, gone: tags, links, `*`, backticks, `|`, `_` at a word edge. */
-function cleanInline(text: string, narrow = false): string {
+export function cleanInline(text: string, narrow = false): string {
   const t = narrow
     ? text.replace(TAG_NARROW, "").replace(LINK_NARROW, "$1")
     : stripLinks(stripTags(text));
@@ -208,14 +208,18 @@ export function fenceStep(fence: string | null, line: string): [string | null, b
   return m ? [m[1] ?? m[2]!, true] : [null, false];
 }
 
-/** The lines outside fences, 4-space/tab indented blocks and quotes (lens.plain_lines). */
-function plainLines(body: string): string[] {
+/**
+ * The lines outside fences, 4-space/tab indented blocks and quotes (lens.plain_lines). blank: every other line is an
+ * empty one in its place, so the lines keep their places and paragraphs.
+ */
+export function plainLines(body: string, blank = false): string[] {
   const out: string[] = [];
   let fence: string | null = null;
   for (const line of splitlines(body)) {
     let fenced: boolean;
     [fence, fenced] = fenceStep(fence, line);
     if (!fenced && !isBlank(line) && !/^(?: {4}|\t| {0,3}>)/u.test(line)) out.push(line);
+    else if (blank) out.push("");
   }
   return out;
 }
@@ -309,7 +313,8 @@ function readProblem(body: string, narrow: boolean): string | null {
   if (
     normed.some((line) => READ_AT_RE.test(line)) ||
     plain.some((line) => LOOKS_RE.test(norm(line))) ||
-    plain.slice(0, TOP_LINES).some(looksHeading)
+    plain.slice(0, TOP_LINES).some(looksHeading) ||
+    readsSafeToMerge(body, narrow) // `safe to merge` hard-wrapped in one paragraph
   )
     return start;
   return null;

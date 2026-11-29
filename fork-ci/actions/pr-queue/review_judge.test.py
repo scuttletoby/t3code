@@ -218,7 +218,7 @@ class Findings(unittest.TestCase):
         sizes = {g: len(group(g)) for g in ('finding', 'clean', 'section', 'one-kind', 'one-label', 'mention', 'named',
                                             'python-text', 'wrapped')}
         self.assertEqual(sizes, {'finding': 58, 'clean': 37, 'section': 9, 'one-kind': 9, 'one-label': 4,
-                                 'mention': 8, 'named': 8, 'python-text': 13, 'wrapped': 11})
+                                 'mention': 8, 'named': 8, 'python-text': 13, 'wrapped': 19})
         self.assertEqual(sum(sizes.values()), len(FINDINGS))
 
     def test_a_wrapped_not_safe_to_merge_holds_only_an_unmarked_comment(self):
@@ -478,8 +478,8 @@ class SharedVectors(unittest.TestCase):
             with self.subTest(v['name']):
                 body = ''.join(text * times for text, times in v['parts'])
                 start = time.monotonic()
-                if v['fn'] == 'read_findings':
-                    said, section = rj.read_findings(body)
+                if v['fn'] in ('read_findings', 'read_findings_unmarked'):
+                    said, section = rj.read_findings(body, v['fn'] == 'read_findings_unmarked')
                     got = [[list(f) for f in said], section]
                 else:
                     self.assertEqual(v['fn'], 'lens_problem')

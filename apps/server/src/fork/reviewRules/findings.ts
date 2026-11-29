@@ -2,7 +2,14 @@
  * Port of review_judge.read_findings (fork-ci/actions/pr-queue), held to the shared vectors. A report has a findings
  * section only with both a blocker and a major label: with one alone, a major in a form not read would pass as clean.
  */
-import { fenceStep, lensHeader, normLine } from "./lensComment.ts";
+import {
+  LEADING_MARKERS,
+  cleanInline,
+  fenceStep,
+  lensHeader,
+  normLine,
+  plainLines,
+} from "./lensComment.ts";
 import {
   ALNUM,
   B,
@@ -55,6 +62,10 @@ const HEADING_RE = new RegExp(`^ {0,3}#{1,6}(?:${S}|$)`, "u");
 const TABLE_RE = new RegExp(`^${S}*\\|`, "u");
 /** A list item starts a paragraph (wrappedNotSafe): review_judge.LIST_ITEM_RE. */
 const LIST_ITEM_RE = new RegExp(`^${S}*(?:[-*+]|\\p{Nd}{1,9}[.)])(?:${S}|$)`, "u");
+/** lens.Review.readProblem over a paragraph (readsSafeToMerge): review_judge.SAFE_TO_MERGE_RE. */
+const SAFE_TO_MERGE_RE = re(`${B}safe${S}+to${S}+merge${B}`);
+/** review_judge.BR_RE: a `<br>` line break is a space, as it renders; each try runs to the next `<` or `>`. */
+const BR_RE = new RegExp(`<br(?=[${WS}/>])[^<>]*>`, "giu");
 const TABLE_RULE_RE = new RegExp(`^\\|?${S}*:?-+:?${S}*(?:\\|${S}*:?-+:?${S}*)*\\|?$`, "u");
 const LEAD_PLAIN = /^[^\p{L}\p{N}_[(]+/u;
 const LEAD_NONE = /^[^\p{L}\p{N}_\-\u2014\u2013([]+/u;
@@ -93,8 +104,9 @@ function kindOf(m: RegExpExecArray | RegExpMatchArray): Kind {
   return word.startsWith("block") ? "blocker" : word.startsWith("major") ? "major" : "minor";
 }
 
-const plain = (line: string, narrow: boolean) =>
-  strip(normLine(fold(line), narrow).replace(LEAD_PLAIN, "").replace(WS_RUN, " "));
+/** review_judge._tidy: leading symbols gone, each run of whitespace one space. */
+const tidy = (text: string) => strip(text.replace(LEAD_PLAIN, "").replace(WS_RUN, " "));
+const plain = (line: string, narrow: boolean) => tidy(normLine(fold(line), narrow));
 const saysNothing = (text: string) => NONE_RE.test(strip(text).replace(LEAD_NONE, ""));
 
 /** The first content line under a bare label, or null when a heading, another label or the end comes first. */
@@ -199,7 +211,8 @@ function read(lines: ReadonlyArray<string>, narrow: boolean): Read {
 /**
  * review_judge.read_findings: [[kind, line] of each blocker and major in line order, has a findings section]. A first
  * line (the header or its title line) or a `verdict:` line saying NOT SAFE is a blocker. unmarked (no lens marker): the
- * first two lines are read as heading and title, and `not safe to merge` outside a fence is a blocker on any line.
+ * first two lines are read as heading and title, and `not safe to merge` outside a fence is a blocker on any line, or
+ * over the lines of one paragraph (wrappedNotSafe).
  */
 export function readFindings(
   body: string,
@@ -222,13 +235,17 @@ export function readFindings(
     let fenced: boolean;
     [fence, fenced] = fenceStep(fence, raw);
     if (fenced || found.has(i)) continue;
-    const line = plain(raw, false);
-    if (
-      (first.has(i) && NOT_SAFE_RE.test(line)) ||
-      VERDICT_NOT_SAFE_RE.test(line) ||
-      (unmarked && NOT_SAFE_TO_MERGE_RE.test(line))
-    ) {
-      found.set(i, ["blocker", cut(`the report says NOT SAFE: ${line}`, SHOW_FINDING)]);
+    // either way, as read(): a tag one way hides `not safe` the other way shows
+    for (const narrow of [false, true]) {
+      const line = plain(raw.replace(BR_RE, " "), narrow);
+      if (
+        (first.has(i) && NOT_SAFE_RE.test(line)) ||
+        VERDICT_NOT_SAFE_RE.test(line) ||
+        (unmarked && NOT_SAFE_TO_MERGE_RE.test(line))
+      ) {
+        found.set(i, ["blocker", cut(`the report says NOT SAFE: ${line}`, SHOW_FINDING)]);
+        break;
+      }
     }
   }
   if (unmarked) wrappedNotSafe(lines, found);
@@ -254,53 +271,94 @@ const lineAt = (starts: ReadonlyArray<number>, at: number): number => {
 };
 
 /**
- * review_judge._wrapped_not_safe: in an unmarked comment, `not safe to merge` hard-wrapped over the lines of one
- * paragraph is a blocker at the line it starts on, its text those lines joined with one space. A paragraph is a run of
- * lines outside fences that are not blank, no heading, table row or thematic break; a list item starts a new one. One
- * on a single line, or one that reaches a line already read as a finding, adds nothing.
+ * review_judge._wrapped_not_safe: in an unmarked comment, `not safe to merge` over the lines of one paragraph
+ * (paragraphs) is a blocker at the line it starts on, its text those lines joined with one space (rendered). Read both
+ * ways (cleanInline narrow or not). One the line rule read already, or one that reaches a line already read as a
+ * finding, adds nothing.
  */
 function wrappedNotSafe(
   lines: ReadonlyArray<string>,
   found: Map<number, [FindingKind, string]>,
 ): void {
-  const para: Array<[number, string]> = [];
-  const close = () => {
-    if (para.length > 1) {
+  for (const para of paragraphs(lines)) {
+    for (const narrow of [false, true]) {
+      const segs = rendered(lines, para, narrow);
       let text = "";
       const starts: number[] = [];
-      for (const [, line] of para) {
+      for (const seg of segs) {
         starts.push(text.length);
-        text += `${line} `;
+        text += `${seg} `;
       }
       for (const m of text.matchAll(NOT_SAFE_TO_MERGE_ALL)) {
         const a = lineAt(starts, m.index);
         const b = lineAt(starts, m.index + m[0].length - 1);
-        const span = para.slice(a, b + 1);
-        if (a < b && !span.some(([i]) => found.has(i)))
-          found.set(span[0]![0], [
+        const span: number[] = [];
+        for (let k = a; k <= b; k++) span.push(para[Math.min(k, para.length - 1)]!);
+        if (!span.some((i) => found.has(i)))
+          found.set(span[0]!, [
             "blocker",
-            cut(`the report says NOT SAFE: ${span.map(([, t]) => t).join(" ")}`, SHOW_FINDING),
+            cut(`the report says NOT SAFE: ${segs.slice(a, b + 1).join(" ")}`, SHOW_FINDING),
           ]);
       }
     }
-    para.length = 0;
-  };
+  }
+}
+
+/**
+ * review_judge._paragraphs: the line indexes of each paragraph, a run of lines outside fences that are not blank, a
+ * heading, a table row or a thematic break. A list item starts a new one; its indented next line goes on with it.
+ */
+function paragraphs(lines: ReadonlyArray<string>): number[][] {
+  const out: number[][] = [];
+  let para: number[] = [];
   let fence: string | null = null;
   for (const [i, raw] of lines.entries()) {
     let fenced: boolean;
     [fence, fenced] = fenceStep(fence, raw);
-    if (
+    const ends =
       fenced ||
       isBlank(raw) ||
       HEADING_RE.test(raw) ||
       TABLE_RE.test(raw) ||
-      RULE_LINE_RE.test(raw)
-    ) {
-      close();
-      continue;
+      RULE_LINE_RE.test(raw);
+    if (para.length > 0 && (ends || LIST_ITEM_RE.test(raw))) {
+      out.push(para);
+      para = [];
     }
-    if (LIST_ITEM_RE.test(raw)) close();
-    para.push([i, plain(raw, false)]);
+    if (!ends) para.push(i);
   }
-  close();
+  if (para.length > 0) out.push(para);
+  return out;
+}
+
+/**
+ * review_judge._rendered: a paragraph's words as GitHub renders them, one text per line. Its lines are read as one text
+ * joined at the line ends (a tag or link over a line end reads as it renders); a hard break and `<br>` are a space.
+ */
+function rendered(
+  lines: ReadonlyArray<string>,
+  para: ReadonlyArray<number>,
+  narrow: boolean,
+): string[] {
+  const raw = para.map((i) => hardBreak(lines[i]!)).join("\n");
+  const text = cleanInline(nfkc(fold(raw.replace(BR_RE, " "))), narrow);
+  return text.split("\n").map((seg) => tidy(strip(seg.replace(LEADING_MARKERS, ""))));
+}
+
+/** review_judge._hard_break: the line without the backslash of a hard line break (an odd run at its end). */
+function hardBreak(line: string): string {
+  let n = 0;
+  while (n < line.length && line[line.length - 1 - n] === "\\") n++;
+  return n % 2 ? line.slice(0, -1) : line;
+}
+
+/**
+ * review_judge.reads_safe_to_merge: `safe to merge` over the lines of one paragraph of the comment's plain lines
+ * (lensComment.plainLines): a report hard-wrapped there looks like one as it does on one line.
+ */
+export function readsSafeToMerge(body: string, narrow = false): boolean {
+  const lines = plainLines(body, true);
+  return paragraphs(lines).some((para) =>
+    SAFE_TO_MERGE_RE.test(rendered(lines, para, narrow).join(" ")),
+  );
 }

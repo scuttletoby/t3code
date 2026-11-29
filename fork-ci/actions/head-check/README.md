@@ -222,7 +222,8 @@ check on its own. If it holds an open finding (a `blocker:` or `major:` line
 that is not `none`, NOT SAFE on its first two lines or a `verdict:` line, or
 `not safe to merge` on any line outside a fenced code block, also when hard-wrapped over the lines of one
 paragraph) it blocks, as a `fail` row, whether or not a
-lens is required and whatever another read of that lens says. A required lens
+lens is required and whatever another read of that lens says. An override that
+is no person's clears none of its findings. A required lens
 such a comment was meant to be still fails as missing. In both cases the
 failure reason starts with the fix: how many comments look like a lens report
 without the marker, and to post a NEW comment whose first line is
