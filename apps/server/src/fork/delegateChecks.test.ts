@@ -73,6 +73,8 @@ describe("fork delegation checks: upstream seat calls", () => {
       beforeCreateThread: [createThreads, 1],
       // The remote path has no seat: it takes its target's own options through the same rule.
       remoteTarget: [delegateTask, 1],
+      // Placement P7: a worktree child for a linked machine, from the parent's pushed commit.
+      remoteWorktree: [delegateTask, 1],
       // A remote task's status reads its prompts there, over upstream's fixed false/null.
       remotePrompts: [remoteReadBody(source), 1],
     } as const;
@@ -113,8 +115,9 @@ describe("fork delegation checks: upstream seat calls", () => {
   it("the fork lines in the upstream file stay pinned", () => {
     // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
     // 8: endsTaskWait's seat (a module function) is one call. 9: seat 2's command id and input
-    // (the sub-agent's MCP profile pick: the child's id follows from the command id).
-    assert.strictEqual(count(source, "// Fork:"), 9);
+    // (the sub-agent's MCP profile pick: the child's id follows from the command id). 11: placement
+    // P7, seat 1's isolation and the remote path's pushed worktree child.
+    assert.strictEqual(count(source, "// Fork:"), 11);
   });
 });
 
@@ -258,7 +261,7 @@ const placementIn = (mode: "off" | "advise") =>
   );
 
 describe("fork delegation checks: placement advice (P6)", () => {
-  const ask = (isRetry: boolean) =>
+  const ask = (isRetry: boolean, isolation: "shared" | "worktree" | undefined) =>
     Effect.gen(function* () {
       const checks = yield* DelegateChecks.make(host);
       return yield* checks.beforeWorkspace({
@@ -266,6 +269,7 @@ describe("fork delegation checks: placement advice (P6)", () => {
         parent,
         requested: undefined,
         runtimeMode: undefined,
+        isolation,
         cwd: undefined,
         target,
       });
@@ -273,7 +277,7 @@ describe("fork delegation checks: placement advice (P6)", () => {
 
   it.effect("advise adds the pick to the reply's note and keeps the target", () =>
     Effect.gen(function* () {
-      const before = yield* ask(false);
+      const before = yield* ask(false, "worktree");
       assert.strictEqual(before.target.modelSelection, target.modelSelection);
       assert.isDefined(before.note);
       assert.isTrue(before.note.startsWith(PlacementAdvice.NOTE_PREFIX), before.note);
@@ -285,13 +289,24 @@ describe("fork delegation checks: placement advice (P6)", () => {
 
   it.effect("a retry adds no advice", () =>
     Effect.gen(function* () {
-      assert.deepStrictEqual(yield* ask(true), { target });
+      assert.deepStrictEqual(yield* ask(true, "worktree"), { target });
     }).pipe(Effect.provide(placementIn("advise"))),
+  );
+
+  // Placement P7: the seat gets the task's isolation; only a worktree child is placed.
+  it.effect.each([["shared"], [undefined]] as const)(
+    "advise: a shared child (isolation %s) gets no advice: it stays in this checkout",
+    ([isolation]) =>
+      Effect.gen(function* () {
+        const result = yield* ask(false, isolation);
+        assert.isUndefined(result.note);
+        assert.strictEqual(result.target.modelSelection, target.modelSelection);
+      }).pipe(Effect.provide(placementIn("advise"))),
   );
 
   it.effect("placement off adds no note", () =>
     Effect.gen(function* () {
-      assert.isUndefined((yield* ask(false)).note);
+      assert.isUndefined((yield* ask(false, "worktree")).note);
     }).pipe(Effect.provide(placementIn("off"))),
   );
 });
