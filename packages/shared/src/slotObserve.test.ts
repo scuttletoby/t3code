@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import agentLearning from "./capacity/agent-learning.json" with { type: "json" };
+
 import { CAPACITY_RULE, capacityLevel, type CapacityFacts } from "./capacityRule.ts";
 import {
   AGENT_PEAK_RUNS,
@@ -371,6 +373,18 @@ const runsOf = (kind: string, mb: number, count: number) => {
 };
 
 describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
+  it("agrees with the host kit on every case of agent-learning.json", () => {
+    expect(agentLearning.format).toBe("agent-learning/1");
+    for (const testCase of agentLearning.cases) {
+      let peaks: AgentPeaks = {};
+      for (const run of testCase.runs) peaks = recordAgentPeak(peaks, testCase.kind, run);
+      expect([testCase.name, learnedAgentMb(CAPACITY_RULE, peaks, testCase.kind)]).toEqual([
+        testCase.name,
+        testCase.expectMb,
+      ]);
+    }
+  });
+
   it("no run yet: the start cost; then the highest peak x 1.15, rounded up to 128 MB", () => {
     expect(learnedAgentMb(CAPACITY_RULE, {}, LIGHT_KIND)).toBe(LIGHT_MB);
     // 1000 x 1.15 = 1150, up to 9 x 128 = 1152.

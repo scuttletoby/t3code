@@ -1578,6 +1578,126 @@ class State(Case):
         self.assertEqual(sorted(os.listdir(os.path.join(run, str(UID)))), files)
 
 
+class AgentCosts(Case):
+    """#882 D5, the kit's half: agent scopes cost what agents here really use, learned from their finished scopes
+    with the server's numbers (capacity_rule.learned_agent_mb, held to agent-learning.json)."""
+
+    def state(self):
+        return os.path.join(self.m.home, '.local', 'state', 'heavy', hf.AGENT_RUNS_FILE)
+
+    def runs(self):
+        with open(self.state()) as f:
+            return json.load(f)
+
+    def finish(self, name, demand_mb, now=NOW):
+        """One agent scope that lived with demand_mb and ended; the reads see it live, then gone."""
+        self.m.agent(name, demand_mb)
+        self.facts('--kind', WRITER, '--fresh', now=now)
+        shutil.rmtree(self.m.root + f'{AGENTS}/t3code-{name}-0a1b2c3d.scope')
+
+    def test_a_fresh_machine_costs_the_start_value_until_enough_runs_ended(self):
+        self.m.agent('live', 250)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 250, 'no runs yet: the start cost')
+        for i in range(cr.AGENT_RUNS_TO_LOWER - 1):
+            self.finish(f'r{i}', 300)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(len(self.runs()['runs']), cr.AGENT_RUNS_TO_LOWER - 1)
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 250, 'few runs only raise a cost')
+        self.finish('last', 300)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        learned = cr.learned_agent_mb(RULE, [320] * cr.AGENT_RUNS_TO_LOWER, WRITER)
+        self.assertLess(learned, self.cost(WRITER))
+        self.assertEqual(d['memory']['owedMb'], learned - 250, 'ten ended scopes: their learned cost')
+        self.assertEqual(self.runs()['runs'], [320] * cr.AGENT_RUNS_TO_LOWER, 'a peak is kept rounded up to 32 MB')
+
+    def test_a_scope_keeps_its_highest_demand_and_one_big_run_raises_the_cost(self):
+        for i in range(cr.AGENT_RUNS_TO_LOWER):
+            self.finish(f'r{i}', 200)
+        self.m.agent('big', 300)
+        self.facts('--kind', WRITER, '--fresh')
+        self.m.agent('big', 1500)
+        self.facts('--kind', WRITER, '--fresh')
+        self.m.agent('big', 400)                    # it fell again: its peak stays
+        self.assertEqual(self.runs()['live'], {f'{AGENTS}/t3code-big-0a1b2c3d.scope': 1504})
+        shutil.rmtree(self.m.root + f'{AGENTS}/t3code-big-0a1b2c3d.scope')
+        self.m.agent('now', 100)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], cr.learned_agent_mb(RULE, [1504], WRITER) - 100)
+
+    def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
+        self.m.agent('a', 300)
+        self.facts('--kind', WRITER, '--fresh')
+        os.unlink(self.m.root + f'{AGENTS}/t3code-a-0a1b2c3d.scope/memory.stat')    # owes its full cost now
+        self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(self.runs(), {'v': 1, 'runs': [], 'live': {f'{AGENTS}/t3code-a-0a1b2c3d.scope': 320}})
+
+    def test_runs_again_or_two_callers_record_one_run_once(self):
+        self.finish('a', 300)
+        for _ in range(3):
+            self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(self.runs()['runs'], [320])
+
+    def test_a_missing_broken_old_or_newer_file_costs_the_start_value(self):
+        self.m.agent('now', 100)
+        os.makedirs(os.path.dirname(self.state()))
+        for text, written in (('{broken', True), ('', True), ('[]', True), ('{"v": 0, "runs": [1], "live": {}}', True),
+                              ('{"v": 1, "runs": "x", "live": {}}', True), ('{"v": 2, "runs": [], "live": {}}', False)):
+            with open(self.state(), 'w') as f:
+                f.write(text)
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+            self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100, text)
+            with open(self.state()) as f:
+                self.assertEqual(f.read() != text, written, text)
+        self.assertTrue(any('newer kit' in n for n in d['notes']), d['notes'])
+        hostile = {'v': 1, 'runs': [1] * 30 + [0, -4, 'x', True], 'live': {'rel': 5, '/x': -1, '/y': 'z'}}
+        with open(self.state(), 'w') as f:
+            json.dump(hostile, f)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], cr.learned_agent_mb(RULE, [1] * 20, WRITER) - 100,
+                         'a hostile file lowers a writer to the rule floor at most')
+        self.assertEqual(cr.learned_agent_mb(RULE, [1] * 20, WRITER),
+                         RULE['kinds'][WRITER]['startMb'] * RULE['learnedBounds']['minPercent'] // 100)
+
+    def test_a_writer_stopped_half_way_leaves_no_trace_that_matters(self):
+        self.finish('a', 300)
+        self.facts('--kind', WRITER, '--fresh')
+        folder = os.path.dirname(self.state())
+        stale = os.path.join(folder, hf.AGENT_RUNS_FILE + '.123.dead.tmp')
+        with open(stale, 'w') as f:
+            f.write('{"v": 1, "ru')
+        os.utime(stale, (time.time() - 3600,) * 2)
+        self.finish('b', 300)
+        self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(self.runs()['runs'], [320, 320])
+        self.assertFalse(os.path.exists(stale))
+
+    def test_a_busy_lock_learns_nothing_and_never_holds_the_answer(self):
+        self.finish('a', 300)
+        os.makedirs(os.path.dirname(self.state()), exist_ok=True)
+        fd = os.open(self.state() + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        started = time.monotonic()
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.runs()['runs'], [], 'nothing written while another caller holds the lock')
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(self.runs()['runs'], [320])
+
+    def test_a_new_writer_costs_the_learned_value_and_more_fit(self):
+        before = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(before['memory']['costMb'], self.cost(WRITER))
+        for i in range(cr.AGENT_RUNS_TO_LOWER):
+            self.finish(f'r{i}', 200)
+        learned = cr.learned_agent_mb(RULE, [224] * cr.AGENT_RUNS_TO_LOWER, WRITER)
+        self.assertLess(learned, self.cost(WRITER))
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['costMb'], learned)
+
+
 def fake_heavy(tmp, body):
     path = os.path.join(tmp, 'fake-heavy')
     with open(path, 'w') as f:

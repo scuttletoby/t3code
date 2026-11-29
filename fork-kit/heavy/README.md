@@ -615,6 +615,15 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
   Basic (Memory queue, above), as no wait would change them.
 
+- **Agent costs are learned:** an agent scope has no kind label, so it is the rule's `unknownKinds.other` (a
+  writer). Each reading of the caller's own machine keeps every live agent scope's highest demand in
+  `agent-runs.json` (heavy's state folder, beside its peaks); a scope that is surely gone becomes one finished run.
+  From those runs the writer costs what T3's own agent learning gives (the highest of the last 20 runs x 1.15,
+  rounded up to 128 MB; the start cost until 10 runs, then never below half of it, never above 4x it; one shared
+  case file, `agent-learning.json`, checks both). So ten idle 250 MB agents hold about 1.3 to 2.6 GB of growth
+  room (a learned 384 or 512 MB each), not
+  5.2 GB. A fresh machine, a missing, broken, older or newer file all cost the start value; a newer file is never
+  overwritten; a run that stopped half-way leaves the old file whole; a busy lock skips one reading's learning.
 - **Unreadable signals** (PSI, a box with a live piece but without its `memory.pressure`, or with no folder at
   all) give "elevated", never "ok"; a missing MemAvailable or a container limit that cannot be read gives busy for
   every kind. A box with no live piece of its own passes no box pressure (as the server's observer). A piece whose

@@ -409,6 +409,36 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
     return {'admitted': admitted, 'stoppedBy': stopped}
 
 
+# ---------- slotObserve.ts: learned agent costs (dynamic slots D5) ----------
+# The server's numbers, kept here as the server keeps them in its code; agent-learning.json holds both to them.
+
+AGENT_PEAK_RUNS = 20            # finished runs a kind's learned cost looks back on
+AGENT_RUNS_TO_LOWER = 10        # finished runs before a learned cost may go below the start cost
+PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak plus this much...
+PEAK_ROUND_MB = 128             # ...rounded up to this many MB
+
+
+def record_agent_peak(runs, peak_mb):
+    """recordAgentPeak for one kind: `runs` with one more finished run. A peak that is not a positive finite number
+    (an agent always uses memory) is no run, so it never counts toward AGENT_RUNS_TO_LOWER."""
+    if not (is_num(peak_mb) and peak_mb > 0):
+        return list(runs)
+    return (list(runs) + [math.ceil(peak_mb)])[-AGENT_PEAK_RUNS:]
+
+
+def learned_agent_mb(rule, runs, kind):
+    """learnedAgentMb: the highest of the kind's last runs x 1.15, rounded up to 128 MB, at most maxPercent of the
+    start cost. Below AGENT_RUNS_TO_LOWER runs the start cost is the floor (few runs only raise it); from then on
+    the rule's minPercent of it."""
+    start = rule['kinds'][kind]['startMb']
+    if not runs:
+        return start
+    learned = math.ceil((max(runs) * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
+    lo, hi = rule['learnedBounds']['minPercent'], rule['learnedBounds']['maxPercent']
+    floor = math.ceil((start * lo) / 100) if len(runs) >= AGENT_RUNS_TO_LOWER else start
+    return min(math.floor((start * hi) / 100), learned if learned > floor else floor)
+
+
 # ---------- capacityVectors.ts ----------
 
 def run_vector(rule, vectors, vector):

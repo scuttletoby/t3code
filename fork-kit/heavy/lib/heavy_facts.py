@@ -56,7 +56,11 @@ version after an update, other settings), nothing can carry, so the level starts
 to ok). Cache files of other settings or versions older than 5 minutes are removed. Learned
 job costs: heavy's peaks (lib/heavy_queue.py reservation(); missing or broken: start). A job owes its kind's cost, or
 heavy's own reservation for it when that is more (its ticket's mb is the piece's declared size, a floor of its cost
-in the rule, #800).
+in the rule, #800). Learned agent costs: every reading of this user's own machine keeps each live agent scope's highest
+demand in agent-runs.json beside heavy's peaks; a scope that is surely gone becomes one finished run, and the
+unlabelled agent kind (unknownKinds.other) then costs what the server's agent learning gives for those runs
+(capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the start cost until 10 runs, never above
+4x it. A missing, broken, older or newer file is no runs (the start cost); a busy file lock skips learning once.
 """
 import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
 
@@ -933,6 +937,122 @@ def cgroup_tier(cgroup, uid):
     return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'
 
 
+AGENT_RUNS_FILE = 'agent-runs.json'             # #882 D5: the peaks of this user's finished agent scopes
+AGENT_RUNS_VERSION = 1
+AGENT_LIVE_MAX = 256                            # live scopes kept at most (more: the newest stay, a note)
+AGENT_STEP_MB = 32                              # a live peak is kept rounded up to this: fewer writes, never lower
+AGENT_LOCK_SECONDS = 0.5                        # another caller writing the same readings: skip, never wait long
+
+
+def _scope_gone(rel):
+    """True only when the scope's cgroup folder is surely not there (a read error is never "gone")."""
+    try:
+        os.stat(ROOT + rel)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def read_agent_runs(path, notes):
+    """(runs, live, writable) from the agent runs file. Missing, broken, another shape or an older version: no runs
+    (the start cost; the next write starts it again). A newer kit's: no runs and never written (as the server's
+    agent-peaks.json). Bad entries are dropped: a run goes through record_agent_peak again."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = cr.loads(f.read(1 << 20))
+    except FileNotFoundError:
+        return [], {}, True
+    except (OSError, ValueError) as e:
+        notes.append(f'{path} cannot be read ({e.__class__.__name__}): agents cost their start value; it is '
+                     'started again')
+        return [], {}, True
+    v = data.get('v') if isinstance(data, dict) else None
+    if type(v) is int and v > AGENT_RUNS_VERSION:
+        notes.append(f'{path} was written by a newer kit (v{v}): agents cost their start value; not changed')
+        return [], {}, False
+    if v != AGENT_RUNS_VERSION or not isinstance(data.get('runs'), list) or not isinstance(data.get('live'), dict):
+        return [], {}, True
+    runs = []
+    for peak in data['runs']:
+        runs = cr.record_agent_peak(runs, peak)
+    live = {s: math.ceil(p) for s, p in data['live'].items()
+            if isinstance(s, str) and s.startswith('/') and cr.is_num(p) and 0 < p <= MAX_LIVE_MB}
+    return runs, live, True
+
+
+MAX_LIVE_MB = 1 << 20
+
+
+def _write_agent_runs(path, runs, live):
+    folder, base = os.path.dirname(path), os.path.basename(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for name in os.listdir(folder):               # a writer stopped half-way: its temporary file, once a minute old
+        if name.startswith(base + '.') and name.endswith('.tmp'):
+            try:
+                if time.time() - os.lstat(os.path.join(folder, name)).st_mtime > STALE_TMP_SECONDS:
+                    os.unlink(os.path.join(folder, name))
+            except OSError:
+                pass
+    tmp = f'{path}.{os.getpid()}.{os.urandom(4).hex()}.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, json.dumps({'v': AGENT_RUNS_VERSION, 'runs': runs, 'live': live}, sort_keys=True).encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def learn_agents(rule, path, seen, notes):
+    """#882 D5, the kit's half: this user's agent scopes cost what agents here really use, learned as the server's
+    slot gate learns them (cr.learned_agent_mb). `seen`: {scope folder: demand MB} of this read. Each live scope's
+    highest demand is kept (rounded up to AGENT_STEP_MB); once its cgroup is surely gone that is one finished run.
+    Returns the learned costs ({} while there are no runs: the start cost). Never blocks the answer: a busy lock or
+    a file that cannot be written learns nothing this time."""
+    kind = rule['unknownKinds']['other']             # an unlabelled agent scope is one (agent_scopes)
+    runs, live, writable = read_agent_runs(path, notes)
+    if writable and (seen or live):
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            lock = os.open(path + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError as e:
+            lock = None
+            notes.append(f'{path}: cannot be locked ({e.strerror or e}): agent costs not learned this time')
+        if lock is not None:
+            try:
+                end = time.monotonic() + AGENT_LOCK_SECONDS
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= end:
+                            raise
+                        time.sleep(0.02)
+                runs, live, writable = read_agent_runs(path, [])     # again, under the lock
+                before = (list(runs), dict(live))
+                for scope, demand in seen.items():
+                    step = math.ceil(demand / AGENT_STEP_MB) * AGENT_STEP_MB
+                    if step > 0:
+                        live[scope] = max(live.get(scope, 0), step)
+                for scope in sorted(s for s in live if s not in seen and _scope_gone(s)):
+                    runs = cr.record_agent_peak(runs, live.pop(scope))
+                if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
+                    keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
+                    notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')
+                    live = {s: live[s] for s in keep}
+                if writable and (runs, live) != before:
+                    _write_agent_runs(path, runs, live)
+            except BlockingIOError:
+                pass                                    # another caller is writing the same readings
+            except OSError as e:
+                notes.append(f'{path}: not written ({e.strerror or e}): agent costs not learned this time')
+            finally:
+                os.close(lock)
+    return {kind: {'mb': cr.learned_agent_mb(rule, runs, kind)}} if runs else {}
+
+
 def read_machine(rule, where, carry, now):
     """This machine's readings now: what the cache keeps (the same for every caller with these settings)."""
     notes = []
@@ -978,7 +1098,7 @@ def read_machine(rule, where, carry, now):
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
                 running += 1
     own_jobs = running
-    agents, agent_box = 0, None
+    agents, agent_box, seen = 0, None, {}
     if mine:
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
@@ -988,6 +1108,8 @@ def read_machine(rule, where, carry, now):
                 owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})   # no kind label: a writer
                 agents += 1
+                if cr.is_num(demand):
+                    seen[s] = demand
     if full:
         more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces))
         notes += more_notes
@@ -1000,6 +1122,8 @@ def read_machine(rule, where, carry, now):
             notes += blind
     learned_notes = []
     learned = where['learned'](learned_notes)
+    if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
+        learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes))
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
         return cr.cost_of(rule, ask_kind(rule, kind), learned, None)['mb']
     res, more, _ = reservation_files(where['reserveDir'], now, size=size)
@@ -1591,7 +1715,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                     out[k] = {'mb': hq.reservation(k[4:] if k.startswith('job-') else k, spec['startMb'], state_dir,
                                                    out=notes.append)[0]}
             return out
-        where = {'slice': slice_name, 'learned': learned,
+        where = {'slice': slice_name, 'learned': learned, 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
                  'reserveDir': os.environ.get('T3_CAPACITY_RESERVE_DIR') or os.path.join(
                      os.path.expanduser('~'), '.config', 't3-capacity', 'reserve.d')}

@@ -1,0 +1,72 @@
+{
+  "format": "agent-learning/1",
+  "//": "Cases of a learned agent cost (packages/shared/src/slotObserve.ts recordAgentPeak + learnedAgentMb, and the host kit's twin in fork-kit/heavy/lib/capacity_rule.py). Each case feeds `runs` one by one through recordAgentPeak (a peak that is not a positive finite number is no run; the last 20 are kept) and expects learnedAgentMb of `kind` against capacity-rule.json. Both test suites run every case: capacityRule.test.ts and fork-kit/heavy/tests/capacity_rule.test.py.",
+  "cases": [
+    { "name": "no runs: the start cost", "kind": "agent-writer", "runs": [], "expectMb": 768 },
+    {
+      "name": "9 small runs keep the start cost (few runs only raise)",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "expectMb": 768
+    },
+    {
+      "name": "10 runs at 500 MB lower a writer to 640 MB",
+      "kind": "agent-writer",
+      "runs": [500, 500, 500, 500, 500, 500, 500, 500, 500, 500],
+      "expectMb": 640
+    },
+    {
+      "name": "10 small runs lower a writer no further than half its start cost",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "expectMb": 384
+    },
+    {
+      "name": "10 runs at 200 MB lower a light agent to 256 MB",
+      "kind": "agent-light",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "expectMb": 256
+    },
+    {
+      "name": "one big run raises a lowered cost again at once",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 1000],
+      "expectMb": 1152
+    },
+    {
+      "name": "a few big runs raise the start cost",
+      "kind": "agent-writer",
+      "runs": [1000, 400],
+      "expectMb": 1152
+    },
+    {
+      "name": "a huge run is capped at maxPercent of the start cost",
+      "kind": "agent-writer",
+      "runs": [5000],
+      "expectMb": 3072
+    },
+    {
+      "name": "only the last 20 runs count: an old big run ages out",
+      "kind": "agent-writer",
+      "runs": [
+        2000, 2000, 2000, 2000, 2000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300, 300, 300, 300, 300, 300, 300
+      ],
+      "expectMb": 384
+    },
+    {
+      "name": "zero, negative and infinite peaks are no runs and never lower a cost",
+      "kind": "agent-writer",
+      "runs": [300, 300, 300, 300, 300, 300, 300, 300, 300, 0, -5, 1e400, 0, 0],
+      "expectMb": 768
+    },
+    {
+      "name": "a peak with a fraction counts as the next whole MB",
+      "kind": "agent-writer",
+      "runs": [
+        556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1
+      ],
+      "expectMb": 768
+    }
+  ]
+}
