@@ -333,8 +333,10 @@ describe("pull request watch wake-ups take an agent slot", () => {
         expect(yield* read("./workerWakeSlots.ts")).toMatch(
           /export const layer = layerOver\.pipe\(\s*Layer\.provide\(Layer\.merge\(SlotGate\.layer, ProjectionStore\.layer\)\),\s*\);/,
         );
-        expect(yield* read("./handoff/HandoffService.ts")).toContain(
-          "  Layer.provide(SlotGate.layer),\n);",
+        // The handoff service's own layer (the file's last export) gets the server's one gate.
+        const handoff = yield* read("./handoff/HandoffService.ts");
+        expect(handoff.slice(handoff.lastIndexOf("\nexport const layer = "))).toContain(
+          "\n  Layer.provide(SlotGate.layer),\n",
         );
         const own = yield* read("./pullRequestWatchSlot.ts");
         expect(own).toMatch(
