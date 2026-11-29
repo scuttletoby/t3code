@@ -933,27 +933,19 @@
     },
     "apps/mobile/src/features/home/HomeScreen.tsx": {
       "why": "The calm view on the phone (#878 CAL5; fork/calmSidebar): one hook call, read after the list's clock, and its list props spread after upstream's own on the home list. While the calm view is off the spread is empty and the list is upstream's. While it is on, the rows are the role rows on top (drawn with the list's own row), the Other threads group, then upstream's rows without the role rows and, while the group is closed, without the folded ones; search turns it off.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { useForkCalmHome } from \"../../fork/calmSidebar/useForkCalmHome\"; // Fork (calm sidebar)",
-          "// Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).",
-          "const forkCalm = useForkCalmHome(props, v2ScopedProjectGroup, selectedThreadKey, now);",
-          "{...forkCalm.listProps(threadListV2Items, renderV2Item)}"
-        ]
-      }
+      "added": [
+        "import { useForkCalmHome } from \"../../fork/calmSidebar/useForkCalmHome\"; // Fork (calm sidebar)",
+        "// Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).",
+        "const forkCalm = useForkCalmHome(props, v2ScopedProjectGroup, selectedThreadKey, now);",
+        "{...forkCalm.listProps(threadListV2Items, renderV2Item)}"
+      ]
     },
     "apps/mobile/src/features/settings/SettingsProjectGroupingRouteScreen.tsx": {
       "why": "The calm view's switch on the phone (#878 CAL5; fork/calmSidebar/ForkCalmHomeSettings.tsx): one section on the General page after upstream's Sidebar section. The switch is per device and kept in the fork's own store, so upstream's mobile preferences are untouched.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { ForkCalmHomeSettings } from \"../../fork/calmSidebar/ForkCalmHomeSettings\"; // Fork (calm sidebar)",
-          "<ForkCalmHomeSettings />"
-        ]
-      }
+      "added": [
+        "import { ForkCalmHomeSettings } from \"../../fork/calmSidebar/ForkCalmHomeSettings\"; // Fork (calm sidebar)",
+        "<ForkCalmHomeSettings />"
+      ]
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
