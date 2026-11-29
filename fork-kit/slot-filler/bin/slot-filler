@@ -548,7 +548,7 @@ class Filler:
         if u.get('guardConfig'):
             try:
                 g = read_json(expand(u['guardConfig']))
-                for k in ('maxUsedPercent', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts'):
+                for k in ('maxUsedPercent', 'maxUsedPercentByAccount', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts'):
                     u.setdefault(k, g.get(k))
             except (OSError, ValueError):
                 return None
@@ -586,7 +586,7 @@ class Filler:
             return f'no usage reading for {meter}'
         now = self.w.now()
         fam = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in model.lower()), '')
-        maxp = u.get('maxUsedPercent') or 95
+        maxp = (u.get('maxUsedPercentByAccount') or {}).get(meter) or u.get('maxUsedPercent') or 95
         for w in lim.get('windows') or []:
             wid = w.get('id', '')
             scoped = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in wid), None)

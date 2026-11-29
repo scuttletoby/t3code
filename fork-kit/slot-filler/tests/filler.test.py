@@ -459,6 +459,51 @@ class Usage(Base):
         self.assertEqual(self.started_ids(), ['w1'])
 
 
+class PerAccountCap(Base):
+    """usage.maxUsedPercentByAccount {meterName: percent} sets a lower (or higher) cap for that meter; a meter not in
+    it, or no map, uses maxUsedPercent."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.meter('claudeAgent', 70)
+
+    def test_a_reached_account_cap_holds_the_account_and_the_item_stays_queued(self):
+        self.cfg['usage']['maxUsedPercentByAccount'] = {'claudeAgent': 70}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual((self.w.api.starts, self.started_ids()), ([], []))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        line = [l for l in self.log_lines() if 'waiting w1' in l][0]
+        self.assertIn('claudeAgent is full (5h 70%)', line)
+
+    def test_an_account_under_its_cap_starts(self):
+        self.cfg['usage']['maxUsedPercentByAccount'] = {'claudeAgent': 80}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_meter_not_in_the_map_or_no_map_uses_max_used_percent(self):
+        for caps in ({'claude-north': 50}, None):
+            with self.subTest(caps=caps):
+                if caps is None:
+                    self.cfg['usage'].pop('maxUsedPercentByAccount', None)
+                else:
+                    self.cfg['usage']['maxUsedPercentByAccount'] = caps
+                self.item('w-' + str(bool(caps)))
+                self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-False', 'w-True'])
+
+    def test_the_map_is_read_from_the_guard_config(self):
+        guard = self.write('guard.json', json.dumps({'maxUsedPercent': 95, 'maxAgeMinutes': 90,
+                                                     'cacheDir': self.caches,
+                                                     'maxUsedPercentByAccount': {'claudeAgent': 70}}))
+        self.cfg['usage'] = {'guardConfig': guard}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+
+
 class EffortOptionIds(Base):
     """Providers name the effort option differently (antigravity: thought_level): defaults.effortOptionIds maps the
     account the item starts as to its option id; any other account, or no map, sends effort."""
