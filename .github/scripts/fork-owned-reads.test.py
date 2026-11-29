@@ -91,6 +91,11 @@ NOT_SCANNED = (
 NOT_READS = {
     ("vite.config.ts", ".gitleaks.toml"): "vp fmt's ignore list: Lint, which runs on every pull request, skips the file",
     (".github/secret_scanning.yml", ".gitleaks.toml"): "GitHub's secret scanning settings, read by GitHub, not a job",
+    # The server reads `.t3code/issues.json` in each project's workspace root (fork issue 887 row 2); its tests write
+    # their own copy in temporary folders, so no app job reads this repository's copy.
+    ("apps/server/src/fork/issueRepos.test.ts", ".t3code/issues.json"): "a project's file, written in a temp folder",
+    ("apps/server/src/issue/IssueService.ts", ".t3code/issues.json"): "the seam line's trailing comment names it",
+    ("packages/contracts/src/forkIssuesConfig.ts", ".t3code/issues.json"): "the path inside a project's workspace",
 }
 
 
