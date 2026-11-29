@@ -136,6 +136,17 @@ export function judgeRounds(
 }
 
 /**
+ * The problems of `rounds` that are neither the cap nor an open finding: a lens report the gate cannot judge (it reads
+ * nothing, or has no findings section). judgeRounds lists the cap first and the findings last.
+ */
+export function unjudgedProblems(rounds: Rounds): ReadonlyArray<string> {
+  return rounds.problems.slice(
+    rounds.overCap ? 1 : 0,
+    rounds.problems.length - rounds.findings.length,
+  );
+}
+
+/**
  * The approach lens of a round that requires it. A block whose approach_at is a number but that names no lens (one
  * the type does not allow, from an older reader or a cast) throws ReviewPlanError: never read as no approach lens.
  */
