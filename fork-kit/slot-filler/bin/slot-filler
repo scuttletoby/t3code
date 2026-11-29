@@ -20,8 +20,8 @@ Each run (one at a time: a flock; a second run exits at once):
     older than maxAgeMinutes, as usage-guard does). An item (or the defaults) may name an ordered list of accounts:
     the first one with usage left on that machine is used, and kept in the marker; a machine's `accounts` map runs
     an account as the one that machine has (or never, null), and its `kinds` say what it takes. A brief for another
-    machine goes inline (with the machine's `inlinePreamble`), and is refused there when it names a file only this
-    machine has. Each start writes the intent
+    machine goes inline (with the machine's `inlinePreamble`), and a new start is refused there when it names a file
+    in this machine's own folders (`serverOnlyPaths`). Each start writes the intent
     marker first, then asks
     POST /api/fork/delegate (the server's own delegate_task as the parent thread), then moves the item to started/
     with the task id, then removes the marker;
@@ -222,6 +222,11 @@ def load_config(path):
                 isinstance(k, str) and k and (v is None or (isinstance(v, str) and v)) for k, v in amap.items())):
             raise ConfigError(f'config {path}: "machines.{name}.accounts" must map accounts to the account they run '
                               'as there, or to null (cannot run there)')
+        for a in amap or {}:
+            try:
+                run_as(amap, a)
+            except ValueError as e:
+                raise ConfigError(f'config {path}: "machines.{name}.accounts" has a cycle: {e}') from None
         kinds = m.get('kinds')
         if kinds is not None and not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
             raise ConfigError(f'config {path}: "machines.{name}.kinds" must list kinds from {", ".join(KINDS)}')
@@ -232,7 +237,25 @@ def load_config(path):
                 raise ConfigError(f'config {path}: "machines.{name}.inlinePreamble" must map kinds (or "default") '
                                   'to files')
             m['inlinePreamble'] = {k: expand(v) for k, v in pre.items()}
+    sp = c.get('serverOnlyPaths')
+    if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
+        raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
     return c
+
+
+def run_as(amap, account):
+    """The account `account` runs as under a machine's `accounts` map, followed to its end ({A: B, B: C}: A runs as
+    C; an account mapped to itself ends there), or None (never there). ValueError on a cycle."""
+    seen = [account]
+    while account in amap:
+        nxt = amap[account]
+        if nxt is None or nxt == account:
+            return nxt
+        if nxt in seen:
+            raise ValueError(' -> '.join(seen[seen.index(nxt):] + [nxt]))
+        seen.append(nxt)
+        account = nxt
+    return account
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -367,6 +390,11 @@ class Filler:
         self.pr_cache = {}
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
+        # Folders only this machine has: a file under them cannot be read on another machine. System files (/usr,
+        # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
+        sp = cfg.get('serverOnlyPaths')
+        sp = ['~', self.q, self.state] if sp is None else sp
+        self.server_only = [x for x in dict.fromkeys(os.path.normpath(expand(x)) for x in sp) if x != '/']
 
     # --- log -------------------------------------------------------------------------------------------------
     def log(self, line):
@@ -1019,10 +1047,10 @@ class Filler:
 
     def accounts_on(self, name, it):
         """The item's accounts as they run on that machine, in order, repeats dropped: the machine's `accounts` map
-        runs account X there as the account it names, or not at all (null); an account it does not name runs as it
-        is."""
+        runs account X there as the account it names, followed to its end, or not at all (null); an account it does
+        not name runs as it is."""
         amap = self.cfg['machines'][name].get('accounts') or {}
-        return list(dict.fromkeys(b for b in (amap.get(a, a) for a in self.accounts(it)) if b))
+        return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))
 
     def pick_account(self, name, it):
         """(the first of the item's accounts with usage left on that machine, why the ones before it were skipped)
@@ -1052,7 +1080,9 @@ class Filler:
             target['projectId'] = self.cfg['machines'][name]['projectId']
         return target
 
-    def body(self, it, name, request_id, parent, lookup=False):
+    def body(self, it, name, request_id, parent, lookup=False, retry=False):
+        """The POST body. `retry`: asked again from a left-over marker, whose first try may have made the task: the
+        server finds it by the request id, so the brief is not checked again (a refusal would leave it unrecorded)."""
         if lookup:
             # only asks what this id started; the task text is not used
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
@@ -1066,11 +1096,15 @@ class Filler:
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
-                with open(pre) as f:
-                    preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
+                try:
+                    with open(pre) as f:
+                        preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
+                except OSError:
+                    if not retry:
+                        raise
             if len(preamble) + len(text) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = self.local_files(preamble + text)
+            local = [] if retry else self.local_files(preamble + text)
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
@@ -1088,15 +1122,29 @@ class Filler:
                         'nothing to do unless it fails.',
                 'task': task}
 
-    @staticmethod
-    def local_files(text):
-        """The absolute (or ~/) paths in `text` that are files on this machine, in order."""
+    def local_files(self, text):
+        """The absolute (or ~/) paths in `text` that are files in this machine's own folders, in order."""
         out = []
         for p in PATH_RE.findall(text):
             p = p.rstrip('.,;:')
-            if p not in out and os.path.isfile(expand(p)):
+            full = os.path.normpath(expand(p))
+            if p not in out and self.server_only_path(full) and os.path.isfile(full):
                 out.append(p)
         return out
+
+    def server_only_path(self, path):
+        return any(path == d or path.startswith(d + '/') for d in self.server_only)
+
+    def fits(self, it, name):
+        """Whether a new start of the item could go to that machine: an account of it runs there and its brief can
+        go there."""
+        if not self.accounts_on(name, it):
+            return False
+        try:
+            self.body(it, name, '', '')
+        except (OSError, BriefTooLong):
+            return False
+        return True
 
     def marker(self, iid):
         return os.path.join(self.inflight_dir, iid + '.json')
@@ -1197,7 +1245,8 @@ class Filler:
         id to another account."""
         mk = self.marker(it['id'])
         current = self.cfg['parentThreadId']
-        if os.path.exists(mk):
+        retry = os.path.exists(mk)
+        if retry:
             intent = read_json(mk)
         else:
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
@@ -1213,7 +1262,7 @@ class Filler:
         look_only = parent != self.cfg['parentThreadId']
         key = f'start/{it["id"]}/{machine}'
         try:
-            body = self.body(intent['item'], machine, rid, parent, lookup=look_only)
+            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, retry=retry)
         except (OSError, BriefTooLong) as e:
             # a left-over marker stays: what it asked may have started, so the item asks only there again
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
@@ -1471,7 +1520,7 @@ class Filler:
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
                 if name not in self.offline and self.takes(name, it['kind']) and not (
-                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)):
+                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name):
                     wanted.setdefault(name, set()).add(it['kind'])
             reasons, backed = [], None
             for name in allowed:

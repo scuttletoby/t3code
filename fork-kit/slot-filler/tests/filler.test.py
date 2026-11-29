@@ -1704,6 +1704,9 @@ class AnyMachine(Base):
         self.cfg['defaults']['account'] = 'claude-anne'          # an account only the server machine has
         self.meter('claude-anne', 40)
         self.cfg['machines']['north']['accounts'] = {'claude-anne': 'claudeAgent'}
+        home = os.environ.get('HOME')                            # this machine's home folder is the test folder
+        os.environ['HOME'] = self.tmp
+        self.addCleanup(lambda: os.environ.pop('HOME') if home is None else os.environ.update(HOME=home))
 
     def started(self, iid):
         with open(os.path.join(self.q, 'started', iid + '.json')) as f:
@@ -1770,6 +1773,106 @@ class AnyMachine(Base):
         self.assertTrue(any(f'refused w1 on north: brief' in l and f'names files only this machine has ({self.rules})'
                             in l for l in self.log_lines()))
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+
+    def brief(self, iid, text):
+        with open(os.path.join(self.tmp, 'briefs', iid + '.md'), 'w') as fh:
+            fh.write(text)
+
+    def test_system_paths_every_machine_has_are_not_server_files(self):
+        # /usr/bin/env and /bin/sh are files here, but every machine has them: only this machine's own folders count
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'Run `/usr/bin/env python3 x.py` under /bin/sh.\n')
+        self.item('w2', machines=['north'])
+        self.brief('w2', f'Read ~/rules/lens-rules.md and {self.q}/w2.json.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1'])
+        self.assertIn('/usr/bin/env python3', self.w.api.starts[0]['task']['task'])
+        self.assertTrue(any('refused w2 on north: brief' in l and 'names files only this machine has '
+                            f'(~/rules/lens-rules.md, {self.q}/w2.json)' in l for l in self.log_lines()))
+
+    def test_server_only_paths_can_be_configured(self):
+        srv = self.write('srv/notes.md', 'notes\n')
+        self.cfg['serverOnlyPaths'] = [os.path.dirname(srv)]     # in place of the home, queue and state folders
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w1', machines=['north'])
+        self.brief('w1', f'Read {self.rules}.\n')                # under the home folder, which the list leaves out
+        self.item('w2', machines=['north'])
+        self.brief('w2', f'Read {srv}.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1'])
+        self.assertTrue(any('refused w2 on north: brief' in l for l in self.log_lines()))
+        for bad in ('/srv', ['', '/srv'], [5]):
+            with self.subTest(bad=bad):
+                self.cfg['serverOnlyPaths'] = bad
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(self.cfg_file())
+
+    def test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief(self):
+        # The first try may have made the task: a retry asks again with the same id, only on the marker's machine,
+        # whatever the brief names now (an old marker from before the check, or a brief edited since).
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'REMOTE RULES.\n')}
+        self.item('w1', machines=['north'])
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.brief('w1', f'Read {self.rules}, then go.\n')
+        os.remove(os.path.join(self.tmp, 'pre', 'any.md'))
+        self.cfg['machines']['local']['maxAgents'] = 3           # room here too: the retry still goes only to north
+        for minutes in (1, 2):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)          # one task in T3, recorded
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.started('w1')['machine'], 'north')
+        self.assertEqual({b['task']['target'].get('environmentId') for b in self.w.api.starts}, {'env-north'})
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertFalse(any('refused w1' in l for l in self.log_lines()))
+
+    def idle_runs(self, n=3):
+        for i in range(n):
+            self.w.now = lambda m=i: NOW + datetime.timedelta(minutes=m)
+            self.assertEqual(self.run_filler(), 0)
+
+    def test_an_item_with_no_account_there_is_not_waiting_work_for_the_idle_alarm(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['accounts']['neon'] = None
+        self.item('n1', account='neon', machines=['north'])
+        self.idle_runs()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('slots idle: north 2/2 agents', self.w.api.notified[0][2])
+
+    def test_an_item_refused_there_for_its_brief_is_not_waiting_work_for_the_idle_alarm(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.brief('w1', f'Read {self.rules}, then go.\n')
+        self.idle_runs()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('slots idle: north 2/2 agents', self.w.api.notified[0][2])
+
+    def test_the_account_map_is_followed_to_its_end(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['accounts'] = {'claude-anne': 'neon', 'neon': None, 'old': 'claude-anne'}
+        self.item('a1', account='claude-anne')                   # runs as neon, which never runs there
+        self.item('a2', account='old')                           # old -> claude-anne -> neon -> never
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('no account of a1 runs on north' in l for l in self.log_lines()))
+        self.assertTrue(any('no account of a2 runs on north' in l for l in self.log_lines()))
+        self.cfg['machines']['north']['accounts'] = {'old': 'claude-anne', 'claude-anne': 'claudeAgent',
+                                                     'claudeAgent': 'claudeAgent'}   # itself: the end
+        self.assertEqual(sf.Filler(sf.load_config(self.cfg_file()), self.w).accounts_on('north', {'account': 'old'}),
+                         ['claudeAgent'])
+
+    def test_a_cycle_in_the_account_map_is_refused_in_the_config(self):
+        self.cfg['machines']['north']['accounts'] = {'a': 'b', 'b': 'c', 'c': 'a'}
+        with self.assertRaises(sf.ConfigError) as e:
+            sf.load_config(self.cfg_file())
+        self.assertIn('"machines.north.accounts" has a cycle: a -> b -> c -> a', str(e.exception))
 
     def test_a_preamble_by_kind_goes_before_an_inlined_brief(self):
         self.cfg['machines']['local']['maxAgents'] = 0
@@ -2251,7 +2354,7 @@ MUTATIONS = {
         "            if free_a == 0:\n                continue\n", "",
         'IdleAlarm.test_never_when_the_slots_are_full'),
     'a machine runs an account as its own': (
-        "        return list(dict.fromkeys(b for b in (amap.get(a, a) for a in self.accounts(it)) if b))\n",
+        "        return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))\n",
         "        return self.accounts(it)\n",
         'AnyMachine.test_a_server_only_account_runs_as_the_machine_account_there'),
     'a machine takes only its kinds': (
@@ -2260,6 +2363,36 @@ MUTATIONS = {
     'no server-only file in an inlined brief': (
         "            if local:\n                raise BriefTooLong(", "            if False:\n                raise BriefTooLong(",
         'AnyMachine.test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can'),
+    'a marker retry is not refused for its brief': (
+        "            local = [] if retry else self.local_files(preamble + text)\n",
+        "            local = self.local_files(preamble + text)\n",
+        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
+    'a marker retry is not refused for a missing preamble': (
+        "                    if not retry:\n                        raise\n", "                    raise\n",
+        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
+    'only files in this machine\'s own folders are server files': (
+        "if p not in out and self.server_only_path(full) and os.path.isfile(full):",
+        "if p not in out and os.path.isfile(full):",
+        'AnyMachine.test_system_paths_every_machine_has_are_not_server_files'),
+    'the home, queue and state folders are this machine\'s own': (
+        "        sp = ['~', self.q, self.state] if sp is None else sp\n", "        sp = [] if sp is None else sp\n",
+        'AnyMachine.test_system_paths_every_machine_has_are_not_server_files'),
+    'serverOnlyPaths replaces the default folders': (
+        "        sp = ['~', self.q, self.state] if sp is None else sp\n",
+        "        sp = ['~', self.q, self.state] + (sp or [])\n",
+        'AnyMachine.test_server_only_paths_can_be_configured'),
+    'no account there is not waiting work there': (
+        "        if not self.accounts_on(name, it):\n            return False\n        try:\n", "        try:\n",
+        'AnyMachine.test_an_item_with_no_account_there_is_not_waiting_work_for_the_idle_alarm'),
+    'a brief refused there is not waiting work there': (
+        "            self.body(it, name, '', '')\n", "            pass\n",
+        'AnyMachine.test_an_item_refused_there_for_its_brief_is_not_waiting_work_for_the_idle_alarm'),
+    'the account map is followed to its end': (
+        "    while account in amap:\n", "    if account in amap:\n",
+        'AnyMachine.test_the_account_map_is_followed_to_its_end'),
+    'a cycle in the account map is refused': (
+        "        for a in amap or {}:\n            try:\n", "        for a in ():\n            try:\n",
+        'AnyMachine.test_a_cycle_in_the_account_map_is_refused_in_the_config'),
     'no account left is not startable': (
         "        return '; '.join(why) or f'no account runs on {name} (its \"accounts\" map)'\n",
         "        return '; '.join(why)\n",

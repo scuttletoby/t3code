@@ -281,10 +281,14 @@ checkout:
   every machine when it names none, has this false. When it names no machines, it runs only where this is true.
 - `inlineBrief` (default: true when the machine has an `environmentId`): the brief's text goes in the task
   text, since another machine cannot read this machine's files (at most 100,000 characters, else refused). An
-  inlined brief that names a file of this machine (an absolute or `~/` path that is a file here, such as a rules
-  file it says to read) is refused on that machine ("names files only this machine has"), and the item goes to the
-  next allowed machine: put that file's text in the brief instead. Paths that are not files here (a folder to
-  clone into, a URL) are fine.
+  inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute or `~/` path that
+  is a file here under one of them, such as a rules file it says to read) is refused on that machine ("names files
+  only this machine has"), and the item goes to the next allowed machine: put that file's text in the brief
+  instead. Files every machine has (`/usr/bin/env`, `/bin/sh`), paths that are not files here (a folder to clone
+  into) and URLs are fine. This check is for a new start only: a start asked again from a left-over in-flight
+  marker is never refused for its brief or a missing preamble (its first try may have made the task; the same
+  request id finds it), and still goes only to the marker's machine. A machine where an item's brief is refused
+  does not count that item as waiting work for the idle alarm.
 - `inlinePreamble` (`{kind or "default": file}`): a file of this machine whose text goes before an inlined brief
   of that kind, e.g. the rules for a lens on a linked machine (no `t3-capacity` there, where to clone). A missing
   file refuses the start on that machine, logged once; the item is kept.
@@ -292,8 +296,11 @@ checkout:
   (or `defaults`) that names `claudeAgent_second`, an account only the server has, runs as `claudeAgent` on a
   machine mapping it so; `null` means it never runs there (e.g. a provider not signed in there): that account is
   skipped, and an item with no account left waits with "no account of `<id>` runs on `<machine>`". An account the
-  map does not name runs as it is. The usage meter is the mapped account's, and the started record and log line
-  name it.
+  map does not name runs as it is. The map is followed to its end: with `{"A": "B", "B": null}` an item asking
+  for A never runs there, and an account mapped to itself ends there; a cycle (`{"A": "B", "B": "A"}`) refuses
+  the config ("has a cycle: A -> B -> A"). The usage meter is the mapped account's, and the started record and log
+  line name it. A machine where no account of an item runs does not count that item as waiting work for the idle
+  alarm.
 - `kinds` (default: every kind): the item kinds this machine takes. An item of another kind skips it ("`<machine>`
   takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
@@ -311,6 +318,8 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
+  machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
@@ -365,10 +374,12 @@ checkout:
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
 - **Old lens briefs and pinned items:** a lens brief rendered before the rules went inline says "Read `<lensRules>`":
-  on a linked machine that is a file only the server has, so it is refused there and runs on the server, as
-  before. Queue items that name `"machines": ["<server>"]` stay pinned: the filler never widens what an item
-  names; drop `machines` from them to let them run anywhere. A config without `accounts`, `kinds` or
-  `inlinePreamble` works as before.
+  on a linked machine that is a file only the server has (when `lensRules` is under `serverOnlyPaths`, e.g. the
+  home folder), so a new start is refused there and runs on the server, as before. Queue items that name `"machines": ["<server>"]` stay pinned: the filler never widens what an item
+  names; drop `machines` from them to let them run anywhere. A config without `accounts`, `kinds`,
+  `inlinePreamble` or `serverOnlyPaths` works as before, except that an inlined brief naming a file under the home,
+  queue or state folder is refused on a linked machine (it could not read it there). An in-flight marker left by
+  an older filler is asked again as before, whatever its brief names.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
 - **Parent thread gone:** the run stops, logs it and starts nothing.
