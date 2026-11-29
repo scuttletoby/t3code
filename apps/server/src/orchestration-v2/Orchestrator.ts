@@ -10690,7 +10690,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       parentRun === undefined ||
       (followsUp
         ? parentRun.id !== followUpOwnerRun(parentProjection.runs)?.id
-        : !isActiveRun(parentRun)) ||
+        : // Fork: as a local task, a live background subagent delegates under the settled latest run.
+          !(isActiveRun(parentRun) || (yield* backgroundSubagentOutlivesRun(parentRun)))) ||
       parentRun.rootNodeId === null
     ) {
       return yield* new OrchestratorDispatchError({
