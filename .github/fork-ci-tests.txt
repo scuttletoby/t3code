@@ -44,9 +44,11 @@
 # is a note; one that was present and then deleted fails.
 .github/scripts/fork-ci-tests.test.cjs ~24s
 .github/scripts/fork-ci-cache-keys.test.cjs
+.github/scripts/fork-merge-skip.test.cjs
 .github/scripts/fork-checks-ran.test.py unittest
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
+.github/scripts/fork-ci-tested-main.test.py unittest
 .github/scripts/fork-contracts.test.py ~91s ok lines
 .github/scripts/fork-fleet-desk-agent.test.py ~23s unittest
 .github/scripts/fork-fleet-desk-key.test.py ~10s unittest
@@ -97,6 +99,7 @@ fork-ci/actions/handoff-put/handoff.test.py ~16s unittest
 fork-ci/actions/head-check/head_check.test.py ~69s unittest
 fork-ci/actions/head-check/head_gate.test.py unittest
 fork-ci/actions/head-check/review_guide.test.py unittest
+fork-ci/actions/issue-labels/issue_labels.test.py unittest
 fork-ci/actions/job-changed/job-changed.test.py ~21s unittest
 fork-ci/actions/mutation-report/mutation_report.test.py unittest
 fork-ci/actions/nightly-lock/nightly_lock.test.py ~16s unittest
@@ -153,6 +156,7 @@ fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
 fork-kit/labels/tests/labels.test.py unittest
+fork-kit/labels/tests/status.test.py unittest
 fork-kit/golive/tests/back.test.py ~100s unittest
 fork-kit/golive/tests/check.test.py unittest
 fork-kit/golive/tests/contract.test.py unittest
@@ -189,6 +193,7 @@ fork-kit/pc-agents/tests/update.test.py ~66s unittest
 fork-kit/placement-facts/tests/scripts.test.py unittest
 fork-kit/review/tests/comments.test.py unittest
 fork-kit/review/tests/eval.test.py unittest
+fork-kit/review/tests/merge.test.py ~60s unittest
 fork-kit/review/tests/packet.test.py unittest
 fork-kit/review/tests/plan.test.py unittest
 fork-kit/schedule-kick/tests/cron.test.py unittest
@@ -197,6 +202,7 @@ fork-kit/schedule-kick/tests/install.test.py unittest
 fork-kit/schedule-kick/tests/keepon.test.py unittest
 fork-kit/schedule-kick/tests/kick.test.py unittest
 fork-kit/schedule-kick/tests/late.test.py unittest
+fork-kit/slot-filler/tests/catch-up.test.py unittest
 fork-kit/slot-filler/tests/filler.test.py unittest
 fork-kit/update-policy/tests/baseline.test.py unittest
 fork-kit/update-policy/tests/exposure.test.py unittest
