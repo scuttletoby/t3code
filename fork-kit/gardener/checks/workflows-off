@@ -4,9 +4,11 @@ repository. Report only, even with "fix": a workflow someone switched off on pur
 
 With `keepOnStatus`, it also reads the last pass of schedule-kick's keep-on (keep-on-status.json; it makes no call
 for it), so the daily report is the one place that shows each keep-on entry of these repositories: a keeper that
-stopped (the status is missing, unreadable or older than `keepOnMaxAgeMinutes`), an entry's errors and pauses, its
-warnings, a repository keep-on has no entry for, and each off workflow as keep-on sees it: off on purpose (its "off"
-list, with the reason: a note, not a warning) or held since an `every` entry's first pass.
+stopped (the status is missing, unreadable, older than `keepOnMaxAgeMinutes` or dated in the future), a pass that
+failed as a whole (its error), an entry's errors and pauses, its warnings, a repository with workflow files that
+keep-on has no entry for, and each off workflow as keep-on sees it: off on purpose (its "off" list, with the reason:
+a note, not a warning) or held since an `every` entry's first pass. Findings name the status file by its base name
+and show the home folder as "~": the report may be a public issue.
 
 Options:
   repos                [OWNER/REPO] (default: the project's repo)
@@ -19,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath
 from gardener.contract import emit, read_context  # noqa: E402
 
 KEEP_ON_VERSION = 1     # the keep-on-status.json version this check reads (fork-kit/schedule-kick, keepon.py)
+SKEW = datetime.timedelta(minutes=5)    # a last pass dated later than this from now: a clock is wrong
 
 ctx = read_context()
 opt = ctx['options']
@@ -37,11 +40,20 @@ if not repos:
 
 
 def keep_on(path):
-    """keep-on's targets of these repositories ({lower-case key: target}), or None when it cannot be read."""
-    shown = os.path.expanduser(path)
+    """keep-on's targets of these repositories ({lower-case key: target}), or None when it cannot be read or its
+    last pass failed as a whole. Findings name the file by its base name only: the report may be a public issue."""
+    where = os.path.basename(path)
     try:
-        with open(shown, encoding='utf-8') as f:
+        with open(os.path.expanduser(path), encoding='utf-8') as f:
             status = json.load(f)
+        error = status.get('error') if isinstance(status, dict) else None
+        if isinstance(status, dict) and (error or (status.get('ok') is False and not status.get('targets'))):
+            # the pass broke (`targets` empty) or the config was refused (`entries`, no `targets`)
+            error = str(error or 'no error given').replace(os.path.expanduser('~') + '/', '~/')[:300]
+            emit('workflows.keep-on-failed', 'warn', f'keep-on\'s last pass ({status.get("at")}) failed: '
+                 f'{error}: nothing is known to turn a switched-off workflow back on',
+                 where, 'schedule-kick status --keep-on; journalctl --user -u schedule-kick-keep-on')
+            return None
         if not isinstance(status, dict) or not isinstance(status.get('targets'), dict):
             raise ValueError('not a keep-on status')
         if status.get('version') != KEEP_ON_VERSION:
@@ -49,16 +61,21 @@ def keep_on(path):
         at = datetime.datetime.strptime(status.get('at') or '', '%Y-%m-%dT%H:%M:%SZ').replace(
             tzinfo=datetime.timezone.utc)
     except (OSError, ValueError, TypeError) as e:
-        emit('workflows.keep-on-unreadable', 'warn', f'keep-on\'s status cannot be read ({e}): nothing is known to '
-             'turn a switched-off workflow back on', path, 'systemctl --user status schedule-kick-keep-on.timer; '
+        why = e.strerror or type(e).__name__ if isinstance(e, OSError) else e     # an OSError's text has the path
+        emit('workflows.keep-on-unreadable', 'warn', f'keep-on\'s status cannot be read ({why}): nothing is known '
+             'to turn a switched-off workflow back on', where, 'systemctl --user status schedule-kick-keep-on.timer; '
              'schedule-kick status --keep-on')
         return None
     age = datetime.datetime.now(datetime.timezone.utc) - at
     if age > datetime.timedelta(minutes=max_age):
         emit('workflows.keep-on-stale', 'warn', f'keep-on\'s last pass was at {status["at"]}, '
              f'{int(age.total_seconds() // 60)} minutes ago (more than {max_age}): keep-on has stopped, and a '
-             'workflow switched off since then stays off', path,
+             'workflow switched off since then stays off', where,
              'systemctl --user status schedule-kick-keep-on.timer; journalctl --user -u schedule-kick-keep-on')
+    elif age < -SKEW:
+        emit('workflows.keep-on-future', 'warn', f'keep-on\'s last pass is dated {status["at"]}, '
+             f'{int(-age.total_seconds() // 60)} minutes in the future: a clock is wrong, so whether keep-on still '
+             'runs cannot be told', where, 'timedatectl status; systemctl --user status schedule-kick-keep-on.timer')
     mine = {r.lower() for r in repos}
     names = {r.lower(): r for r in repos}
     targets = {}
@@ -75,12 +92,7 @@ def keep_on(path):
                 emit('workflows.keep-on-paused', 'info', f'keep-on is paused: {message}', label)
     for w in status.get('warnings') or []:
         if isinstance(w, str) and w.partition(':')[0].lower() in mine:
-            emit('workflows.keep-on-warning', 'info', f'keep-on: {w}', path)
-    for repo in repos:
-        if not any(key.startswith(f'{repo.lower()} ') for key in targets):
-            emit('workflows.keep-on-none', 'info', 'keep-on has no entry for this repository: a workflow switched '
-                 'off there stays off until someone turns it on', repo,
-                 'add a keepOn entry for it to schedule-kick\'s config (an "every" entry keeps all of them on)')
+            emit('workflows.keep-on-warning', 'info', f'keep-on: {w}', where)
     return targets
 
 
@@ -90,7 +102,14 @@ for repo in repos:
                        text=True, timeout=60, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         sys.exit(f'gh api repos/{repo}/actions/workflows: {(p.stderr or p.stdout).strip()[-200:]}')
-    for w in json.loads(p.stdout).get('workflows') or []:
+    rows = json.loads(p.stdout).get('workflows') or []
+    files = [w for w in rows if (w.get('path') or '').startswith('.github/workflows/') and w.get('state') != 'deleted']
+    # a repository with no workflow files needs no entry (an `every` entry for it writes no target)
+    if targets is not None and files and not any(key.startswith(f'{repo.lower()} ') for key in targets):
+        emit('workflows.keep-on-none', 'info', 'keep-on has no entry for this repository: a workflow switched off '
+             'there stays off until someone turns it on', repo,
+             'add a keepOn entry for it to schedule-kick\'s config (an "every" entry keeps all of them on)')
+    for w in rows:
         state, path = w.get('state'), w.get('path') or ''
         name = os.path.basename(path)
         if state == 'active' or name in ignore or not path.startswith('.github/workflows/'):
