@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-roles";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 
 import {
@@ -55,6 +56,30 @@ function sectionAfter(item: ThreadListV2ListItem, section: Section): Section {
   if (item.type === "v2-snoozed-shelf") return "snoozed";
   if (item.type === "v2-settled-shelf") return "settled";
   return section;
+}
+
+function shelfSection(item: ThreadListV2ListItem): Section | null {
+  if (item.type === "v2-working-shelf") return "working";
+  if (item.type === "v2-snoozed-shelf") return "snoozed";
+  if (item.type === "v2-settled-shelf") return "settled";
+  return null;
+}
+
+/**
+ * Upstream's shelf headers count their rows; a role row moved to the top leaves its shelf, so the
+ * header counts one fewer, and a header left with none is dropped (upstream draws none at zero).
+ */
+function withoutMovedFromShelves(
+  rows: ReadonlyArray<ThreadListV2ListItem>,
+  moved: ReadonlyMap<Section, number>,
+): ThreadListV2ListItem[] {
+  return rows.flatMap((item): ThreadListV2ListItem[] => {
+    const section = shelfSection(item);
+    const taken = section === null ? 0 : (moved.get(section) ?? 0);
+    if (taken === 0 || item.type === "v2-thread" || item.type === "v2-pending") return [item];
+    const count = item.count - taken;
+    return count > 0 ? [{ ...item, count }] : [];
+  });
 }
 
 function inFoldedShelf(thread: EnvironmentThreadShell, now: string): boolean {
@@ -130,7 +155,15 @@ export function calmHomeLayout(input: {
 
   const lastRole = roleRows.at(-1);
   const groupKey = folded.length > 0 && lastRole !== undefined ? lastRole.key : null;
-  const rest = input.items.filter((item) => !hiddenKeys.has(item.key));
+  const moved = new Map<Section, number>();
+  for (const roleRow of roleRows) {
+    const from = sectionByKey.get(roleRow.key) ?? "top";
+    if (from !== "top") moved.set(from, (moved.get(from) ?? 0) + 1);
+  }
+  const rest = withoutMovedFromShelves(
+    input.items.filter((item) => !hiddenKeys.has(item.key)),
+    moved,
+  );
   const data = withTrailingDividers([...roleRows, ...rest], groupKey);
   const groupItem = groupKey === null ? null : (data[roleRows.length - 1] ?? null);
   const waitingCount = folded.filter((row) => isWaitingOnPerson(row.item.thread)).length;
@@ -151,6 +184,52 @@ export function calmHomeLayout(input: {
     if (upstream !== undefined && upstream.key !== row.key) aliases.set(row.key, upstream.key);
   });
   return { kind: "calm", data, groupItem, group, aliases };
+}
+
+/** A calm row is awake when upstream's activation holds its key, or the upstream row at its index. */
+export function calmRowIsActive(
+  aliases: ReadonlyMap<string, string>,
+  isActive: (key: string) => boolean,
+  key: string,
+): boolean {
+  if (isActive(key)) return true;
+  const alias = aliases.get(key);
+  return alias !== undefined && isActive(alias);
+}
+
+/**
+ * Opening or folding the group changes only calm rows, so upstream wakes nothing: wake the next
+ * layout's rows in the awake index window, widened by the rows the group adds or removes. Null when
+ * no row is awake. `rowIsActive` tests a `current` row with its aliases (`calmRowIsActive`).
+ */
+export function calmGroupWakeKeys(
+  current: Extract<CalmHomeLayout, { kind: "calm" }>,
+  next: CalmHomeLayout,
+  rowIsActive: (key: string) => boolean,
+): string[] | null {
+  if (next.kind !== "calm") return null;
+  let first = -1;
+  let last = -1;
+  current.data.forEach((row, index) => {
+    if (!rowIsActive(row.key)) return;
+    if (first === -1) first = index;
+    last = index;
+  });
+  if (first === -1) return null;
+  const change = next.data.length - current.data.length;
+  return next.data
+    .slice(Math.max(0, first + Math.min(0, change)), last + 1 + Math.max(0, change))
+    .map((row) => row.key);
+}
+
+const NO_CALM_ROLES = Atom.make<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>>(new Map());
+
+/** The roles the hook reads: the phone's roles atom while calm is on, else an empty constant. */
+export function calmRolesAtom(
+  enabled: boolean,
+  roles: Atom.Atom<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>>,
+): Atom.Atom<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>> {
+  return enabled ? roles : NO_CALM_ROLES;
 }
 
 const GROUP_BY_ITEM = new WeakMap<ThreadListV2ListItem, CalmHomeGroup>();
