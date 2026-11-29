@@ -48,21 +48,27 @@ REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
 ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
 HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass'}
-KEEP_ON_KEYS = {'repo', 'workflows'}
+KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
 MAX_KEEP_ON_WORKFLOWS = 20
+MAX_KEEP_ON_OFF = 100                       # an `every` entry's workflows meant to be off
+MAX_OFF_REASON = 200
+KEEP_ON_PER_PASS = 3                        # an `every` entry turns on at most this many a pass (maxPerPass)
+MAX_KEEP_ON_PER_PASS = 20
 
 USAGE = """usage: schedule-kick tick [--config FILE] [--state-dir DIR]
-       schedule-kick keep-on [--config FILE] [--state-dir DIR]
-       schedule-kick check [--config FILE]
+       schedule-kick keep-on [--config FILE] [--state-dir DIR] [--accept OWNER/REPO]
+       schedule-kick check [--config FILE] [--state-dir DIR]
        schedule-kick status [--keep-on] [--state-dir DIR]
        schedule-kick late-check
 
 tick    start each listed workflow whose last cron slot has no run yet (one workflow_dispatch at most per entry),
         then, for each `heads` entry, dispatch the workflow for trusted heads that have no run (at most maxPerPass)
-keep-on turn each workflow a `keepOn` entry names back on if it was switched off (never switches one off)
-check   read the config and print each entry's last slot; no network
+keep-on turn each workflow a `keepOn` entry names (or, with `every`, each one not in its `off` list) back on if it
+        was switched off (never switches one off). An `every` entry's first pass only reports; --accept OWNER/REPO
+        lets later passes turn on the ones it found off (README, Keep-on)
+check   read the config and print each entry's last slot, and the last keep-on pass's warnings; no network
 status  print the last tick's status file (--keep-on: the last keep-on pass's); exit 1 unless it was fine
 late-check  in a GitHub Actions job of a listed workflow: skip=true in $GITHUB_OUTPUT when this is the first
         attempt of a `schedule` run of the kicked line ($SCHEDULE_KICK_CRON) and a workflow_dispatch run on its
@@ -97,8 +103,12 @@ class HeadsEntry:
 
 
 class KeepOnEntry:
-    def __init__(self, repo, workflows):
-        self.repo, self.workflows = repo, workflows
+    """`workflows`: the named workflows kept on. `every`: every workflow of the repository is kept on except the
+    ones `off` names, each with the reason it is meant to be off."""
+
+    def __init__(self, repo, workflows, every=False, off=None, per_pass=KEEP_ON_PER_PASS):
+        self.repo, self.workflows, self.every, self.off = repo, workflows, every, dict(off or {})
+        self.per_pass = per_pass
 
 
 class Config:
@@ -282,7 +292,29 @@ def _heads_entry(raw, n):
 def _keep_on_entry(raw, n):
     where = f'keepOn[{n}]'
     _object(raw, where, KEEP_ON_KEYS)
-    repo, workflows = _repo(raw, where), raw.get('workflows')
+    repo, workflows, every = _repo(raw, where), raw.get('workflows'), raw.get('every', False)
+    if type(every) is not bool:
+        raise ConfigError(f'{where}.every must be true or false')
+    if every:
+        if 'workflows' in raw:
+            raise ConfigError(f'{where}: give "workflows" or "every": true, not both')
+        off = raw.get('off')
+        if not isinstance(off, dict) or len(off) > MAX_KEEP_ON_OFF:
+            raise ConfigError(f'{where}.off must be an object of at most {MAX_KEEP_ON_OFF} workflow file names, '
+                              'each with the reason it is meant to be off ({} when none is: "every" turns on all the '
+                              'others)')
+        for name, why in off.items():
+            _workflow(name, f'{where}.off name')
+            if not isinstance(why, str) or not why.strip() or len(why) > MAX_OFF_REASON:
+                raise ConfigError(f'{where}.off[{name!r}] must be the reason it is meant to be off '
+                                  f'(1 to {MAX_OFF_REASON} characters)')
+        per_pass = raw.get('maxPerPass', KEEP_ON_PER_PASS)
+        if type(per_pass) is not int or not 1 <= per_pass <= MAX_KEEP_ON_PER_PASS:
+            raise ConfigError(f'{where}.maxPerPass must be a whole number, 1 to {MAX_KEEP_ON_PER_PASS}')
+        return KeepOnEntry(repo, [], True, off, per_pass)
+    for key in ('off', 'maxPerPass'):
+        if key in raw:
+            raise ConfigError(f'{where}.{key} goes with "every": true (a named entry keeps on only what it names)')
     if not isinstance(workflows, list) or not 1 <= len(workflows) <= MAX_KEEP_ON_WORKFLOWS:
         raise ConfigError(f'{where}.workflows must be a list of 1 to {MAX_KEEP_ON_WORKFLOWS} workflow file names')
     names = [_workflow(w, f'{where}.workflows[{i}]') for i, w in enumerate(workflows)]
@@ -622,6 +654,7 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
     parser.add_argument('--config')
     parser.add_argument('--state-dir')
     parser.add_argument('--keep-on', dest='keep_on_status', action='store_true')
+    parser.add_argument('--accept')
     try:
         a = parser.parse_args(argv)
     except SystemExit:
@@ -631,7 +664,7 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
         from . import late
         return late.main(os.environ, out, err)
     state_dir = a.state_dir or default_state_dir()
-    if a.keep_on_status and a.command != 'status':
+    if (a.keep_on_status and a.command != 'status') or (a.accept is not None and a.command != 'keep-on'):
         print(USAGE, file=err)
         return 2
     if a.command == 'status':
@@ -650,11 +683,17 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
         return refuse(str(e), state_dir if a.command in ('tick', 'keep-on') else None, err,
                       'keep-on-status.json' if a.command == 'keep-on' else 'status.json')
     if a.command == 'keep-on':
+        from . import keepon
+        if a.accept is not None:
+            try:
+                return keepon.accept(cfg, state_folder(state_dir), a.accept, _now(), out, err, write_json)
+            except ConfigError as e:
+                print(f'schedule-kick keep-on: {e}', file=err)
+                return 2
         if not cfg.keep_on:
             print(f'schedule-kick keep-on: no keepOn in {cfg.path}: nothing to do', file=out)
             return 0
         try:
-            from . import keepon
             folder = state_folder(state_dir)
             return keepon.run(cfg, folder, api_factory(cfg), _now(), out, err, write_json, waiting_until, pause,
                               epoch, MIN_REMAINING)
@@ -678,7 +717,23 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             print(f'{h.repo} {h.workflow}: heads without a run get one dispatch after {h.grace.seconds // 60} min, '
                   f'at most {h.per_pass} a pass', file=out)
         for k in cfg.keep_on:
-            print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}', file=out)
+            if k.every:
+                off = f'{len(k.off)} meant to be off: {", ".join(sorted(k.off))}' if k.off else 'none meant to be off'
+                print(f'{k.repo}: keep-on turns back on every workflow ({off}; at most {k.per_pass} a pass)', file=out)
+            else:
+                print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}', file=out)
+        if cfg.keep_on:
+            # the last keep-on pass's warnings (an `off` name that matches no workflow, workflows held since the
+            # first pass): check itself makes no call, so it shows what the last pass saw
+            try:
+                with open(os.path.join(state_dir, 'keep-on-status.json'), encoding='utf-8') as f:
+                    last = json.load(f)
+            except (OSError, ValueError):
+                last = None
+            warnings = last.get('warnings') if isinstance(last, dict) else None
+            for w in warnings if isinstance(warnings, list) else ():
+                text = ''.join(c if c.isprintable() else '?' for c in f'(keep-on pass at {last.get("at")}): {w}')
+                print(f'warning {text}', file=out)
         print(f'config fine: {len(cfg.entries)} entries, {len(cfg.heads)} heads, {len(cfg.keep_on)} keepOn, '
               f'auth {cfg.auth[0]}', file=out)
         return 0
