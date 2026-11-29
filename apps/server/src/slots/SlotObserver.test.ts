@@ -29,6 +29,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import { TestClock } from "effect/testing";
 
 import * as ServerConfig from "../config.ts";
@@ -214,6 +215,23 @@ const peaksFileIn = (baseDir: string) =>
     Layer.provide(NodeServices.layer),
     Layer.orDie,
   );
+
+/**
+ * `peaksFileIn`, with each finished `save` offered to `saved`: the file is real I/O, which the
+ * scheduler turns of `settle` do not wait for.
+ */
+const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
+  Layer.effect(
+    AgentPeaksFile.AgentPeaksFile,
+    Effect.gen(function* () {
+      const file = yield* AgentPeaksFile.AgentPeaksFile;
+      return {
+        load: file.load,
+        save: (peaks: AgentPeaks) =>
+          file.save(peaks).pipe(Effect.tap((kept) => Queue.offer(saved, kept))),
+      };
+    }),
+  ).pipe(Layer.provide(peaksFileIn(baseDir)));
 
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
@@ -1834,6 +1852,7 @@ describe("SlotGate enforce mode (the default)", () => {
       const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: [300] } });
       yield* fs.writeFileString(file, kept);
       const warnings: Array<string> = [];
+      const saved = yield* Queue.unbounded<boolean>();
       const world = enforceWorld(3_800);
       world.threads = [...TWO_RUNNING];
       yield* run(
@@ -1850,12 +1869,14 @@ describe("SlotGate enforce mode (the default)", () => {
             yield* TestClock.adjust(Duration.seconds(30));
             yield* settle;
           }
+          // The writer met the unreadable file (its save is real I/O, not a scheduler turn).
+          yield* Queue.take(saved);
           // Readable again: memory only still, so nothing is written over.
           yield* fs.chmod(file, 0o600);
           yield* TestClock.adjust(Duration.seconds(30));
           yield* settle;
         }),
-        peaksFileIn(baseDir),
+        peaksFileSavesIn(baseDir, saved),
       ).pipe(
         Effect.provide(
           Logger.layer(
