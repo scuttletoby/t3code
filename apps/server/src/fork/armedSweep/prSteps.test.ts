@@ -143,12 +143,26 @@ describe("pull request steps: rebase", () => {
     });
   });
 
-  it("rebases a pull request the conveyor labelled blocked, also while it is labelled ready", () => {
-    expect(step({ labels: ["fork:merge-ready", "fork:merge-blocked"] })).toEqual({
+  it("rebases a pull request the conveyor labelled blocked", () => {
+    expect(step({ labels: ["fork:merge-blocked"] })).toEqual({
       type: "rebase",
       why: "labelled fork:merge-blocked",
       conflicting: false,
     });
+  });
+
+  it("takes the ready label off a pull request labelled both ready and blocked: blocked wins", () => {
+    const both = ["fork:merge-ready", "fork:merge-blocked"];
+    const unlabel = {
+      type: "unlabel",
+      why: "labelled fork:merge-ready and fork:merge-blocked: blocked wins",
+    };
+    // Also with a clean round on this head, and with a newer head that merges (never unblock first).
+    expect(step({ labels: both, posts: [report("code", HEAD)] })).toEqual(unlabel);
+    const labelledAt = new Map([["fork:merge-blocked", T("2026-11-29T12:00:00Z")]]);
+    expect(step({ labels: both, labelledAt, headCommittedAt: T("2026-11-29T13:00:00Z") })).toEqual(
+      unlabel,
+    );
   });
 });
 
@@ -440,6 +454,57 @@ describe("pull request steps: every reviewer of a critical change", () => {
     });
   });
 
+  it("never lets a report on an older head clear a reviewer's blocker on this head", () => {
+    // A slow run of an older head posts after the same reviewer's blocker on this head.
+    const posts = [
+      {
+        ...report("code", HEAD, "blocker: none\nmajor: none", "opus"),
+        when: "2026-11-29T10:00:00Z",
+      },
+      {
+        ...report("code", HEAD, "blocker: drops data on retry\nmajor: none", "neon"),
+        when: "2026-11-29T10:01:00Z",
+      },
+      { ...report("code", R1, "blocker: none\nmajor: none", "neon"), when: "2026-11-29T10:05:00Z" },
+    ];
+    const got = step({ posts });
+    expect(got.type).not.toBe("label");
+    // Round 2 of 2 (R1, HEAD) with neon's blocker: a person decides.
+    expect(got).toEqual({
+      type: "skip",
+      why: "round 2 of 2 has 1 open blocker or major: no more rounds; a person decides",
+    });
+    // Nor a labelled head's blocker: the ready label comes off.
+    expect(step({ labels: ["fork:merge-ready"], posts })).toMatchObject({ type: "unlabel" });
+    // Nor does a newer older-head blocker add a finding to a clean report on this head.
+    expect(
+      step({
+        posts: [
+          { ...report("code", HEAD), when: "2026-11-29T10:00:00Z" },
+          { ...report("code", R1, "blocker: lost\nmajor: none"), when: "2026-11-29T10:05:00Z" },
+        ],
+      }),
+    ).toMatchObject({ type: "label" });
+  });
+
+  it("skips when a held report is newer than the reviewer's report on this head", () => {
+    // Its head is not read, so it may be a newer report of this head.
+    const posts = [
+      { ...report("code", HEAD), when: "2026-11-29T10:00:00Z" },
+      {
+        ...report("code", HEAD, "blocker: lost\nmajor: none"),
+        when: "2026-11-29T10:05:00Z",
+        edited: true,
+      },
+    ];
+    expect(step({ posts })).toMatchObject({ type: "skip" });
+    expect(
+      step({ posts: [posts[1]!, { ...posts[0]!, when: "2026-11-29T10:09:00Z" }] }),
+    ).toMatchObject({
+      type: "label",
+    });
+  });
+
   it("asks a person for an earlier blocker by a reviewer it cannot ask", () => {
     const posts = [
       report("code", R1, "blocker: lost\nmajor: none", "someone"),
@@ -502,18 +567,32 @@ describe("pull request steps: the labels on a moved head", () => {
     expect(step({ labels: ready, posts })).toMatchObject({ type: "unlabel" });
   });
 
-  it("keeps a person's label past the cap while the head is older than it, not after", () => {
+  it("keeps a person's label past the cap only with an override for this exact head", () => {
     const posts = [
       report("code", R1, "major: lost\nblocker: none"),
       report("code", R2, "major: still lost\nblocker: none"),
     ];
+    const override = (sha: string, more: Partial<RawPost> = {}): RawPost => ({
+      ...report("code", HEAD),
+      body: `override for head ${sha}: merged by hand`,
+      ...more,
+    });
+    // A head older than the label by its (committer-set) date keeps nothing.
     const labelledAt = new Map([["fork:merge-ready", T("2026-11-29T12:00:00Z")]]);
     expect(
       step({ labels: ready, posts, labelledAt, headCommittedAt: T("2026-11-29T11:00:00Z") }),
-    ).toMatchObject({ type: "skip" });
-    expect(
-      step({ labels: ready, posts, labelledAt, headCommittedAt: T("2026-11-29T13:00:00Z") }),
     ).toMatchObject({ type: "unlabel" });
+    expect(step({ labels: ready, posts: [...posts, override(HEAD)] })).toMatchObject({
+      type: "skip",
+    });
+    // An override of another head (the one the person labelled), an edited or an outsider's one: off.
+    for (const other of [
+      override(R2),
+      override(HEAD, { edited: true }),
+      override(HEAD, { association: "CONTRIBUTOR" }),
+    ]) {
+      expect(step({ labels: ready, posts: [...posts, other] })).toMatchObject({ type: "unlabel" });
+    }
   });
 
   it("takes the blocked label off once a newer head merges, so a blocked PR does not loop", () => {

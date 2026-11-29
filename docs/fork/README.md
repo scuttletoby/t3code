@@ -497,13 +497,15 @@ once-per-head record.
   `wait` that says why, never `label`. A page with more after it (labels, checks, comments, reviews,
   inline threads) is a `skip`; a check run that finished without a passing conclusion is never green.
 - The steps, in order: closed, merged, a head in another repository (or GitHub did not say), a
-  read cut at a page, draft or a `skip` label: `skip`. The `blocked` label: `unblock` once the head
+  read cut at a page, draft or a `skip` label: `skip`. Both the `ready` and the `blocked` label:
+  `unlabel` (blocked wins; the conveyor would merge on the ready one). The `blocked` label: `unblock` once the head
   is newer than that label and GitHub says it merges (the filler takes the label off, and the pull
   request goes on to CI and lenses), else `rebase` (`conflicting` says whether GitHub sees a
   conflict). The `ready` label: its lenses are read again (below): a clean round on this head, or on
   a commit with the same own change (the head only merged its base), is `wait` (the conveyor has
   it); anything else is `unlabel` (the filler takes the label off), but past the round cap a
-  person's label stays while the head is older than the label. A conflict: `rebase`. Then the
+  person's label stays only while a valid override comment (`<override prefix> <head sha>:`)
+  names this exact head (never by commit date: whoever commits sets it). A conflict: `rebase`. Then the
   config's required checks but its head check, judged by the armed sweep's judge: running or not
   started, or red inside the re-run grace: `wait`; red after it: `fix` with the failed check runs
   and their pages.
@@ -515,7 +517,10 @@ once-per-head record.
   hidden is a `skip` (a person reads it). The round counts each own change once: a head that only
   merged its base (a rebase or catch-up merge) is no new round. Past `rounds.max` it is a `skip` (a
   person decides), never `label`. A critical change needs each lens reported on this head by every
-  `critical` reviewer; a normal or light one by any reviewer. An earlier blocker or major stands
+  `critical` reviewer; a normal or light one by any reviewer. Findings of each (lens, reviewer) are
+  read from its newest report on this head; a report on another head (even a newer one, a slow
+  run of an older head) never clears or adds one here, but a newer edited or hidden report (its
+  head unread) is a `skip`. An earlier blocker or major stands
   until the same reviewer reports that lens on this head (a reviewer no tag names: `skip`). Missing
   reports: `lens` with the round, the lens names and `pairs` (`{lens, reviewer}`, reviewer null for
   any of the weight's). All reported: any blocker or major on this head, of any lens, is a

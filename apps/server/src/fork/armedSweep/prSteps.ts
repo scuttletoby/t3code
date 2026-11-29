@@ -4,6 +4,7 @@
  * a wait that says why, never the ready label. Rules: docs/fork/README.md, `/api/fork/pr-steps`.
  */
 import { NO_HEADER, lensEntries, olderThan, type LensEntry } from "../reviewRules/lensComment.ts";
+import { trustedOverride } from "../reviewRules/lensStart.ts";
 import {
   ciChecksOf,
   lensPosts,
@@ -33,7 +34,10 @@ export interface StepPull {
   readonly crossRepository: boolean | null;
   /** Why the list read of this pull request is not whole (labels or checks cut at a page); null: whole. */
   readonly cut: string | null;
-  /** The head commit's committedDate (ms); null: not read. */
+  /**
+   * The head commit's committedDate (ms); null: not read. Set by whoever commits, so it only ever
+   * takes the blocked label off (then CI and lenses judge the head), never keeps the ready one.
+   */
   readonly headCommittedAt: number | null;
   /** When each label was last added (ms), from the timeline; a label not in it: unknown. */
   readonly labelledAt: ReadonlyMap<string, number>;
@@ -166,8 +170,9 @@ const labelledReady = (input: Listed, rules: StepRules) =>
 
 /**
  * Everything decided before the lenses: null when the lenses decide (a green head, or one with
- * the ready label). In order: closed, not ours, cut reads, draft, a skip label, the blocked label
- * or a conflict, the ready label, then CI.
+ * the ready label). In order: closed, not ours, cut reads, draft, a skip label, both the ready and
+ * the blocked label (blocked wins: the ready one comes off), the blocked label or a conflict, the
+ * ready label, then CI.
  */
 export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step | null {
   const { pull, labels } = input;
@@ -184,6 +189,13 @@ export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step
   const skipped = rules.labels.skip.find((label) => labels.includes(label));
   if (skipped !== undefined) return skip(`labelled ${skipped}`);
   const blocked = labels.includes(rules.labels.blocked);
+  if (blocked && labels.includes(rules.labels.ready)) {
+    // The conveyor merges any green head with the ready label and ignores the blocked one.
+    return {
+      type: "unlabel",
+      why: `labelled ${rules.labels.ready} and ${rules.labels.blocked}: blocked wins`,
+    };
+  }
   if (blocked) {
     const at = input.labelledAt.get(rules.labels.blocked);
     if (
@@ -269,7 +281,8 @@ function sameChange(input: StepPull): ReadonlySet<string> {
 /**
  * A pull request with the ready label: it keeps it while this head (or a commit with the same own
  * change: a merge of its base) has a clean round; else the label comes off. Past the round cap a
- * person decides: their label stays while the head is older than it.
+ * person decides: their label stays only while a valid override comment names this exact head
+ * (full sha), so no later commit, whatever its date, keeps it.
  */
 function judgeLabelled(
   input: StepPull,
@@ -282,16 +295,14 @@ function judgeLabelled(
   if (judged.type === "label" || (judged.type === "wait" && judged.why.startsWith("lens round"))) {
     return wait(`labelled ${ready}: the conveyor has it`);
   }
-  const at = input.labelledAt.get(ready);
+  const head = input.pull.head.toLowerCase();
   if (
     judged.type === "skip" &&
     judged.why.startsWith(OVER_CAP) &&
-    at !== undefined &&
-    input.headCommittedAt !== null &&
-    input.headCommittedAt < at
+    lensPosts(raw, rules.config!).some((post) => trustedOverride(post) && post.override === head)
   ) {
     return skip(
-      `labelled ${ready} past the round cap on a head older than the label: a person's call`,
+      `labelled ${ready} past the round cap with an override for this head: a person's call`,
     );
   }
   const said =
@@ -366,15 +377,30 @@ function judgeLenses(
     return skip(`${OVER_CAP} (round ${rounds.round} of ${max}): a person decides`);
   }
   const required = requiredLenses(review, plan, rounds);
-  // Each (lens, reviewer)'s newest report: one reviewer's newer report never stands for another's.
-  const newest = new Map<string, Report>();
+  // Each (lens, reviewer)'s newest report on this head, and its newest on any other head: one
+  // reviewer's report never stands for another's, and a report on another head (even a newer one,
+  // a slow run of an older head) never clears or adds a finding for this head. A held report
+  // (edited, hidden: its head unread) may be on this head, so it stands when newer than the one judged.
+  const newestOn = new Map<string, Report>();
+  const newestOff = new Map<string, Report>();
+  const newestHeld = new Map<string, Report>();
   for (const header of headers) {
     const reviewer = reviewerOf(header.body, known);
     const id = `${header.key}\u0000${reviewer}`;
-    const was = newest.get(id);
-    if (was === undefined || !olderThan(header.at, was.at)) newest.set(id, { ...header, reviewer });
+    const into = header.why !== null ? newestHeld : onHead(header.sha) ? newestOn : newestOff;
+    const was = into.get(id);
+    if (was === undefined || !olderThan(header.at, was.at)) into.set(id, { ...header, reviewer });
   }
-  const reports = [...newest.values()];
+  const ids = new Set([...newestOn.keys(), ...newestOff.keys(), ...newestHeld.keys()]);
+  // A pair with a report on this head is judged by it; one without, by its newest elsewhere.
+  const reports = [...ids].map((id) => {
+    const judged = newestOn.get(id) ?? newestOff.get(id);
+    const held = newestHeld.get(id);
+    return held !== undefined && (judged === undefined || !olderThan(held.at, judged.at))
+      ? held
+      : judged!;
+  });
+  const onReports = reports.filter((report) => onHead(report.sha));
   const held = reports.find((report) => report.why !== null);
   if (held !== undefined) {
     return skip(
@@ -390,10 +416,9 @@ function judgeLenses(
   for (const [key, name] of required) {
     if (plan.weight === "critical") {
       for (const tag of reviewers.critical) {
-        const got = newest.get(`${key}\u0000${tag}`);
-        if (got === undefined || !onHead(got.sha)) ask({ lens: name, reviewer: tag });
+        if (!newestOn.has(`${key}\u0000${tag}`)) ask({ lens: name, reviewer: tag });
       }
-    } else if (!reports.some((report) => report.key === key && onHead(report.sha))) {
+    } else if (!onReports.some((report) => report.key === key)) {
       ask({ lens: name, reviewer: null });
     }
   }
