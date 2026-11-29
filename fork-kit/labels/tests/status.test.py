@@ -122,6 +122,16 @@ def run(gh, *argv):
     return code, lines
 
 
+def claim_during(when, run_id, codes):
+    """An after_write hook: the first write that `when(method, path)` matches runs a whole claim by `run_id` (another
+    run at that moment) and records its exit status in `codes`."""
+    def hook(fake, method, path):
+        if not codes and when(method, path):
+            fake.after_write = None
+            codes.append(run(fake, 'claim', '--repo', R, '--issue', '1', '--run', run_id)[0])
+    return hook
+
+
 class Status(unittest.TestCase):
     def test_sub_issues_make_it_big_in_place_of_another_size_and_a_second_run_changes_nothing(self):
         gh = FakeGh([issue(1, 'type:feature', 'size:small', 'area:ci', sub=3), issue(2, 'size:medium')])
@@ -203,7 +213,7 @@ class Claim(unittest.TestCase):
         self.assertIn('claimed by another run (thread-a', lines[0])
 
     def test_a_strangers_marker_claims_nothing(self):
-        gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-x', 1, 'NONE')])])
+        gh = FakeGh([issue(1, comments=[('thread-x', 0, 'NONE')])])
         self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 0)
         self.assertEqual(gh.runs(1), ['thread-x', 'thread-b'])   # theirs left: not ours to delete
 
@@ -217,20 +227,66 @@ class Claim(unittest.TestCase):
         self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 0)
         self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-b'], ['status:in-progress']))
 
-    def test_two_runs_at_once_end_with_the_older_claim(self):
-        def b_writes_too(fake, method, path):
-            if method == 'POST' and path.endswith('/labels') and not fake.runs(1):
-                fake.comment(1, labels.claim_text('thread-b'))   # B's comment lands first
-        gh = FakeGh([issue(1)], after_write=b_writes_too)
-        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')
-        self.assertEqual(code, 3)
-        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-b'], ['status:in-progress']))
+    def test_a_persons_in_progress_label_is_refused_with_3_and_nothing_written(self):
+        gh = FakeGh([issue(1, 'status:in-progress')])
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-x')
+        self.assertEqual((code, gh.writes), (3, []))
+        self.assertIn("a person's", lines[0])
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-x')[0], 0)
+        self.assertEqual(gh.issues[1]['labels'], ['status:in-progress'])   # still the person's
 
-    def test_the_label_is_taken_back_when_the_comment_cannot_be_written(self):
+    def test_a_young_claim_comment_with_no_label_is_a_run_between_its_writes_and_is_refused(self):
+        gh = FakeGh([issue(1, comments=[('thread-a', 0.05, 'OWNER')])])   # 3 minutes old
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')
+        self.assertEqual((code, gh.writes), (3, []))
+        self.assertIn('being claimed by another run (thread-a', lines[0])
+
+    def test_two_runs_at_once_end_with_the_older_claim(self):
+        for name, when in (('after the comment', lambda m, p: m == 'POST' and p.endswith('/comments')),
+                           ('after the label', lambda m, p: m == 'POST' and p.endswith('/labels'))):
+            with self.subTest(name):
+                codes = []
+                gh = FakeGh([issue(1)])
+                gh.after_write = claim_during(when, 'thread-b', codes)
+                self.assertEqual((run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], codes),
+                                 (0, [3]))
+                self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-a'], ['status:in-progress']))
+
+    def test_both_comments_written_before_either_reads_again_the_older_wins(self):
+        def b_writes_too(fake, method, path):
+            if method == 'POST' and path.endswith('/comments') and fake.runs(1) == ['thread-b']:
+                fake.comment(1, labels.claim_text('thread-a'))   # A's comment lands right after B's
+        gh = FakeGh([issue(1)], after_write=b_writes_too)
+        code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')
+        self.assertEqual(code, 0)
+        gh.after_write = None
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 3)
+
+    def test_nothing_is_left_when_the_comment_cannot_be_written(self):
         gh = FakeGh([issue(1)], fail=('POST', '/comments', 'gh: Forbidden (HTTP 403)'))
         code, lines = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')
         self.assertEqual(code, 1)
         self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), ([], []))
+
+    def test_the_comment_is_taken_back_when_the_label_cannot_be_put_on(self):
+        gh = FakeGh([issue(1)], fail=('POST', '/labels', 'gh: Forbidden (HTTP 403)'))
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 1)
+        self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), ([], []))
+
+    def test_a_claim_stopped_between_its_writes_leaves_no_label_and_its_comment_goes_stale(self):
+        gh = FakeGh([issue(1)], fail='stop after 1')   # the comment lands; the label and the roll-back do not
+        self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 1)
+        self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), ([], ['thread-a']))
+        gh.fail = None
+        self.assertEqual(run(gh, 'stale', '--repo', R, '--apply')[1][-1], f'{R}: 0 stale claims; 0 released')
+        with self.subTest('the same run again finishes it'):
+            again = copy.deepcopy(gh)
+            self.assertEqual(run(again, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 0)
+            self.assertEqual((again.issues[1]['labels'], again.runs(1)), (['status:in-progress'], ['thread-a']))
+        with self.subTest('another run, once it is left over'):
+            gh.issues[1]['comments'][0]['at'] = stamp(NOW - labels.PENDING)
+            self.assertEqual(run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-b')[0], 0)
+            self.assertEqual((gh.issues[1]['labels'], gh.runs(1)), (['status:in-progress'], ['thread-b']))
 
     def test_extra_comments_of_the_same_run_are_trimmed_to_one(self):
         gh = FakeGh([issue(1)], after_write=lambda fake, method, path: (
@@ -281,10 +337,24 @@ class Release(unittest.TestCase):
     def test_a_release_stopped_half_way_is_finished_by_the_next(self):
         gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-a', 1, 'OWNER')])], fail='stop after 1')
         self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 1)
-        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), ([], ['status:in-progress']))
+        self.assertEqual((gh.runs(1), gh.issues[1]['labels']), (['thread-a'], []))   # the label first: no claim now
         gh.fail = None
-        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1')[0], 0)   # the hourly stale run: no --run
-        self.assertEqual(gh.issues[1]['labels'], [])
+        self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a'),
+                         (0, [f'{R}#1: claim comments taken off']))
+        self.assertEqual(gh.runs(1), [])
+
+    def test_a_claim_between_the_releases_two_writes_is_the_only_holder(self):
+        for ago, b_code, holder in ((1, 0, 'thread-b'), (0.05, 3, None)):   # A's claim an hour old; 3 minutes old
+            with self.subTest(ago=ago):
+                codes = []
+                gh = FakeGh([issue(1, 'status:in-progress', comments=[('thread-a', ago, 'OWNER')])])
+                gh.after_write = claim_during(lambda m, p: m == 'DELETE' and '/labels/' in p, 'thread-b', codes)
+                self.assertEqual(run(gh, 'release', '--repo', R, '--issue', '1', '--run', 'thread-a')[0], 0)
+                self.assertEqual(codes, [b_code])
+                c = run(gh, 'claim', '--repo', R, '--issue', '1', '--run', 'thread-c')[0]
+                self.assertEqual(c, 3 if holder else 0)
+                self.assertEqual(gh.runs(1), [holder or 'thread-c'])
+                self.assertEqual(gh.issues[1]['labels'], ['status:in-progress'])
 
 
 class Stale(unittest.TestCase):

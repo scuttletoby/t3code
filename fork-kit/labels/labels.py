@@ -8,8 +8,8 @@ line with them.
            result against the rules. A dry run unless --apply.
   status   `size:big` on an issue with sub-issues, `status:blocked` while an issue that blocks it ("blocked by") is
            open, off once all are closed. A dry run unless --apply.
-  claim    claim an open issue for an agent run: `status:in-progress` and one claim comment; refused (exit 3) when
-           another run holds it.
+  claim    claim an open issue for an agent run: one claim comment, then `status:in-progress`; refused (exit 3) when
+           another run holds it or a person put the label on.
   release  take a claim off (with --run, only that run's).
   stale    release claims older than --hours (24) that no open pull request mentions. A dry run unless --apply.
   check    print the config's labels, groups and required groups (no GitHub access).
@@ -473,6 +473,9 @@ RUN = re.compile(r'^[A-Za-z0-9._:/#-]{1,200}$')
 # Who may hold a claim: a comment by someone who can write the repository, or by an app or bot. A stranger's comment
 # with the marker on a public repository claims nothing.
 CLAIMERS = ('OWNER', 'MEMBER', 'COLLABORATOR')
+# A claim comment on an issue without the label: younger than this (seconds), a run between its comment and its
+# label; older, left over.
+PENDING = 600
 
 
 def claim_text(run):
@@ -501,44 +504,68 @@ def _issue(gh, repo, number):
     return json.loads(r.stdout)
 
 
-def claim(gh, repo, number, run, out):
-    """Claim an open issue for one run: the label, then one claim comment. The label is the claim and the comment says
-    whose: claim comments on an issue without the label are left over (someone took the label off by hand) and are
-    deleted. The same run again changes nothing. An issue another run holds is refused (exit 3). Two runs that claim
-    at once both write, read again, and the older comment wins: the other run takes its comment back and is refused."""
+def claim(gh, repo, number, run, out, now):
+    """Claim an open issue for one run: one claim comment, then the label. The label is the claim and the comment
+    says whose. The same run again changes nothing; an issue another run holds is refused (exit 3), and so is a
+    `status:in-progress` with no claim comment (a person's). On an issue without the label, a claim comment older
+    than PENDING is left over (the label was taken off by hand, or a release or claim stopped half-way) and is deleted;
+    a younger one is a run between its two writes, and the oldest comment wins: a run whose comment is not the oldest
+    takes it back and is refused, before it touches the label."""
     if not RUN.match(run or ''):
         raise RuntimeError(f'--run {run!r}: letters, digits and ._:/#- only, at most 200')
-    # Comments before the issue: a comment seen here was written after its run put the label on, so the issue read
-    # next shows that label, and a racing run's fresh claim is never taken for a leftover.
+    # Comments before the issue: a release takes the label off before the comments, so a claim it is releasing shows
+    # here as a comment with no label (left over, or a run between its two writes), never as a label with no comment.
     held = claims(gh, repo, number)
     issue = _issue(gh, repo, number)
     if issue['pull'] or issue['state'] != 'open':
         raise RuntimeError(f'{repo}#{number} is not an open issue')
-    labelled = CLAIMED in {n.lower() for n in issue['labels']}
-    if not labelled:
-        for c in held:
-            _delete_comment(gh, repo, c['id'])
-        held = []
-    if held and held[0]['run'] != run:
-        out(f'{repo}#{number}: claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
-        return 3
-    if not labelled:
-        _change_labels(gh, repo, number, [CLAIMED], [])
-    if not held:
-        r = _write(gh, 'POST', f'repos/{repo}/issues/{number}/comments', {'body': claim_text(run)})
-        if r.returncode:
-            if not labelled:
-                _change_labels(gh, repo, number, [], [CLAIMED])   # no half claim: a label nobody owns
-            _check(r, repo, number)
-        held = claims(gh, repo, number)
-        mine = [c for c in held if c['run'] == run]
-        if held and held[0]['run'] != run:
-            for c in mine:
-                _delete_comment(gh, repo, c['id'])
+    if CLAIMED in {n.lower() for n in issue['labels']}:
+        if not held:
+            out(f'{repo}#{number}: in progress with no claim comment (a person\'s); left')
+            return 3
+        if held[0]['run'] != run:
             out(f'{repo}#{number}: claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
             return 3
-        for c in mine[1:]:
-            _delete_comment(gh, repo, c['id'])   # one claim comment, however often this run claimed
+        return _trim(gh, repo, number, run, held, out)
+    for c in held:
+        if now - _when(c['at']) >= PENDING:
+            _delete_comment(gh, repo, c['id'])
+    held = [c for c in held if now - _when(c['at']) < PENDING]
+    if held and held[0]['run'] != run:
+        out(f'{repo}#{number}: being claimed by another run ({held[0]["run"]}, {held[0]["at"]})')
+        return 3
+    if not held:
+        _check(_write(gh, 'POST', f'repos/{repo}/issues/{number}/comments', {'body': claim_text(run)}), repo, number)
+    held = claims(gh, repo, number)
+    if not held or held[0]['run'] != run:
+        return _lost(gh, repo, number, run, held, out)
+    try:
+        _change_labels(gh, repo, number, [CLAIMED], [])
+    except RuntimeError:
+        for c in held:
+            if c['run'] == run:
+                _delete_comment(gh, repo, c['id'])   # no half claim; a stop here leaves a comment that goes stale
+        raise
+    held = claims(gh, repo, number)
+    if not held or held[0]['run'] != run:
+        # Only after a stop longer than PENDING between the two writes: another run took this comment for left
+        # over. The label is left on, the other run's.
+        return _lost(gh, repo, number, run, held, out)
+    return _trim(gh, repo, number, run, held, out)
+
+
+def _lost(gh, repo, number, run, held, out):
+    for c in held:
+        if c['run'] == run:
+            _delete_comment(gh, repo, c['id'])
+    who = f'another run ({held[0]["run"]}, {held[0]["at"]})' if held else 'another run (its comment was taken off)'
+    out(f'{repo}#{number}: claimed by {who}')
+    return 3
+
+
+def _trim(gh, repo, number, run, held, out):
+    for c in [c for c in held if c['run'] == run][1:]:
+        _delete_comment(gh, repo, c['id'])   # one claim comment, however often this run claimed
     out(f'{repo}#{number}: claimed for {run}')
     return 0
 
@@ -550,7 +577,8 @@ def _delete_comment(gh, repo, comment_id):
 
 
 def release(gh, repo, number, run, out):
-    """Take a claim off: the claim comments, then the label. With a run, only that run's claim: another run's is left
+    """Take a claim off: the label, then the claim comments (a claim that reads in between sees a comment with no
+    label, which is a claim no more). With a run, only that run's claim: another run's is left
     (exit 3, after taking back any comment of this run), and so is a label with no claim comment (whose it is cannot be
     told). Nothing to take off is no error, so a run's end can release whatever happened before."""
     if run is not None and not RUN.match(run):
@@ -564,10 +592,12 @@ def release(gh, repo, number, run, out):
         return 3
     issue = _issue(gh, repo, number)
     have = {n.lower(): n for n in issue['labels']}
+    released = CLAIMED in have and (held or run is None)
+    if released:
+        _change_labels(gh, repo, number, [], [have[CLAIMED]])
     for c in held:
         _delete_comment(gh, repo, c['id'])
-    if CLAIMED in have and (held or run is None):
-        _change_labels(gh, repo, number, [], [have[CLAIMED]])
+    if released:
         out(f'{repo}#{number}: released')
     elif CLAIMED in have:
         out(f'{repo}#{number}: in progress with no claim comment (a person\'s); left')
@@ -669,7 +699,7 @@ def cli(argv=None, gh=None, out=print, now=None):
         if a.command in ('claim', 'release') and a.issue < 1:
             raise ConfigError(f'--issue {a.issue} is not an issue number')
         if a.command == 'claim':
-            return claim(gh, a.repo, a.issue, a.run, out)
+            return claim(gh, a.repo, a.issue, a.run, out, time.time() if now is None else now)
         if a.command == 'release':
             return release(gh, a.repo, a.issue, a.run, out)
         if a.command == 'stale':

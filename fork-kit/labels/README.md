@@ -134,12 +134,17 @@ python3 -I fork-kit/labels/labels.py stale --repo owner/name --apply            
 - **A claim** is `status:in-progress` and one comment with a hidden marker naming the run (letters, digits and
   `._:/#-`, at most 200). The label is the claim, the comment says whose. Only a comment by someone who can write the
   repository (`OWNER`, `MEMBER`, `COLLABORATOR`) or by a bot counts: on a public repository anyone can comment.
-- **The same run again** changes nothing. **Another run's claim** is refused with exit status 3, nothing written.
-  **Two runs at once** both write, read again, and the older comment wins; the other takes its comment back and gets 3. If the comment cannot be written, the label is taken back.
-- **The label taken off by hand** ends the claim: its comment is left over, and the next claim deletes it.
-- **release** takes the comments off, then the label. With `--run`, only that run's claim: another run's is left
-  (exit 3), and so is a label with no claim comment (whose it is cannot be told). Without `--run` it takes off
-  whatever is there. Nothing to take off is no error.
+- **A claim writes the comment first, then the label.** The same run again changes nothing. **Another run's claim**
+  is refused with exit status 3, nothing written, and so is a **`status:in-progress` with no claim comment**: a
+  person's, left alone.
+- **A claim comment on an issue without the label** is a run between its two writes while it is younger than 10
+  minutes (`PENDING`), and left over after (the label was taken off by hand, or a claim or release stopped half-way):
+  the next claim deletes it. **Two runs at once** each write their comment and read again; the older comment wins,
+  and the other run takes its comment back and gets 3 before it touches the label. If the label cannot be put on,
+  the comment is taken back.
+- **release** takes the label off, then the comments, so a claim that reads in between sees only a comment with no
+  label. With `--run`, only that run's claim: another run's is left (exit 3), and so is a label with no claim comment
+  (whose it is cannot be told). Without `--run` it takes off whatever is there. Nothing to take off is no error.
 - **stale** releases each claim whose comment is older than `--hours` and whose issue no open pull request mentions
   (GitHub's cross-reference events). A `status:in-progress` with no claim comment was put on by a person and stays.
 
