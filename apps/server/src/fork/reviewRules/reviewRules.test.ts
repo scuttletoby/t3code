@@ -52,7 +52,7 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   configs: null,
   globs: null,
   cases: ["name", "config", "changes", "weight", "lenses", "hits", "protected"],
-  findings: ["name", "group", "body", "findings", "section"],
+  findings: ["name", "group", "body", "unmarked", "findings", "section"],
   scans: ["name", "posts", "history", "entries", "not_lens"],
   linear: ["name", "fn", "parts", "expect", "ms"],
   py_unicode: null,
@@ -156,7 +156,7 @@ describe("the shared vectors", () => {
     assert.isAtLeast(V.findings.length, 133);
     for (const f of V.findings) {
       assert.deepStrictEqual(
-        readFindings(f.body),
+        readFindings(f.body, f.unmarked ?? false),
         [f.findings, f.section],
         `${f.group}: ${f.name}`,
       );

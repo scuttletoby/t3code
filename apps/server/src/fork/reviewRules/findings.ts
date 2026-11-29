@@ -53,6 +53,8 @@ const VERDICT_NOT_SAFE_RE = re(`^verdict${S}*[:${EM}${EN}-]?${S}*not${S}+safe${B
 const RULE_LINE_RE = new RegExp(`^${S}*(?:[-*_]${S}*){3,}$`, "u");
 const HEADING_RE = new RegExp(`^ {0,3}#{1,6}(?:${S}|$)`, "u");
 const TABLE_RE = new RegExp(`^${S}*\\|`, "u");
+/** A list item starts a paragraph (wrappedNotSafe): review_judge.LIST_ITEM_RE. */
+const LIST_ITEM_RE = new RegExp(`^${S}*(?:[-*+]|\\p{Nd}{1,9}[.)])(?:${S}|$)`, "u");
 const TABLE_RULE_RE = new RegExp(`^\\|?${S}*:?-+:?${S}*(?:\\|${S}*:?-+:?${S}*)*\\|?$`, "u");
 const LEAD_PLAIN = /^[^\p{L}\p{N}_[(]+/u;
 const LEAD_NONE = /^[^\p{L}\p{N}_\-\u2014\u2013([]+/u;
@@ -229,6 +231,76 @@ export function readFindings(
       found.set(i, ["blocker", cut(`the report says NOT SAFE: ${line}`, SHOW_FINDING)]);
     }
   }
+  if (unmarked) wrappedNotSafe(lines, found);
   const said = [...found.keys()].sort((a, b) => a - b).map((i) => found.get(i)!);
   return [said, seen.has("blocker") && seen.has("major")];
+}
+
+const NOT_SAFE_TO_MERGE_ALL = new RegExp(
+  NOT_SAFE_TO_MERGE_RE.source,
+  `${NOT_SAFE_TO_MERGE_RE.flags}g`,
+);
+
+/** The last k with starts[k] <= at (Python's bisect_right(starts, at) - 1). */
+const lineAt = (starts: ReadonlyArray<number>, at: number): number => {
+  let lo = 0;
+  let hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid]! <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+};
+
+/**
+ * review_judge._wrapped_not_safe: in an unmarked comment, `not safe to merge` hard-wrapped over the lines of one
+ * paragraph is a blocker at the line it starts on, its text those lines joined with one space. A paragraph is a run of
+ * lines outside fences that are not blank, no heading, table row or thematic break; a list item starts a new one. One
+ * on a single line, or one that reaches a line already read as a finding, adds nothing.
+ */
+function wrappedNotSafe(
+  lines: ReadonlyArray<string>,
+  found: Map<number, [FindingKind, string]>,
+): void {
+  const para: Array<[number, string]> = [];
+  const close = () => {
+    if (para.length > 1) {
+      let text = "";
+      const starts: number[] = [];
+      for (const [, line] of para) {
+        starts.push(text.length);
+        text += `${line} `;
+      }
+      for (const m of text.matchAll(NOT_SAFE_TO_MERGE_ALL)) {
+        const a = lineAt(starts, m.index);
+        const b = lineAt(starts, m.index + m[0].length - 1);
+        const span = para.slice(a, b + 1);
+        if (a < b && !span.some(([i]) => found.has(i)))
+          found.set(span[0]![0], [
+            "blocker",
+            cut(`the report says NOT SAFE: ${span.map(([, t]) => t).join(" ")}`, SHOW_FINDING),
+          ]);
+      }
+    }
+    para.length = 0;
+  };
+  let fence: string | null = null;
+  for (const [i, raw] of lines.entries()) {
+    let fenced: boolean;
+    [fence, fenced] = fenceStep(fence, raw);
+    if (
+      fenced ||
+      isBlank(raw) ||
+      HEADING_RE.test(raw) ||
+      TABLE_RE.test(raw) ||
+      RULE_LINE_RE.test(raw)
+    ) {
+      close();
+      continue;
+    }
+    if (LIST_ITEM_RE.test(raw)) close();
+    para.push([i, plain(raw, false)]);
+  }
+  close();
 }

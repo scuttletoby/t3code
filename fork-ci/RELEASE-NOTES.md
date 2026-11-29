@@ -13,6 +13,13 @@ nothing.
 
 ## After ci/v14
 
+### lens comments: a hard-wrapped `not safe to merge` holds the head (#888)
+
+A comment without the lens marker that looks like a report already held the head when `not safe to merge` stood on one
+line outside a fenced code block. It now holds it too when the words are hard-wrapped over the lines of one paragraph
+("not safe" / "to merge"). A blank line, a heading, a table row, a thematic break, a fenced code block or a new list
+item ends a paragraph. It can only hold a head that passed before, never pass one that was held.
+
 ### review rounds: `approach_at: null` is no approach lens
 
 `review.rounds.approach_at` may be `null`: no round requires the approach lens, and `approach_lens` may then be left

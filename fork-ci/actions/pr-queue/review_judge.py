@@ -39,6 +39,7 @@ has_state_line says what counts as a report's `state:` line (the answer to the s
 setting is parsed but not enforced yet; the review kit (fork-kit/review, `check`) imports this rule, so the gate and
 the kit read one rule when the gate starts enforcing it.
 """
+import bisect
 import html
 import re
 import unicodedata
@@ -233,6 +234,7 @@ RULE_LINE_RE = re.compile(r'\s*(?:[-*_]\s*){3,}')   # a thematic break: no conte
 HEADING_RE = re.compile(r' {0,3}#{1,6}(?:\s|$)')
 TABLE_RE = re.compile(r'\s*\|')
 TABLE_RULE_RE = re.compile(r'\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?')   # on a stripped line: linear time
+LIST_ITEM_RE = re.compile(r'\s*(?:[-*+]|\d{1,9}[.)])(?:\s|$)')   # a list item starts a paragraph (_wrapped_not_safe)
 ROUND_RE = re.compile(r'r(\d{1,9})')
 SHOW_FINDING = 120   # characters of a finding line named in the reason
 BLOCKING = ('blocker', 'major')
@@ -386,7 +388,41 @@ def read_findings(body, unmarked=False):
         if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
                 or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
             found[i] = ('blocker', f'the report says NOT SAFE: {line}'[:SHOW_FINDING])
+    if unmarked:
+        _wrapped_not_safe(lines, found)
     return [found[i] for i in sorted(found)], seen >= set(BLOCKING)
+
+
+def _wrapped_not_safe(lines, found):
+    """read_findings(unmarked): `not safe to merge` hard-wrapped over the lines of one paragraph ("not safe" / "to
+    merge") is a blocker too, at the line it starts on, its text those lines joined with one space. A paragraph is a run
+    of lines outside fenced code blocks that are not blank, no heading, table row or thematic break; a list item starts
+    a new one, its indented next line goes on with it. One the line rule read already, or one that reaches a line
+    already read as a finding, adds nothing: the comment holds already."""
+    para, fence = [], None   # para: [(line index, plain line)]
+
+    def close():
+        if len(para) > 1:
+            text, starts = '', []
+            for _, line in para:
+                starts.append(len(text))
+                text += line + ' '
+            for m in NOT_SAFE_TO_MERGE_RE.finditer(text):
+                a, b = bisect.bisect_right(starts, m.start()) - 1, bisect.bisect_right(starts, m.end() - 1) - 1
+                span = para[a:b + 1]
+                if a < b and not any(i in found for i, _ in span):
+                    found[span[0][0]] = ('blocker', f'the report says NOT SAFE: {" ".join(t for _, t in span)}'[:SHOW_FINDING])
+        para.clear()
+
+    for i, raw in enumerate(lines):
+        fence, fenced = lens.fence_step(fence, raw)
+        if fenced or not raw.strip() or HEADING_RE.match(raw) or TABLE_RE.match(raw) or RULE_LINE_RE.fullmatch(raw):
+            close()
+            continue
+        if LIST_ITEM_RE.match(raw):
+            close()
+        para.append((i, _plain(raw, False)))
+    close()
 
 
 STATE_RE = re.compile(r'state\s*:\s*\S', re.I)

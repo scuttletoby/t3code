@@ -624,7 +624,8 @@ marker has therefore posted nothing: a required lens still has no read, and the
 head check fails on that. If it holds an open finding (a `blocker:` or `major:`
 line that is not `none`, or NOT SAFE, as the findings rules below read them,
 with its first two lines read as a heading and its title line, and
-`not safe to merge` on any line outside a fenced code block read as NOT SAFE) it
+`not safe to merge` on any line outside a fenced code block read as NOT SAFE,
+also when hard-wrapped over the lines of one paragraph) it
 is most likely a real report with a broken header, so it blocks like a broken
 lens report, keyed by that comment, whatever an older or newer read of that lens
 says: an older clean read never wins over it. Its reason says to post a NEW
