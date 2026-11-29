@@ -48,11 +48,12 @@ Where a tool enforces a rule, the tool is the authority.
 
 - Re-check the live state before acting on a brief, a summary or an old status. _Why: facts go stale._
 - CI decides: fix the cause of red CI, never bypass it. No CI-skip marker in a commit message, even quoted.
-  _Why: it silently skips the real CI._
-- Small, focused pull requests; one push per fix round. _Why: each push restarts CI._
+  _Why: it skips the real CI._
+- Small, focused pull requests; one push per fix round, once `fork-kit/agent-guards/bin/fork-precheck --push` passes.
+  _Why: each push restarts CI._
 - A test that fails the same way twice is known-failing: its fix goes first, no reruns. _Why: reruns waste CI._
 - "Fixes #N" only when the fix is proven; else "Part of #N". _Why: merging closes the issue._
-- Before you merge a PR that is behind main, update it once (`gh pr update-branch`, Update branch), wait for its CI,
+- Before you merge a PR that is behind main, update it once (`gh pr update-branch`), wait for its CI,
   then merge. Never update PRs that are only waiting, and never on each move of the base. An update that fails on a
   conflict: merge main in locally and fix it; that is a new fix round, and the lenses read it again. _Why: it tests
   the PR against current main; each update is a full CI run (265 updates on 239 of 534 PRs merged 11-14..11-28)._
