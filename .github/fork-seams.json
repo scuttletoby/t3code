@@ -237,6 +237,21 @@
         "await focusAt(editor, end);"
       ]
     },
+    "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx": {
+      "why": "Fork CI flake: upstream's test \"reauthorizes a failed image when retry is clicked\" waits for the broken image's error alert with waitFor's default 1 s, but that wait covers a cold lazy import of PreviewImageContent and the failed decode, and a loaded Test Web runner took longer (failed at 1536 ms). Its sibling \"refreshes authorization and retries a failed streamed attachment\" waits 1 s after the retry, which boots a fresh large-text worker. Each fork pair waits up to 10 s for the same text first, so upstream's wait after it passes at once. Drop this seam when upstream gives those waits a longer timeout.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "// Fork: a cold browser loads the lazy image view first, which can outlast waitFor's 1 s.",
+          "const failed = () => expect(screen.container.textContent).toContain(\"Unable to load image.\");",
+          "await vi.waitFor(failed, 10_000);",
+          "// Fork: the retry boots a fresh large-text worker, which can outlast waitFor's 1 s too.",
+          "const recovered = () => expect(screen.container.textContent).toContain(\"recovered text\");",
+          "await vi.waitFor(recovered, 10_000);"
+        ]
+      }
+    },
     "apps/web/src/components/ChatView.browser.test.tsx": {
       "why": "#474: upstream's test \"an interrupted image-only first send of a new thread says it may not have been sent\" presses Enter once the pasted image's tile shows. The tile shows while the image still compresses, and the composer refuses a send then (\"Still compressing a pasted image\"), so on a loaded runner the launch never came and the test went red. The fork line waits until the tile's preview button is enabled, which is when the image is ready. Drop this seam when upstream's test waits for the ready image itself.",
       "added": [
@@ -475,7 +490,7 @@
         "...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)"
       ],
       "announced": {
-        "since": "2026-11-27",
+        "since": "2026-11-29",
         "added": [
           "| typeof ForkHandoffMenu.HAND_OFF_NOW; // Fork (HO5)",
           "import * as ForkMcpMenu from \"./fork/mcpProfile/threadMcpProfile.logic\"; // Fork (MCP profile)",
@@ -510,7 +525,7 @@
       }
     },
     "apps/web/src/components/Sidebar.tsx": {
-      "why": "The sidebar builds its own thread menu: it reads the handoff state for \"Hand off now\" before the menu opens (the menu is built in a callback that does not await) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The sidebar builds its own thread menu: it fills the MCP profile entry's state and hands the entry's clicks to the fork, like the thread menu's hook (MCP profile design PR 3; fork/mcpProfile/threadMcpProfileMenu.ts). The calm sidebar (#878 CAL3, CAL4; fork/calmSidebar): one hook call; its list input spread after upstream's `threads:` (empty while calm is off); its top rows (role rows drawn with the list's own row, the Other threads group) spread first into the rows; a role row's thread for the menu, which the list no longer holds; and the menu's Role entry, filled and run like the MCP profile entry's.",
+      "why": "The sidebar builds its own thread menu: it reads the handoff state for \"Hand off now\" before the menu opens (the menu is built in a callback that does not await) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The sidebar builds its own thread menu: it reads the MCP profile entry's state before the menu opens (the profile the server applies needs the server's fork.mcpProfileFacts, so the read waits for them, at most 300 ms, then shows the profile as unknown) and hands the entry's clicks to the fork, which saves that one thread's pick (MCP profile design PR 3, fork issue 875; fork/mcpProfile/threadMcpProfileMenu.ts). The calm sidebar (#878 CAL3, CAL4; fork/calmSidebar): one hook call; its list input spread after upstream's `threads:` (empty while calm is off); its top rows (role rows drawn with the list's own row, the Other threads group) spread first into the rows; a role row's thread for the menu, which the list no longer holds; and the menu's Role entry, filled and run like the MCP profile entry's.",
       "added": [
         "import * as ForkRoles from \"./fork/calmSidebar/threadRoleMenu\"; // Fork (calm sidebar)",
         "import { useForkCalmSidebar } from \"./fork/calmSidebar/useForkCalmSidebar\"; // Fork (calm sidebar)",
@@ -528,10 +543,11 @@
         "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)"
       ],
       "announced": {
-        "since": "2026-11-27",
+        "since": "2026-11-29",
         "added": [
           "import * as ForkMcp from \"./fork/mcpProfile/threadMcpProfileMenu\"; // Fork (MCP profile)",
-          "forkMcpProfile: ForkMcp.readMcpProfileMenuState(threadRef), // Fork (MCP profile)",
+          "const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)",
+          "forkMcpProfile, // Fork (MCP profile)",
           "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
         ]
       }
