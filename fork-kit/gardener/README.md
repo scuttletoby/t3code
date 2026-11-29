@@ -68,26 +68,26 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 }
 ```
 
-| Key                       | Default                    | Meaning                                                                                             |
-| ------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------- |
-| `stateDir`                | `~/.local/state/gardener`  | state folder of the user that runs it; one subfolder per project                                    |
-| `gh`                      | `gh`                       | the `gh` command (a name on PATH or an absolute path), with that user's login                       |
-| `projects[].name`         | required                   | lower case letters, digits, `.`, `_`, `-`; names the state folder and the marker                    |
-| `repo`                    | none                       | `OWNER/REPO` the checks look at (workflows-off's default)                                           |
-| `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                        |
+| Key                       | Default                    | Meaning                                                                                                                                                        |
+| ------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stateDir`                | `~/.local/state/gardener`  | state folder of the user that runs it; one subfolder per project                                                                                               |
+| `gh`                      | `gh`                       | the `gh` command (a name on PATH or an absolute path), with that user's login                                                                                  |
+| `projects[].name`         | required                   | lower case letters, digits, `.`, `_`, `-`; names the state folder and the marker                                                                               |
+| `repo`                    | none                       | `OWNER/REPO` the checks look at (workflows-off's default)                                                                                                      |
+| `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                                                                                   |
 | `reportLabels`            | `[]`                       | labels of the report issue (the project's own, e.g. what its issue lint asks for): set when it is opened, a missing one added back on each update; others stay |
-| `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                   |
-| `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                           |
-| `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                          |
-| `timeZone`                | the machine's              | for the day and the window                                                                          |
-| `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                             |
-| `checks[].name`           |                            | a general check of this kit (below)                                                                 |
-| `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                         |
-| `checks[].id`             | the name, or the file name | names the check in the report; unique per project                                                   |
-| `checks[].options`        | `{}`                       | given to the check as it is                                                                         |
-| `checks[].fix`            | `false`                    | the check may make its documented fix                                                               |
-| `checks[].publicText`     | `false`                    | a project's own check: its text and fix (masked) go to the issue; see [Report issue](#report-issue) |
-| `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                      |
+| `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                                                                              |
+| `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                                                                                      |
+| `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                                                                                     |
+| `timeZone`                | the machine's              | for the day and the window                                                                                                                                     |
+| `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                                                                                        |
+| `checks[].name`           |                            | a general check of this kit (below)                                                                                                                            |
+| `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                                                                                    |
+| `checks[].id`             | the name, or the file name | names the check in the report; unique per project                                                                                                              |
+| `checks[].options`        | `{}`                       | given to the check as it is                                                                                                                                    |
+| `checks[].fix`            | `false`                    | the check may make its documented fix                                                                                                                          |
+| `checks[].publicText`     | `false`                    | a project's own check: its text and fix (masked) go to the issue; see [Report issue](#report-issue)                                                            |
+| `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                                                                                 |
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
 
