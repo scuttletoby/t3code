@@ -38,6 +38,58 @@ class OwnCommits(unittest.TestCase):
                 self.assertIsNone(branch_work.own_commits([f'reset: moving to {target}', CREATED], '', 'main'))
         self.assertIs(branch_work.own_commits(['commit: x', 'reset: moving to FETCH_HEAD', CREATED], '', 'main'), True)
 
+    def test_a_tip_at_an_ended_pull_requests_head_is_work(self):
+        """#1342 lenses: every way a branch lands on a pull request's commits without a commit entry (made on them,
+        `branch -f`, `checkout -B`, a rebase onto them, `fetch . pr:x`, a reset to HEAD@{n}) counts as work once its
+        tip is the head of a merged or closed pull request: the caller then judges it by that pull request."""
+        routes = (['branch: Created from FETCH_HEAD'], ['branch: Reset to fix', CREATED], [REBASED, CREATED],
+                  ['fetch . pr:x: storing head'], ['fetch . pr:x: fast-forward', CREATED],
+                  ['reset: moving to HEAD@{1}', CREATED], [])
+        for subjects in routes:
+            with self.subTest(subjects=subjects):
+                self.assertIs(branch_work.own_commits(subjects, '', 'main', tip='0123abcd', heads={'0123abcd'}), True)
+                if subjects:   # a tip that is no such head: still no work, so the cleaner keeps it, as before
+                    self.assertIs(branch_work.own_commits(subjects, '', 'main', tip='0123abcd', heads={'4567'}),
+                                  False)
+        self.assertIs(branch_work.own_commits([CREATED], '', 'main', tip='', heads={''}), False)
+
+    def test_the_base_is_the_real_remotes_default_branch(self):
+        """#1342 state lens: `feature/main` (a local branch) and `upstream/main` (another remote) are not the base."""
+        for target in ('main', 'origin/main', 'refs/heads/main', 'refs/remotes/origin/main'):
+            with self.subTest(target=target):
+                self.assertTrue(branch_work.onto_base(target, 'main'))
+        for target in ('feature/main', 'upstream/main', 'refs/remotes/upstream/main', 'refs/heads/feature/main',
+                       'origin/feature/main', 'mainx', ''):
+            with self.subTest(target=target):
+                self.assertFalse(branch_work.onto_base(target, 'main'))
+        self.assertTrue(branch_work.onto_base('upstream/main', 'main', remote='upstream'))
+        self.assertFalse(branch_work.onto_base('main', ''))
+
+    def test_doubts_keep_the_answer_and_change_the_reason(self):
+        """A reflog cut short by expiry, a reset to HEAD@{n}, and a reset onto a branch merely named like the base
+        still read as no work (the cleaner keeps the branch, nothing moves toward a delete), but say why the reflog
+        cannot tell."""
+        cases = {
+            ('reset: moving to HEAD~1',): 'expired',
+            ('rebase (finish): refs/heads/x onto 0123abc',): 'expired',
+            ('reset: moving to HEAD@{1}', CREATED): 'HEAD@{1}',
+            ('reset: moving to feature/main', CREATED): 'feature/main',
+            ('reset: moving to refs/remotes/upstream/main', CREATED): 'refs/remotes/upstream/main',
+        }
+        for subjects, word in cases.items():
+            with self.subTest(subjects=subjects):
+                self.assertIs(branch_work.own_commits(list(subjects), '', 'main'), False)
+                self.assertIn(word, branch_work.no_work_doubt(list(subjects), 'main'))
+
+    def test_no_doubt_when_the_reflog_tells(self):
+        for subjects in ([CREATED], [REBASED, CREATED], ['reset: moving to HEAD~1', CREATED],
+                         ['reset: moving to origin/main', CREATED], ['Branch: renamed a to b', CREATED],
+                         ['fetch . pr:x: storing head'], ['clone: from https://example.invalid/r.git'],
+                         ['Branch: renamed refs/heads/e to refs/heads/e2', 'Branch: copied refs/heads/f to refs/heads/e'],
+                         [], [None]):
+            with self.subTest(subjects=subjects):
+                self.assertEqual(branch_work.no_work_doubt(subjects, 'main'), '')
+
     def test_no_reflog_says_nothing(self):
         self.assertIsNone(branch_work.own_commits([], '', 'main'))
         self.assertIsNone(branch_work.own_commits([None], 'refs/remotes/origin/main', 'main'))
