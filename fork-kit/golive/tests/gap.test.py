@@ -205,6 +205,18 @@ class Prober:
         self.thread.join()
 
 
+def until(cond, timeout=10.0):
+    """Whether cond() came true within timeout seconds. A test of the marker's renewer thread waits for what it waits
+    for: a fixed sleep failed on a busy CI runner (the kit shards run test files side by side), where the thread did
+    not get to run within 0.3 s although it renews every 0.05 s."""
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
 def reboot_drops_the_holder(home):
     """What a reboot (or an OOM kill) does to the kit's holder (#530): it is gone, and the owner lock with it."""
     pid = handoff.find_holder(home)
@@ -1272,8 +1284,7 @@ class Marker(unittest.TestCase):
         with mock.patch.object(self.h, 'RENEW', 0.05):
             g = self.h.open_gap(self.m.home)
             first = g.written
-            time.sleep(0.3)
-            self.assertNotEqual(g.written, first)
+            self.assertTrue(until(lambda: g.written != first), 'the marker was not written again within 10 s')
             self.h.close(self.m.home)
         self.assertTrue(os.path.exists(self.h.marker_path(self.m.home)))
         self.assertIsNotNone(upstream_wait_ms(self.m.home))
@@ -1897,10 +1908,10 @@ class Marker(unittest.TestCase):
 
     def test_a_failed_renewal_is_journalled(self):
         with mock.patch.object(self.h, 'RENEW', 0.05):
-            self.h.open_gap(self.m.home)
+            g = self.h.open_gap(self.m.home)
             os.chmod(self.m.path('home/runtime'), 0o500)
             self.addCleanup(os.chmod, self.m.path('home/runtime'), 0o755)
-            time.sleep(0.3)
+            self.assertTrue(until(lambda: g.failed), 'no renewal was tried within 10 s')
             os.chmod(self.m.path('home/runtime'), 0o755)
             facts = self.h.served(self.m.home)
         self.assertRegex(facts['renewFailed'], r'^\d+ time\(s\), last: .*Permission denied')
