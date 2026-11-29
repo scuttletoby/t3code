@@ -16,6 +16,7 @@ import {
 import { type SlotRuleStatus, WaitToolFailure } from "@t3tools/contracts/waitFor";
 import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import type { CapacityFileRead, CapacityHost } from "@t3tools/shared/capacityReadings";
+import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
@@ -27,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
@@ -36,6 +38,7 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
 import * as AgentPeaksFile from "./AgentPeaksFile.ts";
+import * as KitFacts from "./KitFacts.ts";
 import * as SlotGate from "./SlotGate.ts";
 import {
   makeSlotObserver,
@@ -148,11 +151,14 @@ const layerFor = (
   > = ServerSettings.layerTest(settings),
   // The agent peaks file the server's gate has; none: learned costs in memory only.
   peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+  // The host kit (dynamic slots D8); none: no kit, the gate's own rule alone.
+  kit: Layer.Layer<KitFacts.KitFacts> | null = null,
 ) =>
   SlotGate.layerOver.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         peaksFile ?? Layer.empty,
+        kit ?? Layer.empty,
         settingsLayer,
         Layer.mock(ActiveRunShells.ActiveRunShells)({
           read: Effect.suspend(() => {
@@ -201,9 +207,10 @@ const run = <A, E>(
   settings: DeepPartial<ServerSettingsValue>,
   body: Effect.Effect<A, E, SlotGate.SlotGate | ServerSettings.ServerSettingsService>,
   peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+  kit: Layer.Layer<KitFacts.KitFacts> | null = null,
 ) =>
   body.pipe(
-    Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile)),
+    Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile, kit)),
   );
 
 /** The server's agent peaks file in `baseDir`'s state folder: two gates over one are a restart. */
@@ -2115,4 +2122,219 @@ describe("SlotGate enforce mode (the default)", () => {
       }
     }),
   );
+
+  describe("the host kit (dynamic slots D8)", () => {
+    const WRITER_MB = CAPACITY_RULE.kinds[WRITER_KIND]!.startMb;
+    const LIGHT_MB = CAPACITY_RULE.kinds[LIGHT_KIND]!.startMb;
+    /** A kit that answers `answers` in turn (the last one again after), noting each ask. */
+    const kitSaying = (...answers: ReadonlyArray<KitFacts.KitAnswer>) => {
+      const asked: Array<KitFacts.KitAsk> = [];
+      const layer = Layer.succeed(
+        KitFacts.KitFacts,
+        KitFacts.KitFacts.of({
+          ask: (input) =>
+            Effect.sync(() => {
+              asked.push(input);
+              return answers[Math.min(asked.length, answers.length) - 1]!;
+            }),
+        }),
+      );
+      return { asked, layer };
+    };
+    const BUSY = {
+      type: "busy",
+      reason: "agent-writer: budget (900 MB free, 1536 MB needed)",
+    } as const;
+
+    it.effect(
+      "a start the gate's rule allows waits when the kit answers busy, with its reason",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying(BUSY);
+          const answer = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              return yield* ask();
+            }),
+            null,
+            kit.layer,
+          );
+          assert.strictEqual(answer.type, "refuse");
+          if (answer.type === "refuse") {
+            assert.include(answer.message, "No free agent slot: the host kit's capacity check");
+            assert.include(answer.message, "900 MB free, 1536 MB needed");
+            assert.deepInclude(answer.refusal, { type: "full" });
+            if (answer.refusal.type === "full") {
+              assert.deepInclude(answer.refusal.decision, { rule: "capacity", capacity: "kit" });
+            }
+          }
+          // Asked once, for the start that the gate's own rule let through (the warm-up was refused).
+          assert.deepStrictEqual(kit.asked, [{ kind: WRITER_KIND, mb: WRITER_MB }]);
+        }),
+    );
+
+    it.effect(
+      "free: it starts, and the next ask tells the kit of the start it cannot see yet",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying({ type: "free" });
+          const [first, second] = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              return [yield* ask(LIGHT_KIND), yield* ask()] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.strictEqual(first.type, "allow");
+          assert.strictEqual(second.type, "allow");
+          assert.deepStrictEqual(kit.asked, [
+            { kind: LIGHT_KIND, mb: LIGHT_MB },
+            { kind: WRITER_KIND, mb: WRITER_MB + LIGHT_MB },
+          ]);
+        }),
+    );
+
+    it.effect("a kit that gives no answer leaves the gate's rule to decide, warned once", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const kit = kitSaying(
+          { type: "unavailable", reason: "heavy facts: exit 1" },
+          { type: "unavailable", reason: "heavy facts: exit 1" },
+          { type: "free" },
+        );
+        const logged: Array<string> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          const text = String(Array.isArray(message) ? message[0] : message);
+          if (text.includes("host kit")) logged.push(`${logLevel}: ${text}`);
+        });
+        const answers = yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            const answers = [];
+            for (let index = 0; index < 3; index += 1) {
+              // Past the back-off after no answer, so each start asks the kit again.
+              if (index > 0) yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              const answer = yield* ask(LIGHT_KIND);
+              answers.push(answer.type);
+              yield* release(answer);
+            }
+            return answers;
+          }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false }))),
+          null,
+          kit.layer,
+        );
+        assert.deepStrictEqual(answers, ["allow", "allow", "allow"]);
+        assert.strictEqual(kit.asked.length, 3);
+        assert.deepStrictEqual(logged, [
+          "Warn: agent slots: the host kit's heavy facts gives no answer; the gate's own rule decides until it does",
+          "Info: agent slots: the host kit's heavy facts answers again",
+        ]);
+      }),
+    );
+
+    it.effect(
+      "a kit that keeps giving no answer is not asked again before KIT_RETRY_AFTER has passed",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          // No answer twice, then busy: a hung kit must not cost each start its timeout.
+          const kit = kitSaying(
+            { type: "unavailable", reason: "heavy facts: no answer within 5 s" },
+            { type: "unavailable", reason: "heavy facts: no answer within 5 s" },
+            BUSY,
+          );
+          const answers = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              const answers: Array<string> = [];
+              const start = Effect.gen(function* () {
+                const answer = yield* ask(LIGHT_KIND);
+                answers.push(answer.type);
+                yield* release(answer);
+              });
+              // Three starts close together: only the first asks the kit.
+              yield* start;
+              yield* start;
+              yield* TestClock.adjust(
+                Duration.millis(Duration.toMillis(SlotGate.KIT_RETRY_AFTER) - 1),
+              );
+              yield* start;
+              // The window has passed: asked again (no answer), then held off again.
+              yield* TestClock.adjust(Duration.millis(1));
+              yield* start;
+              yield* start;
+              // Past the next window, the kit answers busy and refuses the start.
+              yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              yield* start;
+              return answers;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(answers, ["allow", "allow", "allow", "allow", "allow", "refuse"]);
+          assert.strictEqual(kit.asked.length, 3);
+        }),
+    );
+
+    it.effect("a start the gate's own rule refuses never asks the kit", () =>
+      Effect.gen(function* () {
+        // Room for one light agent (see "two starts in one second"): the second is refused first.
+        const world = enforceWorld(3_800);
+        world.threads = TWO_RUNNING;
+        const kit = kitSaying({ type: "free" });
+        const [first, second] = yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            return [yield* ask(LIGHT_KIND), yield* ask(LIGHT_KIND)] as const;
+          }),
+          null,
+          kit.layer,
+        );
+        assert.strictEqual(first.type, "allow");
+        assert.strictEqual(second.type, "refuse");
+        if (second.type === "refuse")
+          assert.include(second.message, "only 190 MB of memory is free");
+        assert.strictEqual(kit.asked.length, 1);
+      }),
+    );
+
+    it.effect("observe and fixed: the kit is never asked", () =>
+      Effect.gen(function* () {
+        for (const agentSlots of [{ mode: "observe" }, { mode: "fixed", maxPerMachine: 5 }]) {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying(BUSY);
+          const answer = yield* run(
+            world,
+            { agentSlots } as DeepPartial<ServerSettingsValue>,
+            Effect.gen(function* () {
+              yield* TestClock.adjust(CALM_WAIT);
+              return yield* ask();
+            }),
+            null,
+            kit.layer,
+          );
+          assert.strictEqual(answer.type, "allow", agentSlots.mode);
+          assert.deepStrictEqual(kit.asked, [], agentSlots.mode);
+        }
+      }),
+    );
+  });
 });
