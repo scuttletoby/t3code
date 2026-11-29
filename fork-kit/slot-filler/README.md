@@ -151,7 +151,12 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
   "lensRules": "/abs/path/lens-rules.md",
-  "defaults": { "account": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+  "defaults": {
+    "account": "claudeAgent",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "effortOptionIds": { "antigravity": "thought_level" }
+  },
   "usage": { "guardConfig": "~/.config/usage-guard/config.json" },
   "unknownKindCountsAs": "writer",
   "machines": {
@@ -216,6 +221,14 @@ checkout:
   account whose meter (`<cacheDir>/<meter>.json` `usageLimits`) has a window at or above `maxUsedPercent`, or was
   read longer ago than `maxAgeMinutes`, or is missing. Windows scoped to another model family and windows whose
   reset time has passed do not count: the same rules as the usage guard.
+  `maxUsedPercentByAccount` `{meterName: percent}` (also from `guardConfig`) gives one meter its own cap in place of
+  `maxUsedPercent`; a meter not in it uses `maxUsedPercent`.
+- `defaults.effortOptionIds` `{account: optionId}`: the id of the effort option sent for an item that starts as that
+  account (default `effort`; antigravity rejects `effort` and takes `thought_level`).
+- Hold files: `<stateDir>/holds/<account>.json` `{"until": "<ISO time>", "why": "..."}` holds that account on every
+  machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
+  covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
+  does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
