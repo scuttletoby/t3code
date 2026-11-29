@@ -1323,6 +1323,185 @@ class BrokenQueueFiles(Base):
         self.assertTrue(any('refused w1.json: started/w1.json exists' in l for l in self.log_lines()))
 
 
+class AddItem(Base):
+    """`slot-filler add`: an item is checked with the timer's own rules when it is added, not later at a start."""
+
+    def spec(self, iid, kind='writer', **extra):
+        brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
+        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief}
+        it.update(extra)
+        return it
+
+    def add(self, it, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        text = it if isinstance(it, str) else json.dumps(it)
+        rc = sf.add(self.cfg, text, world=self.w, out=out, err=err, **kw)
+        return rc, out.getvalue(), err.getvalue()
+
+    def queue_names(self, d=None):
+        d = d or self.q
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
+        it = self.spec('w1', priority=3, readyWhen={'type': 'none'})
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w1: added to the queue', out)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), it)
+        self.assertEqual(self.queue_names(), ['w1.json'])     # no temporary file left
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_bad_fields_are_refused_at_once_and_nothing_is_written(self):
+        missing = os.path.join(self.tmp, 'gone.md')
+        cases = (
+            ('{"id": ', 'not JSON'),
+            ('[1]', 'not a JSON object'),
+            ({'title': 't'}, '"id" is required'),
+            ({'id': 'a/b', 'title': 't'}, '"id" is required'),
+            (dict(self.spec('k1'), kind='writr'), '"kind" must be one of'),
+            (dict(self.spec('b1'), brief=missing), 'is missing'),
+            (dict(self.spec('b2'), brief='rel/brief.md'), '"brief" must be an absolute path'),
+            (self.spec('m1', machines=['south']), '"machines" must list'),
+            (self.spec('c1', capacityMb=0), '"capacityMb" must be'),
+            (self.spec('r1', readyWhen={'type': 'pr-green'}), '"readyWhen" must be'),
+            (self.spec('u1', machine=['north']), 'unknown field machine'),
+            (self.spec('u2', repeat=30), 'unknown field repeat'),       # a backlog field, in the queue
+            (self.spec('u3', fixRed={'pr': 1}), 'unknown field fixRed'),
+            (self.spec('e1', effort=''), '"effort" must be a non-empty string'),
+            (self.spec('e2', model=5), '"model" must be a non-empty string'),
+            (self.spec('i1', isolation='own'), '"isolation" must be one of shared, worktree'),
+        )
+        for it, why in cases:
+            with self.subTest(why=why):
+                rc, out, err = self.add(it)
+                self.assertEqual(rc, 3, err)
+                self.assertIn(why, err)
+                self.assertTrue(err.rstrip().endswith('nothing written'), err)
+                self.assertEqual(out, '')
+        self.assertEqual(self.queue_names(), [])
+
+    def test_a_kind_no_allowed_machine_takes_is_refused(self):
+        self.cfg['machines']['local']['kinds'] = ['lens', 'other']
+        self.cfg['machines']['north']['kinds'] = ['writer']
+        rc, _, err = self.add(self.spec('w1', machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('no machine of local takes "writer" items', err)
+        self.assertEqual(self.add(self.spec('w2'))[0], 0)          # north takes writers
+        self.cfg['machines']['north']['kinds'] = ['lens']
+        rc, _, err = self.add(self.spec('w3'))
+        self.assertIn('no machine of local, north takes "writer" items', err)
+        self.assertEqual(self.queue_names(), ['w2.json'])
+
+    def test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine(self):
+        it = self.spec('w1')
+        self.assertEqual(self.add(it)[0], 0)
+        before = self.snapshot()
+        rc, out, err = self.add(it)                                # runs again: the same item
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('already in the queue, the same item', out)
+        rc, _, err = self.add(dict(it, title='Another task'))
+        self.assertEqual(rc, 3)
+        self.assertIn('exists with other content', err)
+        self.assertEqual(self.snapshot(), before)                  # nothing was replaced
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        rc, _, err = self.add(it)                                  # it ran already: a new id is needed
+        self.assertEqual(rc, 3)
+        self.assertIn('started/w1.json exists (already started): use a new id', err)
+        self.write('state/inflight/w2.json', '{}')
+        rc, _, err = self.add(self.spec('w2'))
+        self.assertEqual(rc, 3)
+        self.assertIn('a start of w2 is in flight', err)
+        self.assertEqual(self.queue_names(), ['started'])
+
+    def test_check_writes_nothing(self):
+        before = self.snapshot()
+        rc, out, _ = self.add(self.spec('w1'), check=True)
+        self.assertEqual(rc, 0)
+        self.assertIn('w1: ok, would be added to the queue', out)
+        after = self.snapshot()
+        after.pop(os.path.join(self.state, 'filler.lock'), None)
+        after = {k: v for k, v in after.items() if not k.endswith('briefs/w1.md')}
+        self.assertEqual(after, before)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_a_file_written_meanwhile_is_never_replaced(self):
+        it = self.spec('w1')
+        other = dict(it, title='Written by hand meanwhile')
+        real_link = os.link
+
+        def link_after_another_writer(src, dst):
+            with open(dst, 'w') as f:
+                json.dump(other, f)
+            return real_link(src, dst)
+
+        sf.os.link = link_after_another_writer
+        try:
+            rc, _, err = self.add(it)
+        finally:
+            sf.os.link = real_link
+        self.assertEqual(rc, 3)
+        self.assertIn('was written meanwhile with other content', err)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), other)
+        self.assertEqual(self.queue_names(), ['w1.json'])
+
+    def test_a_stopped_add_leaves_no_item_and_the_next_add_cleans_it(self):
+        old = self.write('queue/w0.json.tmp-123', '{"id": "w0", "tit')     # cut short by a stop
+        new = self.write('queue/w9.json.tmp-456', '{"id": "w9"}')          # another add, still writing
+        t = time.time() - sf.TMP_STALE_S - 60
+        os.utime(old, (t, t))
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])                            # never read as an item
+        self.assertEqual(self.add(self.spec('w1'))[0], 0)
+        self.assertEqual(self.queue_names(), ['w1.json', 'w9.json.tmp-456'])
+
+    def test_a_running_filler_holds_the_add_until_it_ends(self):
+        os.makedirs(self.state, exist_ok=True)
+        fd = os.open(os.path.join(self.state, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rc, _, err = self.add(self.spec('w1'), wait_s=0.3)
+        self.assertEqual(rc, 4)
+        self.assertIn('held its lock', err)
+        self.assertEqual(self.queue_names(), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(self.add(self.spec('w1'), wait_s=0.3)[0], 0)
+
+    def test_backlog_items_and_ids_shared_with_the_queue(self):
+        rc, out, err = self.add(self.spec('daily', repeat=60, expires='2026-12-01T00:00:00Z'), backlog=True)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('added to the backlog', out)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, 'backlog', 'daily.json')))
+        rc, _, err = self.add(self.spec('bad', repeat=-1), backlog=True)
+        self.assertIn('"repeat" must be', err)
+        rc, _, err = self.add(self.spec('daily'))                          # the queue: same id as a backlog item
+        self.assertIn('the backlog has an item with the id daily', err)
+        self.assertEqual(self.add(self.spec('w1'))[0], 0)
+        rc, _, err = self.add(self.spec('w1'), backlog=True)
+        self.assertIn('the queue has an item with the id w1', err)
+
+    def test_add_from_the_command_line(self):
+        path = self.write('cfg.json', json.dumps(self.cfg))
+        it = self.spec('w1')
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', '-', '--config', path], input=json.dumps(it),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), it)
+        f = self.write('item.json', json.dumps(dict(self.spec('w2'), kind='nope')))
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', f, '--config', path], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn('"kind" must be one of', r.stderr)
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', '--config', path], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('add takes one FILE', r.stderr)
+
+
 class ItemCapacity(Base):
     """An item's own capacityMb: the machine's capacity rule asked with that number in place of the kind's."""
 
@@ -3370,6 +3549,15 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'add never writes over a file': (
+        "            os.link(tmp, path)       # never over a file", "            os.replace(tmp, path)       # x",
+        'AddItem.test_a_file_written_meanwhile_is_never_replaced'),
+    'add holds the run lock': (
+        "                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                break\n",
+        "                break\n",
+        'AddItem.test_a_running_filler_holds_the_add_until_it_ends'),
+    'add refuses a field it does not know': (
+        "    if odd:\n", "    if False:\n", 'AddItem.test_bad_fields_are_refused_at_once_and_nothing_is_written'),
     'an item asks for its own capacityMb': (
         "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
         'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),

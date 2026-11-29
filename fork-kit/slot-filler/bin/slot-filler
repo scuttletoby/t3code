@@ -43,6 +43,8 @@ Each run (one at a time: a flock; a second run exits at once):
     let an account start there. After idleAlarm.passes such runs in a row (3) it sends the parent ONE message
     (POST /api/fork/delegate/notify), at most every idleAlarm.everyMinutes (15), and logs every alarm.
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
+`slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
+the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
 Every decision is one log line; a waiting item is logged again only when its reason changes, so a run with nothing
 new writes nothing. A broken, empty or incomplete queue file is refused (logged) and kept where it is.
 
@@ -591,6 +593,11 @@ class Filler:
             return None, f'not JSON ({e})'
         if not isinstance(it, dict):
             return None, 'not a JSON object'
+        return self.check_item(it, stem, backlog)
+
+    def check_item(self, it, stem, backlog=False):
+        """(item, None) or (None, why refused) for a parsed item object that is (or will be) `<stem>.json`. The one
+        set of rules for the timer's read and for `slot-filler add`. Fills defaults into `it`."""
         if it.get('id') != stem or not ID_RE.match(stem):
             return None, f'"id" must equal the file name ({stem}) and use only letters, digits, . _ -'
         if not isinstance(it.get('title'), str) or not it['title'].strip():
@@ -2133,20 +2140,8 @@ class Filler:
         return self.queue_files(self.inflight_dir)
 
     def clean_tmp(self):
-        try:
-            names = os.listdir(self.inflight_dir)
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        for n in sorted(names):
-            path = os.path.join(self.inflight_dir, n)
-            try:
-                # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
-                # pr-1.json.tmp-7.json (ends in .json) is never one.
-                if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
-                    os.remove(path)
-                    self.log(f'removed a half-written marker {n} (a write a stop cut short)')
-            except OSError:
-                pass
+        for n in clean_stale_tmp(self.inflight_dir):
+            self.log(f'removed a half-written marker {n} (a write a stop cut short)')
 
     def recover(self):
         """Markers a stopped run (or an unclear answer) left: ask again on the same machine with the same request id
@@ -2648,17 +2643,196 @@ def status(cfg, world=None, out=None):
     return rc
 
 
+ADD_MAX_BYTES = 1_000_000
+ADD_LOCK_WAIT_S = 120
+# The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
+# refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
+ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
+              'isolation', 'capacityMb', 'pr', 'prs')
+ADD_BACKLOG_FIELDS = ('repeat', 'expires')
+ISOLATIONS = ('shared', 'worktree')
+
+
+def add_problem(f, it, backlog):
+    """None when a checked item may go into the queue (or the backlog) now, else why not: what the timer would only
+    find out later, at a start or never (an id that is taken, a kind that no allowed machine takes)."""
+    iid, name = it['id'], it['id'] + '.json'
+    known = ADD_FIELDS + (ADD_BACKLOG_FIELDS if backlog else ())
+    odd = sorted(k for k in it if k not in known)
+    if odd:
+        return (f'unknown field{"s" if len(odd) > 1 else ""} {", ".join(odd)[:200]} (an item has '
+                f'{", ".join(known)}; the filler writes its own fields itself)')
+    for k in ('model', 'effort', 'role'):
+        if k in it and not (isinstance(it[k], str) and it[k].strip()):
+            return f'"{k}" must be a non-empty string'
+    if 'isolation' in it and it['isolation'] not in ISOLATIONS:
+        return f'"isolation" must be one of {", ".join(ISOLATIONS)} (delegate_task\'s)'
+    pool = it.get('machines') or list(f.cfg['machines'])
+    if not any(f.takes(m, it['kind']) for m in pool):
+        return (f'no machine of {", ".join(pool)} takes "{it["kind"]}" items (their "kinds" in the config): '
+                'name another kind or other machines')
+    if os.path.exists(os.path.join(f.inflight_dir, name)):
+        return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
+    if backlog:
+        if os.path.exists(os.path.join(f.q, name)):
+            return f'the queue has an item with the id {iid}: use a new id'
+        if it.get('repeat') is None and os.path.exists(os.path.join(f.started_dir, name)):
+            return f'started/{name} exists (a one-off ran already): use a new id, or give it "repeat"'
+    else:
+        if os.path.exists(os.path.join(f.started_dir, name)):
+            return f'started/{name} exists (already started): use a new id'
+        if os.path.exists(os.path.join(f.backlog_dir, name)):
+            return f'the backlog has an item with the id {iid}: use a new id'
+    return None
+
+
+def same_item(path, item):
+    try:
+        return read_json(path) == item
+    except (OSError, ValueError):
+        return False
+
+
+def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, wait_s=ADD_LOCK_WAIT_S):
+    """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
+    backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
+    be), 3 refused (nothing written), 4 a filler run held the lock for wait_s seconds (nothing written).
+
+    It holds the timer's run lock from the check to the write, so no run starts or moves an item of that id
+    in between (a run that finds the lock held exits and the next one goes on)."""
+    out, err = out or sys.stdout, err or sys.stderr
+    os.makedirs(cfg['stateDir'], exist_ok=True)
+    fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    print(f'slot-filler add: a filler run held its lock for {wait_s:g} s; nothing written, try again',
+                          file=err)
+                    return 4
+                time.sleep(0.2)
+        return add_locked(cfg, text, backlog, check, world, out, err)
+    finally:
+        os.close(fd)
+
+
+def add_locked(cfg, text, backlog, check, world, out, err):
+    f = Filler(cfg, world or World(cfg))
+    where = 'backlog' if backlog else 'queue'
+
+    def refuse(why):
+        print(f'slot-filler add: refused: {why}; nothing written', file=err)
+        return 3
+
+    try:
+        raw = json.loads(text)
+    except ValueError as e:
+        return refuse(f'not JSON ({e})')
+    if not isinstance(raw, dict):
+        return refuse('not a JSON object')
+    iid = raw.get('id')
+    if not isinstance(iid, str) or not ID_RE.match(iid):
+        return refuse('"id" is required and uses only letters, digits, . _ - (at most 100)')
+    it, why = f.check_item(json.loads(text), iid, backlog=backlog)   # a copy: the file keeps what was given
+    why = why or add_problem(f, it, backlog)
+    folder = f.backlog_dir if backlog else f.q
+    path = os.path.join(folder, iid + '.json')
+    if why:
+        return refuse(f'{iid}: {why}')
+    if os.path.exists(path):
+        if same_item(path, raw):
+            print(f'{iid}: already in the {where}, the same item ({path})', file=out)
+            return 0
+        return refuse(f'{iid}: {path} exists with other content: use a new id, or change that file')
+    if check:
+        print(f'{iid}: ok, would be added to the {where} ({path})', file=out)
+        return 0
+    os.makedirs(folder, exist_ok=True)
+    clean_stale_tmp(folder)
+    tmp = f'{path}.tmp-{os.getpid()}'
+    try:
+        with open(tmp, 'w') as fh:
+            json.dump(raw, fh, indent=1, sort_keys=True)
+            fh.write('\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)       # never over a file: a writer that got there first wins
+        except FileExistsError:
+            if same_item(path, raw):
+                print(f'{iid}: already in the {where}, the same item ({path})', file=out)
+                return 0
+            return refuse(f'{iid}: {path} was written meanwhile with other content: use a new id')
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    print(f'{iid}: added to the {where} ({path})', file=out)
+    return 0
+
+
+def clean_stale_tmp(folder):
+    """Removes what a stopped write left in folder (write_json's or add's <id>.json.tmp-<pid>, which no reader takes
+    as a marker or an item) once it is TMP_STALE_S old; the names removed."""
+    try:
+        names = os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    gone = []
+    for n in sorted(names):
+        path = os.path.join(folder, n)
+        try:
+            # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
+            # pr-1.json.tmp-7.json (ends in .json) is never one.
+            if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
+                os.remove(path)
+                gone.append(n)
+        except OSError:
+            pass
+    return gone
+
+
+def read_text(arg):
+    """The item text of FILE, or stdin for '-'; None when it cannot be read or is too big."""
+    try:
+        if arg == '-':
+            text = sys.stdin.read(ADD_MAX_BYTES + 1)
+        else:
+            with open(expand(arg)) as fh:
+                text = fh.read(ADD_MAX_BYTES + 1)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f'slot-filler add: cannot read {arg} ({e})', file=sys.stderr)
+        return None
+    if len(text) > ADD_MAX_BYTES:
+        print(f'slot-filler add: {arg} is over {ADD_MAX_BYTES} bytes', file=sys.stderr)
+        return None
+    return text
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Fill free agent slots from a queue folder (one run), or show the '
-                                             'state (status).')
-    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status'))
+    ap = argparse.ArgumentParser(description='Fill free agent slots from a queue folder (one run), show the '
+                                             'state (status), or check and queue one item (add FILE, - for stdin).')
+    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status', 'add'))
+    ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin')
+    ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
+    ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--config', default=os.environ.get('SLOT_FILLER_CONFIG', '~/.config/slot-filler/config.json'))
     a = ap.parse_args(argv)
+    if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check)):
+        ap.error('add takes one FILE (or -); run and status take none, and no --backlog or --check')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
         print(f'slot-filler: {e}', file=sys.stderr)
         return 2
+    if a.command == 'add':
+        text = read_text(a.file)
+        return 2 if text is None else add(cfg, text, backlog=a.backlog, check=a.check)
     return status(cfg) if a.command == 'status' else run_once(cfg)
 
 

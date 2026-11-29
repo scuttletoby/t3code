@@ -102,6 +102,31 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
 
+## Adding an item: `slot-filler add`
+
+```
+slot-filler add ITEM.json        # or - for stdin
+slot-filler add --backlog ITEM.json
+slot-filler add --check ITEM.json
+```
+
+Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
+item is added, not minutes later in the log (or never: a kind no machine takes just waits). On top of those rules it
+refuses what the timer would only find out later:
+
+- a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
+  word), and the fields the filler writes itself (`fixRed`, `autostep`, `backlog`); `repeat` and `expires` only with
+  `--backlog`;
+- `model`, `effort` or `role` that is not a non-empty string, and an `isolation` other than `shared` or `worktree`;
+- a `kind` that no allowed machine takes (`machines`, else every machine, and their `kinds`);
+- an id that is taken: in `started/` (already started: use a new id), a start in flight (`stateDir/inflight/`), an
+  item of the other folder with the same id (queue and backlog), or a file of that id with other content.
+
+It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
+`--backlog`, and prints the path. `--check` checks only and writes nothing. Exit codes: 0 added (or the same item is
+there already; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
+held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
+
 ## Red PRs
 
 A red PR never waits silently. When a queue item with `readyWhen` `pr-green` (or a lens-watch file) waits for PR
@@ -430,9 +455,16 @@ checkout:
 
 ## The state question
 
-- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new
+- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
+  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
+  there and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
   (`stateDir/notes.json`).
+- **`add` stops half-way:** it writes `<id>.json.tmp-<pid>` whole, then links it to `<id>.json` (a link never replaces a
+  file, so a file someone wrote meanwhile wins and the add is refused). A stop before the link leaves only the
+  `.tmp-<pid>` file, which no run reads as an item; the next `add` into that folder removes it once it is 5 minutes
+  old. A stop after the link leaves the whole item. A missing queue or backlog folder is made.
 - **Stops half-way:** each queue item gets one request id, kept in `stateDir/requests/<id>.json` and reused on
   every run until the item started or left the queue. Before asking T3 it writes `stateDir/inflight/<id>.json`
   with that id (written whole or not at all: a stop inside the write leaves only `<id>.json.tmp-<pid>`, which no
