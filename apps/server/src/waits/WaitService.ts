@@ -932,6 +932,14 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           : started === null
             ? Option.none()
             : yield* awaitJudge(started, until);
+      // A unit systemd may not know is refused when asked; with no check able to start, it is
+      // refused as busy rather than stored unjudged (its first sweep would end it at once).
+      if (started === null && target.kind === "unit" && target.spec.missing !== "ended") {
+        return yield* failure(
+          "too_many",
+          `Every unit check is busy, so systemd was not asked about ${target.spec.name}. Nothing was stored. Try again in a minute.`,
+        );
+      }
       const judgement: Judgement = Option.getOrElse(answer, (): Judgement => ({ type: "notYet" }));
       // A wait that could only ever end in this error is refused, and nothing is stored.
       if (judgement.type === "failed" && judgement.permanent) {
