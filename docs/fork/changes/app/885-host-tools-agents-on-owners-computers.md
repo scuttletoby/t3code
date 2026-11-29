@@ -1,4 +1,4 @@
-- Change: Host tools, built in stages and not wired yet: the per-OS path layer and the policy core that decides each read (secrets never, the profile's config areas and other users' profiles only after the owner's ask).
+- Change: Host tools, built in stages and not wired yet: the per-OS path layer, the policy core that decides each read (secrets never, the profile's config areas and other users' profiles only after the owner's ask), and the reader core that opens, re-checks and reads a file or lists a folder (1 MB per read, 2,000 entries, a secret entry shown by name only; Linux first, other systems refuse until their own handle check lands).
 - Why: Agents can later read files and run named commands on the owner's other computers without reaching secrets or anything the owner did not allow.
 - Setting: none
 - Default: off
