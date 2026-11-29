@@ -5042,8 +5042,10 @@ class Issue1208RunnersTest(Case):
                     "mytool | xargs -I{} sh -ec 'cd /tmp && {} --x'", "mytool | xargs -I{} sudo bash -c 'sh {}'",
                     "mytool | xargs -I{} sh -c 'python3 {}'"], True, d)
         self.check(["mytool | xargs -I{} sh -c 'echo {}'", """mytool | xargs -I{} sh -c 'echo "$1"' _ {}""",
-                    "mytool | xargs -I{} bash -c 'git show {} | head -3'", "mytool | xargs -I{} sh -c 'bash ok.sh {}'",
-                    """mytool | xargs -I{} sh -c 'bash ok.sh "$0"' {}"""], False, d)
+                    "mytool | xargs -I{} bash -c 'git show {} | head -3'"], False, d)
+        # a script handed the name as an argument may run it ("$1"): the guard does not follow it, so no proof
+        self.check(["mytool | xargs -I{} sh -c 'bash ok.sh {}'", """mytool | xargs -I{} sh -c 'bash ok.sh "$0"' {}"""],
+                   True, d)
 
     def test_names_made_on_the_way_to_xargs(self):
         # a stage that changes or builds the names (sed, tr, printf with a format, echo with escapes), and input
@@ -5087,6 +5089,78 @@ class Issue1208RunnersTest(Case):
         with mock.patch.object(self.g, 'LIST_READ', 5):
             self.assertIn('more files than', self.g.decide('find . -exec bash {} \;', d, self.env) or '')
         self.assertIsNone(self.g.decide('find . -exec bash {} \;', d, self.env))
+
+    # PR #1429 review round 1 (security and code lens comments): each of these passed on 5591e74.
+    def test_xargs_replace_into_shell_text_that_feeds_the_name_to_a_shell(self):
+        # the -c text is no proof unless every command of it only reads the name as data (fail closed): stdin and
+        # pipes, functions, set --, a copy then run, find -exec and the words that take shell text all refuse
+        self.write('d.json', '{"a": ["off.sh"]}')
+        src = "jq -r '.a[]' d.json | xargs -I{} "
+        self.refused_both_ways([src + t for t in (
+            "sh -c 'cat {} | sh'", "sh -c 'sh < {}'", "sh -c 'bash -s < {}'", "sh -c 'exec < {}; sh'",
+            """sh -c 'bash <<< "$(cat {})"'""", """sh -c 'sh -c "$(cat {})"'""",
+            """sh -c 'sh < "$1"' sh {}""", """sh -c 'f(){ bash "$1"; }; f {}'""",
+            """sh -c 'set -- {}; bash "$1"'""", "sh -c 'cp {} y.sh; bash y.sh'",
+            "sh -c 'echo {} | xargs bash'", """sh -c 'flock /tmp/l -c "bash {}"'""",
+            "sudo sh -c 'cat {} | sh'", "env sh -c 'cat {} | sh'",
+            """sh -c 'while read l; do eval "$l"; done < {}'""", """sh -c 'git -c alias.x="!bash {}" x'""",
+            """sh -c 'trap "bash {}" EXIT'""", """sh -c 'su -c "bash {}"'""", "sh -c 'parallel bash ::: {}'",
+            "sh -c 'cat {} > y.sh'", "sh -c 'echo $(bash {})'")] +
+            ["git ls-files | xargs -I{} sh -c 'sh < {}'",
+             "jq -r '.a[]' d.json | xargs -I@ sh -c 'find . -name @ -exec bash {} \\;'",
+             # names after the text: $0 $1 .. of it
+             """jq -r '.a[]' d.json | xargs -n1 sh -c 'bash "$0"'""",
+             """jq -r '.a[]' d.json | xargs sh -c 'for f; do bash "$f"; done' sh"""])
+        # data only: #1404's allow list, and reads of the name in a loop, a test or into /dev/null
+        self.check(["""jq -r '.a[]' d.json | xargs -I{} sh -c 'echo "$1"' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
+                    "jq -r '.a[]' d.json | xargs -I{} bash -c 'echo {}'",
+                    "git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show {} | head -3'",
+                    """jq -r '.a[]' d.json | xargs -I{} sh -c 'for f in {}; do echo "$f"; done'""",
+                    "jq -r '.a[]' d.json | xargs -I{} sh -c 'test -f {} && cat {} > /dev/null 2>&1'"], False)
+
+    def test_xargs_replace_into_a_word_that_takes_shell_text(self):
+        # flock -c, parallel, su -c, trap, a BASH_ENV before the shell and a git alias count as running the name;
+        # a command word that runs none of its words still passes
+        self.write('d.json', '{"a": ["off.sh"]}')
+        src = "jq -r '.a[]' d.json | xargs -I{} "
+        self.refused_both_ways([src + t for t in (
+            "flock /tmp/l -c 'bash {}'", "parallel bash ::: {}", "su -c 'bash {}'", "trap 'bash {}' EXIT",
+            "env BASH_ENV={} bash -c true", "git -c alias.x='!bash {}' x")])
+        self.check([src + t for t in ('mv {} {}.bak', 'grep -l x {}', 'git show {}', 'cp {} /tmp/x', 'bash -n {}')],
+                   False)
+
+    def test_a_name_that_is_only_part_of_a_word(self):
+        # find prints its start folder and the path below it, -execdir ./name, ls a folder's entries by name: the
+        # word `./{}` or `sub/{}` names the file there
+        self.write('sub/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways(['find . -name off.sh -exec bash ./{} \\;', 'find . -name off.sh -execdir bash ./{} \\;',
+                                'ls | xargs -I{} bash ./{}', 'ls sub | xargs -I{} bash sub/{}'])
+        self.check(['find . -name ok.sh -exec bash ./{} \\;', 'ls sub | xargs -I{} echo sub/{}'], False)
+
+    def test_find_in_a_folder_the_guard_cannot_work_out(self):
+        # a glob or a variable as find's start folder: refused when -exec runs the files, as `ls o* | xargs bash`
+        self.refused_both_ways(['find * -name off.sh -exec bash {} \\;', 'find o* -exec bash {} \\;',
+                                'find ./*.sh -exec bash {} \\;', 'find "$X" -name off.sh -exec bash {} \\;'])
+        self.check(["find \"$X\" -name '*.sh' -exec grep -l x {} +", 'find * -name ok.sh -print'], False)
+
+    def test_a_script_the_same_command_writes_before_the_runner(self):
+        # what the guard reads now is not what runs: refused as `.. > n.sh; bash n.sh` is
+        b64 = __import__('base64').b64encode(f'{self.DIS}\n'.encode()).decode()
+        w = f'echo {b64} | base64 -d > n.sh; '
+        self.refused_both_ways(['cp off.sh n.sh; find . -name n.sh -exec bash {} \\;',
+                                w + 'find . -name n.sh -exec bash {} \\;',
+                                w + 'chmod +x n.sh; find . -name n.sh -exec {} \\;', w + 'echo n.sh | xargs bash',
+                                w + 'f() { bash "$1"; }; f n.sh', 'echo n.sh > l.txt; cat l.txt | xargs bash'])
+        # a written file no runner can name passes
+        self.check(["echo hi > log.txt; find . -name ok.sh -exec bash {} \\;",
+                    'echo hi > log.txt; echo ok.sh | xargs bash', 'echo hi > git; f() { "$@"; }; f git status'], False)
+
+    def test_a_syntax_check_and_xargs_long_flags_cut_short(self):
+        # bash -n under find -exec runs nothing; GNU getopt takes --rep for --replace and --arg-f for --arg-file
+        self.write('list.txt', 'off.sh\n', 0o644)
+        self.check(["find . -name '*.sh' -exec bash -n {} \\;"], False)
+        self.refused_both_ways(['ls | xargs --rep=X bash X', 'xargs --arg-f list.txt bash'])
 
 
 if __name__ == '__main__':

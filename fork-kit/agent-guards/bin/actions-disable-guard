@@ -50,7 +50,14 @@ How it reads a command (by parsing, not by pattern):
      an interpreter) each name ls, find, echo, plain printf '%s\n', cat/head/tail/sort of a file, `< file` or
      `xargs -a file` hands it, and `f() { bash "$1"; }; f off.sh` the function's run of its words read with the
      call's words. Names from anything else (`git ls-files | xargs bash`, `sed .. | xargs sh`, `< <(..)`), or more
-     than 4000 folder entries or 64 files, refuse.
+     than 4000 folder entries or 64 files, refuse. Such names put into a shell's -c text (`jq .. | xargs -I{} sh -c
+     '..'`, also as its $0 $1 ..) pass only when every command of the text is a reader (echo, cat, grep, git show
+     ..) and nothing is written: a shell, eval, a function, set --, a copy, a redirect into a file, flock -c, su -c,
+     trap, parallel, a git alias, find -exec there refuse, as do flock/parallel/su/trap, a BASH_ENV={} and a git
+     alias given the name by xargs itself. `{}` inside a word (`bash ./{}`, `bash sub/{}`) is read as each way find
+     or ls prints the name; find -exec in a folder the guard cannot work out (`find * ..`, `find "$D" ..`), and a
+     runner that may name a file the same command writes first (`cp x n.sh; find . -name n.sh -exec bash {} \\;`),
+     refuse.
   5. Flow. Token text that goes on (a pipe into anything but a DATA word, a file, $(..), an exported variable, a
      file that names a token and gets another name with cp/mv/ln/install, dd of=, sed w or awk print >) in a
      command that also runs a word the guard cannot read is refused: `echo '<the command>' | at now`,
@@ -104,7 +111,7 @@ Refused:
     later part of it runs or feeds to a shell (`bash y.sh`, `./y.sh`, `source y.sh`, `sh < y.sh`, `cat y.sh |
     bash`): its writer must be such a stage, and what it writes is read. Way out: write the text to a file in one
     Bash call and run it in another, where the file is read. xargs is judged by its own script (`.. | xargs -I{}
-    sh -c 'echo {}'`), and `bash -n` / `sh -n < f` (a syntax check) runs nothing
+    sh -c 'echo {}'`: see rule 4), and `bash -n` / `sh -n < f` (a syntax check) runs nothing
   - `gh` with a word that is no gh command when the gh config holds YAML outside the small subset this reader
     follows (`!!str` tags, `? ` keys, anchors, flow maps ..), or sits in a folder the guard cannot read
     (GH_CONFIG_DIR, XDG_CONFIG_HOME or HOME from a variable): the word may be an alias
@@ -150,7 +157,10 @@ Known over-refusals (harmless, but not provable from the text; the message says 
     the writes in a command before
   - a shell that xargs or find -exec hands script names to, where the names come from a program the guard does not
     follow or a folder of more than 4000 entries (`git ls-files | xargs bash`, `find . -exec bash {} \\;` in a big
-    tree), or where a name that is only an argument (xargs bash a.sh b.sh: b.sh) names a token: name the script
+    tree), or where a name that is only an argument (xargs bash a.sh b.sh: b.sh) names a token, or where such a
+    name goes into a -c text that does more than read it (`.. | xargs -I{} sh -c 'bash ok.sh {}'`), or where a
+    runner may name a file the same command writes (`cp ok.sh n.sh; find . -name n.sh -exec bash {} \\;`), or
+    find -exec runs files in a glob or variable folder (`find * -name x.sh -exec bash {} \\;`): name the script
   - a GraphQL body piped into gh (`echo '{..}' | gh api graphql --input -`): use `--input - <<< '{..}'` or -f query=
   - a GraphQL query from a variable or command output, also a read (`-f query="$(cat q.graphql)"`): use
     `-F query=@q.graphql`; a $variable inside "quotes" in the query (an id) is fine
@@ -167,7 +177,8 @@ package.json scripts), a gh copy made by an earlier command when there is no gh 
 compiled program that shadows a DATA or wrapper word on PATH (a text script there is read), a PATH set by the
 command itself, a remote shell's own config, raw clients (openssl s_client), GraphQL sent through curl/wget. Also
 not covered (a review round; each needs a command built to hide the action; closed by the token layer):
-  - known words that run code: find -exec in a folder named by a variable, BASH_ENV, git diff.external / core.fsmonitor
+  - known words that run code: BASH_ENV (but `xargs -I{} env BASH_ENV={} ..` refuses), git diff.external /
+    core.fsmonitor
   - protection writes that keep a check but weaken the rest: a PUT that replaces the checks with other ones, drops
     the review rules or enforce_admins, a ruleset whose conditions leave `main` out or that adds bypass actors (the
     guard cannot ask GitHub what is there now)
@@ -4108,6 +4119,15 @@ def list_files(roots, depth, keep, ctx):
 def find_paths(args, ctx):
     """(files, stop) that find with these words may name, or (None, None) when its folders are hidden. Its -name and
     -iname tests narrow the files when the expression has no -o, ! or ( .. ); -maxdepth N is followed."""
+    starts, depth, keep = find_parts(args)
+    if starts is None:
+        return None, None
+    return list_files(starts, depth, keep, ctx)
+
+
+def find_parts(args):
+    """(start folders, -maxdepth or None, keep(name)) of find with these words; starts None when one is hidden (a
+    variable, a glob: the parser cannot tell them apart)."""
     i = 0
     while i < len(args) and (args[i] in ('-H', '-L', '-P', '-D') or args[i].startswith('-O')):
         i += 2 if args[i] == '-D' else 1
@@ -4116,7 +4136,7 @@ def find_paths(args, ctx):
         starts.append(args[i])
         i += 1
     if any(hidden(a) for a in starts):
-        return None, None
+        return None, None, None
     expr, pats, depth, mixed, j = args[i:], [], None, False, 0
     while j < len(expr):
         a = expr[j]
@@ -4137,7 +4157,7 @@ def find_paths(args, ctx):
 
     def keep(name):
         return all(fnmatch.fnmatchcase(name.lower() if fold else name, p.lower() if fold else p) for p, fold in pats)
-    return list_files(starts or ['.'], depth, keep, ctx)
+    return starts or ['.'], depth, keep
 
 
 def ls_paths(args, ctx):
@@ -4152,10 +4172,21 @@ def ls_paths(args, ctx):
     return list(dict.fromkeys(files + near)), stop
 
 
+def name_words(texts):
+    """The names xargs may read from these texts (it splits at blanks and line ends; -0 at NUL)."""
+    return {w.strip('\'"') for t in texts for w in re.split(r'[\s\0]+', t)} | \
+        {line.strip() for t in texts for line in re.split(r'[\n\0]', t)}
+
+
+def words_keep(texts):
+    """keep(name) for a file name one of the words of these texts may be."""
+    words = [w for w in name_words(texts) if w]
+    return lambda name: any(same_name(os.path.basename(w), name) for w in words)
+
+
 def text_names(texts, ctx):
     """(files, stop): the files the words of these texts name (xargs splits at blanks and line ends; -0 at NUL)."""
-    words = {w.strip('\'"') for t in texts for w in re.split(r'[\s\0]+', t)} | \
-        {line.strip() for t in texts for line in re.split(r'[\n\0]', t)}
+    words = name_words(texts)
     if len(words) > LIST_SCAN:
         return [], f'more names than the {LIST_SCAN} it looks through'
     return [q for w in sorted(words) if w and not hidden(w) for d in folders(ctx) for q in [resolve_path(w, d)]
@@ -4193,8 +4224,60 @@ def stage_paths(toks, ctx):
     return None, None
 
 
+def stage_keep(toks, ctx):
+    """keep(name) for the file names a pipe stage that stage_paths() follows may print: what ls lists can be any
+    name, find's its -name tests take, echo's and printf's its words, a filter's the words of the files it reads
+    (any name when the same text writes such a file)."""
+    h = head(toks)[0]
+    word, args = os.path.basename(toks[h]), toks[h + 1:]
+    if word == 'find':
+        return find_parts(args)[2] or (lambda name: True)
+    if word == 'echo':
+        return words_keep(args)
+    if word == 'printf':
+        return words_keep(args[1:])
+    if word in NAME_KEEPERS:
+        files = [a for a in args if not a.startswith('-')]
+        if any(written_here(f, ctx, precise=True) for f in files):
+            return lambda name: True
+        return words_keep([t for t in (read_named(a, ctx) for a in files) if t is not None])
+    return lambda name: True   # ls, and anything else
+
+
+def written_name(ctx, keep):
+    """A file the same text writes (> file, tee, cp ..; by name, as written_here) whose name keep() takes, else None:
+    a runner may hand it to a shell, and what the guard reads there now (nothing, or another file) is not what
+    runs (#1208: `cp off.sh n.sh; find . -name n.sh -exec bash {} \\;`)."""
+    for t in ctx.get('wrote', ()):
+        b = os.path.basename(t.rstrip('/'))
+        if b and (not visible(b) or keep(b)):
+            return b
+    return None
+
+
+WRITTEN_HINT = 'Write the script in one Bash call and run it in another, where the file is read.'
+
+
+def written_reason(name, who):
+    return reason(f'{who} may hand a shell the file {redact(name)}, which the same command writes first: the guard '
+                  'cannot read what will be in it', WRITTEN_HINT)
+
+
 XARGS_LONG_VALUE = ('--arg-file', '--delimiter', '--eof', '--max-lines', '--max-args', '--max-procs',
                     '--max-chars', '--process-slot-var')
+
+
+XARGS_LONG = XARGS_LONG_VALUE + ('--replace', '--null', '--open-tty', '--interactive', '--no-run-if-empty',
+                                 '--show-limits', '--verbose', '--exit', '--help', '--version')
+
+
+def xargs_long(name):
+    """The xargs long flag a word names: GNU getopt takes any unique prefix (--rep is --replace, --arg-f is
+    --arg-file); the word itself when it names none or more than one."""
+    if name in XARGS_LONG:
+        return name
+    got = [f for f in XARGS_LONG if len(name) > 2 and f.startswith(name)]
+    return got[0] if len(got) == 1 else name
 
 
 def xargs_command(toks, at):
@@ -4209,6 +4292,7 @@ def xargs_command(toks, at):
         i += 1
         if t.startswith('--'):
             name, eq, value = t.partition('=')
+            name = xargs_long(name)
             if name == '--replace':
                 repl = value if eq else '{}'
             elif not eq and name in XARGS_LONG_VALUE:
@@ -4242,15 +4326,16 @@ def xargs_names_reason(toks, ctx, loose):
     h, via = head(cmd)
     base = os.path.basename(cmd[h]) if h is not None else ''
     if repl:
-        if not any(repl in t for t in cmd) or not (
-                h is None or repl in cmd[h] or 'shell' in via or INTERPRETERS.match(base) or base in AWKS):
+        if not may_run_word(cmd, repl):
             return None
         runs = lambda p: [t.replace(repl, p) for t in cmd]   # noqa: E731
     else:
         bare = h is None and 'shell' in via and not any(re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', t) for t in cmd)
         code = h is not None and INTERPRETERS.match(base) and not positional(cmd[h + 1:], {'-c', '-e', '-m'}) \
             and not any(t in ('-c', '-e', '-m', '--eval') for t in cmd[h + 1:])
-        if not (bare or code):
+        # xargs sh -c '..': the names become $0 $1 .. of the text
+        ctext = h is not None and c_script(cmd) == h and not syntax_only(cmd) and not reads_name_only(cmd, None)
+        if not (bare or code or ctext):
             return None
         runs = lambda p: cmd + [p]   # noqa: E731
     shell = os.path.basename(cmd[0])
@@ -4260,17 +4345,22 @@ def xargs_names_reason(toks, ctx, loose):
         texts = [read_named(f, ctx) for f in named]   # -a <(..), -a "$F": None
         files, stop = (None, None) if None in texts else text_names(texts, ctx)
         what = 'the file it reads (-a)'
+        if any(written_here(f, ctx, precise=True) for f in named):
+            files, what = None, 'a file the same command writes (-a)'
+        keep = words_keep([t for t in texts if t is not None])
     elif ctx.get('stdin') is not None:
         (files, stop), what = text_names([ctx['stdin']], ctx), 'its input'
+        keep = words_keep([ctx['stdin']])
     elif (ctx.get('cmd') or {}).get('docs') or any(op.startswith('<') for op, _ in (ctx.get('cmd') or {}).get(
             'redirs', ())):
         files, what = None, 'its input'   # < <(..), < a file written later: input the guard cannot read
+        keep = None
     else:
         src = ctx.get('pipe_from')
         if not src or src[0] is not ctx.get('cmd'):
             return None   # no pipe in: nothing to read the names from
         what = 'the pipe into it'
-        files = []
+        files, keeps = [], []
         for stage in src[1]:
             got, why = stage_paths(stage, ctx) if stage else (None, None)
             if got is None:
@@ -4278,61 +4368,107 @@ def xargs_names_reason(toks, ctx, loose):
                 break
             files += [p for p in got if p not in files]
             stop = stop or why
-    if files is None and repl and not runs_marked([t.replace(repl, MARK) for t in cmd]):
-        return None   # xargs -I{} sh -c 'echo {}': the text does not run the name; judged by its script (#1404)
+            keeps.append(stage_keep(stage, ctx))
+        keep = lambda name: any(k(name) for k in keeps)   # noqa: E731
+    if files is None and repl and reads_name_only(cmd, repl):
+        return None   # xargs -I{} sh -c 'echo {}': the text only reads the name as data (#1404)
     if files is None:
         return reason(f'`xargs` hands `{redact(shell)}` the names of the scripts it runs from {what}, and the guard '
                       'cannot work out which files those are, so it cannot read what runs', NAMES_HINT)
-    return each_file_reason(files, stop, runs, ctx, loose, f'`xargs` that hands `{redact(shell)}` each name in '
-                                                          f'{what}')
+    who = f'`xargs` that hands `{redact(shell)}` each name in {what}'
+    w = written_name(ctx, keep)
+    if w:
+        return written_reason(w, who)
+    return each_file_reason(files, stop, runs, ctx, loose, who,
+                            spell=bool(repl) and any(repl in t and t != repl for t in cmd))
 
 
-MARK = ''   # the word xargs -I puts in, while the guard asks whether the command runs it
+TEXT_RUNNERS = TEXT_ARGS | {'watch', 'script', 'flock'}   # their quoted words are shell text (STRING_RUNNERS too)
 
 
-def runs_marked(toks, depth=0):
-    """Whether the command runs a word that holds MARK: as its command word, as a shell's script or `eval` text, as
-    an interpreter's code or script, or so in a shell's -c text ($1.. bound to the words after it; with MARK in $0,
-    any text the guard cannot know there counts as it). A text the guard cannot read through counts as running it."""
-    if depth > 8:
-        return True
-    h, via = head(toks)
-    shells = [i for i, t in enumerate(toks[:len(toks) if h is None else h]) if 'shell' in via and (
-        os.path.basename(t) in ('source', '.') or os.path.basename(t) in SHELLS - {'busybox'})]
-    if not shells:
-        if h is None:
-            return any(MARK in t for t in toks)
-        base = os.path.basename(toks[h])
-        return MARK in toks[h] or (('eval' in via or INTERPRETERS.match(base) or base in AWKS) and any(
-            MARK in t for t in toks[h + 1:]))
-    s = shells[-1]
-    i, has_c = s + 1, False
-    while i < len(toks) and toks[i].startswith(('-', '+')) and toks[i] not in ('-', '--'):
-        has_c = has_c or re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', toks[i]) is not None
-        i += 2 if toks[i] in ('-o', '+o', '-O', '+O') else 1
-    i += i < len(toks) and toks[i] == '--'
-    if i >= len(toks):
+def may_run_word(cmd, word):
+    """Whether a command with `word` (xargs -I's replace string, find's {}) in its words may run what the word
+    names. Only a command word that runs none of its words is left out (`grep x {}`, `mv {} {}.bak`, `git show
+    {}`, `bash -n {}`); anything that may run a word counts: the command word, a shell's script or -c text,
+    eval, source and xargs, an interpreter's or awk's code, a word that takes shell text (flock -c, su -c, trap,
+    parallel, watch, script -c), a word before the command word (env BASH_ENV={} bash -c true), a git that is no
+    plain git command (git -c alias.x='!bash {}' x) and find -exec."""
+    if not any(word in t for t in cmd) or syntax_only(cmd):
         return False
-    if not has_c:
-        return MARK in toks[i]   # the shell's script; the words after it are only its arguments
-    text, after = toks[i], toks[i + 1:]
-    a0, args = (after[0], after[1:]) if after else ('', [])
-    try:
-        cmds, _, taint, _ = parse(text)
-        env = variables(cmds, taint)
-        runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
-        for t in (t for v in positional_readings(runs, env) for t in v if t):
-            if MARK in a0:   # the parser reads $0 as unknown text: any unknown piece may be the name
-                t = [w.replace(HID, MARK) for w in t]
-            if runs_marked(bind_pos(t, args), depth + 1):
-                return True
-    except Exception:
+    h, via = head(cmd)
+    if h is None or via & {'shell', 'eval', 'xargs'} or any(word in t for t in cmd[:h + 1]):
         return True
-    return False
+    base = os.path.basename(cmd[h])
+    if INTERPRETERS.match(base) or base in AWKS | TEXT_RUNNERS | SHELLS or base in ('source', '.') or any(
+            os.path.basename(t) in TEXT_RUNNERS for t in cmd[:h]):
+        return True
+    if base == 'git':
+        return not (h + 1 < len(cmd) and cmd[h + 1] in GIT_SAFE)
+    return base == 'find' and any(t in FIND_RUNS for t in cmd[h + 1:])
 
 
-def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None):
-    """Each file read as the script of the command runs(file) makes; refused past LIST_SCAN or LIST_READ."""
+# Command words that only print what they read, take no command, program or output file from their words, and set
+# nothing a later command uses (printf -v, read, cd, sort --compress-program, rg --pre, sed e, xxd outfile: not here)
+NAME_READERS = frozenset('''echo cat head tail wc ls stat du basename dirname realpath readlink uniq cut tr nl tac rev
+    grep egrep fgrep jq sha256sum sha1sum md5sum base64 od cmp diff test [ true false : pwd git'''.split())
+GIT_READS = frozenset('show log diff blame ls-files rev-parse cat-file ls-tree status shortlog describe'.split())
+TEXT_KEYWORDS = {'!', '{', '}', 'do', 'done', 'then', 'else', 'elif', 'fi', 'if', 'while', 'until'}
+QUIET_REDIRS = ('<', '<<<', '<<', '<<-')   # redirects that only read
+
+
+def reads_name_only(cmd, word):
+    """`jq .. | xargs -I{} sh -c 'echo {}'`: names the guard cannot work out go into a shell's -c text (`word` in
+    it, or after it as $0 $1 ..; word None: xargs puts them after it). Fails closed: True only when the shell is
+    the command word (no wrapper), `word` is in none of its flags, and every command of the text, also inside $(..)
+    and <(..), is a written-out NAME_READERS word (git: a GIT_READS command) whose output goes nowhere but its
+    stdout, a dup of it or /dev/null. Then the name is only ever data. Anything else (a shell, eval, source, a
+    function, set --, an assignment, read, a write into a file, flock -c, trap ..) is no proof and refuses (#1208)."""
+    base = os.path.basename(cmd[0]) if cmd else ''
+    if base not in SHELLS - {'busybox'} or ('/' in cmd[0] and os.path.dirname(cmd[0]) not in STD_BINS):
+        return False
+    i, has_c = 1, False
+    while i < len(cmd) and re.fullmatch(r'-[A-Za-z]+', cmd[i]):
+        has_c = has_c or 'c' in cmd[i]
+        i += 1
+    if not has_c or i >= len(cmd) or (word and any(word in t for t in cmd[:i])):
+        return False
+    try:
+        cmds, _, _, rest = parse(cmd[i])
+    except Exception:
+        return False
+    if rest:
+        return False
+    for c in cmds:
+        if c.get('array') or c.get('pat'):
+            return False
+        words, k = [word_text(w) for w in c['words']], 0
+        while k < len(words) and words[k] in TEXT_KEYWORDS:
+            k += 1
+        if k < len(words) and words[k] == 'for':   # for f in {}; do: the list is data
+            if not (k + 1 < len(words) and words[k + 1] and NAME.fullmatch(words[k + 1])
+                    and (len(words) == k + 2 or words[k + 2] == 'in')):
+                return False
+        elif k < len(words) and (words[k] not in NAME_READERS or words[k] == 'git' and (
+                k + 1 >= len(words) or words[k + 1] not in GIT_READS)):
+            return False
+        for op, w in c['redirs']:
+            t = word_text(w)
+            if not (op in QUIET_REDIRS or op in ('>&', '<&') and t is not None and (t.isdigit() or t == '-')
+                    or op in ('>', '>>', '>|', '&>') and t == '/dev/null'):
+                return False
+    return True
+
+
+def spellings(p, ctx):
+    """The ways a file may be written where a listing names it (find prints its start folder and the path below
+    it, ls a folder's entries by their own names, -execdir ./name): read when the name is only part of a word
+    (`bash ./{}`, `bash sub/{}`), so that the word names a file there."""
+    return list(dict.fromkeys([p, os.path.basename(p)] + [os.path.relpath(p, d) for d in folders(ctx)]))
+
+
+def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None, spell=False):
+    """Each file read as the script of the command runs(file) makes; refused past LIST_SCAN or LIST_READ. spell:
+    the name is only part of a word, so each of its spellings() is put in."""
     if not stop and len(files) > LIST_READ:
         stop = f'more files than the {LIST_READ} it reads as scripts'
     if stop:
@@ -4342,9 +4478,11 @@ def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None):
         c = dict(ctx, stdin=None, cmd={}, leak=False, targets=())
         if cwd_of:
             c.update(cwd=os.path.dirname(p), cwds=[os.path.dirname(p)])
-        r = segment_reason(runs(p), c, loose)
-        if r:
-            return r
+        for q in spellings(p, c) if spell else [p]:
+            toks = runs(q)
+            r = not syntax_only(toks) and segment_reason(toks, c, loose)
+            if r:
+                return r
     return None
 
 
@@ -4356,17 +4494,19 @@ def find_exec_reason(args, ctx, loose):
             continue
         end = next((j for j in range(i + 1, len(args)) if args[j] in (';', '+')), len(args))
         cmd = args[i + 1:end]
-        h, via = head(cmd) if cmd else (None, set())
-        base = os.path.basename(cmd[h]) if h is not None else ''
-        if not any('{}' in t for t in cmd) or not (
-                h is None or '{}' in cmd[h] or 'shell' in via or INTERPRETERS.match(base) or base in AWKS):
+        if not cmd or not may_run_word(cmd, '{}'):
             continue
+        who = f'`find {a}` that hands each file it finds to `{redact(cmd[0])}`'
+        starts, _, keep = find_parts(args)
+        if starts is None:   # find "$D", find * (the parser reads a glob as hidden text too)
+            return reason(f'{who} looks in a folder the guard cannot work out, so it cannot read the files that run',
+                          NAMES_HINT)
+        w = written_name(ctx, keep)
+        if w:
+            return written_reason(w, who)
         files, stop = find_paths(args, ctx)
-        if files is None:
-            continue   # a folder the guard cannot know: read as `bash "$X"` is
-        r = each_file_reason(files, stop, lambda p, cmd=cmd: [t.replace('{}', p) for t in cmd], ctx, loose,
-                             f'`find {a}` that hands each file it finds to `{redact(cmd[0])}`',
-                             cwd_of=a in ('-execdir', '-okdir'))
+        r = each_file_reason(files, stop, lambda p, cmd=cmd: [t.replace('{}', p) for t in cmd], ctx, loose, who,
+                             cwd_of=a in ('-execdir', '-okdir'), spell=any('{}' in t and t != '{}' for t in cmd))
         if r:
             return r
     return None
@@ -4412,7 +4552,15 @@ def fn_run_reason(toks, h, ctx, loose):
             shifts |= {o + d for o in shifts for d in steps if o + d <= len(args)}
             continue
         for o in sorted(shifts):
-            r = segment_reason(bind_pos(body, args[o:]), dict(ctx, fn_stack=stack + (name,)), loose)
+            bound = bind_pos(body, args[o:])
+            b, via = head(bound)
+            # echo .. > n.sh; f n.sh: a shell's script, or a command word with a folder (./n.sh; `git` is PATH's)
+            w = bound[b] if b is not None and c_script(bound) is None and bound[b] in args[o:] else ''
+            path = w and not hidden(w) and not re.search(r'\s', w)   # a file name, not eval text
+            if path and ('shell' in via or '/' in w and 'eval' not in via) and any(
+                    same_name(os.path.basename(t.rstrip('/')), os.path.basename(w)) for t in ctx.get('wrote', ())):
+                return written_reason(w, f'a call of the shell function `{redact(name)}`')
+            r = segment_reason(bound, dict(ctx, fn_stack=stack + (name,)), loose)
             if r:
                 return r
     return None
