@@ -15,12 +15,14 @@ The config is the machine file's "gardener" section. Exit codes: 0 fine, 1 a pro
 the next tick) or its report issue could not be written (the next ticks try the issue alone, MAX_REPORT_TRIES a
 day), 2 the config is refused.
 """
-import datetime, errno, fcntl, json, os, sys
+import datetime, errno, fcntl, json, os, subprocess, sys
 
 from gardener import config, judge, report, runner
 
 STATE_VERSION = 1
 MAX_REPORT_TRIES = 3         # writes of one day's report issue: the run's own and two on later ticks
+PULL_TIMEOUT = 300           # seconds for the root's `git pull` ("pull": true)
+NOT_PULLED = 'gardener.root-not-pulled'
 
 
 def now():
@@ -182,6 +184,13 @@ def run_project(cfg, project, args, t, gh_factory):
             return 0
         notes = [state.note] if state.note else []
         findings = []
+        if project['pull'] and args.dry_run:
+            say(f'{name}: dry run: the root is not pulled; the checks read it as it is')
+        elif project['pull']:
+            stale = pull(project)
+            if stale:
+                findings.append(stale)
+                say(f'{name}: the root could not be pulled: {stale["detail"]}')
         for check in project['checks']:
             c = dict(check, fix=check['fix'] and not args.dry_run)
             try:
@@ -226,6 +235,71 @@ def run_project(cfg, project, args, t, gh_factory):
     finally:
         if held is not None:
             os.close(held)
+
+
+def pull(project):
+    """`git pull --ff-only` in the project root before its checks ("pull": true), so they read the repository as it
+    is now, not as it was when the root was cloned. None when it worked, else the one finding saying so; the checks
+    then run on the root as it is. A root that is not a folder, or has uncommitted changes to tracked files (`git
+    status`; untracked files do not count: a fast-forward never changes them, git refuses one that would), is not
+    pulled at all. Fast-forward only, never a merge, rebase or stash, whatever the user's git config says: a local
+    commit or a change git would have to merge over is never touched, the pull refuses and the finding names why. A
+    pull stopped half-way (a stop, a timeout) leaves what git leaves (at most an index.lock, which the next day's pull
+    names); a pull again the same day (--force) is a no-op when nothing changed. No prompt: a root that needs a login
+    fails, it never waits."""
+    root = config.expand(project['root'])
+    if not os.path.isdir(root):
+        return _not_pulled(f'the root {root} is not a folder')
+    try:
+        dirty = _dirty(root)
+        if dirty:
+            return _not_pulled(dirty)
+        _git(root, 'pull', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false',
+             'pull', '--ff-only', '--no-rebase', '--no-autostash', '--quiet')
+    except GitFailed as e:
+        return _not_pulled(str(e))
+    return None
+
+
+class GitFailed(Exception):
+    """A git command in the root that did not work; its words are what git said (local report only)."""
+
+
+def _git(root, what, *args):
+    """stdout of `git ARGS` in root (WHAT: its name in the finding), without a prompt, in its own process group and
+    within PULL_TIMEOUT (stopped with its children past it); GitFailed when it does not start, runs too long or exits
+    non-zero."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+    try:
+        proc = subprocess.Popen(['git', *args], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, start_new_session=True, close_fds=True)
+    except OSError as e:
+        raise GitFailed(f'git could not start ({type(e).__name__})')
+    try:
+        out, err = proc.communicate(timeout=PULL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        runner._kill(proc)
+        proc.communicate()
+        raise GitFailed(f'git {what} ran past {PULL_TIMEOUT} s and was stopped')
+    if proc.returncode != 0:
+        raise GitFailed(runner._last_line(err) or f'git {what} exited with {proc.returncode}')
+    return out
+
+
+def _dirty(root):
+    """Why the root may not be pulled as it is (uncommitted changes to tracked files), else ''."""
+    out = _git(root, 'status', 'status', '--porcelain', '--untracked-files=no')
+    n = len([ln for ln in out.splitlines() if ln.strip()])
+    return f'the root has uncommitted changes ({n} file{"" if n == 1 else "s"})' if n else ''
+
+
+def _not_pulled(detail):
+    """The finding of a root that could not be pulled. text and fix: fixed words (they go to the issue); detail: what
+    git said (local report and log only)."""
+    return {'id': NOT_PULLED, 'severity': 'warn', 'where': '', 'own': True, 'check': 'gardener', 'detail': detail,
+            'text': 'the project root could not be pulled: the checks read it as it was',
+            'fix': 'commit or undo the uncommitted changes in the root, or run `git pull --ff-only` there by hand and '
+                   'fix why it fails (local commits, a branch without upstream, a lock file, a missing folder)'}
 
 
 def counts_only(cfg, project, gh_factory):
@@ -296,7 +370,8 @@ def main(argv, gh_factory=report.GitHub):
             say(f'{p["name"]}: report to {p["reportRepo"] or "(the state folder only)"}, '
                 + (f'after {p["schedule"]}' if p['schedule'] else 'any time of day')
                 + (f' in {p["quietHours"]}' if p['quietHours'] else '')
-                + (f', model {p["model"]["model"]}' if p['model'] else ''))
+                + (f', model {p["model"]["model"]}' if p['model'] else '')
+                + (', pulls its root first' if p['pull'] else ''))
             for c in p['checks']:
                 say(f'  {c["id"]}: {c["name"] or c["path"]}' + (' (fix)' if c['fix'] else '')
                     + f', timeout {c["timeoutSeconds"]} s')
