@@ -253,7 +253,7 @@ clone **of that GitHub repository** (by the `origin` URL in the folder's own git
 | `reflog cannot tell`           | as `no commits of its own`, but the reflog cannot tell: cut short by expiry, a reset to `HEAD@{n}`, or a reset onto a branch only named like the base (`feature/main`) |
 | `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                                                          |
 | `not in the default branch`    | `pushedToDefault` on, no pull request has its branch: GitHub's default branch does not hold HEAD, or is not here                                                       |
-| `origin not this repository`   | `pushedToDefault`: an `origin` URL, as written or as git uses it (after `insteadOf`), is not this repository (a fork)                                                  |
+| `origin not this repository`   | `pushedToDefault`: an `origin` URL, as written or as git uses it (after `insteadOf`), is not this repository on `github.com`                                           |
 | `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                                              |
 | `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                                                  |
 | `branch not listed`            | `branches` is set and the branch matches none of its patterns                                                                                                          |
@@ -297,11 +297,15 @@ branch no merged, closed or open pull request has is finished when GitHub's defa
 have keeps the worktree (`not in the default branch`, `git fetch` brings it). `ls-remote` asks the first URL git uses
 for `origin`, after `insteadOf`, while the folder is matched to the repository by the last one as written, so the
 answer counts only when every URL git uses for `origin` is on another machine (else `origin on this machine`) and
-every one names this repository: as written, its GitHub URL; as used, a URL ending in its owner/name (else `origin
-not this repository`). A mirror here or a fork never answers for GitHub. There is no merge time to wait for, so `used under 24 h ago` is the
-wait. Every other check above still holds, `no commits of its own` too, when the branch's reflog shows it was only
-made (with no reflog, or an upstream of its own name, it cannot tell, and a worktree only made goes as a used one
-does: nothing of its own is lost). Off (the default), such a branch is kept as `no merged PR`.
+every one names this repository: as written, its GitHub URL; as used, a URL on GitHub's own host `github.com`
+(https, ssh or `git@github.com:`) whose path is exactly its owner/name (else `origin not this repository`). A mirror
+here or on another host, `gist.github.com`, a proxy path, a remote helper (`persistent-https://`) or a fork never
+answers for GitHub. What `core.sshCommand`, `GIT_SSH` or an ssh `Host` alias does with a `github.com` URL is not
+checked (the clone and branch checks do not either): the check stops at the URL git shows. There is no merge time
+to wait for, so `used under 24 h ago` is the wait. Every other check above still holds, `no commits of its own` too,
+when the branch's reflog shows it was only made; a tip that is the head of a pull request not named like the branch
+does not count as work here (with no reflog, or an upstream of its own name, it cannot tell, and a worktree only
+made goes as a used one does: nothing of its own is lost). Off (the default), such a branch is kept as `no merged PR`.
 
 A worktree is removed with `git worktree remove`, never with `--force`: git itself refuses when a file changed
 after the last check. The local branch and its reflog stay in the clone, so a commit that was amended or reset

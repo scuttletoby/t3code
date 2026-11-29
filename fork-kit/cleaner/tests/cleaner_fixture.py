@@ -183,6 +183,10 @@ class Case(unittest.TestCase):
         with open(self.path('bin-ssh'), 'w') as f:
             f.write(STUB_SSH)
         os.chmod(self.path('bin-ssh'), 0o755)
+        if self.c is not None:
+            # The test hook of the worktrees rule: the fixture's stand-in root counts as https://github.com/.
+            self.c.rules.TEST_GITHUB_ROOT = f'ssh://github.invalid{self.dir}/gh/'
+            self.addCleanup(setattr, self.c.rules, 'TEST_GITHUB_ROOT', None)
         env = mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': self.path('gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1',
                                            'HOME': self.home})
         env.start()

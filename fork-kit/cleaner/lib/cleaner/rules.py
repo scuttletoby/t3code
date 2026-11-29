@@ -21,6 +21,13 @@ DAY = 86400
 TMP_NEVER = ('.*', 'claude-*', 'tmux-*', 'ssh-*', 'systemd-private-*', 'snap-private-tmp', 'snap.*', 'lost+found')
 ANONYMOUS = re.compile(r'^[0-9a-f]{64}$')       # the name Docker gives a volume nobody named
 EMPTY_PRS = {'merged': [], 'closed': [], 'open': []}
+# A URL as git uses it for a fetch that is GitHub's: its own host exactly (no gist., no ssh., no port), https or
+# ssh (no remote helper such as persistent-https://, no plain http), and a path that is only <owner>/<name>.
+GITHUB_USED = re.compile(r'^(?:(?:https|ssh)://(?:[^@/?#]*@)?github\.com/|(?:[^@/:]*@)?github\.com:)'
+                         r'([^/?#:]+/[^/?#:]+?)(?:\.git)?/?$', re.IGNORECASE)
+# The test hook: a URL root that stands for https://github.com/ (the test fixture's `github.invalid` stand-in). None
+# outside the tests: nothing a user configures sets it.
+TEST_GITHUB_ROOT = None
 GITHUB_URL = re.compile(r'^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+?)(?:\.git)?/?$')
 # In a worktree's own git folder: files the commands of somebody working in it write (`fetch` writes FETCH_HEAD).
 USE_MARKS = ('HEAD', 'index', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG')
@@ -940,11 +947,15 @@ def origin_here(path):
     return Refusal('origin on this machine', f'{local[0]}: what it has does not count as on GitHub') if local else None
 
 
-def ends_in_repo(url, github):
-    """True when the path of `url` ends in the repository's owner/name: a GitHub URL of it, or what an insteadOf rule
-    made of one (`git@github.com:` for `https://github.com/`). A fork (someone/name) or another name does not."""
-    tail = '/'.join(re.split(r'[/:]', url.strip().rstrip('/'))[-2:])
-    return re.sub(r'\.git$', '', tail).lower() == github.lower()
+def on_github(url, github):
+    """True when `url`, as git uses it for a fetch (after insteadOf), is the repository on GitHub itself: host exactly
+    github.com, https or ssh (scp form too), path exactly its owner/name. Another host whose path ends in owner/name (a
+    mirror, GitHub Enterprise, a proxy path), gist.github.com, a remote helper or a fork does not count."""
+    url = url.strip()
+    if TEST_GITHUB_ROOT and url.startswith(TEST_GITHUB_ROOT):
+        url = 'https://github.com/' + url[len(TEST_GITHUB_ROOT):]
+    found = GITHUB_USED.match(url)
+    return bool(found) and found.group(1).lower() == github.lower()
 
 
 def pushed_refusal(path, github, branch, head, default):
@@ -953,13 +964,14 @@ def pushed_refusal(path, github, branch, head, default):
     commit this folder does not have cannot be compared (a fetch brings it). `ls-remote` asks the first URL git uses
     for origin, after insteadOf, while the folder was matched to the repository by the last one as written: so the
     answer counts only when every URL git uses is on another machine and every one, as written and as used, is this
-    repository's (not a mirror here, not a fork)."""
+    repository on github.com (not a mirror here or on another host, not a fork). What `core.sshCommand`, GIT_SSH or an
+    ssh Host alias does with a github.com URL is not checked (as on the clone and branch paths)."""
     here = origin_here(path)
     if here is not None:  # pushed: origin here
         return here
     written = git(path, 'config', '--get-all', 'remote.origin.url').splitlines()
     used = git(path, 'remote', 'get-url', '--all', 'origin').splitlines()
-    other = [url for url in written if not same_repo(url, github)] + [url for url in used if not ends_in_repo(url, github)]
+    other = [url for url in written if not same_repo(url, github)] + [url for url in used if not on_github(url, github)]
     if other:  # pushed: another repository
         return Refusal('origin not this repository', f'{other[0]}: what it answers is not {default} of {github}')
     main = remote_refs(path, 'origin', '--heads').get('refs/heads/' + default)
@@ -1020,28 +1032,32 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     # git says "not in" for each of origin's and the local base branch that exists; no base branch, or no answer, keeps.
     # In a shallow clone git can wrongly say "not in" for a pull request's head that main does hold (the history that
     # links them was not fetched). That is harmless: it only lets the branch on to the checks below, which still need
-    # that pull request to be named like the branch and ended, a clean tree, no refs of its own, and the rest.
+    # a pull request named like the branch and ended, a clean tree, no refs of its own, and the rest. With
+    # `pushedToDefault` on, a branch no pull request names skips that need (#1381), so there no pull request's head
+    # counts: a branch with no commits of its own stays, whatever GitHub's default branch holds.
+    ended = [(row, word) for word in ('merged', 'closed') for row in prs[word]
+             if row['headRefName'] == branch and not row['isCrossRepository']]
     upstream = git(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
     subjects = git(path, 'reflog', 'show', '--format=%gs', f'refs/heads/{branch}').splitlines()
     bases = [ref for ref in (f'refs/remotes/origin/{default}', f'refs/heads/{default}')
              if git_code(path, 'rev-parse', '-q', '--verify', f'{ref}^{{commit}}') == 0]
     outside = bool(bases) and all(git_code(path, 'merge-base', '--is-ancestor', head, ref) == 1 for ref in bases)
+    named = bool(ended) or not repo.pushed_to_default
     heads = {row['headRefOid'] for word in ('merged', 'closed') for row in prs[word]
-             if not row['isCrossRepository']} if outside else set()
+             if not row['isCrossRepository']} if outside and named else set()
     if branch_work.own_commits(subjects, upstream, default, head, heads) is False:
         doubt = branch_work.no_work_doubt(subjects, default)
         if doubt:
             return Refusal('reflog cannot tell', f'{branch}: no commit of its own in its reflog, but {doubt}')
         tip = (f'there is no {default} here to compare its tip with' if not bases else
                f'its tip is in {default}' if not outside else
-               'its tip is no merged or closed pull request\'s head')
+               'its tip is no merged or closed pull request\'s head' if named else
+               'no pull request has the branch (pushedToDefault counts no other pull request\'s head)')
         return Refusal('no commits of its own', f'{branch} was only made, rebased or moved here, and {tip}')
     here = present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']])
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.
-    ended = [(row, word) for word in ('merged', 'closed') for row in prs[word]
-             if row['headRefName'] == branch and not row['isCrossRepository']]
     if not ended:
         # `pushedToDefault`: in this repository work also lands on the default branch by a push, with no pull
         # request at all (#855). Such a branch is finished when GitHub's default branch holds its HEAD right now.

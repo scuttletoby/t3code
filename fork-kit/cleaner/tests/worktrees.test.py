@@ -750,6 +750,74 @@ class PushedToDefault(Case):
         self.git(clone, 'config', f'url.ssh://github.invalid{fork}.insteadOf', f'https://github.com/{fx.REPO}.git')
         self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'someone/widget')
 
+    def other_host_mirror(self):
+        """A bare copy at a path ending in this repository's owner/name, as on another host (a mirror, a proxy)."""
+        mirror = self.path('gitlab', *fx.REPO.split('/')[:-1], fx.REPO.split('/')[-1] + '.git')
+        os.makedirs(os.path.dirname(mirror))
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), mirror)
+        return mirror
+
+    def test_an_insteadof_to_another_host_keeps_it(self):
+        """#1381 r2 lenses: a URL as used on another host whose path ends in owner/name is not GitHub's answer."""
+        mirror = self.other_host_mirror()
+        clone, tree = self.ahead_elsewhere(mirror)
+        for used in (f'ssh://gitlab.example.com{mirror}', f'git@gitlab.example.com:{mirror}'):
+            with self.subTest(used=used):
+                self.git(clone, 'config', f'url.{used}.insteadOf', f'https://github.com/{fx.REPO}.git')
+                self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'gitlab.example.com')
+                self.git(clone, 'config', '--remove-section', f'url.{used}')
+
+    def test_only_githubs_own_host_and_path_count(self):
+        """Every URL git uses for the fetch must be github.com/<owner>/<name>: no other host (gist, GitLab), no
+        remote helper scheme, no proxy path that only ends in owner/name. The stub reaches none of these hosts, so the
+        default branch (asked of the same URL first) is given: the URL check alone must keep it."""
+        clone, tree = self.ahead_elsewhere(self.other_host_mirror())
+        given = mock.patch.object(self.c.rules, 'default_branch', return_value='main')
+        given.start()
+        self.addCleanup(given.stop)
+        for used in ('https://gist.github.com/acme/widget', 'https://gitlab.com/acme/widget.git',
+                     'persistent-https://github.com/acme/widget', 'git@gitlab.example.com:acme/widget.git',
+                     'ssh://proxy.example/github.com/acme/widget.git', 'https://github.com/mirror/acme/widget.git',
+                     'https://github.com.evil.example/acme/widget', 'http://github.com/acme/widget'):
+            with self.subTest(used=used):
+                self.git(clone, 'config', f'url.{used}.insteadOf', f'https://github.com/{fx.REPO}.git')
+                self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', used)
+                self.git(clone, 'config', '--remove-section', f'url.{used}')
+
+    def test_githubs_url_forms(self):
+        on = self.c.rules.on_github
+        for url in ('https://github.com/acme/widget.git', 'https://GitHub.com/Acme/Widget', 'git@github.com:acme/widget.git',
+                    'ssh://git@github.com/acme/widget.git/', 'https://token@github.com/acme/widget'):
+            with self.subTest(url=url):
+                self.assertTrue(on(url, fx.REPO))
+        for url in ('https://gist.github.com/acme/widget', 'git@gist.github.com:acme/widget.git',
+                    'persistent-https://github.com/acme/widget', 'ssh://proxy.example/github.com/acme/widget.git',
+                    'git@github.com:x/acme/widget.git', 'https://github.com/someone/widget', 'https://github.com:8443/acme/widget',
+                    'ssh://git@ssh.github.com:443/acme/widget.git', 'https://github.com/acme/widget.git.git',
+                    'https://github.com/acme/widget?x', f'ssh://github.invalid{self.dir}/gh/someone/widget.git',
+                    'ssh://github.invalid/acme/widget.git', 'file:///github.com/acme/widget'):
+            with self.subTest(url=url):
+                self.assertFalse(on(url, fx.REPO))
+        # The test hook: the fixture's root stands for https://github.com/ only while a test sets it.
+        self.assertTrue(on(f'ssh://github.invalid{self.dir}/gh/acme/widget.git', fx.REPO))
+        self.c.rules.TEST_GITHUB_ROOT = None
+        self.assertFalse(on(f'ssh://github.invalid{self.dir}/gh/acme/widget.git', fx.REPO))
+
+    def test_a_branch_made_at_a_merged_pull_requests_head_still_needs_one_named_like_it(self):
+        """#1381 r2 lenses: main's tip rule lets a branch with no commits of its own on when its tip is the head of
+        any merged pull request outside the (stale) local base; `pushedToDefault` must not finish such a branch."""
+        clone = self.clone('base')
+        t1 = self.worktree(clone, 'fix-1')
+        head = self.commit(t1)
+        self.push(t1)
+        self.pr(t1, 5)                                     # merged, head H, branch fix-1
+        self.git(t1, 'push', '-q', 'origin', 'HEAD:main')  # GitHub's main holds H
+        self.git(clone, 'update-ref', 'refs/remotes/origin/main', self.git(clone, 'rev-parse', 'main'))  # stale here
+        t2 = os.path.join(self.trees, 'fix-2')
+        self.git(clone, 'worktree', 'add', '-q', '-b', 'fix-2', t2, head)
+        self.assertKept(self.plan(self.pushed_cfg(on=False)), t2, 'no merged PR')
+        self.assertKept(self.plan(self.pushed_cfg()), t2, 'no commits of its own')
+
     def test_every_other_refusal_still_holds(self):
         tree = self.pushed()
         self.file(os.path.join(tree, 'notes.txt'), 'not committed\n')
@@ -1309,22 +1377,28 @@ MUTATIONS = {
                                                                'test_a_mirror_here_as_the_first_origin_url_keeps_it'),
     'pushedToDefault: a fork as the first origin URL': ('rules', 'if other:  # pushed: another repository', 'if False:',
                                                         PushedToDefault, 'test_a_fork_as_the_first_origin_url_keeps_it'),
-    'pushedToDefault: the URL git uses names the repository': ('rules', ' + [url for url in used if not ends_in_repo(url, github)]',
+    'pushedToDefault: the URL git uses names the repository': ('rules', ' + [url for url in used if not on_github(url, github)]',
                                                                 '', PushedToDefault, 'test_a_fork_as_the_first_origin_url_keeps_it'),
+    'pushedToDefault: the URL git uses is on github.com': ('rules', "return bool(found) and found.group(1).lower() == github.lower()\n\n\ndef pushed",
+                                                           "return url.strip().lower().endswith(github.lower() + '.git')\n\n\ndef pushed",
+                                                           PushedToDefault, 'test_an_insteadof_to_another_host_keeps_it'),
+    'pushedToDefault: no other pull request\'s head is work': ('rules', 'named = bool(ended) or not repo.pushed_to_default',
+                                                              'named = True', PushedToDefault,
+                                                              'test_a_branch_made_at_a_merged_pull_requests_head_still_needs_one_named_like_it'),
     'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default, head, heads) is False:',
                               'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'no commits of its own: a tip at a PR head is work': ('rules', 'own_commits(subjects, upstream, default, head, heads)',
                                                           'own_commits(subjects, upstream, default, head, ())', Worktrees,
                                                           'test_a_branch_made_or_moved_onto_a_pull_requests_head_is_judged_by_it'),
-    'no commits of its own: a tip in the base is no PR head': ('rules', 'if not row[\'isCrossRepository\']} if outside else set()',
+    'no commits of its own: a tip in the base is no PR head': ('rules', 'if not row[\'isCrossRepository\']} if outside and named else set()',
                                                               'if not row[\'isCrossRepository\']}', Worktrees,
                                                               'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'no commits of its own: no base branch, no PR head': ('rules', 'outside = bool(bases) and all(', 'outside = all(', Worktrees,
                                                           'test_no_base_branch_to_compare_with_keeps_the_tip_rule_off'),
     'reflog cannot tell': ('rules', '        if doubt:\n', '        if False:\n', Worktrees,
                            'test_a_reflog_cut_short_keeps_it_and_says_so'),
-    'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
-                               "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    if not ended",
+    'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    upstream",
+                               "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    upstream",
                                Worktrees, 'test_a_pull_request_closed_without_a_merge_finishes_it_too'),
     'closed PR: under a day': ('rules', "return Refusal(f'{word} under", "return None and (f'{word} under", Worktrees,
                                'test_a_closed_pull_request_keeps_what_a_merged_one_keeps'),
