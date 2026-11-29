@@ -34,6 +34,7 @@ import * as LensArmOverrides from "./lensArmOverrides.ts";
 import {
   drivenByAnotherAgent,
   requiredCheckNames,
+  requiredCheckRulesets,
   runLensArm,
   type LensArmRequest,
   type LensArmWorld,
@@ -154,7 +155,7 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
 const GH_TIMEOUT = Duration.seconds(60);
 const MAX_PAGES = 20;
 const POST_FIELDS =
-  "body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
+  "id body url authorAssociation includesCreatedEdit isMinimized author { login __typename }";
 
 /** What one GraphQL read says of the pull request itself; two reads that differ here are not one read. */
 const pullFacts = (pr: Record<string, unknown>) =>
@@ -174,6 +175,7 @@ const postOf = (node: Record<string, unknown>, when: unknown): RawPost => {
     association: typeof node.authorAssociation === "string" ? node.authorAssociation : null,
     edited: typeof node.includesCreatedEdit === "boolean" ? node.includesCreatedEdit : null,
     hidden: typeof node.isMinimized === "boolean" ? node.isMinimized : null,
+    nodeId: typeof node.id === "string" ? node.id : null,
   };
 };
 
@@ -762,8 +764,21 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
             message: `${branch} has 100 or more rules: not all read`,
           });
         }
+        // Who may bypass each ruleset that requires checks: T3 posts and arms as its gh login, an admin. One GitHub
+        // does not show (404, as an organization's may be) is read as one T3's login may bypass.
+        const rulesets = new Map<number, unknown>();
+        for (const id of requiredCheckRulesets(rules)) {
+          const out = yield* gh(world.cwd, ["api", `repos/${repo}/rulesets/${id}`]);
+          if (out.code === 0) {
+            rulesets.set(id, yield* decodeJson(out.stdout).pipe(Effect.orElseSucceed(() => null)));
+          } else if (!/\(HTTP 404\)|Not Found/u.test(out.stderr)) {
+            return yield* new LensReadError({
+              message: `GitHub could not say who may bypass ruleset ${id}: ${out.stderr.trim().slice(0, 300)}`,
+            });
+          }
+        }
         const branchRead = yield* ghJson(world.cwd, ["api", `repos/${repo}/branches/${encoded}`]);
-        return requiredCheckNames(rules, branchRead);
+        return requiredCheckNames(rules, branchRead, rulesets);
       }),
       postComment: Effect.fn("LensStartServer.armPost")(function* (pr: number, body: string) {
         const posted = yield* ghJson(
@@ -777,15 +792,15 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           url: isRecord(posted) && typeof posted.html_url === "string" ? posted.html_url : null,
         };
       }),
-      commentExists: Effect.fn("LensStartServer.commentExists")(function* (id: number) {
+      readComment: Effect.fn("LensStartServer.readComment")(function* (id: number) {
         const out = yield* gh(world.cwd, [
           "api",
           `repos/${repo}/issues/comments/${id}`,
           "--jq",
-          ".id",
+          ".node_id",
         ]);
-        if (out.code === 0) return true;
-        if (/\(HTTP 404\)|Not Found/u.test(out.stderr)) return false;
+        if (out.code === 0) return { nodeId: out.stdout.trim() || null };
+        if (/\(HTTP 404\)|Not Found/u.test(out.stderr)) return null;
         return yield* new LensReadError({
           message: `GitHub could not say whether T3's override is still there: ${out.stderr.trim().slice(0, 300)}`,
         });

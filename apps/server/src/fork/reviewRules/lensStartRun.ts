@@ -34,6 +34,8 @@ export interface RawPost {
   readonly edited: boolean | null;
   /** isMinimized; null: not read. */
   readonly hidden: boolean | null;
+  /** The GraphQL node id (to hide it); absent or null: not read. */
+  readonly nodeId?: string | null;
 }
 
 export interface PullRead {

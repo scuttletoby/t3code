@@ -450,12 +450,17 @@ fix no lens read yet, T3 first posts the override `<override.prefix> <head>: <wh
 comment, reads the posts back and plans again; T3's own override covers reads but never clears a
 finding. Only that second plan arms: `gh pr merge <pr> --auto --<merge_method> --match-head-commit
 <head>`. A later push leaves auto-merge on (GitHub keeps it after a push by anyone with write
-access), so lens_arm refuses (`gate`) unless the base's rules require the config's `head_check`:
-that required check holds a later head until its lenses read it. If the second plan refuses or still
-needs an override, T3 hides the override it just posted (Outdated) and says so. A repeat finds T3's
-override and posts none again. Each post is kept in `<stateDir>/lens-arm-overrides.json` (newest
-500), so a repeat before GitHub lists the post posts nothing (`failed`, call again) and an override
-a person deleted is respected (`withdrawn`), as an edited or hidden one is. An override the gate
+access), so lens_arm refuses (`gate`) unless the base's rules require the config's `head_check` in a
+way that binds T3's login (an admin): a ruleset whose `current_user_can_bypass` is `never`, or
+classic protection that includes administrators. That required check holds a later head until its
+lenses read it. Whenever a plan refuses a head (also a later call's, after a restart), or T3 cannot
+confirm the override it just posted (the read back fails or does not list it yet), T3 hides its own
+override for that head (Outdated) and says so; a hide that fails answers `failed` with a "hide it"
+step, and the next call that refuses the head tries again. A repeat finds T3's override and posts
+none again. Each post is kept in `<stateDir>/lens-arm-overrides.json` (newest 500), so a repeat
+before GitHub lists the post, or after a person edited its first words, posts nothing (`notCounted`,
+hidden), and an override a person deleted is respected (`withdrawn`). A record file that cannot be
+read refuses (`record`) until a person moves it aside. An override the gate
 does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
 refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
 (`poster`): its override would count as a person's decision or not at all. Only a top-level thread

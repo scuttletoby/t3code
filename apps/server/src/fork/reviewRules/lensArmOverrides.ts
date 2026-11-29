@@ -1,7 +1,8 @@
 /**
  * Fork: the overrides lens_arm posted, in `<stateDir>/lens-arm-overrides.json` (newest 500). A repeat asks GitHub for
  * the recorded comment by id: still there (not listed yet) posts nothing; deleted is respected like an edited one. A
- * missing file is none posted; an unreadable one fails the read, so nothing is posted. A failed write is only logged.
+ * missing file is none posted; an unreadable one is a LensArmRecordError, so nothing is posted until a person moves it
+ * aside (it never clears by itself). A failed write is only logged.
  */
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Effect from "effect/Effect";
@@ -10,7 +11,11 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import { LensReadError } from "./lensStartRun.ts";
+/** The record file cannot be read: it never clears by itself, so lens_arm refuses and names what a person does. */
+export class LensArmRecordError extends Schema.TaggedError<LensArmRecordError>()(
+  "LensArmRecordError",
+  { message: Schema.String },
+) {}
 
 const LENS_ARM_OVERRIDES_FILE = "lens-arm-overrides.json";
 /** The most posted overrides kept; the oldest go first. */
@@ -45,7 +50,7 @@ export interface PostedOverrides {
     readonly repo: string;
     readonly pr: number;
     readonly head: string;
-  }) => Effect.Effect<PostedOverride | null, LensReadError>;
+  }) => Effect.Effect<PostedOverride | null, LensArmRecordError>;
   /** Adds or replaces (same repo, pull request and head) one; the newest last. */
   readonly add: (posted: PostedOverride) => Effect.Effect<void>;
 }
@@ -62,8 +67,10 @@ export const make = Effect.fn("LensArmOverrides.make")(function* (stateDir: stri
     const text = yield* fs.readFileString(filePath).pipe(Effect.option);
     const file = text._tag === "None" ? text : decodeFile(text.value);
     if (file._tag === "None") {
-      return yield* new LensReadError({
-        message: `${LENS_ARM_OVERRIDES_FILE} (the overrides T3 posted) cannot be read, so T3 posts none: it could post again one a person deleted`,
+      return yield* new LensArmRecordError({
+        message:
+          `${filePath} (the overrides T3 posted) cannot be read, so T3 posts no override: it could post again ` +
+          "one a person deleted. A person moves that file aside (T3 then reads it as none posted) or fixes it",
       });
     }
     return file.value.overrides;

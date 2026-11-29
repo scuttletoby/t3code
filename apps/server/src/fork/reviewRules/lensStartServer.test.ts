@@ -582,7 +582,12 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       },
     });
     /** GitHub with a code lens read of `read`, the comments T3 posted, and what each gh call asked. */
-    const github = (read: string, required = ["test", "head_check"]) => {
+    const github = (
+      read: string,
+      required = ["test", "head_check"],
+      bypass: string = "never",
+      classic: Record<string, unknown> | null = null,
+    ) => {
       const comments: Array<string> = [];
       const posts: Array<ReadonlyArray<string>> = [];
       const merges: Array<ReadonlyArray<string>> = [];
@@ -595,13 +600,24 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
             stdout: JSON.stringify([
               {
                 type: "required_status_checks",
+                ruleset_source_type: "Repository",
+                ruleset_id: 41,
                 parameters: { required_status_checks: required.map((context) => ({ context })) },
               },
             ]),
           };
         }
+        if (args[1] === "repos/owner/repo/rulesets/41") {
+          return { stdout: JSON.stringify({ id: 41, current_user_can_bypass: bypass }) };
+        }
         if (args[1] === "repos/owner/repo/branches/main") {
-          return { stdout: JSON.stringify({ name: "main", protected: true }) };
+          return {
+            stdout: JSON.stringify({
+              name: "main",
+              protected: true,
+              ...(classic === null ? {} : { protection: { required_status_checks: classic } }),
+            }),
+          };
         }
         if (args[0] === "pr" && args[1] === "merge") {
           merges.push(args);
@@ -672,6 +688,8 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           gh.asked.filter((args) => /\/(rules\/)?branches\//u.test(args[1] ?? "")).map((a) => a[1]),
           ["repos/owner/repo/rules/branches/main?per_page=100", "repos/owner/repo/branches/main"],
         );
+        // And the ruleset that requires the checks, for whether T3's login may bypass it.
+        assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/rulesets/41"));
       }),
     );
 
@@ -735,6 +753,43 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         });
         assert.strictEqual(result.code, "gate", result.next);
         assert.deepStrictEqual([gh.posts, gh.merges], [[], []]);
+      }),
+    );
+
+    it.effect(
+      "head_check required only by a rule T3's login may bypass: nothing posted or armed",
+      () =>
+        Effect.gen(function* () {
+          for (const [bypass, classic] of [
+            ["always", null],
+            ["pull_requests_only", null],
+            // The ruleset binds no head_check; classic protection requires it, but not of admins.
+            ["never", { enforcement_level: "non_admins", contexts: ["head_check"] }],
+          ] as const) {
+            const gh = github(OLD, bypass === "never" ? ["test"] : undefined, bypass, classic);
+            const built = yield* make(gh.script, orchestrator()).server;
+            const result = yield* built.arm({
+              threadId: THREAD,
+              projectId: PROJECT,
+              pr: 7,
+              why: "typo fix",
+            });
+            assert.strictEqual(result.code, "gate", `${bypass}: ${result.next}`);
+            assert.include(result.next, "may bypass");
+            assert.deepStrictEqual([gh.posts, gh.merges], [[], []]);
+          }
+        }),
+    );
+
+    it.effect("classic protection that includes administrators binds T3's login", () =>
+      Effect.gen(function* () {
+        const gh = github(HEAD, ["test"], "never", {
+          enforcement_level: "everyone",
+          contexts: ["head_check"],
+        });
+        const built = yield* make(gh.script, orchestrator()).server;
+        const result = yield* built.arm({ threadId: THREAD, projectId: PROJECT, pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
       }),
     );
 
