@@ -77,6 +77,20 @@ automatic handoff, a provider's own sub-agents).
   a model or a `t3_thread_transfer` fork sent to a linked machine is checked only there, and not at
   all while that machine's policy is `off`.
 
+## An orchestrator's own effort
+
+An orchestrator thread runs with a model and an effort written in its own thread settings, never
+the provider's default (the owner's decision on
+[#876](https://github.com/scuttletoby/t3code/issues/876)). A thread always names its model, so
+only the effort can be left out. `t3_thread_roles` reports it: each orchestrator row that holds
+its role has `modelProblem`, a text when the thread's model has an effort control in this
+machine's catalog and the thread names no effort (an option the policy does not read as an effort,
+or a model's ultracode default, does not count), else `null`. A model with no effort control, or a
+provider instance this machine does not list, is not reported. This holds with the policy `off`
+too: it is a rule for orchestrators, not a pick the rows allow. Nothing is refused; a person picks
+an effort in the thread's model picker. The composer's banner for a turn that names no effort
+(while the policy is on) is the same reading for every thread.
+
 ## A check an agent cannot turn off
 
 The server reads the policy from its `settings.json`, which an agent with a shell on the machine
