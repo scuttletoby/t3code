@@ -21,6 +21,7 @@ import { readIssueTemplates } from "./gitHubIssueTemplates.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
 import { IssuesGraphQLGroup } from "./issues.graphql.ts";
+import * as ForkIssueCommentAuthors from "./forkIssueCommentAuthors.ts"; // Fork: owner questions
 import { AddReaction, RemoveReaction } from "./pullRequestMutations.graphql.ts";
 import { gitHubReactionContent } from "./gitHubPullRequestJson.ts";
 import {
@@ -142,6 +143,7 @@ const group = GraphQLGroup.merge(
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
   const client = yield* GraphQLClient.make(group).pipe(Effect.provide(GitHubGraphQlClient.layer));
+  const forkCommentAuthors = yield* ForkIssueCommentAuthors.make; // Fork: owner questions
 
   const fail =
     (operation: string) =>
@@ -382,6 +384,7 @@ export const make = Effect.gen(function* () {
       if (detail === null) return yield* notFound("getIssue");
       return {
         ...detail,
+        comments: yield* forkCommentAuthors(input, detail.comments), // Fork: owner questions
         labels: [...detail.labels, ...moreLabels],
         assignees: [...detail.assignees, ...moreAssignees],
       };
