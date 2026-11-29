@@ -10,7 +10,9 @@ import * as Schema from "effect/Schema";
 import {
   type EffectiveReviewRules,
   type ReviewRunner,
+  REVIEW_SECOND_LENS,
   reviewLensRunner,
+  reviewSecondRunner,
   reviewWeightRunner,
 } from "@t3tools/contracts";
 
@@ -371,6 +373,8 @@ type PullNeed =
       readonly read: LensStartRead;
       /** The change's weight (the plan's): its lenses' runner when `weightRunners` names it. */
       readonly weight: ReviewPlan["weight"];
+      /** The second reviewer's runner for this weight (`secondReviewers`), or null: none starts. */
+      readonly second: ReviewRunner | null;
       readonly need: ReadonlyArray<KnownLens & { readonly key: string }>;
       readonly done: ReadonlyArray<string>;
       /** Each lens key's earlier reads, oldest first, each sha once. */
@@ -478,6 +482,18 @@ function readPull(
     known.set(key, { name, prompt: FALLBACK_PROMPT, builtIn: true, approach: key === approachKey });
     inputOnly.push(name);
   }
+  // The second reviewer's lens, when the config does not name it: with the built-in prompt, so an entry of it that
+  // names an older head is read again (the gate needs every lens comment to name one head), also once its weight has
+  // no second reviewer any more.
+  const secondKey = lensKey(REVIEW_SECOND_LENS);
+  if (!known.has(secondKey)) {
+    known.set(secondKey, {
+      name: REVIEW_SECOND_LENS,
+      prompt: FALLBACK_PROMPT,
+      builtIn: true,
+      approach: false,
+    });
+  }
   if (review === null) {
     notes.push(
       `#${pull.number}: the config at ${pull.base} has no \`review\` block, so the gate requires only its ` +
@@ -523,6 +539,18 @@ function readPull(
     }
     add(approachLens);
   }
+  // This machine's second reviewer for the change's weight: T3 requires it, the gate does not (it is no path lens).
+  const second = reviewSecondRunner(rules, plan.weight);
+  const secondAdded = second !== null && !required.has(secondKey);
+  if (secondAdded) {
+    add(REVIEW_SECOND_LENS);
+    notes.push(
+      `#${pull.number}: lens ${REVIEW_SECOND_LENS} is this machine's second reviewer for a ${plan.weight} ` +
+        `change (review rules: secondReviewers.${plan.weight}, ${second.driver} ${second.model}); the gate does ` +
+        "not require it, but lens_arm arms no head it has not read with no blocker and no major; once it posts, " +
+        "the gate needs it to read each new head too (and in enforce its findings hold the head)",
+    );
+  }
   const sameChange = pull.sameChange ?? (() => false);
   // In enforce, with findings judged, the gate fails these until that lens posts again.
   const again =
@@ -537,6 +565,7 @@ function readPull(
       return {
         read: { number: pull.number, head, round: rounds.round },
         weight: plan.weight,
+        second: null,
         need: [],
         done: [...named.values()],
         earlier: new Map(),
@@ -604,7 +633,9 @@ function readPull(
     }
   }
   if (review?.mode === "shadow") {
-    const extra = need.filter((lens) => !named.has(lens.key)).map((lens) => lens.name);
+    const extra = need
+      .filter((lens) => !named.has(lens.key) && !(secondAdded && lens.key === secondKey))
+      .map((lens) => lens.name);
     if (extra.length > 0) {
       notes.push(
         `#${pull.number}: in shadow the gate requires only its required-lenses input; lens_start also starts ` +
@@ -635,6 +666,7 @@ function readPull(
   return {
     read: { number: pull.number, head, round: rounds.round },
     weight: plan.weight,
+    second,
     need,
     done,
     earlier,
@@ -867,7 +899,10 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
         continue;
       }
       const text = prompts(lens)[lens.prompt]!;
-      const runner = lensRunner(rules, lens.key, lens.approach, got.weight);
+      const runner =
+        got.second !== null && lens.key === lensKey(REVIEW_SECOND_LENS)
+          ? got.second
+          : lensRunner(rules, lens.key, lens.approach, got.weight);
       const id = JSON.stringify([lens.key, lens.name, text, runner]);
       const group = groups.get(id) ?? { key: lens.key, lens, text, runner, reads: [] };
       group.reads.push({

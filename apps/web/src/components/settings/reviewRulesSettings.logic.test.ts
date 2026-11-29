@@ -108,6 +108,33 @@ describe("the effective values", () => {
     );
   });
 
+  it("shows each weight's second reviewer after the weight runners, and asks before a save drops them", () => {
+    const codex = { driver: "codex", model: "gpt-5.5", effort: "high" };
+    const stored = fromFile({ preset: "recommended", secondReviewers: { critical: codex } });
+    const rows = effectiveReviewRulesRows(stored);
+    expect(rows.map((row) => row.key).slice(0, 3)).toEqual([
+      "runner",
+      "lensRunners.approach",
+      "secondReviewers.critical",
+    ]);
+    expect(rows.find((row) => row.key === "secondReviewers.critical")).toMatchObject({
+      label: "Second reviewer of a critical change",
+      value: "codex · gpt-5.5 · high effort",
+      fromPreset: false,
+    });
+    // The preset gives none: no row without the field.
+    expect(
+      effectiveReviewRulesRows(fromFile({ preset: "recommended" })).some((row) =>
+        row.key.startsWith("secondReviewers."),
+      ),
+    ).toBe(false);
+    expect(handSetFields(stored)).toEqual(["secondReviewers"]);
+    expect(planReviewRulesWrite([stored], "recommended")).toEqual({
+      kind: "confirm",
+      reasons: ["Saving removes the fields set by hand: second reviewers."],
+    });
+  });
+
   it("shows each weight's runner after the lens runners, and asks before a save drops them", () => {
     const high = { driver: "claudeAgent", model: "claude-opus-5-5", effort: "high" };
     const stored = fromFile({
