@@ -305,6 +305,8 @@ export const ForkClientSettingsFields = {
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Work panel: CI and capacity in a thread's side panel, next to its sub-agents; off. */
   workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
+  assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 };
 
 /** A client settings save's fork fields: left out keeps the stored value. */
@@ -312,6 +314,7 @@ export const ForkClientSettingsPatchFields = {
   calmSidebarEnabled: Schema.optionalKey(Schema.Boolean),
   ownerQuestionsPage: Schema.optionalKey(Schema.Boolean),
   workPanelEnabled: Schema.optionalKey(Schema.Boolean),
+  assistantChatView: Schema.optionalKey(Schema.Boolean),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */
