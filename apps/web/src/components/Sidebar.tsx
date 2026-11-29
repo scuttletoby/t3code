@@ -12,6 +12,7 @@ import {
 import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
+import * as ForkMcp from "./fork/mcpProfile/threadMcpProfileMenu"; // Fork (MCP profile)
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
@@ -2779,6 +2780,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ),
           ) ?? null;
         const forkHandoff = await ForkHandoffMenu.readHandoffMenuState(threadRef); // Fork (HO5)
+        const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             buildThreadActionMenuItems({
@@ -2826,6 +2828,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               },
               snoozePresets,
               forkHandoff, // Fork (HO5)
+              forkMcpProfile, // Fork (MCP profile)
             }),
             position,
             source,
@@ -2838,6 +2841,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         )
           return;
         if (ForkRoles.runIfThreadRoleMenuAction(threadRef, clicked.value)) return; // Fork (calm sidebar)
+        if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"
