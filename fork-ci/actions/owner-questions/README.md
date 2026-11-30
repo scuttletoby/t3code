@@ -48,6 +48,11 @@ Known limits (the first two fail toward "waiting": the label stays, the question
   token's own login: `GET /user`; a 403 there means a token with no user, read as none, but a rate-limited 403 or a
   429 fails the step).
 - Writes the waiting questions to the job summary (a table) and the log, and sets the outputs.
+- **The template check** (input `template`, default `report`): names the parts of the
+  [owner-question template](../../../docs/fork/owner-questions.md) each waiting question's body lacks, in the summary's
+  Template column, a `template: owner/repo#N lacks ...` log line and the `incomplete` output. It only reports: it never
+  fails the step or writes to an issue, and answered questions are not checked. Only the part names leave the body.
+  `off` checks nothing. Its cases are in [`template-cases.json`](template-cases.json).
 - **`label` mode:** puts the label on a waiting question that lacks it (a question asked by title), and takes it off an
   answered one that still has it. Nothing else is written, and a second run changes nothing. GitHub creates the label
   on its first use if the repository has none. A label someone took off between the read and the write (a 404) is
@@ -75,20 +80,22 @@ project). Without it, the action reads the running repository with the defaults.
 
 ## Inputs and outputs
 
-| Input    | Default                    | Meaning                                                              |
-| -------- | -------------------------- | -------------------------------------------------------------------- |
-| `config` | `.t3code/issues.json`      | the config's path in the checkout                                    |
-| `mode`   | `list`                     | `list` reads only; `label` also changes labels                       |
-| `repo`   | `${{ github.repository }}` | the repository read when the config names none                       |
-| `token`  | `${{ github.token }}`      | reads issues; in `label` mode it needs `issues: write` on every repo |
+| Input      | Default                    | Meaning                                                              |
+| ---------- | -------------------------- | -------------------------------------------------------------------- |
+| `config`   | `.t3code/issues.json`      | the config's path in the checkout                                    |
+| `mode`     | `list`                     | `list` reads only; `label` also changes labels                       |
+| `template` | `report`                   | `report` names the template parts each waiting question lacks; `off` |
+| `repo`     | `${{ github.repository }}` | the repository read when the config names none                       |
+| `token`    | `${{ github.token }}`      | reads issues; in `label` mode it needs `issues: write` on every repo |
 
-| Output      | Meaning                                                                       |
-| ----------- | ----------------------------------------------------------------------------- |
-| `count`     | how many owner questions wait                                                 |
-| `changed`   | how many labels `label` mode put on or took off (`0` in `list` mode)          |
-| `questions` | the waiting questions, a JSON array of `{repo, number, title, url, labelled}` |
+| Output       | Meaning                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------- |
+| `count`      | how many owner questions wait                                                               |
+| `changed`    | how many labels `label` mode put on or took off (`0` in `list` mode)                        |
+| `questions`  | the waiting questions, a JSON array of `{repo, number, title, url, labelled}`               |
+| `incomplete` | the waiting questions that lack template parts, `{repo, number, missing}` (`[]` when `off`) |
 
-All three are empty when the step failed.
+All four are empty when the step failed.
 
 ## Usage: a thin adapter
 
@@ -129,5 +136,5 @@ jobs:
 A project may also run it on `issues` and `issue_comment` events, so a new question is labelled at once; the
 workflow then runs the default branch's code, and issue text is only data to the action.
 
-Tests: `owner_questions.test.py` (the shared rule cases, the config, both modes and every failure against a fake
-`gh api`).
+Tests: `owner_questions.test.py` (the shared rule cases, the template cases, the config, both modes and every failure
+against a fake `gh api`).

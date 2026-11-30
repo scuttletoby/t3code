@@ -13,6 +13,15 @@ nothing.
 
 ## After ci/v14
 
+### owner-questions: the owner-question template check (#868)
+
+Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
+job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
+parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+
+**Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
+summary.
+
 ### frame-time: a p99 frame-time gate per scene (#863)
 
 New action: [`frame-time`](actions/frame-time/README.md). It reads a benchmark step's frame times (one JSON file per

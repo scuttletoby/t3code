@@ -1,0 +1,5 @@
+- Change: owner questions follow one template (recommendation first with how sure, options each with its cost, if no answer, not checked; a decision brief for big decisions), and the fork-ci owner-questions action reports the parts each waiting question lacks.
+- Why: the owner answers from the question alone and can see what the advice did not check.
+- Setting: none
+- Default: always (the action's `template: off` turns the report off)
+- PR: [#868](https://github.com/scuttletoby/t3code/issues/868), [#1382](https://github.com/scuttletoby/t3code/pull/1382)
