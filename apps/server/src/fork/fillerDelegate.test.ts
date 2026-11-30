@@ -273,6 +273,10 @@ interface Store {
   rejected?: Set<string>;
   /** The links T3 lists, by status; undefined: the listing fails. */
   links?: ReadonlyArray<{ environmentId: string; label: string; status: string }> | undefined;
+  /** t3_environment_read's answer per environment id; a missing one is refused as unreachable. */
+  memory?: Record<string, unknown>;
+  /** The environment ids t3_environment_read was asked for, in order. */
+  memoryAsked?: Array<string>;
 }
 
 const liveChild = {
@@ -351,6 +355,14 @@ const layerStore = (store: Store) =>
 const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
   callTool: (request) =>
     Effect.sync(() => {
+      if (request.name === "t3_environment_read") {
+        const environment = String(request.arguments.environmentId);
+        (store.memoryAsked ??= []).push(environment);
+        const answer = store.memory?.[environment];
+        return answer === undefined
+          ? ({ isError: true, content: [{ type: "text", text: "unreachable" }] } as never)
+          : ({ content: [], structuredContent: answer } as never);
+      }
       store.calls.push(request.arguments);
       if (store.shell?.activeRunId == null) {
         // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
@@ -398,6 +410,7 @@ const serve = (store: Store) =>
     );
     const client = Context.get(services, HttpClient.HttpClient);
     const path0 = FillerDelegate.FILLER_DELEGATE_PATH;
+    const memoryPath = FillerDelegate.FILLER_MEMORY_PATH;
     return {
       post: (headers: Record<string, string>, body: unknown) =>
         client
@@ -418,6 +431,10 @@ const serve = (store: Store) =>
       links: (headers: Record<string, string>) =>
         client
           .execute(HttpClientRequest.get(FillerDelegate.FILLER_LINKS_PATH, { headers }))
+          .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
+      memory: (headers: Record<string, string>, query: string) =>
+        client
+          .execute(HttpClientRequest.get(`${memoryPath}${query}`, { headers }))
           .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
       get: (headers: Record<string, string>, query = `?parentThreadId=${parentId}`) =>
         client
@@ -443,6 +460,36 @@ const provided = <A, E>(
   );
 
 const operate = { authorization: "Bearer operate" };
+
+describe("a machine's memory from its t3_environment_read answer", () => {
+  const answer = (structuredContent: unknown) =>
+    ({ content: [], structuredContent }) as unknown as McpSchema.CallToolResult;
+  it("reads bytes first, else an older build's GB, and marks an answer without either as no memory", () => {
+    const bytes = { hostResources: { availableMemoryBytes: 2048 * 1024 * 1024 } };
+    expect(FillerDelegate.memoryOf("e", answer(bytes))).toEqual({
+      environmentId: "e",
+      availableMb: 2048,
+    });
+    const older = { memoryAvailableGb: 1.5, memoryTotalGb: 4, pressure: { memory: "severe" } };
+    expect(FillerDelegate.memoryOf("e", answer({ machine: older }))).toEqual({
+      environmentId: "e",
+      availableMb: 1500,
+      totalMb: 4000,
+      pressure: "severe",
+    });
+    expect(FillerDelegate.memoryOf("e", answer({ placement: { labels: [] } }))).toEqual({
+      environmentId: "e",
+      error: "no memory in its answer",
+      noMemory: true,
+    });
+    expect(
+      FillerDelegate.memoryOf("e", {
+        isError: true,
+        content: [{ type: "text", text: "capability_denied" }],
+      } as unknown as McpSchema.CallToolResult),
+    ).toEqual({ environmentId: "e", error: "capability_denied" });
+  });
+});
 
 // One source: the answer as the MCP server really writes it. delegate_task's refusals are "return"-mode failures,
 // which carry no structuredContent; reading only that made every refusal orchestration_error, so an idle parent
@@ -702,6 +749,57 @@ describe("the slot filler routes in the server's router", () => {
         expect((yield* server.links({})).status).toBe(401);
         store.links = undefined;
         expect((yield* server.links({ authorization: "Bearer reader" })).status).toBe(503);
+      }),
+    ),
+  );
+
+  it.effect("reads each linked machine's memory over its link; one that fails is an error", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          memory: {
+            "env-mac": {
+              machine: { pressure: { memory: "none" }, memoryAvailableGb: 6.2, memoryTotalGb: 8 },
+              hostResources: {
+                sampledAt: 1700000000000,
+                availableMemoryBytes: 6000 * 1024 * 1024,
+                totalMemoryBytes: 8192 * 1024 * 1024,
+              },
+              placement: { labels: ["os:macos", "github-scope:workflow"] },
+            },
+          },
+        };
+        const server = yield* serve(store);
+        const query = `?parentThreadId=${parentId}&environmentId=env-mac&environmentId=env-gone`;
+        const reader = { authorization: "Bearer reader" };
+        const read = yield* server.memory(reader, query);
+        expect(read.status).toBe(200);
+        expect(JSON.parse(read.text)).toEqual({
+          machines: [
+            {
+              environmentId: "env-mac",
+              availableMb: 6000,
+              totalMb: 8192,
+              pressure: "none",
+              labels: ["os:macos", "github-scope:workflow"],
+              sampledAt: 1700000000000,
+            },
+            { environmentId: "env-gone", error: "unreachable" },
+          ],
+        });
+        // a read starts nothing and needs no run of the parent
+        expect(store.calls).toEqual([]);
+        expect(store.memoryAsked).toEqual(["env-mac", "env-gone"]);
+        expect((yield* server.memory({}, query)).status).toBe(401);
+        const none = yield* server.memory(reader, `?parentThreadId=${parentId}`);
+        expect(none.status).toBe(400);
+        store.shell = null;
+        const gone = yield* server.memory(reader, query);
+        expect(gone.status).toBe(404);
+        expect(JSON.parse(gone.text)).toMatchObject({ code: "parent_missing" });
       }),
     ),
   );
