@@ -28,6 +28,8 @@ PROJECT = ETC + '/fleet-config.json'   # the project's fleet config (--fleet-con
 SETTINGS = ('launch.conf', 'desk.conf', 'desk-known_hosts', 'resolv.conf', 'desk-key', 'desk-key.pub',
             'fleet-config.json')
 SYSCTL = '/etc/sysctl.d/60-fork-fleet.conf'
+MEMINFO = '/proc/meminfo'   # read like the launcher's job_limits: MemTotal kB / 1024
+LAUNCHER_RESERVE_MB = 2048  # the launcher's RESERVE_MB when launch.conf sets none (no reserveMb)
 HEADER = '# desk kit: written by desk-install. Do not edit: change the machine file and install again.\n'
 FILES = {'fork-fleet-launch.sh': '.github/scripts/fork-fleet-launch.sh',
          'fork-fleet-job-paths.txt': '.github/scripts/fork-fleet-job-paths.txt',
@@ -228,10 +230,45 @@ def machine_section():
                                    'jobCpuQuota': (int, None, within(1, 99999))}, 'desk')
     except mf.MachineFileError as e:
         raise Refused(f'machine file: {e}') from None
+    job_memory_fits(m)
+    return m
+
+
+def mem_total_mb():
+    """MemTotal in MB, read the way the launcher's job_limits reads it, or None."""
+    with contextlib.suppress(OSError, ValueError):
+        with open(p(MEMINFO), encoding='ascii') as f:
+            for line in f:
+                k, _, v = line.partition(':')
+                if k == 'MemTotal':
+                    return int(v.split()[0]) // 1024
+    return None
+
+
+def job_memory_fits(m):
+    """The job memory keys against this machine, as the launcher will use them: a max all slots can hold above the
+    reserve, a high under the max each job gets (the given max, else the launcher's own (MemTotal - reserve) / slots).
+    Refused by key name, before anything is written."""
     high, top = m['jobMemoryHighMb'], m['jobMemoryMaxMb']
     if high is not None and top is not None and high > top:
         raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above desk.jobMemoryMaxMb ({top})')
-    return m
+    if high is None and top is None:
+        return
+    total = mem_total_mb()
+    if total is None:
+        raise Refused(f'machine file: desk.jobMemoryMaxMb/jobMemoryHighMb need MemTotal, and {MEMINFO} has none')
+    reserve = LAUNCHER_RESERVE_MB if m['reserveMb'] is None else m['reserveMb']
+    slots = m['slots']
+    if top is not None and top > total - reserve:
+        raise Refused(f'machine file: desk.jobMemoryMaxMb ({top}) is above MemTotal ({total}) minus the reserve '
+                      f'({reserve})')
+    if top is not None and slots * top + reserve > total:
+        raise Refused(f'machine file: desk.jobMemoryMaxMb ({top}) x desk.slots ({slots}) + the reserve ({reserve}) '
+                      f'is above MemTotal ({total})')
+    effective = top if top is not None else (total - reserve) // slots
+    if high is not None and high > effective:
+        raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above the job MemoryMax ({effective}'
+                      + (' MB, the launcher\'s (MemTotal - reserve) / slots)' if top is None else ' MB)'))
 
 
 def read_state():

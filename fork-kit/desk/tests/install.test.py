@@ -1109,22 +1109,30 @@ class Desk(unittest.TestCase):
     def test_job_limits_reach_the_settings(self):
         # A desk host sets each job's memory cap and CPU share itself (launcher JOB_MEMORY_MAX_MB, JOB_MEMORY_HIGH_MB,
         # JOB_CPU_QUOTA): without them MemoryMax is (MemTotal - reserve) / slots and a job sees every CPU.
-        self.machine({'version': 1, 'desk': {**MACHINE['desk'], 'jobMemoryMaxMb': 7168, 'jobMemoryHighMb': 6656,
+        self.write(self.path('/proc/meminfo'), 'MemTotal:       16088648 kB\nMemAvailable:   14488520 kB\n')   # 15711 MB
+        self.machine({'version': 1, 'desk': {**MACHINE['desk'], 'jobMemoryMaxMb': 6144, 'jobMemoryHighMb': 5632,
                                              'jobCpuQuota': 400}})
         self.assertEqual(self.install()[0], 0)
-        self.assertIn('ALLOW_PATHS=/var/lib/fork-fleet/seeds\nJOB_MEMORY_MAX_MB=7168\nJOB_MEMORY_HIGH_MB=6656\n'
+        self.assertIn('ALLOW_PATHS=/var/lib/fork-fleet/seeds\nJOB_MEMORY_MAX_MB=6144\nJOB_MEMORY_HIGH_MB=5632\n'
                       'JOB_CPU_QUOTA=400\n', self.read('/etc/fork-fleet/launch.conf'))
         self.machine(MACHINE)   # taken out of the machine file: out of the settings on the next install
         self.assertEqual(self.install()[0], 0)
         self.assertNotIn('JOB_', self.read('/etc/fork-fleet/launch.conf'))
         for bad, word in (({'jobMemoryMaxMb': 512}, 'jobMemoryMaxMb'), ({'jobMemoryHighMb': 0}, 'jobMemoryHighMb'),
                           ({'jobCpuQuota': 100000}, 'jobCpuQuota'), ({'jobCpuQuota': '400'}, 'jobCpuQuota'),
-                          ({'jobMemoryMaxMb': 4096, 'jobMemoryHighMb': 6144}, 'jobMemoryHighMb')):
-            self.machine({'version': 1, 'desk': {**MACHINE['desk'], **bad}})
-            code, _, err = self.install()
-            self.assertEqual(code, 1, bad)
-            self.assertIn(word, err)
-        self.assertNotIn('JOB_', self.read('/etc/fork-fleet/launch.conf'))   # a refused file changes nothing
+                          ({'jobMemoryMaxMb': 4096, 'jobMemoryHighMb': 6144}, 'jobMemoryHighMb'),
+                          # against this machine (15711 MB, 2 slots, the launcher's reserve 2048 when none is given)
+                          ({'jobMemoryMaxMb': 900000}, 'jobMemoryMaxMb (900000) is above MemTotal (15711) minus the reserve (2048)'),
+                          ({'slots': 1, 'reserveMb': 4096, 'jobMemoryMaxMb': 12000}, 'jobMemoryMaxMb (12000) is above MemTotal'),
+                          ({'slots': 4, 'reserveMb': 2048, 'jobMemoryMaxMb': 4096}, 'x desk.slots (4) + the reserve (2048)'),
+                          ({'jobMemoryHighMb': 900000}, 'jobMemoryHighMb (900000) is above the job MemoryMax (6831'),
+                          ({'jobMemoryHighMb': 6900}, 'jobMemoryHighMb (6900) is above the job MemoryMax (6831')):
+            with self.subTest(bad=bad):   # every row on its own: a red row does not hide the next
+                self.machine({'version': 1, 'desk': {**MACHINE['desk'], **bad}})
+                code, _, err = self.install()
+                self.assertEqual(code, 1, bad)
+                self.assertIn(word, err)
+                self.assertNotIn('JOB_', self.read('/etc/fork-fleet/launch.conf'))   # a refused file changes nothing
 
     def test_a_free_script_reaches_the_settings_and_the_check(self):
         script = os.path.join(self.tmp, 'free')

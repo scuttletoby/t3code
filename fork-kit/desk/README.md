@@ -48,6 +48,9 @@ default `10.204`: pick another when this machine's network already uses it), `fr
 `jobCpuQuota` (each job's MemoryMax, MemoryHigh and CPUQuota in percent, 100 = one CPU: the launcher's
 `JOB_MEMORY_MAX_MB`, `JOB_MEMORY_HIGH_MB` and `JOB_CPU_QUOTA`; default none, the launcher's own: MemoryMax is then
 (MemTotal - `reserveMb`) / `slots` and a job sees every CPU, so set them from a measured job's peak, not the slot count).
+Install checks them against this machine's MemTotal, read as the launcher reads it, and refuses by key name, writing
+nothing: a max above MemTotal - `reserveMb`, `slots` x max + `reserveMb` above MemTotal, or a high above the max each
+job gets (the given max, else the launcher's (MemTotal - `reserveMb`) / `slots`; `reserveMb` unset is the launcher's 2048).
 
 ## Install, check, uninstall
 
