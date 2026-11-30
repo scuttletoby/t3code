@@ -70,6 +70,11 @@
       "name": "fork:merge-blocked",
       "color": "B60205",
       "description": "Merge conveyor: did not merge, needs a look (PRs)"
+    },
+    {
+      "name": "fork:merge-first",
+      "color": "5319E7",
+      "description": "Merge conveyor: with merge-ready, goes alone before the others (PRs)"
     }
   ],
   "groups": {
