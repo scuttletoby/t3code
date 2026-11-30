@@ -144,3 +144,19 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   // Inside the window a busy thread is not waited for: its next turn end starts over.
   return facts.blockers.length > 0 ? skip("busy") : handoff("idle");
 }
+
+/**
+ * What the turn end would decide if the turn under way ended now, completed: the clean pause
+ * (cleanPause.ts) holds a call only when this hands off, so a held turn is never left without
+ * its handoff. The same rule as the turn end, not a copy: the run's own activity is no blocker
+ * then, every other one (a goal, background work, a pending request) still is.
+ */
+export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffDecision {
+  const run = facts.lastRun;
+  return handoffDecision({
+    ...facts,
+    trigger: "turn-end",
+    lastRun: run === undefined ? undefined : { ...run, state: "completed" },
+    blockers: facts.blockers.filter((blocker) => blocker.kind !== "run-active"),
+  });
+}

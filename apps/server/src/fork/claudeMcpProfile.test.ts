@@ -419,7 +419,8 @@ describe("makeClaudeMcpProfiles", () => {
         assert.deepStrictEqual(Object.keys(options), ["hooks"]);
         assert.deepStrictEqual(
           options.hooks?.PreToolUse?.map((matcher) => matcher.matcher),
-          ["^(Agent|Task|Skill)$"],
+          // The model policy's check, then the clean pause's, which reads every tool.
+          ["^(Agent|Task|Skill)$", undefined],
         );
         assert.lengthOf(options.hooks?.UserPromptExpansion ?? [], 1);
         const set = T3ToolSets.t3ToolSetFor("t");
