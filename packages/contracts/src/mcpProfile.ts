@@ -59,8 +59,9 @@ const McpProfileChoice = McpProfileName.check(
 
 /**
  * Groups of T3's own tools: one per toolkit (`preview` has two); `playtest`, a waits tool that runs
- * build and deploy steps; and the narrow groups ({@link MCP_T3_NARROW_GROUPS}). {@link
- * MCP_T3_UNGROUPED_TOOLS} are in no group; apps/server/src/fork/mcpProfile.ts maps each tool.
+ * build and deploy steps; `lanes`, the waits toolkit's lane tools (fork issue 1156); and the narrow
+ * groups ({@link MCP_T3_NARROW_GROUPS}). {@link MCP_T3_UNGROUPED_TOOLS} are in no group;
+ * apps/server/src/fork/mcpProfile.ts maps each tool.
  */
 export const MCP_T3_TOOL_GROUPS = [
   "orchestration",
@@ -79,6 +80,7 @@ export const MCP_T3_TOOL_GROUPS = [
   "playtest",
   "workflows",
   "feedback",
+  "lanes",
   "read",
   "start",
   "message",
