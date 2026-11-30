@@ -2142,21 +2142,22 @@ class AgentCosts(Case):
         d = self.facts('--kind', self.LIGHT, '--fresh')[1]
         self.assertEqual(d['memory']['costMb'], learned_mb([128] * 20, self.LIGHT))
 
-    def test_a_peak_between_two_readings_is_learned_from_memory_peak(self):
-        # The code lens's repro A: read at 300 MB, grew to 1.5 GB and fell back between readings.
+    def test_memory_peak_is_never_learned_only_anon_shmem_and_swap(self):
+        # memory.peak counts page cache: an agent that used 300 MB but read 1.5 GB of files is a 320 MB run, and a
+        # scope whose memory.stat cannot be read (only its peak can) teaches nothing.
         for i in range(RUNS_TO_LOWER):
             self.finish(i, 200)
-        unit = self.unit(50)
-        self.m.agent(None, 300, unit=unit, peak_mb=300)
+        unit, blind = self.unit(50), self.unit(51)
+        self.m.agent(None, 300, unit=unit, peak_mb=1500)
+        self.m.agent(None, 300, unit=blind, peak_mb=1500)
+        os.unlink(self.m.root + f'{AGENTS}/{blind}/memory.stat')
         self.facts('--kind', WRITER, '--fresh')
-        self.m.agent(None, 300, unit=unit, peak_mb=1500)        # a compiler ran in it and ended
-        self.facts('--kind', WRITER, '--fresh')
-        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': {'kind': WRITER, 'mb': 1504}})
-        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
-        self.m.agent('now', 100)
+        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': {'kind': WRITER, 'mb': 320}})
+        for u in (unit, blind):
+            shutil.rmtree(self.m.root + f'{AGENTS}/{u}')
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['costMb'], learned_mb([224] * 9 + [1504], WRITER))
-        self.assertGreater(d['memory']['costMb'], self.cost(WRITER))
+        self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [320]})
+        self.assertEqual(d['memory']['costMb'], learned_mb([224] * RUNS_TO_LOWER + [320], WRITER))
 
     def test_a_scope_keeps_its_highest_demand_and_one_big_run_raises_the_cost(self):
         for i in range(RUNS_TO_LOWER):
