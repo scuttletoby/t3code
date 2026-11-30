@@ -952,6 +952,15 @@ function readCounts(file) {
     });
 }
 
+// The names of the tests a Python file's unittest runs failed, from fork-ci-unittest.py's lines (null for a class or
+// module fixture's failure), in order; null when a run line has no names (a shim from before them, or no run).
+function failedTestNames(lines) {
+  const runs = lines.filter((u) => u && Number.isInteger(u.tests));
+  if (runs.length === 0 || !runs.every((u) => Array.isArray(u.failed_names))) return null;
+  const names = runs.flatMap((u) => u.failed_names);
+  return names.every((n) => n === null || typeof n === "string") ? names : null;
+}
+
 // The last lines of a test's output a failure repeats outside its group (GitHub shows a group folded), each cut to
 // TAIL_WIDTH, between stop-commands markers so a test's own `::error` line there is not a second annotation.
 const TAIL_LINES = 20;
@@ -1156,11 +1165,205 @@ async function runOwn(args, { runTest: run = runTest } = {}) {
   if (failed) process.exitCode = 1;
 }
 
+// Quarantine, LOG ONLY: for a failed test a live entry of QUARANTINE_DIR names (one file per entry, format in its
+// README.md), the runner says and records whether quarantine would excuse it. It never turns a failure into a pass:
+// blocking less needs the record check in fork-tests.yml to read the verdict.
+const QUARANTINE_DIR = ".github/fork-quarantine";
+const QUARANTINE_HOURS = 48;
+const QUARANTINE_MIN_AGE_DAYS = 7;
+const QUARANTINE_KEYS = ["issue", "name", "since", "test", "until"];
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z$/;
+// How far a `since` may lie ahead of the runner's clock (clock drift), so no entry can push its own end out.
+const QUARANTINE_SKEW_MS = 10 * 60 * 1000;
+
+// The ledger at `nowMs`: its live entries, the expired ones (a warning: remove them), and its problems (each fails
+// the part: an entry that cannot be read is a mistake in the pull request that adds it). No folder: no entries.
+function readQuarantine(nowMs, { root = ROOT, listed = [] } = {}) {
+  const out = { live: [], expired: [], problems: [] };
+  let names;
+  try {
+    names = fs.readdirSync(path.join(root, QUARANTINE_DIR)).toSorted();
+  } catch (error) {
+    if (error.code === "ENOENT") return out;
+    throw error;
+  }
+  const unittest = new Map(listed.map((entry) => [entry.file, entry.format === "unittest"]));
+  for (const base of names) {
+    const file = `${QUARANTINE_DIR}/${base}`;
+    if (base === "README.md") continue;
+    const bad = (why) => out.problems.push({ file, why });
+    if (!base.endsWith(".json")) {
+      bad("not a .json entry (only entries and README.md belong in this folder)");
+      continue;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
+    } catch (error) {
+      bad(`cannot be read as JSON (${error.message})`);
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      bad("is not a JSON object");
+      continue;
+    }
+    const keys = Object.keys(entry).toSorted();
+    if (keys.join() !== QUARANTINE_KEYS.join()) {
+      bad(
+        `must have exactly the keys ${QUARANTINE_KEYS.join(", ")} (it has ${keys.join(", ") || "none"})`,
+      );
+      continue;
+    }
+    const { test, name, issue, since, until } = entry;
+    if (typeof test !== "string" || !unittest.get(test)) {
+      bad(`"test" ${JSON.stringify(test)} is no Python test listed in ${LIST} as "unittest"`);
+      continue;
+    }
+    if (typeof name !== "string" || !TEST_NAME.test(name)) {
+      bad(
+        `"name" ${JSON.stringify(name)} is no test name (Class.test_name, as the failed run names it)`,
+      );
+      continue;
+    }
+    if (!Number.isSafeInteger(issue) || issue <= 0) {
+      bad(
+        `"issue" must be the number of the issue that tracks the fix (it is ${JSON.stringify(issue)})`,
+      );
+      continue;
+    }
+    const times = [since, until].map((t) =>
+      typeof t === "string" && ISO_TIME.test(t) ? Date.parse(t) : NaN,
+    );
+    if (!times.every(Number.isFinite)) {
+      bad(`"since" and "until" must be UTC times like 2026-11-30T12:00:00Z`);
+      continue;
+    }
+    const [from, to] = times;
+    if (to <= from || to - from > QUARANTINE_HOURS * 3600 * 1000) {
+      bad(`"until" must come after "since", by at most ${QUARANTINE_HOURS} h`);
+      continue;
+    }
+    if (from > nowMs + QUARANTINE_SKEW_MS) {
+      bad(`"since" ${since} lies in the future`);
+      continue;
+    }
+    (to > nowMs ? out.live : out.expired).push({ file, test, name, issue, since, until });
+  }
+  return out;
+}
+
+// Whether `name` (Class.test_x) is defined in `file` as it was QUARANTINE_MIN_AGE_DAYS ago on the first-parent line
+// (on a pull request's merge commit: its base), so a new test, or a new test in an old file, is never quarantined.
+// Any doubt (no such commit, no file, a git error) is false.
+function quarantineOldEnough(file, name, nowMs, gitRun = git) {
+  try {
+    if (gitRun(["rev-parse", "--is-shallow-repository"]) === "true")
+      gitRun([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--filter=blob:none",
+        "--unshallow",
+        "origin",
+        gitRun(["rev-parse", "HEAD"]),
+      ]);
+    const before = Math.floor(nowMs / 1000) - QUARANTINE_MIN_AGE_DAYS * 24 * 3600;
+    const old = gitRun(["rev-list", "-1", "--first-parent", `--before=${before}`, "HEAD"]);
+    if (!/^[0-9a-f]{40,64}$/.test(old)) return false;
+    const text = gitRun(["show", `${old}:${file}`]);
+    return definesMethod(text, name);
+  } catch {
+    return false;
+  }
+}
+
+// Whether Python source `text` defines `name`'s method (Class.test_x, maybe with a module prefix) in the body of
+// that class: from its `class` line to the next non-blank line indented no deeper. Anything else is false.
+function definesMethod(text, name) {
+  const parts = name.split(".");
+  if (parts.length < 2) return false;
+  const [cls, method] = parts.slice(-2);
+  if (![cls, method].every((part) => /^\w+$/.test(part))) return false;
+  const lines = text.split("\n");
+  const indent = (line) => line.length - line.trimStart().length;
+  for (let i = 0; i < lines.length; i++) {
+    if (!new RegExp(`^\\s*class\\s+${cls}\\s*[(:]`).test(lines[i])) continue;
+    const top = indent(lines[i]);
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() === "") continue;
+      if (indent(lines[j]) <= top) break;
+      if (new RegExp(`^\\s*(?:async\\s+)?def\\s+${method}\\s*\\(`).test(lines[j])) return true;
+    }
+  }
+  return false;
+}
+
+// The quarantine verdict on one finished test (null: it passed, or no live entry names its file):
+// {excused, why, entries}. Excused only when every failed test of the file has a live entry, the file failed
+// through its tests alone (each failure named, none in a class or module fixture, no time-out), the pull request
+// changes neither the test nor any of those entries (null `changes`: unknown, so still blocks), and each test is old.
+function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () => false } = {}) {
+  if (run.status === 0) return null;
+  const mine = live.filter((entry) => entry.test === run.file);
+  if (mine.length === 0) return null;
+  const no = (why) => ({ excused: false, why, entries: mine.map((entry) => entry.file) });
+  if (run.timed_out) return no(`it timed out after ${run.timed_out} s: no failed test to match`);
+  const names = counts?.failedNames ?? null;
+  if (!Array.isArray(names) || !Number.isInteger(counts?.failed) || counts.failed === 0)
+    return no(`it failed outside its tests (exit ${run.status}): no failed test to match`);
+  if (names.length !== counts.failed || names.some((n) => typeof n !== "string"))
+    return no("a class or module fixture failed, not a single test");
+  const used = [];
+  const open = [...new Set(names)].filter((n) => {
+    const entry = mine.find((each) => each.name === n);
+    if (entry && !used.includes(entry)) used.push(entry);
+    return !entry;
+  });
+  if (open.length) return no(`not quarantined: ${open.join(", ")}`);
+  const files = used.map((entry) => entry.file);
+  if (!Array.isArray(changes))
+    return {
+      excused: false,
+      why: "cannot tell what this change touches (not a pull_request run, or its merge commit cannot be read)",
+      entries: files,
+    };
+  if (changes.includes(run.file))
+    return { excused: false, why: "this pull request changes the test", entries: files };
+  const changed = files.filter((file) => changes.includes(file));
+  if (changed.length)
+    return {
+      excused: false,
+      why: `this pull request adds or changes ${changed.join(", ")} (an entry counts once it is on the base)`,
+      entries: files,
+    };
+  const young = used
+    .filter((entry) => !oldEnough(entry.test, entry.name))
+    .map((entry) => entry.name);
+  if (young.length)
+    return {
+      excused: false,
+      why: `not ${QUARANTINE_MIN_AGE_DAYS} days old on the base (or its age is unknown): ${young.join(", ")}`,
+      entries: files,
+    };
+  const until = used.map((entry) => entry.until).toSorted()[0];
+  const issues = [...new Set(used.map((entry) => `#${entry.issue}`))].join(", ");
+  return {
+    excused: true,
+    why: `every failed test is quarantined until ${until} (${issues})`,
+    entries: files,
+  };
+}
+
 // `runTest`, `now` and `changes` are the real ones unless a test hands in fakes (a shard's time, its slow warning, the
 // paths a pull request changes).
 async function main(
   parts = process.argv.slice(2),
-  { runTest: run = runTest, now = Date.now, changes: readChanges = prChanges } = {},
+  {
+    runTest: run = runTest,
+    now = Date.now,
+    changes: readChanges = prChanges,
+    oldEnough = quarantineOldEnough,
+  } = {},
 ) {
   if (parts[0] === "--run") return runOwn(parts.slice(1), { runTest: run });
   const to = recordsTo();
@@ -1188,6 +1391,18 @@ async function main(
   const mine = shard(result.run, entries, index, count);
   const jobs = jobCount();
   const started = now();
+  // The ledger at the part's start (one clock read: `now` also times the part).
+  const ledgerAt = started;
+  const ledger = readQuarantine(ledgerAt, { listed });
+  for (const { file, why } of ledger.problems) {
+    failed += 1;
+    console.log(`::error file=${file}::quarantine entry ${file} ${why}`);
+  }
+  for (const entry of ledger.expired.filter((each) => inPart(each.test, parts)))
+    console.log(
+      `::warning file=${entry.file}::quarantine entry ${entry.file} (${entry.test} ${entry.name}) ended at ` +
+        `${entry.until}: remove it`,
+    );
   const limits = new Map(mine.map((file) => [file, fileLimit(weight.get(file))]));
   const runs = await runAll(order(mine, entries), jobs, (file) =>
     run(file, null, { limit: limits.get(file) }),
@@ -1196,13 +1411,36 @@ async function main(
   const judged = judge(runs, weight);
   const { speed } = judged;
   const stale = judged.stale.map(({ note }) => note);
-  const changes = judged.stale.length ? readChanges() : null;
+  let changesRead = null;
+  const changesOnce = () => (changesRead ??= { value: readChanges() }).value;
+  const changes = judged.stale.length ? changesOnce() : null;
+  const formats = new Map(listed.map((entry) => [entry.file, entry.format]));
+  const quarantined = runs.filter(
+    (r) => r.status !== 0 && ledger.live.some((entry) => entry.test === r.file),
+  );
+  for (const r of quarantined) {
+    const counts = countTests(r.file, r.stdout ?? "", r.stderr ?? "", r.unittest ?? [], {
+      format: formats.get(r.file),
+    });
+    r.quarantine = quarantineVerdict(
+      r,
+      counts && { failed: counts.failed, failedNames: failedTestNames(r.unittest ?? []) },
+      ledger.live,
+      { changes: changesOnce(), oldEnough: (file, name) => oldEnough(file, name, ledgerAt) },
+    );
+    if (r.quarantine)
+      console.log(
+        `::notice file=${r.file}::quarantine (log only): ${r.file} ` +
+          `${r.quarantine.excused ? "would not block" : "still blocks"}: ${r.quarantine.why} ` +
+          `(${r.quarantine.entries.join(", ")}); it fails this run either way`,
+      );
+  }
   const warned = judged.stale.filter(({ file }) => weightOnlyWarns(file, changes));
   failed += judged.failed.length + stale.length - warned.length;
   if (to) {
     const format = new Map(entries.map((entry) => [entry.file, entry.format]));
-    const records = runs.map((r) =>
-      record(
+    const records = runs.map((r) => ({
+      ...record(
         runKey(r.file),
         r.file,
         null,
@@ -1210,7 +1448,9 @@ async function main(
         declared.get(r.file)?.skips ?? [],
         format.get(r.file),
       ),
-    );
+      // Log only: the record check in fork-tests.yml does not read it yet (the run still fails).
+      ...(r.quarantine ? { quarantine: r.quarantine } : {}),
+    }));
     // A failed test has its error already; the others' problems fail the part here, before fork-ci-result.
     for (const r of records.filter((each) => each.status === 0))
       for (const problem of recordProblems(r)) {
@@ -1236,7 +1476,7 @@ async function main(
   if (slow) console.log(`::warning::${slow}`);
   for (const run of runs) {
     rows.push(
-      `| \`${run.file}\` | ${run.status === 0 ? "passed" : "**failed**"} | ${run.seconds} s | ${weight.get(run.file) ? `~${weight.get(run.file)}s` : ""} |`,
+      `| \`${run.file}\` | ${run.status === 0 ? "passed" : run.quarantine?.excused ? "**failed** (quarantine would excuse it: log only)" : "**failed**"} | ${run.seconds} s | ${weight.get(run.file) ? `~${weight.get(run.file)}s` : ""} |`,
     );
   }
   for (const file of result.unlisted)
@@ -1330,6 +1570,12 @@ module.exports = {
   expectedKeys,
   countTests,
   readCounts,
+  failedTestNames,
+  readQuarantine,
+  quarantineVerdict,
+  quarantineOldEnough,
+  QUARANTINE_DIR,
+  QUARANTINE_HOURS,
   recordProblems,
   record,
   recordsTo,
