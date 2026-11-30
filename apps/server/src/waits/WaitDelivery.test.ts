@@ -668,10 +668,16 @@ it.effect("#711: the server's wait worker sends wake-ups through the server's on
     const worker = yield* fs.readFileString(
       yield* path.fromFileUrl(new URL("./WaitWorker.ts", import.meta.url)),
     );
+    // One slot-gated delivery, shared by the wait service and the lens round step.
     assert.include(
       worker,
-      "delivery: yield* WaitDelivery.make(Option.some(yield* SlotGate.SlotGate)),",
+      "const delivery = yield* WaitDelivery.make(Option.some(yield* SlotGate.SlotGate));",
     );
+    assert.include(
+      worker,
+      "filePath: path.join(config.stateDir, WAIT_STORE_FILE),\n      delivery,\n",
+    );
+    assert.include(worker, "makeLensStartServer({ deliver: delivery.deliver })");
     assert.include(worker, "slots: yield* SlotGate.SlotGate,");
     assert.strictEqual(worker.split("WaitDelivery.make(").length, 2);
   }).pipe(Effect.provide(NodeServices.layer)),
