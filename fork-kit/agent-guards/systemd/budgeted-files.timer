@@ -1,0 +1,10 @@
+# Every 2 minutes, and a minute after boot (README.md, Budgeted files).
+[Unit]
+Description=budgeted-files: generated parts every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
