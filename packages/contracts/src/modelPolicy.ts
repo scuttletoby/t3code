@@ -162,6 +162,12 @@ const MODEL_POLICY_DRIVER_EFFORT_IDS: Readonly<Record<string, string>> = {
   opencode: "variant",
   pi: "thinking",
 };
+/** The option id a built-in driver reads its effort from, or `undefined` for a driver not listed. */
+export function modelPolicyDriverEffortId(driver: string): string | undefined {
+  return Object.hasOwn(MODEL_POLICY_DRIVER_EFFORT_IDS, driver)
+    ? MODEL_POLICY_DRIVER_EFFORT_IDS[driver]
+    : undefined;
+}
 /**
  * OpenCode's "Default" variant choice, which sends no variant (upstream's `DEFAULT_VARIANT_CHOICE_ID`
  * in packages/shared/src/model.ts; a server test keeps the two in step). For an OpenCode pick it is
@@ -455,14 +461,29 @@ export type ModelPolicyVerdict =
  */
 function unreadableOption(pick: ModelPolicyPick): string | undefined {
   if (pick.describedOptionIds === undefined) return undefined;
-  const agentOption = agentPickingOption(pick);
-  if (agentOption !== undefined) return agentOption;
+  return agentPickingOption(pick) ?? modelPolicyUncheckedOptionIds(pick)[0];
+}
+
+/**
+ * Every option of a pick the policy cannot check ({@link unreadableOption}): one that picks an agent
+ * or a mode, or one not described for the model and not an effort id the policy reads. Empty when
+ * no lists were given. A handoff drops these first, to keep the model under `enforce`.
+ */
+export function modelPolicyUncheckedOptionIds(pick: ModelPolicyPick): ReadonlyArray<string> {
+  if (pick.describedOptionIds === undefined) return [];
+  const agentOption = new Set(agentOptionIds(pick));
   const readable = new Set([
     ...pick.describedOptionIds,
     ...pickEffortIds(pick, true),
     MODEL_POLICY_ULTRACODE,
   ]);
-  return pick.options?.find((option) => !readable.has(option.id))?.id;
+  return [
+    ...new Set(
+      (pick.options ?? [])
+        .filter((option) => agentOption.has(option.id) || !readable.has(option.id))
+        .map((option) => option.id),
+    ),
+  ];
 }
 
 /**
@@ -470,16 +491,18 @@ function unreadableOption(pick: ModelPolicyPick): string | undefined {
  * its driver's own, or every driver's when the driver is not known (a pick for a linked machine).
  */
 function agentPickingOption(pick: ModelPolicyPick): string | undefined {
-  const ids = new Set([
-    MODEL_POLICY_SESSION_MODE_OPTION_ID,
-    ...(pick.driver === undefined
-      ? Object.values(MODEL_POLICY_AGENT_OPTION_IDS).flat()
-      : Object.hasOwn(MODEL_POLICY_AGENT_OPTION_IDS, pick.driver)
-        ? MODEL_POLICY_AGENT_OPTION_IDS[pick.driver]!
-        : []),
-  ]);
+  const ids = new Set(agentOptionIds(pick));
   return pick.options?.find((option) => ids.has(option.id))?.id;
 }
+
+const agentOptionIds = (pick: ModelPolicyPick): ReadonlyArray<string> => [
+  MODEL_POLICY_SESSION_MODE_OPTION_ID,
+  ...(pick.driver === undefined
+    ? Object.values(MODEL_POLICY_AGENT_OPTION_IDS).flat()
+    : Object.hasOwn(MODEL_POLICY_AGENT_OPTION_IDS, pick.driver)
+      ? MODEL_POLICY_AGENT_OPTION_IDS[pick.driver]!
+      : []),
+];
 
 /**
  * Whether one pick is inside the rows: a named model in a row; for a row with efforts, one of them
