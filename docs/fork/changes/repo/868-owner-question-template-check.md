@@ -2,4 +2,4 @@
 - Why: the owner answers from the question alone and can see what the advice did not check.
 - Setting: none
 - Default: always (the action's `template: off` turns the report off)
-- PR: [#868](https://github.com/scuttletoby/t3code/issues/868), [#1382](https://github.com/scuttletoby/t3code/pull/1382)
+- PR: [#868](https://github.com/scuttletoby/t3code/issues/868), [#1382](https://github.com/scuttletoby/t3code/pull/1382), [#1464](https://github.com/scuttletoby/t3code/pull/1464)

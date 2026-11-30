@@ -41,6 +41,7 @@ _PART = re.compile(r'^ {0,3}(?P<head>#{1,6}[ \t]+)?(?:\*\*|__)?(?P<name>Recommen
 _HEADING = re.compile(r'^ {0,3}#{1,6}(?:[ \t]|$)')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 _ITEM = re.compile(r'^( *)(?:[-*+]|[0-9]{1,3}[.)])[ \t]+\S')
+_ITEM_TEXT = re.compile(r'^( *(?:[-*+]|[0-9]{1,3}[.)]))( +)\S')
 _COST = re.compile(r'\bcosts?\b', re.IGNORECASE)
 # Who may decide: GitHub's author_association of the repository's owner, its organisation's members and its
 # collaborators. Anyone else can comment on a public repository; their "Owner decision:" answers nothing.
@@ -197,43 +198,82 @@ def _answered(gh, repo, number, labelled, rule, token_user):
     return is_answered(True, comments, label_events, rule)
 
 
+def _width(line):
+    """How far a line is indented, a tab taken to the next multiple of 4 (as Markdown does)."""
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(' '))
+
+
+def _item_column(line):
+    """The column a list item's text starts at (where its own paragraphs and sub-items are indented to), or None."""
+    m = _ITEM_TEXT.match(line.expandtabs(4))
+    return m.end(1) + min(len(m.group(2)), 4) if m else None
+
+
 def _template_sections(body):
-    """{part: [its lines]} and the order the parts first appear in. Text in a code block is not read; a heading that
-    is no part ends the part before it."""
+    """{part: [its lines]} and the order the parts first appear in. Text in a code block (fenced, or indented 4 spaces
+    or a tab past the list item it is in, after a blank line or a heading) is not read; a heading that is no part
+    ends the part before it."""
     sections, order, current, fence = {}, [], None, None
+    code, columns, after_break = None, [], True   # columns: the text column of each list item the line may be in
     for line in (body or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         f = _FENCE.match(line)
         if fence is not None:
             if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence):
-                fence = None
+                fence, after_break = None, True
             continue
+        blank, width = not line.strip(), _width(line)
+        if code is not None:
+            if blank or width >= code:
+                continue
+            code = None
+        if not blank and after_break:
+            while columns and columns[-1] > width:
+                columns.pop()   # a line after a blank one is in the items it is indented to, no deeper
+            if width >= (columns[-1] if columns else 0) + 4:
+                code = (columns[-1] if columns else 0) + 4
+                continue
+        after_break = blank
         if f:
-            fence, current = f.group(1), None
+            fence, current, columns = f.group(1), None, []
             continue
         m = _PART.match(line)
         if m and (m.group('colon') or (m.group('head') and not m.group('rest').strip())):
-            current = m.group('name').lower()
+            current, columns = m.group('name').lower(), []
             if current not in sections:
                 sections[current], order = [], order + [current]
             sections[current].append(m.group('rest').rstrip('*_ \t'))
+            after_break = bool(m.group('head'))
             continue
         if _HEADING.match(line):
-            current = None
-        elif current:
+            current, columns, after_break = None, [], True
+            continue
+        column = _item_column(line)
+        if column is not None:
+            while columns and columns[-1] > width:
+                columns.pop()
+            columns.append(column)
+        if current:
             sections[current].append(line)
     return sections, order
 
 
 def _options(lines):
-    """The options of an Options part: its list items at the first item's depth, each with the lines below it."""
-    items, depth = [], None
+    """The options of an Options part: its list items at the first item's depth, each with the lines below it. The
+    list ends at a blank line followed by text indented less than an option's text (a paragraph after the list)."""
+    items, depth, column, after_blank = [], None, None, False
     for line in lines[1:]:   # the label's own line is no item
-        m = _ITEM.match(line)
+        blank = not line.strip()
+        m = _ITEM.match(line.expandtabs(4))
         if m and (depth is None or len(m.group(1)) <= depth):
             depth = len(m.group(1)) if depth is None else depth
+            column = _item_column(line)
             items.append(line)
-        elif items and line.strip():
+        elif items and not blank:
+            if after_blank and _width(line) < column:
+                break
             items[-1] += '\n' + line
+        after_blank = blank
     return items
 
 
