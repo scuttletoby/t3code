@@ -387,7 +387,7 @@ RUNS = {"outside_pr", "changes", "fleet_watch", "fork_checks_ran", "workflows", 
         "fork_ci_result"}
 app_jobs = sorted(set(jobs) - RUNS)
 check("workflow: the app jobs are the ones this switch is for",
-      {"build", "test", "test_web", "test_server", "rust", "release_smoke", "mobile_native_static_analysis"} <= set(app_jobs),
+      {"build", "test", "test_web", "test_server", "mobile_native_static_analysis"} <= set(app_jobs),
       ", ".join(app_jobs))
 
 
@@ -404,8 +404,8 @@ skipped_mixed = [j for j in app_jobs if not job_if(j, mixed)]
 check("workflow: on a pull request the script prints no gates for, every app job runs", not skipped_mixed,
       ", ".join(skipped_mixed))
 ran_narrow = sorted(j for j in app_jobs if job_if(j, {**narrow, "mobile_native": "false"}))
-check("workflow: a partly fork-owned server change runs Build, Test and Test Server, and skips Test Web, Rust, "
-      "Release Smoke and the macOS lint", ran_narrow == ["build", "test", "test_server"], ", ".join(ran_narrow))
+check("workflow: a partly fork-owned server change runs Build, Test and Test Server, and skips Test Web and the "
+      "macOS lint", ran_narrow == ["build", "test", "test_server"], ", ".join(ran_narrow))
 web_only = {**NARROW_SERVER, "test_web": "true", "test_server": "false", "test_packages": "@t3tools/scripts"}
 ran_web = sorted(j for j in app_jobs if job_if(j, web_only))
 check("workflow: a change the server does not depend on skips every Test Server shard at the job level",
@@ -424,11 +424,70 @@ check("workflow: on a push to main every app job runs", not skipped_push, ", ".j
 kept = [j for j in sorted(RUNS - {"outside_pr", "fleet_watch", "fork_ci_result"}) if not job_if(j, fo)]
 check("workflow: on a fork-only pull request the fork's own jobs and Lint still run", not kept, ", ".join(kept))
 
+# Rust and Release Smoke are steps of Lint, not jobs of their own (#1090): each was about 40-60 s, most of it runner
+# start and setup, so a full run started two runners for about a minute of checks. Each keeps its gate: the steps of
+# a gate run in order (a later one needs an earlier one of its gate to have passed) and run after another Lint step
+# failed, as their own job did; they skip only when their gate is false. Simulated step by step as Actions runs them.
+MERGED = {"rust": ["Setup Rust", "Resolve rustc version", "Restore Cargo cache", "Check Rust formatting",
+                   "Test Rust crates"],
+          "release_smoke": ["Exercise release-only workflow steps"]}
+check("workflow: Rust and Release Smoke have no job of their own (Lint runs them)",
+      not {"rust", "release_smoke"} & set(jobs), ", ".join(sorted({"rust", "release_smoke"} & set(jobs))))
+lint_steps = jobs["lint"]["steps"]
+lint_names = [st.get("name") for st in lint_steps]
+missing = [n for names in MERGED.values() for n in names if n not in lint_names]
+check("workflow: Lint has every Rust and Release Smoke step", not missing, ", ".join(missing))
+
+
+def lint_ran(gates, event="pull_request", status="success", fail_at=None):
+    """The names of Lint's merged steps that run, each step's if: evaluated in order with the outcomes so far
+    (`fail_at`: the job's status turns to failure after that step)."""
+    c = ctx(event, status=status)
+    c["needs"] = {"changes": {"outputs": gates}}
+    c["steps"], ran = {}, []
+    for st in lint_steps:
+        cond = str(st.get("if", "${{ success() }}")).strip()
+        cond = cond.removeprefix("${{").removesuffix("}}") if cond.startswith("${{") else cond
+        try:
+            go = bool(gh_eval(cond, c))
+        except ValueError:   # another Lint step's hashFiles(): not one of the merged steps, which must evaluate
+            if st.get("name") in every:
+                raise
+            go = True
+        if st.get("id"):
+            c["steps"][st["id"]] = {"outcome": "success" if go else "skipped", "outputs": {"cache-hit": "false"}}
+        if go and st.get("name") in MERGED["rust"] + MERGED["release_smoke"]:
+            ran.append(st["name"])
+        if st.get("name") == fail_at:
+            c["status"] = "failure"
+    return ran
+
+
+every = MERGED["rust"] + MERGED["release_smoke"]
+for label, gates, kw, want in [
+    ("a fork-only pull request skips them all", fo, {}, []),
+    ("a pull request the detector gives every gate runs them all", mixed, {}, every),
+    ("a partly fork-owned server change skips them all", {**narrow, "mobile_native": "false"}, {}, []),
+    ("a Rust crate change runs the Rust steps only", {**narrow, "rust": "true"}, {}, MERGED["rust"]),
+    ("a scripts/ change runs Release Smoke only", {**narrow, "release_smoke": "true"}, {}, MERGED["release_smoke"]),
+    ("no gate outputs at all (a broken `changes`) runs them all", {}, {}, every),
+    ("a push to main runs them all", main_push, {"event": "push"}, every),
+    ("a failed `vp check` before them still runs them all", mixed, {"fail_at": "Check"}, every),
+    ("a cancelled run runs none", mixed, {"status": "cancelled"}, []),
+]:
+    got = lint_ran(gates, **kw)
+    check(f"workflow: Lint's Rust and Release Smoke steps: {label}", got == want, ", ".join(got) or "none")
+save = next((st for st in lint_steps if st.get("name") == "Save Cargo cache"), {})
+check("workflow: Lint saves the Cargo cache only after the Rust tests passed, on a push or the schedule",
+      "steps.rust_test.outcome == 'success'" in str(save.get("if"))
+      and "github.event_name == 'push'" in str(save.get("if")), str(save.get("if")))
+
 # Files an app job names (or the routing every app job uses) must never be fork-owned: a fork-only pull request
 # changing one would skip the only jobs that use it.
 named = set()
-for name in app_jobs + ["changes"]:
-    text = yaml.safe_dump(jobs[name], width=10_000)
+for name in app_jobs + ["changes", "merged steps"]:
+    part = [st for st in lint_steps if st.get("name") in every] if name == "merged steps" else jobs[name]
+    text = yaml.safe_dump(part, width=10_000)
     named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./-]*)", text)}
 # A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.
 named = {f for n in named for f in ([t for t in tracked if t.startswith(n.lstrip("/") + "/")] or [n.lstrip("/")])}
