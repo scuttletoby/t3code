@@ -54,7 +54,10 @@ export interface HostReadHandle {
   readonly stat: () => Promise<HostHandleStat>;
   /** Up to `length` bytes from `position` (fewer at the end of the file), read from this very file. */
   readonly read: (position: number, length: number) => Promise<Uint8Array>;
-  /** This very folder's entries, links not followed, in any order, read as a stream (never the whole folder at once). */
+  /**
+   * This very folder's entries, links not followed, in any order, read as a stream (never the whole folder at once).
+   * Each name is unique: one that is not UTF-8 is given as `hostName` makes it, never decoded with U+FFFD.
+   */
   readonly list: () => AsyncIterable<HostListEntry>;
   readonly close: () => Promise<void>;
 }
@@ -131,7 +134,10 @@ export type HostReadResult =
       readonly bytes: Uint8Array;
       /** `bytes` as text, when they are whole UTF-8 (a byte order mark kept as U+FEFF); absent for any other bytes. */
       readonly text?: string;
-      /** More of the file is left after these bytes (read again from `nextOffset`). */
+      /**
+       * More of the file is left after these bytes (read again from `nextOffset`). A read that gives fewer bytes than
+       * the size said is the end (a /proc or /sys file whose size is not what it holds), so paging always ends.
+       */
       readonly truncated: boolean;
       /** `offset + bytes.length`: where the next page starts. */
       readonly nextOffset: number;
@@ -150,8 +156,9 @@ export type HostReadResult =
       readonly real: string;
       /**
        * The first `HOST_LIST_MAX_ENTRIES` names after the request's `after`, sorted by name (UTF-16 code units). The
-       * folder is read as a stream that keeps only this page, so a big folder costs one page of memory, and each page
-       * reads the folder anew: a name added or removed between pages shows or goes in the page it sorts into.
+       * folder is streamed keeping at most two pages (n log(page) compares in any order); each page reads it anew, so
+       * a name added or removed between pages shows or goes in the page it sorts into. A name that is not UTF-8 shows
+       * its other bytes as lone surrogates (`hostName`), so it never merges with another.
        */
       readonly entries: ReadonlyArray<HostListed>;
       /** How many entries the folder has (all of them, not only those after `after`). */
@@ -397,6 +404,8 @@ async function readOpened(
   }
   const length = Math.max(0, Math.min(HOST_READ_MAX_BYTES, stat.size - offset));
   const read = length === 0 ? new Uint8Array(0) : await handle.read(offset, length);
+  // Fewer bytes than asked, with the size unchanged after: the file holds less than its size says (/proc, /sys).
+  const end = offset + read.length >= stat.size || read.length < length;
   if (length > 0) {
     // A write during the read can mix two versions in one page.
     const after = await handle.stat();
@@ -412,7 +421,7 @@ async function readOpened(
     }
   }
   // Only a page with more after it is cut back; the file's own last bytes are given as they are.
-  const bytes = offset + read.length < stat.size ? read.subarray(0, utf8CutEnd(read)) : read;
+  const bytes = end ? read : read.subarray(0, utf8CutEnd(read));
   const text = utf8Text(bytes);
   return {
     ok: true,
@@ -423,7 +432,7 @@ async function readOpened(
     offset,
     bytes,
     ...(text === undefined ? {} : { text }),
-    truncated: offset + bytes.length < stat.size,
+    truncated: !end,
     nextOffset: offset + bytes.length,
   };
 }
@@ -432,34 +441,73 @@ const byName = (a: HostListEntry, b: HostListEntry) =>
   a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 
 /**
- * The first `HOST_LIST_MAX_ENTRIES` entries named after `after`, from a stream in any order, keeping no more than that
- * many (plus one, to know whether more follow).
+ * The first `HOST_LIST_MAX_ENTRIES` entries named after `after`, from a stream in any order. It keeps at most two pages:
+ * when the buffer holds two pages it is sorted and cut back to one (plus one, to know whether more follow), and a name
+ * past the cut is dropped at once. So a stream in falling order (tmpfs gives new names first) costs n log(page), not
+ * n × page.
  */
 async function pageOf(
   stream: AsyncIterable<HostListEntry>,
   after: string | undefined,
 ): Promise<{ page: ReadonlyArray<HostListEntry>; total: number; more: boolean }> {
+  const keep = HOST_LIST_MAX_ENTRIES + 1;
   const kept: HostListEntry[] = [];
+  let bound: string | undefined;
   let total = 0;
   for await (const entry of stream) {
     total++;
     if (after !== undefined && entry.name <= after) continue;
-    if (kept.length > HOST_LIST_MAX_ENTRIES && byName(entry, kept.at(-1)!) >= 0) continue;
-    let low = 0;
-    let high = kept.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (byName(kept[middle]!, entry) < 0) low = middle + 1;
-      else high = middle;
+    if (bound !== undefined && entry.name >= bound) continue;
+    kept.push(entry);
+    if (kept.length >= keep * 2) {
+      kept.sort(byName);
+      kept.length = keep;
+      bound = kept[keep - 1]!.name;
     }
-    kept.splice(low, 0, entry);
-    if (kept.length > HOST_LIST_MAX_ENTRIES + 1) kept.pop();
   }
+  kept.sort(byName);
   return {
     page: kept.slice(0, HOST_LIST_MAX_ENTRIES),
     total,
     more: kept.length > HOST_LIST_MAX_ENTRIES,
   };
+}
+
+/**
+ * A file name's raw bytes as text that names no other: whole UTF-8 characters as they are, and every other byte (0x80
+ * and up) as the lone surrogate U+DC00 + byte (Python's surrogateescape). UTF-8 never decodes to a lone surrogate, so
+ * two different names never give the same text (Node's own decoding gives U+FFFD for both `b\xff` and `b\xfe`).
+ */
+export function hostName(bytes: Uint8Array): string {
+  const whole = utf8Text(bytes);
+  if (whole !== undefined) return whole;
+  let text = "";
+  let at = 0;
+  while (at < bytes.length) {
+    const first = bytes[at]!;
+    const width =
+      first < 0x80
+        ? 1
+        : first >= 0xc2 && first < 0xe0
+          ? 2
+          : first >= 0xe0 && first < 0xf0
+            ? 3
+            : first >= 0xf0 && first <= 0xf4
+              ? 4
+              : 0;
+    const char =
+      width > 0 && at + width <= bytes.length
+        ? utf8Text(bytes.subarray(at, at + width))
+        : undefined;
+    if (char === undefined) {
+      text += String.fromCharCode(0xdc00 + first);
+      at++;
+    } else {
+      text += char;
+      at += width;
+    }
+  }
+  return text;
 }
 
 /**
@@ -566,8 +614,10 @@ export function makeNodeHostReadFs(
         },
         // A folder stream through the handle's magic link: entries come a few at a time, never the whole folder.
         list: async function* () {
-          for await (const entry of await NodeFSP.opendir(proc)) {
-            yield { name: entry.name, kind: kindOf(entry) };
+          // Raw names: Node's own decoding turns every byte that is not UTF-8 into U+FFFD, merging names.
+          const dir = await NodeFSP.opendir(proc, { encoding: "buffer" as BufferEncoding });
+          for await (const entry of dir) {
+            yield { name: hostName(entry.name as unknown as Uint8Array), kind: kindOf(entry) };
           }
         },
         close: () => file.close(),
