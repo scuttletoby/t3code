@@ -8,6 +8,7 @@ import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { formatBytes } from "../../lib/formatBytes";
+import * as ForkFleet from "../fork/fleetLoad/ForkFleetMachineLoad"; // Fork (fleet machine load)
 import { useServerConfigs } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
@@ -37,6 +38,8 @@ export function ThreadDetailsMachineLoad({
   const sample = result._tag === "Success" ? result.value : null;
   const [staleSample, setStaleSample] = useState<typeof sample>(null);
   if (!connected && sample !== null && sample !== staleSample) setStaleSample(sample);
+  const fleet = useAtomValue(ForkFleet.loadAtom); // Fork: every online machine (fork issue 1531)
+  if (fleet.length > 1) return <ForkFleet.Card environmentId={environmentId} machines={fleet} />;
   if (!connected || sample === null || sample === staleSample) return null;
   const snapshot = sample;
   const usedMemory = snapshot.totalMemoryBytes - snapshot.availableMemoryBytes;
