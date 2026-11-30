@@ -2,13 +2,10 @@
 // Secrets are a hard refusal; profile config and other users' profiles need the ask. The reader re-checks the opened
 // handle against the current policy. Fail closed: a malformed policy, context or path keys refuse with `kind: "policy"`
 // (the settings load runs `hostReadPolicyProblem` first, for a clear error there).
-import { foldName, type HostPlatform, secretFold } from "./hostPath.ts";
+import { foldName, type HostPathKeys, type HostPlatform, secretFold } from "./hostPath.ts";
 
 /** The two keys of a path `resolveHostPath` resolved (its `ok: true` result fits). */
-export interface HostPathKeys {
-  readonly compareKey: string;
-  readonly secretKey: string;
-}
+export type { HostPathKeys };
 
 export type HostReadOp = "read" | "list";
 
