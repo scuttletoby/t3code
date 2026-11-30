@@ -3774,8 +3774,11 @@ RECORDS_VAR, RECORDS_DIR = "FORK_CI_TEST_RECORDS", "${{ runner.temp }}/fork-test
 STEP_ENV = {"FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR}
 STEP_IFS = {"matrix.shard == 1"}
 JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "permissions", "steps"}
-JOB_IFS = {"${{ " + PR_GUARD + " }}",
-           "${{ " + PR_GUARD + " && (!cancelled() && needs.changes.outputs.test != 'false') }}"}
+# Each skips only on a push to main whose tree a green full suite already tested (`tested_by`, #1390): fork_ci_result
+# then names that run (fork-tested-tree.test.py).
+JOB_IFS = {"${{ " + PR_GUARD + " && (!needs.changes.outputs.tested_by) }}",
+           "${{ " + PR_GUARD + " && (!cancelled() && needs.changes.outputs.test != 'false' && "
+           "!needs.changes.outputs.tested_by) }}"}
 TEST_FORMS = (
     "a fork test step's run is only lines of these forms, each optionally ending in 2>&1, with no trailing # comment: "
     f"`[VAR=value ...] node {RUNNER} [<path prefix> | '!<path prefix>' ...]` (a part of the fork's tests), "
@@ -4044,8 +4047,12 @@ RECORD_UPLOAD = {
     "with": {"name": "fork-test-records-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}",
              "path": RECORDS_DIR + "/", "if-no-files-found": "error", "retention-days": 7},
 }
+# Both record steps skip only on a push whose tree a green full suite already tested (no listed test ran; the
+# `changes` job sets `tested_by` on a push to main only, #1390, fork-tested-tree.test.py); no other if:.
+RECORD_IF = "${{ !needs.changes.outputs.tested_by }}"
 RECORD_DOWNLOAD = {
     "name": "Download the fork test records",
+    "if": RECORD_IF,
     "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
     "with": {"pattern": "fork-test-records-*", "path": RECORDS_DIR},
 }
@@ -4141,9 +4148,9 @@ def record_problems(wf, record_jobs):
         record_jobs_env = json.loads(env.pop("RECORD_JOBS", "null"))
     except ValueError:
         record_jobs_env = None
-    if set(st) != {"name", "env", "run"} or env != RECORD_CHECK_ENV:
-        problems.append(f"fork-tests.yml/fork_ci_result: the {RECORD_CHECK!r} step is not only its name, its run and "
-                        f"env {RECORD_CHECK_ENV} with RECORD_JOBS")
+    if set(st) != {"name", "if", "env", "run"} or st["if"] != RECORD_IF or env != RECORD_CHECK_ENV:
+        problems.append(f"fork-tests.yml/fork_ci_result: the {RECORD_CHECK!r} step is not only its name, if: "
+                        f"{RECORD_IF}, its run and env {RECORD_CHECK_ENV} with RECORD_JOBS")
     if record_jobs_env != want:
         problems.append(f"fork-tests.yml/fork_ci_result: RECORD_JOBS is {record_jobs_env}, not {want} (each job that "
                         "calls the runner, with its legs)")
@@ -4420,6 +4427,9 @@ QUIET_REFUSED = {
     "fork_ci_result without the records check": lambda jobs: jobs["fork_ci_result"]["steps"].remove(
         result_step(jobs, RECORD_CHECK)),
     "the records check under an if:": lambda jobs: result_step(jobs, RECORD_CHECK).__setitem__("if", "failure()"),
+    "the records check without its tested-tree if:": lambda jobs: result_step(jobs, RECORD_CHECK).pop("if"),
+    "the records download under another if:": lambda jobs: result_step(
+        jobs, "Download the fork test records").__setitem__("if", "${{ needs.changes.outputs.test == 'true' }}"),
     "the records check with continue-on-error": lambda jobs: result_step(jobs, RECORD_CHECK).__setitem__(
         "continue-on-error", True),
     "the records check before the download": lambda jobs: (lambda steps: steps.insert(
@@ -5417,8 +5427,9 @@ def head_run_problems(tests, scan):
     if (dispatch.get("head") or {}).get("type") != "boolean" or (dispatch.get("head") or {}).get("default") is not False:
         problems.append("fork-tests.yml: no workflow_dispatch input head (boolean, default false)")
     changes = jobs.get("changes") or {}
-    if (changes.get("permissions") or {}) != {"contents": "read", "pull-requests": "read"}:
-        problems.append("fork-tests.yml: changes: permissions are not exactly contents: read, pull-requests: read")
+    if (changes.get("permissions") or {}) != {"actions": "read", "contents": "read", "pull-requests": "read"}:
+        problems.append("fork-tests.yml: changes: permissions are not exactly actions: read, contents: read, "
+                        "pull-requests: read")
     steps = {st.get("id") or st.get("name"): st for st in changes.get("steps") or []}
     resolve, release = steps.get("resolve") or {}, steps.get("release") or {}
     run = resolve.get("run") or ""
