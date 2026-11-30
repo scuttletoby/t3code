@@ -719,7 +719,7 @@
       ]
     },
     "apps/web/src/components/ChatView.tsx": {
-      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts).",
+      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced (#879 item 17, quick replies): in the assistant thread's texting look, the buttons a reply offers send through the composer, so one import, one hook call after onComposerSendStable (the composer handle, the send, the thread key) and one fork context wrapped around ThreadTimeline (its open and close tags) hand the send to the timeline rows (fork/assistantLook/quickReplies.ts); with the look off the context holds null and the rows draw nothing.",
       "added": [
         "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
         "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
@@ -737,15 +737,31 @@
         "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { ForkQuickReply, useForkQuickReply } from \"./fork/assistantLook/quickReplies\"; // Fork (quick replies)",
+          "const forkQuickReply = useForkQuickReply(routeThreadKey, composerRef, onComposerSendStable); // Fork (quick replies)",
+          "<ForkQuickReply value={forkQuickReply}>",
+          "</ForkQuickReply>"
+        ]
+      }
     },
     "apps/web/src/components/chat/MessagesTimeline.tsx": {
-      "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes.",
+      "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes. Announced (#879 item 17, quick replies): one import and one element at the end of TimelineRowContent, after upstream's row parts, that draws the buttons of an assistant message's closing replies fence (fork/assistantLook/ForkQuickReplies.tsx); it draws nothing outside the assistant look, for any other row, or for a message with no such fence.",
       "added": [
         "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
         "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
         "data-fork-look={forkAssistantLook}"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { ForkQuickReplies } from \"../fork/assistantLook/ForkQuickReplies\"; // Fork (quick replies)",
+          "{row.kind === \"message\" ? <ForkQuickReplies message={row.message} /> : null}"
+        ]
+      }
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
       "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
