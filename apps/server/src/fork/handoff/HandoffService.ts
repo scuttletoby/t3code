@@ -91,6 +91,8 @@ import {
   handoffWriteChain,
   handoffWriteIds,
   latestStartedRun,
+  recordsAtRunEnd,
+  runUnderWay,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
 } from "./handoffFacts.ts";
@@ -392,7 +394,7 @@ export const make = Effect.gen(function* () {
       if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
     }
     const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
-    const run = latestStartedRun(runs);
+    const run = runUnderWay(runs);
     if (run === undefined || handoffWriteChain(threadId, run, runs) !== null) return null;
     const turnId = TurnId.make(run.id);
     // A hold of an earlier turn that no handoff used (its turn end missed, a restart of the loop).
@@ -434,7 +436,7 @@ export const make = Effect.gen(function* () {
     // Only a turn whose end hands off is held: the turn end's own rule, as if it ended now.
     const records = yield* withStores(readHandoffRecords(threadId));
     const atEnd = handoffAtTurnEnd({
-      ...handoffThreadFacts(records),
+      ...handoffThreadFacts(recordsAtRunEnd(records, run.id)),
       runId: run.id,
       threadId,
       mode: resolved.mode,
