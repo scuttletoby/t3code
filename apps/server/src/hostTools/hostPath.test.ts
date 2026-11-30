@@ -528,6 +528,33 @@ describe("hostTools.resolveHostPath", () => {
   });
 
   describe("state question", () => {
+    it("records every name the walk entered, also folders left with .. and links followed by their own name", async () => {
+      const got = await resolveHostPath("/home/bob/.ssh/../proj/keys/id_rsa", {
+        platform: "linux",
+        fs: LINUX.fs,
+      });
+      const key = (k: string, onFinalPath: boolean) => ({
+        compareKey: k,
+        secretKey: k,
+        onFinalPath,
+      });
+      expect(got).toMatchObject({
+        ok: true,
+        real: "/home/bob/.ssh/id_rsa",
+        entered: [
+          key("/home", true),
+          key("/home/bob", true),
+          key("/home/bob/.ssh", true),
+          key("/home/bob/proj", false),
+          key("/home/bob/proj/keys", false),
+          key("/home", true),
+          key("/home/bob", true),
+          key("/home/bob/.ssh", true),
+          key("/home/bob/.ssh/id_rsa", true),
+        ],
+      });
+    });
+
     it("resolving twice gives the same answer and reads the file system both times", async () => {
       const opts = { platform: "linux" as const, fs: LINUX.fs };
       const before = LINUX.calls.count;
@@ -621,9 +648,15 @@ describe("hostTools.resolveHostPath", () => {
         ...LINUX.fs,
         kind: async () => Promise.reject(Object.assign(new Error("x"), { code: "EACCES" })),
       };
+      // A refusal carries the keys to decide first: each name the walk entered (the one it stopped at last), then the
+      // typed path.
       expect(await resolveHostPath("/home/bob", { platform: "linux", fs })).toEqual({
         ok: false,
         reason: "the path could not be read (EACCES)",
+        decideFirst: [
+          { compareKey: "/home", secretKey: "/home" },
+          { compareKey: "/home/bob", secretKey: "/home/bob" },
+        ],
       });
       const gone = {
         ...LINUX.fs,
@@ -631,9 +664,13 @@ describe("hostTools.resolveHostPath", () => {
       };
       expect(
         await resolveHostPath("/home/bob/proj/keys/id_rsa", { platform: "linux", fs: gone }),
-      ).toEqual({
+      ).toMatchObject({
         ok: false,
         reason: "the path could not be read (ENOENT)",
+        // The real place the links reach (`proj/keys` is a link to `.ssh`), not the typed one.
+        decideFirst: expect.arrayContaining([
+          { compareKey: "/home/bob/.ssh/id_rsa", secretKey: "/home/bob/.ssh/id_rsa" },
+        ]),
       });
     });
   });
