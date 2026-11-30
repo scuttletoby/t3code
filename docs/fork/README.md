@@ -511,8 +511,9 @@ hidden), and an override a person deleted is respected (`withdrawn`). A record f
 read refuses (`record`) until a person moves it aside. An override the gate
 does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
 refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
-(`poster`): its override would count as a person's decision or not at all. Only a top-level thread
-in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
+(`poster`): its override would count as a person's decision or not at all. The fork's own
+`override_authors` is empty until agents post under their own GitHub App identity (issue
+#916). Only a top-level thread in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
 linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
 caller's `required-lenses` input. It posts one at a time with lens_report.
 
