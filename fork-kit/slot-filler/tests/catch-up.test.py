@@ -518,6 +518,22 @@ class CatchUp(Base):
                 self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
                 self.assertNotIn('1', self.read_state()['prs'])
 
+    def test_follow_up_waiting_for_the_merge_does_not_block(self):
+        # a minors follow-up queued with readyWhen pr-merged of PR 1 names PR 1 everywhere, but it starts only after
+        # PR 1 merges: counting it as "a writer works on it" left a conflicting PR 1 with no rebase, ever
+        self.repo.catch_up()
+        self.put('w-1-minors', {'id': 'w-1-minors', 'kind': 'writer', 'pr': 1, 'title': '#1 minors',
+                                'readyWhen': {'type': 'pr-merged', 'pr': 1}})
+        out = self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+
+    def test_follow_up_waiting_for_another_merge_still_blocks(self):
+        self.repo.catch_up()
+        self.put('w-misc', {'id': 'w-misc', 'kind': 'writer', 'pr': 1, 'readyWhen': {'type': 'pr-merged', 'pr': 7}})
+        self.run_tool()
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
     def test_lens_items_and_other_prs_do_not_block(self):
         self.repo.catch_up()
         self.put('lens-1-code-r1', {'id': 'lens-1-code-r1', 'kind': 'lens', 'title': '#1 lens'})
