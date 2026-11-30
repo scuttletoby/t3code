@@ -1,29 +1,45 @@
 # Tooling tests
 
-Fork only. Tests of the fork's tooling (`.github/scripts/`, `fork-ci/`, `fork-kit/`) follow the app's rules in
-[15_testing.md](../internals/15_testing.md). They add these, which hold for any project's tooling tests:
+Fork only. The one place for the rules of the fork's tooling tests (`.github/scripts/`, `fork-ci/`, `fork-kit/`)
+and of any project that uses its tooling. Other files point here; they do not repeat these rules.
 
-- **Extend before you add.** A new input is a row in the existing table, a new outcome an assertion in the existing
-  case. Write a new case only when none covers the behaviour.
-- **One test per behaviour**, at the lowest layer that fails on `main`: not one per review finding, repro or fix
-  round. A review finding becomes a row in the case that covers that behaviour.
-- **Name a test after its behaviour**, never after a pull request, issue or round (`Pr1234Round2Test`,
-  `repro_1234_r2.py`, `Issue99Test`). [`fork-test-names-check.cjs`](../../.github/scripts/fork-test-names-check.cjs),
-  run by Fork checks, refuses new ones; today's are listed in `.github/fork-test-names.json`, whose allow list may
-  only shrink.
-- **No hand-written mutants in test files** (a copy of the code under test with a planted bug, as `RedCheck` classes
-  do): planting bugs is a mutation job's work ([mutation-report](../../fork-ci/actions/mutation-report/README.md)
-  reports its kill rates). Show failing-first in the pull request instead: plant the bug in the code, run the test,
-  say what failed. A table of bad inputs a checker must refuse (a broken workflow, a bad config) is an ordinary case,
-  not a mutant. Today's `RedCheck` classes stay until a mutation job covers their module.
-- **A test that duplicates another** (the same behaviour through another entry point, or a repro script beside the
-  case that asserts the same lines) is folded into it or deleted.
-- **In review**, flag new test bloat and name the fix: fold it into the existing case or table, delete it, or keep
-  one layer.
+**Baseline: upstream's [15_testing.md](../internals/15_testing.md).** Its rules hold as written: test behaviour
+that can break, extend before you add, one layer (the lowest that fails on `main`), failing-first for a bug fix,
+and in review name the fix for a bloated test. This page adds only what tooling needs.
 
-Today's tests are cleaned up one file per pull request ([#1493](https://github.com/scuttletoby/t3code/issues/1493)).
-Each keeps every behaviour covered: it shows the file's kill rate, or a planted bug that fails, before and after.
+## Is this test worth keeping?
 
-A project that uses this kit points its own test doc here, and runs the check on its own tooling with its own
-config: `node fork-test-names-check.cjs --config <its config> <base> <head>`, where the config names its `roots` and
-its `allow` list (`--list` prints a first one).
+Ask before writing a test, and in review: **would its failure mean a real break?** A real break loses or corrupts
+data, opens a security hole, breaks the merge or deploy path, or changes what a person sees or can do. Anything
+else is a small detail: a message's wording, one more spelling of an input the table already covers, a case a
+review round found that the general case already catches.
+
+- A real break gets a test.
+- A small detail gets no test of its own. At most it becomes a row in the general case.
+- A slow or flaky test that guards a small detail is deleted, or folded into a general case.
+
+## A few core tests per tool
+
+- Each tool has a few reliable core tests: tables of inputs and outcomes, and contract tests of what it promises
+  its callers. A new case is a row, not a new test.
+- One test per behaviour, not one per review finding, repro or fix round.
+- Name a test after its behaviour, never after a pull request, issue or round (`Pr1234Round2Test`,
+  `repro_1234_r2.py`). [`fork-test-names-check.cjs`](../../.github/scripts/fork-test-names-check.cjs), run by Fork
+  checks, refuses new ones; today's are in `.github/fork-test-names.json`, whose allow list may only shrink.
+- No hand-written mutants in test files (a copy of the code with a planted bug, as `RedCheck` classes do): that is
+  a mutation job's work ([mutation-report](../../fork-ci/actions/mutation-report/README.md)). Show failing-first in
+  the pull request instead. A table of bad inputs a checker must refuse is an ordinary case, not a mutant. Today's
+  `RedCheck` classes stay until a mutation job covers their module.
+- A test that repeats another (another entry point, a repro script beside the case) is folded in or deleted.
+
+## Where a test lives
+
+General tools and their tests live in the fork; a project's own tests live in that project. A project points its
+test doc here and keeps only its facts: its own roots and allow list for the check
+(`node fork-test-names-check.cjs --config <its config> <base> <head>`; `--list` prints a first allow list).
+
+## Cleanup of today's tests
+
+[#1493](https://github.com/scuttletoby/t3code/issues/1493): one test file per pull request, after checking that no
+open pull request touches it, keeping every important behaviour covered (a planted bug fails before and after),
+through the normal merge queue.
