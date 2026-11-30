@@ -31,6 +31,7 @@ import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import { type LineageThread, makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
+import { registerCleanPauseCheck } from "./cleanPauseGate.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 
 const MODEL = {
@@ -315,8 +316,55 @@ describe("ClaudeAdapterV2 MCP profile", () => {
       assert.lengthOf(opened, 1);
       assert.notProperty(opened[0], "strictMcpConfig");
       assert.notProperty(opened[0], "managedSettings");
-      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__github__x"), []);
+      // The clean pause's hook answers too: it lets the call run.
+      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__github__x"), [{}]);
     }),
+  );
+
+  it.effect("every query's calls ask the clean pause for the thread, last, any tool (#881)", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const asks: Array<{ readonly threadId: string; readonly tool: string }> = [];
+        yield* registerCleanPauseCheck(async (ask) => {
+          asks.push({ threadId: ask.threadId, tool: ask.tool.name });
+          return ask.tool.name === "Bash"
+            ? { kind: "hold", refusal: "held by the clean pause" }
+            : { kind: "run" };
+        });
+        const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
+        for (const settings of [
+          {},
+          { mcpProfile: "bare", mcpProfiles: { bare } },
+        ] as ReadonlyArray<McpSettings>) {
+          asks.length = 0;
+          const { opened, refusal } = yield* runTurns(settings, "unexpected");
+          assert.isUndefined(refusal);
+          assert.isAtLeast(opened.length, 1);
+          for (const options of opened) {
+            const last = options.hooks?.PreToolUse?.at(-1);
+            assert.isUndefined(last?.matcher);
+            const held = yield* preToolUse(options, "Bash");
+            assert.deepInclude(held, {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason: "held by the clean pause",
+              },
+            });
+            const runs = yield* preToolUse(options, "mcp__t3__t3_thread_read");
+            assert.notDeepInclude(runs, {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason: "held by the clean pause",
+              },
+            });
+          }
+          assert.deepInclude(asks, { threadId: "thread-mcp-profile", tool: "Bash" });
+          assert.isTrue(asks.every((ask) => ask.threadId === "thread-mcp-profile"));
+        }
+      }),
+    ),
   );
 
   it.effect(
@@ -443,7 +491,7 @@ describe("ClaudeAdapterV2 MCP profile", () => {
           permissionDecisionReason: `MCP profile "docs" leaves out the MCP server "github", so T3 refused this call. Claude loaded it anyway: a managed Claude policy on this machine, --mcp-config in the Claude launch arguments, or an agent file's servers can add one. To use it, pick "all" for this thread, or fix the profile in Settings so the profile names it.`,
         },
       });
-      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__docs__search"), [{}]);
+      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__docs__search"), [{}, {}]);
     }),
   );
 
@@ -514,7 +562,10 @@ describe("ClaudeAdapterV2 MCP profile", () => {
             .hookSpecificOutput.permissionDecisionReason,
           'MCP profile "bare" has builtinTools "none", so T3 refused the built-in tool "Bash"',
         );
-        assert.deepStrictEqual(yield* preToolUse(opened[1], "mcp__t3-code__t3_thread_list"), [{}]);
+        assert.deepStrictEqual(yield* preToolUse(opened[1], "mcp__t3-code__t3_thread_list"), [
+          {},
+          {},
+        ]);
       }),
   );
 
