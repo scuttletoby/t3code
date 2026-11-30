@@ -7,6 +7,7 @@ import {
   HANDOFF_IDLE_LEAD_MS,
   type HandoffBlocker,
   type HandoffFacts,
+  handoffAtTurnEnd,
   handoffDecision,
 } from "./handoffDecision.ts";
 
@@ -159,6 +160,38 @@ describe("handoffDecision: before the account runs out (the account order)", () 
     expect(due({ trigger: "idle-timer" })).toEqual({
       kind: "skip",
       reason: "cache-expiry-unknown",
+    });
+  });
+});
+
+describe("handoffAtTurnEnd: the turn end's decision for a turn still running (clean pause)", () => {
+  const running = { ...run, state: "interrupted" } as const;
+  const atEnd = (over: Partial<HandoffFacts> = {}) =>
+    handoffAtTurnEnd(
+      idle({
+        accountDue: true,
+        cacheExpiresAtMs: undefined,
+        lastRun: running,
+        blockers: [{ kind: "run-active" }],
+        ...over,
+      }),
+    );
+
+  it("hands off as the turn end would once the run completes; its own activity is no blocker", () => {
+    expect(atEnd()).toEqual({ kind: "handoff", reason: "account", ...IDS });
+  });
+
+  it("keeps every rule the turn end skips or waits on", () => {
+    expect(atEnd({ usedTokens: 5_000 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(atEnd({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
+    expect(atEnd({ accountDue: false })).toMatchObject({ kind: "skip" });
+    expect(atEnd({ lastRun: { ...running, kind: "handoff" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-handoff",
+    });
+    expect(atEnd({ blockers: [{ kind: "run-active" }, { kind: "goal-active" }] })).toEqual({
+      kind: "wait",
+      blockers: [{ kind: "goal-active" }],
     });
   });
 });
