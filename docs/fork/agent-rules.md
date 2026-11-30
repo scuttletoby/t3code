@@ -82,9 +82,10 @@ Where a tool enforces a rule, the tool is the authority.
 
 ## The owner
 
-- Automate what does not need the owner. Only real decisions go to them: plain English, recommendation first.
-- Before asking, read the issue and its comments; ask only what is open. One issue per question, plus a short
-  list in chat. A sub-agent asks its orchestrator, never the owner. _Why: repeat questions waste their time._
+- Automate what does not need the owner. Only real decisions go to them: plain English, as an
+  [owner question](owner-questions.md).
+- Before asking, read the issue and its comments; ask only what is open, and list it in chat too. A sub-agent asks
+  its orchestrator, never the owner. _Why: repeat questions waste their time._
 - A command the owner must run goes at the top of the reply, ready to paste, for a machine they can reach.
 - Make every tool call first and write the reply last. _Why: T3 hides the user's message otherwise._
 - Legal, licensing and privacy decisions are the owner's: point them out, never conclude.
