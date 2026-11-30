@@ -250,8 +250,19 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
 - `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
-  read an order. Remote handoffs and `create_threads` read no account order yet, neither a
-  project's nor the server's.
+  read an order.
+- An agent's `t3_thread_launch` (from a thread on this server) that names no model follows the
+  same order: on a spent account the thread starts on the first account in the order with room
+  that lists the same model, takes the same options unchanged, is not turned off for the project
+  and offers the runtime mode the thread starts at. The reply's `modelSelection` shows the account
+  it got; the move, or why none was possible, goes to the server log. A launch that names its
+  model, a retry of an accepted launch, the owner's own launches and those a linked machine sends
+  keep their account. Under `modelPolicy` `enforce` a launch that names no model is refused before
+  the order is read, so the order moves only launches under a policy that is off or `advise` (the
+  moved launch keeps its driver, model and options, so the policy is not asked again). A model only
+  the folder's own provider config adds is not looked for on another account: such a launch stays.
+- Remote handoffs and `create_threads` read no account order yet, neither a project's nor the
+  server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -2191,8 +2202,8 @@ for a task of that provider; only an empty one keeps every task. A typo there is
 value that is not a list, or a list of only bad entries, reads as `[]` (with a warning in the server
 log), so with the gate on that
 project's tasks are held or run at a lower effort, never moved; a well-formed id the server has no
-account for is kept and moves nothing. Remote handoffs and
-`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+account for is kept and moves nothing. An agent's `t3_thread_launch` reads it as `delegate_task`
+does. Remote handoffs and `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
 either is refused. A project save that leaves this key out (an older client) keeps the stored
