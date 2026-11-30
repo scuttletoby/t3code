@@ -1,0 +1,5 @@
+- Change: A per-thread rule for the account order: `follow` (no entry), `pin` or `pause`. A pinned or paused thread is never moved off its account by the order and never handed off early because its account is spent; the handoff's `Account order:` line says so. A rule the build cannot read reads as `pin`.
+- Why: The person keeps one thread on its account while the rest follow the order.
+- Setting: `server.accountThreadRules`
+- Default: off (no rules: every thread follows the order)
+- PR: [#1376](https://github.com/scuttletoby/t3code/pull/1376)

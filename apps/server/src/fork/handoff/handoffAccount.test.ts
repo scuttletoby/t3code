@@ -207,6 +207,66 @@ describe("handoffAccountPlan", () => {
     assert.deepStrictEqual(result?.moved, { from: SECOND, to: MAIN });
     assert.isFalse(result?.due);
   });
+
+  describe("the owner's rule for the thread (accountThreadRules)", () => {
+    it("follow (also no rule) moves a spent thread as before", () => {
+      const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+      assert.deepStrictEqual(plan(providers, { rule: "follow" }), plan(providers));
+      assert.deepStrictEqual(plan(providers, { rule: "follow" })?.moved, {
+        from: MAIN,
+        to: SECOND,
+      });
+    });
+
+    const RULES = ["pin", "pause"] as const;
+
+    it.each(RULES)(
+      "%s: a spent thread is not moved and not handed off early, and the note says why",
+      (rule) => {
+        const providers = [provider(MAIN, 100), provider(SECOND, 10), provider(THIRD, 10)];
+        const result = plan(providers, { rule });
+        assert.deepStrictEqual(result?.selection, onMain);
+        assert.isUndefined(result?.moved);
+        assert.isFalse(result?.due);
+        assert.strictEqual(
+          result?.note,
+          rule === "pin"
+            ? "claude_main is at its limit (Weekly 100% used), but the thread is pinned to its account (accountThreadRules), so the order moves nothing: the new session runs on claude_main."
+            : "claude_main is at its limit (Weekly 100% used), but the thread's rule is pause (accountThreadRules), which never moves it, so the order moves nothing: the new session runs on claude_main.",
+        );
+        // Read again with the same paces: the same answer.
+        assert.deepStrictEqual(plan(providers, { rule }), result);
+      },
+    );
+
+    it.each(RULES)("%s: a model setting on another account with room is not due either", (rule) => {
+      const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+      const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+      const result = plan(providers, { selection: onSecond, rule });
+      // The handoff's own setting still names the new session's account; the order adds nothing.
+      assert.deepStrictEqual(result?.selection, onSecond);
+      assert.isUndefined(result?.moved);
+      assert.isFalse(result?.due);
+    });
+
+    it.each(RULES)("%s: a spent account the handoff's setting names is not moved off", (rule) => {
+      const providers = [provider(MAIN, 10), provider(SECOND, 100), provider(THIRD, 10)];
+      const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+      const result = plan(providers, { selection: onSecond, rule });
+      assert.deepStrictEqual(result?.selection, onSecond);
+      assert.isUndefined(result?.moved);
+      assert.include(result?.note, "claude_second is at its limit");
+    });
+
+    it.each(RULES)(
+      "%s: nothing spent gives the plain plan, and no order still gives none",
+      (rule) => {
+        const providers = [provider(MAIN, 40), provider(SECOND, 10)];
+        assert.deepStrictEqual(plan(providers, { rule }), { selection: onMain, due: false });
+        assert.isNull(plan(providers, { rule, order: undefined }));
+      },
+    );
+  });
 });
 
 describe("one account move per reset window", () => {
