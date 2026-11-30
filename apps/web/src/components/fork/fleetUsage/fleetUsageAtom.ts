@@ -26,7 +26,7 @@ export const forkFleetUsageQueryAtom = createEnvironmentRpcQueryAtomFamily(conne
 /**
  * The last answer and when this client received it (`null`: none yet, no server, or a version
  * without it). A failed refresh keeps the last answer with its own time, so it ages and goes stale
- * (`fleetUsageView`, `asLimitAccounts` with `useFleetUsageNow`) instead of showing as current.
+ * (`mergeFleetPresentations`, `asLimitAccounts` with `useFleetUsageNow`) instead of showing as current.
  */
 export const forkFleetUsageAtom = Atom.make((get): ReceivedFleetUsage | null => {
   const environmentId = get(primaryEnvironmentIdAtom);

@@ -1,19 +1,64 @@
-// Fork (fleet usage, fork issue 1146): the Usage tab's fleet list from the server's answer.
-import type { ForkFleetUsageAnswer } from "@t3tools/contracts";
+// Fork (fleet usage, fork issues 1146 & 1553): merging linked-machine usage into the original
+// Usage tab presentations and adapting readings for the work panel.
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ForkFleetUsageAnswer,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { collectLimitAccounts, type LimitPresentations } from "@t3tools/shared/usageLimits";
+import { collectLimitNotices } from "@t3tools/shared/usageLimitsCopy";
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
 import { describe, expect, it } from "vite-plus/test";
 
-import { asLimitAccounts, fleetUsageView, type ReceivedFleetUsage } from "./fleetUsage.logic";
+import {
+  asLimitAccounts,
+  mergeFleetPresentations,
+  type ReceivedFleetUsage,
+} from "./fleetUsage.logic";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+const hashShared = (identity: string) =>
+  bytesToHex(sha256(new TextEncoder().encode(`t3-fleet-usage\n${identity}`))).slice(0, 32);
+
+const makeProvider = (over: Partial<ServerProvider> = {}): ServerProvider => ({
+  instanceId: ProviderInstanceId.make("claude"),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  displayName: "Direct Claude",
+  accentColor: "#cc785c",
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: {
+    status: "authenticated",
+    email: "person@example.com",
+    label: "Max",
+  },
+  checkedAt: new Date(NOW - 10 * MINUTE).toISOString(),
+  models: [],
+  slashCommands: [],
+  skills: [],
+  usageLimits: {
+    checkedAt: new Date(NOW - 10 * MINUTE).toISOString(),
+    windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 70 }],
+    resetCredits: { availableCount: 1, nextCreditId: "credit-1" },
+  },
+  ...over,
+});
 
 const answer = (over: Partial<ForkFleetUsageAnswer> = {}): ForkFleetUsageAnswer => ({
   answeredAt: NOW,
   linked: true,
   machines: [
-    { environmentId: "here" as never, label: "Desk", here: true, state: "answered" },
+    { environmentId: EnvironmentId.make("here"), label: "Desk", here: true, state: "answered" },
     {
-      environmentId: "b" as never,
+      environmentId: EnvironmentId.make("b"),
       label: "Laptop",
       here: false,
       state: "unknown",
@@ -27,11 +72,11 @@ const answer = (over: Partial<ForkFleetUsageAnswer> = {}): ForkFleetUsageAnswer 
       name: "Claude",
       plan: "Max",
       machines: [
-        { environmentId: "here" as never, label: "Desk" },
-        { environmentId: "b" as never, label: "Laptop" },
+        { environmentId: EnvironmentId.make("here"), label: "Desk" },
+        { environmentId: EnvironmentId.make("b"), label: "Laptop" },
       ],
       state: "known",
-      readFrom: { environmentId: "here" as never, label: "Desk" },
+      readFrom: { environmentId: EnvironmentId.make("here"), label: "Desk" },
       ageMs: 3 * MINUTE,
       windows: [
         {
@@ -47,7 +92,7 @@ const answer = (over: Partial<ForkFleetUsageAnswer> = {}): ForkFleetUsageAnswer 
       key: "a2",
       driver: "codex",
       name: "Codex",
-      machines: [{ environmentId: "b" as never, label: "Laptop" }],
+      machines: [{ environmentId: EnvironmentId.make("b"), label: "Laptop" }],
       state: "unknown",
       reason: "Laptop did not answer: It did not answer within 10 seconds.",
       windows: [],
@@ -65,74 +110,128 @@ const received = (
   receivedAt,
 });
 
-const HOUR = 60 * MINUTE;
+describe("mergeFleetPresentations", () => {
+  const identity = "claudeAgent:person@example.com";
+  const deskId = EnvironmentId.make("here");
+  const laptopId = EnvironmentId.make("b");
 
-describe("fleetUsageView", () => {
-  it("shows nothing with no linked machine or no answer, as the tab always was", () => {
-    expect(fleetUsageView(null, NOW)).toBeNull();
-    expect(fleetUsageView(received({ linked: false }), NOW)).toBeNull();
-  });
-
-  it("gives a known account's room left, reset, machines and where it was read", () => {
-    const view = fleetUsageView(received(), NOW);
-    expect(view?.accounts[0]).toEqual({
-      key: "a1",
-      title: "Claude · Max",
-      machinesText: "Used on Desk, Laptop",
-      known: true,
-      detail: "Read 3 min ago on Desk",
-      windows: [{ id: "session", label: "Session", left: 62, resetText: "resets in 90 min" }],
-    });
-  });
-
-  it("gives an unknown account its reason and no number", () => {
-    const view = fleetUsageView(received(), NOW);
-    expect(view?.accounts[1]).toMatchObject({
-      known: false,
-      detail: "Unknown: Laptop did not answer: It did not answer within 10 seconds.",
-      windows: [],
-    });
-  });
-
-  // The answer kept while the server no longer answers: does it age, and go unknown past 30 min?
-  it("ages a kept answer by the time since it arrived", () => {
-    const view = fleetUsageView(received(), NOW + 10 * MINUTE);
-    expect(view?.accounts[0]).toMatchObject({ known: true, detail: "Read 13 min ago on Desk" });
-  });
-
-  it("shows a kept answer unknown past the stale limit, never its old numbers", () => {
-    const view = fleetUsageView(received(), NOW + 3 * HOUR);
-    expect(view?.accounts[0]).toMatchObject({
-      known: false,
-      detail: "Unknown: Last read 3 h ago on Desk, too old to show.",
-      windows: [],
-    });
-  });
-
-  // A kept answer's machine lines and unknown reasons were true when it arrived: do they say so?
-  it("marks a kept answer's machines not refreshed and dates its unknown reasons", () => {
-    const view = fleetUsageView(received(), NOW + 5 * MINUTE);
-    expect(view?.machines[0]).toEqual({
-      environmentId: "here",
-      known: false,
-      text: "Desk (this server): not refreshed for 5 min.",
-    });
-    expect(view?.accounts[1]?.detail).toBe(
-      "Unknown: Laptop did not answer: It did not answer within 10 seconds. (as of 5 min ago)",
-    );
-    expect(fleetUsageView(received(), NOW + MINUTE)?.machines[0]?.known).toBe(true);
-  });
-
-  it("says why a machine is unknown", () => {
-    const view = fleetUsageView(received(), NOW);
-    expect(view?.machines).toEqual([
-      { environmentId: "here", known: true, text: "Desk (this server): answered" },
-      {
-        environmentId: "b",
-        known: false,
-        text: "Laptop: unknown. It did not answer within 10 seconds.",
-      },
+  const directPresentations = (
+    providers: readonly ServerProvider[] = [makeProvider()],
+  ): LimitPresentations =>
+    new Map([
+      [
+        deskId,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: { providers },
+        },
+      ],
     ]);
+
+  it("is a no-op with no answer or no linked machines", () => {
+    const base = directPresentations();
+    expect(mergeFleetPresentations(base, null, NOW)).toEqual({
+      presentations: base,
+      notes: new Map(),
+    });
+    expect(mergeFleetPresentations(base, received({ linked: false }), NOW)).toEqual({
+      presentations: base,
+      notes: new Map(),
+    });
+  });
+
+  it("dedupes shared accounts using the freshest reading, preserves direct details, and adds fleet-only accounts", () => {
+    const data = received();
+    const [claude, codex] = data.answer.accounts;
+    if (!claude || !codex) throw new Error("Missing test accounts");
+    const laptop = { environmentId: laptopId, label: "Laptop" };
+    const shared = {
+      ...claude,
+      key: hashShared(identity),
+      readFrom: laptop,
+    };
+    const remoteOnly = {
+      ...codex,
+      state: "known" as const,
+      readFrom: laptop,
+      ageMs: 4 * MINUTE,
+      windows: claude.windows,
+    };
+    const fleet = received({ accounts: [shared, remoteOnly] });
+
+    const { presentations, notes } = mergeFleetPresentations(directPresentations(), fleet, NOW);
+    const accounts = collectLimitAccounts(presentations);
+    expect(accounts).toHaveLength(2);
+
+    const mergedClaude = accounts.find((a) => a.driver === "claudeAgent");
+    expect(mergedClaude).toMatchObject({
+      key: `${deskId}:claude`,
+      displayName: "Direct Claude",
+      email: "person@example.com",
+      accentColor: "#cc785c",
+      environments: [
+        { environmentId: deskId, label: "Desk" },
+        { environmentId: laptopId, label: "Laptop" },
+      ],
+      redeem: { environmentId: deskId, input: { instanceId: "claude" } },
+      limits: {
+        windows: claude.windows,
+        resetCredits: { availableCount: 1, nextCreditId: "credit-1" },
+      },
+    });
+    expect(notes.get(mergedClaude!.key)).toBe("on Laptop, 3 min ago");
+
+    const mergedCodex = accounts.find((a) => a.driver === "codex");
+    expect(mergedCodex).toMatchObject({
+      displayName: "Codex",
+      environments: [{ environmentId: laptopId, label: "Laptop" }],
+      limits: { windows: claude.windows },
+    });
+    expect(notes.get(mergedCodex!.key)).toBe("on Laptop, 4 min ago");
+  });
+
+  it("respects environment selection, hidden drivers, and drops stale fleet readings past 30 min", () => {
+    const data = received();
+    const [claude, codex] = data.answer.accounts;
+    if (!claude || !codex) throw new Error("Missing test accounts");
+    const laptop = { environmentId: laptopId, label: "Laptop" };
+    const shared = { ...claude, key: hashShared(identity), readFrom: laptop };
+    const remoteOnly = {
+      ...codex,
+      state: "known" as const,
+      readFrom: laptop,
+      ageMs: 4 * MINUTE,
+      windows: claude.windows,
+    };
+    const fleet = received({ accounts: [shared, remoteOnly] });
+
+    // Environment filter restricted to Desk ignores Laptop's fresher reading and Laptop-only Codex.
+    const deskOnly = mergeFleetPresentations(directPresentations(), fleet, NOW, {
+      selectedEnvironmentIds: new Set([deskId]),
+      hiddenDrivers: new Set(),
+    });
+    const deskAccounts = collectLimitAccounts(deskOnly.presentations);
+    expect(deskAccounts).toHaveLength(1);
+    expect(deskAccounts[0]?.limits.windows[0]?.usedPercent).toBe(70);
+    expect(deskOnly.notes.get(deskAccounts[0]!.key)).toBe("on Desk, 10 min ago");
+
+    // Hidden codex excludes remote-only Codex.
+    const hiddenCodex = mergeFleetPresentations(directPresentations(), fleet, NOW, {
+      selectedEnvironmentIds: null,
+      hiddenDrivers: new Set([ProviderDriverKind.make("codex")]),
+    });
+    expect(collectLimitAccounts(hiddenCodex.presentations).map((a) => a.driver)).toEqual([
+      "claudeAgent",
+    ]);
+
+    // Past 30 min: kept fleet answer goes stale -> direct Claude falls back to direct reading,
+    // and remote-only Codex leaves the bars and surfaces as a notice with no numbers.
+    const stale = mergeFleetPresentations(directPresentations(), fleet, NOW + HOUR);
+    const staleAccounts = collectLimitAccounts(stale.presentations);
+    expect(staleAccounts).toHaveLength(1);
+    expect(staleAccounts[0]?.limits.windows[0]?.usedPercent).toBe(70);
+    const notices = collectLimitNotices(stale.presentations);
+    expect(notices.some((line) => line.includes("too old to show"))).toBe(true);
   });
 });
 
