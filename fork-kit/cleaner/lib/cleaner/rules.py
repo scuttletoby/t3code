@@ -1241,6 +1241,32 @@ def plan_worktrees(cfg, facts, plan, measure):
                 plan.items.append(Item(kind, path, 'worktrees', why, look.size, look))
             if kind == 'clone' and repo.merged_branches and refusal is not None:   # a clone that goes takes its branches
                 plan_branches(cfg, facts, repo, path, plan)
+        for clone in repo.clones:
+            plan_clone_branches(cfg, facts, repo, clone, plan)
+
+
+def plan_clone_branches(cfg, facts, repo, clone, plan):
+    """The merged branches of a clone `clones` names (the clone the worktrees in root were made from): the clone
+    itself is never a candidate, only its branches, on the same checks as those of a clone in root."""
+    refusal = other_clone_refusal(repo, clone)
+    if refusal is not None:
+        plan.kept.append(Kept(f'branches in {clone}', 'worktrees', refusal.code, refusal.detail, 0))
+        return
+    plan_branches(cfg, facts, repo, clone, plan)
+
+
+def other_clone_refusal(repo, clone):
+    """Why the branches of a clone `clones` names are not looked at: it is not a full clone (missing, a worktree,
+    a plain folder), git cannot read it, or its origin is another repository. None when they are."""
+    try:
+        if tree_kind(clone) != 'clone':
+            return Refusal('not a clone', 'no .git folder there (gone, a worktree or a plain folder)')
+        origin = origin_url(clone)
+    except Unreadable as ex:
+        return Refusal('could not read', f'git: {ex}')
+    if not same_repo(origin, repo.github):
+        return Refusal('another repository', f'its origin is {origin or "not set"}, not {repo.github}')
+    return None
 
 
 def recheck_tree(cfg, facts, item):
@@ -1276,8 +1302,8 @@ def delete_clone(item):
 
 # --- merged branches (the worktrees rule, `mergedBranches`) --------------------------------------------------------
 # `git worktree remove` leaves the worktree's branch in its clone. With `mergedBranches` on, a later run deletes such
-# a branch of a clone directly in the root once it is finished the way a worktree is, and once nothing it or its
-# reflog names would be lost: every one of those commits is on GitHub right now.
+# a branch of a clone directly in the root, or of a clone `clones` names, once it is finished the way a worktree is,
+# and once nothing it or its reflog names would be lost: every one of those commits is on GitHub right now.
 def branch_label(clone, branch):
     return f'branch {branch} in {clone}'
 
@@ -1436,7 +1462,7 @@ def recheck_branch(cfg, facts, item):
     """The branch read again: the commit it points at now is the one the delete removes it at, and the one its log
     line names. Several repositories may share one folder: the one whose clone it is judges it."""
     for repo in cfg.repos:
-        if repo.root == os.path.dirname(item.path) and repo.merged_branches:
+        if (repo.root == os.path.dirname(item.path) or item.path in repo.clones) and repo.merged_branches:
             try:
                 if tree_kind(item.path) != 'clone':
                     return Refusal('not a candidate', 'no longer a clone')
@@ -1452,7 +1478,7 @@ def recheck_branch(cfg, facts, item):
                 item.why = branch_why(why, item.oid)
             return refusal
     return Refusal('not a candidate', 'no repository in the machine file that deletes merged branches in this folder '
-                   'has this clone')
+                   'or names it in clones has this clone')
 
 
 def delete_branch(item):
