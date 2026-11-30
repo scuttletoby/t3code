@@ -616,7 +616,9 @@ class Tool:
             item = {'id': item_id, 'title': f'Rebase #{n} onto {self.branch}', 'kind': 'writer', 'pr': n,
                     'brief': brief,
                     'priority': w.get('priority', self.cu['priority'])}
-            for k in ('machines', 'account', 'model', 'effort', 'role', 'isolation'):
+            # parentThreadId/parentEnvironmentId: the thread the writer reports to (else the filler's parentThreadId)
+            for k in ('machines', 'account', 'model', 'effort', 'role', 'isolation', 'parentThreadId',
+                      'parentEnvironmentId'):
                 if k in w:
                     item[k] = w[k]
             write_json(item_path, item)
