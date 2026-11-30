@@ -5,7 +5,8 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
+import unittest
 
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
@@ -48,10 +49,20 @@ class FakeApi:
         self.crash_after_start = False
         self.notified = []      # (parent, requestId, text) of every message sent
         self.notify_refuse = None   # None: sent; 'gone': this T3 has no notify route; else a refusal code
+        self.steps = []         # the rows /api/fork/pr-steps answers
+        self.steps_calls = []   # every steps request body
+        self.steps_answer = None    # an answer given instead of the rows (a refusal)
+        self.steps_down = False     # the route answers 502 (GitHub down there)
+        self.steps_cut = False
+        self.steps_contract = 2
         self.others = {}        # another parent's children (an old parent after a handover)
+        self.own = {}           # parent -> its children: a live parent other than the config's (its starts go here)
+        self.settled_ids = set()   # parents settled by hand (one of own, or the config's)
         self.gone = set()       # parents that are gone or archived (404 parent_missing)
         self.link_status = {}   # environmentId -> 'unreachable' | 'expired' (others: reachable); None: no route
         self.links_asked = 0
+        self.mem = None         # environmentId -> its memory answer; None: this T3 has no memory route
+        self.mem_asked = []     # the environment ids of every memory call
 
     def children(self, parent):
         if self.down:
@@ -60,7 +71,9 @@ class FakeApi:
             raise sf.ApiError(f'parent thread {parent}: parent_missing', 'parent_missing')
         if parent in self.others:
             return {'children': list(self.others[parent]), 'parentSettled': True}
-        return {'children': list(self.live), 'parentSettled': self.settled}
+        if parent in self.own:
+            return {'children': list(self.own[parent]), 'parentSettled': parent in self.settled_ids}
+        return {'children': list(self.live), 'parentSettled': self.settled or parent in self.settled_ids}
 
     def start(self, body):
         if self.down:
@@ -83,19 +96,34 @@ class FakeApi:
             return {'state': 'refused', 'code': code, 'message': msg}
         if rid not in self.by_request:
             self.by_request[rid] = f'task-{len(self.by_request) + 1}'
-            self.live.append({'taskId': self.by_request[rid], 'status': 'running', 'live': True,
-                              'environmentId': env})
+            self.own.get(body['parentThreadId'], self.live).append(
+                {'taskId': self.by_request[rid], 'status': 'running', 'live': True, 'environmentId': env})
         if self.crash_after_start:
             self.crash_after_start = False
             raise Crash()
         return {'state': 'started', 'taskId': self.by_request[rid], 'childThreadId': 'thread-' + self.by_request[rid]}
 
 
+    def pr_steps(self, body):
+        self.steps_calls.append(body)
+        if self.down or self.steps_down:
+            raise sf.ApiError('POST /api/fork/pr-steps: HTTP 502')
+        if self.steps_answer is not None:
+            return self.steps_answer
+        return {'state': 'ok', 'contract': self.steps_contract, 'sweptAt': '2026-11-21T12:00:00Z',
+                'cut': self.steps_cut, 'steps': list(self.steps)}
+
     def links(self):
         self.links_asked += 1
         if self.down or self.link_status is None:
             raise sf.ApiError('GET /api/fork/delegate/links: HTTP 404')
         return dict({'env-north': 'reachable'}, **self.link_status)
+
+    def memory(self, parent, envs):
+        self.mem_asked.append(list(envs))
+        if self.down or self.mem is None:
+            raise sf.ApiError('GET /api/fork/delegate/memory: HTTP 404')
+        return {e: dict(environmentId=e, **self.mem[e]) for e in envs if e in self.mem}
 
     def notify(self, parent, request_id, text):
         if self.down or self.notify_refuse == 'gone':
@@ -112,22 +140,64 @@ class FakeWorld:
         self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]}
         self.gh_calls = []
         self.gh_down = False
+        self.files_down = False   # gh cannot list a pull request's files
         self.capacity = {}      # command tuple -> (rc, out)
+        self.ran = []           # every capacity command asked, in order
+        self.logs = {}          # job id -> its log text
         self.now = lambda: NOW
+        # this machine's memory (read_local_memory's answer), or an exception it raises
+        self.local_memory = {'availableMb': 64000, 'totalMb': 65536, 'swapFreeMb': 8000, 'swapTotalMb': 8192,
+                             'pressure': 'none'}
+        self.memory_reads = 0
+        self.token_scopes = ['repo']
+        self.scope_reads = 0
+
+    def memory(self):
+        self.memory_reads += 1
+        if isinstance(self.local_memory, Exception):
+            raise self.local_memory
+        return dict(self.local_memory)
+
+    def scopes(self):
+        self.scope_reads += 1
+        return self.token_scopes
 
     def gh(self, args):
         self.gh_calls.append(args)
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
         if args[0] == 'pr':
+            if self.files_down and 'files' in args:
+                raise RuntimeError('gh: HTTP 502')
             p = self.prs[int(args[2])]
-            return {'state': p['state'], 'headRefOid': p['headRefOid']}
+            return {'state': p['state'], 'headRefOid': p['headRefOid'], 'isDraft': p.get('draft', False),
+                    'labels': [{'name': x} for x in p.get('labels', [])],
+                    'files': [{'path': x} for x in p.get('files', [])]}
+        if args[:2] == ['api', '-X']:
+            return {}
+        m = re.match(r'^repos/[^/]+/[^/]+/pulls/(\d+)$', args[1]) if len(args) > 1 else None
+        if m:
+            if int(m.group(1)) not in self.prs:
+                raise RuntimeError('gh: HTTP 404')
+            p = self.prs[int(m.group(1))]
+            return {'state': 'open' if p['state'] == 'OPEN' else 'closed', 'merged': p['state'] == 'MERGED',
+                    'draft': p.get('draft', False),
+                    'head': {'sha': p['headRefOid'], 'repo': {'full_name': p.get('headRepo', 'example/app')}},
+                    'base': {'repo': {'full_name': 'example/app'}},
+                    'labels': [{'name': x} for x in p.get('labels', [])]}
         for n, p in self.prs.items():
             if f'/commits/{p["headRefOid"]}/' in args[1]:
                 return p.get('checks', [])
         return []
 
+    def gh_text(self, args):
+        self.gh_calls.append(args)
+        if self.gh_down:
+            raise RuntimeError('gh: could not connect')
+        return self.logs[args[1].split('/')[-2]]
+
     def run(self, args):
+        self.ran.append(list(args))
         return self.capacity.get(tuple(args), (0, 'available=5000MB swapfree=4000MB\nOK\n'))
 
 
@@ -399,12 +469,43 @@ class Caps(Base):
         self.assertEqual(req['machines']['local']['refusals'], 3)          # the third wait: 4 minutes
         self.assertNotEqual(req['requestId'], self.w.api.starts[0]['requestId'])
 
-    def test_a_parent_settled_by_hand_stops_the_run(self):
-        self.w.api.settled = True
-        self.item('w1')
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.w.api.starts, [])
-        self.assertTrue(any('was settled by hand (handed over to a new orchestrator?)' in l for l in self.log_lines()))
+    def test_each_item_starts_under_its_own_parent_and_a_settled_or_gone_one_stops_only_its_items(self):
+        # item id -> (its parent fields, the parent its start names or None: kept, its log line). One pool of slots.
+        rows = {
+            'mine': ({'parentThreadId': 'thread-reviews'}, 'thread-reviews', 'started mine'),
+            'plain': ({}, 'thread-orch', 'started plain'),                       # no field: the config's
+            'stray': ({'parentThreadId': 'thread-x'}, None,
+                      'refused stray.json: its parent thread thread-x is not in the config\'s "parents" list'),
+            'held': ({'parentThreadId': 'thread-ops'}, None,
+                     'waiting held: its parent thread thread-ops was settled by hand'),
+            'lost': ({'parentThreadId': 'thread-old'}, None, 'waiting lost: its parent thread thread-old is gone'),
+            'far': ({'parentThreadId': 'thread-reviews', 'parentEnvironmentId': 'env-north'}, None,
+                    'refused far.json: its parent thread lives on environment env-north'),
+        }
+        self.cfg['parents'] = [{'id': t, 'name': t[7:]} for t in ('thread-reviews', 'thread-ops', 'thread-old')]
+        self.w.api.own = {'thread-reviews': [], 'thread-ops': []}
+        self.w.api.settled_ids, self.w.api.gone = {'thread-ops'}, {'thread-old'}
+        for iid, (fields, _, _) in rows.items():
+            self.item(iid, **fields)
+        self.assertEqual(self.run_filler(), 0)
+        for iid, (_, parent, line) in rows.items():
+            with self.subTest(iid):
+                asked = [b['parentThreadId'] for b in self.w.api.starts if b['task']['title'] == f'Task {iid}']
+                self.assertEqual(asked, [parent] if parent else [])
+                self.assertEqual(os.path.exists(os.path.join(self.q, iid + '.json')), parent is None)
+                self.assertTrue(any(line in l for l in self.log_lines()), line)
+        with open(os.path.join(self.q, 'started', 'mine.json')) as f:
+            self.assertEqual(json.load(f)['parentThreadId'], 'thread-reviews')
+        self.assertEqual(len(self.w.api.own['thread-reviews']), 1)   # its child, counted in the shared pool
+        # The config's parent settled: only items that fall back to it wait; another parent's start goes on.
+        self.w.api.settled_ids.add('thread-orch')
+        self.item('plain2')
+        self.item('mine2', parentThreadId='thread-reviews')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertIn('mine2', self.started_ids())
+        self.assertNotIn('plain2', self.started_ids())
+        self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled by hand' in l
+                            for l in self.log_lines()))
 
     def test_the_token_file_must_be_private(self):
         path = self.write('token', 'secret-token-value\n')
@@ -417,13 +518,16 @@ class Caps(Base):
         os.chmod(path, 0o600)
         self.assertEqual(api._token(), 'secret-token-value')
 
-    def test_a_gone_parent_stops_the_run(self):
-        self.w.api.refuse[None] = ('parent_missing', 'no such thread')
-        self.item('w1', priority=2)
-        self.item('w2', priority=1)
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(len(self.w.api.starts), 1)
-        self.assertTrue(any('stopped this run: the parent thread is gone' in l for l in self.log_lines()))
+    def test_a_parent_gone_at_its_start_keeps_its_items_and_the_others_start(self):
+        self.w.api.refuse_next = [('parent_missing', 'no such thread')]
+        self.w.api.own = {'thread-reviews': []}
+        self.item('w1', priority=3)
+        self.item('w2', priority=2)
+        self.item('w3', priority=1, parentThreadId='thread-reviews')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1', 'Task w3'])   # w2 not asked
+        self.assertEqual(self.started_ids(), ['w3'])
+        self.assertTrue(any('waiting w2: its parent thread thread-orch is gone' in l for l in self.log_lines()))
 
 
 class Usage(Base):
@@ -991,7 +1095,7 @@ class StopsHalfWay(Base):
                             'did not answer' in l for l in self.log_lines()), self.log_lines())
         self.assertFalse(any('parent idle' in l for l in self.log_lines()))
 
-    def test_a_settled_parent_stops_before_a_left_over_start_is_asked(self):
+    def test_a_settled_parent_keeps_its_left_over_start_unasked(self):
         self.item('w1')
         real = self.w.api.start
         self.w.api.start = lambda body: (_ for _ in ()).throw(Crash())
@@ -999,8 +1103,11 @@ class StopsHalfWay(Base):
             self.run_filler()
         self.w.api.start = real
         self.w.api.settled = True
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.run_filler(), 0)
+        self.assertTrue(self.w.api.starts and all(b.get('lookupOnly') for b in self.w.api.starts))   # only looked up
+        self.assertEqual(self.w.api.by_request, {})
+        self.assertTrue(any('kept the intent for w1 on local: its parent thread thread-orch was settled' in l
+                            for l in self.log_lines()))
 
     def test_a_left_over_start_of_an_old_parent_is_only_looked_up(self):
         # started under thread-orch, answer lost, then the config names a new orchestrator
@@ -1274,6 +1381,10 @@ class BrokenQueueFiles(Base):
         r = subprocess.run([sys.executable, '-I', '-B', BIN, '--config', cfg], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertIn('"stateDir" is required', r.stderr)
+        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, **bad))))
 
     def test_an_item_whose_id_was_already_started_is_refused(self):
         self.cfg['machines']['north']['maxAgents'] = 0
@@ -1283,6 +1394,216 @@ class BrokenQueueFiles(Base):
         self.run_filler()
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertTrue(any('refused w1.json: started/w1.json exists' in l for l in self.log_lines()))
+
+
+class ItemCapacity(Base):
+    """An item's own capacityMb: the machine's capacity rule asked with that number in place of the kind's."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['cap', '1536'], 'mbArg': True}
+
+    def test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes(self):
+        self.w.capacity[('cap', '3072')] = (1, 'available=2000MB swapfree=900MB\nNOT OK\n')
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.w.ran, [['cap', '3072']])          # the item's number, not the kind's 1536
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertFalse(os.listdir(os.path.join(self.state, 'inflight'))
+                         if os.path.isdir(os.path.join(self.state, 'inflight')) else [])
+        waiting = [l for l in self.log_lines() if 'waiting w1:' in l]
+        self.assertEqual(len(waiting), 1)
+        self.assertIn('waiting for 3072 MB on local: local capacity NOT OK (cap 3072)', waiting[0])
+        self.run_filler()                                         # nothing new: logged once
+        self.assertEqual(sum('waiting w1:' in l for l in self.log_lines()), 1)
+        self.w.capacity[('cap', '3072')] = (0, 'available=4000MB swapfree=900MB\nOK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.w.ran[-1], ['cap', '3072'])
+
+    def test_an_item_without_capacity_mb_is_checked_with_the_kind_number_as_before(self):
+        self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.w.ran, [['cap', '1536']])
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.item('w2')
+        self.run_filler()
+        self.assertTrue(any('waiting w2: no machine has room (' in l and 'local capacity NOT OK (cap 1536)' in l
+                            for l in self.log_lines()))
+        self.assertFalse(any('MB on local' in l for l in self.log_lines()))
+
+    def test_a_free_rule_takes_the_number_as_its_available_mb(self):
+        # the default rule: ['cap'] (no number to replace) with free availableMb 1024, swapfreeMb 1024
+        self.w.capacity[('cap',)] = (1, 'available=1500MB swapfree=1100MB\nNOT OK\n')
+        self.item('l1', kind='lens', capacityMb=2048)
+        self.item('l0', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0'])              # 1500 >= 1024: the kind's rule passes
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 2048 MB on local: local low on memory '
+                            '(available=1500MB' in l for l in self.log_lines()))
+        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=500MB\nNOT OK\n')
+        self.run_filler()                                         # swapfree keeps the rule's own 1024
+        self.assertEqual(self.started_ids(), ['l0'])
+        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0', 'l1'])
+
+    def test_a_smaller_capacity_mb_never_lowers_the_rule_number(self):
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap',)] = (1, 'available=600MB swapfree=1100MB\nNOT OK\n')
+        self.item('w1', capacityMb=256)
+        self.item('l1', kind='lens', capacityMb=512)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])                   # the rule's 1536 and 1024 are the floor
+        self.assertIn(['cap', '1536'], self.w.ran)
+        self.assertNotIn(['cap', '256'], self.w.ran)
+        lines = self.log_lines()
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 1536 MB on local: local capacity NOT OK (cap 1536)'
+                            in l for l in lines))
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 1024 MB on local: local low on memory' in l
+                            for l in lines))
+        self.w.capacity[('cap', '1536')] = (0, 'OK\n')
+        self.w.capacity[('cap',)] = (1, 'available=1100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'w1'])
+
+    def test_a_trailing_number_is_replaced_only_when_the_rule_says_it_is_mb(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['memcheck', '--timeout', '30']}
+        self.item('w1', capacityMb=3072, priority=1)
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertEqual(self.w.ran, [['memcheck', '--timeout', '30']])   # for w0 only, and never --timeout 3072
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 3072 MB on local: its capacity rule (memcheck '
+                            '--timeout 30) does not end in an MB number to replace' in l for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_a_t3_capacity_rule_needs_no_change_and_mb_arg_false_turns_it_off(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['/usr/local/bin/t3-capacity', '1536']}
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.ran, [['/usr/local/bin/t3-capacity', '3072']])
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['t3-capacity', '1536'], 'mbArg': False}
+        self.item('w2', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertTrue(any('waiting w2:' in l and 'does not end in an MB number to replace' in l
+                            for l in self.log_lines()))
+
+    def test_a_command_that_is_only_a_number_is_not_replaced(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['1536'], 'mbArg': True}
+        self.item('w1', capacityMb=3072)
+        self.run_filler()
+        self.assertEqual(self.w.ran, [])                          # the program itself is never swapped
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting w1:' in l and 'does not end in an MB number to replace' in l
+                            for l in self.log_lines()))
+
+    def test_a_rule_with_no_number_to_replace_never_passes_for_it(self):
+        self.cfg['machines']['local']['capacity']['writer'] = {'command': ['sh', '-c', 'cap 1536']}
+        self.item('w1', capacityMb=3072, priority=1)
+        self.item('w0')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertEqual(self.w.ran, [['sh', '-c', 'cap 1536']])  # asked once, for w0 only
+        self.assertTrue(any('waiting w1:' in l and 'waiting for 3072 MB on local: its capacity rule (sh -c cap '
+                            '1536) does not end in an MB number to replace' in l for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_a_machine_without_a_capacity_rule_checks_nothing_for_it_as_for_any_item(self):
+        self.cfg['machines']['north']['maxAgents'] = 2
+        self.item('w1', capacityMb=3072, machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertFalse([c for c in self.w.ran if c[0] == 'cap' and len(c) > 1])   # local's writer rule: not asked
+
+    def test_a_backlog_item_asks_for_its_own_number_too(self):
+        backlog = os.path.join(self.tmp, 'backlog')
+        self.cfg['backlogDir'] = backlog
+        self.w.capacity[('cap', '4096')] = (1, 'NOT OK\n')
+        self.item('b1', capacityMb=4096, folder=backlog)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting for 4096 MB on local' in l for l in self.log_lines()))
+
+    def test_a_bad_capacity_mb_is_refused_with_a_message_and_kept(self):
+        for name, val in (('zero', 0), ('neg', -512), ('text', '3072'), ('flag', True), ('half', 1536.5),
+                          ('list', [3072])):
+            self.item(name, capacityMb=val)
+        self.write('queue/inf.json', '{"id": "inf", "title": "t", "kind": "writer", "brief": "%s", '
+                   '"capacityMb": Infinity}' % self.rules)
+        self.item('whole', capacityMb=2048.0)
+        self.w.capacity[('cap', '2048')] = (0, 'OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['whole'])
+        self.assertEqual(self.w.ran, [['cap', '2048']])
+        lines = self.log_lines()
+        for name in ('zero', 'neg', 'text', 'flag', 'half', 'list', 'inf'):
+            self.assertTrue(any(f'refused {name}.json: "capacityMb" must be a whole number of MB above 0' in l
+                                and l.endswith('; kept') for l in lines), name)
+            self.assertTrue(os.path.exists(os.path.join(self.q, name + '.json')))
+        self.run_filler()
+        self.assertEqual(self.log_lines(), lines)
+
+    def test_a_whole_float_available_mb_is_read_like_capacity_mb(self):
+        # 1024.0 is 1024, as capacityMb 2048.0 is 2048: the item's larger number still goes in its place
+        self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = 1024.0
+        self.w.capacity[('cap',)] = (1, 'available=1500MB swapfree=1100MB\nNOT OK\n')
+        self.item('l1', kind='lens', capacityMb=3072, priority=1)
+        self.item('l0', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0'])              # 1500 >= 1024; 1500 < 3072
+        self.assertTrue(any('waiting l1:' in l and 'waiting for 3072 MB on local: local low on memory '
+                            '(available=1500MB' in l for l in self.log_lines()))
+        self.w.capacity[('cap',)] = (1, 'available=3100MB swapfree=1100MB\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l0', 'l1'])
+
+    def test_an_unreadable_available_mb_makes_the_item_wait_and_the_run_goes_on(self):
+        # the default rule (['cap'], no MB argument) with a free part whose availableMb is not a whole number
+        for bad in ('1k', 1536.5, True, [1024], None):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = bad
+                self.w.capacity[('cap',)] = (0, 'available=1500MB swapfree=1100MB\nOK\n')
+                self.w.capacity[('cap', '1536')] = (0, 'OK\n')
+                self.item('l1', kind='lens', capacityMb=3072, priority=1)
+                self.item('w1')
+                self.run_filler()                                 # does not raise
+                self.assertEqual(self.started_ids(), ['w1'])      # the run goes on to the next item
+                self.assertNotIn(['cap'], self.w.ran)             # the check is not run on a number it cannot read
+                self.assertTrue(any('waiting l1:' in l and 'waiting for 3072 MB on local: local capacity unreadable '
+                                    '(free.availableMb' in l for l in self.log_lines()), self.log_lines())
+                self.assertTrue(os.path.exists(os.path.join(self.q, 'l1.json')))
+
+    def test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number(self):
+        path = os.path.join(self.tmp, 'config.json')
+        free = self.cfg['machines']['local']['capacity']['default']['free']
+        for key in ('availableMb', 'swapfreeMb'):
+            for bad in ('1k', '1024', 1536.5, True, -1, [1024], None):
+                with self.subTest(key=key, bad=bad):
+                    free[key] = bad
+                    with open(path, 'w') as fh:
+                        json.dump(self.cfg, fh)
+                    with self.assertRaises(sf.ConfigError) as e:
+                        sf.load_config(path)
+                    self.assertIn(f'"machines.local.capacity.default.free.{key}" must be a whole number of MB',
+                                  str(e.exception))
+            free[key] = 1024.0                                    # a whole float loads
+            with open(path, 'w') as fh:
+                json.dump(self.cfg, fh)
+            sf.load_config(path)
+        self.cfg['machines']['local']['capacity']['default']['free'] = [1024]
+        with open(path, 'w') as fh:
+            json.dump(self.cfg, fh)
+        with self.assertRaises(sf.ConfigError) as e:
+            sf.load_config(path)
+        self.assertIn('"machines.local.capacity.default.free" must be an object', str(e.exception))
 
 
 class Lenses(Base):
@@ -1571,6 +1892,13 @@ class IdleAlarm(Base):
         self.assertEqual(len(self.w.api.notified), 2)
         self.assertEqual(len(self.alarm_lines()), 2)        # every alarm is logged
         self.assertTrue(all('idle alarm sent to thread-orch' in l for l in self.alarm_lines()))
+        # idleAlarm.to: each parent named there gets it; a settled one is skipped, and the log says so
+        self.cfg['idleAlarm'] = {'to': ['thread-orch', 'thread-reviews']}
+        self.w.api.own, self.w.api.settled_ids = {'thread-reviews': []}, {'thread-orch'}
+        self.runs(1, start=33)
+        self.assertEqual([n[0] for n in self.w.api.notified[2:]], ['thread-reviews'])
+        self.assertTrue(any('idle alarm NOT sent to thread-orch: its parent thread thread-orch was settled' in l
+                            for l in self.alarm_lines()))
 
     def test_a_busy_run_restarts_the_count(self):
         self.runs(2)
@@ -1691,6 +2019,466 @@ class IdleAlarm(Base):
         self.assertIn('T3: no answer', r.stdout)
         self.assertIn('idle: none (last run); no alarm sent yet', r.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.state, 'idle.json')))
+
+
+H7 = HEAD[:7]
+LENS1 = {'type': 'lens', 'round': 1, 'last': False, 'weight': 'normal', 'lenses': ['code'],
+         'pairs': [{'lens': 'code', 'reviewer': None}]}
+
+
+def critical(lenses, tags=('opus', 'neon'), round_=1):
+    return {'type': 'lens', 'round': round_, 'last': False, 'weight': 'critical', 'lenses': list(lenses),
+            'pairs': [{'lens': lens, 'reviewer': tag} for lens in lenses for tag in tags]}
+
+
+def row(n, step, head=HEAD):
+    return {'number': n, 'url': f'https://github.com/example/app/pull/{n}', 'title': f'Pull {n}', 'head': head,
+            'step': step}
+
+
+class Autostep(Base):
+    """fork issue #862: the filler queues each open pull request's next step itself, from the steps route, once per
+    pull request and head."""
+
+    def setUp(self):
+        super().setUp()
+        self.wrules = self.write('rules/writer-rules.md', 'Writer rules.\n')
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.wrules}
+        self.cancelled = os.path.join(self.tmp, 'cancelled')
+        # GitHub as the rows say: an item checks its pull request again when it starts, a label right before it
+        self.w.prs = {n: green() for n in range(7, 11)}
+
+    def at(self, minutes):
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=minutes)
+
+    def ids(self):
+        """Item ids queued or started."""
+        return sorted(set(self.started_ids()) | {n[:-5] for n in os.listdir(self.q) if n.endswith('.json')})
+
+    def record(self, iid):
+        for d in (self.q, os.path.join(self.q, 'started')):
+            p = os.path.join(d, iid + '.json')
+            if os.path.exists(p):
+                return read(p)
+        raise AssertionError(f'{iid} was not queued')
+
+    def brief(self, iid):
+        with open(self.record(iid)['brief']) as f:
+            return f.read()
+
+    def autostate(self):
+        return read(os.path.join(self.state, 'autostep.json'))
+
+    def label_calls(self):
+        return [c for c in self.w.gh_calls if c[:3] == ['api', '-X', 'POST']]
+
+    # --- the rules ---
+    def test_off_unless_enabled(self):
+        del self.cfg['autostep']
+        self.w.api.steps = [row(7, LENS1)]
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.w.api.steps_calls, [])
+        self.assertEqual(self.ids(), [])
+
+    def test_a_green_head_without_a_lens_queues_one_opus_medium_lens(self):
+        self.w.api.steps = [row(7, LENS1)]
+        self.cfg['autostep']['parentThreadId'] = 'thread-reviews'     # its items report to that thread
+        self.w.api.own = {'thread-reviews': []}
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.w.api.steps_calls, [{
+            'repository': 'example/app', 'configPath': '.github/fork-pr-queue.json',
+            'labels': {'ready': 'fork:merge-ready', 'blocked': 'fork:merge-blocked', 'skip': ['do-not-touch']},
+            'reviewers': {'critical': ['opus', 'neon'], 'normal': ['opus'], 'light': ['opus']}}])
+        iid = f'auto-7-{H7}-lens-r1-code-opus'
+        self.assertEqual(self.ids(), [iid])
+        it = self.record(iid)
+        self.assertEqual((it['kind'], it['role'], it['model'], it['effort']), ('lens', 'review', 'claude-opus-5-5',
+                                                                               'medium'))
+        self.assertEqual((it['parentThreadId'], len(self.w.api.own['thread-reviews'])), ('thread-reviews', 1))
+        self.assertIn(iid, self.started_ids())   # started in the same run
+        b = self.brief(iid)
+        self.assertIn(HEAD, b)
+        self.assertIn('lens code, round 1', b)
+        self.assertIn('Lens rules.', b)   # inlined: a child on another machine cannot read this file
+
+    def test_a_critical_change_gets_opus_high_and_neon_high_on_every_lens(self):
+        self.w.api.steps = [row(7, critical(['state', 'code']))]
+        self.run_filler()
+        self.assertEqual(self.ids(), sorted(f'auto-7-{H7}-lens-r1-{lens}-{tag}' for lens in ('state', 'code')
+                                            for tag in ('opus', 'neon')))
+        neon = self.record(f'auto-7-{H7}-lens-r1-state-neon')
+        self.assertEqual((neon['account'], neon['model'], neon['effort']), ('antigravity', 'gemini-4-neon', 'high'))
+        self.assertEqual(self.record(f'auto-7-{H7}-lens-r1-state-opus')['effort'], 'high')
+
+    def test_a_red_head_queues_a_fix_writer_with_the_failed_log(self):
+        self.w.logs['99'] = '\x1b[31mError: boom in thing.test.ts\x1b[0m\nall fine here\n'
+        failing = [{'name': 'test (2)', 'url': 'https://github.com/example/app/actions/runs/1/job/99'},
+                   {'name': 'outside', 'url': 'https://ci.example/x'}]
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': failing})]
+        self.cfg['autostep']['parentThreadId'] = 'thread-reviews'
+        self.run_filler()
+        iid = f'auto-7-{H7}-fix'
+        self.assertEqual(self.ids(), [iid])
+        self.assertEqual((self.record(iid)['kind'], self.record(iid)['parentThreadId']), ('writer', 'thread-reviews'))
+        b = self.brief(iid)
+        self.assertTrue(b.startswith('Writer rules.'))
+        self.assertIn('Error: boom in thing.test.ts', b)
+        self.assertNotIn('all fine here', b)
+        self.assertNotIn('\x1b', b)
+        self.assertIn('outside: no job log', b)
+        self.assertEqual([c for c in self.w.gh_calls if c[1].endswith('/logs')],
+                         [['api', 'repos/example/app/actions/jobs/99/logs']])
+
+    def test_lens_findings_queue_a_fix_round_that_promises_no_label(self):
+        findings = [{'lens': 'code', 'kind': 'major', 'line': 'the state file is read half-written',
+                     'url': 'https://github.com/example/app/pull/7#c1', 'reviewer': 'neon'}]
+        self.w.api.steps = [row(7, {'type': 'fixRound', 'round': 1, 'last': False, 'findings': findings})]
+        self.run_filler()
+        iid = f'auto-7-{H7}-fixround-r1'
+        self.assertEqual(self.ids(), [iid])
+        b = self.brief(iid)
+        self.assertIn('code (neon) major: the state file is read half-written', b)
+        self.assertNotIn('is labelled ready, with no further lens round', b)
+
+    def test_a_conflicting_or_blocked_pull_request_queues_a_rebase_writer(self):
+        self.w.api.steps = [row(7, {'type': 'rebase', 'why': 'conflicts with its base', 'conflicting': True}),
+                            row(8, {'type': 'rebase', 'why': 'labelled fork:merge-blocked'}, head=HEAD2)]
+        self.run_filler()
+        # catch-up-rebase's id (#1268): one rebase writer per pull request and head, whoever queues it
+        self.assertEqual(self.ids(), [f'rebase-7-{H7}', f'rebase-8-{HEAD2[:7]}'])
+        b = self.brief(f'rebase-7-{H7}')
+        self.assertIn('conflicts with its base', b)
+        self.assertIn('merge-tree --write-tree --merge-base=', b)   # the replay, never a plain merge
+        self.assertIn('fork-follow/pre-', b)
+
+    def test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once(self):
+        self.w.prs[7] = green()
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'lens round 1 clean on this head'})]
+        self.run_filler()
+        self.assertEqual(self.label_calls(), [['api', '-X', 'POST', 'repos/example/app/issues/7/labels', '-f',
+                                               'labels[]=fork:merge-ready']])
+        self.assertEqual(self.ids(), [])
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.steps_calls), 2)
+        self.assertEqual(len(self.label_calls()), 1)
+
+    def test_a_label_that_fails_is_tried_again_next_sweep(self):
+        self.w.prs[7] = green()
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'})]
+        self.w.gh_down = True
+        self.run_filler()
+        self.assertTrue(any('GitHub could not be read' in x for x in self.log_lines()))
+        self.assertEqual(self.label_calls(), [])   # GitHub not read again: no label on an unknown state
+        self.w.gh_down = False
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(len(self.label_calls()), 1)
+
+    def test_skips_and_waits_queue_nothing_and_are_logged_once(self):
+        self.w.api.steps = [row(7, {'type': 'skip', 'why': 'draft'}),
+                            row(8, {'type': 'wait', 'why': 'ci-result is pending'})]
+        self.run_filler()
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(self.ids(), [])
+        self.assertEqual(len([x for x in self.log_lines() if 'autostep #8: wait' in x]), 1)
+
+    def test_the_request_names_the_repository_labels_and_config(self):
+        self.cfg['autostep'].update(repository='acme/other', configPath='.github/q.json',
+                                    labels={'ready': 'r', 'blocked': 'b', 'skip': ['hands-off']})
+        self.run_filler()
+        self.assertEqual(self.w.api.steps_calls[0]['repository'], 'acme/other')
+        self.assertEqual(self.w.api.steps_calls[0]['configPath'], '.github/q.json')
+        # do-not-touch always stays: a config adds hands-off labels, never drops it
+        self.assertEqual(self.w.api.steps_calls[0]['labels'],
+                         {'ready': 'r', 'blocked': 'b', 'skip': ['do-not-touch', 'hands-off']})
+
+    # --- once per pull request and head ---
+    def test_never_twice_for_the_same_pull_request_and_head(self):
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.w.api.live = []   # the lens finished; GitHub has not shown its report yet
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.w.api.steps = [row(7, LENS1, head=HEAD2)]   # a new head is a new step
+        self.at(20)
+        self.run_filler()
+        self.assertIn(f'auto-7-{HEAD2[:7]}-lens-r1-code-opus', self.ids())
+
+    def test_sweeps_only_when_due(self):
+        self.w.api.steps = [row(7, {'type': 'wait', 'why': 'x'})]
+        for m in (0, 1, 4):
+            self.at(m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.steps_calls), 1)
+        self.at(5)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.steps_calls), 2)
+
+    def test_a_failed_sweep_is_logged_once_and_the_filling_goes_on(self):
+        self.w.api.steps_down = True
+        self.item('hand-1')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['hand-1'])
+        self.at(5)
+        self.run_filler()
+        self.assertEqual(len([x for x in self.log_lines() if 'no sweep this time' in x]), 1)
+        self.w.api.steps_down = False
+        self.w.api.steps_answer = {'state': 'refused', 'code': 'bad_request', 'message': 'repository must be owner/name'}
+        self.at(10)
+        self.run_filler()
+        self.assertTrue(any('refused: bad_request' in x for x in self.log_lines()))
+
+    # --- the state question ---
+    def test_runs_again_after_a_lost_state_file_without_queueing_twice(self):
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        os.remove(os.path.join(self.state, 'autostep.json'))
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.assertIn(f'7@{HEAD}:lens:r1', self.autostate()['done'])   # written down again
+
+    def test_a_run_stopped_half_way_queues_only_what_is_missing(self):
+        self.w.api.steps = [row(7, critical(['code']))]
+        first = f'auto-7-{H7}-lens-r1-code-opus'
+        self.item(first, kind='lens', autostep={'pr': 7, 'head': HEAD, 'key': f'7@{HEAD}:lens:r1'})
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-lens-r1-code-neon', first])
+        self.assertEqual(self.record(first)['brief'], os.path.join(self.tmp, 'briefs', first + '.md'))   # kept
+
+    def test_an_empty_or_broken_state_file_starts_again_empty(self):
+        for text in ('', '{"done": ', '[]'):
+            with self.subTest(text=text):
+                self.write('state/autostep.json', text)
+                self.w.api.steps = [row(7, LENS1)]
+                self.assertEqual(self.run_filler(), 0)
+                self.assertIn(f'7@{HEAD}:lens:r1', self.autostate()['done'])
+
+    def test_a_newer_state_file_is_neither_swept_nor_written(self):
+        path = self.write('state/autostep.json', '{"version": 2, "done": {}}')
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.w.api.steps_calls, [])
+        with open(path) as f:
+            self.assertEqual(f.read(), '{"version": 2, "done": {}}')
+
+    def test_old_done_steps_are_dropped(self):
+        old = {'version': 1, 'lastSweepAt': '2026-10-01T00:00:00Z',
+               'done': {'5@x:fix': '2026-10-01T00:00:00Z', '6@x:fix': '2026-11-20T00:00:00Z', '7@x:fix': 'junk'}}
+        self.write('state/autostep.json', json.dumps(old))
+        self.run_filler()
+        self.assertEqual(self.autostate()['done'], {'6@x:fix': '2026-11-20T00:00:00Z'})
+
+    # --- hand work and stale items ---
+    def test_work_queued_or_running_for_the_pull_request_holds_its_step(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item('lens-7-code-r1', kind='lens', title='#7 lens code r1')     # queued by hand
+        self.w.api.live = [{'taskId': 'task-h', 'status': 'running', 'live': True, 'title': '#9 fix by hand'}]
+        self.w.api.steps = [row(7, LENS1), row(8, LENS1), row(9, {'type': 'rebase', 'why': 'x', 'conflicting': True})]
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-8-{H7}-lens-r1-code-opus', 'lens-7-code-r1'])
+        self.assertTrue(any('autostep #7: lens' in x and 'lens-7-code-r1' in x for x in self.log_lines()))
+        self.assertNotIn(f'7@{HEAD}:lens:r1', self.autostate()['done'])
+
+    def test_a_moved_head_or_a_hands_off_label_cancels_queued_items_but_not_same_head_work(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        mark = lambda n, k: {'pr': n, 'head': HEAD, 'key': f'{n}@{HEAD}:{k}'}
+        self.item(f'auto-7-{H7}-fix', autostep=mark(7, 'fix'), title='#7 auto fix')
+        self.item(f'auto-8-{H7}-rebase', autostep=mark(8, 'rebase'), title='#8 auto rebase')
+        self.item(f'auto-9-{H7}-lens-r1-code-neon', kind='lens', autostep=mark(9, 'lens:r1'), title='#9 auto lens')
+        self.item(f'auto-10-{H7}-fix', autostep=mark(10, 'fix'), title='#10 auto fix')
+        self.write('state/autostep.json', json.dumps({'version': 1, 'done': {
+            f'7@{HEAD}:fix': '2026-11-21T11:00:00Z', f'8@{HEAD}:rebase': '2026-11-21T11:00:00Z'}}))
+        self.w.api.steps = [row(7, {'type': 'wait', 'why': 'ci pending'}, head=HEAD2),
+                            row(8, {'type': 'skip', 'why': 'labelled do-not-touch'}),
+                            row(9, {'type': 'label', 'why': 'clean'})]
+        self.run_filler()
+        self.assertEqual(sorted(os.listdir(self.cancelled)),
+                         [f'auto-10-{H7}-fix.json', f'auto-7-{H7}-fix.json', f'auto-8-{H7}-rebase.json'])
+        self.assertEqual(self.ids(), [f'auto-9-{H7}-lens-r1-code-neon'])   # the second reviewer of this head stays
+        self.assertEqual(self.label_calls(), [])                           # and the label waits for it
+        self.assertEqual(self.autostate()['done'], {})   # cancelled steps are wanted again later
+
+    def test_a_cut_sweep_cancels_nothing_for_pull_requests_it_did_not_reach(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item(f'auto-10-{H7}-fix', autostep={'pr': 10, 'head': HEAD, 'key': f'10@{HEAD}:fix'})
+        self.w.api.steps_cut = True
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-10-{H7}-fix'])
+
+    def test_a_missing_rules_file_queues_nothing_and_says_so(self):
+        os.remove(self.wrules)
+        self.w.api.steps = [row(7, {'type': 'rebase', 'why': 'x', 'conflicting': True})]
+        self.run_filler()
+        self.assertEqual(self.ids(), [])
+        self.assertTrue(any('writer rules file' in x for x in self.log_lines()))
+        self.assertEqual(self.autostate()['done'], {})
+
+    # --- fix round 1 (security and merge-path lenses): each of these labelled, queued or started what it must not
+    def label_row(self, n=7, head=HEAD):
+        return row(n, {'type': 'label', 'why': 'lens round 1 clean on this head'}, head=head)
+
+    def test_the_label_reads_the_pull_request_again_and_stops_on_any_change(self):
+        cases = {
+            'a moved head': dict(green(HEAD2)),
+            'a draft': dict(green(), draft=True),
+            'do-not-touch': dict(green(), labels=['do-not-touch']),
+            'blocked': dict(green(), labels=['fork:merge-blocked']),
+            'a red check': dict(green(), checks=[{'id': 3, 'status': 'completed', 'conclusion': 'failure'}]),
+            'another repository': dict(green(), headRepo='someone/fork'),
+            'closed': dict(green(), state='CLOSED'),
+        }
+        for name, now in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                self.w.prs[7] = now
+                self.w.api.steps = [self.label_row()]
+                self.run_filler()
+                self.assertEqual(self.label_calls(), [], name)
+                self.assertTrue(any('not labelled fork:merge-ready' in x for x in self.log_lines()), name)
+
+    def test_a_lens_round_that_is_not_a_small_number_never_reaches_a_path(self):
+        for bad in ('../../../escape', '1/../../x', 0, 100, True, None, 1.5):
+            with self.subTest(round=bad):
+                self.setUp()
+                self.w.api.steps = [row(7, dict(LENS1, round=bad)), row(8, {'type': 'fixRound', 'round': bad,
+                                                                            'findings': []}),
+                                    row(9, LENS1)]   # a bad row never stops the others
+                self.run_filler()
+                self.assertEqual(self.ids(), [f'auto-9-{H7}-lens-r1-code-opus'])
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, 'escape')))
+                self.assertTrue(any('cannot read' in x and 'round' in x for x in self.log_lines()))
+
+    def test_a_lens_row_without_a_round_does_not_stop_the_sweep(self):
+        self.w.api.steps = [row(7, {k: v for k, v in LENS1.items() if k != 'round'}), row(8, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-8-{H7}-lens-r1-code-opus'])
+
+    def test_an_unknown_weight_is_refused_never_read_as_normal(self):
+        self.w.api.steps = [row(7, dict(LENS1, weight='heavy'))]
+        self.run_filler()
+        self.assertEqual(self.ids(), [])
+
+    def test_a_config_cannot_give_critical_code_one_reviewer(self):
+        self.cfg['autostep']['reviewers'] = {'critical': [{'tag': 'opus', 'model': 'claude-opus-5-5'}]}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.w.api.steps_calls, [])
+        self.assertTrue(any('critical' in x and 'two reviewers' in x for x in self.log_lines()))
+
+    def test_hand_work_holds_by_every_pull_request_number_it_names(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item('w-fix-7-ci', title='Fix the CI')                           # by its id
+        self.item('hand-8', title='#862 follow-up for PR 8')                  # not the first number
+        self.item('hand-9', title='lenses #900/#9 batch', kind='lens')        # a later #n
+        self.write('queue/lens-watch/10.json', json.dumps({'pr': 10, 'lenses': [{'lens': 'code'}]}))
+        fail = {'type': 'fix', 'failing': []}
+        self.w.api.steps = [row(7, fail), row(8, fail), row(9, LENS1), row(10, LENS1)]
+        self.run_filler()
+        self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [])
+
+    def test_a_catch_up_rebase_writer_holds_the_autostep_rebase_and_the_reverse(self):
+        rebase = {'type': 'rebase', 'why': 'conflicts with its base', 'conflicting': True}
+        # catch-up-rebase queued and ran its writer for this head already (#1268): no second writer
+        self.item(f'rebase-7-{H7}', title='Rebase #7 onto main', pr=7, folder=os.path.join(self.q, 'started'))
+        self.w.api.steps = [row(7, rebase)]
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'rebase-7-{H7}'])
+        self.assertEqual(len(self.w.api.starts), 0)
+        # autostep's own rebase item carries catch-up's id, title and `pr`: catch-up finds it the same way
+        self.w.api.steps = [row(8, rebase)]
+        self.at(10)
+        self.run_filler()
+        it = self.record(f'rebase-8-{H7}')
+        self.assertEqual((it['title'], it['pr']), ('Rebase #8 onto its base', 8))
+
+    def test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()                  # queued, no room yet
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-fix'])
+        self.cfg['machines']['local']['maxAgents'] = 3
+        for now in (green(HEAD2), dict(green(), state='CLOSED'), dict(green(), draft=True),
+                    dict(green(), labels=['do-not-touch'])):
+            with self.subTest(now=now):
+                self.w.prs[7] = now
+                self.at(1)                 # a minute later: no sweep, a fill
+                self.run_filler()
+                self.assertEqual(self.w.api.starts, [])
+
+    def test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops(self):
+        self.w.api.steps = [row(7, critical(['code'], tags=('neon',)))]
+        neon = f'auto-7-{H7}-lens-r1-code-neon'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [neon])
+        self.w.api.live = []               # the Neon run failed or was dropped: no report on the head
+        for minute in (10, 20):            # seen settled, then a whole sweep later still asked: once more
+            self.at(minute)
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [neon, neon + '-again'])
+        self.w.api.live = []
+        for minute in (30, 40, 50):
+            self.at(minute)
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [neon, neon + '-again'])   # never a third, never a label
+        self.assertEqual(self.label_calls(), [])
+        self.assertTrue(any('ran twice on this head' in x for x in self.log_lines()))
+
+    def test_an_answer_of_another_contract_is_refused_whole(self):
+        self.w.prs[7] = green()
+        for contract in (None, 1, 3):
+            with self.subTest(contract=contract):
+                self.w.api.steps_contract = contract
+                self.w.api.steps = [self.label_row(), row(8, {'type': 'fix', 'failing': []})]
+                self.write('state/autostep.json', '')
+                self.run_filler()
+                self.assertEqual(self.label_calls(), [])
+                self.assertEqual(self.ids(), [])
+        self.assertTrue(any('contract' in x for x in self.log_lines()))
+
+    def test_unlabel_and_unblock_take_the_label_off(self):
+        self.w.api.steps = [row(7, {'type': 'unlabel', 'why': 'its own change moved'}),
+                            row(8, {'type': 'unblock', 'why': 'a newer head merges'})]
+        self.run_filler()
+        deletes = [c for c in self.w.gh_calls if c[:3] == ['api', '-X', 'DELETE']]
+        self.assertEqual(deletes, [['api', '-X', 'DELETE', 'repos/example/app/issues/7/labels/fork%3Amerge-ready'],
+                                   ['api', '-X', 'DELETE', 'repos/example/app/issues/8/labels/fork%3Amerge-blocked']])
+
+    def test_a_running_child_of_a_moved_head_is_called_stale(self):
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.w.api.steps = [row(7, {'type': 'wait', 'why': 'ci pending'}, head=HEAD2)]
+        self.at(10)
+        self.run_filler()
+        self.assertTrue(any(f'auto-7-{H7}-fix still runs' in x and 'stale' in x for x in self.log_lines()))
+
+    def test_a_lens_brief_names_the_header_with_the_reviewer_tag(self):
+        self.w.api.steps = [row(7, critical(['code']))]
+        self.run_filler()
+        self.assertIn(f'lens: code · reviewer: neon · read at: {HEAD}', self.brief(f'auto-7-{H7}-lens-r1-code-neon'))
+
+    def test_a_fix_round_brief_lists_at_most_forty_findings(self):
+        findings = [{'lens': 'code', 'kind': 'major', 'line': f'finding {i}', 'url': None} for i in range(100)]
+        self.w.api.steps = [row(7, {'type': 'fixRound', 'round': 1, 'findings': findings})]
+        self.run_filler()
+        b = self.brief(f'auto-7-{H7}-fixround-r1')
+        self.assertIn('finding 39', b)
+        self.assertNotIn('finding 40\n', b)
+        self.assertIn('and 60 more', b)
+
+
+def read(path):
+    with open(path) as f:
+        return json.load(f)
 
 
 class AnyMachine(Base):
@@ -1831,6 +2619,448 @@ class AnyMachine(Base):
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertFalse(any('refused w1' in l for l in self.log_lines()))
 
+    def test_a_retry_from_a_left_over_marker_is_not_refused_for_its_length_with_a_new_preamble(self):
+        # A brief that fit on its first try, then a preamble added before the retry: the two together are over the
+        # limit, but the first start passed the check, and a refusal now would leave its task unrecorded.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'P' * 64 + '\n')}
+        for minutes in (1, 2):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)          # one task in T3, recorded
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertFalse(any('refused w1' in l for l in self.log_lines()))
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w2', machines=['north'])                       # a new start is still checked
+        self.brief('w2', 'x' * (sf.MAX_INLINE - 10))
+        self.run_filler()
+        self.assertTrue(any('refused w2 on north: brief' in l and 'is over 100000 characters' in l
+                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w2.json')))
+
+    def test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused(self):
+        self.write('notes.md', 'notes\n')                        # a file at the top of the home folder
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=9, maxWriters=9)
+        link = os.path.join(tempfile.mkdtemp(prefix='slot-filler-link-'), 'x.md')
+        self.addCleanup(shutil.rmtree, os.path.dirname(link), True)
+        os.symlink(self.rules, link)                              # outside the home folder, to a file in it
+        forms = {'w1': '$HOME/rules/lens-rules.md', 'w2': '${HOME}/rules/lens-rules.md', 'w3': '~/notes.md',
+                 'w4': '$HOME/notes.md', 'w5': link}
+        for iid, path in forms.items():
+            self.item(iid, machines=['north'])
+            self.brief(iid, f'Read {path}, then go.\n')
+        self.item('ok', machines=['north'])                       # not files here, or not this machine's: fine
+        self.brief('ok', f'Clone into $HOME/work/x, ~/nothing.md, ${{HOME}}/no/such.md, $HOMEX/rules/lens-rules.md, '
+                         'see https://example.com/a/b, run /usr/bin/env.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task ok'])
+        for iid, path in forms.items():
+            with self.subTest(iid=iid):
+                self.assertTrue(any(f'refused {iid} on north: brief' in l
+                                    and f'names files only this machine has ({path})' in l for l in self.log_lines()))
+
+    def lose_post_once(self):
+        """The next new POST is lost before it reaches the server (no answer: the marker stays, nothing started)."""
+        real, lost = self.w.api.start, []
+
+        def start(body):
+            if not body.get('lookupOnly') and not lost:
+                lost.append(body)
+                raise sf.ApiError('POST /api/fork/delegate: connection reset')
+            return real(body)
+        self.w.api.start = start
+        return lost
+
+    def server_limit(self):
+        """The real route: the 120,000-character prompt limit is checked while the body is decoded, before the
+        request id is looked up."""
+        real = self.w.api.start
+
+        def start(body):
+            if len(body['task']['task']) > 120_000:
+                self.w.api.starts.append(body)
+                return {'state': 'refused', 'code': 'bad_request', 'message': 'task: longer than 120000 characters'}
+            return real(body)
+        self.w.api.start = start
+
+    def inflight(self):
+        d = os.path.join(self.state, 'inflight')
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_a_retry_resends_the_prompt_its_first_try_checked(self):
+        # The code lens's repro: the first POST is lost, then the brief is edited to name a home file and to be over
+        # the limit (or the item is queued again with the same id and brief). The retry sends what was checked.
+        self.write('notes.md', 'notes\n')
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'short brief\n')
+        lost = self.lose_post_once()
+        self.run_filler()
+        self.assertEqual(self.inflight(), ['w1.json'])
+        self.brief('w1', 'Read ~/notes.md.\n' + 'x' * (sf.MAX_INLINE + 5000))
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'NEW RULES.\n')}
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()
+        sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
+        self.assertEqual(sent, [lost[0]['task']['task']])                  # the first try's text, unchanged
+        self.assertIn('short brief', sent[0])
+        self.assertNotIn('notes.md', sent[0])
+        self.assertNotIn('NEW RULES', sent[0])
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.inflight(), [])
+
+    def test_a_retry_is_never_bigger_than_its_first_try(self):
+        # The first try made the task and its answer was lost; then a 30k preamble is added and the brief grows.
+        # The retry resends the same text, so the server's 120,000 limit (checked before the id) never refuses it.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.server_limit()
+        self.item('w1', machines=['north'])
+        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'P' * 30_000 + '\n')}
+        self.brief('w1', 'x' * (sf.MAX_INLINE * 2))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()
+        sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + 200)
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.inflight(), [])
+
+    def test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking(self):
+        # The server checks the body before it looks the request id up: the first try's task may exist.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.w.api.refuse_next = [('bad_request', 'task: Expected a string')]
+        self.cfg['machines']['local']['maxAgents'] = 3           # room here too: it is never started elsewhere
+        for minutes in (1, 2, 30):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len([b for b in self.w.api.starts if not b.get('lookupOnly')]), 2)   # asked once again
+        self.assertEqual(self.inflight(), ['w1.json'])
+        with open(os.path.join(self.state, 'inflight', 'w1.json')) as f:
+            self.assertEqual(json.load(f)['stopped']['code'], 'bad_request')
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertEqual(len([l for l in self.log_lines() if 'stopped asking for w1 on north' in l]), 1)
+        self.assertFalse(any('fix or remove the queue item' in l for l in self.log_lines()))
+
+    def stop_w1(self, made_task=False, minutes=1):
+        """w1's first try on north is lost (made_task: it made the task and only the answer was lost), then its
+        retry is refused bad_request: the marker is `stopped`."""
+        self.item('w1', machines=['north'])
+        if made_task:
+            self.w.api.crash_after_start = True
+            with self.assertRaises(Crash):
+                self.run_filler()
+        else:
+            self.lose_post_once()
+            self.run_filler()
+        self.w.api.refuse_next = [('bad_request', 'task: Expected a string')]
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=minutes)
+        self.run_filler()
+        with open(os.path.join(self.state, 'inflight', 'w1.json')) as f:
+            self.assertEqual(json.load(f)['stopped']['code'], 'bad_request')
+        return os.path.join(self.state, 'inflight', 'w1.json')
+
+    def test_a_stopped_marker_holds_no_slot(self):
+        # The code lens's repro: north takes 1, w1's first POST is lost, its retry is refused (stopped), and T3 has
+        # no task for it. The server has answered, so a task the first try made would show in T3 as a live child.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.stop_w1()
+        self.item('w2', machines=['north'])
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2'])
+        self.assertEqual(self.inflight(), ['w1.json'])           # still kept for a person, never asked again
+        self.assertFalse(any('north full' in l for l in self.log_lines()))
+
+    def test_a_stopped_marker_whose_task_shows_in_t3_is_counted_once(self):
+        # The first try made the task (its answer was lost): T3 counts it as a live child on north, the marker not.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=2, maxWriters=2)
+        self.stop_w1(made_task=True)
+        self.item('w2', machines=['north'], mtime=1000)
+        self.item('w3', machines=['north'], mtime=1001)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2'])
+        self.assertTrue(any('waiting w3: no machine has room (north full (2/2 agents))' in l
+                            for l in self.log_lines()), self.log_lines())
+
+    def test_status_shows_a_stopped_marker_with_its_reason_and_file(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        mk = self.stop_w1()
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        text = out.getvalue()
+        self.assertIn('in flight: none', text)
+        self.assertIn(f'stopped: w1 on north: its retry was refused bad_request: task: Expected a string; check '
+                      f'north\'s children, then delete {mk}', text)
+
+    def test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        for m in (2, 3, 4):                                       # north idle: its one slot is free
+            self.w.now = lambda m=m: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        text = self.w.api.notified[0][2]
+        self.assertIn('slots idle: north 1/1 agents', text)
+        self.assertIn(f'stopped (a person looks): w1 on north, retry refused bad_request; delete {mk}', text)
+        lines = lambda: [l for l in self.log_lines() if 'stopped asking for w1 on north' in l]
+        self.assertEqual(len(lines()), 1)
+        for m in (60, 600):                                       # the same day: no new line
+            self.w.now = lambda m=m: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual(len(lines()), 1)
+        self.w.now = lambda: NOW + datetime.timedelta(days=1, minutes=1)
+        self.run_filler()
+        self.assertEqual(len(lines()), 2)                         # once a day while it stays
+        self.assertIn('still stopped since 2026-11-21T12:01:00Z', lines()[-1])
+
+    def test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old(self):
+        # A filler killed inside write_json leaves inflight/<id>.json.tmp-<pid>, whole JSON, never renamed: no start
+        # was asked for it yet. It holds no slot on its machine, status leaves it out, and an old one is removed.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        d = os.path.join(self.state, 'inflight')
+        os.makedirs(d, exist_ok=True)
+        ghost = {'item': {'id': 'ghost', 'kind': 'writer'}, 'machine': 'north', 'requestId': 'ghost:1'}
+        old, fresh = os.path.join(d, 'ghost.json.tmp-4242'), os.path.join(d, 'ghost2.json.tmp-4343')
+        for path in (old, fresh):
+            with open(path, 'w') as f:
+                json.dump(ghost, f)
+        t = time.time() - sf.TMP_STALE_S - 60
+        os.utime(old, (t, t))
+        self.assertEqual(sf.Filler(self.cfg, self.w).pinned(), {})
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('in flight: none', out.getvalue())
+        self.item('w2', machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2'])                 # north's one slot was free
+        self.assertFalse(os.path.exists(old))                         # old: a stopped write, removed
+        self.assertTrue(os.path.exists(fresh))                        # may be a write still going on: kept
+        self.assertTrue(any('removed a half-written marker ghost.json.tmp-4242' in l for l in self.log_lines()))
+
+    def test_an_id_that_looks_like_a_tmp_name_keeps_its_marker(self):
+        # Ids may hold ".": the marker of pr-1.json.tmp-7 is inflight/pr-1.json.tmp-7.json. Once old (an unclear
+        # start still waiting) it is a real marker: it holds its slot and is asked again, never cleaned as a tmp.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        iid = 'pr-1.json.tmp-7'
+        self.item(iid, machines=['north'])
+        self.lose_post_once()
+        self.run_filler()
+        d = os.path.join(self.state, 'inflight')
+        mk, tmp = os.path.join(d, iid + '.json'), os.path.join(d, iid + '.json.tmp-99')
+        shutil.copy(mk, tmp)                                          # a stopped write of that same marker
+        t = time.time() - sf.TMP_STALE_S - 60
+        for path in (mk, tmp):
+            os.utime(path, (t, t))
+        f = sf.Filler(self.cfg, self.w)
+        f.clean_tmp()
+        self.assertTrue(os.path.exists(mk))                           # a marker: kept
+        self.assertFalse(os.path.exists(tmp))                         # its old tmp: removed
+        self.assertEqual(f.pinned(), {iid: 'north'})
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertTrue(any(f'asking again for {iid} on north' in l for l in self.log_lines()))
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertFalse(any(f'removed a half-written marker {iid}.json ' in l or l.endswith(f'marker {iid}.json')
+                             for l in self.log_lines()))
+
+    def test_the_idle_alarm_points_below_only_when_a_repeat_is_shown(self):
+        # One repeat is always kept room for after the idle line, before the stopped markers. When even that does
+        # not fit, the alarm says the repeats were cut and where they are named, never "below".
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        d = os.path.dirname(mk)
+        with open(mk) as fh:
+            intent = json.load(fh)
+        for i in range(40):
+            iid = f'stopped-item-with-a-long-name-{i:02d}'
+            with open(os.path.join(d, iid + '.json'), 'w') as fh:
+                json.dump(dict(intent, item=dict(intent['item'], id=iid)), fh)
+        long_wait = 'its last run is still live ' + 'x' * 400               # longer than any stopped entry
+        for repeats, shown in (([('backlog/r0.json', [], long_wait), ('backlog/r1.json', [], long_wait)], True),
+                               ([('backlog/' + 'r' * 1400 + '.json', [], long_wait)], False)):
+            with self.subTest(shown=shown):
+                self.w.api.notified.clear()
+                try:
+                    os.remove(os.path.join(self.state, 'idle.json'))
+                except FileNotFoundError:
+                    pass
+                f = sf.Filler(self.cfg, self.w)
+                f.waiting_repeats = repeats
+                for _ in range(3):
+                    f.idle_check({}, {})
+                self.assertEqual(len(self.w.api.notified), 1)
+                text = self.w.api.notified[0][2]
+                self.assertLessEqual(len(text), sf.NOTIFY_MAX)
+                self.assertIn('Queue work (queue/ or backlog/ of the slot filler) or lower their caps.', text)
+                self.assertIn('41 stopped (a person looks): ', text)
+                if shown:
+                    self.assertIn('(repeats waiting below)', text)
+                    self.assertIn(f' Repeats waiting: backlog/r0.json {long_wait}', text)  # the first one, whole
+                    self.assertLess(text.index('41 stopped'), text.index('Repeats waiting'))
+                else:
+                    self.assertNotIn('below', text)
+                    self.assertNotIn('Repeats waiting', text)
+                    self.assertIn('nothing else ready for those machines (1 repeating item waits, cut here: the '
+                                  'slot filler log names it)', text)
+
+    def test_the_idle_alarm_puts_what_a_person_does_first_when_cut(self):
+        # Many stopped markers and long repeat waits: the message is cut, never the idle line or the action, and
+        # each stopped marker it names is whole; the rest are counted.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 1
+        mk = self.stop_w1()
+        d = os.path.dirname(mk)
+        with open(mk) as f:
+            intent = json.load(f)
+        for i in range(40):
+            iid = f'stopped-item-with-a-long-name-{i:02d}'
+            with open(os.path.join(d, iid + '.json'), 'w') as f:
+                json.dump(dict(intent, item=dict(intent['item'], id=iid)), f)
+        f = sf.Filler(self.cfg, self.w)
+        f.waiting_repeats = [(f'backlog/r{i}.json', [], 'repeats every 60 min, next after 2026-11-21T13:00:00Z')
+                             for i in range(40)]
+        f.idle_check({}, {})
+        f.idle_check({}, {})
+        f.idle_check({}, {})
+        self.assertEqual(len(self.w.api.notified), 1)
+        text = self.w.api.notified[0][2]
+        self.assertLessEqual(len(text), sf.NOTIFY_MAX)
+        self.assertTrue(text.startswith('[slot filler] slots idle: north 1/1 agents'), text[:200])
+        self.assertIn('Queue work (queue/ or backlog/ of the slot filler) or lower their caps.', text)
+        self.assertIn('41 stopped (a person looks): ', text)
+        named = re.findall(r'(\S+) on north, retry refused bad_request; delete (\S+?\.json)', text)
+        self.assertGreater(len(named), 3)
+        for iid, path in named:
+            self.assertEqual(path, os.path.join(d, iid + '.json'))    # each one named is whole
+        self.assertIn(f'and {41 - len(named)} more (slot-filler status lists them all)', text)
+
+    def test_stopped_marker_state(self):
+        # A marker written before `stopped` existed (an unclear start) still holds its slot; one deleted by hand
+        # starts the item again with the same request id, and a task the first try made is found, not doubled.
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=2, maxWriters=2)   # room beside the first try's task
+        mk = self.stop_w1(made_task=True)
+        with open(mk) as f:
+            rid = json.load(f)['requestId']
+        os.remove(mk)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started('w1')['requestId'], rid)
+        self.assertEqual(self.inflight(), [])
+        # an old unclear marker (no `stopped`, or a `stopped` that is not a record) still holds its slot
+        for c in self.w.api.live:
+            c['status'], c['live'] = 'completed', False
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.w.api.refuse['env-north'] = ('orchestration_error', 'north did not answer at https://north:3773.')
+        for n, stopped in enumerate((None, True, 'bad_request')):
+            with self.subTest(stopped=stopped):
+                iid = f'o{n}'
+                self.item(iid, machines=['north'])
+                self.w.now = lambda n=n: NOW + datetime.timedelta(minutes=10 + 3 * n)
+                self.run_filler()
+                path = os.path.join(self.state, 'inflight', iid + '.json')
+                if stopped is not None:
+                    with open(path) as f:
+                        intent = json.load(f)
+                    intent['stopped'] = stopped
+                    with open(path, 'w') as f:
+                        json.dump(intent, f)
+                self.item('x' + iid, machines=['north'])
+                self.w.now = lambda n=n: NOW + datetime.timedelta(minutes=11 + 3 * n)
+                self.run_filler()
+                self.assertTrue(any(f'waiting x{iid}: no machine has room (north full (1/1 agents))' in l
+                                    for l in self.log_lines()), self.log_lines()[-5:])
+                os.remove(path)
+                os.remove(os.path.join(self.q, iid + '.json'))
+                os.remove(os.path.join(self.q, 'x' + iid + '.json'))
+
+    def test_an_old_marker_without_its_prompt_is_checked_as_a_new_start(self):
+        self.write('notes.md', 'notes\n')
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w1', machines=['north'])
+        self.lose_post_once()
+        self.run_filler()
+        mk = os.path.join(self.state, 'inflight', 'w1.json')
+        with open(mk) as f:
+            intent = json.load(f)
+        intent.pop('prompt', None)                                # as written before the prompt was kept
+        with open(mk, 'w') as f:
+            json.dump(intent, f)
+        self.brief('w1', 'Read ~/notes.md.\n')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('refused w1 on north: brief' in l and '(~/notes.md)' in l for l in self.log_lines()))
+        self.assertEqual(self.inflight(), ['w1.json'])           # kept: asked only there again
+        self.brief('w1', 'Fixed brief.\n')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual([b['requestId'] for b in self.w.api.starts], [intent['requestId']])
+        self.assertIn('Fixed brief.', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_quoted_home_paths_and_paths_with_spaces_are_server_files(self):
+        self.write('notes.md', 'notes\n')
+        self.write('my notes.md', 'notes\n')
+        self.write('my dir/more notes.md', 'notes\n')
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north'].update(maxAgents=9, maxWriters=9)
+        forms = {'q1': ('"$HOME"/notes.md', '$HOME/notes.md'),
+                 'q2': ("'${HOME}'/rules/lens-rules.md", '${HOME}/rules/lens-rules.md'),
+                 's1': ('$HOME/my notes.md', '$HOME/my notes.md'),
+                 's2': ('"~/my dir/more notes.md"', '~/my dir/more notes.md'),
+                 's3': (f'{self.tmp}/my notes.md', f'{self.tmp}/my notes.md')}
+        for iid, (written, _) in forms.items():
+            self.item(iid, machines=['north'])
+            self.brief(iid, f'Read {written}, then go.\n')
+        self.item('ok', machines=['north'])                       # no such files: fine
+        self.brief('ok', 'Clone into "$HOME"/work/x, read $HOME/my other notes.md and "$HOMEX"/notes.md.\n')
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task ok'])
+        for iid, (_, shown) in forms.items():
+            with self.subTest(iid=iid):
+                self.assertTrue(any(f'refused {iid} on north: brief' in l
+                                    and f'names files only this machine has ({shown})' in l
+                                    for l in self.log_lines()), self.log_lines())
+
+    def test_a_relative_server_only_path_is_refused_in_the_config(self):
+        for bad in (['srv'], ['./srv'], ['/srv', 'state/x'], ['$NO_SUCH_SLOT_FILLER_VAR/x']):
+            with self.subTest(bad=bad):
+                self.cfg['serverOnlyPaths'] = bad
+                with self.assertRaises(sf.ConfigError) as e:
+                    sf.load_config(self.cfg_file())
+                self.assertIn('is not an absolute path', str(e.exception))
+        self.cfg['serverOnlyPaths'] = ['/srv', '~', '$HOME/work', '~/.local/state']
+        sf.load_config(self.cfg_file())
+
     def idle_runs(self, n=3):
         for i in range(n):
             self.w.now = lambda m=i: NOW + datetime.timedelta(minutes=m)
@@ -1970,7 +3200,8 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])     # l7 still waits for green
         rec = self.started('fix-red-7-a1b2c3d')
-        self.assertEqual((rec['kind'], rec['machines'], rec['pr'], rec['priority']), ('writer', ['local'], 7, 4))
+        self.assertEqual((rec['kind'], rec['pr'], rec['priority']), ('writer', 7, 4))
+        self.assertNotIn('machines', rec)          # placed by memory like any item: no machine list (#882 d)
         self.assertEqual(rec['readyWhen'], {'type': 'pr-red', 'pr': 7, 'head': HEAD})
         brief = self.text(rec['brief'])
         self.assertEqual(brief, f'Fix the red CI of PR #7 at head {HEAD} (a1b2c3d, fork-ci-result: failure) in '
@@ -2020,17 +3251,22 @@ class FixRed(Base):
         self.w.prs[7] = red()
         self.w.prs[8] = pending(HEAD2)
         self.cfg['fixRed']['priority'] = 2
-        self.item('w7', priority=1, machines=['north', 'local'], pr=7, readyWhen={'type': 'pr-green', 'pr': 7})
-        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}], 'priority': 5,
-                                                            'machines': ['north']}))
+        self.w.api.own = {'thread-reviews': []}            # the waiters' own parent gets the writer's result
+        mine = {'parentThreadId': 'thread-reviews'}
+        self.item('l7', kind='lens', priority=3, machines=['local'], readyWhen={'type': 'pr-green', 'pr': 7}, **mine)
+        self.item('w7', priority=1, machines=['north', 'local'], pr=7, readyWhen={'type': 'pr-green', 'pr': 7},
+                  **mine)
+        self.write('queue/lens-watch/pr7.json', json.dumps(dict({'pr': 7, 'lenses': [{'lens': 'code'}], 'priority': 5,
+                                                                 'machines': ['north']}, **mine)))
         self.item('l8', kind='lens', priority=9, readyWhen={'type': 'pr-green', 'pr': 8})
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
         rec = self.started('fix-red-7-a1b2c3d')
-        self.assertEqual(rec['machines'], ['local', 'north'])   # w7 is a writer waiting on #7, not working on it
+        self.assertNotIn('machines', rec)        # goes wherever it fits, not only where its waiters may run
         self.assertEqual(rec['priority'], 10)                    # above every lens (l8: 9)
         self.assertIn('Waiting on it: l7, lens-watch/pr7.json, w7.', self.text(rec['brief']))
         self.assertEqual(len(self.w.api.starts), 1)
+        self.assertEqual((rec['parentThreadId'], self.w.api.starts[0]['parentThreadId']), ('thread-reviews',) * 2)
 
     def test_one_per_head_a_new_head_gets_another_and_two_red_runs_are_listed_in_status(self):
         self.w.prs[7] = red()
@@ -2206,16 +3442,75 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
 
-    def test_waiters_naming_only_unknown_machines_queue_nothing(self):
+    def test_a_fix_red_writer_carries_no_machine_list_even_when_its_waiters_name_one(self):
         os.remove(os.path.join(self.q, 'l7.json'))
         self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}],
-                                                            'machines': ['south']}))
+                                                            'machines': ['north']}))
         self.w.prs[7] = red()
         self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+        self.assertNotIn('machines', self.started('fix-red-7-a1b2c3d'))
+        self.assertFalse(any('not queueing a fix-red writer' in l for l in self.log_lines()))
+
+    def test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = dict(red(), files=['.github/workflows/ci.yml'])
         self.run_filler()
-        self.assertEqual((self.queued_ids(), self.started_ids()), ([], []))
-        self.assertEqual(sum('not queueing a fix-red writer for PR #7' in l and 'south' in l
-                             for l in self.log_lines()), 1)
+        self.assertEqual(self.started_ids(), [])          # neither token here can push a workflow change
+        with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
+            self.assertEqual(json.load(f)['needs'], ['workflowPush'])
+        self.w.token_scopes = ['repo', 'workflow']
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)
+        self.meter('claudeAgent', 40, age_min=-415)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+
+    def test_a_fix_red_writer_whose_pr_files_cannot_be_read_needs_workflow_push(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = red()
+        self.w.files_down = True                          # unknown files: it may touch .github/workflows/
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
+            self.assertEqual(json.load(f)['needs'], ['workflowPush'])
+
+    def test_a_guessed_workflow_push_need_is_asked_again_and_dropped_once_gh_reads_the_files(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = red()
+        self.w.files_down = True                          # gh fails while the item is written: a guess
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        path = os.path.join(self.q, 'fix-red-7-a1b2c3d.json')
+        with open(path) as f:
+            self.assertTrue(json.load(f)['needsUnsure'])
+        self.run_filler()                                 # gh still fails: the guess stands
+        self.assertEqual(self.started_ids(), [])
+        self.w.files_down = False                         # gh reads the files now: no workflow change
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+        rec = self.started('fix-red-7-a1b2c3d')
+        self.assertNotIn('needs', rec)
+        self.assertNotIn('needsUnsure', rec)
+
+    def test_a_guessed_workflow_push_need_that_gh_confirms_is_kept_for_good(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = dict(red(), files=['.github/workflows/ci.yml'])
+        self.w.files_down = True
+        self.run_filler()
+        self.w.files_down = False
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
+            d = json.load(f)
+        self.assertEqual(d['needs'], ['workflowPush'])
+        self.assertNotIn('needsUnsure', d)                # gh said so: not asked again
+        asked = sum('files' in a for a in self.w.gh_calls)
+        self.run_filler()
+        self.assertEqual(sum('files' in a for a in self.w.gh_calls), asked)
 
     def test_the_ready_when_refusal_names_pr_red(self):
         self.item('bad', readyWhen={'type': 'pr-red'})
@@ -2224,11 +3519,164 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'memory: no count cap without maxAgents': (
+        "if 'maxAgents' in m and c['agents'] >= int(m['maxAgents']):", "if c['agents'] >= int(m.get('maxAgents', 0)):",
+        'Memory.test_no_count_cap_without_max_agents'),
+    'memory: the most room first': (
+        "                ranked.sort(key=lambda x: (-x[0], x[1]))\n", "                pass\n",
+        'Memory.test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start'),
+    'memory: pending starts count': (
+        "left = int(r['availableMb']) - pend - cost - floor", "left = int(r['availableMb']) - cost - floor",
+        'Memory.test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires'),
+    'memory: this machine is read again after a start here': (
+        "            self.readings.pop(name, None)\n", "            pass\n",
+        'Memory.test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start'),
+    'memory: a reservation expires': (
+        "return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle", "return t is not None",
+        'Memory.test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires'),
+    'memory: a start cut off before its record still counts': (
+        "isinstance(intent.get('item'), dict) and young(intent.get('at'))):", "False):",
+        'Memory.test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine'),
+    'memory: a live start counts until its task ends': (
+        " or (sane(rec.get('startedAt')) and live(rec))", "",
+        'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
+    'memory: an older linked T3 with no memory is placed by its count': (
+        "elif a.get('noMemory') is True:", "elif False:",
+        'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
+    'workflowPush: unknown pull request files need it': (
+        "        if t is not False:\n            it['needs'] = ['workflowPush']\n",
+        "        if t:\n            it['needs'] = ['workflowPush']\n",
+        'FixRed.test_a_fix_red_writer_whose_pr_files_cannot_be_read_needs_workflow_push'),
+    'workflowPush: a guessed need is asked again': (
+        "        self.settle_workflow_push(it)\n", "",
+        'FixRed.test_a_guessed_workflow_push_need_is_asked_again_and_dropped_once_gh_reads_the_files'),
+    'workflowPush: a confirmed guess is no longer asked': (
+        "            d.pop('needsUnsure', None)\n", "",
+        'FixRed.test_a_guessed_workflow_push_need_that_gh_confirms_is_kept_for_good'),
+    'memory: PSI full is pressure': (
+        "'elevated' if avg.get('some', 0) >= PSI_SOME or avg.get('full', 0) >= PSI_FULL else 'none')",
+        "'elevated' if avg.get('some', 0) >= PSI_SOME else 'none')",
+        'Memory.test_this_machine_is_read_from_meminfo_and_memory_psi'),
+    'memory: pressure brakes': (
+        "if r.get('pressure') in ('elevated', 'severe'):", "if False:",
+        'Memory.test_memory_pressure_and_low_swap_brake_a_machine'),
+    'memory: low swap brakes': (
+        "sf < min(floor, st // 2):", "sf < 0:", 'Memory.test_memory_pressure_and_low_swap_brake_a_machine'),
+    'memory: a failed linked reading is skipped': (
+        "elif a.get('error') or whole_mb(a.get('availableMb')) is None:", "elif False:",
+        'Memory.test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass'),
+    'memory: an older T3 places only a capped machine': (
+        "return None, None if self.capped(name) else (", "return None, None if True else (",
+        'Memory.test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count'),
+    'workflowPush: only a token with the workflow scope': (
+        "        if 'workflow' in c['scopes']:\n", "        if True:\n",
+        'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
+    'workflowPush: scopes are kept, not asked every pass': (
+        "ttl = CAPS_TTL_S if isinstance(c.get('scopes'), list) else CAPS_RETRY_S", "ttl = 0",
+        'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
+    'workflowPush: a fix-red writer for a workflow change needs it': (
+        "            self.mark_workflow_push(item, n)\n", "",
+        'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
+    'a refused machine keeps its words every pass': (
+        "                        self.full_why.setdefault(name, light)\n", "                        pass\n",
+        'Quiet.test_a_second_run_with_nothing_new_writes_nothing'),
+    'an item written during a pass gets another pass': (
+        "            if n == RERUNS or not f.arrived():", "            if True:",
+        'Memory.test_an_item_written_while_a_pass_runs_gets_another_pass_at_once'),
+    'an item asks for its own capacityMb': (
+        "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
+        'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),
+    'a smaller capacityMb never lowers the rule number': (
+        "            command[-1] = str(max(mb, int(command[-1])))\n", "            command[-1] = str(mb)\n",
+        'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
+    'a free rule takes the item capacityMb': (
+        "            free['availableMb'] = max(mb, free['availableMb'])\n", "            pass\n",
+        'ItemCapacity.test_a_free_rule_takes_the_number_as_its_available_mb'),
+    'a smaller capacityMb never lowers the free rule availableMb': (
+        "            free['availableMb'] = max(mb, free['availableMb'])\n",
+        "            free['availableMb'] = mb\n",
+        'ItemCapacity.test_a_smaller_capacity_mb_never_lowers_the_rule_number'),
+    'a trailing number is replaced only when the rule says it is MB': (
+        "        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'\n",
+        "        mb_arg = True\n",
+        'ItemCapacity.test_a_trailing_number_is_replaced_only_when_the_rule_says_it_is_mb'),
+    'a t3-capacity rule says its trailing number is MB': (
+        "        mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'\n",
+        "        mb_arg = rule.get('mbArg') is True\n",
+        'ItemCapacity.test_a_t3_capacity_rule_needs_no_change_and_mb_arg_false_turns_it_off'),
+    'a command that is only a number is not replaced': (
+        "        swapped = mb_arg and len(command) > 1 and re.fullmatch",
+        "        swapped = mb_arg and re.fullmatch",
+        'ItemCapacity.test_a_command_that_is_only_a_number_is_not_replaced'),
+    'capacityMb 2048.0 is the whole number 2048': (
+        "    if isinstance(v, float) and v.is_integer():\n        return int(v)\n",
+        "    if False:\n        return int(v)\n",
+        'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
+    'availableMb 1024.0 is read as capacityMb is (the whole number 1024)': (
+        "    if isinstance(v, float) and v.is_integer():\n        return int(v)\n",
+        "    if False:\n        return int(v)\n",
+        'ItemCapacity.test_a_whole_float_available_mb_is_read_like_capacity_mb'),
+    'an unreadable availableMb makes the item wait without running the check': (
+        "            if bad:\n                why = f'{name} capacity unreadable",
+        "            if False:\n                why = f'{name} capacity unreadable",
+        'ItemCapacity.test_an_unreadable_available_mb_makes_the_item_wait_and_the_run_goes_on'),
+    'the config loader refuses a free value that is not a whole number': (
+        "                if k in free and (whole_mb(free[k]) is None or free[k] < 0):\n",
+        "                if False:\n",
+        'ItemCapacity.test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number'),
+    'the config loader refuses a free part that is not an object': (
+        "            if not isinstance(free, dict):\n                raise ConfigError",
+        "            if False:\n                raise ConfigError",
+        'ItemCapacity.test_the_config_loader_refuses_a_free_value_that_is_not_a_whole_number'),
+    'no number to replace fails closed': (
+        "        if mb is not None and not swapped and not free:\n", "        if False:\n",
+        'ItemCapacity.test_a_rule_with_no_number_to_replace_never_passes_for_it'),
+    'capacityMb is checked when read': (
+        "        if raw is not None and not (mb is not None and mb > 0):\n",
+        "        if False:\n",
+        'ItemCapacity.test_a_bad_capacity_mb_is_refused_with_a_message_and_kept'),
+    'autostep: a step is done once per pull request and head': (
+        "            if t != 'lens' and key in st['done']:\n                continue", "            if False:\n                continue",
+        'Autostep.test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once'),
+    'autostep: only the missing items of a step are queued': (
+        "missing = [(it, brief) for it, brief in items if not self.item_exists(it['id'])]", "missing = list(items)",
+        'Autostep.test_a_run_stopped_half_way_queues_only_what_is_missing'),
+    'autostep: other work for the pull request holds its step': (
+        "            if others:", "            if False:",
+        'Autostep.test_work_queued_or_running_for_the_pull_request_holds_its_step'),
+    'autostep: a moved head cancels its queued items': (
+        "elif now[0] != head:", "elif False:",
+        'Autostep.test_a_moved_head_or_a_hands_off_label_cancels_queued_items_but_not_same_head_work'),
+    'autostep: one sweep per everyMinutes': (
+        "(now - last).total_seconds() < a['everyMinutes'] * 60", "(now - last).total_seconds() < 0",
+        'Autostep.test_sweeps_only_when_due'),
+    'autostep: a newer state file is left alone': (
+        "if v != AUTOSTEP_VERSION:", "if False:", 'Autostep.test_a_newer_state_file_is_neither_swept_nor_written'),
+    'autostep: reviewers by weight': (
+        "        for w in (weight,) + tuple(x for x in WEIGHTS if x != weight):",
+        "        for w in ('normal',) + WEIGHTS:",
+        'Autostep.test_a_critical_change_gets_opus_high_and_neon_high_on_every_lens'),
+    'autostep: the label reads GitHub again first': (
+        "                why = self.label_problem(a, n, head)\n", "                why = None\n",
+        'Autostep.test_the_label_reads_the_pull_request_again_and_stops_on_any_change'),
+    'autostep: a round is a small whole number': (
+        "    if t in ('lens', 'fixRound') and not small_int(step.get('round'), ROUND_MAX):",
+        "    if False:", 'Autostep.test_a_lens_round_that_is_not_a_small_number_never_reaches_a_path'),
+    'autostep: a reviewer is asked once more, then it stops': (
+        "        if second in ('none', 'queued', 'running'):\n            return again, None",
+        "        if True:\n            return again, None",
+        'Autostep.test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops'),
+    'autostep: an item checks its pull request when it starts': (
+        "            why = self.still_wanted(mark)\n", "            why = None\n",
+        'Autostep.test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep'),
+    'autostep: hand work holds by every number it names': (
+        "            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))",
+        "            pass", 'Autostep.test_hand_work_holds_by_every_pull_request_number_it_names'),
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
         'SlotCounting.test_live_children_count_per_machine_and_settled_ones_do_not'),
     'writer cap': (
-        "if kind == 'writer' and c['writers'] >=", "if False and c['writers'] >=",
+        "if kind == 'writer' and max_w is not None and c['writers'] >= int(max_w):", "if False:",
         'Caps.test_starts_by_priority_until_every_machine_is_full'),
     'priority order': (
         "items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))", "items.sort(key=lambda x: x[0]['id'])",
@@ -2259,11 +3707,11 @@ MUTATIONS = {
         "    'usage_pacing_hold', 'slots_full',", "    'usage_pacing_hold',",
         'StopsHalfWay.test_an_unclear_answer_then_a_clear_refusal_moves_on'),
     'an old parent is only looked up': (
-        "        look_only = parent != self.cfg['parentThreadId']\n", "        look_only = False\n",
+        "        look_only = parent != current or bool(hold)\n", "        look_only = bool(hold)\n",
         'StopsHalfWay.test_an_unstarted_start_of_an_old_parent_is_never_started'),
     'settled before recovery': (
-        "        children = self.children()     #", "        self.recover(); children = self.children()     #",
-        'StopsHalfWay.test_a_settled_parent_stops_before_a_left_over_start_is_asked'),
+        "                hold = self.parent_hold(parent)\n", "                hold = None\n",
+        'StopsHalfWay.test_a_settled_parent_keeps_its_left_over_start_unasked'),
     'a far wait is capped': (
         "        if nxt - now > BACKOFF_MAX_S:\n", "        if False:\n",
         'Caps.test_a_wait_set_far_ahead_is_capped'),
@@ -2274,9 +3722,9 @@ MUTATIONS = {
     'token file mode': (
         "                if mode & 0o077:\n", "                if False:\n",
         'Caps.test_the_token_file_must_be_private'),
-    'settled parent stops': (
-        "        if answer.get('parentSettled') is True:\n", "        if False:\n",
-        'Caps.test_a_parent_settled_by_hand_stops_the_run'),
+    'settled parent stops only its items': (
+        "            hold = self.parent_hold(self.parent_of(it))\n", "            hold = None\n",
+        'Caps.test_each_item_starts_under_its_own_parent_and_a_settled_or_gone_one_stops_only_its_items'),
     'notes stay quiet': (
         "        if AGE_RE.sub('is old', self.notes.get(key) or '') != AGE_RE.sub('is old', line):\n", "        if True:\n",
         'Quiet.test_a_second_run_with_nothing_new_writes_nothing'),
@@ -2309,10 +3757,6 @@ MUTATIONS = {
     'a one-off backlog item moves to started': (
         "                run, keep = dict(it, backlog=bid), False\n", "                run, keep = dict(it, backlog=bid), True\n",
         'Backlog.test_a_backlog_item_killed_half_way_is_never_started_twice'),
-    'a repeat under an old parent is looked up there': (
-        "        if parent == self.cfg['parentThreadId']:\n            return rec.get('taskId') in self.live_tasks\n",
-        "        if True:\n            return rec.get('taskId') in self.live_tasks\n",
-        'Backlog.test_a_repeat_still_live_under_the_old_parent_is_not_run_again_after_a_handover'),
     'a gone old parent shows no live runs': (
         "                if e.code != 'parent_missing':\n", "                if True:\n",
         'Backlog.test_a_repeat_whose_old_parent_is_gone_runs_again'),
@@ -2336,8 +3780,8 @@ MUTATIONS = {
         "keep = queued | backlog_ids | set(pinned)", "keep = queued | backlog_ids",
         'Backlog.test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires'),
     'the alarm names waiting repeats': (
-        "                     if waits else '; queue+backlog empty for those machines')",
-        "                     if False else '; queue+backlog empty for those machines')",
+        "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits\n",
+        "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if False\n",
         'IdleAlarm.test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap'),
     'the alarm waits for its runs': (
         "        ripe = [n for n, v in idle.items() if v['passes'] >= passes]\n",
@@ -2363,16 +3807,89 @@ MUTATIONS = {
     'no server-only file in an inlined brief': (
         "            if local:\n                raise BriefTooLong(", "            if False:\n                raise BriefTooLong(",
         'AnyMachine.test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can'),
-    'a marker retry is not refused for its brief': (
-        "            local = [] if retry else self.local_files(preamble + text)\n",
-        "            local = self.local_files(preamble + text)\n",
-        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
-    'a marker retry is not refused for a missing preamble': (
-        "                    if not retry:\n                        raise\n", "                    raise\n",
-        'AnyMachine.test_a_retry_from_a_left_over_marker_is_not_refused_for_its_brief'),
+    'a marker retry resends the text its first try checked': (
+        "        kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None\n",
+        '        kept = None\n',
+        'AnyMachine.test_a_retry_resends_the_prompt_its_first_try_checked'),
+    'the checked text is kept in the marker': (
+        "            intent['prompt'] = body['task']['task']\n",
+        '            pass\n',
+        'AnyMachine.test_a_retry_is_never_bigger_than_its_first_try'),
+    'a bad_request on a retry keeps the marker': (
+        "        if retry and code == 'bad_request':\n",
+        '        if False:\n',
+        'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
+    'a stopped marker is not asked again': (
+        "            if isinstance(intent.get('stopped'), dict):\n",
+        '            if False:\n',
+        'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
+    'a stopped marker holds no slot': (
+        "        for name in self.pinned(stopped=False).values():\n",
+        "        for name in self.pinned().values():\n",
+        'AnyMachine.test_a_stopped_marker_holds_no_slot'),
+    'status shows a stopped marker as stopped': (
+        "    inflight = sorted(f.pinned(stopped=False).items())\n",
+        "    inflight = sorted(f.pinned().items())\n",
+        'AnyMachine.test_status_shows_a_stopped_marker_with_its_reason_and_file'),
+    'the idle alarm names stopped markers': (
+        "                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)\n",
+        "                return text\n",
+        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+    'a half-written marker is no marker': (
+        "        return self.queue_files(self.inflight_dir)\n",
+        "        return [os.path.join(self.inflight_dir, n) for n in os.listdir(self.inflight_dir)]\n",
+        'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
+    'an old half-written marker is removed': (
+        "        self.clean_tmp()\n", "",
+        'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
+    'a fresh half-written marker is kept': (
+        "time.time() - os.stat(path).st_mtime > TMP_STALE_S:", "True:",
+        'AnyMachine.test_a_marker_left_half_written_is_no_agent_and_is_cleaned_once_old'),
+    'the stopped markers come before the waiting repeats': (
+        "                text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]\n",
+        "                text = (text[:text.find('caps.') + 5] + ' Repeats waiting: ' + '; '.join(waits) + '.'"
+        " + text[text.find('caps.') + 5:])[:NOTIFY_MAX]\n",
+        'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),
+    'a marker whose id looks like a tmp name is no tmp': (
+        "if TMP_RE.search(n) and", "if '.json.tmp' in n and",
+        'AnyMachine.test_an_id_that_looks_like_a_tmp_name_keeps_its_marker'),
+    'room is kept for the first waiting repeat': (
+        "else '; queue+backlog empty for those machines', len(first))", "else '; queue+backlog empty for those machines', 0)",
+        'AnyMachine.test_the_idle_alarm_points_below_only_when_a_repeat_is_shown'),
+    '"repeats waiting below" only when one is shown': (
+        "            if waits and len(text) + len(first) <= NOTIFY_MAX:\n", "            if waits:\n",
+        'AnyMachine.test_the_idle_alarm_points_below_only_when_a_repeat_is_shown'),
+    'each stopped marker named is whole': (
+        "            if len(text) <= room or k == 0:\n", "            if True:\n",
+        'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),
+    'a stopped marker is logged again each day': (
+        "if daily and str(st.get('at') or '')[:10] != day else '')",
+        "if False else '')",
+        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+    'a stopped item is no work for an idle machine': (
+        "            if it['id'] in self.stopped:\n",
+        "            if False:\n",
+        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+    'every form of a home path is a path': (
+        "((?:~|\\$HOME|\\$\\{HOME\\})(?:/[\\w.@+-]+)+|", "((?:~)(?:/[\\w.@+-]+){2,}|",
+        'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
+    'a quoted "$HOME"/x is a home path': (
+        "    text = QUOTED_HOME_RE.sub(r'\\2', text)\n",
+        '',
+        'AnyMachine.test_quoted_home_paths_and_paths_with_spaces_are_server_files'),
+    'a path is tried with the words after a space': (
+        '        for _ in range(PATH_SPACES):\n',
+        '        for _ in range(0):\n',
+        'AnyMachine.test_quoted_home_paths_and_paths_with_spaces_are_server_files'),
+    'a link to a server file is a server file': (
+        "self.server_only_path(f(full)) for f in (os.path.normpath, os.path.realpath)):",
+        "self.server_only_path(f(full)) for f in (os.path.normpath,)):",
+        'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),
+    'a relative serverOnlyPaths entry is refused': (
+        "        if not os.path.isabs(expand(x)):\n", "        if False:\n",
+        'AnyMachine.test_a_relative_server_only_path_is_refused_in_the_config'),
     'only files in this machine\'s own folders are server files': (
-        "if p not in out and self.server_only_path(full) and os.path.isfile(full):",
-        "if p not in out and os.path.isfile(full):",
+        "if p not in out and os.path.isfile(full) and any(\n", "if p not in out and os.path.isfile(full) and (\n",
         'AnyMachine.test_system_paths_every_machine_has_are_not_server_files'),
     'the home, queue and state folders are this machine\'s own': (
         "        sp = ['~', self.q, self.state] if sp is None else sp\n", "        sp = [] if sp is None else sp\n",
@@ -2447,10 +3964,6 @@ MUTATIONS = {
     'fix-red: a start in flight is never cancelled': (
         "if not m or not isinstance(fx, dict) or iid in pinned:", "if not m or not isinstance(fx, dict):",
         'FixRed.test_a_start_in_flight_or_unreadable_github_is_never_cancelled'),
-    'fix-red: the waiting items\' machines': (
-        "                machines += [m for m in ms if m in self.cfg['machines'] and m not in machines]\n",
-        "                machines = list(ms)\n",
-        'FixRed.test_two_items_waiting_on_one_pr_get_one_writer_on_their_machines_above_every_lens'),
     'fix-red: above every lens': (
         "priority = max(num(fr.get('priority')) or 0, max(prios) + 1 if prios else 0)",
         "priority = num(fr.get('priority')) or 0",
@@ -2476,13 +3989,351 @@ MUTATIONS = {
         "    return re.search(rf'(#|\\bpull/|\\bPR\\s+#?){n}(?![0-9])', str(title or '')) is not None\n",
         "    return re.search(rf'#{n}(?![0-9])', str(title or '')) is not None\n",
         'FixRed.test_a_hand_started_child_named_pr_n_or_pull_n_holds_it_back'),
-    'fix-red: never an item without machines': (
-        "            if machines == []:", "            if False:",
-        'FixRed.test_waiters_naming_only_unknown_machines_queue_nothing'),
     'the readyWhen refusal names pr-red': (
         '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',
         'FixRed.test_the_ready_when_refusal_names_pr_red'),
 }
+
+
+class Memory(Base):
+    """Placement by memory (#882): no count caps, a live reading per machine, a cost per start that counts as
+    pending until it settles, one floor, the machine with the most room first, fill until nothing fits."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines'] = {'local': {}, 'north': {'environmentId': 'env-north'}}
+        self.cfg['memory'] = {'floorMb': 1024}
+        self.w.local_memory = {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 4000, 'swapTotalMb': 4096,
+                               'pressure': 'none'}
+        self.w.api.mem = {'env-north': {'availableMb': 6000, 'totalMb': 8192, 'pressure': 'none'}}
+
+    def machine_of(self, iid):
+        with open(os.path.join(self.q, 'started', iid + '.json')) as f:
+            return json.load(f)['machine']
+
+    def old_record(self, iid, seconds_ago, task='task-old', kind='writer', machine='local'):
+        at = NOW - datetime.timedelta(seconds=seconds_ago)
+        self.write(f'queue/started/{iid}.json', json.dumps({
+            'id': iid, 'kind': kind, 'taskId': task, 'machine': machine, 'startedAt': sf.iso(at)}))
+
+    def test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start(self):
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # writer 1536 MB, 1024 MB kept free: local 8000 MB, north 6000 MB, each start pending on its machine
+        self.assertEqual([self.machine_of(f'w{i}') for i in range(1, 8)],
+                         ['local', 'local', 'north', 'local', 'north', 'local', 'north'])
+        self.assertEqual(self.started_ids(), [f'w{i}' for i in range(1, 8)])
+        self.assertTrue(any('waiting w8: no machine has room (' in l and 'local low on memory' in l
+                            and 'north low on memory' in l for l in self.log_lines()))
+        self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
+        self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
+
+    def test_no_count_cap_without_max_agents(self):
+        self.w.local_memory['availableMb'] = 64000
+        self.w.api.mem = {}
+        for i in range(1, 13):
+            self.item(f'l{i}', kind='other')
+        self.run_filler()
+        self.assertEqual(len(self.started_ids()), 12)     # 12 light starts, more than any old cap
+
+    def test_an_old_config_with_max_agents_keeps_its_count_and_memory_still_limits(self):
+        self.cfg['machines']['local']['maxAgents'] = 1
+        self.cfg['machines']['north']['maxAgents'] = 5
+        self.w.api.mem['env-north']['availableMb'] = 3000     # one writer fits there by memory
+        for i in range(1, 5):
+            self.item(f'w{i}')
+        self.run_filler()
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local', 'north'])
+        self.assertTrue(any('local full (1/1 agents)' in l for l in self.log_lines()))
+
+    def test_a_local_reading_that_fails_skips_only_this_machine_for_the_pass(self):
+        self.w.local_memory = OSError('/proc/meminfo: no such file')
+        for i in range(1, 5):
+            self.item(f'w{i}')
+        self.run_filler()
+        self.assertEqual([self.machine_of(i) for i in self.started_ids()], ['north'] * 3)
+        self.assertTrue(any('waiting w4: no machine has room (local memory unreadable' in l for l in self.log_lines()))
+        self.w.local_memory = {'availableMb': 8000, 'swapFreeMb': 4000, 'swapTotalMb': 4096, 'pressure': 'none'}
+        self.run_filler()
+        self.assertEqual(self.machine_of('w4'), 'local')     # read again next pass, never taken as full after it
+
+    def test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass(self):
+        self.w.local_memory['availableMb'] = 2000           # nothing fits here
+        self.w.api.mem = {'env-north': {'error': 'no answer in 3 seconds'}}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('north memory unreadable (no answer in 3 seconds)' in l for l in self.log_lines()))
+        self.w.api.mem = {'env-north': {'availableMb': 6000, 'pressure': 'none'}}
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
+
+    def test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count(self):
+        self.w.local_memory['availableMb'] = 2000
+        self.w.api.mem = None                                # 404: that T3 has no memory route
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        lines = self.log_lines()
+        self.assertTrue(any("linked machines' memory unknown" in l for l in lines))
+        self.assertTrue(any('north has no memory reading' in l for l in lines))
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')     # placed by its count, as before
+
+    def test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count(self):
+        self.w.local_memory['availableMb'] = 2000
+        self.w.api.mem = {'env-north': {'error': 'no memory in its answer', 'noMemory': True}}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])               # no cap there: it waits
+        self.assertTrue(any('north has no memory reading' in l for l in self.log_lines()))
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')     # its count decides, as for an older parent server
+
+    def test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends(self):
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        for i in range(4):                                   # 4 writers started 130 s ago, still running
+            self.old_record(f'old{i}', 130, task=f't-old{i}')
+            self.w.api.live.append({'taskId': f't-old{i}', 'status': 'running', 'live': True,
+                                    'environmentId': None})
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # 8000 MB available, 4 x 1536 MB still to come, 1024 MB kept free: no room for a fifth writer
+        new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
+        self.assertEqual(new(), [])
+        self.assertTrue(any('local low on memory (8000 MB available, 6144 MB pending' in l for l in self.log_lines()))
+        for c in self.w.api.live[:2]:                       # two of them end: their cost is free again
+            c.update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(new(), ['w1', 'w2'])                # 8000 - 2 x 1536 - 1536 - 1024 = 2368, then 832
+
+    def test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover(self):
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        old = []
+        for i in range(4):                                   # 4 writers started 130 s ago under the old parent
+            self.old_record(f'old{i}', 130, task=f't-old{i}')
+            rec = os.path.join(self.q, 'started', f'old{i}.json')
+            with open(rec) as f:
+                d = json.load(f)
+            d['parentThreadId'] = 'old-parent'
+            with open(rec, 'w') as f:
+                json.dump(d, f)
+            old.append({'taskId': f't-old{i}', 'status': 'running', 'live': True, 'environmentId': None})
+        self.w.api.others = {'old-parent': old}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # the same as under the current parent: 8000 MB, 4 x 1536 MB still to come, 1024 MB kept free
+        new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
+        self.assertEqual(new(), [])
+        self.assertTrue(any('local low on memory (8000 MB available, 6144 MB pending' in l for l in self.log_lines()))
+        for c in old[:2]:                                    # two of them end: their cost is free again
+            c.update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(new(), ['w1', 'w2'])
+
+    def test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires(self):
+        self.w.local_memory['availableMb'] = 3000           # one writer: 3000 - 1536 - 1024 = 440
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        cases = {'young': (30, 'task-old'),                  # started 30 s ago: not in the reading yet
+                 'settled': (200, 'task-old'),               # older than settleSeconds (120): only real use counts
+                 'future': (-600, 'task-old'),               # a wrong clock 10 min ahead never blocks for ever
+                 'ended': (30, 'task-done')}                 # its task ended: its memory is free again
+        for case, (ago, task) in cases.items():
+            with self.subTest(case):
+                shutil.rmtree(os.path.join(self.q, 'started'), True)
+                self.old_record('old', ago, task=task)
+                self.w.api.live = [{'taskId': 'task-done', 'status': 'completed', 'live': False}]
+                self.item('w-' + case)
+                self.run_filler()
+                self.assertEqual('w-' + case in self.started_ids(), case != 'young')
+                if case == 'young':
+                    self.assertTrue(any('local low on memory (3000 MB available, 1536 MB pending' in l
+                                        for l in self.log_lines()))
+                    os.remove(os.path.join(self.q, 'w-young.json'))
+
+    def test_a_start_cut_off_before_it_was_recorded_still_counts_as_pending(self):
+        self.w.local_memory['availableMb'] = 3000
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        self.item('w1')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.item('w2')
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])         # w1 found by its request id; its cost still pending
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=200)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])         # w1's task still runs: its cost still counts
+        for c in self.w.api.live:
+            c['live'], c['status'] = False, 'completed'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])   # its task ended: the reading alone counts
+
+    def test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine(self):
+        self.w.local_memory['availableMb'] = 3000
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        self.item('w1')
+        self.w.api.refuse_next = [('orchestration_error', 'local did not answer.')]
+        self.run_filler()
+        self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)    # its marker, no record
+        self.item('w2')
+        self.w.api.refuse_next = [('orchestration_error', 'local did not answer.')] * 3
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=30)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertNotIn('w2', [b['task'].get('title', '')[-2:] for b in self.w.api.starts])
+        self.assertTrue(any('waiting w2: no machine has room (local low on memory (3000 MB available, 1536 MB '
+                            'pending' in l for l in self.log_lines()))
+
+    def test_memory_pressure_and_low_swap_brake_a_machine(self):
+        self.w.api.mem = {'env-north': {'availableMb': 60000, 'pressure': 'elevated'}}
+        self.w.local_memory.update(swapFreeMb=300)
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        lines = self.log_lines()
+        self.assertTrue(any('north memory pressure elevated' in l for l in lines))
+        self.assertTrue(any('local low on swap (300 of 4096 MB free' in l for l in lines))
+
+    def test_a_workflow_writer_goes_only_where_the_token_can_push_workflows(self):
+        self.w.local_memory['availableMb'] = 60000          # local has the most room
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        lines = self.log_lines()
+        self.assertTrue(any('local cannot push workflow files (its GitHub token has no workflow scope)' in l
+                            for l in lines))
+        self.assertTrue(any('north cannot push workflow files (no "github-scope:workflow" in its facts)' in l
+                            for l in lines))
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow']
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
+        self.assertEqual(self.w.scope_reads, 1)              # measured once, then kept
+        self.w.token_scopes = ['repo', 'workflow']
+        self.item('w2', needs=['workflowPush'])
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # past CAPS_TTL_S: asked again
+        self.meter('claudeAgent', 40, age_min=-415)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w2'), 'local')
+        self.assertEqual(self.w.scope_reads, 2)
+
+    def test_unknown_token_scopes_are_asked_again_in_minutes_not_hours(self):
+        self.w.api.mem = {}
+        self.w.token_scopes = None
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertTrue(any('local token scopes unknown' in l for l in self.log_lines()))
+        self.w.token_scopes = ['workflow']
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')
+        self.assertEqual(self.w.scope_reads, 2)
+
+    def test_an_item_written_while_a_pass_runs_gets_another_pass_at_once(self):
+        self.item('w1')
+        start = self.w.api.start
+
+        def start_and_write(body):
+            if not body.get('lookupOnly') and not os.path.exists(os.path.join(self.q, 'w2.json')):
+                self.item('w2')                          # a trigger fires now and finds the lock taken
+            return start(body)
+        self.w.api.start = start_and_write
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+
+    def test_a_machine_that_goes_offline_between_reading_and_start_backs_off_then_is_skipped(self):
+        self.w.local_memory['availableMb'] = 2000
+        self.w.api.refuse['env-north'] = ('provider_unavailable', 'north is offline')
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(any('north refused provider_unavailable' in l for l in self.log_lines()))
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        del self.w.api.refuse['env-north']
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=20)
+        self.meter('claudeAgent', 40, age_min=-15)
+        self.meter('claude-north', 40, age_min=-15)
+        asked = len(self.w.api.mem_asked)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.w.api.mem_asked), asked)    # an offline machine's memory is not asked
+        self.w.api.link_status = {}
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
+
+    def test_an_empty_queue_starts_nothing_and_the_idle_alarm_counts_room_by_memory(self):
+        self.cfg['idleAlarm'] = {'passes': 1}
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(len(self.w.api.notified), 1)
+        with open(os.path.join(self.state, 'idle.json')) as f:
+            self.assertIn('by memory', f.read())
+
+    def test_status_shows_the_memory_part(self):
+        self.old_record('old', 30)
+        self.w.api.live = [{'taskId': 'task-old', 'status': 'running', 'live': True}]
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('local: 1 agents, 1 writers live (T3), no count cap', out.getvalue())
+        self.assertIn('memory 8000 MB available, 1536 MB pending, 1024 MB kept free, pressure none', out.getvalue())
+        self.assertIn('north: 0 agents', out.getvalue())
+
+    def test_this_machine_is_read_from_meminfo_and_memory_psi(self):
+        mi = self.write('proc/meminfo', 'MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n'
+                        'SwapTotal:       4194304 kB\nSwapFree:        2097152 kB\n')
+        psi = self.write('proc/psi', 'some avg10=0.50 avg60=0.10 avg300=0.00 total=1\n'
+                         'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
+        self.assertEqual(sf.read_local_memory(mi, psi), {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 2048,
+                                                         'swapTotalMb': 4096, 'pressure': 'none'})
+        self.write('proc/psi', 'some avg10=5.00 avg60=1 avg300=0 total=1\nfull avg10=3.00 avg60=0 avg300=0 total=1\n')
+        self.assertEqual(sf.read_local_memory(mi, psi)['pressure'], 'elevated')
+        self.write('proc/psi', 'some avg10=40.00 avg60=1 avg300=0 total=1\nfull avg10=11.00 avg60=0 avg300=0 total=1\n')
+        self.assertEqual(sf.read_local_memory(mi, psi)['pressure'], 'severe')
+        self.assertIsNone(sf.read_local_memory(mi, psi + '.gone')['pressure'])     # a kernel without PSI
+        self.write('proc/meminfo', 'MemTotal: 16384000 kB\n')
+        with self.assertRaises(KeyError):
+            sf.read_local_memory(mi, psi)                     # no MemAvailable: this machine is skipped
+
+    def test_bad_memory_settings_and_needs_are_refused(self):
+        for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}):
+            with self.subTest(bad):
+                cfg = json.loads(json.dumps(self.cfg))
+                cfg['machines']['local'].update(bad)
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(self.write('cfg.json', json.dumps(cfg)))
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg['memory'] = {'floorMb': -5}
+        with self.assertRaises(sf.ConfigError):
+            sf.load_config(self.write('cfg.json', json.dumps(cfg)))
+        self.item('g1', needs=['gpu'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('refused g1.json' in l and 'needs' in l for l in self.log_lines()))
+
+    def test_a_lens_watch_with_machines_renders_items_with_none(self):
+        self.w.prs[7] = green()
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}],
+                                                            'machines': ['north'], 'parentThreadId': 'thread-reviews'}))
+        self.w.api.own = {'thread-reviews': []}
+        self.run_filler()
+        with open(os.path.join(self.q, 'started', f'lens-7-code-{HEAD[:7]}.json')) as f:
+            rec = json.load(f)
+        self.assertNotIn('machines', rec)
+        self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
 
 
 class RedCheck(unittest.TestCase):

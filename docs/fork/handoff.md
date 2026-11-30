@@ -22,6 +22,9 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
   run has finished since, that newer run decides instead. A late update of an older run (a child
   of an earlier run settling, say) does not lose the timer: the service takes over the latest
   completed run, as upstream's idle compaction does.
+- **Before the account runs out.** With an [account order](#on-the-account-order) set, at the end
+  of a turn on an account that is at its limit, a thread hands off at any size from 20,000 when an
+  account in the order has room for the new session.
 - Never after a failed or interrupted run, after a `/compact`, or after a handoff run.
 - Under 20,000 tokens never.
 
@@ -41,8 +44,98 @@ the role threads: an older build reads handoff settings with a field it does not
 its next settings save writes the default in their place. Clear `roles` ("Same as above") before
 rolling back.
 
-The new session runs on `modelSelection`, else the thread's current model, as for every thread. The
-model policy (`server.modelPolicy`) checks agents' picks, not this one.
+The new session runs on `modelSelection`, else the thread's current model, as for every thread, on
+the account the order below picks. Then the model policy decides, as below.
+
+## The new session's model
+
+The model policy ([`server.modelPolicy`](model-policy.md)) decides the new session's model, as it
+decides an agent's pick for a new thread (`handoffModel.ts`):
+
+- **Off** (the default): nothing changes.
+- **Inside the rows:** the model and its options are kept as they are.
+- **`enforce`, outside the rows:** an option the policy cannot check (one that picks an agent or a
+  mode, such as OpenCode's `agent`, Kiro's `mode` or `_t3/session-mode`, or one the model list does
+  not describe) is dropped first: when the same model without it is inside, the session stays on
+  that model ("kept <model>, dropped agent: the policy cannot check it"). Otherwise the new session
+  runs on the first row that runs on the same provider instance (its driver, a model the instance
+  lists): a row for the same model first, then the rows in their order. A row with efforts runs at
+  its `defaultEffort`, else its first effort (with ultracode off when the model turns it on by
+  default and the effort is not ultracode); the same model keeps its other checkable options
+  ("kept <model>, effort low -> high"), another model gets only the effort. The handoff message says
+  which model it switched to ("Model policy: ..."), and the log has "handoff: the model policy picks
+  the new session's model". The policy has no default model per role yet, so the rows' order is the
+  choice: put the model long threads should run on first.
+- **`enforce`, no row runs on that instance**, or a policy the settings file holds that cannot be
+  read: the model is kept, and the message and the log say why. A handoff never moves to another
+  provider for the policy; to change that, set `modelSelection` to a model in the rows.
+- **`advise`:** the model is kept; the message says it is outside the rows.
+
+The retry of a failed handoff run sends on that run's model, which the policy already decided.
+
+## On the account order
+
+A handoff follows the account order that applies to the thread's project
+([`server.accountOrder`](README.md#serveraccountorder), or the project's own), with the same rules
+as a delegated task's: an account is at its limit when a window whose usage is current is at or
+over 100 minus its `usagePacing` reserve. There is no setting of its own: with no order (the
+default), a handoff runs as before.
+
+- When the account the new session would run on (`modelSelection`'s, else the thread's) is at its
+  limit, the new session starts on the first account in the order that has room and lists the
+  same model, with the same options. Only accounts of the same provider, never another instance of
+  the same login, never one the project turned off or the server no longer has.
+- When the thread's own account is at its limit and the new session would start on another one
+  with room, the end of a turn hands off now, below the size backstop too (the reason `account`).
+  The old session writes its handoff on its own account first, as for every handoff; that write
+  turn is short. The send reads the order again: when no account in it has room by then (its
+  usage went stale or spent during the write turn), or the thread's own account has room again,
+  nothing is sent unless the thread reached the size backstop meanwhile. The old session carries
+  on and a later turn end decides again; a fresh session on the spent account is not started.
+- An account whose usage is not current (stale, its reset passed, never read) is never moved to,
+  and a thread whose own usage is not current is not handed off for its account.
+- With no account in the order able to take it, a size or idle handoff starts where it would have,
+  and nothing hands off for the account.
+- The handoff message says in one line, `Account order: ...`, where the new session runs and
+  why, naming each account it passed over.
+- A thread the person pinned (or set to `pause`) in
+  [`server.accountThreadRules`](README.md#serveraccountthreadrules) is never moved by the order and
+  never handed off for its account; the `Account order:` line says so when an account is spent.
+- A run that already failed at the limit is not handed off (as every failed run); the thread waits
+  for a person or a later part of
+  [#877](https://github.com/scuttletoby/t3code/issues/877).
+
+- A thread moves off an account once per reset window. When a sent handoff moved the new session
+  off a spent account, T3 keeps that move (from, to, when, and when the spent account's full
+  windows reset) in `handoff-account-moves.json` in the server's state folder. Until that reset
+  (with no reset time: until the account it left has room again; never more than a week), the
+  order moves the thread nowhere else: a spent account hands off nothing for it, and a size, idle
+  or pressed handoff starts on the thread's own account. The message's `Account order:` line says
+  so and when it may move again. A move by the model setting alone (no spent account) is not kept.
+- The move is kept after the send. A file that cannot be read counts as no move, and one that
+  cannot be written is logged: at worst the thread moves once more, never stays held on a spent
+  account. A kept move older than a week is dropped at the next write.
+
+- **Clean pause (Claude threads).** Before each tool call of a handoff thread (its sub-agents'
+  calls too), T3 asks whether its account is at its limit and the order moves the thread now (the
+  same plan a turn end would make). If so, the call is refused before it starts ("It did not
+  run"), with the account it moves to and the ask to end the turn; every later call of that turn
+  is refused the same way. The turn's end then hands off for the account as above, and the
+  handoff message carries a `Clean pause: Paused before tool X; it did not run.` line naming the
+  calls held, why, and where the thread runs now. A call is held only when the turn's end would
+  hand off (the turn end's own decision, as if the turn ended now): a thread under 20K tokens or
+  with no size reading, or one its turn end would wait on (an active goal, background work, a
+  pending request), runs its calls. With no order, no pacer, room on the thread's account,
+  nowhere to move, or handoff off, every call runs; so does the handoff's own write turn. A held
+  turn that ends with no handoff (stopped, failed, or its end no longer hands off) drops its hold,
+  and the thread's later turns run unchecked until it next hands off. A check that fails or takes
+  over 10 seconds lets the call run, and keeps nothing. The hold is kept in memory: a restart
+  drops only the message's line. Every thread follows the order here
+  (`accountThreadRules`'s pin and pause, and Codex threads, come later).
+
+Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the
+settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of
+its own moment, and the handoff's per-run ids still send it at most once.
 
 ## Hand off now
 
@@ -267,10 +360,11 @@ The new session's first message has these parts:
        with T3's own reason, which tells it from a person's Stop) and waits up to a minute more
        for it to end; or its reply has no marker on the first line, is over 32 KB in UTF-8, is
        empty, or is only the marker.
-     - **Bounded.** At the size backstop, when the last write turn or handoff of the thread is a
-       write turn T3 had to stop, the next handoff skips the write turn and sends parts 1, 3 and
-       4 at once, so a slow provider cannot keep a thread growing behind write turn after write
-       turn. At the idle trigger a write turn runs again.
+     - **Bounded.** At the size backstop and for the account (the reason `account`), when the
+       last write turn or handoff of the thread is a write turn T3 had to stop, the next handoff
+       skips the write turn and sends parts 1, 3 and 4 at once, so a slow provider cannot keep a
+       thread growing behind write turn after write turn, nor spend more of a spent account. At
+       the idle trigger and at a person's press a write turn runs again.
      - **Not lost.** The write turn's handoff is sent by whichever loop finds it as the thread's
        latest run: a late update of the source run (a child settling, say), or a restart while
        it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the
@@ -327,7 +421,8 @@ The new session's first message has these parts:
    event; older history is in the thread (`t3_thread_read`).
 
 The new session uses `modelSelection` from the setting, else the thread's current model, always
-written out in full. The message says when no effort is set.
+written out in full, as the model policy leaves it ([The new session's
+model](#the-new-sessions-model)). The message says when no effort is set.
 
 ## After the handoff run
 
@@ -375,6 +470,7 @@ written out in full. The message says when no effort is set.
 
 - Fork code: `apps/server/src/fork/handoff/` (`HandoffService.ts`, `handoffDispatch.ts`,
   `handoffFacts.ts`, `handoffMessage.ts`, `handoffCommand.ts`, `handoffAgent.ts`, `handoffDecision.ts`,
+  `handoffAccount.ts` (the account order, read with `usage/accountOrder.ts`),
   `handoffQuiet.ts`,
   `handoffShell.ts`, `handoffRelayView.ts`, `handoffRoutes.ts`). Settings and the routes' shapes:
   `packages/contracts/src/handoff.ts`. The app's parts: `apps/web/src/components/fork/handoff/`

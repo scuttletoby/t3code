@@ -32,12 +32,16 @@ esac
 # $STATE/typed, naming the session); Enter runs $STATE/on-enter (the stand-in sign-in) if there is one. A session's
 # start time is in $STATE/created-<session> ("?": tmux cannot tell). A target is found as tmux finds it: `=NAME`
 # exactly, else NAME itself, else the one session whose name starts with NAME. $STATE/hang-<command> makes that
-# command hang (where finish can be stopped).
+# command hang (where finish can be stopped). $STATE/lost-<command> holds N: the next N calls of that command fail
+# as a call does that reaches a server on its way out (it ended with its last session), with tmux's own words.
 FAKE_TMUX = '''#!/bin/sh
 echo "$*" >> "$STATE/tmux.log"
 [ -z "$TMUX" ] || echo "TMUX was passed on" >> "$STATE/tmux.log"
 while [ $# -gt 0 ]; do case "$1" in -L|-f|-S) shift 2 ;; -*) shift ;; *) break ;; esac; done
 cmd=$1; shift
+if [ -s "$STATE/lost-$cmd" ] && [ "$(cat "$STATE/lost-$cmd")" -gt 0 ]; then
+  echo $(( $(cat "$STATE/lost-$cmd") - 1 )) > "$STATE/lost-$cmd"; echo "server exited unexpectedly" >&2; exit 1
+fi
 t= b= s= lit=
 while [ $# -gt 0 ]; do case "$1" in -t) t=$2; shift 2 ;; -b) b=$2; shift 2 ;; -s) s=$2; shift 2 ;;
   -x|-y) shift 2 ;; -l) lit=1; shift ;; -?*) shift ;; *) break ;; esac; done
@@ -393,6 +397,34 @@ class StartTest(Case):
         self.assertNotIn('kill-session', read(os.path.join(self.state, 'tmux.log')))
         self.assertEqual(self.run_it('start', 'main', '--again')[0], 0)
         self.assertEqual(self.run_it('start', 'second')[0], 0)   # another account is another sign-in
+
+    def test_a_call_that_reaches_a_server_on_its_way_out_is_made_again(self):
+        """start --again kills the only sign-in, so tmux's server ends, and the new-session right after it can reach
+        that server on its way out ("server exited unexpectedly", exit 1: a CI run failed so). All tmux state ends
+        with the server, so the call is made again; any other failure is the answer at once."""
+        self.assertEqual(self.run_it('start', 'main')[0], 0)
+        write(os.path.join(self.state, 'lost-new-session'), '2')
+        code, out, err = self.run_it('start', 'main', '--again')
+        self.assertEqual(code, 0, err)
+        self.assertIn('https://claude.ai/oauth/authorize?x=1', out)
+        self.assertEqual(self.log().count('new-session'), 4, 'the first start, then two lost calls and one more')
+        write(os.path.join(self.state, 'lost-new-session'), '9')
+        code, _, err = self.run_it('start', 'main', '--again')
+        self.assertEqual(code, 1)
+        self.assertIn('tmux could not start the sign-in', err)
+        self.assertEqual(self.log().count('new-session'), 9, 'five tries, then the failure is the answer')
+        os.unlink(os.path.join(self.state, 'lost-new-session'))
+        write(os.path.join(self.state, 'lost-has-session'), '1')
+        self.assertEqual(self.run_it('start', 'second')[0], 0, 'also a has-session that reached a server going away')
+        self.assertEqual(self.log().count('has-session -t =claude-login-second'), 2)
+
+    def test_another_tmux_failure_is_not_tried_again(self):
+        self.assertEqual(self.run_it('start', 'main')[0], 0)
+        write(os.path.join(self.state, 'fail-load'), '')
+        code_file = os.path.join(self.tmp, 'code')
+        write(code_file, CODE + '\n')
+        self.assertEqual(self.run_it('finish', 'main', code_file)[0], 1)
+        self.assertEqual(self.log().count('load-buffer'), 1, 'a failure in other words is not made again')
 
     def test_config_and_arguments(self):
         self.assertEqual(self.run_it('start', 'nobody')[0], 2)
@@ -857,6 +889,10 @@ class RealTmux(unittest.TestCase):
         write(os.path.join(self.tmp, 'c.json'), json.dumps({'version': 1, 'claude': claude, 'accounts': [
             {'name': 'a', 'configDir': ''}, {'name': 'b', 'configDir': '~/.b'},
             {'name': 'a-2', 'configDir': '~/.a2'}]}))
+        # no DBUS_SESSION_BUS_ADDRESS and an XDG_RUNTIME_DIR without a bus: a tmux built with systemd support
+        # cannot reach the user manager, so it never puts a pane in a tmux-spawn-*.scope of its own. Such scopes
+        # land below the caller's agent slice, and systemd 255 keeps some active after the pane ends: heavy facts
+        # then counted each as an agent (test_a_pane_stays_in_the_caller_s_cgroup)
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'TMUX_TMPDIR': self.tmp, 'XDG_RUNTIME_DIR': run,
                     'TERM': 'xterm', 'CLAUDE_LOGIN_CONFIG': os.path.join(self.tmp, 'c.json')}
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -872,16 +908,55 @@ class RealTmux(unittest.TestCase):
                            timeout=60)
         return r.returncode, r.stdout + r.stderr
 
-    def test_again_replaces_a_sign_in_and_another_session_never_blocks_a_start(self):
-        code, out = self.run_it('start', 'a')
-        self.assertEqual(code, 0, out)
-        code, out = self.run_it('start', 'a')
-        self.assertEqual(code, 1, out)
-        self.assertIn('already running', out, 'the right reason, not "another start is running"')
-        self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
-        self.assertEqual(self.run_it('start', 'b')[0], 0)
-        self.assertEqual(self.tmux('kill-session', '-t', '=claude-login-a').returncode, 0)
+    def why(self, what, code, out):
+        """What a failed step left behind, built only once it failed (no extra tmux call, nor time, on a pass): the
+        exit code and output of the command, then claude-login's tmux server (its socket, sessions, each pane's
+        screen). Nothing here is a secret (the stand-in claude prints a made-up link), and CODE is masked anyway."""
+        lines = [f'{what}: exit {code}', 'output:', out.rstrip() or '(none)']
+        sock = os.path.join(self.tmp, f'tmux-{os.getuid()}', 'claude-login')
+        lines.append(f'socket {sock}: {"there" if os.path.exists(sock) else "missing"}')
+        r = self.tmux('list-sessions', '-F', '#{session_name} created=#{session_created} server=#{pid} '
+                      'pane=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status}')
+        lines.append(f'list-sessions: exit {r.returncode}')
+        lines += [f'  {line}' for line in (r.stdout + r.stderr).splitlines()]
+        for name in [line.split()[0] for line in r.stdout.splitlines() if line.strip()] if r.returncode == 0 else []:
+            p = self.tmux('capture-pane', '-p', '-J', '-t', f'={name}:')
+            screen = [line for line in p.stdout.splitlines() if line.strip()][-10:]
+            lines.append(f'pane {name} (exit {p.returncode}):')
+            lines += [f'  | {line}' for line in screen + p.stderr.splitlines()]
+        return '\n'.join(lines).replace(CODE, '<code>')
+
+    def step(self, want, *args):
+        """Run claude-login with args, failing with why() when it does not exit `want`."""
+        code, out = self.run_it(*args)
+        if code != want:
+            self.fail(self.why('claude-login ' + ' '.join(args), code, out))
+        return out
+
+    def test_a_pane_stays_in_the_caller_s_cgroup(self):
+        """Hundreds of runs of these tests (a flake hunt) must leave no systemd scope behind: the pane is in the
+        test's own cgroup (setUp's environment), never a tmux-spawn-*.scope of its own."""
+        if not os.path.exists('/proc/self/cgroup'):
+            self.skipTest('no cgroups here (not Linux)')
         self.assertEqual(self.run_it('start', 'a')[0], 0)
+        pid = self.tmux('display-message', '-p', '-t', '=claude-login-a:', '#{pane_pid}').stdout.strip()
+        self.assertTrue(pid.isdigit(), pid)
+        with open(f'/proc/{pid}/cgroup') as f:
+            pane = f.read()
+        with open('/proc/self/cgroup') as f:
+            own = f.read()
+        self.assertEqual(pane, own)
+
+    def test_again_replaces_a_sign_in_and_another_session_never_blocks_a_start(self):
+        self.step(0, 'start', 'a')
+        out = self.step(1, 'start', 'a')
+        self.assertIn('already running', out, 'the right reason, not "another start is running"')
+        self.step(0, 'start', 'a', '--again')
+        self.step(0, 'start', 'b')
+        r = self.tmux('kill-session', '-t', '=claude-login-a')
+        if r.returncode:
+            self.fail(self.why('tmux kill-session -t =claude-login-a', r.returncode, r.stdout + r.stderr))
+        self.step(0, 'start', 'a')
 
     def test_finish_pastes_a_dash_code_into_the_real_sign_in(self):
         """The code reaches the sign-in through a tmux buffer (on stdin, never a command line), also when it starts

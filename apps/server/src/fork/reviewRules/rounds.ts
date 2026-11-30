@@ -56,13 +56,15 @@ export interface Rounds {
   readonly problems: ReadonlyArray<string>;
 }
 
-/** How a person lets a head through, as the reasons say it. */
-function personWay(review: ReviewBlock, prefix = "override for head"): string {
+/** How a person lets a head through, as the reasons say it (also lensStart's refusal past the cap). */
+export function personWay(review: ReviewBlock, prefix = "override for head"): string {
   const who = review.override_authors ?? [];
   if (who.length === 0) {
+    // never tells an agent to write an override: it would decide nothing
     return (
-      "a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted " +
-      "(issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+      "the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the " +
+      "owner's login, so an override from it proves no person; the list stays empty until agents post under their " +
+      "own GitHub App identity, issue #916)"
     );
   }
   return `an override comment \`${prefix} <head sha>: <why>\` for this head by ${who.join(" or ")}, newer than every lens comment`;
@@ -88,10 +90,13 @@ export function judgeRounds(
   if (overCap) {
     problems.push(
       `review round ${n} is past the cap of ${cap} rounds (issue #100): no more rounds; a person decides: close the ` +
-        `pull request, or ${way}. A person's override alone is enough` +
-        (review.rounds.approach_at === null
+        `pull request, or ${way}` +
+        ((review.override_authors ?? []).length === 0
           ? ""
-          : ", also for a required approach lens that never posted"),
+          : ". A person's override alone is enough" +
+            (review.rounds.approach_at === null
+              ? ""
+              : ", also for a required approach lens that never posted")),
     );
   }
   const found: Array<[string, FindingKind, string]> = [];
@@ -133,6 +138,17 @@ export function judgeRounds(
     findings: found,
     problems,
   };
+}
+
+/**
+ * The problems of `rounds` that are neither the cap nor an open finding: a lens report the gate cannot judge (it reads
+ * nothing, or has no findings section). judgeRounds lists the cap first and the findings last.
+ */
+export function unjudgedProblems(rounds: Rounds): ReadonlyArray<string> {
+  return rounds.problems.slice(
+    rounds.overCap ? 1 : 0,
+    rounds.problems.length - rounds.findings.length,
+  );
 }
 
 /**
