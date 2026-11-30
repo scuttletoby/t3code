@@ -14,6 +14,7 @@ import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInput
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
@@ -81,7 +82,9 @@ it.effect("fork tool context matches the fork's committed budget", () =>
 
 /** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
 const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
-  Object.values(OrchestratorToolkit.tools).map((tool) => [tool.name, tool as Tool.Any]),
+  [...Object.values(OrchestratorToolkit.tools), ...Object.values(ThreadToolkit.tools)].map(
+    (tool) => [tool.name, tool as Tool.Any],
+  ),
 );
 
 it("the fork's fields on upstream tools match the fork's committed budget", () => {
