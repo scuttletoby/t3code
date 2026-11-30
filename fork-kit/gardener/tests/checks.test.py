@@ -1251,6 +1251,33 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[]]), script=script)
         self.assertNotIn('updated:', self.queries()[0])                      # the whole window
 
+    def test_two_reviewers_of_one_lens_are_one_lens_as_the_gate_counts(self):   # #1287
+        """A critical change needs each lens its rules name: two reports of merge-path (two reviewers) are one lens,
+        and state is still missing, as the merge gate holds it."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+
+        def by(name, who):
+            return post(f'Lens: {name} · reviewer: {who} · read at {SHA}\n\nNo findings.')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [by('merge-path', 'one'), by('merge-path', 'two (second lens)')])]])
+        got = self.by_pr(self.check(gh, {}))
+        self.assertIn('less review than critical asks: needs lens state', got['#1']['text'])
+
+    def test_the_lens_count_is_the_gates_own_function(self):   # #1287: one rule, never a copy
+        """The check asks the gate's review_judge.unread_lenses which lenses are missing: a gate whose rule says
+        otherwise changes this check's verdicts too."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+        kit = os.path.join(self.tmp, 'kit')
+        shutil.copytree(gf.CHECKS, os.path.join(kit, 'checks'))
+        shutil.copytree(gf.LIB, os.path.join(kit, 'lib'), ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(os.path.join(os.path.dirname(os.path.dirname(gf.KIT)), 'fork-ci', 'actions', 'pr-queue'),
+                        os.path.join(kit, 'gate'), ignore=shutil.ignore_patterns('__pycache__'))
+        with open(os.path.join(kit, 'gate', 'review_judge.py'), 'a') as f:
+            f.write('\n\ndef unread_lenses(required, read_keys):   # a gate that counts no read\n'
+                    '    return list(dict.fromkeys(required))\n')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [lens_post('merge-path'), lens_post('state')])]])
+        got = self.by_pr(self.check(gh, {}, script=os.path.join(kit, 'checks', 'review-tiers')))
+        self.assertIn('needs lens merge-path, state', got['#1']['text'])
+
     def test_a_dry_run_and_no_cache_folder_write_nothing(self):
         self.check(self.fake_gh([[pr(1, ['mods/chat/C.java'])]]), dryRun=True)
         self.assertFalse(os.path.exists(self.cache))

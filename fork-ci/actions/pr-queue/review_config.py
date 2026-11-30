@@ -30,7 +30,9 @@ CATCH_ALL = '**'
 KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings', 'state_line')
 # Optional keys, with what leaving them out means. override_authors: the GitHub logins whose override comment counts as a
 # person's decision (a finding cleared, the round cap passed). Left out or empty: no override is a person's (issue #78:
-# while agents post as the owner's login, an override from it proves no person).
+# while agents post as the owner's login, an override from it proves no person). A listed login's override clears every
+# lens report older than it, blockers too, in any round; so the fork lists none until agents post under their own GitHub
+# App identity (issue #916), or an agent's routine vouch for a read would count as a person's decision (issue #1287).
 OPTIONAL = ('override_authors',)
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20

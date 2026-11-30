@@ -23,7 +23,7 @@ judge_rounds judges the review itself, from the lens comments (README.md, "Revie
   - Findings (`findings: true`): a lens whose newest entry has a blocker or major finding (read_findings: labels,
     headings, bold, tables, folded Unicode; never inside a fenced code block) fails the head, until that lens posts a
     new report on a fixed head without one (a later round clears it) or a person's override newer than the report
-    covers it. A person is a login listed in `override_authors`; none listed (the default) means no override clears
+    covers it (every older report, blockers too, of any lens and round). A person is a login listed in `override_authors`; none listed (the default) means no override clears
     anything. A report with no findings section (a blocker label and a major label, `none` allowed) cannot be judged
     and fails that lens.
     Owner decision: issue #99.
@@ -124,6 +124,17 @@ def parse_name_status(text):
         out.append((letter, paths))
         i += 1 + n
     return out
+
+
+def unread_lenses(required, read_keys):
+    """The required lens names (as written, in order, each lens once) that no read names: the gate's lens count
+    (head_check.verdict), which the gardener's review-tiers check imports, never copies. read_keys are lens keys
+    (lens.Review.lens_reads). Each required lens needs a read of its own name: two reads of one lens, by two
+    reviewers or in two rounds, are one lens, never a second one the rules name (issue #1287)."""
+    have, out = set(read_keys), {}
+    for name in required:
+        out.setdefault(lens.lens_key(name), name)
+    return [name for key, name in out.items() if key not in have]
 
 
 def protected_paths(review, config_path):
@@ -453,10 +464,10 @@ class Rounds:
 
 def person_way(review, prefix='override for head'):
     """How a person lets a head through, as the reasons say it: who may, and what they write."""
-    if not review.override_authors:
-        return ('a person\'s override comment, but no one is listed in review.override_authors yet, so no override '
-                'is accepted (issue #78: until agents no longer post as the person\'s login, an override is not proof '
-                'of a person)')
+    if not review.override_authors:   # never tells an agent to write an override: it would decide nothing (#1287)
+        return ('the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as '
+                'the owner\'s login, so an override from it proves no person; the list stays empty until agents post '
+                'under their own GitHub App identity, issue #916)')
     return (f'an override comment `{prefix} <head sha>: <why>` for this head by '
             f'{" or ".join(review.override_authors)}, newer than every lens comment')
 
@@ -473,9 +484,10 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
     problems = []
     if over:
         problems.append(f'review round {n} is past the cap of {cap} rounds (issue #100): no more rounds; a person '
-                        f'decides: close the pull request, or {way}. A person\'s override alone is enough'
-                        + ('' if review.rounds.approach_at is None else
-                           ', also for a required approach lens that never posted'))
+                        f'decides: close the pull request, or {way}'
+                        + ('' if not review.override_authors else '. A person\'s override alone is enough'
+                           + ('' if review.rounds.approach_at is None else
+                              ', also for a required approach lens that never posted')))
     found = []
     if review.findings:
         for key in sorted(reports):
