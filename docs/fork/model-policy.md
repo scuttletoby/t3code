@@ -94,7 +94,9 @@ an effort in the thread's model picker.
 The thread shows it too. When an orchestrator's turn starts with no effort named, by the same
 reading of the model that turn runs with, the server writes one warning into the thread ("Orchestrator
 effort not set"). It writes it once: later turns stay quiet until a turn names an effort, and a turn
-after that which names none again gets a new one. A restart does not repeat it, because the server
+after that which names none again gets a new one. A turn in between on a model with no effort to
+pick, or on a provider instance this machine does not list, names none either, so it does not end
+the quiet. A restart does not repeat it, because the server
 reads the warning back from the thread (the last 50 turns; a longer run of unset turns is warned
 again). A turn that starts before this machine's model list is loaded is read as fine, so the next
 turn warns instead. The warning changes nothing and holds up no turn. The composer's banner for a turn that names no effort
