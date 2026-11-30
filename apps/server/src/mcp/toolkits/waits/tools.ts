@@ -37,6 +37,10 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
 import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
 import { RolePassToolInput, RolePassToolResult } from "../../../fork/threadRolePassTool.ts";
+import {
+  NeedsYouStepToolInput,
+  NeedsYouStepToolResult,
+} from "../../../fork/needsYou/needsYouTool.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -247,6 +251,29 @@ const LensArmTool = Tool.make("lens_arm", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (seamless prompts, issue 808 row 7): a step only a person at this machine can take, shown
+// to the owner on Waiting on you. In no group (fork/mcpProfile.ts), as request_secret: any agent
+// may meet an operating system's prompt. Its description is also the guidance to avoid them.
+const NeedsYouStepTool = Tool.make("needs_you_step", {
+  description:
+    "Avoid what makes this machine's OS ask a person (a password or permission dialog, a sign-in window): no one can answer it from elsewhere; use request_secret for a password or token. A step only a person here can take: record it with `step` for the owner. It does not wait: check later with `id`.",
+  parameters: NeedsYouStepToolInput,
+  success: NeedsYouStepToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Record a step that needs a person here")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // The same open step again records nothing new.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -258,4 +285,5 @@ export const WaitsToolkit = Toolkit.make(
   ThreadRolesTool,
   LensArmTool,
   RolePassTool,
+  NeedsYouStepTool,
 );

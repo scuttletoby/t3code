@@ -68,6 +68,8 @@ export const MCP_T3_TOOLKIT_GROUPS: Readonly<Record<string, McpT3ToolGroup | nul
 export const MCP_T3_UNGROUPED_TOOL_KITS: Readonly<Record<string, string>> = {
   request_secret: "orchestrator",
   send_to_user: "message",
+  // Fork (seamless prompts, issue 808): a step only a person at the machine can take.
+  needs_you_step: "waits",
   tool_search: "toolSearch",
 };
 

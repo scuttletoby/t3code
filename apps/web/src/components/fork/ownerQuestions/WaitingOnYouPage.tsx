@@ -34,6 +34,8 @@ import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
+import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
+import { waitingCountText } from "./needsYouSteps.logic";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
@@ -118,6 +120,7 @@ export function WaitingOnYouPage() {
   const { environments } = useEnvironments();
   const issuesSupported = useIssuesSupported();
   const openLink = useOpenLink(null);
+  const machineSteps = useNeedsYouSteps();
 
   const targets = ownerQuestionTargets(
     environments
@@ -187,7 +190,11 @@ export function WaitingOnYouPage() {
           <CircleCheckIcon />
         </EmptyMedia>
         <EmptyHeader>
-          <EmptyTitle>Nothing is waiting on you</EmptyTitle>
+          <EmptyTitle>
+            {machineSteps.view.rows.length > 0
+              ? "No owner question is waiting"
+              : "Nothing is waiting on you"}
+          </EmptyTitle>
           <EmptyDescription>
             No open owner question in any project's repository. {ruleText}
           </EmptyDescription>
@@ -244,9 +251,7 @@ export function WaitingOnYouPage() {
           <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
             <div className="flex items-center gap-2">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                {view.waiting.length === 1
-                  ? "1 open owner question across your projects."
-                  : `${view.waiting.length} open owner questions across your projects.`}
+                {waitingCountText(view.waiting.length, machineSteps.view.rows.length)}
               </p>
               <Button
                 size="icon"
@@ -285,6 +290,7 @@ export function WaitingOnYouPage() {
                 {error.projectTitle}: {error.message}
               </p>
             ))}
+            <NeedsYouSteps steps={machineSteps} />
             {body}
           </WorkspacePageContainer>
         </div>

@@ -101,7 +101,8 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
   connected server, each with its recommendation and an answer box. **Post answer** posts the
   comment "Owner decision: ..." as the account the server signs in with and takes the label
   `status:needs-owner-decision` off. Settings → Fork → Issues page turns it off for upstream's Issues page
-  (on by default).
+  (on by default). It also lists the steps an agent says only you can take at its machine (an OS
+  dialog, say), each with **Done**.
 
 **Playtesting**
 

@@ -11,6 +11,7 @@ import { lensReportCall } from "../../../fork/reviewRules/lensReportTool.ts";
 import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
 import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
 import { rolePassCall } from "../../../fork/threadRolePassTool.ts";
+import { needsYouStepCall } from "../../../fork/needsYou/needsYouTool.ts";
 import { callingThread as threadOfCaller } from "./callingThread.ts";
 import { playtestCall } from "./playtest.ts";
 import { listTasks } from "./taskList.ts";
@@ -100,6 +101,7 @@ const handlers = {
   t3_thread_roles: McpToolAccess.reads(() => threadRolesCall()),
   lens_arm: McpToolAccess.actsAsCaller((input) => lensArmCall(input)),
   role_pass: McpToolAccess.actsAsCaller((input) => rolePassCall(input)),
+  needs_you_step: McpToolAccess.actsAsCaller((input) => needsYouStepCall(input)),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(WaitsToolkit, handlers);

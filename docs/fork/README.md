@@ -2131,6 +2131,21 @@ Issues entry opens, nothing else; upstream's page files stay as they are (one se
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
 
+The page also lists **Needs you at a machine**: steps only a person at that machine can take, such
+as an operating system's permission or password dialog, or a sign-in that opens only in that
+machine's own window ([#808](https://github.com/scuttletoby/t3code/issues/808) row 7). An agent
+records one with the T3 tool `needs_you_step` (the exact step and why; at most 5 open per thread
+and 20 per machine, the same open step from the same thread once). The tool's description is also
+the agents' guidance: avoid what makes the machine's OS ask a person, and use `request_secret` for a
+password or token. The tool does not wait: the agent checks the step later by its id, or withdraws
+it. Each row has **Done**; a step is settled once (done or withdrawn, whichever comes first), and a
+settled step is kept a week so its thread can still read that it was done. Every MCP profile keeps
+the tool, as `request_secret`. The steps live in `needs-you-steps.json` in the server's state
+folder; a file that cannot be read is named on the page, never shown as nothing waiting, and new
+steps are refused until it is fixed or removed. The page reads the machine this app talks to
+(`GET /api/fork/needs-you-steps`, Done is `POST /api/fork/needs-you-steps/done`); steps recorded on
+its linked machines are not listed yet.
+
 ### `client.workPanelEnabled`
 
 Turns on the work panel on this device

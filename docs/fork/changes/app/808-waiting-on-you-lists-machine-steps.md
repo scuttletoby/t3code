@@ -1,0 +1,5 @@
+- Change: An agent records a step only a person at its machine can take (an OS permission or password dialog, a sign-in in that machine's own window) with the T3 tool `needs_you_step`, whose description also tells agents to avoid causing OS prompts; the "Waiting on you" page lists the open steps as "Needs you at <machine>" with the exact step and a Done button, and the agent reads later whether it was done.
+- Why: An OS prompt cannot be answered from another machine; the agent stopped or waited, and the owner never learned which step was theirs.
+- Setting: none
+- Default: always
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)
