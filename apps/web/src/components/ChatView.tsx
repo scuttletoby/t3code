@@ -3269,10 +3269,17 @@ export default function ChatView(props: ChatViewProps) {
     messagesLoading: threadDetailLoading, // Fork (send when ready)
     preparingMachine: isEnvironmentChanging, // Fork (send when ready)
     preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)
+    rewinding: isRevertingCheckpoint, // Fork (send when ready)
+    sendingFeedback: feedbackUploading, // Fork (send when ready)
     canOperate: canOperateThread, // Fork (send when ready)
-    answering: activePendingApproval !== null || pendingUserInputs.length > 0, // Fork (send when ready)
+    approvalPending: activePendingApproval !== null, // Fork (send when ready)
+    questionPending: pendingUserInputs.length > 0, // Fork (send when ready)
     editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)
     cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)
+    busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)
+    running: phase === "running" || phase === "connecting", // Fork (send when ready)
+    canSteer, // Fork (send when ready)
+    followUpBehavior: settings.followUpBehavior, // Fork (send when ready)
   }); // Fork (send when ready)
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,

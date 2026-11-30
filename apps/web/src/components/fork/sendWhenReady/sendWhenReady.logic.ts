@@ -1,10 +1,13 @@
 /**
- * Fork (send when ready): a send the composer would refuse for a reason that passes on its own (the machine
- * reconnecting, the previous message still sending, the messages loading) is held and sent once
- * that reason clears, in the mode it was sent with. The text stays in the draft while it waits, so
- * a reload or a closed tab keeps it as a draft; editing it or Cancel keeps it as a draft too.
+ * Fork (send when ready): a send refused for a reason that passes on its own is held and sent once
+ * it clears. The text stays in the draft, so a reload, leaving the thread, an edit, Esc or Cancel
+ * leave it a draft. A hold lives in one tab: a second tab holding the same text sends its own copy.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import {
+  type ActiveTurnComposerAction,
+  resolveComposerDispatchMode,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { create } from "zustand";
 
 import type { ChatComposerProps } from "../../chat/ChatComposer";
@@ -16,6 +19,8 @@ export interface SendWaits {
   readonly messagesLoading: boolean;
   readonly preparingMachine: boolean;
   readonly preparingWorktree: boolean;
+  readonly rewinding: boolean;
+  readonly sendingFeedback: boolean;
 }
 
 export type SendWait = keyof SendWaits;
@@ -23,22 +28,43 @@ export type SendWait = keyof SendWaits;
 const WAIT_ORDER: ReadonlyArray<SendWait> = [
   "disconnected",
   "preparingMachine",
+  "rewinding",
+  "sendingFeedback",
   "messagesLoading",
   "preparingWorktree",
   "previousSend",
 ];
 
+export function sendWaitOn(waits: SendWaits): SendWait | null {
+  return WAIT_ORDER.find((wait) => waits[wait]) ?? null;
+}
+
 /**
- * The wait a send would be refused for, or null when nothing waits or upstream keeps the send:
- * an answer to an open question or approval, a queued message being edited, a resume, or a refusal
- * that does not pass on its own (no operate permission, a project clone's reason).
+ * Where upstream keeps the send, and a held message must not go: its send would answer or decline
+ * an approval or a question, or upstream refuses or is busy with something the fork does not hold.
  */
-export function sendWaitOn(input: {
-  readonly waits: SendWaits;
-  readonly upstreamOwnsSend: boolean;
-}): SendWait | null {
-  if (input.upstreamOwnsSend) return null;
-  return WAIT_ORDER.find((wait) => input.waits[wait]) ?? null;
+export interface UpstreamOwners {
+  readonly approvalPending: boolean;
+  readonly questionPending: boolean;
+  readonly cannotOperate: boolean;
+  readonly cloneBlocked: boolean;
+  readonly editingQueued: boolean;
+  readonly busyElsewhere: boolean;
+}
+
+export type UpstreamOwner = keyof UpstreamOwners;
+
+const OWNER_ORDER: ReadonlyArray<UpstreamOwner> = [
+  "approvalPending",
+  "questionPending",
+  "cannotOperate",
+  "cloneBlocked",
+  "editingQueued",
+  "busyElsewhere",
+];
+
+export function upstreamOwnerOf(owners: UpstreamOwners): UpstreamOwner | null {
+  return OWNER_ORDER.find((owner) => owners[owner]) ?? null;
 }
 
 export function sendWaitText(wait: SendWait, environmentLabel: string | null): string {
@@ -47,6 +73,10 @@ export function sendWaitText(wait: SendWait, environmentLabel: string | null): s
       return `Sends when ${environmentLabel ?? "the machine"} reconnects`;
     case "preparingMachine":
       return "Sends once the machine is ready";
+    case "rewinding":
+      return "Sends once the rewind finishes";
+    case "sendingFeedback":
+      return "Sends once your feedback is sent";
     case "messagesLoading":
       return "Sends once the messages load";
     case "preparingWorktree":
@@ -56,11 +86,47 @@ export function sendWaitText(wait: SendWait, environmentLabel: string | null): s
   }
 }
 
+/** Why a held message waits while upstream owns the send. */
+export function upstreamOwnerText(owner: UpstreamOwner): string {
+  switch (owner) {
+    case "approvalPending":
+      return "Waiting: answer the approval first";
+    case "questionPending":
+      return "Waiting: answer the question first";
+    case "cannotOperate":
+      return "Waiting: this connection cannot change threads";
+    case "cloneBlocked":
+      return "Waiting: the project is not ready";
+    case "editingQueued":
+      return "Waiting: finish editing the queued message";
+    case "busyElsewhere":
+      return "Waiting for the thread to finish what it started";
+  }
+}
+
 type ComposerSend = ChatComposerProps["onSend"];
+type SubmissionIntent = Parameters<ComposerSend>[2];
+
+/** The turn state at release, from which the mode is picked as upstream's send would pick it. */
+export interface ReleaseTurn {
+  readonly running: boolean;
+  readonly canSteer: boolean;
+  readonly followUpBehavior: ActiveTurnComposerAction;
+}
+
+/** Upstream's mode for a press now; a held message never restarts (redirects) a turn. */
+function releaseDispatchMode(turn: ReleaseTurn) {
+  const mode = resolveComposerDispatchMode({
+    running: turn.running,
+    alternateModifier: false,
+    activeTurnDefault: turn.followUpBehavior,
+    canSteer: turn.canSteer,
+  });
+  return mode === "restart" ? "queue" : mode;
+}
 
 interface HeldSend {
-  readonly dispatchMode: Parameters<ComposerSend>[1];
-  readonly submissionIntent: Parameters<ComposerSend>[2];
+  readonly submissionIntent: SubmissionIntent;
 }
 
 export const useForkHeldSendStore = create<{
@@ -85,18 +151,24 @@ export function cancelForkHeldSend(targetKey: string): void {
   });
 }
 
-/** Sends the held message once nothing makes it wait; true when it sent. */
-export function releaseForkHeldSend(
-  targetKey: string,
-  wait: SendWait | null,
-  send: ComposerSend,
-): boolean {
-  if (wait !== null) return false;
-  const held = useForkHeldSendStore.getState().byTargetKey[targetKey];
-  if (!held) return false;
-  cancelForkHeldSend(targetKey);
-  send(undefined, held.dispatchMode, held.submissionIntent);
-  return true;
+/**
+ * Sends the held message once nothing waits and upstream does not own the send, in the mode a
+ * press would get now; returns the send's result, or null when it stays held.
+ */
+export function releaseForkHeldSend(input: {
+  readonly targetKey: string;
+  readonly wait: SendWait | null;
+  readonly owner: UpstreamOwner | null;
+  readonly turn: ReleaseTurn;
+  readonly send: ComposerSend;
+}): { readonly sent: unknown } | null {
+  if (input.wait !== null || input.owner !== null) return null;
+  const held = useForkHeldSendStore.getState().byTargetKey[input.targetKey];
+  if (!held) return null;
+  cancelForkHeldSend(input.targetKey);
+  return {
+    sent: input.send(undefined, releaseDispatchMode(input.turn), held.submissionIntent),
+  };
 }
 
 export type ForkSendWhenReadyProps = Partial<
@@ -110,15 +182,19 @@ const UPSTREAM_PROPS: ForkSendWhenReadyProps = {};
 
 /**
  * The composer props laid over upstream's: while a send waits its button stays on and a press
- * holds the message; once held the button names the wait. Empty when upstream decides.
+ * holds the message; once held the button names the wait. Empty while upstream owns the send, so
+ * its own reasons and answers show. A restart press is not held: it would redirect a turn later,
+ * so it stays a draft and `onRefused` names the wait.
  */
 export function forkSendWhenReadyProps(input: {
   readonly targetKey: string;
   readonly wait: SendWait | null;
+  readonly owner: UpstreamOwner | null;
   readonly held: boolean;
   readonly waitText: string | null;
+  readonly onRefused: (reason: string) => void;
 }): ForkSendWhenReadyProps {
-  if (input.wait === null) return UPSTREAM_PROPS;
+  if (input.wait === null || input.owner !== null) return UPSTREAM_PROPS;
   if (input.held) {
     return { isSendBusy: false, environmentUnavailable: null, sendDisabledReason: input.waitText };
   }
@@ -128,7 +204,11 @@ export function forkSendWhenReadyProps(input: {
     sendDisabledReason: null,
     onSend: (event, dispatchMode, submissionIntent) => {
       event?.preventDefault();
-      holdForkSend(input.targetKey, { dispatchMode, submissionIntent });
+      if (dispatchMode === "restart") {
+        input.onRefused(input.waitText ?? "The thread cannot take it yet");
+        return;
+      }
+      holdForkSend(input.targetKey, { submissionIntent });
     },
   };
 }
