@@ -35,6 +35,16 @@ STEPS = {
     'tag': f'{LOGLINE}; {HANG}; {FAIL}',
 }
 
+# A service a step starts: it leaves the step's session and drops its DEPLOY_STEP_ID, so it is not the step's. It takes
+# a moment to get there (a real one loads before it detaches), and until then it is still the step's: a step that ended
+# before would leave it as its own process, which deploy stops. So the service writes $CTL/service.pid only once it has
+# detached (from its own shell, after setsid and env), and the step waits for that file before it goes on.
+SERVICE = ('rm -f "$CTL/service.pid";'
+           ' ( sleep 0.3; exec setsid env -u DEPLOY_STEP_ID sh -c'
+           ' \'echo $$ > "$CTL/service.pid.new" && mv "$CTL/service.pid.new" "$CTL/service.pid"; exec sleep 30\''
+           ' ) </dev/null >/dev/null 2>&1 &'
+           ' i=0; while [ ! -s "$CTL/service.pid" ]; do i=$((i + 1)); [ "$i" -lt 500 ] || exit 1; sleep 0.02; done')
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -624,8 +634,7 @@ class Sessions(Base):
         self.assertEqual(self.live_state(), ('v1', 'v1'))
 
     def test_a_service_started_without_the_step_id_is_not_the_steps(self):
-        service = ('setsid env -u DEPLOY_STEP_ID sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$CTL/service.pid"')
-        self.config({**STEPS, 'install': f'{STEPS["install"]}; {service}'})
+        self.config({**STEPS, 'install': f'{STEPS["install"]}; {SERVICE}'})
         p, out = self.deploy('v1')
         pid = int(self.read_ctl('service.pid'))
         self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))
@@ -695,8 +704,7 @@ class JournalWrites(Base):
         self.assertEqual(self.live_state(), ('v3', 'v3'))
 
     def test_a_service_a_rollback_starts_while_the_journal_cannot_be_written_never_holds_the_lock(self):
-        service = ('setsid env -u DEPLOY_STEP_ID sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$CTL/service.pid";'
-                   ' { readlink /proc/$$/fd/* || true; } > "$CTL/rollback-fds"')
+        service = f'{SERVICE}; {{ readlink /proc/$$/fd/* || true; }} > "$CTL/rollback-fds"'
         self.config({**STEPS, 'install': self.ro_install, 'rollback': f'{STEPS["rollback"]}; {service}'})
         self.deploy('v1')
         self.ctl_file('ro-install')

@@ -194,16 +194,23 @@
       ]
     },
     "packages/shared/src/AgentScope.ts": {
-      "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it.",
+      "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it. A second, markKind (dynamic slots D5), lets the slot gate tell the scope service the kind of a thread's agent, which its own scope's unit name then carries (apps/server/src/process/agentScope.ts).",
       "added": [
         "/** Fork: the thread's own systemd scope and slice, for reading its memory; none when shared. */",
         "readonly ownScope?: (",
         "threadId: string,",
         ") => Effect.Effect<{ unit: string; slice: string } | undefined>;"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "/** Fork (dynamic slots D5): the slot gate's kind for a thread's agent, named by its own scope. */",
+          "readonly markKind?: (threadId: string, kind: string | undefined) => Effect.Effect<void>;"
+        ]
+      }
     },
     "apps/server/src/process/agentScope.ts": {
-      "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it.",
+      "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it. markKind (dynamic slots D5) keeps the slot gate's kind for each thread's agent in a fork helper (slotObserve.ts makeAgentUnitKinds), and one line before upstream's unit line gives an agent's own scope (a thread's, not shared) that kind in its unit name (`t3code-claude-writer-<8 hex>.scope`), so the host kit learns each kind from the same runs as the gate. Upstream's lines stay as they are.",
       "added": [
         "ownScope: (threadId) =>",
         "Effect.sync(() => {",
@@ -212,7 +219,16 @@
         "? undefined",
         ": { unit: tracked.unit, slice: ownedSlice };",
         "}),"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "import { makeAgentUnitKinds } from \"@t3tools/shared/slotObserve\";",
+          "const unitKinds = makeAgentUnitKinds(); // Fork (dynamic slots D5): see markKind",
+          "name = unitKinds.unitName(name, threadId, shared); // Fork (D5): an own scope names its kind",
+          "markKind: unitKinds.markKind,"
+        ]
+      }
     },
     "apps/server/src/cli/connect.ts": {
       "why": "`serve --hold-work`: a held copy's home shares the live server's T3 Connect environment id and sign-in. The CLI's unlink path (disconnectCloud) and its turn-Connect-on check (requireConnectAllowed) each call the refusal in cloud/holdWorkConnect.ts once.",
@@ -256,6 +272,19 @@
         "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
         "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
       ]
+    },
+    "apps/server/src/orchestration-v2/Orchestrator.ts": {
+      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once (#881)",
+          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once (#881)",
+          "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
+          "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
+        ]
+      }
     },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
       "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
@@ -595,7 +624,14 @@
         "const forkMcpProfile = await ForkMcp.readMcpProfileMenuState(threadRef); // Fork (MCP profile)",
         "forkMcpProfile, // Fork (MCP profile)",
         "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "...ForkCalmList.dragKeys(partition, input), // Fork (calm sidebar): role rows drag out",
+          "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out"
+        ]
+      }
     },
     "apps/web/src/components/chat/ChatHeader.tsx": {
       "why": "The thread header shows the thread's role badge, Assistant or Orchestrator (calm sidebar, #878 CAL3): one import and one element after upstream's linked-environment badge, hidden while the title is renamed; the badge and its rule are in fork/calmSidebar/ForkThreadRoleBadge.tsx.",
@@ -627,15 +663,11 @@
     },
     "apps/web/src/components/chat/MessagesTimeline.tsx": {
       "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
-          "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
-          "data-fork-look={forkAssistantLook}"
-        ]
-      }
+      "added": [
+        "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
+        "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
+        "data-fork-look={forkAssistantLook}"
+      ]
     },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
       "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
