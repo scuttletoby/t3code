@@ -114,3 +114,17 @@
   > div::before {
   inset-inline-start: 0;
 }
+
+/*
+ * On a wide window ChatCanvas runs a visual's lane (.html-preview-lane) wider than the chat column,
+ * starting --html-preview-lane-offset (negative) left of it. The padding and the face take that
+ * offset back, so the face and the visual start where the bubbles' faces and bubbles do; the lane
+ * keeps its extra width on the right. Without the variable the offset is 0 and this is the rule above.
+ */
+[data-fork-look="assistant"] [data-timeline-row-kind="html-render"] > .html-preview-lane {
+  padding-inline-start: calc(2.5rem - var(--html-preview-lane-offset, 0px));
+}
+
+[data-fork-look="assistant"] [data-timeline-row-kind="html-render"] > .html-preview-lane::before {
+  inset-inline-start: calc(0px - var(--html-preview-lane-offset, 0px));
+}
