@@ -12,21 +12,27 @@ import {
 
 const PROJECT = ProjectId.make("project:a");
 const OTHER = ProjectId.make("project:b");
-const ME = ThreadId.make("thread:me");
-const ROOT_LINEAGE = { parentThreadId: null, relationshipToParent: null, rootThreadId: ME };
-const TOP: LineageThread = { id: ME, projectId: PROJECT, lineage: ROOT_LINEAGE };
-const SUBAGENT: LineageThread = {
-  ...TOP,
-  lineage: {
-    parentThreadId: ThreadId.make("thread:parent"),
-    relationshipToParent: "subagent",
-    rootThreadId: ThreadId.make("thread:parent"),
-  },
+type Kind = "none" | "assistant" | "orchestrator" | "otherProject" | "unreadable" | "throws";
+/** `threadRoles` for the thread `me`, or a read that fails or throws. */
+const rolesFor = (kind: Kind, me: ThreadId): Effect.Effect<ThreadRoles, ServerSettingsError> => {
+  switch (kind) {
+    case "none":
+      return Effect.succeed({ assistant: null, orchestrators: {} });
+    case "assistant":
+      return Effect.succeed({ assistant: me, orchestrators: {} });
+    case "orchestrator":
+      return Effect.succeed({ assistant: null, orchestrators: { [PROJECT]: me } });
+    case "otherProject":
+      return Effect.succeed({ assistant: null, orchestrators: { [OTHER]: me } });
+    case "unreadable":
+      return Effect.fail(
+        new ServerSettingsError({ settingsPath: "settings.json", operation: "read-file" }),
+      );
+    case "throws":
+      return Effect.die(new Error("settings service threw"));
+  }
 };
-const NONE: ThreadRoles = { assistant: null, orchestrators: {} };
-const ASSISTANT: ThreadRoles = { assistant: ME, orchestrators: {} };
-const ORCHESTRATOR: ThreadRoles = { assistant: null, orchestrators: { [PROJECT]: ME } };
-const OTHER_PROJECTS: ThreadRoles = { assistant: null, orchestrators: { [OTHER]: ME } };
+const PARENT = ThreadId.make("thread:parent");
 const T3 = "mcp__t3-code__";
 const signal = { signal: new AbortController().signal };
 const base = { session_id: "session", transcript_path: "/dev/null", cwd: "/repo" };
@@ -75,13 +81,14 @@ const decisions = async (
   return found;
 };
 
-type Roles = ThreadRoles | "unreadable";
 interface Row {
   readonly name: string;
-  readonly thread?: LineageThread;
+  readonly subagent?: true;
+  /** A plan made for the thread earlier (the role this server last read for it). */
+  readonly earlier?: Kind;
   /** `threadRoles` as the process opens, then at the call. */
-  readonly opened: Roles;
-  readonly now?: Roles;
+  readonly opened: Kind;
+  readonly now?: Kind;
   readonly tool: string;
   readonly input?: unknown;
   /** The role the session is told it opened with, if any. */
@@ -93,7 +100,7 @@ interface Row {
 const rows: ReadonlyArray<Row> = [
   {
     name: "assistant: thread wait",
-    opened: ASSISTANT,
+    opened: "assistant",
     tool: `${T3}t3_thread_wait`,
     input: { threadId: "t" },
     note: "assistant",
@@ -101,7 +108,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "orchestrator: delegate in wait mode",
-    opened: ORCHESTRATOR,
+    opened: "orchestrator",
     tool: `${T3}delegate_task`,
     input: { task: "x", mode: "wait" },
     note: "orchestrator",
@@ -109,7 +116,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "orchestrator: async delegate",
-    opened: ORCHESTRATOR,
+    opened: "orchestrator",
     tool: `${T3}delegate_task`,
     input: { task: "x" },
     note: "orchestrator",
@@ -117,7 +124,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "orchestrator: background wait",
-    opened: ORCHESTRATOR,
+    opened: "orchestrator",
     tool: `${T3}t3_background_wait`,
     input: { taskIds: ["b1"] },
     note: "orchestrator",
@@ -125,7 +132,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "orchestrator: background wait cleared (text)",
-    opened: ORCHESTRATOR,
+    opened: "orchestrator",
     tool: `${T3}t3_background_wait`,
     input: { taskIds: ["b1"], waiting: "false" },
     note: "orchestrator",
@@ -133,7 +140,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "orchestrator: other tools",
-    opened: ORCHESTRATOR,
+    opened: "orchestrator",
     tool: `${T3}t3_thread_read`,
     input: {},
     note: "orchestrator",
@@ -141,7 +148,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "another server's tool of the same name",
-    opened: ORCHESTRATOR,
+    opened: "orchestrator",
     tool: "mcp__other__t3_thread_wait",
     input: {},
     note: "orchestrator",
@@ -149,7 +156,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "orchestrator of another project only",
-    opened: OTHER_PROJECTS,
+    opened: "otherProject",
     tool: `${T3}t3_thread_wait`,
     input: {},
     note: null,
@@ -157,7 +164,7 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "no role",
-    opened: NONE,
+    opened: "none",
     tool: `${T3}t3_thread_wait`,
     input: {},
     note: null,
@@ -165,8 +172,8 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "a sub-agent never holds a role",
-    thread: SUBAGENT,
-    opened: ORCHESTRATOR,
+    subagent: true,
+    opened: "orchestrator",
     tool: `${T3}t3_thread_wait`,
     input: {},
     note: null,
@@ -174,8 +181,8 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "role set after the session opened: refused at once, no note",
-    opened: NONE,
-    now: ORCHESTRATOR,
+    opened: "none",
+    now: "orchestrator",
     tool: `${T3}t3_thread_wait`,
     input: {},
     note: null,
@@ -183,17 +190,33 @@ const rows: ReadonlyArray<Row> = [
   },
   {
     name: "role removed after the session opened: the wait runs",
-    opened: ORCHESTRATOR,
-    now: NONE,
+    opened: "orchestrator",
+    now: "none",
     tool: `${T3}t3_thread_wait`,
     input: {},
     note: "orchestrator",
     refused: null,
   },
   {
-    name: "roles unreadable at the call: the opened role stands",
-    opened: ASSISTANT,
-    now: "unreadable",
+    name: "orchestrator: a PR watch held until the merge",
+    opened: "orchestrator",
+    tool: `${T3}watch_pull_request`,
+    input: { number: 1, until: "merged" },
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+  {
+    name: "orchestrator: a PR watch until its checks",
+    opened: "orchestrator",
+    tool: `${T3}watch_pull_request`,
+    input: { number: 1 },
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "a role read that throws at the call: the opened role stands",
+    opened: "assistant",
+    now: "throws",
     tool: `${T3}t3_thread_wait`,
     input: {},
     note: "assistant",
@@ -208,29 +231,52 @@ const rows: ReadonlyArray<Row> = [
     note: null,
     refused: null,
   },
+  {
+    name: "roles unreadable at open: the role last read for the thread stands",
+    earlier: "orchestrator",
+    opened: "unreadable",
+    now: "unreadable",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
 ];
 
 describe("withOverseerThreads", () => {
-  // Does the session's role follow threadRoles at open, and are T3's blocking waits refused at
-  // once while the thread holds a role now (and only then)?
+  // Does the session's role follow threadRoles at open (or the role last read, when the roles cannot
+  // be read then), and are T3's blocking waits refused at once while the thread holds a role now?
   it.effect.each(rows)("$name", (row) =>
     Effect.gen(function* () {
-      let roles: Roles = row.opened;
-      const rolesNow = Effect.suspend(() =>
-        roles === "unreadable"
-          ? Effect.fail(
-              new ServerSettingsError({ settingsPath: "settings.json", operation: "read-file" }),
-            )
-          : Effect.succeed(roles),
-      );
+      const me = ThreadId.make(`thread:${row.name}`);
+      const top: LineageThread = {
+        id: me,
+        projectId: PROJECT,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: me },
+      };
+      const thread: LineageThread =
+        row.subagent === true
+          ? {
+              ...top,
+              lineage: {
+                parentThreadId: PARENT,
+                relationshipToParent: "subagent",
+                rootThreadId: PARENT,
+              },
+            }
+          : top;
+      let kind: Kind = row.earlier ?? row.opened;
+      const rolesNow = Effect.suspend(() => rolesFor(kind, me));
       const empty: ClaudeMcpProfilePlan = {
         name: "all",
         options: {},
         servers: "all",
         t3Tools: "all",
       };
-      const plan = yield* withOverseerThreads(empty, row.thread ?? TOP, [T3], rolesNow);
-      roles = row.now ?? row.opened;
+      if (row.earlier !== undefined) yield* withOverseerThreads(empty, thread, [T3], rolesNow);
+      kind = row.opened;
+      const plan = yield* withOverseerThreads(empty, thread, [T3], rolesNow);
+      kind = row.now ?? row.opened;
       const added = yield* Effect.promise(() => firstPromptContext(plan.options));
       assert.deepStrictEqual(added, row.note === null ? [] : [overseerSessionNote(row.note)]);
       const found = yield* Effect.promise(() => decisions(plan.options, row.tool, row.input));
