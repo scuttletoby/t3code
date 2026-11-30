@@ -2,15 +2,21 @@
 // Fork: the `lens_start` tool's run (lensStartRun.ts): what it reads, which children it starts through the
 // delegate_task path, its refusals, a repeat, and `afterCi` (a wait on the CI checks the config names).
 import * as NodeFS from "node:fs";
-import { effectiveReviewRules, type EffectiveReviewRules } from "@t3tools/contracts";
+import {
+  effectiveReviewRules,
+  ProviderDriverKind,
+  type EffectiveReviewRules,
+} from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import {
+  afterCiReport,
   ciChecksOf,
   delegateInputOf,
   lensPosts,
   lensStartNamespace,
+  ownerLineMemory,
   parseQueueConfig,
   runLensStart,
   type CheckoutState,
@@ -89,6 +95,8 @@ interface Scene {
   waitForCi?: () => WaitForCiAnswer;
   /** The head GitHub names at the second read (just before the start). */
   headLater?: string;
+  /** The waits whose owner line an earlier answer gave (ownerLineGivenBefore), shared across calls of one test. */
+  told?: Set<string>;
 }
 
 /** A world over one made-up repo; records what it started and every wait it asked for. */
@@ -149,6 +157,16 @@ function world(scene: Scene = {}) {
         if (answer.type === "started") started.push(child);
         return answer;
       }),
+    ...(scene.told === undefined
+      ? {}
+      : {
+          ownerLineGivenBefore: (key: string) =>
+            Effect.sync(() => {
+              const before = scene.told!.has(key);
+              scene.told!.add(key);
+              return before;
+            }),
+        }),
     waitForCi: (args) =>
       Effect.sync(() => {
         waits.push(args);
@@ -621,4 +639,180 @@ describe("lens_start: the shared round_configs vectors", () => {
       }
     }
   });
+});
+
+describe("lens_start: a second reviewer whose provider cannot run it waits (#888)", () => {
+  const OTHER = { driver: ProviderDriverKind.make("codex"), model: "gpt-5.5", effort: "high" };
+  const RULES = effectiveReviewRules({
+    preset: "recommended",
+    secondReviewers: { critical: OTHER },
+  });
+  const SIGNED_OUT: StartAnswer = {
+    type: "refused",
+    code: "provider_unavailable",
+    message: "Provider codex cannot run a child task: Provider is not authenticated.",
+  };
+  const HELD: StartAnswer = {
+    type: "refused",
+    code: "usage_pacing_hold",
+    message: "Usage pacing held this task: codex is ahead of its usage pace.",
+  };
+
+  it.effect(
+    "signed out: the other lenses start, it is asked once on its own runner only, and the owner is told once",
+    () =>
+      Effect.gen(function* () {
+        const asked: LensStartChild[] = [];
+        const told = new Set<string>();
+        const { w, started } = world({
+          rules: RULES,
+          changes: [["M", ".github/ci.yml"]],
+          told,
+          start: (child) => {
+            asked.push(child);
+            return child.lens === "second-review"
+              ? SIGNED_OUT
+              : { type: "started", taskId: `task-${child.lens}`, childThreadId: null };
+          },
+        });
+        const first = yield* runLensStart(w, { pr: 7 });
+        assert.strictEqual(first.state, "started");
+        assert.deepStrictEqual(started.map((c) => c.lens).toSorted(), ["code", "state"]);
+        // Never swapped: one ask for the second reviewer, on its own runner, and no other start for it.
+        const second = asked.filter((c) => c.lens === "second-review");
+        assert.lengthOf(second, 1);
+        assert.deepStrictEqual(second[0]!.runner, OTHER);
+        assert.deepStrictEqual(first.refused, []);
+        assert.lengthOf(first.waiting, 1);
+        assert.strictEqual(first.waiting[0]!.why, "provider_unavailable");
+        assert.deepStrictEqual(first.waiting[0]!.runner, OTHER);
+        assert.include(first.waiting[0]!.message, "not authenticated");
+        assert.isDefined(first.owner);
+        assert.include(first.owner!, "#7 at aaaaaaa");
+        assert.include(first.owner!, "codex gpt-5.5");
+        assert.include(first.owner!, "does not swap it for another model");
+        assert.include(first.next, "Tell the owner now");
+        assert.include(first.next, "holds the head");
+
+        // Again on the same head: it waits again, and the caller is asked not to tell the owner twice.
+        const again = yield* runLensStart(w, { pr: 7 });
+        assert.lengthOf(again.waiting, 1);
+        assert.strictEqual(again.owner, first.owner);
+        assert.include(again.next, "An earlier lens_start answer gave this wait's owner line");
+        assert.include(again.next, "do not tell them again");
+      }),
+  );
+
+  it.effect("out of usage, alone on the head: nothing starts, nothing is refused, it waits", () =>
+    Effect.gen(function* () {
+      const { w, started } = world({
+        rules: RULES,
+        changes: [["M", ".github/ci.yml"]],
+        pull: {
+          posts: [
+            lensPost("code", HEAD, "2026-11-20T00:00:00Z"),
+            lensPost("state", HEAD, "2026-11-20T00:00:01Z"),
+          ],
+        },
+        start: (child) =>
+          child.lens === "second-review"
+            ? HELD
+            : { type: "started", taskId: "task-x", childThreadId: null },
+      });
+      const result = yield* runLensStart(w, { pr: 7 });
+      assert.strictEqual(result.state, "nothing");
+      assert.lengthOf(started, 0);
+      assert.deepStrictEqual(result.refused, []);
+      assert.lengthOf(result.waiting, 1);
+      assert.strictEqual(result.waiting[0]!.why, "out_of_usage");
+      // No ownerLineGivenBefore in the world: the call tells.
+      assert.include(result.owner!, "out of usage");
+      assert.match(result.next, /^Nothing started\. Waiting, not started: lens second-review/);
+      const report = afterCiReport(7, HEAD, result);
+      assert.include(report!, "started nothing: lens second-review waits on its runner");
+      assert.include(report!, `Tell the owner: ${result.owner!}`);
+    }),
+  );
+
+  it.effect("an after-CI re-run (lost send, timeout, restart) still tells the owner", () =>
+    Effect.gen(function* () {
+      const { w } = world({
+        rules: RULES,
+        changes: [["M", ".github/ci.yml"]],
+        told: new Set<string>(),
+        pull: {
+          posts: [
+            lensPost("code", HEAD, "2026-11-20T00:00:00Z"),
+            lensPost("state", HEAD, "2026-11-20T00:00:01Z"),
+          ],
+        },
+        start: (child) =>
+          child.lens === "second-review"
+            ? HELD
+            : { type: "started", taskId: "t", childThreadId: null },
+      });
+      // The wait's action runs, and its text is not delivered; WaitService runs it again.
+      const lost = afterCiReport(7, HEAD, yield* runLensStart(w, { pr: 7, head: HEAD }));
+      assert.include(lost!, "Tell the owner: Review of #7");
+      const delivered = afterCiReport(7, HEAD, yield* runLensStart(w, { pr: 7, head: HEAD }));
+      assert.include(delivered!, "Tell the owner: Review of #7");
+      assert.include(delivered!, "does not swap it for another model");
+    }),
+  );
+
+  it.effect("a repeat after a lost answer is never told the owner heard it", () =>
+    Effect.gen(function* () {
+      const { w } = world({
+        rules: RULES,
+        changes: [["M", ".github/ci.yml"]],
+        told: new Set<string>(),
+        start: (child) =>
+          child.lens === "second-review"
+            ? SIGNED_OUT
+            : { type: "started", taskId: `task-${child.lens}`, childThreadId: null },
+      });
+      yield* runLensStart(w, { pr: 7 }); // its answer is lost (an MCP timeout, a dropped session)
+      const repeat = yield* runLensStart(w, { pr: 7 });
+      assert.notInclude(repeat.next, "was told");
+      assert.include(repeat.next, "if that answer did not reach you, tell the owner now");
+      assert.include(repeat.next, repeat.owner!);
+      assert.include(repeat.owner!, "#7 at aaaaaaa");
+    }),
+  );
+
+  it.effect("the owner-line memory keeps the newest, a touched key moved to the newest", () =>
+    Effect.gen(function* () {
+      const givenBefore = ownerLineMemory(2);
+      assert.isFalse(yield* givenBefore("a"));
+      assert.isFalse(yield* givenBefore("b"));
+      assert.isTrue(yield* givenBefore("a")); // a is the newest now, b the oldest
+      assert.isFalse(yield* givenBefore("c")); // b goes, not a
+      assert.isTrue(yield* givenBefore("a"));
+      assert.isFalse(yield* givenBefore("b"));
+    }),
+  );
+
+  it.effect("only the second reviewer waits; any other refusal stays a refusal", () =>
+    Effect.gen(function* () {
+      const { w } = world({
+        rules: RULES,
+        changes: [["M", ".github/ci.yml"]],
+        start: (child) =>
+          child.lens === "code"
+            ? SIGNED_OUT
+            : child.lens === "second-review"
+              ? { type: "refused", code: "model_unavailable", message: "gpt-5.5 is not allowed" }
+              : { type: "started", taskId: "task-state", childThreadId: null },
+      });
+      const result = yield* runLensStart(w, { pr: 7 });
+      assert.strictEqual(result.state, "started");
+      assert.deepStrictEqual(result.waiting, []);
+      assert.isUndefined(result.owner);
+      assert.lengthOf(result.refused, 2);
+      assert.include(result.refused.join(" "), "lens code is not started");
+      assert.include(result.refused.join(" "), "gpt-5.5 is not allowed");
+      // A call where every lens started tells the after-CI wake nothing.
+      assert.isNull(afterCiReport(7, HEAD, { ...result, refused: [], waiting: [] }));
+    }),
+  );
 });
