@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `fork-quickfix <pr> fmt` formats a pull request's changed files in its own clone, commits them and pushes a plain fast-forward to the pull request's branch; `facts` lists it.
+- Why: A formatting red cost an agent several turns (clone, fmt, commit, push) for a mechanical fix.
+- Setting: none
+- Default: installed with the kit
+- PR: [#1094](https://github.com/scuttletoby/t3code/issues/1094)
