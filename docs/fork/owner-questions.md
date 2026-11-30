@@ -53,8 +53,10 @@ reports: it never fails the step, never labels or comments for it, and an answer
 | `if no answer`         | no `If no answer:` part with text                                             |
 | `not checked`          | no `Not checked:` part with text                                              |
 
-Text in a code block is not read, so a quoted template does not count. A heading that is no part ends the part before
-it. The cases are in [`template-cases.json`](../../fork-ci/actions/owner-questions/template-cases.json). Whether a fact
+Text in a code block (fenced, or indented 4 spaces or a tab) is not read, so a quoted template does not count. An
+option holds the lines below it up to the next option; the list ends at a blank line followed by text that is not
+indented under an option, so a paragraph after the list gives no option its cost. A heading that is no part ends the
+part before it. The cases are in [`template-cases.json`](../../fork-ci/actions/owner-questions/template-cases.json). Whether a fact
 carries its evidence is not checked by code.
 
 ## Decision brief
