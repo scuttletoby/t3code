@@ -7,7 +7,7 @@ actionsDisable.refuseScripts names one script (example_garden.py --fix); the run
 
 (a test runner handed the folder, not `python3 this-file` from an agent's shell: the guard reads the script files an
 agent runs, and this one is full of the patterns it refuses.)"""
-import datetime as dt, json, os, re, subprocess, sys, tempfile, time, unittest
+import datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -5047,7 +5047,7 @@ class Issue1208ScriptNameTest(Case):
         for k in range(60):
             self.write(f'k{k:02d}.txt', '', 0o644)
         with mock.patch.object(self.g, 'NAME_SCAN', 50):   # more folder entries than it looks through
-            for cmd in ('bash o*.sh', 'bash "$PWD/off.sh"', 'bash $((1))ff.sh', 'bash ok*.sh'):
+            for cmd in ('bash o*.sh', 'bash "$TOP/off.sh"', 'bash $((1))ff.sh', 'bash ok*.sh'):
                 self.assertIn('could not check every file', self.decide(cmd) or '', cmd)
         with mock.patch.object(self.g, 'NAME_READ', 1):   # more files it can be than it reads whole
             self.assertIn('more than 1 files it can be', self.decide('bash *.sh') or '')
@@ -5091,9 +5091,10 @@ class Issue1208ScriptNameTest(Case):
                                os.path.join(self.dir, 'sub'))
         # in quotes a * is a letter: the file o*.sh, which is not there
         self.check(['bash "$PWD/a/b/o*.sh"', 'bash "$PWD/a/off.sh"'], False)
-        # mutant: a hidden part stands for one folder level only (no level, as $PWD is, is not tried)
+        # mutant: a hidden part stands for one folder level only (no level, as $TOP may be, is not tried; $PWD is
+        # the cwd since #1477 round 2)
         with mock.patch.object(self.g, 'hidden_levels', lambda: (1,)):
-            self.assertIsNone(self.decide('bash "$PWD/a/b/off.sh"'), 'hidden_levels mutant')
+            self.assertIsNone(self.decide('bash "$TOP/a/b/off.sh"'), 'hidden_levels mutant')
 
     def test_a_shells_flags_hide_no_script(self):
         # code lens major, security lens major and minor: -e -i -l are switches, -o -O +O --rcfile take a word
@@ -5476,7 +5477,7 @@ class Issue1387Round3Test(Case):
         self.assertIsNone(self.decide('cp a.sh app && ./app'))   # a copier's source: a compiled binary runs as before
 
 
-class Pr1404FollowUpTest(Case):
+class PipedShellTextReadAsHandedOnTest(Case):
     """#1208, after #1404 and #1387: the shapes both round-2 lens comments on #1404 found passing (every one passed
     on main f7ac5806a3 too), each a shape the guard's header says it refuses. Each test lists the repros (red on
     that main) and the everyday spellings next to them that must still pass; each mutant takes one fix out and its
@@ -5531,7 +5532,8 @@ class Pr1404FollowUpTest(Case):
             if h is not None and g.hidden(core[h]) and g.c_script(core) is None and via & {'eval', 'shell'}:
                 return ''
             return real(toks, depth)
-        self.mutant(self.EVALS, g, 'stdin_sink', old_sink)
+        with mock.patch.object(g, 'psub_shell', lambda toks: False):   # `. <(cat)`: also a <(..) script (#1477 r2)
+            self.mutant(self.EVALS, g, 'stdin_sink', old_sink)
 
     ENV_I = ['rev x.rev | env -i bash', 'rev x.rev > y.sh; env -i bash y.sh', 'env -i bash off.sh',
              'env -i -u HOME bash off.sh', 'env -0 -v bash off.sh']
@@ -5610,8 +5612,9 @@ class Pr1404FollowUpTest(Case):
         self.check(['bash /dev/null', 'cat ok.sh | bash /dev/stdin', 'ln -s ok.sh q; bash q',
                     'cp /dev/null y.sh; bash y.sh', 'echo hi | cp /dev/stdin y.txt'], False)
         self.mutant(cmds, self.g, 'stream_script_reason', lambda tok, ctx: None)
-        self.mutant(['ln -sf /dev/stdin q && rev x.rev | cat q | bash'], self.g.Fed, 'stream_source',
-                    lambda fed, word, name: None)
+        with mock.patch.object(self.g, 'run_time_feed_reason', lambda runs: None):   # also a stream link (#1477 r2)
+            self.mutant(['ln -sf /dev/stdin q && rev x.rev | cat q | bash'], self.g.Fed, 'stream_source',
+                        lambda fed, word, name: None)
 
     def test_shell_O_takes_a_word(self):
         # security lens major 2: refused on main already (#1387 reads a shell's flags by its own rules); kept here
@@ -5643,12 +5646,12 @@ class Pr1404FollowUpTest(Case):
                     'for f in *.sh; do bash -n "$f"; done'], False)
 
 
-class Pr1477FixRoundTest(Case):
+class ShellWrappersLinksAndFoldersTest(Case):
     """#1208, fix round 1 of #1477: what both security lenses found passing on its head bc568f6ab0 (each red there;
     the first passes on that head only, a regression of its env table). Each test lists the lens's own repros and
     the everyday spellings next to them that must still pass; each mutant takes one fix out and its repros pass."""
-    DIS = Pr1404FollowUpTest.DIS
-    check, mutant = Pr1404FollowUpTest.check, Pr1404FollowUpTest.mutant
+    DIS = PipedShellTextReadAsHandedOnTest.DIS
+    check, mutant = PipedShellTextReadAsHandedOnTest.check, PipedShellTextReadAsHandedOnTest.mutant
 
     def setUp(self):
         Case.setUp(self)
@@ -5799,6 +5802,131 @@ class Pr1477FixRoundTest(Case):
         self.check(["cp -p off.sh off.sh.bak && python3 - <<'EOF'\nprint(1)\nEOF",
                     "cp -p d.json d.json.bak && python3 -c 'import json; print(json.load(open(\"d.json.bak\")))'"],
                    False)
+
+
+
+class ShellTextEnvLinksAndXargsInputTest(Case):
+    """#1208, fix round 2 of #1477: what both round-2 security lenses found passing on its head ec343e9c80 (each
+    passed on main too; none a regression), one test per behaviour. Each test lists repros, the everyday spellings
+    next to them that must still pass, and a mutant that takes the fix out so its repros pass again."""
+    DIS = PipedShellTextReadAsHandedOnTest.DIS
+    check, mutant = PipedShellTextReadAsHandedOnTest.check, PipedShellTextReadAsHandedOnTest.mutant
+    setUp, heads_mutant = ShellWrappersLinksAndFoldersTest.setUp, ShellWrappersLinksAndFoldersTest.heads_mutant
+
+    def test_env_split_string_by_envs_own_rules(self):
+        # \_ is a blank, \c ends the value, a word that starts with # is a comment, ${X} may be no word, -S nests
+        cmds = ["rev x.rev | env -S'bash\\_-s'", "rev x.rev | env -S 'bash #x'", "rev x.rev | env -S 'bash\\c'",
+                "rev x.rev | env -S 'bash ${X}'", "rev x.rev > y.sh; env -S 'bash #x' y.sh",
+                "rev x.rev | env -S 'ba${X}sh'", 'rev x.rev | env -S \'env -S "bash -s"\'']
+        self.check(cmds, True)
+        self.check(["env -S 'echo hi'", "env -S 'bash ok.sh'", "echo hi | env -S 'cat -n'", "env -S 'echo a\\_b #c'",
+                    "env -S \"echo 'x y'\""], False)
+        self.mutant(cmds[:4], self.g, 'env_words', lambda value: shlex.split(value))
+
+    BODIES = ['cat <<EOF | bash\n\\\\\\\n$(rev x.rev)\nEOF', 'cat <<EOF | bash\n\\\\\\\\$(rev x.rev)\nEOF',
+              'bash <<EOF\n\\\\\\\\$(rev x.rev)\nEOF', 'bash <<-EOF\n\\\\\\\\`rev x.rev`\nEOF']
+
+    def test_backslashes_before_a_live_expansion_in_a_body(self):
+        # read left to right (\\ then \<newline>), and no backslash handed on escapes the output of a live $(..)
+        self.check(self.BODIES, True)
+        self.check(['cat <<EOF | bash\necho \\\\$HOME\nEOF', 'cat <<EOF | bash\necho \\\\\\\\$(date)\nEOF',
+                    'cat <<EOF | bash\necho \\$HOME \\$(date) \\`date\\`\nEOF', 'cat <<EOF | bash\necho a \\\\ b\nEOF',
+                    'cat <<EOF | bash\necho a \\\nb\nEOF'], False)
+
+        def old(text, subs_only=False):   # the round-1 head: \\ pairs first, a lookahead on the raw text
+            def one(m):
+                x = m.group(1)
+                if subs_only:
+                    return x if x in ('`', '$(') else m.group(0)
+                if x == '\\' and text[m.end():m.end() + 1] in ('$', '`') and text[m.end():m.end() + 1]:
+                    run = len(text[:m.end()]) - len(text[:m.end()].rstrip('\\'))
+                    return '' if run // 2 % 2 else x
+                return '' if x == '\n' else x
+            return re.sub(r'\\(\$\(|[$`\\\n])', one, text)
+        self.mutant(self.BODIES, self.g, 'doc_unescape', old)
+
+    LINKS2 = ['touch y.sh; cp -s y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+              'touch y.sh; cp -l y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+              'touch y.sh; link y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+              'mkdir d; ln -s ../y.sh d/; rev x.rev > d/y.sh; bash y.sh',
+              'ln -s "$PWD/y.sh" z.sh; rev x.rev > z.sh; bash y.sh']
+
+    def test_links_made_by_cp_link_and_ln_into_a_folder(self):
+        self.check(self.LINKS2, True)
+        self.check(['cp -l ok.sh z.sh; bash z.sh', 'link ok.sh z.sh; bash z.sh', 'cp -s "$PWD/ok.sh" z.sh; bash z.sh',
+                    'touch y.sh; cp y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+                    'mkdir d; ln -s ../ok.sh d/; bash d/ok.sh'],
+                   False)
+        self.heads_mutant(self.LINKS2[:4], self.g, 'text_links', lambda toks: [])
+
+    def test_a_shell_fed_text_that_comes_while_it_runs(self):
+        # a >(..) that runs what goes in, a <(..) as a piped shell's script, a stream link the command makes, a
+        # stream as a shell's start file
+        cmds = ['rev x.rev > >(bash)', 'rev x.rev 1> >(sh)', 'rev x.rev | bash <(cat)',
+                'ln -s /dev/fd s; rev x.rev | bash s/0', 'ln -s /proc/self s; rev x.rev | bash s/fd/0',
+                'rev x.rev | BASH_ENV=/dev/stdin bash -c :', 'rev x.rev | env BASH_ENV=/dev/stdin bash -c :']
+        self.check(cmds, True)
+        self.check(['echo hi > >(cat)', 'diff <(sort d.json) <(sort d.json)', 'source <(echo X=1)',
+                    'ln -sf /dev/stdout log.txt', 'BASH_ENV=/dev/null bash -c :', 'bash <(echo echo hi)'], False)
+        g = self.g
+        with mock.patch.object(g, 'psub_shell', lambda toks: False):
+            self.mutant(cmds[2:3], g, 'run_time_feed_reason', lambda runs: None)
+        with mock.patch.object(g.Fed, 'stream_source', lambda fed, word, name: None):   # on macOS: /dev/fd stays
+            self.mutant(cmds[:2] + cmds[3:5], g, 'run_time_feed_reason', lambda runs: None)
+        with mock.patch.object(g, 'stream_script_reason', lambda tok, ctx: None):
+            self.mutant(cmds[5:], g, 'std_stream', lambda word: word == '-')
+
+    POS2 = ["rev x.rev > y.sh; sh -c 'for f; do sh \"$f\"; done' _ y.sh",
+            "rev x.rev > y.sh; sh -c 'shift; sh \"$1\"' _ a y.sh", "rev x.rev > y.sh; sh -c 'set -- y.sh; sh \"$1\"'"]
+
+    def test_a_written_file_named_by_moved_parameters(self):
+        self.check(self.POS2, True)
+        self.check(["sh -c 'for f; do sh \"$f\"; done' _ ok.sh", "sh -c 'for f; do sh -n \"$f\"; done' _ ok.sh",
+                    "rev x.rev > y.txt; sh -c 'for f; do wc -l \"$f\"; done' _ ok.sh"], False)
+        self.mutant(self.POS2[:2], self.g, 'moves_positionals', lambda text: False)
+
+    STARTS = ['rev x.rev > y.sh; bash --init-file y.sh -i', 'rev x.rev > y.sh; BASH_ENV=y.sh ./ok.sh',
+              'rev x.rev > y.sh; BASH_ENV="$PWD/y.sh" bash -c :']
+
+    def test_a_written_start_file(self):
+        self.check(self.STARTS, True)
+        self.check(['BASH_ENV=ok.sh ./ok.sh', "echo 'echo hi' > y.sh; bash --init-file y.sh -i", 'ENV=dev ./ok.sh'],
+                   False)
+        self.mutant(self.STARTS[:2], self.g, 'start_words', lambda toks, h, via, any_program=False: [])
+
+    FOLDERS = ['mkdir sub; rev x.rev > sub/y.sh; env -iC sub sh y.sh',
+               'mkdir sub; rev x.rev > sub/y.sh; sudo -D sub sh y.sh',
+               "mkdir -p a/b; rev x.rev > a/b/y.sh; bash -c 'cd a; cd b; sh y.sh'",
+               'rev x.rev > y.sh; bash "$PWD/y.sh"']
+
+    def test_a_written_file_from_another_folder_or_by_its_full_name(self):
+        self.check(self.FOLDERS, True)
+        self.check(['mkdir sub; env -iC sub ls', "mkdir -p a/b; cp ok.sh a/b/; bash -c 'cd a; cd b; sh ok.sh'",
+                    'bash "$PWD/ok.sh"', 'cd /tmp; bash "$PWD/ok.sh"'], False)
+        self.mutant(self.FOLDERS[:2], self.g, 'chdir_of', lambda toks, h: None)
+        self.mutant(self.FOLDERS[3:], self.g, 'pwd_base', lambda ctx, plain, nest: {})
+
+    XARGS2 = ['rev x.rev | xargs -0 bash -c \'bash <<< "$0"\'', 'rev x.rev | xargs -0 bash -c \'source <(echo "$0")\'',
+              'rev x.rev | xargs -0 bash -c \'. /dev/stdin <<< "$0"\'',
+              'rev x.rev | xargs -0 bash -c \'for a; do eval "$a"; done\' _',
+              'rev x.rev | xargs -0 sh -c \'trap "$0" EXIT\'', "rev x.rev | xargs -I{} sh -c 'echo {} | sh'"]
+    XARGS_CODE = ['rev x.rev | xargs -0 python3 -c', 'rev x.rev | xargs -0 perl -e', 'rev x.rev | xargs -0 node -e',
+                  'rev x.rev | xargs -0 awk', 'rev x.rev | xargs -I{} python3 -c {}']
+
+    def test_xargs_input_run_as_code_any_way(self):
+        self.check(self.XARGS2 + self.XARGS_CODE, True)
+        self.check(["ls | xargs -0 sh -c 'for f; do wc -l \"$f\"; done' _", "ls | xargs -I{} sh -c 'echo {}'",
+                    "ls | xargs -0 -I{} sh -c 'test -f \"{}\" && echo ok'", "ls | xargs -I{} sh -c 'git log {}'",
+                    "ls | xargs -I{} python3 -c 'print(\"{}\")'", "ls | xargs -n1 awk '{print}'",
+                    "find . -print0 | xargs -0 -n1 sh -c 'bash -n \"$0\"'"], False)
+        self.mutant(self.XARGS2, self.g, 'runs_input', lambda text, mark: self.g.runs_word(text, mark))
+        self.mutant(self.XARGS_CODE, self.g, 'code_from_input', lambda toks, at, h: False)
+
+    def test_a_shell_by_a_default_or_behind_timeout_inf(self):
+        cmds = ['rev x.rev | "${SHELL:-sh}"', 'rev x.rev | "${SHELL-bash}"', 'rev x.rev | timeout inf bash']
+        self.check(cmds, True)
+        self.check(['echo "${SHELL:-sh}"', 'cat ok.sh | "${SHELL:-sh}"', 'timeout inf sleep 1'], False)
+        self.heads_mutant(cmds[2:], self.g, 'DUR_RE', re.compile(r'^\d+(\.\d+)?[smhd]?$'))
 
 
 if __name__ == '__main__':
