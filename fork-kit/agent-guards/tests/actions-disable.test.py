@@ -1266,6 +1266,15 @@ class GuardTest(Case):
                     'python3 missing.py', 'bash'):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
+        self.write('move', '#!/bin/sh\ngh workflow dis' + 'able 1\n')
+        # A shell elsewhere in the command does not run echo's text or a commit message.
+        for cmd in ('echo "use: move --help"; bash < /dev/null',
+                    'git commit -m "use: move --help"; bash < /dev/null'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.decide(cmd), cmd)
+        for cmd in ('"./move" --help', 'echo "./move --help" | bash'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)
         # Code in another language that names a guarded token: the guard reads shell, not Python, so it cannot
         # tell the mention from the call (lens round on #1543: requests.delete(...) of branch protection passed).
         # Known over-refusal; the tests of such a tool run through run_tests.py, which is read and names none.
@@ -5262,6 +5271,15 @@ class Issue1208ScriptNameTest(Case):
         # mutant: the guard reads one level deeper; the same glob is then read whole, and is harmless
         with mock.patch.object(self.g, 'MAX_DEPTH', self.g.MAX_DEPTH + 1):
             self.assertIsNone(self.decide('bash l1.sh'), 'depth mutant')
+
+        self.write('l2.sh', 'D=$(dirname "$0")\n. "$D/conf/$PROFILE.conf"\n')
+        self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
+        self.assertIsNone(self.decide('bash l1.sh'))
+        self.write('conf/dev.conf', self.DIS + '\n', 0o644)
+        self.assertIn('dev.conf', self.decide('bash l1.sh') or '')
+        self.write('conf/dev.conf', '. "${PROFILE}.env"\n', 0o644)
+        self.write('dev.env', 'SETTING=1\n', 0o644)
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
 
     def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
         # the tests above find the bug they are for: with no refusal at a limit, the capped search passes again

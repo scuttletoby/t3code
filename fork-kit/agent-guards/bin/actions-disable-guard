@@ -1657,6 +1657,8 @@ def head_of(toks):
             if base in SHELLS or base in ('source', '.'):
                 via.add('shell')
                 script_next, shell = base != 'busybox', base
+                if t in ('source', '.'):
+                    via.add('source')
             if base in ('eval', 'xargs'):
                 via.add(base)
             wrap, lock = base, base == 'flock'
@@ -2920,7 +2922,7 @@ def home_path_dirs(path, home):
     return _HOME_DIRS[key]
 
 
-def file_reason(path, ctx, force_shell=False):
+def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     if not path or os.path.realpath(path) == SELF:
         return None   # the guard's own text is full of what it refuses
     # One answer per file and setting: a script that calls its helpers fifty times is read once, not fifty times.
@@ -2928,10 +2930,13 @@ def file_reason(path, ctx, force_shell=False):
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
            ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
-           ctx.get('me') if ctx.get('sourcing') else None)
+           ctx.get('me') if ctx.get('sourcing') else None, source_at_limit)
     if key not in memo:
         memo[key] = None   # a script that runs itself: the run that is being read already answers for it
-        memo[key] = deep_reason(path, ctx) if ctx['depth'] >= MAX_DEPTH else file_reason_now(path, ctx, force_shell)
+        if ctx['depth'] >= MAX_DEPTH and not source_at_limit:
+            memo[key] = deep_reason(path, ctx)
+        else:
+            memo[key] = file_reason_now(path, ctx, force_shell)
     return memo[key]
 
 
@@ -4680,11 +4685,20 @@ def hidden_name_reason(tok, ctx, exe=False):
     files, why = name_files(tok, ctx, exe)
     if why:
         return name_limit(tok, why)
+    source_at_limit = False
     if files and ctx['depth'] >= MAX_DEPTH:
-        return name_limit(tok, 'a script that scripts run names it, too deep for the guard to read what it can be')
+        # A script can source a file under its own folder at the limit. Read every candidate as shell, once
+        # at this depth. A source from inside that file is back under the usual depth rule.
+        me = ctx.get('me')
+        if ctx['depth'] == MAX_DEPTH and ctx.get('sourcing') and me and me[1]:
+            folder = os.path.join(os.path.realpath(me[1]), '')
+            source_at_limit = all(os.path.realpath(p).startswith(folder) for p, _, _ in files)
+        if not source_at_limit:
+            return name_limit(tok, 'a script that scripts run names it, too deep for the guard to read what it can be')
     for p, d, shown in files or ():
         # run as a command, a text file without a `#!` line is run by the shell itself
-        r = file_reason(p, dict(ctx, cwd=d), force_shell=not exe or facts(p, ctx).get('bang') is None)
+        r = file_reason(p, dict(ctx, cwd=d), force_shell=not exe or facts(p, ctx).get('bang') is None,
+                        source_at_limit=source_at_limit)
         if r:
             what = r[len(PREFIX):] if r.startswith(PREFIX) else r
             return PREFIX + (f'the name of the script it runs is a glob or text the shell makes, and it can be '
@@ -5045,9 +5059,19 @@ def segment_reason(toks, ctx, loose):
     guesses = set()   # words read as shell text only in case they are (loose, a word the guard does not know)
     foreign = set()
     if (shellish and not interp) or loose or kind in TEXT_ARGS or lost:
-        words = [t for t in toks if SHELL_TEXT.search(t)]   # also behind a word the guard does not know (sg -c ..)
+        words = toks
+        if loose and not shellish and not ctx.get('leak') and not ctx.get('feeds_code'):
+            # A shell elsewhere in the text has no input from a standalone print or commit message.
+            if kind == 'echo':
+                words = toks[:h + 1]
+            elif kind == 'git':
+                sub, at = git_sub(toks[h + 1:])
+                if sub == 'commit':
+                    words = toks[:h + 2 + at]
+        words = [t for t in words if SHELL_TEXT.search(t)]   # also behind a word the guard does not know (sg -c ..)
+        if not ((shellish and not interp) or kind in TEXT_ARGS):
+            guesses = set(words) - set(texts)
         texts += words
-        guesses = set() if (shellish and not interp) or kind in TEXT_ARGS else set(words) - set(texts[:-len(words)])
     elif h is not None and re.search(r'\s', toks[h]):   # env -S ".." and other wrappers that take one string
         texts.append(toks[h])
     for t in toks[:h] if h is not None else toks:   # --split-string=".." and the like
@@ -5210,7 +5234,7 @@ def segment_reason(toks, ctx, loose):
         if r:
             return r
         # `. f` / `source f`: f runs in this shell, so its $0 is the caller's (file_reason_now)
-        src = dict(ctx, sourcing=any(os.path.basename(t) in ('source', '.') for t in toks[:h]))
+        src = dict(ctx, sourcing='source' in via)
         r = stream_script_reason(toks[h], ctx)   # bash p (a named pipe), source s (s -> /dev/stdin)
         if r:
             return r
