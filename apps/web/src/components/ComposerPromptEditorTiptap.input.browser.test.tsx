@@ -296,6 +296,9 @@ it.each([
     expect(textWithMark(editor, "markdownSource")).toEqual(source);
     const depth = undoDepth(editor.state);
     await userEvent.keyboard("{End}");
+    // Fork: Chrome reports End's caret move in a later selectionchange, so wait
+    // until ProseMirror has read it before checking what leaving the markers did.
+    await vi.waitFor(() => expect(editor.state.selection.empty).toBe(true));
     expect(serializeEditorDoc(editor.state.doc).value).toBe(`${prefix}**${word}** it`);
     expect(textWithMark(editor, "bold")).toEqual([word]);
     expect(textWithMark(editor, "code")).toEqual(code);
