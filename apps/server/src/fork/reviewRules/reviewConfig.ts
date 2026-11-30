@@ -20,6 +20,11 @@ const KEYS = [
   "findings",
   "state_line",
 ];
+/**
+ * override_authors: the change that first lists a login must also make the gate ignore that login's override comments
+ * posted before the listing (older than the base commit that adds it): agents have posted overrides as the owner's
+ * login, and listed, each would clear older reports and pass the round cap (review_config.py OPTIONAL says the same).
+ */
 const OPTIONAL = ["override_authors"];
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u;
 const MAX_OVERRIDE_AUTHORS = 20;
