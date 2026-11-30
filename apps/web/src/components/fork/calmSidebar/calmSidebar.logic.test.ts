@@ -81,6 +81,18 @@ describe("calm sidebar view", () => {
     expect(view({ enabled: false })).toEqual({ kind: "off" });
     expect(view({ searching: true })).toEqual({ kind: "off" });
     expect(calmHiddenKeys(view({ searching: true }), false, null).size).toBe(0);
+    // A server that keeps its assistant: with calm off its thread alone goes on top, and
+    // nothing folds. Not during a search, and not for a server whose assistant is off.
+    const kept = view({ enabled: false, assistantOn: new Set([local]) });
+    expect(kept.kind === "assistant" && kept.roleRows.map((row) => row.thread.id)).toEqual([
+      "assistant",
+    ]);
+    expect([...calmHiddenKeys(kept, false, null)]).toEqual([calmThreadKey(assistant)]);
+    expect(view({ enabled: false, searching: true, assistantOn: new Set([local]) })).toEqual({
+      kind: "off",
+    });
+    const elsewhere = new Set([EnvironmentId.make("other")]);
+    expect(view({ enabled: false, assistantOn: elsewhere })).toEqual({ kind: "off" });
   });
 
   it("calm on with no role held: the whole list stays, with the hint", () => {

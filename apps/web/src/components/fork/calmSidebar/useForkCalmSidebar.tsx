@@ -1,8 +1,7 @@
 /**
- * Fork (calm sidebar): the sidebar's calm view (rules: calmSidebar.logic.ts), one seam line per
- * part: `sidebarInput` (the list's input: the threads without calm's rows, and the role rows as
- * `forkTop` so upstream's order, lookup and sections still hold them, calmSidebarList.ts; `{}`
- * while off) and `topRows` (role rows and the Other threads group, or the hint).
+ * Fork (calm sidebar): the calm view (calmSidebar.logic.ts), one seam line per part: `sidebarInput`
+ * (the threads without the top rows, and those rows as `forkTop` for upstream's list data, `{}`
+ * while off) and `topRows`. With calm off, a kept assistant's thread is still drawn on top.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { useAtomValue } from "@effect/atom-react";
@@ -22,7 +21,7 @@ import {
   type CalmSidebarView,
 } from "./calmSidebar.logic";
 import type { Top } from "./calmSidebarList";
-import { forkThreadRolesAtom } from "./threadRolesAtom";
+import { forkAssistantOnAtom, forkThreadRolesAtom } from "./threadRolesAtom";
 // Installs the Role entry's reads and saves for both thread menus (threadRoleMenu.ts).
 import "./threadRoleMenuRuntime";
 
@@ -50,6 +49,7 @@ export function useForkCalmSidebar(input: {
 }): ForkCalmSidebar {
   const enabled = useClientSettings((settings) => settings.calmSidebarEnabled);
   const roles = useAtomValue(forkThreadRolesAtom);
+  const assistantOn = useAtomValue(forkAssistantOnAtom);
   const delegatedUnderParent = useDelegatedUnderParent();
   const [expanded, setExpanded] = useLocalStorage(CALM_OTHER_EXPANDED_KEY, false, Schema.Boolean);
   const view = calmSidebarView({
@@ -59,8 +59,11 @@ export function useForkCalmSidebar(input: {
           input.scopedProjectKeys,
           delegatedUnderParent,
         )
-      : EMPTY_THREADS,
+      : assistantOn.size === 0
+        ? EMPTY_THREADS
+        : input.listedThreads,
     roles,
+    assistantOn,
     enabled,
     searching: input.isSearchingThreads,
   });

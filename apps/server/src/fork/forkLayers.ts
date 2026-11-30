@@ -20,6 +20,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
+import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
@@ -67,8 +68,8 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 
 /**
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
- * refresher, handoff service (beside upstream's idle compaction worker), run records, result
- * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
+ * refresher, handoff service (beside upstream's idle compaction), run records, result reminder,
+ * finished children's session stop, `threadRoles` (save check, sender note, the assistant's keeper),
  * `factsCommand` runs, shared runs read, fleet usage round and orchestrator effort notice.
  */
 export const layerRuntimeServices = Layer.mergeAll(
@@ -91,6 +92,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
+  // With assistant.enabled on, T3 makes and keeps the assistant's thread.
+  AssistantKeeper.layer,
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,

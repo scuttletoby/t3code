@@ -1,0 +1,324 @@
+import {
+  type OrchestrationV2ServerCommand,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  ServerSettings,
+  type ServerSettingsPatch,
+  ThreadId,
+  type ThreadRoleSubject,
+  resolveMcpProfile,
+} from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+import {
+  AssistantKeeperError,
+  AssistantKeeperSave,
+  type AssistantKeeperPorts,
+  assistantCommandProblem,
+  assistantModelSelection,
+  assistantPointerSaveProblem,
+  ensureAssistant,
+} from "./assistantKeep.ts";
+
+const decodeSettings = Schema.decodeUnknownSync(ServerSettings);
+const SCRATCH = ProjectId.make("project-scratch");
+const MODEL = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" };
+
+const top = (extra: Partial<ThreadRoleSubject> = {}): ThreadRoleSubject => ({
+  projectId: SCRATCH,
+  lineage: { relationshipToParent: null, parentThreadId: null } as never,
+  archivedAt: null,
+  deletedAt: null,
+  ...extra,
+});
+
+/** A server in memory: its settings, its threads, and every step the keeper took, in order. */
+function fakeServer(input: {
+  readonly settings?: unknown;
+  readonly threads?: Record<string, ThreadRoleSubject>;
+  readonly model?: typeof MODEL | null;
+  /** The pointer save fails, as a stop after the thread was made. */
+  readonly pointerFails?: boolean;
+  /** Another process makes this thread between the keeper's read and its create. */
+  readonly racing?: string;
+}) {
+  const state = {
+    settings: decodeSettings({ assistant: { enabled: true }, ...(input.settings as object) }),
+    threads: new Map(Object.entries(input.threads ?? {})),
+    steps: [] as Array<string>,
+  };
+  const ports: AssistantKeeperPorts = {
+    settings: Effect.sync(() => state.settings),
+    save: (patch: ServerSettingsPatch, keeper: boolean) =>
+      Effect.gen(function* () {
+        const next = applyServerSettingsPatch(state.settings, patch);
+        const refused = yield* assistantPointerSaveProblem(state.settings, next).pipe(
+          Effect.provideService(AssistantKeeperSave, keeper),
+        );
+        if (refused !== undefined) {
+          return yield* new AssistantKeeperError({ step: "save", detail: refused });
+        }
+        if (patch.threadRoles !== undefined && input.pointerFails === true) {
+          return yield* new AssistantKeeperError({ step: "save", detail: "stopped" });
+        }
+        state.steps.push(patch.threadRoles === undefined ? "pick" : "point");
+        state.settings = next;
+      }),
+    // As the server reads it: a deleted thread reads as none, but its id stays used.
+    thread: (threadId) =>
+      Effect.sync(() => {
+        if (threadId === input.racing && !state.threads.has(threadId)) return null;
+        const thread = state.threads.get(threadId);
+        return thread === undefined || thread.deletedAt != null ? null : thread;
+      }),
+    scratchProject: Effect.sync(() => {
+      state.steps.push("scratch");
+      return SCRATCH;
+    }),
+    modelSelection: Effect.succeed(input.model === undefined ? MODEL : input.model),
+    create: (threadId) =>
+      Effect.sync(() => {
+        if (threadId === input.racing) state.threads.set(threadId, top());
+        if (state.threads.has(threadId)) {
+          state.steps.push(`used ${threadId}`);
+          return "used" as const;
+        }
+        state.steps.push(`create ${threadId}`);
+        state.threads.set(threadId, top());
+        return "made" as const;
+      }),
+    unarchive: (threadId) =>
+      Effect.sync(() => {
+        state.steps.push(`unarchive ${threadId}`);
+        state.threads.set(threadId, top());
+      }),
+  };
+  return { state, ports, run: ensureAssistant(ports).pipe(Effect.option) };
+}
+
+describe("assistant keeper", () => {
+  it.effect("makes the thread in the safe order (pick, thread, role), once", () =>
+    Effect.gen(function* () {
+      const server = fakeServer({});
+      const made = yield* server.run;
+      assert.deepStrictEqual(made._tag === "Some" ? made.value : null, {
+        _tag: "Made",
+        threadId: ThreadId.make("t3-assistant"),
+      });
+      assert.deepStrictEqual(server.state.steps, [
+        "pick",
+        "scratch",
+        "create t3-assistant",
+        "point",
+      ]);
+      const { settings } = server.state;
+      assert.strictEqual(settings.threadRoles.assistant, "t3-assistant");
+      const resolved = resolveMcpProfile(settings, [
+        { threadId: ThreadId.make("t3-assistant"), delegated: false },
+      ]);
+      assert.strictEqual(resolved._tag === "Resolved" && resolved.profile.builtinTools, "none");
+      // Run again (a settings push, the timer, a second trigger): nothing more.
+      const again = yield* server.run;
+      assert.strictEqual(again._tag === "Some" && again.value._tag, "Kept");
+      assert.strictEqual(server.state.steps.length, 4);
+    }),
+  );
+
+  it.effect("each case keeps one assistant", () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<{
+        readonly name: string;
+        readonly server: ReturnType<typeof fakeServer>;
+        readonly outcome: string;
+        readonly steps: ReadonlyArray<string>;
+      }> = [
+        {
+          name: "off: nothing",
+          server: fakeServer({ settings: { assistant: { enabled: false } } }),
+          outcome: "Off",
+          steps: [],
+        },
+        {
+          name: "a thread made by the old button keeps the role",
+          server: fakeServer({
+            settings: {
+              threadRoles: { assistant: "old" },
+              mcpThreadProfiles: { old: "assistant" },
+            },
+            threads: { old: top() },
+          }),
+          outcome: "Kept old",
+          steps: [],
+        },
+        {
+          name: "an archived assistant is unarchived, not replaced",
+          server: fakeServer({
+            settings: {
+              threadRoles: { assistant: "old" },
+              mcpThreadProfiles: { old: "assistant" },
+            },
+            threads: { old: top({ archivedAt: "2026-11-01T00:00:00.000Z" }) },
+          }),
+          outcome: "Unarchived old",
+          steps: ["unarchive old"],
+        },
+        {
+          name: "a restored backup with the thread but an old pointer adopts it",
+          server: fakeServer({
+            settings: { threadRoles: { assistant: "gone" } },
+            threads: { "t3-assistant": top() },
+          }),
+          outcome: "Adopted t3-assistant",
+          steps: ["pick", "point"],
+        },
+        {
+          name: "an old settings file naming a missing thread makes one; a deleted id is skipped",
+          server: fakeServer({
+            settings: { threadRoles: { assistant: "gone" } },
+            threads: { "t3-assistant": top({ deletedAt: "2026-11-01T00:00:00.000Z" }) },
+          }),
+          outcome: "Made t3-assistant-2",
+          steps: [
+            "pick",
+            "scratch",
+            "used t3-assistant",
+            "pick",
+            "scratch",
+            "create t3-assistant-2",
+            "point",
+          ],
+        },
+        {
+          name: "another process made it at the same moment: that one, no second",
+          server: fakeServer({ racing: "t3-assistant" }),
+          outcome: "Adopted t3-assistant",
+          steps: ["pick", "scratch", "used t3-assistant", "point"],
+        },
+        {
+          name: "no usable Claude: nothing saved or made",
+          server: fakeServer({ model: null }),
+          outcome: "NoModel",
+          steps: [],
+        },
+      ];
+      for (const entry of cases) {
+        const outcome = yield* entry.server.run;
+        const text =
+          outcome._tag === "None"
+            ? "failed"
+            : [outcome.value._tag, "threadId" in outcome.value ? outcome.value.threadId : null]
+                .filter((part) => part !== null)
+                .join(" ");
+        assert.strictEqual(text, entry.outcome, entry.name);
+        assert.deepStrictEqual(entry.server.state.steps, entry.steps, entry.name);
+      }
+    }),
+  );
+
+  it.effect("a stop after the thread was made is finished by the next run, not repeated", () =>
+    Effect.gen(function* () {
+      const stopped = fakeServer({ pointerFails: true });
+      assert.strictEqual((yield* stopped.run)._tag, "None");
+      // The next run (after a restart, say) on the same threads and settings adopts the thread.
+      const next = fakeServer({
+        settings: { mcpThreadProfiles: { "t3-assistant": "assistant" } },
+        threads: Object.fromEntries(stopped.state.threads),
+      });
+      const outcome = yield* next.run;
+      assert.strictEqual(outcome._tag === "Some" && outcome.value._tag, "Adopted");
+      assert.deepStrictEqual(next.state.steps, ["point"]);
+    }),
+  );
+
+  it.effect("while on, only the keeper moves or clears the pointer; off, a person may", () =>
+    Effect.gen(function* () {
+      const on = decodeSettings({ assistant: { enabled: true }, threadRoles: { assistant: "a" } });
+      const off = decodeSettings({ threadRoles: { assistant: "a" } });
+      const moved = (base: ServerSettings, assistant: string | null) =>
+        applyServerSettingsPatch(base, {
+          threadRoles: { assistant: assistant === null ? null : ThreadId.make(assistant) },
+        } as ServerSettingsPatch);
+      const problem = (current: ServerSettings, next: ServerSettings, keeper = false) =>
+        assistantPointerSaveProblem(current, next).pipe(
+          Effect.provideService(AssistantKeeperSave, keeper),
+        );
+      assert.include(String(yield* problem(on, moved(on, "b"))), "kept by T3");
+      assert.include(String(yield* problem(on, moved(on, null))), "kept by T3");
+      assert.isUndefined(yield* problem(on, moved(on, "b"), true));
+      assert.isUndefined(yield* problem(off, moved(off, "b")));
+      // Switching it off keeps the pointer; any other save leaves it alone.
+      const switchedOff = applyServerSettingsPatch(on, { assistant: { enabled: false } });
+      assert.isUndefined(yield* problem(on, switchedOff));
+      assert.isUndefined(
+        yield* problem(on, applyServerSettingsPatch(on, { calmSidebarEnabled: true } as never)),
+      );
+    }),
+  );
+});
+
+describe("the kept assistant's thread", () => {
+  it("refuses archive, delete, settle and rename of the assistant while it is on", () => {
+    const on = decodeSettings({ assistant: { enabled: true }, threadRoles: { assistant: "a" } });
+    const off = decodeSettings({ threadRoles: { assistant: "a" } });
+    const command = (type: string, extra: object = {}, threadId = "a") =>
+      ({ type, commandId: "c", threadId, ...extra }) as unknown as OrchestrationV2ServerCommand;
+    const rows: ReadonlyArray<[OrchestrationV2ServerCommand, ServerSettings, string | null]> = [
+      [command("thread.archive"), on, "archived"],
+      [command("thread.delete"), on, "deleted"],
+      [command("thread.settle"), on, "settled"],
+      [command("thread.metadata.update", { title: "New" }), on, "renamed"],
+      [command("thread.metadata.update", { regenerateTitle: true }), on, "renamed"],
+      // Other changes, other threads, or the assistant off: as upstream.
+      [command("thread.metadata.update", { branch: null }), on, null],
+      [command("thread.unarchive"), on, null],
+      [command("thread.pin"), on, null],
+      [command("thread.archive", {}, "b"), on, null],
+      [command("thread.archive"), off, null],
+      [command("thread.delete"), off, null],
+    ];
+    for (const [cmd, settings, refused] of rows) {
+      const problem = assistantCommandProblem(cmd, settings);
+      if (refused === null) assert.isUndefined(problem, cmd.type);
+      else assert.include(problem, `cannot be ${refused}`, cmd.type);
+    }
+  });
+
+  it("runs on an on, available Claude instance (the default first) with Claude's default model", () => {
+    const provider = (
+      instanceId: string,
+      driver: string,
+      models: ReadonlyArray<{ slug: string; isDefault?: boolean }>,
+      extra: Partial<ServerProvider> = {},
+    ): ServerProvider =>
+      ({
+        instanceId: ProviderInstanceId.make(instanceId),
+        driver: ProviderDriverKind.make(driver),
+        enabled: true,
+        availability: "available",
+        models: models.map((model) => ({ ...model, name: model.slug, isCustom: false })),
+        ...extra,
+      }) as unknown as ServerProvider;
+    const providers = [
+      provider("codex", "codex", [{ slug: "gpt" }]),
+      provider("claudeWork", "claudeAgent", [{ slug: "claude-x", isDefault: true }]),
+      provider("claudeAgent", "claudeAgent", [{ slug: "claude-x" }, { slug: "claude-opus-5-5" }]),
+    ];
+    assert.deepStrictEqual(assistantModelSelection(providers), MODEL as never);
+    assert.deepStrictEqual(assistantModelSelection(providers.slice(0, 2)), {
+      instanceId: "claudeWork",
+      model: "claude-x",
+    } as never);
+    // No usable Claude: no other provider can drop built-in tools.
+    assert.isNull(assistantModelSelection([provider("codex", "codex", [{ slug: "gpt" }])]));
+    const off = provider("claudeAgent", "claudeAgent", [{ slug: "c" }], { enabled: false });
+    const gone = provider("claudeAgent", "claudeAgent", [{ slug: "c" }], {
+      availability: "unavailable",
+    } as Partial<ServerProvider>);
+    assert.isNull(assistantModelSelection([off, gone]));
+  });
+});
