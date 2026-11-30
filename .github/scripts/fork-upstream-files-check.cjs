@@ -1,7 +1,7 @@
 // Refuses fork changes to listed upstream files, so every upstream sync applies to them cleanly.
-// Usage: fork-upstream-files-check.cjs <base> <head> <files>. Judged like fork-schema-check.cjs: the
-// diff from the merge-base of <base> and <head>, so upstream changes that reach <base> through
-// fork-follow's rebase are never the branch's. Files are read as git tree entries; nothing runs.
+// Usage: fork-upstream-files-check.cjs <base> <head> <files>; as a script it also runs
+// fork-test-names-check.cjs. Judged from the merge-base of <base> and <head> (upstream changes reaching
+// <base> through fork-follow's rebase are not the branch's), as git tree entries; nothing runs.
 
 const { execFileSync } = require("node:child_process");
 const { parseRawDiff } = require("./fork-schema-check.cjs");
@@ -101,5 +101,18 @@ function main(argv) {
 module.exports = { findUpstreamFileChanges, parseList };
 
 if (require.main === module) {
-  process.exitCode = main(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  // Fork checks' step runs this script, and with it the test-name ratchet on the same <base> <head>
+  // (fork-test-names-check.cjs): a step of its own would be a workflow change. Each says its reasons.
+  const files = main(argv);
+  let names;
+  try {
+    names = require("./fork-test-names-check.cjs").main(argv.slice(0, 2));
+  } catch (error) {
+    console.error(
+      `fork-test-names-check crashed: ${error instanceof Error ? error.message : error}`,
+    );
+    names = 3;
+  }
+  process.exitCode = Math.max(files, names);
 }

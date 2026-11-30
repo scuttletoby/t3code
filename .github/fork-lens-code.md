@@ -7,6 +7,8 @@ simple as it can be? Read the diff and the files it touches; run its tests.
 - Ask: what happens when this runs again, stops half-way, or meets existing,
   old or empty state?
 - Tests: do they cover the change, and do they fail on the old code?
+- Test bloat: judge new tests by docs/fork/tooling-tests.md and name the fix
+  (fold it in, delete it, or keep one layer).
 
 Write the report as one comment in the pull request's conversation. The gate
 reads each comment alone (an inline review comment counts too, as its own
