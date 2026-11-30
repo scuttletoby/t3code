@@ -1,8 +1,8 @@
 /**
  * Fork: a thread started by a narrower thread (`t3_thread_launch`, `create_threads`, a
  * `schedule_task` whose runs start new threads, a `t3_thread_transfer` fork) is refused unless its
- * profile is within the starter's; `delegate_task` cuts a child to its parent. The assistant's
- * lineage marks what it starts (`assistantThreadMarks.ts`) or is refused.
+ * profile is within the starter's. The assistant's lineage, and one marked outside input
+ * (`outsideInputMarks.ts`), mark what they start or are refused; `delegate_task` cuts to the parent.
  */
 import {
   OrchestratorMcpFailure,
@@ -34,6 +34,7 @@ import {
 } from "./mcpProfile.ts";
 import { boundToWiderRefusal } from "./scheduledTaskMcpProfile.ts";
 import { type AssistantThreadMarks, makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
+import { makeOutsideInputCarry } from "./outsideInputMarks.ts";
 
 type Refusal = { readonly reason: string };
 
@@ -119,11 +120,13 @@ const markIfAssistant = (
 /**
  * Refuses a launch whose new top-level thread in `projectId` would get anything the launcher's
  * profile does not keep. No calling thread is not checked. The assistant's lineage, on any
- * profile, marks the new thread, so it gets the owner's rule though it has no parent.
+ * profile, marks the new thread, so it gets the owner's rule though it has no parent; a lineage
+ * marked outside input marks it too, so it gets the read host tools at most.
  */
 export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
   const reads = yield* makeThreadMcpProfileReads;
   const marks = yield* makeAssistantThreadMarks;
+  const outsideInput = yield* makeOutsideInputCarry();
   return Effect.fn("LaunchMcpProfile.check")(function* (
     launcher: LineageThread | undefined,
     launched: Launched,
@@ -133,6 +136,7 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
     if (!isEveryMcpTool(own.profile)) yield* checkWithin(profileFor, own, launched);
     yield* markIfAssistant(marks, own, launched.threadId);
+    yield* outsideInput.carry(launcher, launched.threadId, "the new thread");
   });
 });
 
@@ -145,7 +149,8 @@ export const checkLaunchMcpProfile = (
 /**
  * Refuses a thread `launcher` starts when `started`, as it would be made, would get anything the
  * launcher's profile does not keep; `what` names it, `instead` says how to go on. The assistant's
- * lineage marks it (`mark`) or is refused (`unmarked`: no id yet, so no owner's rule).
+ * lineage, and a lineage marked outside input, mark it (`mark`) or are refused (`unmarked`: no id
+ * yet, so no owner's rule and no outside input mark).
  */
 const checkStarted = Effect.fn("LaunchMcpProfile.checkStarted")(function* (
   launcher: LineageThread,
@@ -179,8 +184,12 @@ const checkStarted = Effect.fn("LaunchMcpProfile.checkStarted")(function* (
       });
     }
   }
+  const outsideInput = yield* makeOutsideInputCarry();
   if ("mark" in assistant) {
     yield* markIfAssistant(yield* makeAssistantThreadMarks, own, started.id);
+    yield* outsideInput.carry(launcher, started.id, what);
+  } else {
+    yield* outsideInput.refuse(launcher, what, assistant.unmarked);
   }
 });
 
@@ -195,7 +204,7 @@ const topLevel = (threadId: ThreadId, projectId: ProjectId): LineageThread => ({
 const scheduledRun = (projectId: ProjectId) =>
   topLevel(ThreadId.make(`scheduled-task-run:${projectId}`), projectId);
 
-/** A scheduled run's thread is made when it runs, with no starter to mark it by. */
+/** A scheduled run's thread is made when it runs, with no starter to mark it by (either mark). */
 const SCHEDULE_UNMARKED = {
   unmarked:
     "Bind the task to this thread (bindToCurrentThread: true), whose runs keep its rule, or ask the owner to schedule it.",
@@ -370,6 +379,15 @@ const refuseLaunchElsewhere = Effect.fn("LaunchMcpProfile.elsewhere")(function* 
       message: `This thread is the assistant or one it started, and a thread started on another machine would not get the owner's rule, so ${done}. Use delegate_task with environmentId (the task is carried there as the assistant's), or start the thread on this machine.`,
     });
   }
+  // There it reads that machine's settings, which hold no outside input mark of this thread's.
+  yield* Effect.flatMap(makeOutsideInputCarry(), (outsideInput) =>
+    outsideInput.refuse(
+      launcher,
+      "a thread started on another machine",
+      "Start the thread on this machine, or use delegate_task on this machine.",
+      done,
+    ),
+  );
   if (isEveryMcpTool(own.profile)) return;
   return yield* new OrchestratorMcpFailure({
     code: "capability_denied",

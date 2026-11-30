@@ -40,6 +40,7 @@ import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
+import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
@@ -83,6 +84,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
+  // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
+  OutsideInputMarks.layer,
   ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
