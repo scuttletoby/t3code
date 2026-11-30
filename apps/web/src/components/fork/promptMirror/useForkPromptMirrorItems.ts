@@ -10,7 +10,7 @@ import { createElement, useEffect, useState } from "react";
 import { useQuietThreadShell } from "../../../state/entities";
 import { useConnectedEnvironmentIds } from "../../../state/environments";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
-import { PromptMirrorAnswer } from "./PromptMirrorAnswer";
+import { PromptMirrorAnswer, PromptMirrorMachineName } from "./PromptMirrorAnswer";
 import { answerHere } from "./promptMirrorAnswer.logic";
 import type { PromptMirrorRead } from "./promptMirrorApi";
 import { isNotKnown, type PromptMirrorAnswerCard, promptMirrorItems } from "./promptMirrorItems";
@@ -70,7 +70,13 @@ export function promptMirrorAnswerCard(
 ): PromptMirrorAnswerCard {
   return (entry) => {
     const answer = answerHere(entry, parent, connected);
-    return answer === null ? null : createElement(PromptMirrorAnswer, { answer });
+    if (answer === null) return null;
+    return {
+      card: createElement(PromptMirrorAnswer, { answer }),
+      machine: createElement(PromptMirrorMachineName, {
+        environmentId: answer.threadRef.environmentId,
+      }),
+    };
   };
 }
 

@@ -42,8 +42,15 @@ const entryKey = (entry: MirrorEntry): string =>
 export const isNotKnown = (entry: MirrorEntry): boolean =>
   entry.status === "unknown" || entry.kind === null;
 
+/** A secret or link card answered here: the task's own card, and this app's name for its machine. */
+export interface PromptMirrorAnswerHere {
+  readonly card: ReactNode;
+  /** The machine the card is bound to, as this app names it (the value goes there). */
+  readonly machine: ReactNode;
+}
+
 /** The task's own card for a secret or link card answered here; `null`: it is answered there. */
-export type PromptMirrorAnswerCard = (entry: MirrorEntry) => ReactNode | null;
+export type PromptMirrorAnswerCard = (entry: MirrorEntry) => PromptMirrorAnswerHere | null;
 
 const NO_ANSWER: PromptMirrorAnswerCard = () => null;
 
@@ -71,8 +78,13 @@ function entryItem(
       variant: "warning",
       icon: <KeyRoundIcon />,
       title: `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`,
-      description: `Only you can answer it, here or in the task's own thread. It goes from this app straight to ${machineName(entry)}, never through the agents. Never paste the value in chat.`,
-      children: answer,
+      description: (
+        <>
+          Only you can answer it, here or in the task's own thread. It goes from this app straight
+          to {answer.machine}, never through the agents. Never paste the value in chat.
+        </>
+      ),
+      children: answer.card,
     };
   }
   return {
