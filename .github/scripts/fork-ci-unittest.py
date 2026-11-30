@@ -219,8 +219,15 @@ def run(self, test):
         test_case = counted(test_or_holder)
         if test_case is not None:
             skipped.add(test_case.id())
+    # Each failure's test by name (a subtest's: its test's), None for a class or module fixture's (fork-ci-tests.cjs's
+    # quarantine matches names, so a fixture failure is never quarantined).
+    failed_names = []
+    for test_or_holder in [each for each, _ in result.failures + result.errors] + list(result.unexpectedSuccesses):
+        test_case = counted(test_or_holder)
+        failed_names.append(name(test_case.id()) if test_case is not None else None)
     line = {"tests": len(plan), "skipped": sorted(name(each) for each in set(plan) & skipped),
-            "failed": len(result.failures) + len(result.errors) + len(result.unexpectedSuccesses)}
+            "failed": len(result.failures) + len(result.errors) + len(result.unexpectedSuccesses),
+            "failed_names": failed_names}
     write(line)
     return result
 
