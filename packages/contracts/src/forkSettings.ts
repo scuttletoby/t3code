@@ -51,6 +51,11 @@ import {
 } from "./stopFinishedChildren.ts";
 import { LanesSettingsFromSettingsFile, LanesSettingsPatch } from "./forkLanes.ts";
 import {
+  ACCOUNT_THREAD_RULES_MAX,
+  AccountThreadRulesFromSettingsFile,
+  AccountThreadRulesPatch,
+} from "./forkAccountThreadRules.ts";
+import {
   AccountOrder,
   AccountOrderFromSettingsFile,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
@@ -69,6 +74,7 @@ import {
 } from "./waitFor.ts";
 
 export * from "./assistant.ts";
+export * from "./forkAccountThreadRules.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
@@ -110,6 +116,8 @@ export const ForkServerSettingsFields = {
   ),
   /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
+  accountThreadRules: AccountThreadRulesFromSettingsFile,
   /** Waits (`wait_for`); off by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
@@ -190,6 +198,8 @@ export const ForkServerSettingsPatchFields = {
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
+  /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
+  accountThreadRules: Schema.optionalKey(AccountThreadRulesPatch),
   waitFor: Schema.optionalKey(WaitForSettingsPatch),
   /** Strict: a save refuses a bad check (reading the file drops it with a warning). */
   waitChecks: Schema.optionalKey(WaitChecks),
@@ -255,6 +265,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingLowerEffort: "replace",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
+  // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
+  accountThreadRules: { replaceEntries: { maxEntries: ACCOUNT_THREAD_RULES_MAX } },
   waitFor: "merge-fields",
   // A check left out of the patch is removed.
   waitChecks: "replace",

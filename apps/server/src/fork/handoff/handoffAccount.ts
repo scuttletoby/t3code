@@ -3,7 +3,12 @@
  * in the order with room that lists the model; a spent thread account with such a move hands off
  * now (`due`). A thread moves off its account once per reset window (`lastMove`). Pure.
  */
-import type { ModelSelection, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import type {
+  AccountThreadRule,
+  ModelSelection,
+  ProviderInstanceId,
+  ServerProvider,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
@@ -27,6 +32,11 @@ export interface HandoffAccountInput {
   readonly stateOf: (instanceId: ProviderInstanceId) => AccountState;
   /** Instances a handoff cannot run on here (off for the project, or not registered). */
   readonly blocked: ReadonlySet<ProviderInstanceId>;
+  /**
+   * The owner's rule for this thread (`accountThreadRules`); not set: `follow`. `pin` and `pause`
+   * never move it by the order.
+   */
+  readonly rule?: AccountThreadRule;
   /** The thread's last move off an account (`accountMoveOf`, kept when its handoff was sent), and now. */
   readonly lastMove?: { readonly move: AccountMove; readonly nowMs: number };
 }
@@ -94,6 +104,7 @@ const listsModel = (provider: ServerProvider, model: string) =>
 /** Null when no order applies: the handoff runs as it did before the order. */
 export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPlan | null {
   if (input.order === undefined || input.order.length === 0) return null;
+  if (input.rule === "pin" || input.rule === "pause") return keptOnAccount(input, input.rule);
   const providerOf = (id: ProviderInstanceId) =>
     input.providers.find((provider) => provider.instanceId === id);
   const thread = providerOf(input.threadInstanceId);
@@ -183,6 +194,28 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
     selection: input.selection,
     due: false,
     note: `${full} and no account in the order can take the new session${skipped.length === 0 ? "" : ` (${skipped.join("; ")})`}, so it stays on ${from}.`,
+  };
+}
+
+/**
+ * A thread the owner pinned (or paused) is never moved by the order: the new session runs where it
+ * would without one, and nothing hands off for the account. The note says so only when the order
+ * would have acted (an account involved is at its limit).
+ */
+function keptOnAccount(input: HandoffAccountInput, rule: "pin" | "pause"): HandoffAccountPlan {
+  const from = input.selection.instanceId;
+  const spent = [from, input.threadInstanceId].find((id) => input.stateOf(id).kind === "spent");
+  if (spent === undefined) return { selection: input.selection, due: false };
+  const state = input.stateOf(spent);
+  const full = `${spent} is at its limit (${state.kind === "spent" ? describeSpent(state.windows) : "spent"})`;
+  const why =
+    rule === "pin"
+      ? "the thread is pinned to its account (accountThreadRules)"
+      : "the thread's rule is pause (accountThreadRules), which never moves it";
+  return {
+    selection: input.selection,
+    due: false,
+    note: `${full}, but ${why}, so the order moves nothing: the new session runs on ${from}.`,
   };
 }
 
