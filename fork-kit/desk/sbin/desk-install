@@ -28,6 +28,9 @@ PROJECT = ETC + '/fleet-config.json'   # the project's fleet config (--fleet-con
 SETTINGS = ('launch.conf', 'desk.conf', 'desk-known_hosts', 'resolv.conf', 'desk-key', 'desk-key.pub',
             'fleet-config.json')
 SYSCTL = '/etc/sysctl.d/60-fork-fleet.conf'
+MEMINFO = '/proc/meminfo'   # read like the launcher's job_limits: MemTotal kB / 1024
+LAUNCHER_RESERVE_MB = 2048  # the launcher's RESERVE_MB when launch.conf sets none (no reserveMb)
+BIGGEST_JOB_MB = 4096       # the biggest memory_mb in .github/fork-fleet.json: a job starts only at that much above the reserve
 HEADER = '# desk kit: written by desk-install. Do not edit: change the machine file and install again.\n'
 FILES = {'fork-fleet-launch.sh': '.github/scripts/fork-fleet-launch.sh',
          'fork-fleet-job-paths.txt': '.github/scripts/fork-fleet-job-paths.txt',
@@ -215,14 +218,60 @@ def machine_section():
         return lambda v: None if lo <= v <= hi else f'{lo} to {hi}'
     try:
         section = mf.read_section('desk', MACHINE, ROOT_UID)
-        return mf.fields(section, {'pool': (str, mf.REQUIRED, shape('pool')), 'host': (str, mf.REQUIRED, shape('host')),
+        m = mf.fields(section, {'pool': (str, mf.REQUIRED, shape('pool')), 'host': (str, mf.REQUIRED, shape('host')),
                                    'port': (int, 22, within(1, 65535)), 'user': (str, 'fleet-desk', shape('user')),
                                    'hostKey': (str, mf.REQUIRED, shape('hostKey')), 'slots': (int, 1, within(1, 8)),
                                    'reserveMb': (int, None, within(0, 1000000)),
                                    'netBase': (str, None, shape('netBase')),
-                                   'freeCommand': (str, None, shape('freeCommand'))}, 'desk')
+                                   'freeCommand': (str, None, shape('freeCommand')),
+                                   # the launcher's JOB_MEMORY_MAX_MB (at least its JOB_MEMORY_MIN), JOB_MEMORY_HIGH_MB
+                                   # and JOB_CPU_QUOTA (percent, 100 = one CPU); default none, the launcher's own
+                                   'jobMemoryMaxMb': (int, None, within(1024, 1000000)),
+                                   'jobMemoryHighMb': (int, None, within(1, 1000000)),
+                                   'jobCpuQuota': (int, None, within(1, 99999))}, 'desk')
     except mf.MachineFileError as e:
         raise Refused(f'machine file: {e}') from None
+    job_memory_fits(m)
+    return m
+
+
+def mem_total_mb():
+    """MemTotal in MB, read the way the launcher's job_limits reads it, or None."""
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        with open(p(MEMINFO), encoding='ascii') as f:
+            for line in f:
+                k, _, v = line.partition(':')
+                if k == 'MemTotal':
+                    return int(v.split()[0]) // 1024
+    return None
+
+
+def job_memory_fits(m):
+    """The job memory keys against this machine, as the launcher will use them: a reserve that holds every slot's job
+    at its max (a job starts at its memory_mb and may grow to the max, so the reserve covers that growth), room above
+    the reserve to start the biggest job, and a high under the max each job gets (the given max, else the launcher's
+    own (MemTotal - reserve) / slots). The same rule as the dispatcher host's settings step. Refused by key name,
+    before anything is written."""
+    high, top = m['jobMemoryHighMb'], m['jobMemoryMaxMb']
+    if high is not None and top is not None and high > top:
+        raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above desk.jobMemoryMaxMb ({top})')
+    if high is None and top is None:
+        return
+    total = mem_total_mb()
+    if total is None:
+        raise Refused(f'machine file: desk.jobMemoryMaxMb/jobMemoryHighMb need MemTotal, and {MEMINFO} has none')
+    reserve = LAUNCHER_RESERVE_MB if m['reserveMb'] is None else m['reserveMb']
+    slots = m['slots']
+    if top is not None and reserve < slots * top:
+        raise Refused(f'machine file: desk.reserveMb ({reserve}) is under desk.slots ({slots}) x desk.jobMemoryMaxMb '
+                      f'({top}): jobs growing to their max would take the owner\'s memory')
+    if top is not None and reserve + BIGGEST_JOB_MB > total:
+        raise Refused(f'machine file: desk.reserveMb ({reserve}) + the biggest job ({BIGGEST_JOB_MB}) is above MemTotal '
+                      f'({total}): no job could start')
+    effective = top if top is not None else (total - reserve) // slots
+    if high is not None and high > effective:
+        raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above the job MemoryMax ({effective}'
+                      + (' MB, the launcher\'s (MemTotal - reserve) / slots)' if top is None else ' MB)'))
 
 
 def read_state():
@@ -468,7 +517,11 @@ def settings(m, users):
     files = {ETC + '/launch.conf': (f'RUNNER_USERS={",".join(users)}\nALLOW_PATHS={SEEDS}\n'
                                     + (f'RESERVE_MB={m["reserveMb"]}\n' if m['reserveMb'] is not None else '')
                                     + (f'NET_BASE={m["netBase"]}\n' if m['netBase'] else '')
-                                    + (f'FREE_COMMAND={m["freeCommand"]}\n' if m['freeCommand'] else ''), 0o600),
+                                    + (f'FREE_COMMAND={m["freeCommand"]}\n' if m['freeCommand'] else '')
+                                    + ''.join(f'{k}={m[f]}\n' for k, f in (('JOB_MEMORY_MAX_MB', 'jobMemoryMaxMb'),
+                                                                          ('JOB_MEMORY_HIGH_MB', 'jobMemoryHighMb'),
+                                                                          ('JOB_CPU_QUOTA', 'jobCpuQuota'))
+                                              if m[f] is not None), 0o600),
              ETC + '/desk.conf': (f'POOL={m["pool"]}\nHOST={m["host"]}\nPORT={m["port"]}\nUSER={m["user"]}\n', 0o600),
              ETC + '/desk-known_hosts': (known + '\n', 0o644),
              ETC + '/resolv.conf': ('nameserver 1.1.1.1\nnameserver 9.9.9.9\n', 0o644),
