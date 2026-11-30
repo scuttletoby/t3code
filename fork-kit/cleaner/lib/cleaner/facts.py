@@ -52,6 +52,7 @@ class Processes:
 
     def __init__(self, busy=(), locks=(), texts=(), words=(), own=()):
         self.busy, self.locks, self.texts = set(busy), set(locks), list(texts)
+        self.plain = [text.replace('\\ ', ' ') for text in self.texts]     # a quoted space as a space, once
         self.words = set(words)
         for text in self.texts:
             self.words.update(WORD.findall(text))
@@ -69,7 +70,9 @@ class Processes:
         if path in self.busy:
             return True
         named = re.compile(f'(?:^|(?<=[{EDGE}]))' + re.escape(path) + f'(?=$|[/{EDGE}])')
-        return any(named.search(text.replace('\\ ', ' ')) for text in self.texts)
+        # The search needs the path itself in the text, and most texts do not hold it: the plain test first keeps a
+        # plan of many thousand temp entries from running every expression over every command line.
+        return any(path in text and named.search(text) for text in self.plain)
 
 
 def ancestors(path):
