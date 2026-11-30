@@ -3,7 +3,7 @@
 // (never submitting the composer around it), and is the machine named as this app names it?
 // The server read, the task's thread, the machine names and upstream's two cards are stubbed.
 import type { MirrorEntry, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
@@ -97,6 +97,13 @@ function Banners() {
   return <ComposerBannerStack items={useForkPromptMirrorItems(REF)} />;
 }
 
+/** The banner hides its detail line in a narrow column (the test page is phone-wide), so: a wide one. */
+function wideColumn() {
+  const column = document.createElement("div");
+  column.style.width = "720px";
+  return column;
+}
+
 const straightTo = (machine: string) =>
   `Only you can answer it, here or in the task's own thread. It goes from this app straight to ${machine}, never through the agents. Never paste the value in chat.`;
 
@@ -157,6 +164,12 @@ describe("answering a task's secret or link card in the parent", () => {
     state.childItems = [visible({ id: "s-1", type: "secret_request", secretStatus: "pending" })];
     state.saved.mockClear();
     const composerSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+    // Chromium stops a nested form's submit at the form around it, before React's root sees it:
+    // then no React handler runs and the browser submits for real, reloading the test page.
+    // Keep the page, so the counts below name that failure.
+    const keepPage = (event: Event) => event.preventDefault();
+    document.addEventListener("submit", keepPage, true);
+    onTestFinished(() => document.removeEventListener("submit", keepPage, true));
     await using screen = await render(
       <form onSubmit={composerSubmit}>
         <Banners />
@@ -176,7 +189,7 @@ describe("answering a task's secret or link card in the parent", () => {
     state.mirror = mirrorOf(secret);
     state.connected = ["env-a", "env-b"];
     state.childItems = [visible({ id: "s-1", type: "secret_request", secretStatus: "pending" })];
-    await using screen = await render(<Banners />, { router: false });
+    await using screen = await render(<Banners />, { router: false, container: wideColumn() });
     await expect.element(screen.getByText(straightTo("Studio"))).toBeVisible();
     expect(screen.container.textContent).not.toContain("straight to Build box");
   });
@@ -187,7 +200,7 @@ describe("answering a task's secret or link card in the parent", () => {
     state.childItems = [visible({ id: "s-1", type: "secret_request", secretStatus: "pending" })];
     state.names = {};
     try {
-      await using screen = await render(<Banners />, { router: false });
+      await using screen = await render(<Banners />, { router: false, container: wideColumn() });
       await expect.element(screen.getByText(straightTo("env-b"))).toBeVisible();
     } finally {
       state.names = { "env-b": "Studio" };
