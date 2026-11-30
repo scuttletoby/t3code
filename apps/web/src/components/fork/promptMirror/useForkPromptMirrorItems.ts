@@ -2,14 +2,20 @@
  * Fork (prompt mirror): what a parent thread's open delegated tasks wait on, as read-only banners
  * (`GET /api/fork/prompt-mirror`), joined into both ChatView banner lists. Read on each thread
  * change and polled, since a child's prompt need not change the parent's shell. Primary only.
+ * A question or approval upstream already shows answerable in this parent is left to it.
  */
+import { useAtomValue } from "@effect/atom-react";
+import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import type { MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useEffect, useState } from "react";
 
-import { useQuietThreadShell } from "../../../state/entities";
+import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entities";
+import { useConnectedEnvironmentIds } from "../../../state/environments";
+import { environmentThreadDetails } from "../../../state/threads";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 import type { PromptMirrorRead } from "./promptMirrorApi";
-import { isNotKnown, promptMirrorItems } from "./promptMirrorItems";
+import { entriesNotShownHere, isNotKnown, promptMirrorItems } from "./promptMirrorItems";
 
 /**
  * While cards of open prompts show: they go once their prompt is answered, which the parent's shell
@@ -58,6 +64,9 @@ export function promptMirrorEntries(read: PromptMirrorRead): ReadonlyArray<Mirro
 }
 
 const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
+const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
+  Atom.withLabel("fork-prompt-mirror-run-stop:empty"),
+);
 
 export function useForkPromptMirrorItems(
   threadRef: ScopedThreadRef | null,
@@ -65,6 +74,21 @@ export function useForkPromptMirrorItems(
   const environmentId = threadRef?.environmentId ?? null;
   const threadId = threadRef?.threadId ?? null;
   const shell = useQuietThreadShell(threadRef);
+  // Upstream's children asking this parent, from every machine's last thread list (one this app is
+  // not connected to now included); only those on connected machines are answerable here.
+  const shownHere = useChildThreadInputs(threadRef);
+  const connected = useConnectedEnvironmentIds();
+  // Upstream hides its "Subagent waiting" banner while the parent waits on the owner, or while a
+  // run stop is unresponsive (`useThreadLifecycle`); a child's question then stays here.
+  const runStop = useAtomValue(
+    threadRef === null || shell === null
+      ? NO_RUN_STOP_ATOM
+      : environmentThreadDetails.runStopAtom(threadRef),
+  );
+  const childQuestionsHidden =
+    shell?.hasPendingApprovals === true ||
+    shell?.hasPendingUserInput === true ||
+    runStop?.state === "unresponsive";
   // The thread's change marker: a turn end, a request, a wake from a waiting task.
   const changed = shell?.updatedAt ?? null;
   const [read, setRead] = useState<{
@@ -98,5 +122,14 @@ export function useForkPromptMirrorItems(
     };
   }, [key, environmentId, threadId, changed]);
 
-  return entries.length === 0 ? NONE : promptMirrorItems(entries);
+  const connectedSet = new Set(connected);
+  const kept =
+    environmentId === null
+      ? entries
+      : entriesNotShownHere(entries, environmentId, {
+          children: shownHere,
+          connected: connectedSet,
+          childQuestionsHidden,
+        });
+  return kept.length === 0 ? NONE : promptMirrorItems(kept, connectedSet);
 }
