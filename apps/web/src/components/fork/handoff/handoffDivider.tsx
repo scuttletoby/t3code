@@ -5,8 +5,9 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { EraserIcon } from "lucide-react";
-import { use, useState } from "react";
+import { use, useLayoutEffect, useRef, useState } from "react";
 
+import { findRevealRef } from "../../chat/markdownFindContext";
 import { TimelineRowCtx, type TimelineRow } from "../../chat/timelineRowContext";
 import { TimelineSystemDivider } from "../../chat/TimelineSystemDivider";
 
@@ -56,14 +57,47 @@ function handoffFirstMessage(row: MessageRow | null | undefined) {
 const isHandoffWrite = (row: MessageRow | null | undefined) =>
   serverMessage(row, HANDOFF_WRITE_PREFIX)?.text.includes(HANDOFF_WRITE_LINE) === true;
 
+const FIND_TEXT = "[data-thread-find-text]";
+const FIND_IGNORE = "data-thread-find-ignore";
+
+/**
+ * Keeps the text of the upstream elements this one hides with CSS out of thread find: find cannot
+ * open a CSS-hidden element, so their matches would be counted and stepped to but never shown. Uses
+ * upstream's own find opt-out attribute, kept on across re-renders and remounts under the row.
+ */
+function useHiddenSiblingsOutOfFind() {
+  const ref = useRef<HTMLDivElement>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps upstream's hidden sibling DOM nodes marked out of find while mounted
+  useLayoutEffect(() => {
+    const own = ref.current;
+    const row = own?.parentElement;
+    if (!own || !row) return;
+    const apply = () => {
+      for (let next = own.nextElementSibling; next; next = next.nextElementSibling)
+        for (const scope of [next, ...next.querySelectorAll(FIND_TEXT)])
+          if (scope.matches(FIND_TEXT) && !scope.hasAttribute(FIND_IGNORE))
+            scope.setAttribute(FIND_IGNORE, "");
+    };
+    apply();
+    const observer = new MutationObserver(apply);
+    observer.observe(row, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
+  return ref;
+}
+
 /** The handoff's gray line, and its full text below it once opened. */
 function HandoffLine({ number, text }: { readonly number: number; readonly text: string }) {
   const ctx = use(TimelineRowCtx);
   const [open, setOpen] = useState(false);
-  // Find reads the DOM, so the closed text stays mounted but hidden while find is open.
+  const ref = useHiddenSiblingsOutOfFind();
+  // Find reads the DOM, so the closed text stays mounted but hidden while find is open, and a
+  // match in it opens it (`beforematch` does not bubble, so the listener sits on the panel itself),
+  // as upstream's folded automation prompts do. It is the row's only find copy.
+  const revealRef = findRevealRef(() => setOpen(true));
   const mounted = open || ctx.findActive;
   return (
-    <div data-fork-handoff-line="" className="[&~*]:hidden">
+    <div ref={ref} data-fork-handoff-line="" className="[&~*]:hidden">
       <TimelineSystemDivider
         label="Context handed off to a fresh session"
         detail={`Handoff ${number}`}
@@ -73,6 +107,7 @@ function HandoffLine({ number, text }: { readonly number: number; readonly text:
       />
       {mounted ? (
         <div
+          ref={revealRef}
           hidden={!open}
           className="mx-auto max-h-96 max-w-3xl overflow-auto rounded-lg border border-border/70 px-3 py-2 text-xs whitespace-pre-wrap wrap-anywhere text-muted-foreground"
           data-thread-find-text="true"
@@ -84,10 +119,16 @@ function HandoffLine({ number, text }: { readonly number: number; readonly text:
   );
 }
 
+/** The write turn's prompt: nothing seen and nothing found. */
+function HandoffWrite() {
+  const ref = useHiddenSiblingsOutOfFind();
+  return <div ref={ref} data-fork-handoff-write="" className="[&~*]:hidden" />;
+}
+
 /** The handoff's line for its first message; nothing for the write turn's prompt; else nothing. */
 export function Label({ row }: { readonly row: MessageRow }) {
   const handoff = handoffFirstMessage(row);
   if (handoff !== null) return <HandoffLine number={handoff.number} text={handoff.text} />;
-  if (isHandoffWrite(row)) return <div data-fork-handoff-write="" className="[&~*]:hidden" />;
+  if (isHandoffWrite(row)) return <HandoffWrite />;
   return null;
 }

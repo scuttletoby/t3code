@@ -6,6 +6,7 @@ import "~/index.css";
 import { render } from "../../../../test/render";
 import type { TimelineRow } from "../../chat/timelineRowContext";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
+import { collectThreadFindRanges } from "../../chat/threadFindHighlights";
 import { UserMessageRow } from "../../chat/TimelineUserMessageRow";
 import { handoffNumber, Label } from "./handoffDivider";
 
@@ -61,8 +62,9 @@ function messageRow(input: {
 const handoffRow = (item: Record<string, unknown> = {}) =>
   messageRow({ id: `handoff:${THREAD}:run-7`, text: HANDOFF_TEXT, item });
 
-async function renderRow(row: MessageRow) {
+async function renderRow(row: MessageRow, findActive = false) {
   const container = document.createElement("div");
+  container.dataset.timelineRowId = row.id;
   container.style.cssText = "width: 900px; display: flex; flex-direction: column;";
   return render(
     <TimelineRowCtx
@@ -74,7 +76,7 @@ async function renderRow(row: MessageRow) {
           },
           activeThreadEnvironmentId: EnvironmentId.make("environment-1"),
           workspaceRoot: "/repo",
-          findActive: false,
+          findActive,
         } as never
       }
     >
@@ -114,6 +116,23 @@ describe("handoff line (HO5)", () => {
     );
     await page.getByRole("button", { name: "Hide the handoff" }).click();
     expect(visibleText(screen.container)).toBe(handoffLine(3));
+  });
+
+  it("gives find one copy of a handoff, which a match opens, and none of the write prompt", async () => {
+    await using screen = await renderRow(handoffRow(), true);
+    const ranges = collectThreadFindRanges(screen.container, "Recent conversation");
+    expect(ranges).toHaveLength(1);
+    const fold = ranges[0]!.range.startContainer.parentElement!.closest("[hidden]")!;
+    fold.dispatchEvent(new Event("beforematch"));
+    await expect.poll(() => visibleText(screen.container)).toContain("Recent conversation");
+
+    const write = messageRow({
+      id: `handoff-write:${THREAD}:run-7`,
+      text: WRITE_TEXT,
+      item: { freshContext: false },
+    });
+    await using writeScreen = await renderRow(write, true);
+    expect(collectThreadFindRanges(writeScreen.container, "Write the handoff")).toEqual([]);
   });
 
   it("shows nothing for the write turn's prompt, also with the fallback and loud marks", async () => {
