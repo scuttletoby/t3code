@@ -7,7 +7,14 @@ import { assert, describe, it } from "@effect/vitest";
 import type { LensArmBase, LensArmPullRequest } from "./lensArm.ts";
 import type { LensStartPost } from "./lensStart.ts";
 import type { ReviewBlock } from "./plan.ts";
-import { planRoundStep, type RoundCi, type RoundStep, type RoundStepInput } from "./roundStep.ts";
+import type { HeadCheckRun } from "./lensArmRerun.ts";
+import {
+  planRoundStep,
+  roundCiOf,
+  type RoundCi,
+  type RoundStep,
+  type RoundStepInput,
+} from "./roundStep.ts";
 
 const V = JSON.parse(
   NodeFS.readFileSync(
@@ -153,10 +160,23 @@ describe("the review round step: what comes after the lenses of a head", () => {
 
   it("a clean head arms only on green CI; pending, red or unread CI waits for it", () => {
     const posts = [post("code", B, MAJOR("x")), post("code r2", A)];
-    assert.deepStrictEqual(step({ posts }), { kind: "arm", pr: 7, head: A, round: 2 });
+    assert.deepStrictEqual(step({ posts }), { kind: "arm", pr: 7, head: A, round: 2, ci: "green" });
     for (const ci of ["pending", "red", null] as const) {
       assert.deepStrictEqual(step({ posts, ci }), { kind: "ci", pr: 7, head: A, round: 2, ci });
     }
+  });
+
+  it("no head check in the config: CI is unknown, so arm (the orchestrator is told), never wait forever", () => {
+    const posts = [post("code", B, MAJOR("x")), post("code r2", A)];
+    assert.deepStrictEqual(step({ posts, ci: "unknown" }), {
+      kind: "arm",
+      pr: 7,
+      head: A,
+      round: 2,
+      ci: "unknown",
+    });
+    // A major on the head is still a fix, whatever CI says.
+    kindOf(step({ posts: [post("code", A, MAJOR("x"))], ci: "unknown" }), "fix");
   });
 
   it("a CI result of another commit is not this head's: wait for CI, never arm", () => {
@@ -173,6 +193,7 @@ describe("the review round step: what comes after the lenses of a head", () => {
       pr: 7,
       head: A,
       round: 2,
+      ci: "green",
     });
   });
 
@@ -305,7 +326,60 @@ describe("the review round step: what comes after the lenses of a head", () => {
         pull,
         posts: [post("data-1", A), post("data-2", A), post("second-review", A)],
       });
-      assert.deepStrictEqual(s, { kind: "arm", pr: 7, head: A, round: 1 });
+      assert.deepStrictEqual(s, { kind: "arm", pr: 7, head: A, round: 1, ci: "green" });
     });
+  });
+});
+
+describe("the head's CI result from its head check runs (roundCiOf)", () => {
+  const run = (
+    id: number,
+    status: string,
+    conclusion: string | null,
+    app: string | null = "github-actions",
+  ): HeadCheckRun => ({
+    id,
+    status,
+    conclusion,
+    app,
+    suite: null,
+    workflowRun: null,
+    job: null,
+    url: null,
+    startedAt: null,
+  });
+
+  it("no run yet, or one still running, is pending", () => {
+    assert.strictEqual(roundCiOf([]), "pending");
+    assert.strictEqual(roundCiOf([run(1, "in_progress", null)]), "pending");
+    assert.strictEqual(
+      roundCiOf([run(1, "queued", null), run(2, "completed", "success", "other")]),
+      "pending",
+    );
+  });
+
+  it("passing conclusions are green; any other finished one is red", () => {
+    assert.strictEqual(roundCiOf([run(1, "completed", "success")]), "green");
+    assert.strictEqual(roundCiOf([run(1, "completed", "neutral")]), "green");
+    assert.strictEqual(roundCiOf([run(1, "completed", "skipped")]), "green");
+    assert.strictEqual(roundCiOf([run(1, "completed", "failure")]), "red");
+    assert.strictEqual(roundCiOf([run(1, "completed", "cancelled")]), "red");
+    assert.strictEqual(roundCiOf([run(1, "completed", null)]), "red");
+  });
+
+  it("only each app's newest run counts: a green re-run replaces the red run before it", () => {
+    assert.strictEqual(
+      roundCiOf([run(5, "completed", "success"), run(3, "completed", "failure")]),
+      "green",
+    );
+    assert.strictEqual(
+      roundCiOf([run(3, "completed", "success"), run(5, "completed", "failure")]),
+      "red",
+    );
+    // Another app's run of the same name counts on its own.
+    assert.strictEqual(
+      roundCiOf([run(5, "completed", "success"), run(2, "completed", "failure", "other-app")]),
+      "red",
+    );
   });
 });
