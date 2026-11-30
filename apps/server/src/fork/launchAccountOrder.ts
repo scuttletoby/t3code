@@ -55,12 +55,16 @@ const launchOn = (
 ) => {
   const current = providers.find((provider) => provider.instanceId === selection.instanceId);
   const asked = current === undefined ? [] : namedDescriptors(current, selection);
-  return (candidate: ProviderInstanceId): Effect.Effect<TargetOn<ModelSelection>> =>
+  return (
+    candidate: ProviderInstanceId,
+  ): Effect.Effect<TargetOn<ModelSelection>, AccountOrder.SettingsUnreadable> =>
     Effect.gen(function* () {
-      const enabled = yield* threads.isProviderInstanceEnabledForProject({
-        projectId: launch.projectId,
-        instanceId: candidate,
-      });
+      const enabled = yield* AccountOrder.projectAllows(
+        threads.isProviderInstanceEnabledForProject({
+          projectId: launch.projectId,
+          instanceId: candidate,
+        }),
+      );
       if (!enabled) return { cannot: "this project turned it off" };
       const provider = providers.find((entry) => entry.instanceId === candidate);
       if (provider === undefined || listedModel(provider, selection.model) === undefined) {
@@ -83,7 +87,8 @@ const launchOn = (
 /**
  * The moved selection, or undefined when the launch stays. Under `enforce` the model policy refused
  * a launch naming no model before this; the move keeps driver, model and options, so it is not
- * asked again. A service, a setting or a pace that cannot be read moves nothing.
+ * asked again. A service, a setting or a pace that cannot be read moves nothing: settings that a
+ * candidate's project check cannot read stop the move, and the launch stays where it was asked.
  */
 export const orderLaunch = Effect.fn("LaunchAccountOrder.orderLaunch")(function* (
   caller: { readonly id: ThreadId } | undefined,
@@ -116,7 +121,7 @@ export const orderLaunch = Effect.fn("LaunchAccountOrder.orderLaunch")(function*
       }),
     targetOn: launchOn(selection, launch, providers, threads.value),
     work: "this thread",
-  });
+  }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
   if (moved === undefined) return undefined;
   yield* Effect.logInfo("t3_thread_launch: account order").pipe(
     Effect.annotateLogs({ threadId, note: moved.note }),
