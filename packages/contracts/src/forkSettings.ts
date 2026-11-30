@@ -106,6 +106,18 @@ export * from "./usagePacing.ts";
 /** How often usage limits refresh while no client watches; 0 turns it off. */
 const DEFAULT_HEADLESS_USAGE_REFRESH_INTERVAL = Duration.minutes(10);
 
+/** `roleQuestionsWait` read leniently: anything but `false` waits (upstream's behaviour). */
+const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    Schema.Boolean,
+    SchemaTransformation.transform({
+      decode: (raw: unknown): boolean => raw !== false,
+      encode: (wait: boolean): unknown => wait,
+    }),
+  ),
+  Schema.withDecodingDefault(Effect.succeed(true)),
+);
+
 /** The server settings file's fork fields; each carries its default. */
 export const ForkServerSettingsFields = {
   /** Optional executable asked before an automatic update; a non-zero exit means "not now". */
@@ -193,6 +205,11 @@ export const ForkServerSettingsFields = {
    * the threads they start; none. A value written another way reads so that no thread loses its mark.
    */
   hostToolsOutsideInput: HostToolsOutsideInputFromSettingsFile,
+  /**
+   * A role thread's question call waits for the owner, as upstream's does (issue 808). `false` keeps
+   * it as an open owner question and the call returns "not answered yet" at once.
+   */
+  roleQuestionsWait: RoleQuestionsWaitFromSettingsFile,
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -254,6 +271,7 @@ export const ForkServerSettingsPatchFields = {
   hostTools: Schema.optionalKey(HostToolsSettingsPatch),
   /** Strict ids; `true` marks a thread, `null` removes its mark. */
   hostToolsOutsideInput: Schema.optionalKey(HostToolsOutsideInputPatch),
+  roleQuestionsWait: Schema.optionalKey(Schema.Boolean),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -321,6 +339,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // One mark per entry, so two saves for different threads keep both: a stale whole-value save
   // could otherwise remove a mark, which gives its thread the write tools back.
   hostToolsOutsideInput: { replaceEntries: { maxEntries: HOST_TOOLS_OUTSIDE_INPUT_MAX } },
+  roleQuestionsWait: "replace",
 };
 
 /**
