@@ -54,8 +54,8 @@ export interface HostReadHandle {
   readonly stat: () => Promise<HostHandleStat>;
   /** Up to `length` bytes from `position` (fewer at the end of the file), read from this very file. */
   readonly read: (position: number, length: number) => Promise<Uint8Array>;
-  /** This very folder's entries, links not followed. */
-  readonly list: () => Promise<ReadonlyArray<HostListEntry>>;
+  /** This very folder's entries, links not followed, in any order, read as a stream (never the whole folder at once). */
+  readonly list: () => AsyncIterable<HostListEntry>;
   readonly close: () => Promise<void>;
 }
 
@@ -81,7 +81,8 @@ export interface HostReaderOptions {
 export type HostReadRequest =
   | { readonly op: "read"; readonly path: string; readonly offset?: number }
   | { readonly op: "stat"; readonly path: string }
-  | { readonly op: "list"; readonly path: string };
+  /** `after`: the `next` of the page before; this page starts at the first name after it. */
+  | { readonly op: "list"; readonly path: string; readonly after?: string };
 
 export type HostReadRefusalKind =
   /** The path layer refused the path, or the request is malformed. */
@@ -126,9 +127,14 @@ export type HostReadResult =
       readonly size: number;
       readonly modifiedMs: number;
       readonly offset: number;
+      /** A page that is not the file's last ends before a UTF-8 character the 1 MB cut would split (at most 3 bytes). */
       readonly bytes: Uint8Array;
-      /** More of the file is left after these bytes (read again from `offset + bytes.length`). */
+      /** `bytes` as text, when they are whole UTF-8 (a byte order mark kept as U+FEFF); absent for any other bytes. */
+      readonly text?: string;
+      /** More of the file is left after these bytes (read again from `nextOffset`). */
       readonly truncated: boolean;
+      /** `offset + bytes.length`: where the next page starts. */
+      readonly nextOffset: number;
     }
   | {
       readonly ok: true;
@@ -143,12 +149,15 @@ export type HostReadResult =
       readonly op: "list";
       readonly real: string;
       /**
-       * Sorted by name, at most `HOST_LIST_MAX_ENTRIES`; no paging past them (`host_search` reaches the rest). The
-       * whole folder is read and sorted first.
+       * The first `HOST_LIST_MAX_ENTRIES` names after the request's `after`, sorted by name (UTF-16 code units). The
+       * folder is read as a stream that keeps only this page, so a big folder costs one page of memory, and each page
+       * reads the folder anew: a name added or removed between pages shows or goes in the page it sorts into.
        */
       readonly entries: ReadonlyArray<HostListed>;
-      /** How many entries the folder has; more than `entries.length` when the listing was cut. */
+      /** How many entries the folder has (all of them, not only those after `after`). */
       readonly total: number;
+      /** More names sort after this page: list again with `after: next` (the page's last name). */
+      readonly next?: string;
     }
   | HostReadRefusal;
 
@@ -234,6 +243,10 @@ export async function hostRead(
   if (!Number.isSafeInteger(offset) || offset < 0) {
     return refusal("path", "The offset must be a whole number of bytes, 0 or more.");
   }
+  const after = request.op === "list" ? request.after : undefined;
+  if (after !== undefined && (typeof after !== "string" || after === "" || after.includes("/"))) {
+    return refusal("path", "`after` must be one name from a listing (the `next` it gave).");
+  }
   const platform = options.context?.platform;
   if (platform !== "linux" && platform !== "darwin" && platform !== "win32") {
     return refusal("policy", "Host tools refuse every read: the computer's platform is unknown.");
@@ -282,7 +295,14 @@ export async function hostRead(
     return failed(error, shown, "opened");
   }
   try {
-    return await readOpened(handle, op, offset, resolved, shown.typed, resolveOptions, options);
+    return await readOpened(
+      handle,
+      { op, offset, after },
+      resolved,
+      shown.typed,
+      resolveOptions,
+      options,
+    );
   } catch (error) {
     return failed(error, shown, "read");
   } finally {
@@ -292,8 +312,15 @@ export async function hostRead(
 
 async function readOpened(
   handle: HostReadHandle,
-  op: "read" | "stat" | "list",
-  offset: number,
+  {
+    op,
+    offset,
+    after,
+  }: {
+    readonly op: "read" | "stat" | "list";
+    readonly offset: number;
+    readonly after: string | undefined;
+  },
   resolved: HostPathKeys & { readonly real: string },
   typed: string,
   resolveOptions: Parameters<typeof resolveHostPath>[1],
@@ -330,17 +357,23 @@ async function readOpened(
 
   if (op === "list") {
     if (stat.kind !== "dir") return refusal("not-dir", `${resolved.real} is not a folder.`);
-    const all = [...(await handle.list())].sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
+    const { page, total, more } = await pageOf(handle.list(), after);
     const platform = options.context.platform;
-    const entries = all.slice(0, HOST_LIST_MAX_ENTRIES).map((entry): HostListed => {
+    const entries = page.map((entry): HostListed => {
       const keys = childKeys(again, entry.name, platform, options.caseSensitiveVolume);
       return isSecretPath(keys, options.policy, options.context)
         ? { name: entry.name, secret: true }
         : { name: entry.name, kind: entry.kind };
     });
-    return { ok: true, op, real: again.real, entries, total: all.length };
+    const last = page.at(-1);
+    return {
+      ok: true,
+      op,
+      real: again.real,
+      entries,
+      total,
+      ...(more && last !== undefined ? { next: last.name } : {}),
+    };
   }
   if (op === "read" && stat.kind === "dir") {
     return refusal("not-file", `${resolved.real} is a folder; list it instead.`);
@@ -363,7 +396,7 @@ async function readOpened(
     };
   }
   const length = Math.max(0, Math.min(HOST_READ_MAX_BYTES, stat.size - offset));
-  const bytes = length === 0 ? new Uint8Array(0) : await handle.read(offset, length);
+  const read = length === 0 ? new Uint8Array(0) : await handle.read(offset, length);
   if (length > 0) {
     // A write during the read can mix two versions in one page.
     const after = await handle.stat();
@@ -378,6 +411,9 @@ async function readOpened(
       );
     }
   }
+  // Only a page with more after it is cut back; the file's own last bytes are given as they are.
+  const bytes = offset + read.length < stat.size ? read.subarray(0, utf8CutEnd(read)) : read;
+  const text = utf8Text(bytes);
   return {
     ok: true,
     op,
@@ -386,9 +422,77 @@ async function readOpened(
     modifiedMs: stat.modifiedMs,
     offset,
     bytes,
+    ...(text === undefined ? {} : { text }),
     truncated: offset + bytes.length < stat.size,
+    nextOffset: offset + bytes.length,
   };
 }
+
+const byName = (a: HostListEntry, b: HostListEntry) =>
+  a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+
+/**
+ * The first `HOST_LIST_MAX_ENTRIES` entries named after `after`, from a stream in any order, keeping no more than that
+ * many (plus one, to know whether more follow).
+ */
+async function pageOf(
+  stream: AsyncIterable<HostListEntry>,
+  after: string | undefined,
+): Promise<{ page: ReadonlyArray<HostListEntry>; total: number; more: boolean }> {
+  const kept: HostListEntry[] = [];
+  let total = 0;
+  for await (const entry of stream) {
+    total++;
+    if (after !== undefined && entry.name <= after) continue;
+    if (kept.length > HOST_LIST_MAX_ENTRIES && byName(entry, kept.at(-1)!) >= 0) continue;
+    let low = 0;
+    let high = kept.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (byName(kept[middle]!, entry) < 0) low = middle + 1;
+      else high = middle;
+    }
+    kept.splice(low, 0, entry);
+    if (kept.length > HOST_LIST_MAX_ENTRIES + 1) kept.pop();
+  }
+  return {
+    page: kept.slice(0, HOST_LIST_MAX_ENTRIES),
+    total,
+    more: kept.length > HOST_LIST_MAX_ENTRIES,
+  };
+}
+
+/**
+ * Where a page cut from a longer file ends so that no UTF-8 character is split: before a lead byte whose character
+ * the cut leaves incomplete. Anything else (bytes that are not UTF-8 there) ends where it was cut.
+ */
+function utf8CutEnd(bytes: Uint8Array): number {
+  let lead = bytes.length - 1;
+  let continuation = 0;
+  while (lead >= 0 && continuation < 3 && (bytes[lead]! & 0xc0) === 0x80) {
+    lead--;
+    continuation++;
+  }
+  if (lead < 0) return bytes.length;
+  const first = bytes[lead]!;
+  const width =
+    first >= 0xf0 && first <= 0xf4
+      ? 4
+      : first >= 0xe0 && first < 0xf0
+        ? 3
+        : first >= 0xc2 && first < 0xe0
+          ? 2
+          : 1;
+  return width > 1 && bytes.length - lead < width ? lead : bytes.length;
+}
+
+const utf8Text = (bytes: Uint8Array): string | undefined => {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+};
 
 const kindOf = (entry: {
   isFile(): boolean;
@@ -460,9 +564,11 @@ export function makeNodeHostReadFs(
             await reader.close();
           }
         },
-        list: async () => {
-          const entries = await NodeFSP.readdir(proc, { withFileTypes: true });
-          return entries.map((entry) => ({ name: entry.name, kind: kindOf(entry) }));
+        // A folder stream through the handle's magic link: entries come a few at a time, never the whole folder.
+        list: async function* () {
+          for await (const entry of await NodeFSP.opendir(proc)) {
+            yield { name: entry.name, kind: kindOf(entry) };
+          }
         },
         close: () => file.close(),
       };
