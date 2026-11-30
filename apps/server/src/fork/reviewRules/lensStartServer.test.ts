@@ -8,10 +8,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import type { WaitRecord } from "@t3tools/contracts/waitFor";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
 import { ServerConfig } from "../../config.ts";
@@ -21,9 +24,14 @@ import * as ProcessRunner from "../../processRunner.ts";
 import * as ProjectEnrichmentService from "../../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import type { WaitMessage } from "../../waits/WaitService.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import { lensStartNamespace, type StartAnswer } from "./lensStartRun.ts";
-import { installLensStartServer, makeLensStartServer } from "./lensStartServer.ts";
+import {
+  installLensStartServer,
+  makeLensStartServer,
+  type LensStartRounds,
+} from "./lensStartServer.ts";
 
 const THREAD = ThreadId.make("thread-orchestrator");
 const CHILD_THREAD = "thread-lens-child";
@@ -61,6 +69,13 @@ const scene = (script: { current: Script }, shells: Map<string, unknown>) =>
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (threadId) => Effect.succeed((shells.get(threadId) ?? null) as never),
+      getShellSnapshot: () =>
+        Effect.succeed({
+          schemaVersion: 1,
+          snapshotSequence: 0,
+          threads: [...shells.values()],
+          archivedThreads: [],
+        } as never),
     }),
     Layer.mock(ProjectService.ProjectService)({
       getShell: () =>
@@ -76,11 +91,11 @@ const scene = (script: { current: Script }, shells: Map<string, unknown>) =>
     ServerConfig.layerTest(process.cwd(), { prefix: "lens-start-server-" }),
   );
 
-const make = (script: Script, shells = new Map<string, unknown>()) => {
+const make = (script: Script, shells = new Map<string, unknown>(), rounds?: LensStartRounds) => {
   const current = { current: script };
   return {
     current,
-    server: makeLensStartServer().pipe(Effect.provide(scene(current, shells))),
+    server: makeLensStartServer(rounds).pipe(Effect.provide(scene(current, shells))),
   };
 };
 
@@ -941,5 +956,201 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         assert.strictEqual(gh.posts.length, 1);
       }),
     );
+
+    describe("a lens report takes the round's next step (review rounds part 2)", () => {
+      const lensChild = {
+        requestId: "lens/owner/repo#7/aaaaaaa/code",
+        key: "code",
+        prs: [{ number: 7, head: HEAD }],
+        taskId: "task-1",
+        childThreadId: CHILD_THREAD,
+        parentThreadId: THREAD,
+        startedAt: "2026-11-22T11:59:30Z",
+      };
+      /** The round step's sends, and a signal once the first is made (the step runs after the report's answer). */
+      const roundsOf = Effect.gen(function* () {
+        const sent: Array<WaitMessage> = [];
+        const first = yield* Deferred.make<void>();
+        const rounds: LensStartRounds = {
+          deliver: (message) =>
+            Effect.sync(() => sent.push(message)).pipe(
+              Effect.andThen(Deferred.succeed(first, undefined)),
+              Effect.as({ type: "delivered" } as const),
+            ),
+        };
+        return { sent, first, rounds };
+      });
+      const report = (built: Effect.Success<ReturnType<typeof make>["server"]>, body: string) =>
+        built.report({
+          threadId: ThreadId.make(CHILD_THREAD),
+          projectId: PROJECT,
+          reviewer: "model-x",
+          pr: 7,
+          body,
+        });
+      /** A thread that links #7: a top-level one, or a sub-agent of `parent`. */
+      const linked = (id: string, parent: string | null = null) => ({
+        id,
+        lineage: {
+          parentThreadId: parent,
+          relationshipToParent: parent === null ? null : "subagent",
+          rootThreadId: parent ?? id,
+        },
+        pullRequests: [
+          {
+            host: "github.com",
+            repository: "owner/repo",
+            number: 7,
+            url: "https://github.com/owner/repo/pull/7",
+            source: "agent",
+          },
+        ],
+      });
+
+      it.effect(
+        "a clean head on green CI: the orchestrator is told to call lens_arm; nothing armed",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(HEAD);
+            gh.checkRuns.push({
+              id: 801,
+              name: "head_check",
+              status: "completed",
+              conclusion: "success",
+              app: { slug: "github-actions" },
+              check_suite: { id: 4 },
+              details_url: "https://github.com/owner/repo/actions/runs/4/job/801",
+            });
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, orchestrator(), rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(built, "state: fine\nblocker: none\nmajor: none");
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => [message.threadId, message.messageId]),
+              [[THREAD, `review-round-arm:7:${HEAD}:${THREAD}`]],
+            );
+            assert.include(sent[0]?.text, `Call lens_arm for #7 with head ${HEAD}`);
+            assert.deepStrictEqual(gh.merges, []);
+          }),
+      );
+
+      it.effect(
+        "a major on this head: the orchestrator's one linked child gets the fix message",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            // The orchestrator and its lens child link the pull request too: neither is the writer.
+            shells.set(THREAD, { ...linked(THREAD), ...(shells.get(THREAD) as object) });
+            shells.set(CHILD_THREAD, linked(CHILD_THREAD, THREAD));
+            shells.set("thread-writer", linked("thread-writer", THREAD));
+            // Threads the orchestrator did not start never count: the lens's own sub-agent, another top-level one.
+            shells.set("thread-lens-helper", linked("thread-lens-helper", CHILD_THREAD));
+            shells.set("thread-elsewhere", linked("thread-elsewhere"));
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              ["thread-writer"],
+            );
+            assert.include(sent[0]?.text, "the cache never expires");
+            assert.match(sent[0]?.messageId ?? "", /^review-round-fix:7:a{40}:thread-writer$/u);
+          }),
+      );
+
+      it.effect(
+        "only threads the orchestrator did not start link it: the orchestrator relays the fix",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            shells.set("thread-lens-helper", linked("thread-lens-helper", CHILD_THREAD));
+            shells.set("thread-elsewhere", linked("thread-elsewhere"));
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              [THREAD],
+            );
+            assert.include(sent[0]?.text, "no open thread you started links this pull request");
+          }),
+      );
+
+      it.effect("a send a restart left pending goes out on start, with no further report", () =>
+        Effect.gen(function* () {
+          const gh = github(HEAD);
+          const { sent, first, rounds } = yield* roundsOf;
+          const key = `review-round-arm:7:${HEAD}`;
+          const pending = {
+            key,
+            idKey: key,
+            projectId: PROJECT,
+            pr: 7,
+            head: HEAD,
+            reporter: CHILD_THREAD,
+            parent: THREAD,
+            role: "parent",
+            to: THREAD,
+            text: "Call lens_arm for #7",
+            fix: null,
+            state: "pending",
+          };
+          yield* Effect.gen(function* () {
+            const config = yield* ServerConfig;
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            yield* fs.makeDirectory(config.stateDir, { recursive: true });
+            yield* fs.writeFileString(
+              path.join(config.stateDir, "review-round-sends.json"),
+              JSON.stringify({ version: 1, sends: [pending] }),
+            );
+            yield* makeLensStartServer(rounds);
+            yield* Deferred.await(first);
+          }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
+          assert.deepStrictEqual(
+            sent.map((message) => [message.threadId, message.messageId]),
+            [[THREAD, `${key}:${THREAD}`]],
+          );
+          // The head was read first: a send for a head that moved would be dropped.
+          assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
+        }),
+      );
+
+      it.effect("a report no stored child made takes no step: nothing is read or sent", () =>
+        Effect.gen(function* () {
+          const gh = github(HEAD);
+          const { sent, rounds } = yield* roundsOf;
+          const built = yield* make(gh.script, orchestrator(), rounds).server;
+          yield* (yield* worldOf(built)).children.add(lensChild);
+          const answer = yield* built.report({
+            threadId: ThreadId.make("thread-someone-else"),
+            projectId: PROJECT,
+            reviewer: "model-x",
+            pr: 7,
+            body: "state: fine\nblocker: none\nmajor: none",
+          });
+          assert.strictEqual(answer.type, "refused");
+          yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+          assert.deepStrictEqual(sent, []);
+          assert.isFalse(gh.asked.some((args) => args[1]?.includes("/check-runs?")));
+        }),
+      );
+    });
   });
 });
