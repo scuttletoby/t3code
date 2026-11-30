@@ -208,10 +208,10 @@ minutes, also read only; `false` turns it off.
 A pull request is judged by main's list, so a change that adds a line to an upstream file and its
 seam entry together is refused. It takes two pull requests, each green:
 
-1. **Announce** (list only, reviewed like any gate change: the `gate` rule of
-   [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json) lists `.github/fork-seams.json`,
-   so a change to the list needs the merge-path and state lenses, and the code lens too when it
-   also changes a file that no `gate` path matches): add the lines under `announced` in the
+1. **Announce** (list only, reviewed by the code lens: `.github/fork-seams.json` falls to the
+   `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
+   policy has it for a list-only change; a change that also touches a `gate` path needs the
+   merge-path and state lenses too): add the lines under `announced` in the
    file's entry, with the day: `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day
    this pull request merges (refresh it if the reviews took days): its run warns when the
    announcement it adds would be refused within 3 days. A file with no entry yet gets one with

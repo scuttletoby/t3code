@@ -2955,9 +2955,9 @@
         "over_cap": false,
         "findings": [["code", "major", "major: two writers race"]],
         "problems": [
-          "lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3038,9 +3038,9 @@
         "over_cap": false,
         "findings": [["code", "major", "finding: major src/a.py:3 loses data"]],
         "problems": [
-          "lens code reported a major that no later round cleared (issue #99): 'finding: major src/a.py:3 loses data'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens code reported a major that no later round cleared (issue #99): 'finding: major src/a.py:3 loses data'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'finding: major src/a.py:3 loses data'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'finding: major src/a.py:3 loses data'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3255,9 +3255,9 @@
         "over_cap": false,
         "findings": [],
         "problems": [
-          "lens code: its newest report reads nothing and only an override that is no person's covers it, so its findings cannot be read (issue #99): that lens posts a new report, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens code: its newest report reads nothing and only an override that is no person's covers it, so its findings cannot be read (issue #99): that lens posts a new report, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 1 of 4; lens code: its newest report reads nothing and only an override that is no person's covers it, so its findings cannot be read (issue #99): that lens posts a new report, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 1 of 4; lens code: its newest report reads nothing and only an override that is no person's covers it, so its findings cannot be read (issue #99): that lens posts a new report, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3273,9 +3273,9 @@
         "over_cap": false,
         "findings": [["x", "major", "major: still racy"]],
         "problems": [
-          "lens x reported a major that no later round cleared (issue #99): 'major: still racy'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens x reported a major that no later round cleared (issue #99): 'major: still racy'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 0 of 4; lens x reported a major that no later round cleared (issue #99): 'major: still racy'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 0 of 4; lens x reported a major that no later round cleared (issue #99): 'major: still racy'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3417,9 +3417,9 @@
         "over_cap": false,
         "findings": [["code", "major", "major: still racy"]],
         "problems": [
-          "lens code reported a major that no later round cleared (issue #99): 'major: still racy'; this is round 4 of 4: no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens code reported a major that no later round cleared (issue #99): 'major: still racy'; this is round 4 of 4: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 4 of 4, approach lens approach required from round 3; lens code reported a major that no later round cleared (issue #99): 'major: still racy'; this is round 4 of 4: no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 4 of 4, approach lens approach required from round 3; lens code reported a major that no later round cleared (issue #99): 'major: still racy'; this is round 4 of 4: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3444,9 +3444,9 @@
         "over_cap": true,
         "findings": [],
         "problems": [
-          "review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+          "review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 5 of 4, approach lens approach required from round 3; review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+        "text": "round 5 of 4, approach lens approach required from round 3; review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3527,10 +3527,10 @@
           ["data-1", "major", "major: rows lost"]
         ],
         "problems": [
-          "lens code reported a blocker that no later round cleared (issue #99): \"blocker: it's gone\"; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)",
-          "lens data-1 reported a major that no later round cleared (issue #99): 'major: rows lost'; fix it, and lens data-1 posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens code reported a blocker that no later round cleared (issue #99): \"blocker: it's gone\"; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)",
+          "lens data-1 reported a major that no later round cleared (issue #99): 'major: rows lost'; fix it, and lens data-1 posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 1 of 4; lens code reported a blocker that no later round cleared (issue #99): \"blocker: it's gone\"; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person); lens data-1 reported a major that no later round cleared (issue #99): 'major: rows lost'; fix it, and lens data-1 posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 1 of 4; lens code reported a blocker that no later round cleared (issue #99): \"blocker: it's gone\"; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916); lens data-1 reported a major that no later round cleared (issue #99): 'major: rows lost'; fix it, and lens data-1 posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3581,9 +3581,9 @@
         "over_cap": true,
         "findings": [],
         "problems": [
-          "review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+          "review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 12 of 4, approach lens approach required from round 3; review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+        "text": "round 12 of 4, approach lens approach required from round 3; review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3600,9 +3600,9 @@
         "over_cap": true,
         "findings": [],
         "problems": [
-          "review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+          "review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 12 of 4, approach lens approach required from round 3; review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough, also for a required approach lens that never posted"
+        "text": "round 12 of 4, approach lens approach required from round 3; review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3622,10 +3622,10 @@
           ["😀", "major", "major: x"]
         ],
         "problems": [
-          "lens ｂ reported a major that no later round cleared (issue #99): 'major: y'; fix it, and lens ｂ posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)",
-          "lens 😀 reported a major that no later round cleared (issue #99): 'major: x'; fix it, and lens 😀 posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens ｂ reported a major that no later round cleared (issue #99): 'major: y'; fix it, and lens ｂ posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)",
+          "lens 😀 reported a major that no later round cleared (issue #99): 'major: x'; fix it, and lens 😀 posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 0 of 4; lens ｂ reported a major that no later round cleared (issue #99): 'major: y'; fix it, and lens ｂ posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person); lens 😀 reported a major that no later round cleared (issue #99): 'major: x'; fix it, and lens 😀 posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 0 of 4; lens ｂ reported a major that no later round cleared (issue #99): 'major: y'; fix it, and lens ｂ posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916); lens 😀 reported a major that no later round cleared (issue #99): 'major: x'; fix it, and lens 😀 posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3644,9 +3644,9 @@
         "over_cap": false,
         "findings": [["code", "major", "major: the 🫩 race"]],
         "problems": [
-          "lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 1 of 4; lens code reported a major that no later round cleared (issue #99): 'major: the \\U0001fae9 race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -3691,9 +3691,9 @@
         "over_cap": true,
         "findings": [],
         "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough"
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person). A person's override alone is enough"
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     }
   ],
