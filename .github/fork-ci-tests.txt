@@ -183,7 +183,7 @@ fork-kit/golive/tests/gap.test.py ~84s unittest
 fork-kit/golive/tests/install.test.py ~50s unittest
 fork-kit/golive/tests/journal.test.py unittest
 fork-kit/golive/tests/rehearse.test.py ~56s unittest
-fork-kit/golive/tests/switch.test.py ~109s unittest
+fork-kit/golive/tests/switch.test.py ~105s unittest
 fork-kit/gh-apps/tests/install.test.py unittest
 fork-kit/gh-apps/tests/mint.test.py unittest
 fork-kit/gh-apps/tests/parity.test.py unittest
