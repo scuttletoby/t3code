@@ -417,7 +417,15 @@ checks its runner as any lens's. T3 requires it where the gate does not: while a
 names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
 head with no blocker and no major, so a second reviewer still running, crashed or refused (no
 runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
-of the head newer than its newest comment decides without it. A weight without an entry starts no
+of the head newer than its newest comment decides without it. When its provider cannot run it
+(`delegate_task` refuses it as `provider_unavailable`, for example signed out, or as
+`usage_pacing_hold`, out of usage), the second reviewer waits: `lens_start` starts the other lenses,
+lists it under `waiting` (with why), never starts it on another model or runner, and gives the line
+to tell the owner (`owner`). The line is in every answer with a wait, as an answer can be lost; a
+repeat for the same pull request head, runner and reason asks the caller not to tell the owner
+twice (held in memory, newest 500, so a wait counts as new again after a restart). The after-CI
+wake always carries the line, as only its delivered run reaches the thread. The head stays held; call `lens_start` again once that provider is signed in
+or has usage. An after-CI start says the same in its wake. A weight without an entry starts no
 second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
 never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
 kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
