@@ -1038,7 +1038,12 @@ class Heal(Base):
             with self.subTest(name=name):
                 repo = self.fresh()
                 hooks = os.path.join(repo, '.git', 'hooks')
-                self.assertTrue(any(n.endswith('.sample') for n in os.listdir(hooks)))   # git init's own: kept
+                # git's default template writes *.sample files; fork CI's (GIT_TEMPLATE_DIR) writes none, so add one.
+                with open(os.path.join(hooks, 'pre-commit.sample'), 'w') as f:
+                    f.write('#!/bin/sh\n')
+                code, out = self.heal()
+                self.assertEqual(code, 0, out)
+                self.assert_kept(out, repo)   # a sample alone: kept
                 make(os.path.join(hooks, name))
                 self.assert_wiped(*self.heal(), f'holds {name}')
 
