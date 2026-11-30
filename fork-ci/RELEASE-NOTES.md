@@ -13,16 +13,18 @@ nothing.
 
 ## After ci/v14
 
-### git-clean: `heal`, a job-started hook mode that keeps a clean reused checkout (#1460)
+### git-clean: `heal`, a job-started hook mode that keeps a checkout only after a trusted job (#1460)
 
 `git_clean.py heal` is for a long-lived runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`). It checks the
-workspace as the action does, then empties it only when the reused checkout holds what the next `actions/checkout`
-would not reset: a key `check` refuses, sparse or partial-clone state, a file in `.git/hooks` other than git's
-`*.sample` files, `.git/modules`, files off the checkout paths, or a wipe that stopped half-way. A clean `.git` stays,
-so jobs do not fetch everything again. The action (`prepare`) is unchanged, except that a wipe now keeps a
-`.git-clean-wiping` file in the workspace until everything else is removed (gone when it succeeds).
+workspace as the action does. It keeps the reused checkout only when the host's record says the job that last ran on
+the runner was a `push`, `schedule` or `workflow_dispatch` run of a trusted ref of the same repository, which used this
+workspace and finished. `git_clean.py record`, run by the hooks as a separate user, writes that record and asks the
+GitHub API for those facts. Any other job, no record, or dirt (sparse or partial-clone state, a hook, `.git/modules`, a
+wipe that stopped half-way) empties the workspace. So jobs after trusted runs do not fetch everything again. The
+action (`prepare`) is unchanged, except that a wipe now writes `.<workspace>.git-clean-wiping` next to the workspace
+until everything else is removed (where that folder cannot be written, the action goes on without it).
 
-**Upgrade:** nothing for the action. To use the hook, install a pinned copy as
+**Upgrade:** nothing for the action. To use the hook, set it up as
 [git-clean's README](actions/git-clean/README.md#as-a-job-started-hook-heal) says, and drop the `git-clean` step from
 the jobs of those runners.
 

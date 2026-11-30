@@ -53,7 +53,7 @@ checked.
 **Cost:** the reused `.git` is gone, so every self-hosted job fetches its checkout again from nothing (with
 `fetch-depth: 0`, the whole history), as a GitHub-hosted job does.
 
-Long-lived runners can keep a clean `.git` instead: see [As a job-started hook](#as-a-job-started-hook-heal).
+Long-lived runners can keep the `.git` a trusted job left instead: see [As a job-started hook](#as-a-job-started-hook-heal).
 
 **Where it is not needed:** a runner whose disk does not outlive the job. In this fork that is every GitHub-hosted
 job and the fleet runners `fork-tests.yml` routes jobs to: one-job (JIT) runners of trusted runs, each started from a
@@ -68,32 +68,49 @@ No outputs. A refusal fails the step, so the checkout and every later step do no
 
 ## As a job-started hook (`heal`)
 
-A long-lived runner can run `git_clean.py heal` as its job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`) instead of
-the action step. It checks the workspace exactly as the action does (the same refusals, below), then reads the reused
-checkout and empties the workspace (as the action does) **only** when it holds something the job's `actions/checkout`
-would not reset:
+A long-lived runner can run `git_clean.py heal` from its job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`) in place
+of the action step. A `.git` a job has used cannot be shown to be clean: a job can leave replace refs, skip-worktree
+flags in the index or a rewritten object, and the next checkout honours each of them. So heal does not try. It keeps
+the reused checkout only when the **host's record** says that the job that last ran on this runner:
+
+- ran trusted code: GitHub says its run is a `push`, `schedule` or `workflow_dispatch` run of a trusted ref (the
+  default branch) of the same repository;
+- used this workspace and finished (its job-completed hook ran).
+
+Anything else empties the workspace as the action does. That includes a `pull_request` job, no record, a record that
+cannot be read or has another format, one of another repository or workspace, one of a job that did not finish, and a
+record a job could write. So a job after a pull request job fetches from nothing, and a job after a trusted run
+fetches only what is new.
+
+Even after a trusted job, these empty it too, because they break the next checkout or a wipe stopped half-way:
 
 - anything `check` refuses (a key, a `.git` that is not a folder, `commondir`, grafts, alternates, a deeper `shallow`);
-- sparse or partial-clone state, which `check` allows because checkout writes it, but which the next checkout does not
-  undo: `core.sparseCheckout` true (a non-cone one outlives the next `git sparse-checkout disable`),
-  `extensions.partialClone`, `remote.*.promisor` true, `remote.*.partialCloneFilter`;
-- any entry of `.git/hooks` other than git's own `*.sample` files (a hook there runs during the checkout's own git
-  calls), or a `.git/hooks` that is not a folder;
-- `.git/modules` (a submodule's own repository, which nothing checks): a job with `submodules:` fetches again;
-- a checkout path that holds files but no `.git`, or an entry of the workspace on none of the `--path`s;
-- `.git-clean-wiping`, the file a wipe keeps until everything else is gone: a wipe that stopped half-way is finished.
+- sparse or partial-clone state: `core.sparseCheckout` true, `extensions.partialClone`, `remote.*.promisor` true,
+  `remote.*.partialCloneFilter`;
+- any entry of `.git/hooks` other than git's own `*.sample` files, or a `.git/hooks` that is not a folder;
+- `.git/modules` (a job with `submodules:` fetches again);
+- a checkout path that is a symlink or holds files but no `.git`, or an entry of the workspace on none of the
+  `--path`s (default `.`: every checkout path the runner's jobs use);
+- `.<workspace>.git-clean-wiping` next to the workspace (in `RUNNER_WORKSPACE`, where no checkout writes): every wipe
+  writes it first and removes it last.
 
-A clean `.git` stays, so the checkout (with `fetch-depth: 0` too) fetches only the commits that are new. The job then
-needs no `git-clean` step (that one always empties the workspace); the fork-ci actions that read a checkout still run
-`check` themselves. A refusal or a failed delete exits 2, which fails the job before its checkout.
+**Accepted risk:** a trusted run's job is trusted to run only its ref's code. The `.git` it leaves is kept without
+any check beyond the list above. A process of an earlier job that outlived it (the runner's orphan cleanup missed it)
+can still write to the workspace after heal and before the checkout. That is also true of the action. A job with
+`clean: false` on its checkout keeps the untracked files the trusted job left.
 
-`--path` lists every checkout path the runner's jobs use (default `.`), relative to the workspace. With `.`, the whole
-workspace is the checkout (checkout's `git clean -ffdx` removes what is not tracked); with other paths, anything
-outside them is wiped.
+**The record.** `git_clean.py record started` (in the job-started hook, after heal) and `record completed` (in the
+job-completed hook) write it. They run as the same user as the job's steps, so a step could run `record` too, with any
+values. `record started` therefore takes nothing from its caller. It asks the GitHub API whether that run is a trusted
+event of a trusted ref of the repository with a job in progress **on this runner**. While another job holds the
+runner, no trusted job is in progress there, so no step can get a trusted record. heal reads the record only when no
+job can write it: an absolute path with no symlink, outside the work folder, a file of another user that the runner
+user cannot write, in folders that user cannot write (or sticky ones). So the host runs `record` as a separate user,
+which also holds the API token.
 
-**Install a pinned copy.** A hook is not pinned through `uses:`, so the host pins it: fetch `git_clean.py` from a
-release commit by its full SHA, check its hash, and install it where the runner user cannot write (a job runs as that
-user: a copy it can change is a copy pull request code can change):
+**Install a pinned copy.** A hook is not pinned through `uses:`, so the host pins it. Fetch `git_clean.py` from a
+release commit by its full SHA, check its hash, and install it where the runner user cannot write. A job runs as that
+user, so a copy it can change is a copy pull request code can change. In the example, `runner` is the runner user.
 
 ```sh
 sha=<release sha>   # a commit of ci/vN, as in Usage
@@ -102,13 +119,40 @@ curl -fsSL -o git_clean.py \
 test "$(git hash-object git_clean.py)" = "$(gh api -q .sha \
   "repos/scuttletoby/t3code/contents/fork-ci/actions/git-clean/git_clean.py?ref=$sha")"   # the blob of that commit
 sudo install -D -o root -g root -m 0644 git_clean.py /usr/local/lib/fork-ci/git_clean.py
-printf '#!/bin/sh\nexec python3 -I /usr/local/lib/fork-ci/git_clean.py heal --path .\n' |
-  sudo install -D -o root -g root -m 0755 /dev/stdin /usr/local/lib/fork-ci/job-started.sh
-echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/fork-ci/job-started.sh' >> <runner folder>/.env   # then restart it
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin fork-ci-record
+sudo install -d -o fork-ci-record -g fork-ci-record -m 0755 /var/lib/fork-ci        # the record: readable, not writable
+sudo install -d -o fork-ci-record -g fork-ci-record -m 0700 /etc/fork-ci-record     # config and token: not readable
+# config.json: {"runner": "<this runner's name>", "token_file": "/etc/fork-ci-record/token",
+#               "repos": {"<owner>/<repo>": ["refs/heads/<default branch>"]}}  (and "api" on GitHub Enterprise)
+# token: a fine-grained token with Actions read on those repositories, owned by fork-ci-record, mode 0600
+sudo tee /usr/local/lib/fork-ci/record.sh >/dev/null <<'SH'
+#!/bin/sh
+exec /usr/bin/python3 -I /usr/local/lib/fork-ci/git_clean.py record "$1" --file /var/lib/fork-ci/last-job.json \
+  --config /etc/fork-ci-record/config.json
+SH
+sudo tee /usr/local/lib/fork-ci/job-started.sh >/dev/null <<'SH'
+#!/bin/sh
+python3 -I /usr/local/lib/fork-ci/git_clean.py heal --record /var/lib/fork-ci/last-job.json --path .; rc=$?
+sudo -n -u fork-ci-record /usr/local/lib/fork-ci/record.sh started || exit 1
+exit $rc
+SH
+sudo tee /usr/local/lib/fork-ci/job-completed.sh >/dev/null <<'SH'
+#!/bin/sh
+exec sudo -n -u fork-ci-record /usr/local/lib/fork-ci/record.sh completed
+SH
+sudo chmod 0755 /usr/local/lib/fork-ci/*.sh
+# sudo keeps only these variables (record checks their values with GitHub, see above)
+echo 'Defaults!/usr/local/lib/fork-ci/record.sh env_keep += "GITHUB_REPOSITORY GITHUB_WORKSPACE GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB"
+runner ALL=(fork-ci-record) NOPASSWD: /usr/local/lib/fork-ci/record.sh started, /usr/local/lib/fork-ci/record.sh completed' |
+  sudo tee /etc/sudoers.d/fork-ci-record && sudo chmod 0440 /etc/sudoers.d/fork-ci-record
+printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/fork-ci/job-started.sh\nACTIONS_RUNNER_HOOK_JOB_COMPLETED=%s\n' \
+  /usr/local/lib/fork-ci/job-completed.sh >> <runner folder>/.env   # then restart the runner
 ```
 
-The runner gives the hook the job's `GITHUB_WORKSPACE`, `RUNNER_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_ENVIRONMENT`.
-Move the pin the way you move a `uses:` pin (read [RELEASE-NOTES.md](../../RELEASE-NOTES.md) first).
+The runner gives both hooks the job's `GITHUB_*` and `RUNNER_*` variables. Jobs of these runners then need no
+`git-clean` step (that one always empties the workspace). The fork-ci actions that read a checkout still run `check`
+themselves. A refusal or a failed delete exits 2, which fails the job before its checkout. Move the pin the way you
+move a `uses:` pin (read [RELEASE-NOTES.md](../../RELEASE-NOTES.md) first).
 
 ## What is refused
 
@@ -154,12 +198,14 @@ The refusal says what to do either way: a key an earlier job left needs git-clea
   a checkout.
 - **Empty workspace:** passes; the actions' own check (`--require`) then refuses a missing `.git`.
 - **GitHub-hosted runner:** nothing is removed; the check still runs.
-- **heal, runs again:** a clean checkout is kept job after job (the same `.git`); a dirty one is emptied once, and the
-  next job checks out from nothing. **Stops half-way:** the failed delete fails the job before its checkout, and
-  `.git-clean-wiping` is left in the workspace, so the next job's hook finishes the wipe even where what is left looks
-  like a clean `.git`. **Old state:** a workspace from before heal (or from the action) is read like any other.
-  **Empty or new:** an empty workspace passes as it is; one the runner has not made yet passes when no symlink leads
-  to where it will be (refused otherwise).
+- **heal, runs again:** after a trusted job the checkout is kept job after job (the same `.git`). After any other
+  job the workspace is emptied, and the job after it is judged by its own record. **Stops half-way:** a failed delete
+  fails the job before its checkout and leaves `.<workspace>.git-clean-wiping` next to the workspace, so the next
+  job's hook finishes the wipe, even after a trusted job and even where what is left looks like a clean `.git`. A
+  record left at `started` (the runner stopped during the job) empties it too. **Old state:** a workspace from before
+  heal, from the action, or from a runner without the record has no trusted record and is emptied once. A record of
+  another format (an older git-clean) counts as none. **Empty or new:** an empty workspace passes as it is. One the
+  runner has not made yet passes when no symlink leads to where it will be, and is refused otherwise.
 
 ## Not covered
 
