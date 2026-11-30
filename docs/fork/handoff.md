@@ -62,7 +62,10 @@ default), a handoff runs as before.
 - When the thread's own account is at its limit and the new session would start on another one
   with room, the end of a turn hands off now, below the size backstop too (the reason `account`).
   The old session writes its handoff on its own account first, as for every handoff; that write
-  turn is short.
+  turn is short. The send reads the order again: when no account in it has room by then (its
+  usage went stale or spent during the write turn), or the thread's own account has room again,
+  nothing is sent unless the thread reached the size backstop meanwhile. The old session carries
+  on and a later turn end decides again; a fresh session on the spent account is not started.
 - An account whose usage is not current (stale, its reset passed, never read) is never moved to,
   and a thread whose own usage is not current is not handed off for its account.
 - With no account in the order able to take it, a size or idle handoff starts where it would have,
@@ -73,9 +76,20 @@ default), a handoff runs as before.
   for a person or a later part of
   [#877](https://github.com/scuttletoby/t3code/issues/877).
 
-Nothing is stored for it: each read of the thread (the turn end, the settle, the send) reads the
-paces again, so a restart or a second trigger decides from the usage of its own moment, and the
-handoff's per-run ids still send it at most once.
+- A thread moves off an account once per reset window. When a sent handoff moved the new session
+  off a spent account, T3 keeps that move (from, to, when, and when the spent account's full
+  windows reset) in `handoff-account-moves.json` in the server's state folder. Until that reset
+  (with no reset time: until the account it left has room again; never more than a week), the
+  order moves the thread nowhere else: a spent account hands off nothing for it, and a size, idle
+  or pressed handoff starts on the thread's own account. The message's `Account order:` line says
+  so and when it may move again. A move by the model setting alone (no spent account) is not kept.
+- The move is kept after the send. A file that cannot be read counts as no move, and one that
+  cannot be written is logged: at worst the thread moves once more, never stays held on a spent
+  account. A kept move older than a week is dropped at the next write.
+
+Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the
+settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of
+its own moment, and the handoff's per-run ids still send it at most once.
 
 ## Hand off now
 
@@ -300,10 +314,11 @@ The new session's first message has these parts:
        with T3's own reason, which tells it from a person's Stop) and waits up to a minute more
        for it to end; or its reply has no marker on the first line, is over 32 KB in UTF-8, is
        empty, or is only the marker.
-     - **Bounded.** At the size backstop, when the last write turn or handoff of the thread is a
-       write turn T3 had to stop, the next handoff skips the write turn and sends parts 1, 3 and
-       4 at once, so a slow provider cannot keep a thread growing behind write turn after write
-       turn. At the idle trigger a write turn runs again.
+     - **Bounded.** At the size backstop and for the account (the reason `account`), when the
+       last write turn or handoff of the thread is a write turn T3 had to stop, the next handoff
+       skips the write turn and sends parts 1, 3 and 4 at once, so a slow provider cannot keep a
+       thread growing behind write turn after write turn, nor spend more of a spent account. At
+       the idle trigger and at a person's press a write turn runs again.
      - **Not lost.** The write turn's handoff is sent by whichever loop finds it as the thread's
        latest run: a late update of the source run (a child settling, say), or a restart while
        it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the

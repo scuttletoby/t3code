@@ -708,6 +708,7 @@ describe("__fork-report on old, newer and empty state", () => {
       modelPolicy: "off",
       activityProbe: "off",
       stopFinishedChildren: "off",
+      childPullRequestWatch: "off",
     });
     expect(report.ok).toBe(true);
   });
@@ -1175,6 +1176,7 @@ describe("__fork-report settings", () => {
       "pointers only: the calm sidebar shows them, and the assistant pointer only narrows (that thread gets at most the profile assistant)",
     assistant: "only offers Make assistant; the assistant is the threadRoles.assistant thread",
     lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
+    hostTools: "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {
@@ -1523,6 +1525,7 @@ describe("__fork-report contract", () => {
       "activityProbe",
       "agentSlots",
       "automaticUpdates",
+      "childPullRequestWatch",
       "handoff",
       "modelPolicy",
       "playtest",
