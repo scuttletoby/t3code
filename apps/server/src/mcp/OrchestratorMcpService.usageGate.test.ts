@@ -201,6 +201,8 @@ const delegate = (input: {
   readonly pacer?: "real" | "untouched" | "absent" | "failing";
   readonly target?: OrchestratorMcpTarget;
   readonly disabledForProject?: ReadonlyArray<ProviderInstanceId>;
+  /** Instances whose project check dies, as the service does when its settings read fails. */
+  readonly projectCheckDies?: ReadonlyArray<ProviderInstanceId>;
   readonly retryOfAccepted?: boolean;
   /** The options the parent thread runs with (none by default). */
   readonly parentOptions?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
@@ -299,7 +301,9 @@ const delegate = (input: {
               : childProjection,
           ),
         isProviderInstanceEnabledForProject: ({ instanceId }) =>
-          Effect.succeed(enabled(instanceId)),
+          input.projectCheckDies?.includes(instanceId) === true
+            ? Effect.die(new Error("settings unreadable"))
+            : Effect.succeed(enabled(instanceId)),
         assertProviderInstanceEnabled: ({ projectId, instanceId }) =>
           enabled(instanceId)
             ? Effect.void
@@ -617,6 +621,19 @@ describe("OrchestratorMcpService usage pacing gate", () => {
         "No other account of this provider can run it (codex-second has room, but this project turned it off).",
       );
       assert.deepStrictEqual(dispatched, []);
+    }),
+  );
+
+  it.effect("enforce, ahead: a project check that cannot read the settings runs as asked", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: enforce,
+        providers: [main(60), second(10)],
+        projectCheckDies: [SECOND],
+      });
+      assert.isTrue(result._tag === "Success");
+      assert.strictEqual(textOf(result), "");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
     }),
   );
 
@@ -1585,6 +1602,19 @@ describe("OrchestratorMcpService account order", () => {
       assert.include(textOf(result), "runs on codex-third");
       assert.include(textOf(result), "codex-second has room, but this project turned it off");
       assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("a project check that cannot read the settings moves nothing", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: order(SECOND, THIRD),
+        providers: [main(100), second(10), third(10)],
+        projectCheckDies: [SECOND],
+      });
+      assert.isTrue(result._tag === "Success");
+      assert.strictEqual(textOf(result), "");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
     }),
   );
 
