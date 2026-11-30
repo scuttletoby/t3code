@@ -108,6 +108,8 @@ export interface ForkReport {
       readonly activityProbe: "on" | "off";
       /** Stopping a finished delegated child's idle provider process. */
       readonly stopFinishedChildren: "on" | "off";
+      /** Watching a pull request a delegated child links, for its parent. */
+      readonly childPullRequestWatch: "on" | "off";
       /** The armed pull request sweep's mode: `dry` lists and logs, `on` also wakes. */
       readonly armedSweep: "off" | "dry" | "on";
     };
@@ -551,6 +553,7 @@ function readSettings(
     modelPolicy: settings.modelPolicy.mode,
     activityProbe: onOff("activityProbe"),
     stopFinishedChildren: onOff("stopFinishedChildren"),
+    childPullRequestWatch: onOff("childPullRequestWatch"),
     armedSweep: settings.armedSweep.mode,
   } as const;
   return {

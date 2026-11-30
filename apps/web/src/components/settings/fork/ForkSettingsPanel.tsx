@@ -13,6 +13,7 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings
 import { useSearchableSetting } from "../settingsSearch";
 import { AgentSlotsSettings, WaitsSettings } from "../WaitsAndSlotsSettings";
 import { ArmedSweepSettings } from "./ArmedSweepSettings";
+import { AssistantLookSettings } from "./AssistantLookSettings";
 import { AssistantSettings } from "./AssistantSettings";
 import { CalmSidebarSettings } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
@@ -71,6 +72,7 @@ export function ForkSettingsPanel() {
       <HandoffSettings isProjectScope={isProjectScope} />
       <ReviewRulesSettings isProjectScope={isProjectScope} />
       {server(<AssistantSettings />)}
+      {server(<AssistantLookSettings />)}
       {server(<WorkPanelSettings />)}
       {server(<CalmSidebarSettings />)}
       <PlaytestSettings isProjectScope={isProjectScope} />

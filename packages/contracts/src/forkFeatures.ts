@@ -23,6 +23,7 @@ export const FORK_FEATURES = [
   "modelPolicy",
   "activityProbe",
   "stopFinishedChildren",
+  "childPullRequestWatch",
   "armedSweep",
 ] as const;
 export type ForkFeature = (typeof FORK_FEATURES)[number];
@@ -74,6 +75,7 @@ export function forkFeaturesWhere(
     modelPolicy: server(settings.modelPolicy.mode !== "off"),
     activityProbe: server(settings.activityProbe),
     stopFinishedChildren: server(settings.stopFinishedChildren.enabled),
+    childPullRequestWatch: server(settings.childPullRequestWatch),
     armedSweep: server(settings.armedSweep.mode !== "off"),
   };
 }

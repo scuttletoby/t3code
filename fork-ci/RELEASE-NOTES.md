@@ -21,6 +21,24 @@ succeed leaves the numbers as the notice the one automatic re-run reads. It neve
 warning that starts `fork-ci-pressure:`, so the re-run then reads no note of that job. `time-limit` (default 40) must
 be the re-run config's `probe_limit_seconds`. Nothing changes for a project that does not use it.
 
+### owner-questions: the owner-question template check (#868)
+
+Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
+job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
+parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+
+**Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
+summary.
+
+### frame-time: a p99 frame-time gate per scene (#863)
+
+New action: [`frame-time`](actions/frame-time/README.md). It reads a benchmark step's frame times (one JSON file per
+run, pooled per scene) for the base build and the change, measured on the same machine, and fails when a scene's p99
+frame time is more than `max_slower_pct` percent and more than `min_slower_ms` slower than the base, is over its
+`budget_ms`, or was not measured (missing, or fewer than `min_samples` frames). Files from two machines, in a bad
+format or given twice, and a scene the baseline has no usable frames of (unless the config marks it `budget_only`),
+judge nothing (exit 2).
+
 ### deploy: the general deploy flow, project adapters (#856)
 
 New action: [`deploy`](actions/deploy/README.md). It runs build, migrate, install, smoke test and tag for one version
