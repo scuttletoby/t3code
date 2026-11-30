@@ -58,7 +58,7 @@ class FakeApi:
         self.others = {}        # another parent's children (an old parent after a handover)
         self.own = {}           # parent -> its children: a live parent other than the config's (its starts go here)
         self.settled_ids = set()   # parents settled by hand (one of own, or the config's)
-        self.gone = set()       # parents that are gone or archived (404 parent_missing)
+        self.gone = set()       # parents that are gone or archived (404 parent_missing, with own's children)
         self.link_status = {}   # environmentId -> 'unreachable' | 'expired' (others: reachable); None: no route
         self.links_asked = 0
         self.mem = None         # environmentId -> its memory answer; None: this T3 has no memory route
@@ -67,8 +67,10 @@ class FakeApi:
     def children(self, parent):
         if self.down:
             raise sf.ApiError('GET /api/fork/delegate: connection refused')
+        if not parent or parent != parent.strip():
+            raise sf.ApiError('GET /api/fork/delegate: HTTP 400')       # T3 decodes the id first
         if parent in self.gone:
-            raise sf.ApiError(f'parent thread {parent}: parent_missing', 'parent_missing')
+            raise sf.ApiError(f'parent thread {parent}: parent_missing', 'parent_missing', list(self.own.get(parent, [])))
         if parent in self.others:
             return {'children': list(self.others[parent]), 'parentSettled': True}
         if parent in self.own:
@@ -481,6 +483,7 @@ class Caps(Base):
             'lost': ({'parentThreadId': 'thread-old'}, None, 'waiting lost: its parent thread thread-old is gone'),
             'far': ({'parentThreadId': 'thread-reviews', 'parentEnvironmentId': 'env-north'}, None,
                     'refused far.json: its parent thread lives on environment env-north'),
+            'blank': ({'parentThreadId': ' '}, None, 'refused blank.json: "parentThreadId" must be a thread id'),
         }
         self.cfg['parents'] = [{'id': t, 'name': t[7:]} for t in ('thread-reviews', 'thread-ops', 'thread-old')]
         self.w.api.own = {'thread-reviews': [], 'thread-ops': []}
@@ -506,6 +509,20 @@ class Caps(Base):
         self.assertNotIn('plain2', self.started_ids())
         self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled by hand' in l
                             for l in self.log_lines()))
+        # thread-reviews archived and off the list: known only from started/, its two live writers still hold the
+        # writer slots (with plain's, all three) until T3 shows them ended.
+        self.w.api.settled_ids.discard('thread-orch')
+        self.w.api.gone.add('thread-reviews')
+        self.cfg['parents'] = [p for p in self.cfg['parents'] if p['id'] != 'thread-reviews']
+        for done in ('far', 'plain2'):
+            os.remove(os.path.join(self.q, done + '.json'))
+        self.item('late')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertNotIn('late', self.started_ids())
+        for c in self.w.api.own['thread-reviews']:
+            c.update(status='completed', live=False)
+        self.assertEqual(self.run_filler(), 0)
+        self.assertIn('late', self.started_ids())
 
     def test_the_token_file_must_be_private(self):
         path = self.write('token', 'secret-token-value\n')
@@ -1108,6 +1125,14 @@ class StopsHalfWay(Base):
         self.assertEqual(self.w.api.by_request, {})
         self.assertTrue(any('kept the intent for w1 on local: its parent thread thread-orch was settled' in l
                             for l in self.log_lines()))
+        # Archived next: nothing can start under it and the id has no task there, so the intent goes, the item waits.
+        self.w.api.gone = {'thread-orch'}
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertTrue(all(b.get('lookupOnly') for b in self.w.api.starts))
+        self.assertTrue(any('dropped the intent for w1 on local: its parent thread thread-orch is gone' in l
+                            for l in self.log_lines()))
 
     def test_a_left_over_start_of_an_old_parent_is_only_looked_up(self):
         # started under thread-orch, answer lost, then the config names a new orchestrator
@@ -1123,19 +1148,33 @@ class StopsHalfWay(Base):
         self.assertEqual(len(self.w.api.by_request), 1)
 
     def test_an_unstarted_start_of_an_old_parent_is_never_started(self):
-        self.item('w1')
-        real = self.w.api.start
-        self.w.api.start = lambda body: (_ for _ in ()).throw(Crash())
-        with self.assertRaises(Crash):
-            self.run_filler()
-        self.w.api.start = real
-        self.cfg['parentThreadId'] = 'thread-new'
-        self.run_filler()
-        self.run_filler()
-        self.assertTrue(all(b.get('lookupOnly') for b in self.w.api.starts))
-        self.assertEqual(self.w.api.by_request, {})
-        self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)
-        self.assertTrue(any('under the old parent thread-orch' in l for l in self.log_lines()))
+        # how its parent stopped being one that may start -> (the item's fields, the change, its log line)
+        rows = {
+            'handover': ({}, lambda: self.cfg.update(parentThreadId='thread-new'),
+                         'under the old parent thread-orch'),
+            'off the list': ({'parentThreadId': 'thread-reviews'},
+                             lambda: self.cfg.update(parents=[{'id': 'thread-ops'}]),
+                             'kept the intent for w1 on local: its parent thread thread-reviews is not in the '
+                             'config\'s "parents" list'),
+        }
+        for case, (fields, change, line) in rows.items():
+            with self.subTest(case):
+                self.setUp()
+                self.cfg['parents'] = [{'id': 'thread-reviews'}]
+                self.w.api.own = {'thread-reviews': []}
+                self.item('w1', **fields)
+                real = self.w.api.start
+                self.w.api.start = lambda body: (_ for _ in ()).throw(Crash())
+                with self.assertRaises(Crash):
+                    self.run_filler()
+                self.w.api.start = real
+                change()
+                self.run_filler()
+                self.run_filler()
+                self.assertTrue(self.w.api.starts and all(b.get('lookupOnly') for b in self.w.api.starts))
+                self.assertEqual(self.w.api.by_request, {})
+                self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)
+                self.assertTrue(any(line in l for l in self.log_lines()), self.log_lines())
 
     def test_a_crash_before_the_start_starts_it_once_later(self):
         self.item('w1')
@@ -3710,7 +3749,8 @@ MUTATIONS = {
         "        look_only = parent != current or bool(hold)\n", "        look_only = bool(hold)\n",
         'StopsHalfWay.test_an_unstarted_start_of_an_old_parent_is_never_started'),
     'settled before recovery': (
-        "                hold = self.parent_hold(parent)\n", "                hold = None\n",
+        "                hold = self.parent_problem(intent['item']) or self.parent_hold(parent)\n",
+        "                hold = self.parent_problem(intent['item'])\n",
         'StopsHalfWay.test_a_settled_parent_keeps_its_left_over_start_unasked'),
     'a far wait is capped': (
         "        if nxt - now > BACKOFF_MAX_S:\n", "        if False:\n",
@@ -3757,6 +3797,9 @@ MUTATIONS = {
     'a one-off backlog item moves to started': (
         "                run, keep = dict(it, backlog=bid), False\n", "                run, keep = dict(it, backlog=bid), True\n",
         'Backlog.test_a_backlog_item_killed_half_way_is_never_started_twice'),
+    'known_parents reads started/ and the markers': (
+        "        for d in (self.q, self.backlog_dir, self.started_dir):\n", "        for d in (self.q, self.backlog_dir):\n",
+        'Caps.test_each_item_starts_under_its_own_parent_and_a_settled_or_gone_one_stops_only_its_items'),
     'a gone old parent shows no live runs': (
         "                if e.code != 'parent_missing':\n", "                if True:\n",
         'Backlog.test_a_repeat_whose_old_parent_is_gone_runs_again'),
