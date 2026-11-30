@@ -157,6 +157,11 @@ its scope as a job).
   last sample, not at the moment it was killed. That is why a kind's reservation keeps a margin and never drops
   under the start value: set the start value from a real peak, not a typical run. A step may drop under it because
   it learns from the kernel's `memory.peak`, which keeps those spikes, and only from a run that has that figure.
+  Two cases still come out a little low for a step (see "What the need can miss"): a spike shorter than a second
+  right after which file cache grows by about as much (the cache hides the drop from the spike), and growth in the
+  last second before the scope ends (its `memory.peak` is gone by heavy's last look). Both are rare and small, the
+  highest of the last 20 runs covers them once one run's look sees the spike, and the slice's
+  `memory.high`/`memory.max` still stop a real overrun.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` (skipped on a machine without swap). budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
@@ -255,11 +260,15 @@ refuses it.
   older heavy's, which also drops them when it writes the file) or with a garbled step: those steps get their
   kind's value again until they run once more, the safe side (never less than before steps were learned).
 - **A step stops half-way:** a run heavy stopped, or one that failed, only ever raises its step; only a run that
-  exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak.
+  exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak. When heavy
+  stops a command that is still running, it writes the peak before it stops the scope, so a heavy that is killed
+  during the stop (a CI runner's KILL a few seconds after its TERM) still leaves the run that raises its step.
 - **Two callers at the same instant:** taking a place and every admission happen under one `flock` on the queue's
   `lock` file, so two callers always get two places, in order. `peaks.json` is one file per user for every slice:
   a run's peak is written under the queue's lock and the `peaks.lock` next to the file, so two jobs of two slices
-  that end together keep both records.
+  that end together keep both records when both run this kit or a newer one. An older kit in another slice takes
+  neither lock: a write that overlaps one of its writes can lose one record, and its own rewrite drops every step.
+  Either way the result lands on the kind's value, the safe side.
 - **heavy itself is killed** (`kill -9`) after its job was admitted: the command inherits the ticket's lock, so the
   job keeps its reservation until the processes it started are gone, which heavy's guard sees to at once. (Those
   processes have one more open file than before: the ticket; the guard holds none.)
@@ -304,7 +313,8 @@ line is appended to `~/.local/state/heavy/measured.jsonl` (the home folder comes
 ```
 
 `end` is `exited` (the command ended by itself) or `stopped` (heavy was signalled and stopped it); `code` is the
-command's exit code (negative: the signal it died of), so fast failures can be told apart later. A nested heavy and
+command's exit code (negative: the signal it died of; `null` when heavy stopped a command that was still running,
+since the record is written before the scope stop), so fast failures can be told apart later. A nested heavy and
 `HEAVY_KEEP=1` record nothing. A failed write is one `heavy:` line on stderr, never a failed job.
 
 **What the need can miss** (the margin is the only cover for these):

@@ -1158,15 +1158,14 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         if pids is None and not cg:
             unchecked(f'{signal.Signals(got).name}: ', unit)
         text = describe(pids) if pids else ''       # names now: the processes are gone after the stop
+        if sampler is not None:         # stop now: the peak of the last look before the scope stop, so a heavy killed
+            sampler.record_soon()       # during the stop still leaves it (no status yet; a stopped run only raises)
         left = stop_scope(systemctl, unit, cg, grace) if cg else []
         try:
             os.kill(child.pid, signal.SIGKILL)      # whatever happened to the scope, never leave the command behind
         except OSError:
             pass
         _, status = os.waitpid(child.pid, 0)
-        if sampler is not None:         # stop now: after the scope stop, and only a short try for the queue lock
-            sampler.status = status
-            sampler.record_soon()
         name = signal.Signals(got).name
         if text:
             say(f'{name}: stopped {text}')
