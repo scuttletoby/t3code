@@ -673,6 +673,23 @@ describe("lens_start answers the state question", () => {
     const over = planLensStart(input({ pullList: [pull(1, { head: E, posts: four })] }));
     assert.deepStrictEqual(over.starts, []);
     assert.include(over.refused[0]!.reason, "review round 5, past the cap of 4");
+    // The gate's own way out (rounds.personWay): with no listed person an override decides nothing, so the refusal
+    // never tells the agent that asked to write one.
+    assert.include(
+      over.refused[0]!.reason,
+      "close the pull request, or the owner decides it, not an override",
+    );
+    assert.notInclude(over.refused[0]!.reason, "write an override");
+    const listed = planLensStart(
+      input({
+        review: { ...basic, override_authors: ["a-person"] },
+        pullList: [pull(1, { head: E, posts: four })],
+      }),
+    );
+    assert.include(
+      listed.refused[0]!.reason,
+      "an override comment `override for head <head sha>: <why>` for this head by a-person",
+    );
     const marked = planLensStart(
       input({ pullList: [pull(1, { head: B, posts: [report("code r5", A)] })] }),
     );
