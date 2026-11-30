@@ -319,13 +319,21 @@
       }
     },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
-      "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
+      "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses. Upstream's test \"bolds $word after '$prefix' with Mod+B over a selection\" presses End and reads the editor at once, but ProseMirror sees End's caret move only in Chrome's later selectionchange, so on a loaded runner the shown markers were still there (\"expected [] to deeply equal [ 'word' ]\" for prefix '\\\\'). The fork lines wait for the collapsed caret first. Drop those when upstream's test waits for the caret after End.",
       "added": [
         "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
         "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
         "// reads the press, and Chrome then ends the drag under the held button.",
         "await focusAt(editor, end);"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "// Fork: Chrome reports End's caret move in a later selectionchange, so wait",
+          "// until ProseMirror has read it before checking what leaving the markers did.",
+          "await vi.waitFor(() => expect(editor.state.selection.empty).toBe(true));"
+        ]
+      }
     },
     "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx": {
       "why": "Fork CI flake: upstream's test \"reauthorizes a failed image when retry is clicked\" waits for the broken image's error alert with waitFor's default 1 s, but that wait covers a cold lazy import of PreviewImageContent and the failed decode, and a loaded Test Web runner took longer (failed at 1536 ms). Its sibling \"refreshes authorization and retries a failed streamed attachment\" waits 1 s after the retry, which boots a fresh large-text worker. Each fork pair waits up to 10 s for the same text first, so upstream's wait after it passes at once. Drop this seam when upstream gives those waits a longer timeout.",
