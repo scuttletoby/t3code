@@ -1,6 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -13,6 +13,7 @@ import {
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { makeThreadShellFixture } from "../../test-fixtures";
 import {
+  assistantCardBadge,
   calmGroupWakeKeys,
   calmHomeItemsAreEqual,
   calmHomeLayout,
@@ -82,6 +83,7 @@ function layout(overrides: Partial<Parameters<typeof calmHomeLayout>[0]> = {}) {
     openThreadKey: null,
     now: NOW,
     scopeTitle: null,
+    assistantCard: false,
     ...overrides,
   });
 }
@@ -310,5 +312,131 @@ describe("calm home switches", () => {
     for (const bad of [null, undefined, "", "TRUE", "1", "tru", '{"on":true}']) {
       expect(readCalmFlag(bad)).toBe(false);
     }
+  });
+});
+
+describe("calm home view: the assistant's card", () => {
+  const ASSISTANT_ONLY: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map([
+    [environmentId, { assistant: assistant.id, orchestrators: new Map() }],
+  ]);
+  const ORCHESTRATOR_ONLY: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map([
+    [environmentId, { assistant: null, orchestrators: new Map([[projectId, orchestrator.id]]) }],
+  ]);
+
+  it("draws the assistant's role row as a card, and no other row", () => {
+    const view = layout({ assistantCard: true });
+    if (view.kind !== "calm") throw new Error("expected the calm view");
+    expect(view.cardItem?.key).toBe(threadKey(assistant));
+    expect(view.card).toEqual({ badge: null });
+    expect(view.data.filter((item) => item === view.cardItem)).toHaveLength(1);
+    expect(keys(view.data).slice(0, 2)).toEqual([threadKey(assistant), threadKey(orchestrator)]);
+  });
+
+  it("draws no card while this device's switch is off", () => {
+    const view = layout({ assistantCard: false });
+    if (view.kind !== "calm") throw new Error("expected the calm view");
+    expect(view.cardItem).toBeNull();
+    expect(view.card).toBeNull();
+  });
+
+  it("draws no card when no listed thread is the assistant", () => {
+    const view = layout({ assistantCard: true, roles: ORCHESTRATOR_ONLY });
+    if (view.kind !== "calm") throw new Error("expected the calm view");
+    expect(view.cardItem).toBeNull();
+  });
+
+  it("hands the card to the assistant's row only, with its own row type", () => {
+    const view = layout({ assistantCard: true });
+    const seen: Array<{ key: string; card: unknown }> = [];
+    const props = calmHomeListProps(view, (info: { item: ThreadListV2ListItem }, _group, card) => {
+      seen.push({ key: info.item.key, card });
+      return null;
+    });
+    for (const item of props.data ?? []) props.renderItem?.({ item });
+    expect(seen.filter((entry) => entry.card !== null)).toEqual([
+      { key: threadKey(assistant), card: { badge: null } },
+    ]);
+    const card = props.data?.find((item) => item.key === threadKey(assistant));
+    const other = props.data?.find((item) => item.key === threadKey(orchestrator));
+    if (card === undefined || other === undefined) throw new Error("expected both role rows");
+    expect(props.getItemType?.(card)).toBe("fork-calm-assistant-card");
+    expect(props.getItemType?.(other)).not.toBe("fork-calm-assistant-card");
+  });
+
+  it("gives a card that also draws the group heading a row type of its own", () => {
+    const props = calmHomeListProps(layout({ assistantCard: true, roles: ASSISTANT_ONLY }), render);
+    const card = props.data?.[0];
+    if (card === undefined) throw new Error("expected the assistant's row");
+    expect(card.key).toBe(threadKey(assistant));
+    expect(props.getItemType?.(card)).toBe("fork-calm-assistant-card-group-row");
+  });
+
+  it("redraws the assistant's row when the card comes or goes", () => {
+    const on = calmHomeListProps(layout({ assistantCard: true }), render);
+    const off = calmHomeListProps(layout({ assistantCard: false }), render);
+    const find = (data: ReadonlyArray<ThreadListV2ListItem> | undefined) => {
+      const item = data?.find((entry) => entry.key === threadKey(assistant));
+      if (item === undefined) throw new Error("expected the assistant's row");
+      return item;
+    };
+    expect(calmHomeItemsAreEqual(find(on.data), find(off.data))).toBe(false);
+    expect(calmHomeItemsAreEqual(find(off.data), find(on.data))).toBe(false);
+    const again = calmHomeListProps(layout({ assistantCard: true }), render);
+    expect(calmHomeItemsAreEqual(find(on.data), find(again.data))).toBe(true);
+  });
+});
+
+describe("the assistant card's badge", () => {
+  const completedAt = "2026-06-01T10:00:00.000Z";
+  const finished = (status: "completed" | "interrupted" = "completed") => ({
+    runId: RunId.make("run-1"),
+    status,
+    requestedAt: completedAt,
+    startedAt: completedAt,
+    completedAt,
+    assistantMessageId: null,
+  });
+
+  it("says nothing for a quiet thread", () => {
+    expect(assistantCardBadge(thread("quiet"))).toBeNull();
+  });
+
+  it("says New reply for a finished reply the person has not opened since", () => {
+    const unread = thread("unread", {
+      latestRun: finished(),
+      lastVisitedAt: "2026-06-01T09:00:00.000Z",
+    });
+    expect(assistantCardBadge(unread)).toBe("New reply");
+  });
+
+  it("says nothing once the person opened the thread after the reply", () => {
+    const read = thread("read", {
+      latestRun: finished(),
+      lastVisitedAt: "2026-06-01T11:00:00.000Z",
+    });
+    expect(assistantCardBadge(read)).toBeNull();
+  });
+
+  it("says nothing for a run the person stopped", () => {
+    const stopped = thread("stopped", {
+      latestRun: finished("interrupted"),
+      lastVisitedAt: "2026-06-01T09:00:00.000Z",
+    });
+    expect(assistantCardBadge(stopped)).toBeNull();
+  });
+
+  it("says Waiting on you for an approval or a question, before a new reply", () => {
+    expect(assistantCardBadge(thread("approval", { hasPendingApprovals: true }))).toBe(
+      "Waiting on you",
+    );
+    expect(
+      assistantCardBadge(
+        thread("question", {
+          hasPendingUserInput: true,
+          latestRun: finished(),
+          lastVisitedAt: "2026-06-01T09:00:00.000Z",
+        }),
+      ),
+    ).toBe("Waiting on you");
   });
 });
