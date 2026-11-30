@@ -1,8 +1,7 @@
 /**
- * Fork (model policy, issue 876): an orchestrator's turn that starts with no effort named shows
- * one notice in its thread (upstream's `system_notice` turn item), once until a turn names one.
- * Read from upstream's domain events; it refuses and changes nothing. The notice is read back from
- * the thread, so a restart does not repeat it. Docs: docs/fork/model-policy.md.
+ * Fork (issue 876): an orchestrator turn with no effort named shows one `system_notice`, once until a
+ * turn names one (no-effort models and unlisted instances do not end the streak). Read-only; read back
+ * from the thread, so a restart does not repeat it. Docs: docs/fork/model-policy.md.
  */
 import {
   type OrchestrationV2DomainEvent,
@@ -22,6 +21,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { selectionHasEffortControl } from "./modelPolicyCheck.ts";
 import { orchestratorEffortProblem } from "./orchestratorEffort.ts";
 import { threadRolePointers } from "./threadRolesTool.ts";
 
@@ -64,10 +64,19 @@ export const make = Effect.fn("OrchestratorEffortNotice.make")(function* () {
 
   const noticeId = (runId: RunId) => ids.derive.runSignalTurnItem({ runId, signal: SIGNAL });
 
-  const told = (threadId: OrchestrationV2Run["threadId"], runId: RunId) =>
+  /** Whether one of `runIds` holds its notice: one read of the runs' notices, not one per run. */
+  const told = (threadId: OrchestrationV2Run["threadId"], runIds: ReadonlyArray<RunId>) =>
     threads
-      .getTurnItem({ threadId, itemId: noticeId(runId) })
-      .pipe(Effect.map(({ item }) => item !== null));
+      .getThreadRecords(threadId, ["turnItems"], {
+        turnItemRunIds: runIds,
+        turnItemTypes: ["system_notice"],
+      })
+      .pipe(
+        Effect.map(({ turnItems }) => {
+          const wanted = new Set(runIds.map(noticeId));
+          return turnItems.some((item) => wanted.has(item.id));
+        }),
+      );
 
   const check = Effect.fn("OrchestratorEffortNotice.check")(function* (
     event: OrchestrationV2DomainEvent,
@@ -94,20 +103,24 @@ export const make = Effect.fn("OrchestratorEffortNotice.make")(function* () {
     if (problem === null) return "noProblem" as const;
     // This run and the earlier ones back to the last that named an effort: one notice among them
     // told already. Read with this catalog, so a run the last one could not read counts as unset.
+    // A run on a model with no effort to pick, or an instance not listed here, names none either:
+    // it does not end the streak (it is still read, in case an older catalog told at it).
     const { runs } = yield* threads.getThreadRecords(run.threadId, ["runs"], {
       latestRunLimit: RUNS_READ,
     });
-    const streak = [run, ...runs.filter((other) => other.ordinal < run.ordinal)]
-      .filter((other) => other.id === run.id || other.startedAt !== null)
+    const earlier = runs
+      .filter((other) => other.ordinal < run.ordinal && other.startedAt !== null)
       .toSorted((a, b) => b.ordinal - a.ordinal);
-    for (const other of streak) {
+    const streak: Array<RunId> = [run.id];
+    for (const other of earlier) {
       if (
-        other.id !== run.id &&
+        selectionHasEffortControl(providers, other.modelSelection) &&
         orchestratorEffortProblem(providers, other.modelSelection) === null
       )
         break;
-      if (yield* told(run.threadId, other.id)) return "told" as const;
+      streak.push(other.id);
     }
+    if (yield* told(run.threadId, streak)) return "told" as const;
     const now = yield* DateTime.now;
     yield* eventSink.write({
       events: [
