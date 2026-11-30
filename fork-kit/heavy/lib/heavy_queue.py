@@ -44,13 +44,16 @@ few thousand lines); `heavy waits` sums it per day. Peaks: while an admitted job
 sampled every few seconds and once more when it ends; the highest sample of every run (failed and killed runs too)
 goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is the highest of those x 1.15,
 rounded up to 128 MB, never below the start value, at most 4x it, and a learned value at most the budget minus
-vmReserveMb (one leaky run must not learn a value that is never admitted while other jobs use the slice). Sampling can miss a spike shorter than the
+vmReserveMb (one leaky run must not learn a value that is never admitted while other jobs use the slice). Each
+job's step (--step, else its command line) has its own last 20 runs too (the Measurer's memory.peak-based need):
+once one of them exited 0 with that figure, that step reserves its own highest x 1.15, below the start value too; a
+new step gets the kind's value. Sampling can miss a spike shorter than the
 interval, so a kind with short spikes should get a start value above its spikes.
 
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
 """
-import datetime, errno, fcntl, json, math, os, re, signal, stat, sys, time
+import datetime, errno, fcntl, hashlib, json, math, os, re, signal, stat, sys, time
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 VERSION = 1
@@ -63,12 +66,14 @@ LOCK_MIN = 5                # a waiter waits at least this long for the lock, ev
 STOP_SIGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DEFAULT_MB = 3072
 KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
+STEP_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}\Z')
 TICKET_RE = re.compile(r'^t-([0-9]{1,15})-([0-9]{1,10})\.json\Z')
 EXIT_GAVE_UP = 76
 PRINT_EVERY = 60
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
+STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
 WAITS_KEEP_LINES = 5000
 WAITS_MAX_BYTES = 1 << 20
 SAMPLE_SECONDS = 3
@@ -174,6 +179,19 @@ def check_kind(kind):
 
 
 # ---------- the real figures ----------
+
+def check_step(step):
+    if not isinstance(step, str) or not STEP_RE.match(step):
+        raise Refused(f'--step {step!r}: use letters, digits and _ . : - (at most 80, first a letter or digit)')
+    return step
+
+
+def step_key(argv):
+    """The step of a queued job without --step: its program's name and a hash of its whole command line, so one CI
+    step that runs the same command every time learns its own peak, and any other command line is a new step."""
+    name = re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(argv[0]))[:40].lstrip('._-') or 'cmd'
+    return f'{name}-{hashlib.sha256(json.dumps(list(argv)).encode()).hexdigest()[:12]}'
+
 
 def _read(path):
     with open(path, encoding='ascii') as f:
@@ -354,8 +372,12 @@ class Queue:
 
     def take(self, deadline):
         """Take the queue lock, trying until `deadline` (monotonic); LockBusy after that. Never blocks in flock."""
-        d = self._folder()
-        fd = os.open(os.path.join(d, 'lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self.lock_fd = self.flock(os.path.join(self._folder(), 'lock'), deadline, 'the queue lock')
+
+    def flock(self, path, deadline, what):
+        """An fd holding an exclusive flock on `path`, tried until `deadline` (monotonic); LockBusy (naming it
+        `what`) after that."""
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             while True:
                 try:
@@ -365,12 +387,12 @@ class Queue:
                     if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
                         raise
                 if self.monotonic() >= deadline:
-                    raise LockBusy(f'the queue lock ({os.path.join(d, "lock")}) stayed taken')
+                    raise LockBusy(f'{what} ({path}) stayed taken')
                 self.pause(LOCK_RETRY)
         except BaseException:
             os.close(fd)
             raise
-        self.lock_fd = fd
+        return fd
 
     def drop(self):
         fd, self.lock_fd = self.lock_fd, None
@@ -424,7 +446,7 @@ class Queue:
         out.sort(key=lambda t: t.seq)
         return out
 
-    def create(self, kind, mb, scope, cmd):
+    def create(self, kind, mb, scope, cmd, step=None):
         live = self.tickets()
         seq = max([t.seq for t in live], default=0) + 1
         name = f't-{seq}-{os.getpid()}.json'
@@ -433,6 +455,8 @@ class Queue:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         data = {'v': VERSION, 'kind': kind, 'mb': mb, 'pid': os.getpid(), 'seq': seq, 'since': self.now(),
                 'sinceMono': self.monotonic(), 'state': 'waiting', 'admittedAt': None, 'scope': scope, 'cmd': cmd}
+        if step is not None:
+            data['step'] = step
         t = Ticket(name, data, fd)
         self.write(t)
         return t
@@ -576,14 +600,14 @@ class Queue:
             self.write(t)
         return ok, why, fig
 
-    def reservation(self, kind, start_mb):
+    def reservation(self, kind, start_mb, step=None):
         """reservation() for this queue's slice: a learned value stays at most the budget minus vmReserveMb."""
         cap = self.box.facts(self.cfg)['budget'] // MB - self.cfg['vmReserveMb']
-        return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap)
+        return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step)
 
     # ----- waiting -----
 
-    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False):
+    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s, Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
         taking a lock and keeping its fd. keep_blocked: once admitted they stay blocked (heavy takes them itself,
@@ -597,7 +621,7 @@ class Queue:
         admitted = False
         try:
             with _Locked(self, lock_deadline):
-                t = self.create(kind, mb, scope, cmd)
+                t = self.create(kind, mb, scope, cmd, step)
             last, last_print = None, None
             while True:
                 self.box.refresh()                      # may ask systemd: outside the lock
@@ -899,74 +923,141 @@ def _drop_stale_tmp(folder):
 
 # ---------- peaks ----------
 
-def read_peaks(state_dir, out=say):
-    """{kind: [mb, ...]}, and whether the file may be written (not when a newer version wrote it)."""
+def load_peaks(state_dir, out=say):
+    """({kind: [mb, ...]}, {kind: {step: {'runs': [[mb, ok], ...], 'at': t}}}, whether the file may be written (not
+    when a newer version wrote it)). A garbled step or run is left out (that step starts over from its kind's
+    value); a file with no steps (an older heavy's) has none."""
     path = os.path.join(state_dir, 'peaks.json')
     try:
         with open(path, encoding='utf-8') as f:
             data = json.load(f)
     except FileNotFoundError:
-        return {}, True
+        return {}, {}, True
     except (OSError, ValueError) as e:
         out(f'{path} cannot be read ({e}); starting a new peak history')
-        return {}, True
+        return {}, {}, True
     if not isinstance(data, dict) or not isinstance(data.get('kinds'), dict):
         out(f'{path} has an unknown shape; starting a new peak history')
-        return {}, True
+        return {}, {}, True
     if data.get('v') != VERSION:
         if isinstance(data.get('v'), int) and data['v'] > VERSION:
             out(f'{path} was written by a newer heavy (v{data["v"]}); not learning from it or changing it')
-            return {}, False
-        return {}, True
+            return {}, {}, False
+        return {}, {}, True
     kinds = {}
     for k, runs in data['kinds'].items():
         if isinstance(k, str) and KIND_RE.match(k) and isinstance(runs, list):
             kinds[k] = [r for r in runs if type(r) is int and r > 0][-LEARN_KEEP:]
-    return kinds, True
+    steps = {}
+    raw = data.get('steps')
+    for k, mine in (raw.items() if isinstance(raw, dict) else ()):
+        if not (isinstance(k, str) and KIND_RE.match(k) and isinstance(mine, dict)):
+            continue
+        for step, s in mine.items():
+            if not (isinstance(step, str) and STEP_RE.match(step) and isinstance(s, dict)
+                    and isinstance(s.get('runs'), list)):
+                continue
+            runs = [r for r in s['runs'] if isinstance(r, list) and len(r) == 2 and type(r[0]) is int and r[0] > 0
+                    and r[1] in (0, 1) and type(r[1]) is int][-LEARN_KEEP:]
+            at = s.get('at') if isinstance(s.get('at'), (int, float)) and not isinstance(s.get('at'), bool) else 0
+            if runs:
+                steps.setdefault(k, {})[step] = {'runs': runs, 'at': at}
+    return kinds, steps, True
 
 
-def reservation(kind, start_mb, state_dir, out=say, cap_mb=None):
+def read_peaks(state_dir, out=say):
+    """{kind: [mb, ...]}, and whether the file may be written (not when a newer version wrote it)."""
+    kinds, _steps, writable = load_peaks(state_dir, out)
+    return kinds, writable
+
+
+def read_steps(state_dir, out=say):
+    """{kind: {step: {'runs': [[mb, ok], ...], 'at': t}}}: each step's own runs (ok 1: it exited 0 by itself)."""
+    return load_peaks(state_dir, out)[1]
+
+
+def _learned(top):
+    return int(math.ceil(top * LEARN_MARGIN / LEARN_ROUND_MB)) * LEARN_ROUND_MB
+
+
+def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None):
     """(MB to reserve, how it was chosen): the highest peak of the kind's recent runs x 1.15, rounded up to 128 MB;
     never below the start value (learning only ever raises it), at most 4x it, and at most cap_mb (Queue.reservation:
-    the budget minus vmReserveMb), so one run that leaked cannot learn a value that is never admitted."""
-    runs = read_peaks(state_dir, out)[0].get(kind, [])
-    if not runs:
-        return start_mb, 'start value (no measured runs yet)'
-    top = max(runs)
-    mb = int(math.ceil(top * LEARN_MARGIN / LEARN_ROUND_MB)) * LEARN_ROUND_MB
-    if mb <= start_mb:
-        return start_mb, f'start value (highest of the last {len(runs)} runs: {top} MB)'
-    how = f'learned (highest of the last {len(runs)} runs: {top} MB, x {LEARN_MARGIN})'
+    the budget minus vmReserveMb), so one run that leaked cannot learn a value that is never admitted.
+
+    step: the job's step (one command of a kind that runs many). Once one of the step's last 20 runs exited 0 by
+    itself, the step's own highest peak x 1.15 decides, below the start value too (a light kind's start value is a
+    guess for its largest step); until then (a new step, or only failed and stopped runs, which may have ended
+    before their real peak) the kind's value is its first-run default. The same caps hold."""
+    kinds, steps, _ = load_peaks(state_dir, out)
+    own = ((steps.get(kind) or {}).get(step) or {}).get('runs', []) if step else []
+    if any(ok for _mb, ok in own):
+        top = max(mb for mb, _ok in own)
+        mb = _learned(top)
+        how = f'learned for this step (highest of its last {len(own)} runs: {top} MB, x {LEARN_MARGIN})'
+    else:
+        runs = kinds.get(kind, [])
+        if not runs:
+            return start_mb, 'start value (no measured runs yet)'
+        top = max(runs)
+        mb = _learned(top)
+        if mb <= start_mb:
+            return start_mb, f'start value (highest of the last {len(runs)} runs: {top} MB)'
+        how = f'learned (highest of the last {len(runs)} runs: {top} MB, x {LEARN_MARGIN})'
     mb = min(start_mb * 4, mb)
     if cap_mb is not None and mb > cap_mb:
-        mb = max(start_mb, cap_mb // LEARN_ROUND_MB * LEARN_ROUND_MB)
+        mb = max(min(start_mb, mb), cap_mb // LEARN_ROUND_MB * LEARN_ROUND_MB)
         how += f', capped at the budget minus vmReserveMb ({mb} MB)'
     return mb, how
 
 
-def record_peak(queue, kind, peak_mb, wait=None):
-    """Add a run's peak to the kind's history (under the queue lock: two jobs ending together keep both). wait: how
-    long to try for the lock (default Queue.lock_wait(); after a stop signal STOP_LOCK_WAIT)."""
+def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False):
+    """Add a run's peak to the kind's history, and to its step's when it has one (ok: the command exited 0 by
+    itself), under the queue lock and the lock of peaks.json's folder (one file per user, one queue lock per slice):
+    two jobs ending together keep both, in one slice or two. wait: how long to try for the locks (default
+    Queue.lock_wait(); after a stop signal STOP_LOCK_WAIT)."""
     d = queue.box.state_dir
     try:
-        with _Locked(queue, queue.monotonic() + (queue.lock_wait() if wait is None else wait)):
-            kinds, writable = read_peaks(d, queue.out)
-            if not writable:
-                return
-            kinds[kind] = (kinds.get(kind, []) + [int(peak_mb)])[-LEARN_KEEP:]
+        deadline = queue.monotonic() + (queue.lock_wait() if wait is None else wait)
+        with _Locked(queue, deadline):
             os.makedirs(d, mode=0o700, exist_ok=True)
-            _replace(os.path.join(d, 'peaks.json'), json.dumps({'v': VERSION, 'kinds': kinds}, sort_keys=True))
+            fd = queue.flock(os.path.join(d, 'peaks.lock'), deadline, 'the lock of peaks.json')
+            try:
+                _record_peak(queue, d, kind, peak_mb, step, ok)
+            finally:
+                os.close(fd)
     except Exception as e:          # OSError, LockBusy, Refused (heavy's own class)
         queue.out(f'could not record the peak of {kind} ({e})')
 
 
+def _record_peak(queue, d, kind, peak_mb, step, ok):
+    kinds, steps, writable = load_peaks(d, queue.out)
+    if not writable:
+        return
+    kinds[kind] = (kinds.get(kind, []) + [int(peak_mb)])[-LEARN_KEEP:]
+    data = {'v': VERSION, 'kinds': kinds}
+    if step:
+        mine = steps.setdefault(kind, {})
+        runs = (mine.get(step) or {}).get('runs', [])
+        mine[step] = {'runs': (runs + [[int(peak_mb), int(bool(ok))]])[-LEARN_KEEP:], 'at': queue.now()}
+        if len(mine) > STEPS_KEEP:
+            keep = sorted(mine, key=lambda k: mine[k]['at'], reverse=True)[:STEPS_KEEP]
+            steps[kind] = {k: mine[k] for k in keep}
+    if steps:
+        data['steps'] = steps
+    _replace(os.path.join(d, 'peaks.json'), json.dumps(data, sort_keys=True))
+
+
 class Sampler:
     """The highest `used` of the job's scope while it runs (every SAMPLE_SECONDS and once more when the command
-    ends; a spike shorter than that can be missed)."""
+    ends; a spike shorter than that can be missed). heavy's Measurer, which wraps it, raises `peak` to the job's
+    need from the kernel's memory.peak and sets `high_water`: only such a run may lower its step."""
     interval = SAMPLE_SECONDS
 
     def __init__(self, queue, ticket):
         self.queue, self.ticket, self.peak = queue, ticket, 0
+        self.status = None              # the command's wait status, which heavy sets before record()
+        self.high_water = False         # the peak includes the kernel's high-water mark (no spike missed)
 
     def sample(self):
         try:
@@ -976,13 +1067,19 @@ class Sampler:
         if used:
             self.peak = max(self.peak, used)
 
-    def record(self, wait=None):
+    def record(self, wait=None, stopped=False):
         if self.peak:
-            record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait)
+            try:
+                ok = not stopped and self.high_water and self.status is not None and \
+                    os.waitstatus_to_exitcode(self.status) == 0
+            except ValueError:
+                ok = False
+            record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait, step=self.ticket.data.get('step'), ok=ok)
 
     def record_soon(self):
-        """record() after a stop signal: a short try for the lock, so a "stop now" never waits on the queue."""
-        self.record(STOP_LOCK_WAIT)
+        """record() after a stop signal: a short try for the lock, so a "stop now" never waits on the queue. A
+        stopped run may have ended before its peak: it never lowers its step."""
+        self.record(STOP_LOCK_WAIT, stopped=True)
 
 
 # ---------- the verbs ----------
@@ -996,7 +1093,8 @@ def status(queue):
         rows = []
         for t in live:
             used = queue.box.scope_used(t.data.get('scope')) if t.state != 'waiting' else None
-            rows.append({'kind': t.kind, 'mb': t.mb, 'state': t.state, 'pid': t.data.get('pid'),
+            rows.append({'kind': t.kind, 'step': t.data.get('step'), 'mb': t.mb, 'state': t.state,
+                         'pid': t.data.get('pid'),
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
                          'note': t.note})
     room = facts['budget'] - facts['used'] - owed

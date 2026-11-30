@@ -484,13 +484,24 @@ class Measurer:
 
     def record(self, wait=None):
         if self.inner is not None:
+            self._hand_on()
             self.inner.record(wait)
         self._append('exited')
 
     def record_soon(self):
         if self.inner is not None:
+            self._hand_on()
             self.inner.record_soon()
         self._append('stopped')
+
+    def _hand_on(self):
+        """Give the queue's sampler the command's status (a step learns only from a run that exited 0) and this
+        job's need from the kernel's memory.peak, which keeps a spike between two of the sampler's looks."""
+        self.inner.status = self.status
+        if not self.done:
+            self._look()
+        self.inner.peak = max(self.inner.peak, self.need, self.used)
+        self.inner.high_water = bool(self.peak)
 
     def _append(self, end):
         if self.done:
