@@ -13,6 +13,44 @@ nothing.
 
 ## After ci/v14
 
+### owner-questions: the owner-question template check (#868)
+
+Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
+job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
+parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+
+**Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
+summary.
+
+### frame-time: a p99 frame-time gate per scene (#863)
+
+New action: [`frame-time`](actions/frame-time/README.md). It reads a benchmark step's frame times (one JSON file per
+run, pooled per scene) for the base build and the change, measured on the same machine, and fails when a scene's p99
+frame time is more than `max_slower_pct` percent and more than `min_slower_ms` slower than the base, is over its
+`budget_ms`, or was not measured (missing, or fewer than `min_samples` frames). Files from two machines, in a bad
+format or given twice, and a scene the baseline has no usable frames of (unless the config marks it `budget_only`),
+judge nothing (exit 2).
+
+### deploy: the general deploy flow, project adapters (#856)
+
+New action: [`deploy`](actions/deploy/README.md). It runs build, migrate, install, smoke test and tag for one version
+from a project's config of adapter commands. A failed migrate, install or smoke test always runs the project's
+rollback; a failed build changes nothing; a failed tag keeps the version. Before a step that changes the live system
+starts, a journal in `state-dir` marks its rollback pending, so a run that is killed or cancelled half-way is rolled
+back by the next run (or a `mode: recover` step) before anything new starts, and a rollback that fails is tried again
+first and blocks new deploys. No rollback and no step starts while a process of an earlier step may still run: a
+step's processes are its session's (also work that GNU `timeout` or `set -m` moves to another process group) and
+every process that carries its `DEPLOY_STEP_ID` (also a `setsid` helper), and a step is over only when none is left
+(SIGTERM, then SIGKILL after 30 s, on a timeout or a signal). The journal records each step's session (leader start
+time, boot, PID namespace) before its command starts, so the run after a SIGKILLed one (or `recover`) stops those
+processes first; processes it cannot confirm as the step's are exit 73 with nothing run, and the README says the way
+out. A journal that cannot be written still runs the rollback it asks for, then exits 74; only that rollback's
+session leader holds the deploy lock, never its command or a service it starts. A failed redeploy of the live version goes back to the
+good one before it. A flock keeps two deploys of one live system apart (exit 75). A config key or step this release
+does not know, and a journal it cannot read, run nothing.
+
+**Upgrade:** none (nothing used it before).
+
 ### git-clean: allows the `index.sparse` that checkout's own `sparse-checkout disable` writes (#1259)
 
 `git_clean.py check` refused `index.sparse` in `.git/config.worktree`, which git 2.43 (Ubuntu 24.04) writes when
