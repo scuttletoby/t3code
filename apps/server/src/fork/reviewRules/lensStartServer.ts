@@ -51,7 +51,9 @@ import * as LensChildren from "./lensStartChildren.ts";
 import {
   delegateInputOf,
   LensReadError,
+  afterCiReport,
   lensStartNamespace,
+  ownerLineMemory,
   runLensStart,
   type CheckoutState,
   type LensStartWorld,
@@ -116,6 +118,9 @@ const encodeCommentBody = (value: { readonly body: string }) =>
       () => new LensReadError({ message: "the report could not be written as JSON" }),
     ),
   );
+/** The most waits lens_start remembers giving the owner line of; the least recently asked go first. */
+const MAX_TOLD_OWNER = 500;
+
 /** How long the after-CI start waits for the thread's run (the wake starts it): 20 tries, 2 s apart. */
 const PARENT_RUN_TRIES = 20;
 
@@ -219,6 +224,11 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
   const children = yield* LensChildren.make(config.stateDir);
+  /**
+   * The waits whose owner line an earlier answer gave (lens_start's `ownerLineGivenBefore`), the newest kept. Held in
+   * memory: after a restart a wait that still holds is told as new once more.
+   */
+  const ownerLineGivenBefore = ownerLineMemory(MAX_TOLD_OWNER);
   const postedOverrides = yield* LensArmOverrides.make(config.stateDir);
 
   const run = (
@@ -550,6 +560,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       children,
       childRunning,
       start: args.start,
+      ownerLineGivenBefore,
       ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
       parentThreadId: args.threadId,
       now: Clock.currentTimeMillis.pipe(
@@ -644,8 +655,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           start: startForWait(wait),
         });
         const result = yield* runLensStart(world, { pr: wait.spec.number, head: wait.spec.head });
-        if (result.refused.length === 0) return null;
-        return `lens_start for #${wait.spec.number} at ${wait.spec.head.slice(0, 7)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${result.refused.join("; ")}`;
+        return afterCiReport(wait.spec.number, wait.spec.head, result);
       },
       Effect.catchCause((cause) =>
         Effect.succeed(
