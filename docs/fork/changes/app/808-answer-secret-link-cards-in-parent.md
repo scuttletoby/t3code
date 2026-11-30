@@ -1,0 +1,5 @@
+- Change: A delegated task's secret or link (pairing) card is answered in the parent thread: its prompt-mirror banner holds the task's own card (upstream's secret and link cards), read from the task's thread and bound to the task's machine, so the value goes from this app straight to the machine that asked, never through the parent's machine or any agent. Only for a task on the parent's machine or on a machine this app is connected to; otherwise the banner says it is answered there. Saving the card never submits the composer around it, and the banner names that machine as this app names it.
+- Why: Upstream shows neither card in the parent, so the owner had to open the task's thread, often on another machine.
+- Setting: none
+- Default: always
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)
