@@ -2,7 +2,10 @@
  * Fork (assistant texting look). Applies only inside a timeline whose root has
  * data-fork-look="assistant" (useForkAssistantLook.ts): the assistant's replies and the text it sent
  * with send_to_user are drawn as bubbles on the left with a small face, the user's own messages keep
- * upstream's bubbles on the right. No animation: a still face costs nothing to paint.
+ * upstream's bubbles on the right. The cards the assistant shows (an html_render visual, an MCP app,
+ * a proposed plan, an open secret, link or feedback card) sit in the same column with the same face;
+ * they keep their own frame, so they get no bubble. A settled request line, tool rows and T3's own
+ * lifecycle rows stay upstream's. No animation: a still face costs nothing to paint.
  */
 [data-fork-look="assistant"]
   :is(
@@ -20,17 +23,53 @@
   background: var(--color-muted);
 }
 
-/* The assistant's face: a circle with two eyes, beside the bubble's first line. */
+/*
+ * A card row's own wrapper: the column comes from padding, not a margin, so an html_render lane's
+ * width and offset (index.css, .html-preview-lane) stay as upstream sets them.
+ */
+[data-fork-look="assistant"]
+  :is(
+    [data-timeline-row-kind="html-render"],
+    [data-timeline-row-kind="mcp-app"],
+    [data-timeline-row-kind="proposed-plan"]
+  )
+  > div {
+  position: relative;
+  padding-inline-start: 2.5rem;
+}
+
+/* An open request card is the row's own child and carries its frame (rounded-xl); its settled line does not. */
+[data-fork-look="assistant"]
+  [data-timeline-row-kind="event"]
+  > :is(
+    [data-v2-item-type="secret_request"],
+    [data-v2-item-type="link_request"],
+    [data-v2-item-type="feedback_request"]
+  ).rounded-xl {
+  position: relative;
+  margin-inline-start: 2.5rem;
+}
+
+/* The assistant's face: a circle with two eyes, beside the first line of a bubble or a card. */
 [data-fork-look="assistant"]
   :is(
     [data-timeline-row-kind="message"][data-message-role="assistant"],
-    [data-timeline-row-kind="sent-message"]
+    [data-timeline-row-kind="sent-message"],
+    [data-timeline-row-kind="html-render"],
+    [data-timeline-row-kind="mcp-app"],
+    [data-timeline-row-kind="proposed-plan"]
   )
-  > div::before {
+  > div::before,
+[data-fork-look="assistant"]
+  [data-timeline-row-kind="event"]
+  > :is(
+    [data-v2-item-type="secret_request"],
+    [data-v2-item-type="link_request"],
+    [data-v2-item-type="feedback_request"]
+  ).rounded-xl::before {
   content: "";
   position: absolute;
   inset-block-start: 0;
-  inset-inline-start: -2.5rem;
   width: 1.875rem;
   height: 1.875rem;
   border-radius: 9999px;
@@ -46,4 +85,46 @@
       transparent 0.15rem
     ),
     var(--color-primary);
+}
+
+/* A bubble's or a request card's face sits in the margin left of it. */
+[data-fork-look="assistant"]
+  :is(
+    [data-timeline-row-kind="message"][data-message-role="assistant"],
+    [data-timeline-row-kind="sent-message"]
+  )
+  > div::before,
+[data-fork-look="assistant"]
+  [data-timeline-row-kind="event"]
+  > :is(
+    [data-v2-item-type="secret_request"],
+    [data-v2-item-type="link_request"],
+    [data-v2-item-type="feedback_request"]
+  ).rounded-xl::before {
+  inset-inline-start: -2.5rem;
+}
+
+/* A card wrapper's column is its own padding, so its face starts at the wrapper's edge. */
+[data-fork-look="assistant"]
+  :is(
+    [data-timeline-row-kind="html-render"],
+    [data-timeline-row-kind="mcp-app"],
+    [data-timeline-row-kind="proposed-plan"]
+  )
+  > div::before {
+  inset-inline-start: 0;
+}
+
+/*
+ * On a wide window ChatCanvas runs a visual's lane (.html-preview-lane) wider than the chat column,
+ * starting --html-preview-lane-offset (negative) left of it. The padding and the face take that
+ * offset back, so the face and the visual start where the bubbles' faces and bubbles do; the lane
+ * keeps its extra width on the right. Without the variable the offset is 0 and this is the rule above.
+ */
+[data-fork-look="assistant"] [data-timeline-row-kind="html-render"] > .html-preview-lane {
+  padding-inline-start: calc(2.5rem - var(--html-preview-lane-offset, 0px));
+}
+
+[data-fork-look="assistant"] [data-timeline-row-kind="html-render"] > .html-preview-lane::before {
+  inset-inline-start: calc(0px - var(--html-preview-lane-offset, 0px));
 }
