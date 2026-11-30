@@ -30,6 +30,7 @@ SETTINGS = ('launch.conf', 'desk.conf', 'desk-known_hosts', 'resolv.conf', 'desk
 SYSCTL = '/etc/sysctl.d/60-fork-fleet.conf'
 MEMINFO = '/proc/meminfo'   # read like the launcher's job_limits: MemTotal kB / 1024
 LAUNCHER_RESERVE_MB = 2048  # the launcher's RESERVE_MB when launch.conf sets none (no reserveMb)
+BIGGEST_JOB_MB = 4096       # the biggest memory_mb in .github/fork-fleet.json: a job starts only at that much above the reserve
 HEADER = '# desk kit: written by desk-install. Do not edit: change the machine file and install again.\n'
 FILES = {'fork-fleet-launch.sh': '.github/scripts/fork-fleet-launch.sh',
          'fork-fleet-job-paths.txt': '.github/scripts/fork-fleet-job-paths.txt',
@@ -246,9 +247,11 @@ def mem_total_mb():
 
 
 def job_memory_fits(m):
-    """The job memory keys against this machine, as the launcher will use them: a max all slots can hold above the
-    reserve, a high under the max each job gets (the given max, else the launcher's own (MemTotal - reserve) / slots).
-    Refused by key name, before anything is written."""
+    """The job memory keys against this machine, as the launcher will use them: a reserve that holds every slot's job
+    at its max (a job starts at its memory_mb and may grow to the max, so the reserve covers that growth), room above
+    the reserve to start the biggest job, and a high under the max each job gets (the given max, else the launcher's
+    own (MemTotal - reserve) / slots). The same rule as the dispatcher host's settings step. Refused by key name,
+    before anything is written."""
     high, top = m['jobMemoryHighMb'], m['jobMemoryMaxMb']
     if high is not None and top is not None and high > top:
         raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above desk.jobMemoryMaxMb ({top})')
@@ -259,12 +262,12 @@ def job_memory_fits(m):
         raise Refused(f'machine file: desk.jobMemoryMaxMb/jobMemoryHighMb need MemTotal, and {MEMINFO} has none')
     reserve = LAUNCHER_RESERVE_MB if m['reserveMb'] is None else m['reserveMb']
     slots = m['slots']
-    if top is not None and top > total - reserve:
-        raise Refused(f'machine file: desk.jobMemoryMaxMb ({top}) is above MemTotal ({total}) minus the reserve '
-                      f'({reserve})')
-    if top is not None and slots * top + reserve > total:
-        raise Refused(f'machine file: desk.jobMemoryMaxMb ({top}) x desk.slots ({slots}) + the reserve ({reserve}) '
-                      f'is above MemTotal ({total})')
+    if top is not None and reserve < slots * top:
+        raise Refused(f'machine file: desk.reserveMb ({reserve}) is under desk.slots ({slots}) x desk.jobMemoryMaxMb '
+                      f'({top}): jobs growing to their max would take the owner\'s memory')
+    if top is not None and reserve + BIGGEST_JOB_MB > total:
+        raise Refused(f'machine file: desk.reserveMb ({reserve}) + the biggest job ({BIGGEST_JOB_MB}) is above MemTotal '
+                      f'({total}): no job could start')
     effective = top if top is not None else (total - reserve) // slots
     if high is not None and high > effective:
         raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above the job MemoryMax ({effective}'
