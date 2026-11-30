@@ -121,31 +121,42 @@ when that fits; the others wait in order. Without `--kind` a job does not queue:
 rule (Capacity first, above), and still counts (its real use is in the slice's figures, and `heavy facts` counts
 its scope as a job).
 
-- **What a job reserves:** `--mb` (the project's start value for the kind), else 3072 MB, raised by what the kind
-  has used. While a queued job runs, heavy samples its scope's memory every second and once more when the command
-  ends; the highest sample of every run goes into the kind's history (`peaks.json`, last 20 runs), failed and
-  OOM-killed runs too (they often peak highest). The reservation is the highest of those peaks x 1.15, rounded up
-  to 128 MB, never below the start value, at most 4x it, and a learned value at most the budget minus `vmReserveMb`.
-  That last cap keeps one run that leaked (and hit the slice's `memory.high`) from learning a value at or above the
-  budget, which could then only run while the slice is near empty and so never while plain `heavy` jobs run: the
-  kind would give up with 76 again and again and never record a lower peak. It is the one case where the
-  reservation can be below a real peak; the slice's `memory.high`/`memory.max` still catch a real overrun. A start
-  value above the budget stays as set. Kinds and start values are project facts: they live in the project's config,
-  which passes them as `--kind`/`--mb`.
+- **What a job reserves:** `--mb` (the project's start value for the kind), else 3072 MB, raised by what the kind has
+  used. While a queued job runs, heavy samples its scope's memory every second and once more when the command ends;
+  the highest sample of every run (or, when higher, its need from the kernel's `memory.peak`) goes into the kind's
+  history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they often peak highest). The reservation is
+  the highest of those peaks x 1.15, rounded up to 128 MB, never below the start value, at most 4x it, and a learned
+  value at most the budget minus `vmReserveMb`. That last cap keeps one run that leaked (and hit the slice's
+  `memory.high`) from learning a value at or above the budget, which could then only run while the slice is near empty
+  and so never while plain `heavy` jobs run: the kind would give up with 76 again and again and never record a lower
+  peak. It is the one case where the reservation can be below a real peak; the slice's `memory.high`/`memory.max`
+  still catch a real overrun. A start value above the budget stays as set. Kinds and start values are project facts:
+  they live in the project's config, which passes them as `--kind`/`--mb`.
 - **One kind, many steps:** a kind that many small commands share (every light CI step under one `ci-light`
   kind with `--mb 1536`) would make each of them wait for room for its largest one. So each job also has a
   **step**: `--step KEY` (letters, digits, `_ . : -`, at most 80), else its command line (the program's name and a
   hash of its arguments, for example `node-3f2a9c01b4e7`). A step keeps its own last 20 peaks in `peaks.json`, next
-  to its kind's (the same sampled `used`; every run still goes into the kind's history too). Once one of a step's
-  last 20 runs exited 0 by itself, that step reserves its own highest peak x 1.15, rounded up to 128 MB, **below
-  the start value too**, with the same 4x and budget caps; a new step, or one with only failed or stopped runs
-  (they may have ended before their real peak), gets the kind's reservation as its first-run default. Failed and
-  stopped runs still raise a step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of
-  room, where the shared 1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first).
-  Give `--step` when a command line changes from run to run (a temporary path in it), else every run is a new step.
+  to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
+  kernel's `memory.peak` (its high-water mark, so a spike between two samples counts), at least the highest sample.
+  Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
+  x 1.15, rounded up to 128 MB, **below the start value too**, with the same 4x and budget caps; a new step, or one
+  with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
+  older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
+  step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of room, where the shared
+  1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first). Things to know:
+  - The derived key is the command line only. The same command in two folders (`pnpm test` in two packages, one
+    build in two worktrees) shares one step, and a value that changes every run (a temporary path, a SHA) makes a
+    new step each run (the kind's value, no learning). Give `--step` in both cases.
+  - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
+    cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
+    case its own `--step` (for example `build:cold`).
+  - A step that has learned a value ignores a later, higher `--mb` (that only moves its 4x cap). To start
+    one step over (after an out-of-memory kill, or a raised start value), give it a new `--step` key (`engine:2`):
+    it starts from the kind's value again, and the old key ages out of the 200.
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
-  last sample, not at the moment it was killed. That is why the reservation keeps a margin and never drops under
-  the start value: set the start value from a real peak, not a typical run.
+  last sample, not at the moment it was killed. That is why a kind's reservation keeps a margin and never drops
+  under the start value: set the start value from a real peak, not a typical run. A step may drop under it because
+  it learns from the kernel's `memory.peak`, which keeps those spikes, and only from a run that has that figure.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` (skipped on a machine without swap). budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
@@ -246,7 +257,9 @@ refuses it.
 - **A step stops half-way:** a run heavy stopped, or one that failed, only ever raises its step; only a run that
   exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak.
 - **Two callers at the same instant:** taking a place and every admission happen under one `flock` on the queue's
-  `lock` file, so two callers always get two places, in order.
+  `lock` file, so two callers always get two places, in order. `peaks.json` is one file per user for every slice:
+  a run's peak is written under the queue's lock and the `peaks.lock` next to the file, so two jobs of two slices
+  that end together keep both records.
 - **heavy itself is killed** (`kill -9`) after its job was admitted: the command inherits the ticket's lock, so the
   job keeps its reservation until the processes it started are gone, which heavy's guard sees to at once. (Those
   processes have one more open file than before: the ticket; the guard holds none.)

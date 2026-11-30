@@ -486,6 +486,7 @@ class FakeBox:
 
 class FakeInner:
     interval = 3
+    peak = 0
 
     def __init__(self):
         self.calls = []

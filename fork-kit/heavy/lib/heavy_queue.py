@@ -45,8 +45,9 @@ sampled every few seconds and once more when it ends; the highest sample of ever
 goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is the highest of those x 1.15,
 rounded up to 128 MB, never below the start value, at most 4x it, and a learned value at most the budget minus
 vmReserveMb (one leaky run must not learn a value that is never admitted while other jobs use the slice). Each
-job's step (--step, else its command line) has its own last 20 runs too: once one of them exited 0, that step
-reserves its own highest x 1.15, below the start value too; a new step gets the kind's value. Sampling can miss a spike shorter than the
+job's step (--step, else its command line) has its own last 20 runs too (the Measurer's memory.peak-based need):
+once one of them exited 0 with that figure, that step reserves its own highest x 1.15, below the start value too; a
+new step gets the kind's value. Sampling can miss a spike shorter than the
 interval, so a kind with short spikes should get a start value above its spikes.
 
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
@@ -371,8 +372,12 @@ class Queue:
 
     def take(self, deadline):
         """Take the queue lock, trying until `deadline` (monotonic); LockBusy after that. Never blocks in flock."""
-        d = self._folder()
-        fd = os.open(os.path.join(d, 'lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self.lock_fd = self.flock(os.path.join(self._folder(), 'lock'), deadline, 'the queue lock')
+
+    def flock(self, path, deadline, what):
+        """An fd holding an exclusive flock on `path`, tried until `deadline` (monotonic); LockBusy (naming it
+        `what`) after that."""
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             while True:
                 try:
@@ -382,12 +387,12 @@ class Queue:
                     if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
                         raise
                 if self.monotonic() >= deadline:
-                    raise LockBusy(f'the queue lock ({os.path.join(d, "lock")}) stayed taken')
+                    raise LockBusy(f'{what} ({path}) stayed taken')
                 self.pause(LOCK_RETRY)
         except BaseException:
             os.close(fd)
             raise
-        self.lock_fd = fd
+        return fd
 
     def drop(self):
         fd, self.lock_fd = self.lock_fd, None
@@ -1008,39 +1013,51 @@ def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None):
 
 def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False):
     """Add a run's peak to the kind's history, and to its step's when it has one (ok: the command exited 0 by
-    itself), under the queue lock: two jobs ending together keep both. wait: how long to try for the lock (default
+    itself), under the queue lock and the lock of peaks.json's folder (one file per user, one queue lock per slice):
+    two jobs ending together keep both, in one slice or two. wait: how long to try for the locks (default
     Queue.lock_wait(); after a stop signal STOP_LOCK_WAIT)."""
     d = queue.box.state_dir
     try:
-        with _Locked(queue, queue.monotonic() + (queue.lock_wait() if wait is None else wait)):
-            kinds, steps, writable = load_peaks(d, queue.out)
-            if not writable:
-                return
-            kinds[kind] = (kinds.get(kind, []) + [int(peak_mb)])[-LEARN_KEEP:]
-            data = {'v': VERSION, 'kinds': kinds}
-            if step:
-                mine = steps.setdefault(kind, {})
-                runs = (mine.get(step) or {}).get('runs', [])
-                mine[step] = {'runs': (runs + [[int(peak_mb), int(bool(ok))]])[-LEARN_KEEP:], 'at': queue.now()}
-                if len(mine) > STEPS_KEEP:
-                    keep = sorted(mine, key=lambda k: mine[k]['at'], reverse=True)[:STEPS_KEEP]
-                    steps[kind] = {k: mine[k] for k in keep}
-            if steps:
-                data['steps'] = steps
+        deadline = queue.monotonic() + (queue.lock_wait() if wait is None else wait)
+        with _Locked(queue, deadline):
             os.makedirs(d, mode=0o700, exist_ok=True)
-            _replace(os.path.join(d, 'peaks.json'), json.dumps(data, sort_keys=True))
+            fd = queue.flock(os.path.join(d, 'peaks.lock'), deadline, 'the lock of peaks.json')
+            try:
+                _record_peak(queue, d, kind, peak_mb, step, ok)
+            finally:
+                os.close(fd)
     except Exception as e:          # OSError, LockBusy, Refused (heavy's own class)
         queue.out(f'could not record the peak of {kind} ({e})')
 
 
+def _record_peak(queue, d, kind, peak_mb, step, ok):
+    kinds, steps, writable = load_peaks(d, queue.out)
+    if not writable:
+        return
+    kinds[kind] = (kinds.get(kind, []) + [int(peak_mb)])[-LEARN_KEEP:]
+    data = {'v': VERSION, 'kinds': kinds}
+    if step:
+        mine = steps.setdefault(kind, {})
+        runs = (mine.get(step) or {}).get('runs', [])
+        mine[step] = {'runs': (runs + [[int(peak_mb), int(bool(ok))]])[-LEARN_KEEP:], 'at': queue.now()}
+        if len(mine) > STEPS_KEEP:
+            keep = sorted(mine, key=lambda k: mine[k]['at'], reverse=True)[:STEPS_KEEP]
+            steps[kind] = {k: mine[k] for k in keep}
+    if steps:
+        data['steps'] = steps
+    _replace(os.path.join(d, 'peaks.json'), json.dumps(data, sort_keys=True))
+
+
 class Sampler:
     """The highest `used` of the job's scope while it runs (every SAMPLE_SECONDS and once more when the command
-    ends; a spike shorter than that can be missed)."""
+    ends; a spike shorter than that can be missed). heavy's Measurer, which wraps it, raises `peak` to the job's
+    need from the kernel's memory.peak and sets `high_water`: only such a run may lower its step."""
     interval = SAMPLE_SECONDS
 
     def __init__(self, queue, ticket):
         self.queue, self.ticket, self.peak = queue, ticket, 0
         self.status = None              # the command's wait status, which heavy sets before record()
+        self.high_water = False         # the peak includes the kernel's high-water mark (no spike missed)
 
     def sample(self):
         try:
@@ -1053,7 +1070,8 @@ class Sampler:
     def record(self, wait=None, stopped=False):
         if self.peak:
             try:
-                ok = not stopped and self.status is not None and os.waitstatus_to_exitcode(self.status) == 0
+                ok = not stopped and self.high_water and self.status is not None and \
+                    os.waitstatus_to_exitcode(self.status) == 0
             except ValueError:
                 ok = False
             record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait, step=self.ticket.data.get('step'), ok=ok)

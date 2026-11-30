@@ -16,6 +16,7 @@ KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUEUE = os.path.join(KIT, 'lib', 'heavy_queue.py')
 SWEEP = os.path.join(KIT, 'lib', 'heavy_sweep.py')
 HEAVY = os.path.join(KIT, 'bin', 'heavy')
+MEASURE = os.path.join(KIT, 'lib', 'heavy_measure.py')
 MB = 1 << 20
 SLICE_CG = '/user.slice/user-1.slice/user@1.service/heavy.slice'
 DAY = 1_763_424_000          # 2025-11-18T00:00:00Z
@@ -32,6 +33,13 @@ def load_module(name, path, source=None):
     mod.__file__ = path
     exec(compile(source, path, 'exec'), mod.__dict__)
     return mod
+
+
+def hm():
+    """The Measurer heavy wraps around the queue's sampler (loaded once)."""
+    if not hasattr(hm, 'mod'):
+        hm.mod = load_module('heavy_measure', MEASURE)
+    return hm.mod
 
 
 def read_line(p, timeout=60.0):
@@ -82,8 +90,11 @@ class FakeHost:
     def set_slice(self, used_mb, **kw):
         self._cg(self.cg_root + SLICE_CG, used_mb, **kw)
 
-    def set_scope(self, scope, used_mb):
+    def set_scope(self, scope, used_mb, peak_mb=None):
         self._cg(self.cg_root + SLICE_CG + '/' + scope, used_mb)
+        if peak_mb is not None:             # the kernel's high-water mark (memory.peak)
+            with open(self.cg_root + SLICE_CG + '/' + scope + '/memory.peak', 'w') as f:
+                f.write(str(peak_mb * MB))
 
     def drop_scope(self, scope):
         shutil.rmtree(self.cg_root + SLICE_CG + '/' + scope, ignore_errors=True)
@@ -720,6 +731,15 @@ class QueueTests(unittest.TestCase):
         hq.record_peak(q, 'gradle', 1000)
         self.assertEqual(hq.read_peaks(self.host.state)[0], {'gradle': [1000]})
         self.assertEqual(hq.status(q)['queue'], {'running': 0, 'waiting': 0})
+        # peaks.json is one file per user, the queue lock one per slice: a writer of another slice holds its lock
+        fd = os.open(os.path.join(self.host.state, 'peaks.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        give_back = self.clock.now() + 10
+        self.clock.hooks.append(lambda c: c.t >= give_back and fcntl.flock(fd, fcntl.LOCK_UN))
+        hq.record_peak(q, 'gradle', 1100)
+        self.assertGreaterEqual(self.clock.now(), give_back, 'waited for the other slice\'s writer')
+        self.assertEqual(hq.read_peaks(self.host.state)[0], {'gradle': [1000, 1100]})
 
     def test_a_stop_signal_saves_the_peak_with_a_short_try_only(self):
         hq = self.hq()
@@ -1138,19 +1158,22 @@ class QueueTests(unittest.TestCase):
 
     # ---------- per-step peaks (one light kind, many small steps) ----------
 
-    def step_run(self, kind, step, used_mb, code=0, stopped=False):
-        """One finished run of `step` under `kind` as heavy records it: the sampler sees used_mb, then the command's
-        wait status (code) and record(), or record_soon() for a run heavy stopped."""
+    def step_run(self, kind, step, used_mb, code=0, stopped=False, peak_mb=None, high_water=True):
+        """One finished run of `step` under `kind` as heavy records it: its Measurer (around the queue's sampler)
+        looks at a scope that uses used_mb and whose memory.peak is peak_mb (high_water=False: a kernel without
+        memory.peak), then the command's wait status (code) and record(), or record_soon() for a run heavy stopped."""
         hq = self.hq()
         with self.q:
             t = self.q.create(kind, 1536, f'heavy-{step}.scope', step, step=step)
         self.addCleanup(hq.close, t)
-        s = hq.Sampler(self.q, t)
-        self.host.set_scope(f'heavy-{step}.scope', used_mb)
+        scope = f'heavy-{step}.scope'
+        s = hm().Measurer(self.host.box, scope, kind, os.path.join(self.host.dir, 'history'), hq.cgroup_used,
+                          inner=hq.Sampler(self.q, t), now=self.clock.now, monotonic=self.clock.monotonic)
+        self.host.set_scope(scope, used_mb, (peak_mb or used_mb) if high_water else None)
         s.sample()
         s.status = code << 8
         s.record_soon() if stopped else s.record()
-        self.host.drop_scope(f'heavy-{step}.scope')
+        self.host.drop_scope(scope)
 
     def test_a_light_step_with_a_small_peak_starts_while_the_shared_default_waits(self):
         """The consumer's case: every light CI step shared one kind (start value 1536 MB), so a 25 s step that peaks
@@ -1186,6 +1209,12 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(res(), 384)                   # the highest of the step's runs, failed and stopped ones too
         self.step_run('ci-light', 'engine', 2000, code=137)
         self.assertEqual(res(), 2304)                  # a big failed run raises it at once
+        # a run that the sampler sees at 300 MB but that spiked to 1400 MB between two looks: memory.peak decides
+        self.step_run('ci-light', 'spiky', 300, peak_mb=1400)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='spiky')[0], 1664)
+        self.step_run('ci-light', 'unseen', 300, high_water=False)     # no memory.peak: a spike may be missed
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='unseen'), self.q.reservation('ci-light', 1536),
+                         'it only raises its step: the kind\'s value')
         self.step_run('ci-light', 'big', 100000)
         self.assertEqual(self.q.reservation('ci-light', 1536, step='big')[0], 4608 - 1024,
                          'a step learns at most the budget minus vmReserveMb, as a kind does')
