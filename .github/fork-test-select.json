@@ -50,9 +50,12 @@
     ".github/scripts/fork-workflow-triggers.test.cjs",
     "fork-ci/actions/checkout-state/checkout_state.test.py",
     "fork-ci/actions/ci-demand/ci_demand.test.py",
+    "fork-ci/actions/deploy/deploy.test.py",
+    "fork-ci/actions/deploy/deploy_laws.test.py",
     "fork-ci/actions/doc-check/doc_check.test.py",
     "fork-ci/actions/docs-scope/docs-scope.test.py",
     "fork-ci/actions/fleet-route/fleet_route.test.py",
+    "fork-ci/actions/frame-time/frame_time.test.py",
     "fork-ci/actions/fleet-watch/fleet_watch.test.py",
     "fork-ci/actions/git-clean/git_clean.test.py",
     "fork-ci/actions/gradle-cache/gradle_cache.test.py",
@@ -234,6 +237,16 @@
     {
       "test": "fork-ci/actions/ci-demand/**",
       "reads": ["fork-ci/actions/ci-demand/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/deploy/**",
+      "reads": ["fork-ci/actions/deploy/**", "fork-ci/laws/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/frame-time/**",
+      "reads": ["fork-ci/actions/frame-time/**"],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
     },
     {
