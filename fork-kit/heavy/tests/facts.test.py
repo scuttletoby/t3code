@@ -2905,14 +2905,15 @@ class CpuBrake(Case):
 
 
 class AgentSlots(Case):
-    def hook(self, event, alive, heavy=None, active=False, max_alive=10):
+    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None):
         q, s, conf = (os.path.join(self.tmp, n) for n in ('q.md', 's.txt', 'c.json'))
         with open(q, 'w') as f:
             f.write('# Q\n## Ready\n- #1 a\n- #2 b\n## Waiting\n- #3 c\n')
         with open(s, 'w') as f:
             f.write('# orchestrators\nORCH\n')
         with open(conf, 'w') as f:
-            json.dump({'sessions_file': s, 'queue': q, 'max_alive': max_alive}, f)
+            json.dump(dict({'sessions_file': s, 'queue': q, 'max_alive': max_alive},
+                           **({'t3_server_state': t3_state} if t3_state else {})), f)
         env = self.m.env(AGENT_SLOTS_CONFIG=conf, AGENT_SLOTS_ALIVE=str(alive), PWD=self.work)
         if heavy:
             env['AGENT_SLOTS_HEAVY'] = heavy
@@ -2935,6 +2936,69 @@ class AgentSlots(Case):
         msg = self.hook('UserPromptSubmit', 2)['hookSpecificOutput']['additionalContext']
         self.assertIn('0 free (machine fits 0 more', msg)
         self.assertIsNone(self.hook('Stop', 2))
+
+    def fits(self, n):
+        """A heavy whose `facts` answers free/v1 with `n` more agent-writers fitting (no /proc needed)."""
+        return fake_heavy(self.tmp, 'printf \'{"v":1,"free":true,"at":"%s","kind":"%s","fits":{"%s":%d}}\' '
+                          f'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" {WRITER} {WRITER} {n}')
+
+    def t3(self, slots, pid=4242, file_pid=None, age=0, runtime=True):
+        """A T3 home (#849): server-runtime.json for `pid` and the server's agent-slots.json beside it; the path
+        a t3_server_state names."""
+        home = os.path.join(self.tmp, 't3-home', 'userdata')
+        os.makedirs(home, exist_ok=True)
+        state, count = os.path.join(home, 'server-runtime.json'), os.path.join(home, 'agent-slots.json')
+        for path in (state, count):
+            if os.path.lexists(path):
+                os.unlink(path)
+        if runtime:
+            with open(state, 'w') as f:
+                json.dump({'version': 1, 'pid': pid, 'host': '127.0.0.1', 'port': 3773}, f)
+        written = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+        with open(count, 'w') as f:
+            json.dump({'version': 1, 'pid': pid if file_pid is None else file_pid,
+                       'writtenAt': written.strftime('%Y-%m-%dT%H:%M:%S.000Z'), 'slots': slots}, f)
+        return state
+
+    def context(self, alive, heavy, **kw):
+        return self.hook('UserPromptSubmit', alive, heavy, **kw)['hookSpecificOutput']['additionalContext']
+
+    def test_the_count_is_t3s_slot_gate_when_t3_server_state_names_it(self):
+        heavy = self.fits(5)
+        state = self.t3({'used': 2, 'max': 4})
+        msg = self.context(9, heavy, t3_state=state)                # processes would say 1 free
+        self.assertIn(f"Agent slots: 2/4 taken in T3's slot gate, 2 free (machine fits 5 more {WRITER})", msg)
+        self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
+        self.t3({'used': 4, 'max': 4})                              # full in T3: a stop passes, whatever pgrep says
+        self.assertIsNone(self.hook('Stop', 0, heavy, t3_state=state))
+
+    def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
+        heavy = self.fits(5)
+        state = self.t3({'used': 4, 'max': 4})
+        self.assertIsNone(self.hook('Stop', 9, heavy, t3_state=state))
+        self.t3({'used': 3, 'max': 4})                              # the gate no longer counts the child
+        self.assertIn("3/4 taken in T3's slot gate, 1 free", self.context(9, heavy, t3_state=state))
+        self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
+
+    def test_the_machine_still_limits_t3s_count_and_no_t3_limit_uses_max_alive(self):
+        state = self.t3({'used': 1, 'max': 10})
+        self.assertIn("1/10 taken in T3's slot gate, 1 free (machine fits 1 more", self.context(0, self.fits(1),
+                                                                                                t3_state=state))
+        self.t3({'used': 1, 'max': None})
+        self.assertIn("1/4 taken in T3's slot gate (no machine limit there; max_alive here), 3 free",
+                      self.context(0, self.fits(5), max_alive=4, t3_state=state))
+
+    def test_a_count_it_cannot_trust_falls_back_to_processes_and_says_why(self):
+        heavy = self.fits(5)
+        for label, kw, why in (('no server', dict(runtime=False), 'T3 is not running (no server-runtime.json)'),
+                               ('another process', dict(file_pid=99), 'agent-slots.json is from another T3 process'),
+                               ('stale', dict(age=600), 'agent-slots.json is stale (60'),   # 600 or 601 s
+                               ('slots off', dict(slots=None), "T3's agent slots are off, or it could not count")):
+            with self.subTest(label):
+                state = self.t3(**dict({'slots': {'used': 1, 'max': 6}}, **kw))
+                msg = self.context(3, heavy, t3_state=state)
+                self.assertIn(f"Agent slots: 3/10 claude processes alive (T3's slot count not read: {why}", msg)
+                self.assertIn(', 5 free (machine fits 5 more', msg)
 
     def test_facts_that_do_not_answer_give_no_slot(self):
         for body in ('exit 1', 'exec sleep 60'):
