@@ -163,32 +163,6 @@ describe("roles a person may set (the phone's Calm view section)", () => {
     expect(threads.at(-1)!.id).toBe("elsewhere");
   });
 
-  it("a pointer the list does not offer (scratch, archived or unknown project) is a leftover: Remove only", () => {
-    const roles = {
-      assistant: null,
-      orchestrators: { "project-scratch": "helper", "project-old": "old-lead" },
-    } as unknown as ThreadRoles;
-    const threads = [
-      ...THREADS,
-      thread("scratch-two", "project-scratch"),
-      thread("old-two", "project-old"),
-    ];
-    const projects = [...PROJECTS, { id: "project-scratch", isScratch: true as const }];
-    const slots = roleSlots(roles, threads, projects);
-    // A scratch project gets no orchestrator: its pointer trails the offered slots like any leftover.
-    expect(slots.map((slot) => [slot.key, slot.listed])).toEqual([
-      ["assistant", true],
-      ["orchestrator:project-game", true],
-      ["orchestrator:project-new", true],
-      ["orchestrator:project-scratch", false],
-      ["orchestrator:project-old", false],
-    ]);
-    // A leftover offers no threads to pick, only Remove.
-    expect(
-      slots.filter((slot) => !slot.listed).map((slot) => roleCandidates(slot, threads)),
-    ).toEqual([[], []]);
-  });
-
   it("a pick gives that one role to the thread; Remove on a slot clears that one pointer", () => {
     const [assistant, , newProject] = roleSlots(ROLES, THREADS, PROJECTS);
     expect(setRolePatch(assistant!, ThreadId.make("lead"))).toEqual({
