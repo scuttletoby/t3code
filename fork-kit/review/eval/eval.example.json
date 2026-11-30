@@ -6,8 +6,8 @@
   "briefs": "briefs",
   "transcripts": [
     "~/.claude/projects/*/*.jsonl",
-    "~/.claude/projects/*/*/subagents/*.jsonl",
-    "~/.claude/projects/*/*/subagents/workflows/*/*.jsonl"
+    "~/.claude/projects/*/*/subagents/agent-*.jsonl",
+    "~/.claude/projects/*/*/subagents/workflows/wf_*/agent-*.jsonl"
   ],
   "prices": {
     "claude-opus-5-5": {
