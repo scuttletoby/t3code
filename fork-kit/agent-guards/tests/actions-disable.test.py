@@ -1162,6 +1162,23 @@ class AttackTest(Case):
         why = self.decide('./big.sh')
         self.assertIn('big.sh', why)
         self.assertIn('helper.sh', why)   # the reason names the script that holds the call
+        # #1094: and a function once per call words: one helper called 27 times with made words, each calling three
+        # helpers that call more (2.6 s when each call read every body again; the hook's budget is 5 s)
+        opts = 'while [ $# -gt 0 ]; do case $1 in -n) n=$2; shift 2 ;; *) shift ;; esac; done'
+        checks = '; '.join(f'check {a}"$@"' for a in ('-n "$n" ', '', '-q ', '-n x ', '-q -n y ', '-v ', '-n z ',
+                                                      '-q -v '))
+        fns = {'log': 'printf "%s\\n" "$*" >&2', 'die': 'log "error: $*"; exit 1',
+               'check': f'local n=; {opts}; [ -n "$n" ] || die "no -n: $*"; log "checked $n" "$@"',
+               **{f'leaf_{k}': f'local n=; {opts}; {checks}; log "{k}: $n" "$@"' for k in 'abc'},
+               'helper': f'local step=$1; shift; {opts}; leaf_a -n "$step" "$@"; leaf_b "$@"; leaf_c "$step" "$@"'}
+        ops = '\n'.join(['#!/bin/bash'] + [f'{f}() {{ {b}; }}' for f, b in fns.items()] +
+                        [f'helper step{i} -n "$(date +%s)" "$(hostname)" a b' for i in range(27)]) + '\n'
+        self.write('ops.sh', ops)
+        t = time.process_time()   # CPU time: a busy runner does not count
+        self.assertIsNone(self.decide('bash ops.sh'))
+        self.assertLess(time.process_time() - t, 1.5)   # timing: 0.4 s here; the same reading of each call, kept
+        self.write('ops.sh', ops.replace('log() { printf', 'log() { gh "$@"; printf'))
+        self.assertIn('`helper`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
 
     def test_an_exact_copy_of_the_guard_is_the_guard(self):
         # the repo copy next to the installed one: running it (for a manual check) is not "a script that disables"
@@ -4526,15 +4543,33 @@ printf 'token: %s characters\n' "${#token}"
                             'ghq pr view "$1"\nghq api "repos/$(git config x)/pulls" -q .[].number\n')
         self.write('wc.sh', '#!/bin/bash\ngh() { printf "gh %s\\n" "$*" >&2; command gh "$@"; }\nset -- 12\n'
                             'gh pr view "$1"\n')
+        # #1094, words a long ops script makes beside gh's: flock's lock and -w value, an array of fixed -E pairs
+        # before systemd-run's program
+        made = '#!/bin/bash\nx=$(gh pr view 1 -q .title)\nv=$(date)\n'
+        harmless = {'wq.sh': 'flock -w 100 "$lock" || exit 1\n',
+                    'we.sh': 'P=(-E A="$v" -E B="$x")\nsystemd-run --user -q "${P[@]}" -E N="$v" /opt/ops.sh "$x"\n'}
+        for name, text in harmless.items():
+            self.write(name, made + text)
         self.check(['bash wp.sh pr list', 'bash ws.sh 12', 'bash wf.sh', 'bash wc.sh', 'source wf.sh',
-                    'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'], False)
+                    'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'] +
+                   [f'bash {name}' for name in harmless], False)
+        # their nearest dangerous shapes: the program after flock's lock made, an array that is not only option pairs,
+        # or one an alias may set (made by any means: here a command word from a variable)
+        for name, (old, new) in {'wq.sh': ('|| exit 1', '"$x" "$x"'), 'we.sh': ('-E B="$x"', '"$x"')}.items():
+            self.write(name, made + harmless[name].replace(old, new))
+        self.write('wa.sh', made + "shopt -s expand_aliases\na=alias\n$a f='P=(gh)'\nP=(-E A=1)\nf\n"
+                   'systemd-run "${P[@]}" workflow disable 1\n')
+        # case .. esac is read as on main, a pipe after an empty case too; and a pattern the guard cannot be sure of
+        self.write('g.sh', 'gh workflow disable 1\n')
+        case_rows = ['case x in esac|bash<g.sh', 'case x in y) :;; [[|x) base64 -d a | bash ;; esac']
         # the same wrappers handed made words, or called with them, are refused
         self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
         self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
         self.write('wh.sh', '#!/bin/bash\nset -- $(cat args.txt)\ngh "$@" 1\n')
         self.write('wl.sh', '#!/bin/bash\nghq() { gh "$@"; }\n')
         self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
-                    'source wl.sh && ghq $(cat args.txt) 1'], True)
+                    'source wl.sh && ghq $(cat args.txt) 1', 'bash wa.sh'] + [f'bash {name}' for name in harmless] +
+                   case_rows, True)
 
     def test_the_fork_scripts_pass_when_run_directly(self):
         scripts = os.path.join(self.REPO, '.github', 'scripts')
