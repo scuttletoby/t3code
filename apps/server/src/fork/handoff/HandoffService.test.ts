@@ -860,6 +860,55 @@ describe("HandoffService", () => {
       );
 
       it.effect(
+        "a queued follow-up: the running turn is not held for it, and the follow-up holds its own calls",
+        () =>
+          Effect.gen(function* () {
+            const runTwo = RunId.make("run-2");
+            const state: Parameters<typeof harness>[0] = {
+              ...spentThread,
+              data: {
+                ...spentThread.data,
+                runs: [
+                  run({ status: "running", completedAt: null }),
+                  run({
+                    id: runTwo,
+                    ordinal: 2,
+                    status: "queued",
+                    startedAt: null,
+                    completedAt: null,
+                  }),
+                ],
+              },
+            };
+            const { sent, emit, cleanPause, ended } = yield* harness(state);
+            // Its end hands nothing off (the follow-up comes next), so the running turn's call runs.
+            expect(yield* cleanPause(bash)).toEqual({ kind: "run" });
+            state.data = {
+              ...state.data,
+              runs: [run(), run({ id: runTwo, ordinal: 2, status: "running", completedAt: null })],
+            };
+            yield* emit(runUpdated(run()), "handOffWhenDue", 1);
+            expect(messages(sent)).toEqual([]);
+            // The follow-up is read afresh, held, and its own end hands off naming only its call.
+            expect((yield* cleanPause(read)).kind).toBe("hold");
+            const followUpEnd = run({ id: runTwo, ordinal: 2 });
+            state.data = { ...state.data, runs: [run(), followUpEnd] };
+            // Each loop step counted from here: the follow-up's own turn end.
+            const next = (name: string) => (ended.get(`HandoffService.${name}`) ?? 0) + 1;
+            const [readAt, dueAt] = [next("readThread"), next("handOffWhenDue")];
+            yield* emit(runUpdated(followUpEnd), "readThread", readAt);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", dueAt);
+            const [message, ...rest] = messages(sent);
+            expect(rest).toEqual([]);
+            expect(message?.text).toContain(
+              "Clean pause: Paused before tool Read; it did not run.",
+            );
+            expect(message?.text).not.toContain("Nor did the call after it");
+          }),
+      );
+
+      it.effect(
         "a held turn that was stopped: the next turn's call drops the hold once, then reads nothing",
         () =>
           Effect.gen(function* () {
