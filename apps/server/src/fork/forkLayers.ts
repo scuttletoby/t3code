@@ -38,6 +38,7 @@ import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptMirror from "./promptMirror.ts";
+import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
@@ -145,6 +146,9 @@ export const layerRoutes = Layer.mergeAll(
   RemoteTaskPrompts.layer,
   // A parent here whose task on a linked machine waits there on a prompt: woken once per prompt.
   RemoteTaskPromptWakes.layer,
+  // A parent here whose task's linked machine has not answered for 10 minutes: told once, and once
+  // when it answers again (placement P10).
+  RemoteTaskMachineLost.layer,
   // POST/GET /api/fork/delegate: the slot filler starts and counts a thread's children; a session token only.
   FillerDelegate.layer,
   // A parent here whose task's thread here waits on an approval, secret or pairing card.
