@@ -172,6 +172,8 @@ const harness = (state: {
   gate?: Layer.Layer<SlotGate.SlotGate>;
   /** The server's account order (none: no order, the default). */
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
+  /** The owner's per-thread rules for the order (none: every thread follows it). */
+  accountThreadRules?: ServerSettingsValue["accountThreadRules"];
   /**
    * Each listed account's weekly usage in percent, or `stale`; read at each pace. None: a server
    * without a usage pacer (and no providers listed).
@@ -376,6 +378,8 @@ const harness = (state: {
           handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.settings },
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
+          accountThreadRules:
+            state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -899,6 +903,8 @@ describe("HandoffService", () => {
       ],
       ["the thread's account with room", { accounts: { [thread]: 40, [otherInstanceId]: 10 } }],
       ["the other account turned off", { providerInstances: otherInstanceConfig(false) }],
+      ["the thread pinned to its account", { accountThreadRules: { [threadId]: "pin" } }],
+      ["the thread's rule pause", { accountThreadRules: { [threadId]: "pause" } }],
     ] as const)("%s: below the size a turn end sends nothing", ([, over]) =>
       Effect.gen(function* () {
         const { sent, emit } = yield* harness({ ...spentThread, ...over } as typeof spentThread);
@@ -927,6 +933,24 @@ describe("HandoffService", () => {
             `Account order: ${otherInstanceId} is at its limit (Weekly 100% used), so the new session runs on ${thread}`,
           );
         }),
+    );
+
+    it.effect("a size handoff of a pinned thread stays on its spent account and says why", () =>
+      Effect.gen(function* () {
+        const { sent, emit } = yield* harness({
+          ...spentThread,
+          data: projection({ usedTokens: 160_000 }),
+          accountThreadRules: { [threadId]: "pin", "another-thread": "follow" },
+        });
+        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        const [message] = messages(sent);
+        expect(message?.modelSelection).toEqual(modelSelection);
+        expect(message?.text).toContain(
+          `Account order: ${thread} is at its limit (Weekly 100% used), but the thread is pinned to its account (accountThreadRules), so the order moves nothing: the new session runs on ${thread}.`,
+        );
+      }),
     );
 
     it.effect("a size handoff with no account to move to stays and says why", () =>
