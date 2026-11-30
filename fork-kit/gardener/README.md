@@ -193,6 +193,22 @@ All report only, and none needs root. Options as in each script's header.
   Targets of other repositories in the same status file are left to the project that reads them. Findings name
   the status file by its base name only (the report may be a public issue).
 
+- **ci-cost**: what GitHub Actions spent on the project's own repository's pull requests merged in the last `days`
+  (7, from today's UTC date; `branch`: only those into one base branch). A pull request's cost is the job time of
+  the runs on its head branch from its opening to its merge (runs of its head repository only): every job of every
+  attempt, completed minus started, skipped jobs not counted. That is runner time, not billed minutes. Earlier
+  attempts of a re-run run are re-run time; the last attempt of a cancelled run is cancelled time.
+  `ci-cost.summary` (info) gives the pull requests, job minutes (total, median, most), runs, re-runs and cancelled
+  runs with their minutes. Thresholds, all off by default: `maxMinutesPerPr` (`ci-cost.pr-over`, warn, `#N`),
+  `maxRerunShare` and `maxCancelledShare` (a share of the window's runs, 0 to 1: `ci-cost.reruns`,
+  `ci-cost.cancelled`, warn). GitHub REST: `gh api rate_limit` (free), the closed pull requests newest first until
+  one was updated before the window, then per merged pull request its branch's runs and per run its jobs, at most
+  `maxCalls` (600) calls a run, none below `minRemaining` (1000) left this hour; give the check about half a second
+  a call in its `timeoutSeconds`. The cache (in `cacheDir`) keeps each finished run's job time and each pull request
+  whose runs were all finished, so a day's run reads only what was merged since; a run still going is read again
+  next time, and so is one re-run after it was read. A run cut off by `maxCalls` or `minRemaining` reports what it
+  read (`ci-cost.partial`, warn) and the next run goes on. A GitHub error fails the check and writes nothing; an
+  old, broken or other-repository cache is read as empty, a newer one is not used and not overwritten. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
