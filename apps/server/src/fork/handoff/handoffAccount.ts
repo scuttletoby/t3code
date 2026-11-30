@@ -184,10 +184,13 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
     };
   }
   if (heldBack) {
+    // The new session keeps the thread's own account (when T3 lists it), so a handoff sent
+    // anyway does not move it a second time in the window, as in the setting-with-room case.
+    const stay = thread === undefined ? from : input.threadInstanceId;
     return {
-      selection: input.selection,
+      selection: { ...input.selection, instanceId: stay },
       due: false,
-      note: `${full}, but ${heldNote(input.lastMove!.move)}, so it stays on ${from}.`,
+      note: `${full}, but ${heldNote(input.lastMove!.move)}, so it stays on ${stay}.`,
     };
   }
   return {
