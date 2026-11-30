@@ -23,6 +23,7 @@ const WHOLE_ONLY = [
   "placementNeeds",
   "playtest",
   "reviewRules",
+  "roleQuestionsWait",
   "stopFinishedChildren",
   "threadRoles",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
