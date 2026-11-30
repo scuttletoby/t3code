@@ -254,7 +254,9 @@ TOOLS = ("  tools:1) printf 'SYSTEMD_RUN %s\\nSYSTEMCTL %s\\n' \"$(shown \"$SYST
 B_ANCHOR = '  b=$real\n  resolv_bind=$b:$resolv\n'
 # Its traps, as launcher_tripwires reads them (quotes and backslashes out): each cleans up or exits, on EXIT or a signal.
 TRAPS = ('trap rm -rf --one-file-system -- $(printf %q $tmp) EXIT', 'trap exit 129 HUP', 'trap exit 130 INT',
-         'trap exit 143 TERM', 'trap rm -f -- $(printf %q $env_file) EXIT',
+         'trap exit 143 TERM',
+         # start's env file, and the copy a refused lane-start made (lane_copy_go, the launcher's own function)
+         'trap rm -f -- $(printf %q $env_file); lane_copy_go EXIT',
          # check-net's two canaries (issue #243), removed however it ends
          'trap rm -f -- $(printf %q $CANARY_DIR/fork-fleet-canary) $(printf %q $CANARY_DIR/fork-fleet-canary-group) EXIT')
 # Ways bash runs code later, at a time of its own, or loads it (none in the launcher): mapfile's and readarray's -C

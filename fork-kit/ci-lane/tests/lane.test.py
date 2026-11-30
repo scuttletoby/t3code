@@ -153,7 +153,7 @@ class FakeLauncher:
     def start(self, name, sha, job, run_no):
         if self.refuse:
             raise lane.LaunchError(f'lane-start {name}: exit 1: no free runner user')
-        if name in self.units:
+        if name in self.units:       # the launcher refuses a NAME whose unit exists (running or done)
             self.refused.append(name)
             raise lane.LaunchError(f'lane-start {name}: exit 1: a unit of this name exists')
         if self.order is not None:
@@ -163,7 +163,10 @@ class FakeLauncher:
                             'result': {'state': 'running'}}
 
     def result(self, name):
-        return copy.deepcopy(self.units[name]['result']) if name in self.units else {'state': 'gone'}
+        """Like the launcher: every answer but gone names the whole commit lane-start ran (unless a test set one)."""
+        if name not in self.units:
+            return {'state': 'gone'}
+        return {'sha': self.units[name]['sha'], **copy.deepcopy(self.units[name]['result'])}
 
     def stop(self, name):
         self.stopped.append(name)
@@ -403,7 +406,9 @@ class Verdict(Case):
 
     def test_judge_alone(self):
         job = plans.Job('kit', 1, 2, 'Kit {shard}', 'K', ['fork-kit/'])
-        ok = {'state': 'done', 'exit': 0, 'records': records(PR1, 'kit', 1, 2, 1)}
+        ok = {'state': 'done', 'sha': PR1, 'exit': 0, 'records': records(PR1, 'kit', 1, 2, 1)}
+        self.assertEqual(lane.judge({**ok, 'sha': PR1[:12] + 'e' * 28}, PR1, job, 1)[0], 'failed')  # another commit
+        self.assertEqual(lane.judge({k: v for k, v in ok.items() if k != 'sha'}, PR1, job, 1)[0], 'failed')
         self.assertEqual(lane.judge(ok, PR1, job, 1)[0], 'passed')
         self.assertEqual(lane.judge(ok, PR1, job, 2)[0], 'failed')
         self.assertEqual(lane.judge({**ok, 'exit': 3}, PR1, job, 1), ('failed', 'exit 3'))
@@ -413,7 +418,7 @@ class Verdict(Case):
         job = plans.Job('kit', 1, 2, 'Kit {shard}', 'K', ['fork-kit/'])
 
         def got(**over):
-            return {'state': 'done', 'exit': 0, 'records': records(PR1, 'kit', 1, 2, 1, **over)}
+            return {'state': 'done', 'sha': PR1, 'exit': 0, 'records': records(PR1, 'kit', 1, 2, 1, **over)}
 
         def one(**over):
             return got(results=[result('t1', **over), result('t2')])
@@ -451,7 +456,7 @@ class Verdict(Case):
             'a result not owed': got(results=[result('t1'), result('t2'), result('t3')]),
             'a result not an object': got(results=[result('t1'), result('t2'), 'x']),
             'results not a list': got(results={'t1': result('t1')}),
-            'records not an object': {'state': 'done', 'exit': 0, 'records': []},
+            'records not an object': {'state': 'done', 'sha': PR1, 'exit': 0, 'records': []},
             'exit true': {**got(), 'exit': True},
         }
         for what, answer in bad.items():
@@ -525,6 +530,33 @@ class Lost(Case):
             self.assertEqual(self.launcher.stopped, [])
             self.tick(minutes=40)
         self.assertEqual(len(self.launcher.stopped), 6)
+
+    def test_a_job_whose_setup_failed_is_lost_not_failed(self):
+        """lane-result's `error` (no checkout, a tool missing: no test ran): lost, one retry, never a failure."""
+        self.tick()
+        self.launcher.finish(self.unit(PR1, 'kit-1', 1), {'state': 'error', 'why': 'setup'})
+        self.tick()
+        job = self.state['heads'][PR1]['jobs']['kit:1']
+        self.assertEqual((job['attempt'], job['state']), (2, 'running'))
+        self.assertIn('its setup failed', job['why'])
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.started)
+        self.launcher.pass_all()
+        self.tick()
+        self.assertEqual(self.conclusion(PR1), 'success')
+
+    def test_a_unit_of_another_commit_with_the_same_12_hex_is_never_this_jobs(self):
+        """The NAME holds 12 hex of the commit: an answer that names another whole commit is not this job's, even a
+        pass; it is lost (its retry runs under a name of its own), never judged."""
+        self.tick()
+        name = self.unit(PR1, 'kit-1', 1)
+        other = PR1[:12] + 'e' * 28
+        self.launcher.finish(name, {'state': 'done', 'sha': other, 'exit': 0,
+                                    'records': records(other, 'kit', 1, 2, 1)})
+        self.tick()
+        job = self.state['heads'][PR1]['jobs']['kit:1']
+        self.assertEqual(job['attempt'], 2)
+        self.assertIn('another commit', job['why'])
+        self.assertTrue(any(line.startswith('LOST ') for line in self.lines))
 
     def test_a_start_refused_three_times_is_lost(self):
         self.launcher.refuse = True
@@ -642,6 +674,54 @@ class State(Case):
         self.assertEqual(self.launcher.started, started)
         self.assertEqual(len(self.gh.checks), 2)
 
+    def test_stopped_after_a_start_before_the_journal_the_unit_is_adopted(self):
+        """The launcher started the jobs, then the tick stopped before it wrote its journal: next tick each start is
+        refused (the unit is there), and the lane takes that unit as its own, since its name is this commit, part,
+        shard and attempt and only this lane starts lane units. Each job runs once, is never lost for it, and its
+        result counts."""
+        self.launcher.refuse = True
+        self.tick()                                        # checks posted, jobs queued
+        journal = copy.deepcopy(self.state)
+        self.launcher.refuse = False
+        self.tick()                                        # started...
+        started = list(self.launcher.started)
+        self.assertEqual(len(started), 6)
+        self.state.clear()
+        self.state.update(journal)                         # ...but that tick's journal was never written
+        self.tick()
+        self.assertEqual(self.launcher.started, started)   # nothing started twice
+        jobs = [j for h in self.state['heads'].values() for j in h['jobs'].values()]
+        self.assertEqual(sorted(j['name'] for j in jobs), sorted(started))
+        self.assertTrue(all(j['state'] == 'running' and j['attempt'] == 1 for j in jobs))
+        self.assertTrue(any(line.startswith('ADOPTED ') for line in self.lines))
+        self.launcher.pass_all()
+        self.tick()
+        self.assertEqual((self.conclusion(MAIN), self.conclusion(PR1)), ('success', 'success'))
+
+    def test_a_refused_start_whose_unit_ran_another_commit_is_not_adopted(self):
+        """Refused, and the unit of that NAME ran another commit with the same 12 hex: not this job's, so the
+        refusal counts; one whose setup failed is this job's all the same (adopted, then lost)."""
+        self.launcher.refuse = True
+        self.tick()
+        self.launcher.refuse = False
+        name = self.unit(PR1, 'kit-1', 1)
+        self.launcher.units[name] = {'sha': PR1[:12] + 'e' * 28, 'part': 'kit', 'shard': 1, 'of': 2, 'run': 1,
+                                     'result': {'state': 'running'}}
+        self.tick()
+        job = self.state['heads'][PR1]['jobs']['kit:1']
+        self.assertEqual((job['state'], job['tries']), ('queued', 2))   # this refusal counted, as the first did
+        self.launcher.units[name]['sha'] = PR1
+        self.launcher.units[name]['result'] = {'state': 'error', 'why': 'setup'}
+        self.tick()
+        self.assertTrue(any(line.startswith(f'ADOPTED {PR1[:12]} kit:1') for line in self.lines))
+
+    def test_a_refused_start_whose_unit_is_not_there_still_counts(self):
+        """Refused and no unit of that name (no free runner user): a try, as before; the lookup never adopts."""
+        self.launcher.refuse = True
+        self.tick()
+        job = self.state['heads'][PR1]['jobs']['kit:1']
+        self.assertEqual((job['state'], job['tries']), ('queued', 1))
+
     def test_empty_journal_with_a_completed_check_runs_nothing(self):
         self.tick()
         self.launcher.pass_all()
@@ -701,6 +781,26 @@ class State(Case):
         self.tick()
         self.assertEqual(self.conclusion(PR1), 'failure')
 
+    def test_a_lost_journal_reads_a_failed_setup_as_lost_and_another_commit_as_none(self):
+        """Rebuilt after a lost journal: attempt 1's `error` gives the one retry, attempt 2's gives Actions; a unit
+        of another commit (the same 12 hex) is no unit of this job: the retry."""
+        self.tick()
+        self.launcher.finish(self.unit(PR1, 'kit-1', 1), {'state': 'error', 'why': 'setup'})
+        self.launcher.finish(self.unit(PR1, 'kit-2', 1), {'state': 'done', 'sha': PR1[:12] + 'e' * 28, 'exit': 1})
+        self.state = empty()
+        self.tick()
+        jobs = self.state['heads'][PR1]['jobs']
+        for key in ('kit:1', 'kit:2'):
+            with self.subTest(key=key):
+                self.assertEqual(jobs[key]['attempt'], 2)
+                self.assertNotEqual(jobs[key]['state'], 'failed')
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.started)
+        self.assertNotEqual(self.conclusion(PR1), 'failure')
+        self.launcher.finish(self.unit(PR1, 'kit-1', 2), {'state': 'error', 'why': 'setup'})
+        self.state = empty()
+        self.tick()
+        self.assertEqual(self.state['heads'][PR1]['jobs']['kit:1']['state'], 'fallback')
+
     def test_a_lost_journal_with_retries_running_starts_no_name_twice(self):
         self.tick()
         del self.launcher.units[self.unit(PR1, 'workflows-1', 1)]
@@ -744,10 +844,11 @@ class State(Case):
             self.tick()
         self.assertEqual(len(self.launcher.started), len(set(self.launcher.started)))
         self.assertTrue(self.launcher.refused)           # the launcher refused the names that exist
-        self.assertEqual({j['attempt'] for j in self.state['heads'][PR1]['jobs'].values()}, {2})
+        jobs = self.state['heads'][PR1]['jobs'].values()
+        self.assertEqual({(j['attempt'], j['state'], j['tries']) for j in jobs}, {(1, 'running', 0)})  # adopted
         self.launcher.pass_all()
         self.tick()
-        self.assertEqual(self.conclusion(PR1), 'success')  # attempt 2's own complete records
+        self.assertEqual(self.conclusion(PR1), 'success')  # attempt 1's own complete records
 
     def test_the_journal_is_saved_after_each_start_and_each_verdict(self):
         self.tick()
