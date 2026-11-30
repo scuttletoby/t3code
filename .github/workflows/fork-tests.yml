@@ -1094,9 +1094,10 @@ jobs:
       # A push to main or Fork tests daily (a schedule, on main) saves on a miss. The key holds the runner's rustc
       # and has no restore keys on purpose (a target dir built by another rustc is rebuilt anyway and only grows the
       # entry), so after a runner-image rustc update the daily run saves the new key within a day, even when no
-      # push runs these steps.
+      # push runs these steps. No `!cancelled()` here, unlike the steps above: a cache is saved only when every Lint
+      # step before it passed (fork-ci-cache-keys.cjs), so a red Lint saves nothing.
       - name: Save Cargo cache
-        if: ${{ !cancelled() && steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' }}
+        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
