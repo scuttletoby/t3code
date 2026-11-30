@@ -11,6 +11,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedString } from "./baseSchemas.ts";
 import { HandoffSettingsFromSettingsFile, HandoffSettingsPatch } from "./handoff.ts";
+import { HostToolsSettingsFromSettingsFile, HostToolsSettingsPatch } from "./forkHostTools.ts";
 import {
   MCP_CARRIED_PROFILES_APPLY,
   MCP_PROFILE_ALL,
@@ -50,6 +51,11 @@ import {
 } from "./stopFinishedChildren.ts";
 import { LanesSettingsFromSettingsFile, LanesSettingsPatch } from "./forkLanes.ts";
 import {
+  ACCOUNT_THREAD_RULES_MAX,
+  AccountThreadRulesFromSettingsFile,
+  AccountThreadRulesPatch,
+} from "./forkAccountThreadRules.ts";
+import {
   AccountOrder,
   AccountOrderFromSettingsFile,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
@@ -68,9 +74,11 @@ import {
 } from "./waitFor.ts";
 
 export * from "./assistant.ts";
+export * from "./forkAccountThreadRules.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
+export * from "./forkHostTools.ts";
 export * from "./forkIssuesConfig.ts";
 export * from "./forkMcpProfileFacts.ts";
 export * from "./forkOwnerQuestions.ts";
@@ -120,6 +128,8 @@ export const ForkServerSettingsFields = {
   ),
   /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
+  accountThreadRules: AccountThreadRulesFromSettingsFile,
   /** Waits (`wait_for`); off by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
@@ -175,8 +185,15 @@ export const ForkServerSettingsFields = {
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
+  /** A pull request a delegated child links is watched for its parent (issue 851); off. */
+  childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
+  /**
+   * Host tools (issue 885): which linked computers are off and which projects may use them; no
+   * project. A bad value reads as every computer off and no project, kept as written.
+   */
+  hostTools: HostToolsSettingsFromSettingsFile,
   /**
    * A role thread's question call waits for the owner, as upstream's does (issue 808). `false` keeps
    * it as an open owner question and the call returns "not answered yet" at once.
@@ -198,6 +215,8 @@ export const ForkServerSettingsPatchFields = {
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
+  /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
+  accountThreadRules: Schema.optionalKey(AccountThreadRulesPatch),
   waitFor: Schema.optionalKey(WaitForSettingsPatch),
   /** Strict: a save refuses a bad check (reading the file drops it with a warning). */
   waitChecks: Schema.optionalKey(WaitChecks),
@@ -234,8 +253,11 @@ export const ForkServerSettingsPatchFields = {
   assistant: Schema.optionalKey(AssistantSettingsPatch),
   /** Strict: a save refuses a bad value or an unknown field. */
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
+  childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
+  /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
+  hostTools: Schema.optionalKey(HostToolsSettingsPatch),
   roleQuestionsWait: Schema.optionalKey(Schema.Boolean),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
@@ -261,6 +283,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingLowerEffort: "replace",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
+  // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
+  accountThreadRules: { replaceEntries: { maxEntries: ACCOUNT_THREAD_RULES_MAX } },
   waitFor: "merge-fields",
   // A check left out of the patch is removed.
   waitChecks: "replace",
@@ -293,8 +317,12 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   threadRoles: { fields: { assistant: "replace", orchestrators: { replaceEntries: {} } } },
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
+  childPullRequestWatch: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
+  // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
+  // sees the value that is saved; two saves at once, the last one wins.
+  hostTools: "replace",
   roleQuestionsWait: "replace",
 };
 
@@ -312,6 +340,8 @@ export const ForkClientSettingsFields = {
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Work panel: CI and capacity in a thread's side panel, next to its sub-agents; off. */
   workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
+  assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 };
 
 /** A client settings save's fork fields: left out keeps the stored value. */
@@ -319,6 +349,7 @@ export const ForkClientSettingsPatchFields = {
   calmSidebarEnabled: Schema.optionalKey(Schema.Boolean),
   ownerQuestionsPage: Schema.optionalKey(Schema.Boolean),
   workPanelEnabled: Schema.optionalKey(Schema.Boolean),
+  assistantChatView: Schema.optionalKey(Schema.Boolean),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */

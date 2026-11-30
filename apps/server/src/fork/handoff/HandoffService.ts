@@ -5,6 +5,7 @@
  * `dispatchHandoff`, which drops or cancels a late one.
  */
 import {
+  accountThreadRuleOf,
   CommandId,
   MessageId,
   type OrchestrationV2Run,
@@ -37,7 +38,13 @@ import * as SlotGate from "../../slots/SlotGate.ts";
 import * as AccountOrder from "../../usage/accountOrder.ts";
 import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../../usage/UsageReadingsHistory.ts";
-import { handoffAccountPlan } from "./handoffAccount.ts";
+import {
+  type AccountMove,
+  accountMoveOf,
+  type HandoffAccountInput,
+  handoffAccountPlan,
+} from "./handoffAccount.ts";
+import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
 import {
   HANDOFF_AGENT_MARKER,
   HANDOFF_WRITE_STOP_REASON,
@@ -197,6 +204,9 @@ export const make = Effect.gen(function* () {
   const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const commandSource = yield* HandoffCommand.HandoffCommand;
+  // Each thread's last move off an account (handoffAccountMoves.ts); the layer gives it, a test
+  // without one keeps no moves.
+  const accountMoves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
   // One per waiting thread; any event of that thread completes it, so the wait reads again.
   const wakes = new Map<ThreadId, Deferred.Deferred<void>>();
   // Completed by a request or run change of any thread (a child's request shows on its parent), so
@@ -233,9 +243,9 @@ export const make = Effect.gen(function* () {
     Effect.logInfo("handoff waits for an agent slot", { threadId, detail: outcome.detail });
 
   /**
-   * Where the new session runs by the account order that applies (handoffAccount.ts); null when no
-   * order applies or there is no pacer. Read at every step, as the rest of the thread: the send
-   * uses the paces of its own moment. A read that fails moves nothing.
+   * The account order's plan (handoffAccount.ts), read at every step; null: no order or no pacer.
+   * A read that fails moves nothing. The last kept move holds the thread until its window resets;
+   * `keep` is the move to keep once this plan's handoff is sent.
    */
   const accountPlan = Effect.fn("HandoffService.accountPlan")(
     function* (
@@ -260,14 +270,22 @@ export const make = Effect.gen(function* () {
           handoffInstanceBlocked(current, thread.projectId, id),
         )).flatMap((one) => (one === null ? [] : [one.instanceId])),
       );
-      return handoffAccountPlan({
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const lastMove = Option.isNone(accountMoves)
+        ? null
+        : yield* accountMoves.value.last(thread.id);
+      const input: HandoffAccountInput = {
         order,
         threadInstanceId: thread.modelSelection.instanceId,
         selection,
         providers: yield* providerRegistry.getProviders,
         stateOf: (id) => states.get(id) ?? AccountOrder.accountStateOf(undefined),
         blocked,
-      });
+        rule: accountThreadRuleOf(current.accountThreadRules, thread.id),
+        ...(lastMove === null ? {} : { lastMove: { move: lastMove, nowMs } }),
+      };
+      const plan = handoffAccountPlan(input);
+      return plan === null ? null : { ...plan, keep: accountMoveOf(input, plan, nowMs) };
     },
     (effect, _current, thread) =>
       effect.pipe(
@@ -316,14 +334,49 @@ export const make = Effect.gen(function* () {
     return { ...resolved, account, records: yield* withStores(readHandoffRecords(threadId)) };
   });
 
+  /**
+   * Keeps a sent handoff's move off a spent account, so the thread moves once per reset window.
+   * After the send: a send that did not happen keeps nothing, and a stop or a failed write between
+   * the two costs at most one more move later, never a thread held on a spent account.
+   */
+  const keepAccountMove = (threadId: ThreadId, move: AccountMove) =>
+    Option.isNone(accountMoves)
+      ? Effect.void
+      : accountMoves.value.keep(threadId, move).pipe(
+          Effect.catch((detail) =>
+            Effect.logWarning("handoff: the account move was not kept; it may move again", {
+              threadId,
+              detail,
+            }),
+          ),
+        );
+
   const send = Effect.fn("HandoffService.send")(function* (
     threadId: ThreadId,
     run: OrchestrationV2Run,
     ids: { readonly commandId: string; readonly messageId: string },
     read: NonNullable<Effect.Success<ReturnType<typeof readThread>>>,
+    reason: HandoffReason,
     command: HandoffCommand.HandoffCommandResult | undefined,
     agent?: HandoffAgentResult,
   ) {
+    // An `account` handoff whose send-time plan no longer moves the session (the target went
+    // stale or spent during the write turn) sends nothing below the size backstop: a fresh
+    // session on the spent account is what it was to avoid. The old session carries on.
+    if (reason === "account" && read.account?.due !== true) {
+      const size = handoffThreadFacts(read.records).usedTokens;
+      if (size === undefined || !Number.isFinite(size) || size < read.settings.sizeTokens) {
+        yield* Effect.logInfo(
+          "handoff not sent: the account order no longer moves the new session; the old session carries on",
+          {
+            threadId,
+            runId: run.id,
+            ...(read.account?.note === undefined ? {} : { note: read.account.note }),
+          },
+        );
+        return "not-due" as const;
+      }
+    }
     const firstSends = new Set(
       read.records.runs.flatMap((other) => {
         const parsed = parseHandoffMessageId(threadId, other.userMessageId);
@@ -340,7 +393,7 @@ export const make = Effect.gen(function* () {
         ...read.account.moved,
       });
     }
-    return yield* withStores(
+    const outcome = yield* withStores(
       dispatchHandoff({
         type: "message.dispatch",
         commandId: CommandId.make(ids.commandId),
@@ -385,6 +438,10 @@ export const make = Effect.gen(function* () {
         dispatchMode: { type: "start_immediately" },
       }),
     );
+    if (outcome === "sent" && read.account?.keep != null) {
+      yield* keepAccountMove(threadId, read.account.keep);
+    }
+    return outcome;
   });
 
   /** A handoff's place in the gate's line while it waits for a slot; left when it stops waiting. */
@@ -404,10 +461,11 @@ export const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     ids: { readonly commandId: string; readonly messageId: string },
     first: NonNullable<Effect.Success<ReturnType<typeof readThread>>>,
+    reason: HandoffReason,
     agent: HandoffAgentResult,
     waiting: Waiting,
   ) {
-    let outcome = yield* send(threadId, run, ids, first, undefined, agent);
+    let outcome = yield* send(threadId, run, ids, first, reason, undefined, agent);
     if (waitsForSlot(outcome)) yield* logSlotWait(threadId, outcome);
     while (waitsForSlot(outcome)) {
       waiting.key = handoffPlace(ids.commandId).key;
@@ -419,7 +477,7 @@ export const make = Effect.gen(function* () {
       // Read again at each try: part 1 is T3's state at the send, and a thread off now sends nothing.
       const again = yield* readThread(threadId);
       if (again === null) return "dropped" as const;
-      outcome = yield* send(threadId, run, ids, again, undefined, agent);
+      outcome = yield* send(threadId, run, ids, again, reason, undefined, agent);
     }
     return outcome;
   });
@@ -707,10 +765,11 @@ export const make = Effect.gen(function* () {
           messageId: `${HANDOFF_MESSAGE_PREFIX}${threadId}:${source.id}${parsed.loud ? HANDOFF_LOUD_SUFFIX : ""}`,
         },
         read,
+        trigger,
         agent,
         waiting,
       );
-      if (outcome !== "sent") {
+      if (outcome !== "sent" && outcome !== "not-due") {
         yield* Effect.logWarning("handoff write turn spent, nothing sent: the thread moved on", {
           threadId,
           runId: write.id,
@@ -730,8 +789,9 @@ export const make = Effect.gen(function* () {
   );
 
   /**
-   * At the size backstop after a write turn T3 had to stop (and no handoff since): the fallback at
-   * once, so a slow provider cannot keep the thread growing behind write turn after write turn.
+   * At the size backstop or an `account` handoff, after a write turn T3 had to stop (and no
+   * handoff since): the fallback at once, so a slow provider cannot keep the thread growing behind
+   * write turn after write turn, nor spend more of a spent account.
    */
   const lastWriteTimedOut = Effect.fn("HandoffService.lastWriteTimedOut")(function* (
     threadId: ThreadId,
@@ -927,7 +987,7 @@ export const make = Effect.gen(function* () {
         let agentResult: HandoffAgentResult | undefined;
         if (source === "agent") {
           if (
-            decision.reason === "size" &&
+            (decision.reason === "size" || decision.reason === "account") &&
             (yield* lastWriteTimedOut(threadId, read.records.runs))
           ) {
             agentResult = { ok: false, reason: "the last write turn did not end in time" };
@@ -973,7 +1033,15 @@ export const make = Effect.gen(function* () {
             outcome = written;
           }
         }
-        outcome ??= yield* send(threadId, run, ids, read, commandResult, agentResult);
+        outcome ??= yield* send(
+          threadId,
+          run,
+          ids,
+          read,
+          decision.reason,
+          commandResult,
+          agentResult,
+        );
         while (waitsForSlot(outcome)) {
           if (waiting.key !== handoffPlace(place).key) yield* leavePlace(waiting);
           waiting.key = handoffPlace(place).key;
@@ -990,7 +1058,7 @@ export const make = Effect.gen(function* () {
           if (agentResult === undefined) break;
           const again = yield* readThread(threadId);
           if (again === null) return;
-          outcome = yield* send(threadId, run, ids, again, undefined, agentResult);
+          outcome = yield* send(threadId, run, ids, again, decision.reason, undefined, agentResult);
         }
         if (!waitsForSlot(outcome)) return;
       }
@@ -1342,6 +1410,8 @@ export const layer = Layer.effect(
   ),
 ).pipe(
   Layer.provide(HandoffCommand.layer),
+  // Each thread's last move off an account, in the server's state folder.
+  Layer.provide(HandoffAccountMoves.layer),
   Layer.provide(ProjectionStore.layer),
   // The runtime's own outbox (orchestration-v2/runtimeLayer.ts): layers memoize by reference, so
   // `awaitSettled` hears the effect worker settle a row.

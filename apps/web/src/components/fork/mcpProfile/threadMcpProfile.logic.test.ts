@@ -13,6 +13,7 @@ import {
   threadMcpProfile,
   threadMcpProfileText,
   threadPickEffect,
+  threadPickMark,
 } from "./threadMcpProfile.logic";
 
 const fromFile = Schema.decodeUnknownSync(ServerSettings);
@@ -203,6 +204,7 @@ describe("what a pick gives a thread", () => {
     expect(wide).toEqual({
       text: "With this pick the thread gets Servers: all · T3 tools: all. That is more than the parent's narrow (Servers: docs · T3 tools: all): a pick is never cut down to the parent's, so this thread gets the wider set.",
       widerThanParent: true,
+      mayBeWiderThanParent: false,
     });
     // The text matches what the resolver then gives the thread: the pick, not cut down.
     const picked = fromFile({
@@ -221,6 +223,7 @@ describe("what a pick gives a thread", () => {
     expect(threadPickEffect(settings, "child", "narrow", shells, NO_FACTS)).toEqual({
       text: "With this pick the thread gets Servers: docs · T3 tools: all.",
       widerThanParent: false,
+      mayBeWiderThanParent: false,
     });
     expect(threadPickEffect(settings, "parent", "all", shells, NO_FACTS).widerThanParent).toBe(
       false,
@@ -244,6 +247,7 @@ describe("what a pick gives a thread", () => {
     expect(threadPickEffect(settings, "elsewhere", "all", shells, NO_FACTS)).toEqual({
       text: "With this pick the thread gets Servers: all · T3 tools: all. This thread is not loaded here, so whether that is more than its parent has cannot be told; a pick is never cut down to the parent's.",
       widerThanParent: false,
+      mayBeWiderThanParent: true,
     });
     expect(
       threadPickEffect(settings, "child", "all", [shell("child", "gone")], NO_FACTS).text,
@@ -251,6 +255,79 @@ describe("what a pick gives a thread", () => {
     const missing = threadPickEffect(settings, "child", "lean", shells, NO_FACTS);
     expect(missing.text).toMatch(
       /^With this pick the thread cannot start: MCP profile "lean" is not set up/,
+    );
+  });
+});
+
+describe("a pick when the parent's limit cannot be worked out", () => {
+  // `nothing` keeps no server, no T3 tool and no built-in tool: within any parent's set.
+  const settings = fromFile({
+    mcpProfiles: { ...PROFILES, nothing: { servers: [], t3Tools: [], builtinTools: "none" } },
+    mcpThreadProfiles: { parent: "narrow" },
+  });
+  const shells = [shell("parent"), shell("child", "parent")];
+  const LATE: McpProfileFacts = {
+    _tag: "Unknown",
+    message: "The server did not answer in time, so the MCP profile it applies is not known here.",
+  };
+
+  it("a pick that keeps anything may be wider; one that keeps nothing cannot be", () => {
+    const all = threadPickEffect(settings, "child", "all", shells, LATE);
+    expect(all).toMatchObject({ widerThanParent: false, mayBeWiderThanParent: true });
+    expect(all.text).toMatch(/cannot be told \(its parent's profile cannot be worked out here\)/);
+    expect(threadPickEffect(settings, "child", "narrow", shells, LATE)).toMatchObject({
+      mayBeWiderThanParent: true,
+    });
+    expect(threadPickEffect(settings, "child", "nothing", shells, LATE)).toMatchObject({
+      widerThanParent: false,
+      mayBeWiderThanParent: false,
+    });
+    // A thread not loaded here: its parent cannot be told either.
+    expect(threadPickEffect(settings, "elsewhere", "all", shells, NO_FACTS)).toMatchObject({
+      mayBeWiderThanParent: true,
+    });
+  });
+
+  it("is never 'may be wider' when the parent's limit is known, or the thread has no parent", () => {
+    for (const name of ["all", "narrow"]) {
+      expect(threadPickEffect(settings, "child", name, shells, NO_FACTS).mayBeWiderThanParent).toBe(
+        false,
+      );
+      expect(threadPickEffect(settings, "parent", name, shells, LATE).mayBeWiderThanParent).toBe(
+        false,
+      );
+    }
+    expect(threadPickEffect(settings, "child", "lean", shells, LATE).mayBeWiderThanParent).toBe(
+      false,
+    );
+  });
+
+  it("the menu labels each pick that may be wider, as plainly as one that is (#102)", () => {
+    const [item] = mcpProfileMenuItems(mcpProfileMenuState(settings, "child", shells, LATE, true));
+    expect(item!.label).toBe("MCP profile: unknown");
+    const pick = (name: string) =>
+      item!.children!.find((c) => c.id === `mcp-profile:pick:${name}`)!;
+    for (const name of ["all", "docs", "narrow"]) {
+      expect(pick(name)).toMatchObject({
+        label: `${name} (may be wider than its parent's)`,
+        detail: threadPickEffect(settings, "child", name, shells, LATE).text,
+      });
+    }
+    expect(pick("nothing").label).toBe("nothing");
+    // A top thread has no parent to be wider than.
+    const [top] = mcpProfileMenuItems(mcpProfileMenuState(settings, "parent", shells, LATE, true));
+    expect(top!.children!.find((c) => c.id === "mcp-profile:pick:all")!.label).toBe("all");
+  });
+
+  it("one mark for the menu and Settings: wider, may be wider, or none", () => {
+    expect(threadPickMark(threadPickEffect(settings, "child", "all", shells, NO_FACTS))).toBe(
+      "wider than its parent's",
+    );
+    expect(threadPickMark(threadPickEffect(settings, "child", "all", shells, LATE))).toBe(
+      "may be wider than its parent's",
+    );
+    expect(threadPickMark(threadPickEffect(settings, "child", "narrow", shells, NO_FACTS))).toBe(
+      null,
     );
   });
 });
