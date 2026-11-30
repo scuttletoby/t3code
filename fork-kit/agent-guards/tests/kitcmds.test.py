@@ -845,7 +845,7 @@ class Quickfix(Base):
         git('commit', '-q', '-m', 'the change', cwd=self.dev)
         git('push', '-q', 'origin', 'feat', cwd=self.dev)
         self.work = os.path.join(self.tmp, 'work')
-        self.dest = os.path.join(self.work, 'quickfix-7')
+        self.dest = os.path.join(self.work, 'quickfix-o-r-7')
         self.fake('vp', QUICKFIX_VP)
         self.gh()
 
@@ -923,6 +923,19 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
         self.assertEqual([self.pushed(f) for f in ('src/a.ts', 'src/c.ts', 'src/d.ts')],
                          ['pretty a', 'pretty c', 'pretty d'])
 
+    def test_a_rebased_or_force_pushed_pr_is_formatted_again_on_its_new_head(self):
+        self.assertEqual(self.quickfix().returncode, 0)
+        git('reset', '-q', '--hard', 'origin/main', cwd=self.dev)     # the author rebases and force-pushes
+        write(os.path.join(self.dev, 'src/a.ts'), 'ugly rebased a\n')
+        git('commit', '-q', '-am', 'rebased change', cwd=self.dev)
+        git('push', '-q', '-f', 'origin', 'feat', cwd=self.dev)
+        rebased = self.head()
+        self.gh()
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(git('rev-parse', 'feat^', cwd=self.bare), rebased, 'a fast-forward on the new head')
+        self.assertEqual(self.pushed('src/a.ts'), 'pretty rebased a')
+
     def test_a_head_that_moved_since_gh_read_it_is_not_pushed_over(self):
         old = self.head()
         write(os.path.join(self.dev, 'src/d.ts'), 'd\n')
@@ -959,6 +972,12 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
             r = self.quickfix()
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn(why, r.stderr)
+        self.assertFalse(os.path.exists(self.dest))
+        self.gh()
+        r = self.run_cmd('fork-quickfix', '7', 'fmt', '-R', 'o/r', '--repo', 'https://github.com/x/y',
+                         '--into', self.work)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('is not o/r', r.stderr)
         self.assertFalse(os.path.exists(self.dest))
         r = self.run_cmd('fork-quickfix', '7', 'lint')
         self.assertEqual(r.returncode, 2)

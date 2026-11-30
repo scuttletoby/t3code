@@ -776,18 +776,21 @@ def precheck(argv):
 
 QUICKFIX_SUBJECT = 'Format the changed files (fork-quickfix fmt)'
 QUICKFIX_PENDING = 'fork-quickfix-pending'   # in the clone's .git: the working tree's changes are fmt's, not anyone's
+QUICKFIX_HEADS = 'fork-quickfix-heads'       # in the clone's .git: each PR head it fetched (commits once on origin)
 QUICKFIX_KINDS = ('fmt',)
 QUICKFIX_USAGE = """usage: fork-quickfix PR fmt [-R OWNER/REPO] [--repo URL] [--into DIR] [--trailer LINE]... [--no-push]
 
 For a mechanical CI red: formats the files the pull request changes against its base (`vp fmt`), commits them as one
 commit (""" + QUICKFIX_SUBJECT + """, each --trailer LINE at its end) and pushes it to the pull request's branch as a
 plain fast-forward (never forced). The pull request is read from OWNER/REPO, by default the fork (""" + FORK_REPO + """);
-only an open one whose branch is in that repository. It works in its own clone, DIR/quickfix-PR (fork-clone's DIR;
-URL by default https://github.com/OWNER/REPO), never in the checkout you are in. gh and git push use your usual
+only an open one whose branch is in that repository. It works in its own clone, DIR/quickfix-OWNER-REPO-PR
+(fork-clone's DIR; URL by default https://github.com/OWNER/REPO, and a URL that names another repository than
+OWNER/REPO is refused; a local path or file:// URL is taken as is), never in the checkout you are in. gh and git push use your usual
 credentials. Exit 0: pushed, or nothing to format (said so); 1: fmt failed, the branch moved since gh read it, or the
 push was refused (run again); 2: a wrong call, gh failed, or a pull request or clone it will not touch. Run again: a
 pushed fix leaves nothing to format; a run stopped half-way (fmt's changes not committed, or its commit not pushed)
-is done again from the pull request's head; changes or commits in the clone it did not make are left alone (exit 2)."""
+is done again from the pull request's head, and so is a pull request rebased or force-pushed since (commits that were
+on its branch before are dropped); changes or commits in the clone it did not make are left alone (exit 2)."""
 
 
 def _quickfix_args(argv):
@@ -834,18 +837,30 @@ def _quickfix_ready(prog, dest, head):
     if code != 0 or cur.strip() != head:
         _say(prog, f'{dest} is on {cur.strip() or "nothing"}, not {head}: left alone', err=True)
         return False
-    code, subjects, err = _git(dest, 'log', '--format=%s', f'refs/remotes/origin/{head}..HEAD')
+    # Commits on the branch but not at the fetched head: those that once were on origin (a head this command fetched
+    # before, or any earlier value of origin/<head> in its reflog: the PR was rebased or force-pushed since) are safe
+    # to drop; of the others, only this command's own unpushed commits may be.
+    _, seen, _ = _git(dest, 'reflog', 'show', '--format=%H', f'refs/remotes/origin/{head}')
+    try:
+        with open(os.path.join(dest, '.git', QUICKFIX_HEADS)) as f:
+            seen += '\n' + f.read()
+    except OSError:
+        pass
+    once = sorted({o for o in seen.split() if re.fullmatch(r'[0-9a-f]{40,64}', o)})
+    code, subjects, err = _git(dest, 'log', '--ignore-missing', '--format=%s', f'refs/remotes/origin/{head}..HEAD',
+                               '--not', *once)
     if code != 0:
         _say(prog, f'cannot compare {head} with origin/{head}: {err.strip()[:200]}', err=True)
         return False
     own = [s for s in subjects.splitlines() if s]
     if any(s != QUICKFIX_SUBJECT for s in own):
-        _say(prog, f'{dest}: {head} has commits of its own that are not on origin/{head}: left alone', err=True)
+        _say(prog, f'{dest}: {head} has commits of its own that never were on origin/{head}: left alone', err=True)
         return False
     if own:
         _say(prog, f'note: dropping {len(own)} unpushed fork-quickfix commit(s) of an earlier run')
     # at origin's head: a reused clone's branch may be behind it (fork-clone fast-forwards only a clean one) or, after
-    # a force-push, beside it; only commits of its own were found above, so nothing anyone made is lost
+    # a rebase or force-push, beside it; only commits once on origin or of its own were found above, so nothing
+    # anyone made is lost
     code, _, err = _git(dest, 'reset', '-q', '--hard', f'refs/remotes/origin/{head}')
     if code != 0:
         _say(prog, f'cannot move {head} to origin/{head}: {err.strip()[:200]}', err=True)
@@ -884,6 +899,11 @@ def quickfix(argv):
         print(QUICKFIX_USAGE, file=sys.stderr)
         return 2
     repo = o['repo'] or FORK_REPO
+    local = o['url'] and (o['url'].startswith('file://') or o['url'].startswith('/'))
+    if o['url'] and not local and facts.remote_key(o['url']) != facts.remote_key(f'https://github.com/{repo}'):
+        _say(prog, f'--repo {o["url"]} is not {repo}: the pull request is read from one and pushed to the other; '
+                   'left alone', err=True)
+        return 2
     code, out, err = _run([GH, 'pr', 'view', o['pr'], '-R', repo, '--json',
                            'url,number,state,headRefName,headRefOid,baseRefName,isCrossRepository'], timeout=60)
     try:
@@ -903,7 +923,7 @@ def quickfix(argv):
         _say(prog, f'{url}: its branch is its base ({base}): left alone', err=True)
         return 2
     _say(prog, f'{url}: {head} at {oid[:9]}, base {base}')
-    name = f'quickfix-{o["pr"]}'
+    name = f'quickfix-{repo.replace("/", "-")}-{o["pr"]}'
     work = os.path.abspath(os.path.expanduser(o['into'] or os.environ.get('FORK_WORK_DIR') or '~/work'))
     os.makedirs(work, exist_ok=True)
     lock = open(os.path.join(work, f'.{name}.quickfix.lock'), 'a')
@@ -925,6 +945,8 @@ def quickfix(argv):
         _say(prog, f'{head} moved since gh read it ({oid[:9]} -> {now.strip()[:9]}): nothing done; run again',
              err=True)
         return 1
+    with open(os.path.join(dest, '.git', QUICKFIX_HEADS), 'a') as f:
+        f.write(oid + '\n')
     if not _quickfix_ready(prog, dest, head):
         return 2
     if not _quickfix_install(prog, work, dest):
@@ -953,8 +975,15 @@ def quickfix(argv):
     if code != 0:
         _say(prog, f'cannot list the formatted files: {err.strip()[:200]}', err=True)
         return 1
-    formatted = [f for f in out.split('\0') if f]
+    # only the pull request's files that fmt changed: anything else (an install that touched a tracked file) is not
+    # this commit's to push
+    changed = [f for f in out.split('\0') if f]
+    formatted = [f for f in changed if f in files]
+    if len(formatted) < len(changed):
+        _say(prog, f'note: {len(changed) - len(formatted)} changed file(s) outside the pull request left out and '
+                   'undone')
     if not formatted:
+        _git(dest, 'reset', '-q', '--hard', 'HEAD')   # the tree was clean at the start: only this run's changes
         os.unlink(marker)
         _say(prog, f'nothing to format: the {len(files)} changed file(s) are formatted already')
         return 0
@@ -965,6 +994,7 @@ def quickfix(argv):
     if code != 0:
         _say(prog, f'git commit failed: {err.strip()[:300]}', err=True)
         return 1
+    _git(dest, 'reset', '-q', '--hard', 'HEAD')   # what is left was changed by this run outside the pull request
     os.unlink(marker)
     _, sha, _ = _git(dest, 'rev-parse', 'HEAD')
     sha = sha.strip()

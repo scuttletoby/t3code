@@ -360,7 +360,9 @@ Pipelines agents used to rebuild each time, several turns each, as one command (
   one commit of them (`--trailer LINE` adds a line at its end, e.g. a co-author) and a plain fast-forward push to the
   pull request's branch (never forced; `--no-push` stops after the commit). Only an open pull request whose branch is
   in the repository (`-R`, by default the fork); it works in its own clone (`fork-clone`'s work folder,
-  `quickfix-<pr>`), never in the checkout you are in. Nothing to format is exit 0 and pushes nothing. The
+  `quickfix-<owner>-<repo>-<pr>`), never in the checkout you are in. A pull request rebased or force-pushed since an
+  earlier run is formatted again on its new head (commits once on its branch are dropped from the clone). Only the
+  pull request's own files are committed. Nothing to format is exit 0 and pushes nothing. The
   repository's pre-commit hook is skipped for this commit: it would run the same fmt, and a lint red it finds is not
   what a formatting commit fixes.
 
