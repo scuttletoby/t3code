@@ -1,0 +1,52 @@
+{
+  "//": "Tooling test names that carry a PR, issue or round, kept until their cleanup (docs/fork/tooling-tests.md). The allow list may only shrink: fork-test-names-check.cjs.",
+  "roots": [".github/scripts/", "fork-ci/", "fork-kit/"],
+  "allow": {
+    "fork-ci/actions/gradle-cache/gradle_cache.test.py": [
+      "Issue1324KilledDownloads",
+      "Issue1330CachePrune",
+      "Issue1326ReleaseGrowth",
+      "Issue1329ReleaseMistakes",
+      "Issue1336ActionRunsItsOwnScript"
+    ],
+    "fork-ci/actions/pr-queue/pr_queue.test.py": [
+      "Sec1R2",
+      "test_pr_9_left_off_by_a_stopped_run_is_re_armed_or_commented_after_a_gh_error"
+    ],
+    "fork-kit/agent-guards/tests/actions-disable.test.py": [
+      "LensRound1Test",
+      "Round3Test",
+      "Issue930Test",
+      "Pr993Round1Test",
+      "Pr993Round2Test",
+      "Issue999Test",
+      "Pr1041Round1Test",
+      "Pr1041Round2Test",
+      "Issue1057Test",
+      "Pr1108Round1Test",
+      "Pr1180SkimBypassTest",
+      "Pr1261Round1Test",
+      "Pr1261Round2Test",
+      "Pr1261Round3Test",
+      "Pr1261Round4Test",
+      "Issue1208PipeIntoShellTest",
+      "Pr1261Round5Test",
+      "Issue1208ScriptNameTest",
+      "Issue1387Round2Test",
+      "Issue1387Round3Test",
+      "test_issue_1436_cases_name_what_was_read"
+    ],
+    "fork-kit/agent-guards/tests/leak-guard.test.py": [
+      "RoundOnePostTest",
+      "RoundTwoPostTest",
+      "RoundTwoPushTest"
+    ],
+    "fork-kit/agent-guards/tests/repro-1387-r2.sh": ["repro-1387-r2.sh"],
+    "fork-kit/agent-guards/tests/repro_1387_r2.py": ["repro_1387_r2.py"],
+    "fork-kit/claude-login/tests/claude-login.test.py": ["RoundTwoTest"],
+    "fork-kit/golive/tests/switch.test.py": ["Round2"],
+    "fork-kit/slot-filler/tests/catch-up.test.py": [
+      "test_pr_43_shape_fork_point_older_than_every_tag"
+    ]
+  }
+}
