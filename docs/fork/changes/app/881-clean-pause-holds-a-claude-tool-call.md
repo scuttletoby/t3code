@@ -1,0 +1,5 @@
+- Change: Clean pause: a Claude handoff thread whose account is at its limit, when the account order moves it now, has its next tool call refused before it starts (and every later call of that turn); the turn's end hands the thread off to the account with room, and the handoff message says which calls did not run, why, and where the thread runs now.
+- Why: A thread leaves a spent account between tool calls, so no call runs twice or half-way because of the move.
+- Setting: `server.accountOrder`, `projectOverride.accountOrder`
+- Default: off (empty order)
+- PR: [#1446](https://github.com/scuttletoby/t3code/pull/1446)
