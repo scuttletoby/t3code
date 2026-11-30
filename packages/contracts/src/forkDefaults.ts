@@ -91,6 +91,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "accountThreadRules",
+    default: {},
+    off: true,
+    reason: "No thread has its own rule; with no account order nothing moves anyway.",
+    decidedIn: "#881",
+  },
+  {
+    scope: "server",
     key: "waitFor",
     default: { enabled: false },
     fields: true,
