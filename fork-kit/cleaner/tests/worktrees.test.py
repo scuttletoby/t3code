@@ -737,7 +737,11 @@ class PushedToDefault(Case):
 
     def test_a_fork_as_the_first_origin_url_keeps_it(self):
         """Two origin URLs, both on GitHub: `ls-remote` asks the first, a fork whose main holds HEAD."""
-        fork = self.origin('someone/widget')
+        # A fork shares the repository's history. A separately seeded repository would only share it when both
+        # seed commits land in the same second (same hash), so the push below failed now and then.
+        fork = self.path('gh', 'someone/widget.git')
+        os.makedirs(os.path.dirname(fork), exist_ok=True)
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), fork)
         clone, tree = self.ahead_elsewhere(fork)
         self.git(clone, 'config', '--replace-all', 'remote.origin.url', 'https://github.com/someone/widget.git')
         self.git(clone, 'config', '--add', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
