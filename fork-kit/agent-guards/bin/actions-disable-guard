@@ -304,6 +304,35 @@ WRAPPERS = {'sudo', 'doas', 'env', 'command', 'exec', 'builtin', 'nohup', 'time'
 ARG_FLAGS = {'-u', '-g', '-n', '-k', '-s', '-I', '-P', '-L', '-d', '-E', '-C', '-p', '-o', '-e', '-i', '-l', '-a',
              '--user', '--group', '--signal', '--kill-after', '--unit', '--arg-file', '--delimiter', '--max-lines',
              '--max-args', '--max-procs', '--max-chars', '--process-slot-var'}
+# Each wrapper's own flags that take a value (its --help / man page): (short letters, long names); a wrapper not
+# listed keeps ARG_FLAGS (#1094: flock -w 5; systemd-run --user is a switch). flock's first word after its flags is
+# the lock file or descriptor, not the program (head_of).
+WRAP_VALUE = {
+    'flock': ('wE', {'--wait', '--timeout', '--conflict-exit-code'}),
+    'systemd-run': ('upEMHC', {'--unit', '--property', '--setenv', '--description', '--slice', '--uid', '--gid',
+                               '--nice', '--working-directory', '--service-type', '--machine', '--host', '--capsule',
+                               '--on-active', '--on-boot', '--on-startup', '--on-unit-active', '--on-unit-inactive',
+                               '--on-calendar', '--timer-property', '--path-property', '--socket-property', '--json',
+                               '--background', '--shell-prefix'}),
+}
+
+
+def wrapper_flag(t, wrap):
+    """Whether the flag word t of the wrapper `wrap` takes the next word as its value. A cluster is read as getopt
+    reads it: the first letter that takes a value takes the rest of the word, or the next word when it ends the
+    cluster. `--name=v` takes none. A wrapper with no table: ARG_FLAGS, as before."""
+    table = WRAP_VALUE.get(wrap)
+    if table is None:
+        return t in ARG_FLAGS
+    letters, longs = table
+    if t.startswith('--'):
+        return '=' not in t and t in longs
+    for k, c in enumerate(t[1:]):
+        if c in letters:
+            return k == len(t) - 2
+    return False
+
+
 TEXT_ARGS = {'trap', 'ssh', 'su', 'parallel'}            # commands whose quoted arguments are shell text
 SETTERS = {'export', 'local', 'declare', 'typeset', 'readonly'}
 TAINTERS = {'read', 'mapfile', 'readarray', 'getopts', 'printf', 'let', 'unset', 'select'}   # set names from data
@@ -457,7 +486,7 @@ class Lex:
         self.t, self.n, self.me = text, len(text), me   # me: the folders of $0 and ${BASH_SOURCE[0]} (self_dir)
         self.cmds, self.subs, self.taint, self.spans, self.notes = [], [], set(), [], []
         self.cur, self.word, self.redir, self.pending, self.depth = self.new(), None, None, [], 0
-        self.at, self.test, self.arrays = 0, False, set()   # test: inside [[ .. ]]; arrays: subs that are NAME=( .. )
+        self.at, self.test, self.arrays = 0, False, {}   # test: inside [[ .. ]]; arrays: subs that are NAME=( .. )
         self.groups = []   # the ( .. ) and { ..; } groups around the current command, by id
         self.shells = []   # the ( .. ) groups alone: a subshell, where a `cd` ends with the group (#1208)
         self.closed = False   # a ( .. ) group ended just now: a | or > after it is the group's (#1208)
@@ -558,6 +587,28 @@ class Lex:
             self.cmds.append(self.cur)
         self.cur = self.new()
 
+    def case_pattern(self):
+        """A `case` pattern's alternatives (`.|..|""|*/*)`): its `|` is no pipe, so the words before it are pattern
+        words too. Only where bash reads a pattern list: one-word stages, no redirect, right after `case WORD in` (in
+        the first stage, `case $f in .|..)`, or the command before) or after `;;`; else read as it is (#1094)."""
+        def ends(c, n):
+            w = [word_text(x) for x in c['words'][-n:]]
+            return len(w) == n and w[0] == 'case' and w[2] == 'in'
+        self.end_word()
+        if len(self.cur['words']) != 1:
+            return
+        k, first = len(self.cmds), False
+        while k and not first and self.cmds[k - 1].get('pipe') and not self.cmds[k - 1].get('pat') and \
+                not self.cmds[k - 1]['redirs'] and (len(self.cmds[k - 1]['words']) == 1 or ends(self.cmds[k - 1], 4)):
+            k -= 1
+            first = len(self.cmds[k]['words']) > 1
+        before = self.cmds[k - 1] if k else None
+        if k == len(self.cmds) or not first and not (before and not before.get('pipe') and (
+                ends(before, 3) or before.get('item_end'))):
+            return
+        for c in self.cmds[k:]:
+            c['pat'], c['pipe'] = True, False
+
     def run(self):
         t, n, i = self.t, self.n, 0
         while i < n:
@@ -635,6 +686,8 @@ class Lex:
                 i += 2 if nxt in ('|', '&') else 1
             elif c == ';':
                 self.end_cmd()
+                if nxt in (';', '&') and self.cmds:
+                    self.cmds[-1]['item_end'] = True   # `;;`, `;&`: a case pattern list may follow (case_pattern)
                 i += 1
                 while t[i:i + 1] in (';', '&') and t[i:i + 1]:
                     i += 1
@@ -656,7 +709,7 @@ class Lex:
                 if w and len(w) == 1 and w[0][0] == 'L' and not w[0][2] and re.fullmatch(r'[A-Za-z_]\w*\+?=', w[0][1]):
                     self.taint.add(w[0][1].rstrip('+='))   # NAME=( .. ): an array, no single known text
                     j = self.close(i, '(', ')')
-                    self.arrays.add(len(self.subs))
+                    self.arrays[len(self.subs)] = w[0][1].rstrip('=')   # NAME or NAME+
                     self.subs.append(t[i + 1:j])
                     self.word = None
                     i = j + 1
@@ -675,6 +728,7 @@ class Lex:
                     self.closed = True
                 else:
                     self.cur['pat'] = True
+                    self.case_pattern()
                     self.end_cmd()
                 i += 1
         self.end_cmd()
@@ -787,7 +841,8 @@ class Lex:
             elif re.fullmatch(r'#(?:[A-Za-z_]\w*(?:\[[@*]\])?|[@*]?)', body):
                 self.lit('0', q)   # ${#X}, ${#a[@]}, ${#}: a count, a number whatever its value
             elif re.fullmatch(r'[@*]|[A-Za-z_]\w*\[[@*]\]', body):
-                self.piece('H' if q and '*' in body else 'M', '$' + body if body in '@*' else '', q)
+                # "${NAME[@]}" keeps the name: an array of fixed option pairs reads as its words (option_pairs)
+                self.piece('H' if q and '*' in body else 'M', '$' + body if body in '@*' else body if q else '', q)
             elif re.fullmatch(r'[1-9]\d*', body):
                 self.piece('H', '$' + body, q)
             elif SELF_CUT.fullmatch(body) and self.self_dir('dirname "${%s}"' % body[:-3]):   # ${0%/*}
@@ -799,6 +854,7 @@ class Lex:
                 k = m and (Lex(body, run=False).element_end(0) or m.end())   # also ${a[0]:=y}, ${a[ b[0] ]=y}
                 if m and re.match(r':?=', body[k:]):
                     self.taint.add(m.group())
+                    self.cur.setdefault('sets', []).append(m.group())   # not an array of fixed pairs (option_pairs)
                 self.subs += Lex(body).subs
                 self.piece('H', '', q)
             return j + 1
@@ -932,7 +988,7 @@ def parse(text, me=None):
     """(every simple command of the text, also those inside $(..) `..` <(..); the text without heredoc bodies;
     names that get a value no reader can know; the pieces left unread at the 400-piece limit, which decide_text
     refuses or marks unknown: never a shorter command list without saying so)."""
-    cmds, taint, queue, plain, done = [], set(), [(text, False)], None, 0
+    cmds, taint, queue, plain, done = [], set(), [(text, None)], None, 0
     while queue and done < 400:
         sub, array = queue.pop(0)
         lx = Lex(sub, me=me)
@@ -944,9 +1000,10 @@ def parse(text, me=None):
                 c['src'] = lx.t   # the text its 'at' counts in
             if array:
                 c['array'] = True   # the words of NAME=( .. ): read as commands for their $(..), not run
+                c['array_of'] = (array, done)   # which assignment (option_pairs)
         cmds += lx.cmds
         taint |= lx.taint
-        queue += [(x, k in lx.arrays) for k, x in enumerate(lx.subs)]
+        queue += [(x, lx.arrays.get(k)) for k, x in enumerate(lx.subs)]
     return cmds, plain, taint, [x for x, _ in queue]
 
 
@@ -1003,7 +1060,8 @@ def variables(cmds, taint):
     data (read, +=, arrays, an element a[k]=v, unset) are left out, so they read as hidden. open: other code may
     set any name (eval, source, trap, declare -n), so every name is also tried as hidden. standalone: names set for
     the commands that follow (`X=y`, `export X=y`), not only for one command (`X=y cmd`)."""
-    vals, taint, open_world, standalone = {}, set(taint), False, set()
+    vals, given, open_world, standalone, opens = {}, taint, False, set(), []
+    taint = set()   # the names this loop finds set from data (given: the parser's)
     for c in cmds:
         ws = c['words']
         texts = [word_text(w) for w in ws]
@@ -1031,8 +1089,70 @@ def variables(cmds, taint):
         if runs_unseen_code(texts) or \
                 (setter and any(x and re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', x) for x in texts)):
             open_world = True
+            opens.append(texts)
+    other, taint = set(vals) | taint, taint | set(given)
     return {'vals': {n: v for n, v in vals.items() if n not in taint}, 'open': open_world,
-            'set': set(vals) | taint, 'standalone': standalone}
+            'fixed': fixed_names(vals, taint, standalone, opens) if open_world else set(),
+            'set': set(vals) | taint, 'standalone': standalone,
+            'arrays': {} if open_world else option_pairs(cmds, other)}
+
+
+SETS_ANY = re.compile(r'=|\b(?:read|mapfile|readarray|printf|getopts|let|unset|declare|typeset|local|export|readonly|'
+                      r'eval|source)\b|(?:^|[\s;&|])\.\s')   # text that may set a name it does not write out
+
+
+def fixed_names(vals, taint, standalone, opens):
+    '''In a text with eval, source or trap (open: any name may be set there), the names that still have one known
+    value: set once, on their own (`CONST='..'`, `readonly CONST='..'`), to written-out text, when every such command
+    is trap or eval of written-out text that names them nowhere and sets nothing (`trap 'rm -f "$tmp"' EXIT`; not
+    `trap 'read -r "$n"' DEBUG`, SETS_ANY). bash -c "$CONST" then reads CONST's text as its script (#1094). A source,
+    `declare -n` or a hidden eval or trap text: none.'''
+    shown = []
+    for texts in opens:
+        h, _ = head([HID if x is None else x for x in texts])
+        if h is None or texts[h] not in ('trap', 'eval') or None in texts or SETS_ANY.search(' '.join(texts[h + 1:])):
+            return set()
+        shown.append(' '.join(texts))
+    return {n for n, v in vals.items() if n not in taint and n in standalone and len(v) == 1 and not v[0][0] and
+            all(k == 'L' for k, _, _ in v[0][1]) and not any(re.search(r'\b%s\b' % n, t) for t in shown)}
+
+
+PAIR_FLAGS = {'-E', '--setenv', '-u', '--unset'}   # systemd-run -E NAME=VALUE, env -u NAME: a flag and its value
+
+
+def one_word(w):
+    '''Whether a word is one word whatever its values: no unquoted variable, $(..) or glob, no "${a[@]}".'''
+    return all(q and k != 'M' or k == 'L' and not GLOB.search(t) and not BRACE.search(t) for k, t, q in w)
+
+
+def option_pairs(cmds, other):
+    '''The arrays whose every value is a fixed list of option pairs (`P=(-E A="$v" -E B=1)`: a flag of PAIR_FLAGS
+    and one word, or `--setenv=A=$v` as one word): name -> its element words. Set by one NAME=( .. ) and by nothing
+    else in the text (other: NAME=x, a[k]=v, read, for; ${NAME:=x}; NAME+=( .. )), so "${P[@]}" is these words or
+    none, and the word after them is read as the program (#1094). Any other array reads as hidden, as before.'''
+    elems, seen = {}, {}
+    for c in cmds:
+        if c.get('array_of'):
+            name, at = c['array_of']
+            seen.setdefault(name, set()).add(at)
+            elems.setdefault(name, []).extend(c['words'])
+    out = {}
+    for name, words in elems.items():
+        if name.endswith('+') or len(seen[name]) != 1 or name in other or name + '+' in seen or \
+                any(name in c.get('sets', ()) for c in cmds):
+            continue
+        k, ok = 0, all(one_word(w) for w in words)
+        while ok and k < len(words):
+            t = word_text(words[k][:1])
+            if t in PAIR_FLAGS and len(words[k]) == 1 and k + 1 < len(words):
+                k += 2
+            elif t is not None and not words[k][0][2] and re.match(r'--(?:setenv|unset)=|-[Eu][^-]', t):
+                k += 1
+            else:
+                ok = False
+        if ok:
+            out[name] = words
+    return out
 
 
 def var_texts(name, env, stack=()):
@@ -1072,7 +1192,7 @@ def var_texts(name, env, stack=()):
             if len(texts) > 32:
                 return [HID]
         out += [x for x in texts if x not in out]
-    if env['open'] and HID not in out:
+    if env['open'] and HID not in out and name not in env.get('fixed', ()):
         out.append(HID)
     return out if len(out) <= 32 else [HID]
 
@@ -1183,7 +1303,9 @@ def readings(cmd, env):
     for combo in itertools.product(*opts):
         bind, toks = dict(zip(names, combo)), []
         for w in cmd['words']:
-            toks += expand_word(w, bind)
+            core = [p for p in w if p[:2] != ('L', '')]   # "${P[@]}" alone, a fixed array of option pairs: its words
+            pairs = len(core) == 1 and core[0][0] == 'M' and core[0][2] and env.get('arrays', {}).get(core[0][1][:-3])
+            toks += [t for e in pairs for t in expand_word(e, {})] if pairs else expand_word(w, bind)
         out.append(toks)
     braced = brace_reading(cmd['words'], out[0] if len(out) == 1 else None)
     return out + ([braced] if braced else [])
@@ -1298,6 +1420,7 @@ def shell_flag(t, shell):
 def head_of(toks):
     i, via, prev_flag, script_next = 0, set(), False, False
     skip, shell, ended, rc = 0, '', False, False
+    wrap, lock = '', False   # the wrapper whose flags come now (WRAP_VALUE); flock's lock word still to come
     while i < len(toks):
         t = toks[i]
         base = os.path.basename(t)
@@ -1336,8 +1459,11 @@ def head_of(toks):
                 script_next, shell = base != 'busybox', base
             if base in ('eval', 'xargs'):
                 via.add(base)
+            wrap, lock = base, base == 'flock'
         elif t.startswith('-'):
-            prev_flag = t in ARG_FLAGS
+            prev_flag = wrapper_flag(t, wrap)
+        elif lock and WILD not in t:   # flock -w 5 9, flock "$lock" cmd: the lock, one word (not $lock unquoted)
+            lock = False
         elif is_dur(t) and (not script_next or t == '{}'):   # `timeout 5 ..`; after a shell `bash 5` runs 5
             pass
         elif base == 'uv' and not script_next and i + 1 < len(toks) and toks[i + 1] == 'run':
@@ -5842,7 +5968,7 @@ class Fed:
         """'shell' or 'code' when what command k hands down its pipe is run, else ''."""
         if not self.runs[k][0].get('pipe'):
             return ''
-        span = fed_span(self.runs, k)
+        span = [j for j in fed_span(self.runs, k) if not self.runs[j][0].get('pat')]   # a `case` pattern runs nothing
         mine = [j for j in span if self.feeder[j] == k]
         kinds = {stdin_sink(t) for j in mine for t in self.runs[j][1] if t}
         if any(read_like(t) for j in mine for t in self.runs[j][1] if t) and \
@@ -6424,10 +6550,21 @@ def call_reason(toks, env, ctx, texts, cue, stack=()):
     become gh's command words or the program it runs (`ghq() { gh "$@"; }; ghq $(cat f) 1`), also through the
     functions it calls; also, when the text has rule 2's cue, a function that runs its words as shell text (`eval
     "$2"`, `bash -c "$1"`: runs_as_shell). The function is read with the words of this call; one that calls itself
-    (or `command gh` in a function named gh) is read once."""
+    (or `command gh` in a function named gh) is read once. The answer is kept per call (its words, the texts, the
+    cue, the functions it is called through and the names gh has): a function called again with the same words is not
+    read again, so the cost grows with the different calls, not with calls times depth (#1094)."""
     h, _ = head(toks)
     if h is None or hidden(toks[h]) or toks[h] in stack or not any(hidden(t) for t in toks[h + 1:]):
         return None
+    memo = ctx.setdefault('fn_calls', {})
+    key = (tuple(toks), texts, cue, stack, frozenset(ctx.get('ghs', ())))
+    if key not in memo:
+        memo[key] = call_reason_now(toks, h, env, ctx, texts, cue, stack)
+    return memo[key]
+
+
+def call_reason_now(toks, h, env, ctx, texts, cue, stack):
+    """call_reason, not kept: read the function toks[h] with the words of this call."""
     bodies = ctx.setdefault('fn_bodies', {})
     key = (toks[h], texts)
     if key not in bodies:
