@@ -332,10 +332,10 @@ class Rounds(unittest.TestCase):
         self.assertTrue(r.over_cap)
         self.assertEqual(r.problems, (
             'review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull '
-            'request, or a person\'s override comment, but no one is listed in review.override_authors yet, so no '
-            'override is accepted (issue #78: until agents no longer post as the person\'s login, an override is not '
-            'proof of a person). A person\'s override alone is enough, also for a required approach lens that never '
-            'posted',))
+            'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
+            'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
+            'agents post under their own GitHub App identity, issue #916)',))
+        self.assertNotIn('override comment `', r.problems[0])   # never tells an agent to write one (#1287)
         r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
         self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
                       'than every lens comment', r.problems[0])
@@ -608,6 +608,26 @@ class SharedVectors(unittest.TestCase):
                 self.assertEqual(replay_round(v), v['expect'])
 
 
+class UnreadLenses(unittest.TestCase):
+    """The gate's lens count (head_check.verdict), shared with the gardener's review-tiers: each required lens needs a
+    read of its own name. Two reads of one lens, by two reviewers or in two rounds, are one lens (#1253: two
+    merge-path reads and no state read)."""
+    def test_each_required_name_needs_its_own_read(self):
+        self.assertEqual(rj.unread_lenses(('merge-path', 'state'), {'merge-path'}), ['state'])
+        self.assertEqual(rj.unread_lenses(('merge-path', 'state'), {'merge-path', 'state', 'code'}), [])
+        self.assertEqual(rj.unread_lenses(('code',), set()), ['code'])
+        self.assertEqual(rj.unread_lenses((), {'code'}), [])
+
+    def test_names_match_as_the_gate_reads_them_and_each_lens_counts_once(self):
+        # the reads are lens keys (lens.Review.lens_reads, the gardener's cached facts); a required name is keyed too
+        self.assertEqual(rj.unread_lenses(('Merge-Path', 'merge-path r2', 'State'), ['merge-path']), ['State'])
+        self.assertEqual(rj.unread_lenses(('state', 'STATE'), []), ['state'])
+
+    def test_a_second_reviewer_of_one_lens_is_not_a_second_lens(self):
+        reads = [lens.lens_key(lens.lens_header(f'lens: merge-path · reviewer: {who}')[0]) for who in ('a', 'b')]
+        self.assertEqual(rj.unread_lenses(('merge-path', 'state'), reads), ['state'])
+
+
 class OverrideAuthors(unittest.TestCase):
     def test_left_out_or_empty_is_no_person(self):   # #78: agents still post as the owner's login
         self.assertEqual(BASIC.override_authors, ())
@@ -629,14 +649,18 @@ class OverrideAuthors(unittest.TestCase):
 # --- the fork's own config (issue #730): in enforce, workflow, queue, lens and other CI files critical (#82) ---------
 ROOT = os.path.join(HERE, '..', '..', '..')
 FORK_CONFIG = '.github/fork-pr-queue.json'
-# The one .github file that is not a workflow file or gate setting (#82): a per-pull-request bookkeeping list a CI check
-# compares with the tree (fork-ci-tests.cjs: every test file is listed). Most fork pull requests add a line to it; as a
-# critical file alone it made the gate lenses (merge-path, state) the only required ones on plain app changes, and no
-# lens read the code (the dry run of the switch, issue #82). .github/fork-seams.json was such a list too, but it is
-# the upstream-seam guard's list (which fork lines upstream files may hold): #968 makes it critical, and an app change
-# with it needs the code lens and the gate lenses (one extra review, below). Every other file under .github stays
-# critical: a new one fails this test until it is sorted.
-NOT_GATE = ('.github/fork-ci-tests.txt',)
+# The .github files that are not workflow files or gate settings (#82), each a list a CI check compares with the tree,
+# reviewed by the code lens like any normal change:
+#   - fork-ci-tests.txt, a per-pull-request bookkeeping list (fork-ci-tests.cjs: every test file is listed). Most fork
+#     pull requests add a line to it; as a critical file alone it made the gate lenses (merge-path, state) the only
+#     required ones on plain app changes, and no lens read the code (the dry run of the switch, issue #82).
+#   - fork-seams.json, the upstream-seam guard's list (which fork lines upstream files may hold). #968 made it
+#     critical; the review policy (a seam-list-only or list-only change takes one code lens) puts it back with the
+#     code rule (#1287: the merge dry run held #1252, #1253, #1296 and #1304 for the gate lenses on seam lines). A
+#     pull request is judged by main's list, so a list change never loosens its own seam check, and the merge-path
+#     files keep both gate lenses whatever list comes with them (below).
+# Every other file under .github stays critical: a new one fails this test until it is sorted.
+NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json')
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
 # report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
 # other kits run machines and agents (placement-facts: example scripts a machine runs for its facts; slot-filler:
@@ -661,10 +685,11 @@ class ForkConfig(unittest.TestCase):
 
     def test_it_parses_in_enforce_with_the_owners_numbers_and_no_person_yet(self):
         r = self.review   # #82 #99 #100 decided 2026-11-14, cap of 2 rounds 2026-11-16; no override author while agents
-        # post as the owner (#78)
+        # post as the owner (#78): listed only once they post under their own App identity (#916), or an orchestrator's
+        # vouch for a read would count as the owner's decision (#1287)
         self.assertEqual((r.mode, r.findings, r.rounds.approach_at, r.rounds.max, r.warnings, r.override_authors),
-                         ('enforce', True, None, 2, (), ()))   # no approach lens: a PR stuck after round 2 gets an audit
-        # outside the gate
+                         ('enforce', True, None, 2, (), ()))
+        # no approach lens: a PR stuck after round 2 gets an audit outside the gate
         self.assertEqual(r.order, ())
         self.assertGreaterEqual(r.min_lenses.critical, r.min_lenses.normal + 1)   # #82: one extra review
         self.assertEqual(r.rounds.approach_lens, 'approach')   # the audit's lens; the gate never requires it
@@ -679,7 +704,7 @@ class ForkConfig(unittest.TestCase):
                      '.github/fork-actions-policies.json', '.github/scripts/fork-contracts.test.py',
                      '.github/workflows/new.yml', '.github/new-folder/x.json', '.github/new.md', 'fork-ci/new.txt',
                      'fork-kit/review/lib/review_kit.py', 'fork-kit/gh-apps/libexec/x', 'fork-kit/review/SKILL.md',
-                     'docs/fork/gate-trust.md', '.github/fork-seams.json'):
+                     'docs/fork/gate-trust.md'):
             with self.subTest(path):
                 j = self.judge(path)
                 self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses))
@@ -758,11 +783,13 @@ class ForkConfig(unittest.TestCase):
                 j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (extra,))], FORK_CONFIG)
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
 
-    def test_a_seam_list_change_needs_the_gate_lenses_and_with_code_the_code_lens(self):   # #968 item 1
+    def test_a_seam_list_change_needs_the_code_lens_and_with_a_gate_file_the_gate_lenses_too(self):   # #1287
         seams = '.github/fork-seams.json'
-        j = self.judge(seams)   # an announcement alone (a list-only pull request)
-        self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('critical', ('merge-path', 'state'), self.critical.name))
-        j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)
+        j = self.judge(seams)   # an announcement alone, a list-only pull request (#1253, #1304)
+        self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'code'))
+        j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)   # #1252, #1296
+        self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
+        j = rj.judge(self.review, [('M', ('fork-ci/actions/x.py',)), ('M', (seams,))], FORK_CONFIG)   # not weaker
         self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))
 
     def test_an_app_change_plus_a_gate_file_needs_the_code_lens_and_the_gate_lenses(self):   # #82: one EXTRA review

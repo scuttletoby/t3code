@@ -4,10 +4,10 @@ by the fork's own review rules (.github/fork-pr-queue.json, `enforce`); everythi
 Issue #1287: the merge conveyor merged critical changes with one lens (or none) of the two the `gate` rule asks for,
 because nothing judged the head at merge time. The cases are the ones the gardener found (#1265): a critical change with
 only the code lens, a critical change with one of its two lenses, a normal change with no lens, a seam-list-only change
-(docs/fork/updates.md, "Adding a seam line": it needs the gate lenses). And the fail-closed ones: no config or a config
-the gate refuses at the base tip, GitHub unreadable, a draft, a closed pull request or a moved head, a failed merge, an
-error in the judgement. State: a held run writes nothing to GitHub; a run again judges again; the bare repository a
-run makes is gone afterwards, stopped or not.
+(docs/fork/updates.md, "Adding a seam line": it needs the code lens, #1287). And the fail-closed ones: no config or a
+config the gate refuses at the base tip, GitHub unreadable, a draft, a closed pull request or a moved head, a failed
+merge, an error in the judgement. State: a held run writes nothing to GitHub; a run again judges again; the bare
+repository a run makes is gone afterwards, stopped or not.
 
 Real commits in head_check.test.py's World (a local bare repository stands in for GitHub); `gh` is a fake. That file
 is loaded first: its guard fails the run if anything starts the real `gh`.
@@ -179,11 +179,11 @@ class Merge(unittest.TestCase):
         code, out, gh = self.run_merge(head, [('merge-path', read), ('state', read)])
         self.assertHeld(code, out, gh, 'held')
 
-    def test_a_seam_list_only_change_needs_the_gate_lenses(self):   # docs/fork/updates.md: announce PRs
+    def test_a_seam_list_only_change_needs_the_code_lens(self):   # docs/fork/updates.md: announce PRs (#1253, #1304)
         head = self.head(**{'.github/fork-seams.json': '{"announced": []}\n'})
+        code, out, gh = self.run_merge(head, ['merge-path', 'merge-path'])   # #1253: one lens read twice, no code
+        self.assertHeld(code, out, gh, 'required lens without a read: code')
         code, out, gh = self.run_merge(head, ['code'])
-        self.assertHeld(code, out, gh, 'merge-path')
-        code, out, gh = self.run_merge(head, ['merge-path', 'state'])
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
     def test_a_critical_and_a_normal_path_need_all_three_lenses(self):   # one extra review (#82)
