@@ -291,8 +291,16 @@ Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null`
 a thread's rule. At most 500 rules are kept: a save that would add more is refused until old rules
 are removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
 `pin` with a warning, so a typo never moves its thread; a save with such a value is refused. A
-managed policy can lock it only as a whole value, not one thread's rule. No Settings row yet: the
-thread menu pick is the next part.
+managed policy can lock it only as a whole value, not one thread's rule.
+
+Set: **Settings → Fork**, section Plan usage pacing, "Per-thread account rules" (one server at a
+time). It lists the pinned and paused threads by title (a thread this server no longer lists shows
+as "Unknown thread" with its id, and can still be removed). **Add thread** offers the server's
+threads that have no rule, newest first, without sub-agents, side chats, workflow steps or
+archived threads; pick **Pin to its account** or **Pause instead of moving** and **Save rule**.
+**Remove** gives the thread back to the order. Each save writes that one thread's entry, so two
+people saving rules for different threads keep both. A pick from the thread's own menu is a later
+part.
 
 ### `server.waitFor`
 
@@ -896,8 +904,8 @@ record cannot be read is refused rather than started twice. A retry to a linked 
 is no longer unexpired and full-access is refused, never sent elsewhere or run here. Picks older
 than 7 days are dropped at the next write; a file this build cannot decode gives no picks and is
 replaced at the next write. A file that is there but cannot be read is left as it is, and a call
-whose receipts do not answer is refused (nothing sent; retry). When a machine refused in the call
-and the pick of this machine cannot be stored, the call is refused rather than run here. Two tries
+whose receipts do not answer is refused (nothing sent; retry). When the pick of this machine
+cannot be stored, the call is refused rather than run here (nothing has started; retry). Two tries
 of one call at the same time run one after the other.
 
 A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
@@ -2268,8 +2276,10 @@ which stays inside the card, so tap, swipe and the row menu work as on any row. 
 badge when the assistant has something for you: **Waiting on you** for an approval, a question or a
 guest message (the calm view's waiting rule), else **New reply** when its latest run finished after
 you last opened the thread (upstream's unread rule; a run you stopped does not count). Opening the
-thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
-plain row too.
+thread clears it. With several environments connected, each environment's assistant row gets its
+own card and badge. While a swipe archives or deletes the assistant's row, the card's frame and
+header go with it, so no empty card stays behind; if the command fails the row and card come back.
+Orchestrator rows stay plain rows. With the switch off, the assistant's row is a plain row too.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in

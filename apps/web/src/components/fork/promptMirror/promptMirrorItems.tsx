@@ -1,7 +1,8 @@
 /**
- * Fork (prompt mirror): the mirror's read-only cards as composer banners in the parent thread, never
- * a value. A question or approval that upstream already shows answerable here (a task on a machine
- * this app is connected to now) is left to upstream's card; the mirror covers the rest.
+ * Fork (prompt mirror): the mirror's cards as composer banners in the parent thread, never a value.
+ * A question or approval that upstream already shows answerable here (a task on a machine this app
+ * is connected to now) is left to upstream's card; the mirror covers the rest. A secret or link card
+ * the owner can answer from this app also holds the task's own card.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type {
@@ -12,6 +13,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { CircleHelpIcon, KeyRoundIcon, ShieldQuestionIcon } from "lucide-react";
+import type { ReactNode } from "react";
 
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 
@@ -108,9 +110,22 @@ function answerWhere(entry: MirrorEntry, connected: ReadonlySet<EnvironmentId>):
   return `This app is not connected to ${machine}, so it is answered there, in the task's own thread. Connect ${machine} to this app to answer it here.`;
 }
 
+/** A secret or link card answered here: the task's own card, and this app's name for its machine. */
+export interface PromptMirrorAnswerHere {
+  readonly card: ReactNode;
+  /** The machine the card is bound to, as this app names it (the value goes there). */
+  readonly machine: ReactNode;
+}
+
+/** The task's own card for a secret or link card answered here; `null`: it is answered there. */
+export type PromptMirrorAnswerCard = (entry: MirrorEntry) => PromptMirrorAnswerHere | null;
+
+const NO_ANSWER: PromptMirrorAnswerCard = () => null;
+
 function entryItem(
   entry: MirrorEntry,
   connected: ReadonlySet<EnvironmentId>,
+  answerCard: PromptMirrorAnswerCard,
 ): ComposerBannerStackItem {
   const id = `fork-prompt-mirror:${entryKey(entry)}`;
   // `isNotKnown`, written out so `entry.kind` narrows below.
@@ -125,6 +140,22 @@ function entryItem(
   }
   const label = entry.label === null ? "" : `: ${entry.label}`;
   const secret = entry.kind === "secret" || entry.kind === "pairing";
+  const answer = secret ? answerCard(entry) : null;
+  if (answer !== null) {
+    return {
+      id,
+      variant: "warning",
+      icon: <KeyRoundIcon />,
+      title: `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`,
+      description: (
+        <>
+          Only you can answer it, here or in the task's own thread. It goes from this app straight
+          to {answer.machine}, never through the agents. Never paste the value in chat.
+        </>
+      ),
+      children: answer.card,
+    };
+  }
   return {
     id,
     variant: "warning",
@@ -143,10 +174,11 @@ function entryItem(
 export function promptMirrorItems(
   entries: ReadonlyArray<MirrorEntry>,
   connected: ReadonlySet<EnvironmentId>,
+  answerCard: PromptMirrorAnswerCard = NO_ANSWER,
 ): ReadonlyArray<ComposerBannerStackItem> {
   const shown = entries
     .slice(0, PROMPT_MIRROR_CARDS_SHOWN)
-    .map((entry) => entryItem(entry, connected));
+    .map((entry) => entryItem(entry, connected, answerCard));
   const rest = entries.slice(PROMPT_MIRROR_CARDS_SHOWN);
   if (rest.length === 0) return shown;
   return [

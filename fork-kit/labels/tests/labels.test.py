@@ -130,18 +130,18 @@ def config_error(config, general=None, raw=False):
 
 
 class GeneralSet(unittest.TestCase):
-    def test_the_kit_set_is_valid_and_has_the_proposed_19(self):
+    def test_the_kit_set_is_valid_and_has_the_proposed_20(self):
         found, groups = labels.load_general()
-        self.assertEqual(len(found), 19)
+        self.assertEqual(len(found), 20)
         self.assertEqual(set(groups), {'type', 'size', 'prio', 'status'})
         self.assertEqual([groups[g]['max'] for g in ('type', 'size', 'prio')], [1, 1, 1])
 
     def test_it_keeps_every_label_tools_already_check(self):
         names = {l['name'] for l in labels.load_general()[0]}
-        # The merge conveyor's two, the owner-question rule's default (the action and T3's pages) and the
+        # The merge conveyor's three, the owner-question rule's default (the action and T3's pages) and the
         # label lint's own.
-        for name in ('fork:merge-ready', 'fork:merge-blocked', owner_questions.DEFAULT_RULE['label'],
-                     'status:needs-labels', 'prio:high'):
+        for name in ('fork:merge-ready', 'fork:merge-blocked', 'fork:merge-first',
+                     owner_questions.DEFAULT_RULE['label'], 'status:needs-labels', 'prio:high'):
             self.assertIn(name, names)
 
     def test_it_matches_the_existing_names_and_colours_of_the_conveyor(self):
@@ -196,7 +196,7 @@ class ProjectSection(unittest.TestCase):
     def test_an_empty_section_is_the_general_set_alone(self):
         with Files({'labels': {}}) as files:
             config = labels.load_config(files.config)
-        self.assertEqual(len(config['labels']), 19)
+        self.assertEqual(len(config['labels']), 20)
         self.assertEqual(config['required'], [])
 
     def test_unknown_keys_are_refused(self):
@@ -274,12 +274,12 @@ class Sync(unittest.TestCase):
         gh = FakeGh()
         code, lines = self.sync(gh)
         self.assertEqual((code, gh.writes), (0, []))
-        self.assertIn('owner/repo: 21 to create, 0 to update, 0 not in the config; dry run', lines[-1])
+        self.assertIn('owner/repo: 22 to create, 0 to update, 0 not in the config; dry run', lines[-1])
 
     def test_an_empty_repository_gets_the_full_set_and_a_second_run_changes_nothing(self):
         gh = FakeGh()
         self.assertEqual(self.sync(gh, apply=True)[0], 0)
-        self.assertEqual(len(gh.writes), 21)
+        self.assertEqual(len(gh.writes), 22)
         self.assertTrue(all(m == 'POST' for m, _, _ in gh.writes))
         self.assertEqual(sorted(l['name'] for l in gh.have), sorted(l['name'] for l in self.want()))
         gh.writes.clear()
@@ -295,8 +295,8 @@ class Sync(unittest.TestCase):
         self.assertEqual(len(gh.have), 5)
         gh.fail, gh.writes = None, []
         self.assertEqual(self.sync(gh, apply=True)[0], 0)
-        self.assertEqual(len(gh.writes), 16)
-        self.assertEqual(len(gh.have), 21)
+        self.assertEqual(len(gh.writes), 17)
+        self.assertEqual(len(gh.have), 22)
 
     def test_another_colour_or_description_is_updated_not_duplicated(self):
         gh = FakeGh([label('type:bug', '000000', 'old'), label('TYPE:FEATURE', 'a2eeef', 'New behaviour or capability'),
@@ -310,7 +310,7 @@ class Sync(unittest.TestCase):
             ('repos/owner/repo/labels/TYPE%3AFEATURE',
              {'new_name': 'type:feature', 'color': 'a2eeef', 'description': 'New behaviour or capability'})])
         # A colour that differs only in case is the same colour: no write for size:small.
-        self.assertEqual(len(gh.have), 21)
+        self.assertEqual(len(gh.have), 22)
         self.assertIn('update type:bug: colour #000000 -> #d73a4a; description "old" -> "Something is broken"', lines)
         self.assertIn('update type:feature: name TYPE:FEATURE -> type:feature', lines)
 
