@@ -16,6 +16,7 @@ KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUEUE = os.path.join(KIT, 'lib', 'heavy_queue.py')
 SWEEP = os.path.join(KIT, 'lib', 'heavy_sweep.py')
 HEAVY = os.path.join(KIT, 'bin', 'heavy')
+MEASURE = os.path.join(KIT, 'lib', 'heavy_measure.py')
 MB = 1 << 20
 SLICE_CG = '/user.slice/user-1.slice/user@1.service/heavy.slice'
 DAY = 1_763_424_000          # 2025-11-18T00:00:00Z
@@ -32,6 +33,13 @@ def load_module(name, path, source=None):
     mod.__file__ = path
     exec(compile(source, path, 'exec'), mod.__dict__)
     return mod
+
+
+def hm():
+    """The Measurer heavy wraps around the queue's sampler (loaded once)."""
+    if not hasattr(hm, 'mod'):
+        hm.mod = load_module('heavy_measure', MEASURE)
+    return hm.mod
 
 
 def read_line(p, timeout=60.0):
@@ -82,8 +90,11 @@ class FakeHost:
     def set_slice(self, used_mb, **kw):
         self._cg(self.cg_root + SLICE_CG, used_mb, **kw)
 
-    def set_scope(self, scope, used_mb):
+    def set_scope(self, scope, used_mb, peak_mb=None):
         self._cg(self.cg_root + SLICE_CG + '/' + scope, used_mb)
+        if peak_mb is not None:             # the kernel's high-water mark (memory.peak)
+            with open(self.cg_root + SLICE_CG + '/' + scope + '/memory.peak', 'w') as f:
+                f.write(str(peak_mb * MB))
 
     def drop_scope(self, scope):
         shutil.rmtree(self.cg_root + SLICE_CG + '/' + scope, ignore_errors=True)
@@ -720,6 +731,15 @@ class QueueTests(unittest.TestCase):
         hq.record_peak(q, 'gradle', 1000)
         self.assertEqual(hq.read_peaks(self.host.state)[0], {'gradle': [1000]})
         self.assertEqual(hq.status(q)['queue'], {'running': 0, 'waiting': 0})
+        # peaks.json is one file per user, the queue lock one per slice: a writer of another slice holds its lock
+        fd = os.open(os.path.join(self.host.state, 'peaks.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        give_back = self.clock.now() + 10
+        self.clock.hooks.append(lambda c: c.t >= give_back and fcntl.flock(fd, fcntl.LOCK_UN))
+        hq.record_peak(q, 'gradle', 1100)
+        self.assertGreaterEqual(self.clock.now(), give_back, 'waited for the other slice\'s writer')
+        self.assertEqual(hq.read_peaks(self.host.state)[0], {'gradle': [1000, 1100]})
 
     def test_a_stop_signal_saves_the_peak_with_a_short_try_only(self):
         hq = self.hq()
@@ -1136,6 +1156,120 @@ class QueueTests(unittest.TestCase):
         hq.Sampler(self.q, t).record()
         self.assertFalse(os.path.exists(os.path.join(self.host.state, 'peaks.json')))
 
+    # ---------- per-step peaks (one light kind, many small steps) ----------
+
+    def step_run(self, kind, step, used_mb, code=0, stopped=False, peak_mb=None, high_water=True):
+        """One finished run of `step` under `kind` as heavy records it: its Measurer (around the queue's sampler)
+        looks at a scope that uses used_mb and whose memory.peak is peak_mb (high_water=False: a kernel without
+        memory.peak), then the command's wait status (code) and record(), or record_soon() for a run heavy stopped."""
+        hq = self.hq()
+        with self.q:
+            t = self.q.create(kind, 1536, f'heavy-{step}.scope', step, step=step)
+        self.addCleanup(hq.close, t)
+        scope = f'heavy-{step}.scope'
+        s = hm().Measurer(self.host.box, scope, kind, os.path.join(self.host.dir, 'history'), hq.cgroup_used,
+                          inner=hq.Sampler(self.q, t), now=self.clock.now, monotonic=self.clock.monotonic)
+        self.host.set_scope(scope, used_mb, (peak_mb or used_mb) if high_water else None)
+        s.sample()
+        s.status = code << 8
+        s.record_soon() if stopped else s.record()
+        self.host.drop_scope(scope)
+
+    def test_a_light_step_with_a_small_peak_starts_while_the_shared_default_waits(self):
+        """The consumer's case: every light CI step shared one kind (start value 1536 MB), so a 25 s step that peaks
+        at ~300 MB waited 10 min for 1536 MB of room. A step that ran before uses its own peak; a new step still gets
+        the shared value (its first-run default)."""
+        hq = self.hq()
+        self.step_run('ci-light', 'engine', 300)
+        self.host.set_slice(used_mb=4608 - 970)        # room 970 MB, as in the consumer's log
+        mb, how = self.q.reservation('ci-light', 1536, step='engine')
+        self.assertEqual(mb, 384)                      # 300 x 1.15 = 345, rounded up to 128 MB
+        self.assertIn('this step', how)
+        t = self.q.enter('ci-light', mb, 'heavy-engine-2.scope', 'engine', 0, step='engine')
+        self.assertEqual(t.state, 'admitted')
+        hq.release(self.q, t)
+        mb, how = self.q.reservation('ci-light', 1536, step='lint')
+        self.assertEqual(mb, 1536)                     # never ran: the kind's shared value
+        with self.assertRaises(hq.GaveUp) as cm:
+            self.q.enter('ci-light', mb, 'heavy-lint.scope', 'lint', 0, step='lint')
+        self.assertIn('needs 1536 MB, room 970 MB', str(cm.exception))
+        self.assertEqual(self.q.reservation('ci-light', 1536)[0], 1536, 'without a step: the shared value')
+
+    def test_a_step_lowers_its_reservation_only_after_a_run_that_ended_by_itself(self):
+        """Stops half-way: a run heavy stopped, or one that failed, may have ended before its real peak; it only ever
+        raises the step. The first run that exits 0 lets the step's own peak decide; runs again: the highest counts."""
+        res = lambda: self.q.reservation('ci-light', 1536, step='engine')[0]
+        self.step_run('ci-light', 'engine', 80, stopped=True)
+        self.assertEqual(res(), 1536)
+        self.step_run('ci-light', 'engine', 90, code=1)
+        self.assertEqual(res(), 1536)
+        self.step_run('ci-light', 'engine', 300)
+        self.assertEqual(res(), 384)
+        self.step_run('ci-light', 'engine', 50, stopped=True)
+        self.assertEqual(res(), 384)                   # the highest of the step's runs, failed and stopped ones too
+        self.step_run('ci-light', 'engine', 2000, code=137)
+        self.assertEqual(res(), 2304)                  # a big failed run raises it at once
+        # a run that the sampler sees at 300 MB but that spiked to 1400 MB between two looks: memory.peak decides
+        self.step_run('ci-light', 'spiky', 300, peak_mb=1400)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='spiky')[0], 1664)
+        self.step_run('ci-light', 'unseen', 300, high_water=False)     # no memory.peak: a spike may be missed
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='unseen'), self.q.reservation('ci-light', 1536),
+                         'it only raises its step: the kind\'s value')
+        self.step_run('ci-light', 'big', 100000)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='big')[0], 4608 - 1024,
+                         'a step learns at most the budget minus vmReserveMb, as a kind does')
+
+    def test_an_old_or_broken_step_history_falls_back_to_the_shared_value(self):
+        hq = self.hq()
+        os.makedirs(self.host.state)
+        path = os.path.join(self.host.state, 'peaks.json')
+        for steps in (None, [], {'ci-light': []}, {'ci-light': {'engine': {'runs': 'x'}}},
+                      {'ci-light': {'engine': {'runs': [[0, 1], ['300', 1], [300]]}}}, {'Bad Kind': {}}):
+            with self.subTest(steps=steps):
+                data = {'v': 1, 'kinds': {'ci-light': [300]}}
+                if steps is not None:
+                    data['steps'] = steps
+                with open(path, 'w') as f:
+                    json.dump(data, f)       # an older heavy's file (no steps), or a garbled steps part
+                self.assertEqual(self.q.reservation('ci-light', 1536, step='engine')[0], 1536)
+                self.assertEqual(hq.read_peaks(self.host.state)[0], {'ci-light': [300]}, 'the kinds still count')
+        self.step_run('ci-light', 'engine', 300)    # the next run writes a good history over it
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='engine')[0], 384)
+        # an older heavy rewrites the file with its kinds only: the steps start over from the shared value
+        with open(path, 'w') as f:
+            json.dump({'v': 1, 'kinds': hq.read_peaks(self.host.state)[0]}, f)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='engine')[0], 1536)
+        os.unlink(path)                             # no file at all
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='engine')[0], 1536)
+
+    def test_the_step_history_stays_small(self):
+        hq = self.hq()
+        for i in range(hq.STEPS_KEEP + 3):
+            self.clock.t += 1
+            hq.record_peak(self.q, 'ci-light', 100 + i, step=f's{i}', ok=True)
+        for _ in range(hq.LEARN_KEEP + 5):
+            hq.record_peak(self.q, 'ci-light', 200, step='s5', ok=False)
+        steps = hq.read_steps(self.host.state)['ci-light']
+        self.assertEqual(len(steps), hq.STEPS_KEEP)
+        self.assertNotIn('s0', steps)               # the least recently run steps go first
+        self.assertIn('s5', steps)                  # run again just now: kept
+        self.assertEqual(len(steps['s5']['runs']), hq.LEARN_KEEP)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step='s5')[0], 1536,
+                         'its one finished run fell out of the last 20: the shared value again')
+
+    def test_a_step_key_is_stable_per_command_line(self):
+        hq = self.hq()
+        a = hq.step_key(['/usr/bin/node', 'scripts/engine.js', '--quick'])
+        self.assertEqual(a, hq.step_key(['/usr/bin/node', 'scripts/engine.js', '--quick']))
+        self.assertNotEqual(a, hq.step_key(['/usr/bin/node', 'scripts/lint.js']))
+        self.assertTrue(a.startswith('node-'), a)
+        for argv in (['.hidden x'], ['/'], ['ünï'], ['a' * 200]):
+            with self.subTest(argv=argv):
+                self.assertEqual(hq.check_step(hq.step_key(argv)), hq.step_key(argv))
+        for bad in ('', 'a b', 'x' * 81, '-x', 'a/b'):
+            with self.subTest(bad=bad), self.assertRaises(hq.Refused):
+                hq.check_step(bad)
+
     # ---------- settings and the command line ----------
 
     def machine(self, data):
@@ -1205,8 +1339,11 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(jo(['--kind=tsc', '--wait=60', 'tsc'])[0], {'kind': 'tsc', 'mb': 3072, 'wait': 60.0})
         # #866: --wait alone is how long a job without --kind waits for capacity
         self.assertEqual(jo(['--wait', '30', 'ls'])[0], {'kind': None, 'mb': 3072, 'wait': 30.0})
+        self.assertEqual(jo(['--kind', 'ci-light', '--step', 'engine', 'node'])[0],
+                         {'kind': 'ci-light', 'mb': 3072, 'wait': 7200.0, 'step': 'engine'})
         for bad in (['--kind', 'x'], ['--mb', '10', 'ls'], ['--kind', 'x', '--kind', 'y', 'ls'],
-                    ['--kind', 'x', '--mb', 'lots', 'ls'], ['--kind', 'x', '--mb', '1', 'ls'], ['--kind']):
+                    ['--kind', 'x', '--mb', 'lots', 'ls'], ['--kind', 'x', '--mb', '1', 'ls'], ['--kind'],
+                    ['--step', 'engine', 'ls'], ['--measure', 'k', '--step', 'e', 'ls']):     # --step needs --kind
             with self.subTest(bad=bad):
                 self.assertEqual(jo(bad)[0], 'usage')
 
@@ -1303,6 +1440,34 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]('build', 2048), (False, 'busy'), 'the queue asks the rule through it')
 
+    def test_a_queued_job_is_sized_and_queued_by_its_step(self):
+        got = []
+
+        class Stop(Exception):
+            pass
+
+        class FakeQueue:
+            def reservation(self, kind, mb, step=None):
+                got.append(('reservation', kind, mb, step))
+                return 384, 'learned for this step'
+
+            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None):
+                got.append(('enter', kind, mb, step))
+                raise Stop()
+        self.heavy.queue_for = lambda *a, capacity=None: FakeQueue()
+        hq = load_module('heavy_queue_steps', QUEUE)
+        derived = hq.step_key(['node', 'engine.js'])
+        with self.assertRaises(Stop):
+            self.started(['node', 'engine.js'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10})
+        self.assertEqual(got, [('reservation', 'ci-light', 1536, derived), ('enter', 'ci-light', 384, derived)],
+                         'no --step: the key comes from the command line')
+        got.clear()
+        with self.assertRaises(Stop):
+            self.started(['node', 'engine.js'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'step': 'engine'})
+        self.assertEqual([g[3] for g in got], ['engine', 'engine'])
+        with self.assertRaises(self.heavy.Refused):
+            self.started(['node'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'step': 'a b'})
+
     def test_a_nested_heavy_or_the_check_turned_off_does_not_ask(self):
         code, asked, ran, _ = self.started(['make'], answers=[(False, 'busy')], check_on=False)
         self.assertEqual((code, asked, ran), (0, [], [['make']]))
@@ -1354,6 +1519,13 @@ MUTATIONS = {
                                         'test_a_waiter_the_admit_command_refuses_keeps_no_room_for_itself'),
     'a learned value can be admitted': ('if cap_mb is not None and mb > cap_mb:', 'if False:',
                                         'test_one_leaky_run_does_not_lock_its_kind_out'),
+    'a step learns only from a run that exited 0': ('if any(ok for _mb, ok in own):', 'if own:',
+                                                     'test_a_step_lowers_its_reservation_only_after_a_run_that_ended_by_itself'),
+    'a stopped run never lowers its step': ('ok = not stopped and ', 'ok = ',
+                                            'test_a_step_lowers_its_reservation_only_after_a_run_that_ended_by_itself'),
+    'a light step uses its own peak': ("step=self.ticket.data.get('step')", 'step=None',
+                                       'test_a_light_step_with_a_small_peak_starts_while_the_shared_default_waits'),
+    'the step history stays small': ('if len(mine) > STEPS_KEEP:', 'if False:', 'test_the_step_history_stays_small'),
     'a missing admit command stops its job': ('        if not runnable(argv[0]):\n', '        if False:\n',
                                               'test_a_missing_admit_command_stops_the_job_that_needs_it_not_the_queue'),
     'the release needs no lock': ("    _unlink(os.path.join(queue.box.queue_dir, t.name))\n    close(t)\n",
