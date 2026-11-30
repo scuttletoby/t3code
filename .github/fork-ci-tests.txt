@@ -153,6 +153,7 @@ fork-kit/cleaner/tests/daily.test.py ~19s unittest
 fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
 fork-kit/cleaner/tests/engine.test.py unittest
 fork-kit/cleaner/tests/guard.test.py ~12s unittest
+fork-kit/cleaner/tests/idle.test.py unittest
 fork-kit/cleaner/tests/install.test.py ~11s unittest
 fork-kit/cleaner/tests/report.test.py unittest
 fork-kit/cleaner/tests/scratch.test.py unittest
