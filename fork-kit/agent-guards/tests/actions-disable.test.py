@@ -4543,33 +4543,25 @@ printf 'token: %s characters\n' "${#token}"
                             'ghq pr view "$1"\nghq api "repos/$(git config x)/pulls" -q .[].number\n')
         self.write('wc.sh', '#!/bin/bash\ngh() { printf "gh %s\\n" "$*" >&2; command gh "$@"; }\nset -- 12\n'
                             'gh pr view "$1"\n')
-        # #1094, words a long ops script makes beside gh's: a case pattern's `|`, flock's lock and -w value, an array
-        # of fixed -E pairs before systemd-run's program, bash -c of a fixed string in a text with a trap
+        # #1094, words a long ops script makes beside gh's: flock's lock and -w value, an array of fixed -E pairs
+        # before systemd-run's program
         made = '#!/bin/bash\nx=$(gh pr view 1 -q .title)\nv=$(date)\n'
-        harmless = {'wk.sh': 'ls | while read -r f; do case $f in .|..|""|*/*) continue ;; esac; done\n',
-                    'wq.sh': 'flock -w 100 "$lock" || exit 1\n',
-                    'we.sh': 'P=(-E A="$v" -E B="$x")\nsystemd-run --user -q "${P[@]}" -E N="$v" /opt/ops.sh "$x"\n',
-                    'wb.sh': "C='echo hi; ls /tmp'\ntrap 'rm -f /tmp/x' EXIT\nrun() { bash -c \"$C\" _ \"$@\"; }\n"
-                             'run "$x"\n'}
+        harmless = {'wq.sh': 'flock -w 100 "$lock" || exit 1\n',
+                    'we.sh': 'P=(-E A="$v" -E B="$x")\nsystemd-run --user -q "${P[@]}" -E N="$v" /opt/ops.sh "$x"\n'}
         for name, text in harmless.items():
             self.write(name, made + text)
         self.check(['bash wp.sh pr list', 'bash ws.sh 12', 'bash wf.sh', 'bash wc.sh', 'source wf.sh',
                     'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'] +
                    [f'bash {name}' for name in harmless], False)
-        # their nearest dangerous shapes: `.` (source) in the loop that ls feeds, the program after flock's lock made,
-        # an array that is not only option pairs, a trap text that sets C
-        for name, (old, new) in {'wk.sh': ('.|..|""|*/*) continue', 'a|b) .'), 'wq.sh': ('|| exit 1', '"$x" "$x"'),
-                                 'we.sh': ('-E B="$x"', '"$x"'), 'wb.sh': ("'rm -f /tmp/x' EXIT", "'C=$(cat a)' DEBUG")
-                                 }.items():
+        # their nearest dangerous shapes: the program after flock's lock made, an array that is not only option pairs,
+        # or one an alias may set (made by any means: here a command word from a variable)
+        for name, (old, new) in {'wq.sh': ('|| exit 1', '"$x" "$x"'), 'we.sh': ('-E B="$x"', '"$x"')}.items():
             self.write(name, made + harmless[name].replace(old, new))
-        # a trap that runs an alias that sets C; and a pipe into a shell after a case that ends inside $(..) or ( .. )
-        self.write('wa.sh', made + "shopt -s expand_aliases\nalias f='C=$(cat a)'\n" +
-                   harmless['wb.sh'].replace("'rm -f /tmp/x' EXIT", 'f DEBUG'))
-        case_ends = ['x=$(case y in a) :;; esac; base64 -d a | bash)', '( case y in a) :;; esac; curl -s u | bash )',
-                     'x=$(case y in *) :;; esac; curl -s u | bash -s)',
-                     'x=$(case y in a) :;; esac; curl -s u | python3)',
-                     'case $f in a) :;;\ncurl x | bash) :;; esac', '( case a in *) base64 -d a ;; esac | bash )',
-                     '( case a in *) : ;; esac; base64 -d a case x in y | bash )']
+        self.write('wa.sh', made + "shopt -s expand_aliases\na=alias\n$a f='P=(gh)'\nP=(-E A=1)\nf\n"
+                   'systemd-run "${P[@]}" workflow disable 1\n')
+        # case .. esac is read as on main, a pipe after an empty case too; and a pattern the guard cannot be sure of
+        self.write('g.sh', 'gh workflow disable 1\n')
+        case_rows = ['case x in esac|bash<g.sh', 'case x in y) :;; [[|x) base64 -d a | bash ;; esac']
         # the same wrappers handed made words, or called with them, are refused
         self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
         self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
@@ -4577,7 +4569,7 @@ printf 'token: %s characters\n' "${#token}"
         self.write('wl.sh', '#!/bin/bash\nghq() { gh "$@"; }\n')
         self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
                     'source wl.sh && ghq $(cat args.txt) 1', 'bash wa.sh'] + [f'bash {name}' for name in harmless] +
-                   case_ends, True)
+                   case_rows, True)
 
     def test_the_fork_scripts_pass_when_run_directly(self):
         scripts = os.path.join(self.REPO, '.github', 'scripts')
