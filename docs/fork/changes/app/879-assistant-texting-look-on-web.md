@@ -1,0 +1,5 @@
+- Change: Assistant texting look on web: in the thread holding the assistant role (`threadRoles.assistant`), the assistant's replies and its `send_to_user` text are bubbles on the left with a small CSS face; your messages keep upstream's bubbles. One CSS file scoped to that thread's timeline; every other thread is upstream's. Settings → Fork → Assistant chat view.
+- Why: The assistant's thread reads as a chat with one helper, not a work log.
+- Setting: `client.assistantChatView`
+- Default: on, but nothing changes until a thread holds the assistant role (`server.assistant`, off)
+- PR: [#879](https://github.com/scuttletoby/t3code/issues/879), [#1333](https://github.com/scuttletoby/t3code/pull/1333)
