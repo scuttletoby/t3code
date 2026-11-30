@@ -83,6 +83,16 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "usage-pacing-account-thread-rules",
+    title: "Per-thread account rules",
+    to: FORK_PAGE,
+    searchTerms: [
+      "accountThreadRules account order thread rule pin pause follow keep account do not move failover handoff",
+    ],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "usage-pacing",
     title: "Share of each plan kept for you",
     to: FORK_PAGE,
