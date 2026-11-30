@@ -542,6 +542,13 @@ finds the earlier comment and posts nothing new, including after a post whose an
 tool then says `failed`: call it again). One report posts at a time, so two calls at once post
 once. Nothing is stored.
 
+After a report, the round's next step (a fix to the writer, or a word to the orchestrator) is kept
+in `<stateDir>/review-round-sends.json` until it went (newest 500, and every one still to send). A
+send waiting for a slot tries it every 5 s and reads the head from GitHub once a minute. Run one
+server per state folder: this file and `lens-children.json` are each written by one process, so two
+servers on one folder would lose each other's records (each write is atomic, so a file is never
+torn, and the message ids keep a receiver from hearing one message twice).
+
 **`lens_arm {pr, head?, why?}`** (T3 tool, in the same group, hidden and refused while review rules
 are off) turns on auto-merge for a pull request only if the gate would pass its head. It reads what
 lens_start reads (the pull request, its draft flag, the config at the base, the changed paths) and
