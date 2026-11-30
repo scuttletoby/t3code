@@ -2553,8 +2553,8 @@ switch.
 
 ## Other fork pages
 
-- [about.md](about.md): what the fork is, how it follows upstream, every feature in one line
-  and what is planned.
+- [about.md](about.md): what the fork is, how it follows upstream, every feature with why it is
+  there, and what is coming soon.
 - [go-live.md](go-live.md): the runbook for moving a boot-service machine to the fork, the way back,
   and switching features on one at a time.
 - [updates.md](updates.md): update defaults, how a test pins them, the nightly sync runbook,
