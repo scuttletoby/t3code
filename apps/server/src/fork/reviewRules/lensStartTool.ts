@@ -47,6 +47,16 @@ export const LensStartToolResult = Schema.Struct({
   ),
   alreadyRead: Schema.Array(Schema.String),
   refused: Schema.Array(Schema.String),
+  waiting: Schema.Array(
+    Schema.Struct({
+      lens: Schema.String,
+      requestId: Schema.String,
+      runner: Schema.Struct({ driver: Schema.String, model: Schema.String, effort: Schema.String }),
+      why: Schema.Literals(["provider_unavailable", "out_of_usage"]),
+      message: Schema.String,
+    }),
+  ),
+  owner: Schema.optionalKey(Schema.String),
   notes: Schema.Array(Schema.String),
   waitId: Schema.optionalKey(Schema.String),
   next: Schema.String,
