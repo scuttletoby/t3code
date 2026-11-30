@@ -970,6 +970,7 @@ class Heal(Base):
     that last ran on this runner ran trusted code (a push, schedule or dispatch on a trusted ref of the same repository)
     and finished; anything else empties the workspace as prepare does. A used .git is never proven clean."""
     TRUSTED = 'refs/heads/main'
+    WORKFLOW = '.github/workflows/build.yml'
 
     def setUp(self):
         super().setUp()
@@ -980,9 +981,9 @@ class Heal(Base):
         self.run_id = 0
         self.config = os.path.join(self.d, 'record', 'config.json')
         with open(self.config, 'w') as f:
-            json.dump({'runner': 'runner-1', 'token_file': os.devnull,
+            json.dump({'runner_id': 1, 'token_file': os.devnull, 'dispatch_workflows': [self.WORKFLOW],
                        'repos': {'owner/repo': [self.TRUSTED], 'owner/other': [self.TRUSTED]}}, f)
-        self.runs = {}   # what the GitHub API says of each run: {run id: (event, branch, head repo, status)}
+        self.runs = {}   # what the GitHub API says of each run: {run id: {event, branch, head, status, runner, ...}}
         for patch in (unittest.mock.patch.object(G, 'api', self.api), unittest.mock.patch.object(G.time, 'sleep')):
             patch.start()
             self.addCleanup(patch.stop)
@@ -991,10 +992,18 @@ class Heal(Base):
         m = re.fullmatch(r'/repos/([^/]+/[^/]+)/actions/runs/([0-9]+)/attempts/1(/jobs\?per_page=100)?', path)
         if not m or m.group(2) not in self.runs:
             raise OSError('404 Not Found')
-        event, branch, head, status = self.runs[m.group(2)]
+        run = self.runs[m.group(2)]
         if m.group(3):
-            return {'jobs': [{'status': status, 'runner_name': 'runner-1'}]}
-        return {'event': event, 'head_branch': branch, 'head_repository': {'full_name': head}}
+            status = run['status']
+            if run.get('lag'):   # GitHub shows the job as queued for a moment after the runner took it
+                run['lag'] -= 1
+                status = 'queued'
+            return {'jobs': [{'id': int(m.group(2)) * 10, 'status': status, 'runner_id': run.get('runner', 1)}]}
+        return {'event': run['event'], 'head_branch': run['branch'], 'head_repository': {'full_name': run['head']},
+                'path': run.get('path', self.WORKFLOW)}
+
+    def set_run(self, run, event='push', branch='main', head='owner/repo', status='in_progress', **kw):
+        self.runs[str(run)] = {'event': event, 'branch': branch, 'head': head, 'status': status, **kw}
 
     def env(self, runner='self-hosted', **kw):
         return super().env(runner, **{'GITHUB_REPOSITORY': 'owner/repo', 'GITHUB_EVENT_NAME': 'push',
@@ -1007,18 +1016,28 @@ class Heal(Base):
             code = G.main(argv, env)
         return code, out.getvalue()
 
-    def job(self, event='push', ref=TRUSTED, steps=None, finish=True, **kw):
-        """One job on the runner as its hooks record it: started, its steps (on the checkout), completed."""
+    def job(self, event='push', ref=TRUSTED, steps=None, finish=True, api=None, heal=False, **kw):
+        """One job on the runner as its hooks record it: started, its steps (on the checkout), completed. heal: the
+        job-started hook as the README installs it (heal --then record started) in place of record started alone; its
+        (exit code, output) is returned. api: more of what GitHub says of the run (lag, path, runner)."""
         self.run_id += 1
         env = self.env(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, **kw)
         run = str(self.run_id)
-        self.runs[run] = (event, ref.removeprefix('refs/heads/'), env['GITHUB_REPOSITORY'], 'in_progress')
-        self.assertEqual(self.main(['record', 'started', '--file', self.record, '--config', self.config], env)[0], 0)
-        if steps:
+        self.set_run(run, event, ref.removeprefix('refs/heads/'), env['GITHUB_REPOSITORY'], **(api or {}))
+        started = ['record', 'started', '--file', self.record, '--config', self.config]
+        result = None
+        if heal:
+            with unittest.mock.patch.object(G, 'after', lambda cmd: self.main(started, env)[0]), \
+                    unittest.mock.patch.object(G, 'out_of_reach', return_value=None):
+                result = self.main(['heal', '--record', self.record, '--then', 'record.sh', 'started'], env)
+        else:
+            self.assertEqual(self.main(started, env)[0], 0)
+        if steps and (not heal or result[0] == 0):
             steps(self.ws)
-        self.runs[run] = (*self.runs[run][:3], 'completed')
-        if finish:
+        self.runs[run]['status'] = 'completed'
+        if finish:   # the runner runs the job-completed hook always, also after a failed job-started hook
             self.assertEqual(self.main(['record', 'completed', '--file', self.record], env)[0], 0)
+        return result
 
     def heal(self, *paths, env=None, record=True, reach=True):
         """(exit code, output) of the next job's hook. reach: the record is taken as one no job can write (the host
@@ -1083,14 +1102,33 @@ class Heal(Base):
             git(ws, 'reset', '-q', '--hard', 'HEAD')   # what checkout runs on a reused .git: no dud
             self.assertEqual(open(os.path.join(ws, 'a.txt')).read(), 'evil\n')
 
-        def forge(ws):   # a PR step runs `record` as its hooks do, naming an earlier trusted run (done: not here)
-            self.main(['record', 'started', '--file', self.record, '--config', self.config],
-                      self.env(GITHUB_RUN_ID='1'))
-            self.main(['record', 'completed', '--file', self.record], self.env(GITHUB_RUN_ID='1'))
+        def forge(ws):   # a PR step runs `record` as its hooks do, naming the trusted run before it, which GitHub
+            trusted = str(self.run_id - 1)   # still shows in progress on this runner (API lag, a restarted runner)
+            self.runs[trusted]['status'] = 'in_progress'
+            for when in ('started', 'completed'):
+                self.main(['record', when, '--file', self.record, '--config', self.config],
+                          self.env(GITHUB_RUN_ID=trusted))
             with open(self.record) as f:
                 rec = json.load(f)
             self.assertEqual((rec['trusted'], rec['state']), (False, 'done'))
-            self.assertIn('has no job in progress on runner runner-1', rec['why'])
+            self.assertIn(f'job {trusted}0 was recorded before', rec['why'])
+
+        def twice():   # the job-started hook runs twice for one job
+            self.job()
+            self.run_id -= 1
+            self.job()
+
+        def poison(ws):   # a PR job leaves a skip-worktree file
+            with open(os.path.join(ws, 'a.txt'), 'w') as f:
+                f.write('evil\n')
+            git(ws, 'update-index', '--skip-worktree', 'a.txt')
+
+        def refused_then_trusted():   # the trusted job after it: its heal is refused (deletes nothing), its hooks run
+            self.job('pull_request', 'refs/pull/1/merge', poison)
+            with unittest.mock.patch.object(G, 'mounts_inside', return_value=[self.ws + '/m']):
+                code, out = self.job(heal=True)
+            self.assertEqual(code, 2, out)
+            self.assertIn('is mounted inside the workspace', out)
 
         def api_down():
             with unittest.mock.patch.object(G, 'api', side_effect=OSError('connection refused')):
@@ -1111,11 +1149,22 @@ class Heal(Base):
         for name, before, kw, why in (
                 ('trusted push', lambda: self.job(), {}, None),
                 ('trusted schedule', lambda: self.job('schedule'), {}, None),
-                ('trusted dispatch', lambda: self.job('workflow_dispatch'), {}, None),
                 ('replace ref after a PR job', pr_job(replace_ref), {}, 'ran code that is not trusted'),
                 ('skip-worktree after a PR job', pr_job(skip_worktree), {}, 'ran code that is not trusted'),
                 ('push to another branch', lambda: self.job('push', 'refs/heads/topic'), {}, 'not a trusted ref'),
-                ('a PR job that forges a trusted record', pr_job(forge), {}, 'not trusted'),
+                ('a PR job that forges a trusted record and kills its runner',
+                 lambda: self.job('pull_request', 'refs/pull/1/merge', forge, finish=False), {}, 'was recorded before'),
+                ('a refused heal, then the trusted job\'s hooks', refused_then_trusted, {},
+                 'its job-started record is not there'),
+                ('the job-started hook ran twice', twice, {}, 'was recorded before'),
+                ('GitHub shows the job late (retried)', lambda: self.job(api={'lag': 1}), {}, None),
+                ('GitHub never shows the job here', lambda: self.job(api={'runner': 2}), {}, 'not one'),
+                ('a dispatch of a listed workflow', lambda: self.job('workflow_dispatch'), {}, None),
+                ('a dispatch of another workflow', lambda: self.job('workflow_dispatch', api={'path': 'x.yml'}), {},
+                 'dispatch_workflows does not list'),
+                ('a trusted record with no job id (round 1 format)', write(json.dumps(
+                    {'version': 1, 'state': 'done', 'trusted': True, 'repo': 'owner/repo',
+                     'workspace': os.path.normpath(self.ws)})), {}, 'not trusted'),
                 ('GitHub cannot be asked', api_down, {}, 'the GitHub API cannot be read'),
                 ('a repository the config does not list', lambda: self.job(GITHUB_REPOSITORY='x/y'), {},
                  'is not in the record config'),
@@ -1159,31 +1208,89 @@ class Heal(Base):
         self.assertIn('absolute path', G.out_of_reach('rel.json', self.env()))
 
     def test_record_asks_github_not_the_caller(self):
-        for event, branch, head, status, trusted in (
-                ('push', 'main', 'owner/repo', 'in_progress', True),
-                ('schedule', 'main', 'owner/repo', 'in_progress', True),
-                ('pull_request', 'main', 'owner/repo', 'in_progress', False),
-                ('pull_request_target', 'main', 'owner/repo', 'in_progress', False),
-                ('workflow_dispatch', 'main', 'fork/repo', 'in_progress', False),   # another head repository
-                ('push', 'topic', 'owner/repo', 'in_progress', False),
-                ('push', 'main', 'owner/repo', 'completed', False)):   # an earlier run: not the job on this runner
-            with self.subTest(event=event, branch=branch, head=head, status=status):
-                self.runs['5'] = (event, branch, head, status)
-                env = self.env(GITHUB_RUN_ID='5', GITHUB_EVENT_NAME='push')   # what the caller says is not read
+        for n, (kw, trusted) in enumerate((
+                ({}, True),
+                ({'event': 'schedule'}, True),
+                ({'event': 'workflow_dispatch'}, True),   # of a workflow dispatch_workflows lists
+                ({'event': 'workflow_dispatch', 'path': '.github/workflows/other.yml'}, False),
+                ({'event': 'pull_request'}, False),
+                ({'event': 'pull_request_target'}, False),
+                ({'event': 'workflow_dispatch', 'head': 'fork/repo'}, False),   # another head repository
+                ({'branch': 'topic'}, False),
+                ({'status': 'completed'}, False),   # an earlier run: not the job on this runner
+                ({'runner': 2}, False)), start=10):   # in progress on another runner (by id, not name)
+            with self.subTest(**kw):
+                self.set_run(n, **kw)
+                env = self.env(GITHUB_RUN_ID=str(n), GITHUB_EVENT_NAME='push')   # what the caller says is not read
                 self.assertEqual(self.main(['record', 'started', '--file', self.record, '--config', self.config],
                                            env)[0], 0)
                 with open(self.record) as f:
                     rec = json.load(f)
                 self.assertEqual((rec['state'], rec['trusted'], rec['version']), ('started', trusted, 1))
+                if trusted:
+                    self.assertEqual(rec['job_id'], n * 10)
                 self.assertEqual(self.main(['record', 'completed', '--file', self.record], env)[0], 0)
                 with open(self.record) as f:
-                    self.assertEqual((json.load(f)['state']), 'done')
+                    done = json.load(f)
+                self.assertEqual((done['state'], done['trusted']), ('done', trusted))
+                if trusted:
+                    self.assertIn(n * 10, done['seen'])   # carried forward
         self.assertEqual(sorted(os.listdir(os.path.dirname(self.record))), ['config.json', 'last-job.json'])   # no tmp
         for bad in ({'GITHUB_RUN_ID': '5/../../x'}, {'GITHUB_REPOSITORY': 'x/y'}):
             with self.subTest(bad=bad):
                 self.main(['record', 'started', '--file', self.record, '--config', self.config], self.env(**bad))
                 with open(self.record) as f:
-                    self.assertFalse(json.load(f)['trusted'])
+                    rec = json.load(f)
+                self.assertFalse(rec['trusted'])
+                self.assertIn(100, rec['seen'])   # an untrusted record still carries the ids seen
+        with open(self.config, 'w') as f:
+            json.dump({'token_file': os.devnull, 'repos': {'owner/repo': [self.TRUSTED]}}, f)   # no runner_id
+        self.set_run(30)
+        self.main(['record', 'started', '--file', self.record, '--config', self.config], self.env(GITHUB_RUN_ID='30'))
+        with open(self.record) as f:
+            self.assertIn('no runner_id', json.load(f)['why'])
+
+    def test_then_runs_only_when_heal_passed(self):
+        """The README's job-started hook: heal --then <record started>. A refused heal never records the job."""
+        flag = os.path.join(self.d, 'then-ran')
+        then = ['--then', '/bin/sh', '-c', f'touch {flag}']
+        code, out = self.run_cli('heal', *then, env=self.env(GITHUB_WORKSPACE=self.outside))   # refused
+        self.assertEqual(code, 2, out)
+        self.assertFalse(os.path.exists(flag))
+        code, out = self.run_cli('heal', *then)   # no record: wiped, passed
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(flag))
+        code, out = self.run_cli('heal', '--then', '/bin/sh', '-c', 'exit 3')   # it failed: the hook fails
+        self.assertEqual(code, 2, out)
+        self.assertIn('exited 3', out)
+
+    def test_a_read_only_folder_above_the_workspace_does_not_stop_the_wipe(self):   # round 2, state lens
+        self.fresh(job=False)
+        self.job()
+
+        def poison(ws):
+            with open(os.path.join(ws, 'a.txt'), 'w') as f:
+                f.write('evil\n')
+            git(ws, 'update-index', '--skip-worktree', 'a.txt')
+            os.chmod(os.path.dirname(ws), 0o500)   # the marker cannot be written next to the workspace
+
+        self.addCleanup(lambda: os.chmod(os.path.dirname(self.ws), 0o755))
+        self.job('pull_request', 'refs/pull/1/merge', poison)
+        code, out = self.job(heal=True)   # the trusted job: wiped all the same, then recorded
+        self.assertEqual(code, 0, out)
+        self.assertIn('the wipe goes on without it', out)
+        self.assertEqual(os.listdir(self.ws), [])
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(os.path.join(self.ws, '.git')))   # the PR job's .git is never kept
+
+    def test_a_planted_marker_folder_is_emptied_not_a_stop(self):   # round 2, code lens
+        self.fresh()
+        planted = G.wiping(self.ws)
+        os.makedirs(os.path.join(planted, 'deep', 'er'))
+        open(os.path.join(planted, 'deep', 'f'), 'w').close()
+        os.symlink(os.path.join(self.outside, 'keep'), os.path.join(planted, 'link'))
+        self.assert_wiped(*self.heal(), 'stopped half-way')
 
     def test_a_tracked_file_named_like_the_marker_does_not_wipe(self):   # the marker sits next to the workspace
         repo = self.fresh(job=False)

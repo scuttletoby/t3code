@@ -4,7 +4,8 @@ is refused before fork-ci's own git calls (README.md).
 
     git_clean.py prepare [--path DIR]...          first step of a job, before actions/checkout
     git_clean.py check --path DIR [--require]     before git reads a checkout (the actions that read one run this)
-    git_clean.py heal --record FILE [--path DIR]...    a runner's job-started hook: keep a .git trusted jobs left
+    git_clean.py heal --record FILE [--path DIR]... [--then CMD...]    a runner's job-started hook: keep a .git
+                                                  trusted jobs left; CMD (record started) runs only when heal passed
     git_clean.py record started|completed --file FILE [--config FILE]   the host's record of the job (another user)
 
 An earlier job on the same runner may have run pull request code in the workspace, and that code can write
@@ -410,11 +411,12 @@ def empty(fd, top):
         os.close(fd)
 
 
-def wipe(env, need_mark=False):
+def wipe(env):
     """Empty the workspace on a self-hosted runner. None when done or not needed, else why it stopped (refused, or a
-    delete failed: what is left is removed by the next run). need_mark: refuse when the WIPING file cannot be written
-    (heal: without it, a half-done wipe after a trusted job would look like a checkout to keep); prepare empties the
-    workspace on every run, so it goes on without one."""
+    delete failed: what is left is removed by the next run). The WIPING file is written first where it can be: a job
+    can make the folder above the workspace read-only or plant something there, and that must not stop the wipe. heal
+    does not depend on it: a heal that stopped records no trusted job (its --then does not run), so the next heal
+    empties the workspace anyway."""
     if (env.get('RUNNER_ENVIRONMENT') or '') == 'github-hosted':
         say('git-clean: a GitHub-hosted runner starts on a fresh disk: nothing to remove')
         return None
@@ -440,12 +442,14 @@ def wipe(env, need_mark=False):
             here, there = os.fstat(fd), os.stat(os.path.basename(real), dir_fd=parent, follow_symlinks=False)
             if (here.st_dev, here.st_ino) != (there.st_dev, there.st_ino):
                 raise OSError(errno.ESTALE, 'moved after it was checked')
-            set_mark(parent, mark)
+        except OSError as e:
+            os.close(fd)
+            return f'refused to empty the workspace: {real} cannot be opened ({e.strerror or e})'
+        try:
+            set_mark(parent, mark, wiping(real))
             marked = True
         except OSError as e:
-            if need_mark or e.errno == errno.ESTALE:
-                os.close(fd)
-                return f'refused to empty the workspace: {wiping(real)} cannot be written ({e.strerror or e})'
+            say(f'git-clean: {wiping(real)} cannot be written ({e.strerror or e}): the wipe goes on without it')
             marked = False
         try:
             count = empty(fd, real)
@@ -465,12 +469,18 @@ def wiping(real):
     return os.path.join(os.path.dirname(real), f'.{os.path.basename(real)}{WIPING}')
 
 
-def set_mark(parent, mark):
-    """Create the file `mark` in the folder `parent` (kept when it is a file already). Something else under that name
-    (a folder, FIFO or symlink an earlier job planted) is removed first, as a link, never followed."""
+def set_mark(parent, mark, path):
+    """Create the file `mark` (at `path`) in the folder `parent` (kept when it is a file already). Something else under
+    that name (a FIFO or symlink an earlier job planted) is removed first, as a link, never followed; a folder is
+    emptied as the workspace is (empty: same device, no symlink followed) and removed."""
     try:
         st = os.stat(mark, dir_fd=parent, follow_symlinks=False)
         if stat.S_ISDIR(st.st_mode):
+            child = os.open(mark, DIR_FLAGS, dir_fd=parent)
+            if os.fstat(child).st_dev != os.fstat(parent).st_dev:
+                os.close(child)
+                raise OSError(errno.EXDEV, 'another device: it is not entered')
+            empty(child, path)
             os.rmdir(mark, dir_fd=parent)
         elif not stat.S_ISREG(st.st_mode):
             os.unlink(mark, dir_fd=parent)
@@ -528,8 +538,8 @@ def read_record(path, env):
         with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise OSError('not a file')
-            raw = f.read(4097)
-        rec = json.loads(raw.decode('utf-8')) if len(raw) <= 4096 else None
+            raw = f.read((1 << 16) + 1)
+        rec = json.loads(raw.decode('utf-8')) if len(raw) <= 1 << 16 else None
     except (OSError, ValueError) as e:
         return None, f'the record {path} cannot be read ({getattr(e, "strerror", None) or e})'
     if not isinstance(rec, dict):
@@ -544,7 +554,7 @@ def untrusted(rec, env):
     facts = job_facts(env)
     if rec.get('state') != 'done':
         return f'the job that last ran on this runner (run {rec.get("run")}, job {rec.get("job")}) did not finish'
-    if rec.get('trusted') is not True:
+    if rec.get('trusted') is not True or not isinstance(rec.get('job_id'), int):
         return f'the job that last ran on this runner ran code that is not trusted ({rec.get("why")})'
     if rec.get('repo') != facts['repo']:
         return f'the job that last ran on this runner was of {rec.get("repo")}, not {facts["repo"]}'
@@ -580,15 +590,20 @@ def api(config, path):
 
 
 def trusted_run(config, repo, run, attempt, tries=3):
-    """(True, why) when GitHub says run `run` (attempt `attempt`) of `repo` is a TRUSTED_EVENTS run of a trusted ref
-    of that repository (config: repos {repo: [refs]}) with a job in progress on this runner (config: runner), else
-    (False, why). The caller's word is never taken: a job on this runner can run `record` as its hooks do, with any
-    values, but while it holds the runner no trusted job is in progress there."""
+    """(trusted, why, job id): GitHub says run `run` (attempt `attempt`) of `repo` is a TRUSTED_EVENTS run of a
+    trusted ref of that repository (config: repos {repo: [refs]}; a workflow_dispatch run only of a workflow listed in
+    dispatch_workflows, whose inputs cannot check out other code), with exactly one job in progress on this runner
+    (config: runner_id), whose id is returned. The caller's word is never taken: a job on this runner can run `record`
+    as its hooks do, with any values. record refuses a job id it recorded before (a lagging API, a runner restarted
+    during a job, a hook run twice)."""
     refs = (config.get('repos') or {}).get(repo)
     if not refs:
-        return False, f'{repo or "no repository"} is not in the record config'
+        return False, f'{repo or "no repository"} is not in the record config', None
     if not (re.fullmatch(r'[0-9]+', run or '') and re.fullmatch(r'[0-9]+', attempt or '')):
-        return False, f'run {run!r} attempt {attempt!r} is not a run id'
+        return False, f'run {run!r} attempt {attempt!r} is not a run id', None
+    runner = config.get('runner_id')
+    if not isinstance(runner, int) or isinstance(runner, bool):
+        return False, 'the record config has no runner_id (a number: this runner\'s id)', None
     why = 'not asked'
     for i in range(tries):
         try:
@@ -598,41 +613,56 @@ def trusted_run(config, repo, run, attempt, tries=3):
             why = f'the GitHub API cannot be read ({e})'
         else:
             head = (got.get('head_repository') or {}).get('full_name')
-            if got.get('event') not in TRUSTED_EVENTS:
-                return False, f'run {run} is a {got.get("event")} run'
+            event = got.get('event')
+            if event not in TRUSTED_EVENTS:
+                return False, f'run {run} is a {event} run', None
             if f'refs/heads/{got.get("head_branch")}' not in refs or head != repo:
-                return False, f'run {run} is of {head}:{got.get("head_branch")}, not a trusted ref of {repo}'
-            if any(j.get('status') == 'in_progress' and j.get('runner_name') == config.get('runner')
-                   for j in jobs.get('jobs') or ()):
-                return True, f'run {run} is a {got["event"]} run of {got["head_branch"]}'
-            why = f'run {run} has no job in progress on runner {config.get("runner")}'
+                return False, f'run {run} is of {head}:{got.get("head_branch")}, not a trusted ref of {repo}', None
+            if event == 'workflow_dispatch' and got.get('path') not in (config.get('dispatch_workflows') or ()):
+                return False, (f'run {run} is a dispatch of {got.get("path")}, which dispatch_workflows does not list '
+                               f'(its inputs may check out other code)'), None
+            here = [j.get('id') for j in jobs.get('jobs') or ()
+                    if j.get('status') == 'in_progress' and j.get('runner_id') == runner]
+            if len(here) == 1 and isinstance(here[0], int) and not isinstance(here[0], bool):
+                return True, f'run {run} is a {event} run of {got["head_branch"]}, job {here[0]}', here[0]
+            why = f'run {run} has {len(here)} jobs in progress on runner {runner}, not one'
         if i + 1 < tries:
             time.sleep(2)   # GitHub may show the job as in progress a moment after the runner took it
-    return False, why
+    return False, why, None
+
+
+SEEN = 1000   # how many recorded job ids a record carries forward
 
 
 def record(env, when, path, config_path):
     """started: the job about to run, trusted only when GitHub says so (trusted_run); completed: that job finished (a
     record of another job, or none, is replaced by one that trusts nothing)."""
     facts = {**job_facts(env), 'version': RECORD_VERSION}
+    try:
+        with open(path, encoding='utf-8') as f:
+            old = json.loads(f.read(1 << 16))
+    except (OSError, ValueError):
+        old = None
+    old = old if isinstance(old, dict) and old.get('version') == RECORD_VERSION else {}
+    seen = [i for i in old.get('seen') or () if isinstance(i, int) and not isinstance(i, bool)]
     if when == 'started':
         try:
             with open(config_path, encoding='utf-8') as f:
                 config = json.load(f)
-            trusted, why = trusted_run(config, facts['repo'], *facts['run'].split('.', 1))
+            trusted, why, job_id = trusted_run(config, facts['repo'], *facts['run'].split('.', 1))
         except (OSError, ValueError, AttributeError) as e:
-            trusted, why = False, f'the record config {config_path} cannot be read ({e})'
-        rec = {**facts, 'state': 'started', 'trusted': trusted, 'why': why}
+            trusted, why, job_id = False, f'the record config {config_path} cannot be read ({e})', None
+        if job_id is not None and job_id in seen:
+            trusted, why = False, f'job {job_id} was recorded before (a lagging API, a restart, a hook run twice)'
+        if job_id is not None:
+            seen = [*seen, job_id][-SEEN:]
+        rec = {**facts, 'state': 'started', 'trusted': trusted, 'why': why, 'job_id': job_id, 'seen': seen}
     else:
-        try:
-            with open(path, encoding='utf-8') as f:
-                old = json.loads(f.read(4097))
-        except (OSError, ValueError):
-            old = None
-        same = isinstance(old, dict) and old.get('state') == 'started' and old.get('version') == RECORD_VERSION and all(
-            old.get(k) == facts[k] for k in ('repo', 'workspace', 'run', 'job'))
+        same = old.get('state') == 'started' and all(old.get(k) == facts[k]
+                                                     for k in ('repo', 'workspace', 'run', 'job'))
         rec = ({**old, 'state': 'done'} if same else
-               {**facts, 'state': 'done', 'trusted': False, 'why': 'its job-started record is not there'})
+               {**facts, 'state': 'done', 'trusted': False, 'why': 'its job-started record is not there',
+                'job_id': None, 'seen': seen})
     try:
         write_record(path, rec)
     except OSError as e:
@@ -781,11 +811,25 @@ def heal(env, paths, record_path=None):
         say(f'git-clean: {w}')
     if len(found) > 20:
         say(f'git-clean: and {len(found) - 20} more')
-    why = wipe(env, need_mark=True)
+    why = wipe(env)
     if why:
         say(f'::error::git-clean: {why}')
         return REFUSED
     return check(env, paths)
+
+
+def after(cmd):
+    """Run `cmd` (heal's --then: `record started`) once heal passed: a job whose heal stopped is never recorded as
+    trusted (its job-completed hook then finds no started record and records nothing trusted). REFUSED when it fails."""
+    try:
+        code = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    except OSError as e:
+        say(f'::error::git-clean: {cmd[0]} cannot be run ({e.strerror or e})')
+        return REFUSED
+    if code != 0:
+        say(f'::error::git-clean: {cmd[0]} exited {code}')
+        return REFUSED
+    return 0
 
 
 def check(env, paths, require=False):
@@ -809,6 +853,8 @@ def main(argv=None, env=None):
     heal_ = sub.add_parser('heal', help="a runner's job-started hook: empty the workspace only when it is dirty")
     heal_.add_argument('--path', action='append', default=None, help="a checkout path of the runner's jobs (default .)")
     heal_.add_argument('--record', help='the record file `record` writes (without one, the workspace is emptied)')
+    heal_.add_argument('--then', nargs=argparse.REMAINDER, default=None,
+                       help='last: a command (record started, as the record user) run only when heal passed')
     rec = sub.add_parser('record', help="the runner's job hooks, run as another user: record the job")
     rec.add_argument('when', choices=('started', 'completed'))
     rec.add_argument('--file', required=True, help='the record file (outside the work folder)')
@@ -821,7 +867,8 @@ def main(argv=None, env=None):
         return record(env, a.when, a.file, a.config)
     paths = [x for line in (a.path or ['.']) for x in line.splitlines() if x.strip()] or ['.']
     if a.cmd == 'heal':
-        return heal(env, paths, a.record)
+        code = heal(env, paths, a.record)
+        return after(a.then) if code == 0 and a.then else code
     if a.cmd == 'prepare':
         why = wipe(env)
         if why:
