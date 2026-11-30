@@ -72,6 +72,8 @@ export function handoffMessageText(input: {
   readonly number: number;
   readonly nowIso: string;
   readonly modelSelection: ModelSelection;
+  /** Why the new session runs on this account, when the account order moved it or could not. */
+  readonly accountNote?: string | undefined;
   /** The `command` source's result. */
   readonly command?: HandoffCommandResult | undefined;
   /** The `agent` source's result: the old session's reply to the write turn. */
@@ -90,6 +92,7 @@ export function handoffMessageText(input: {
   const facts = [
     `[T3 handoff ${input.number}] Thread ${thread.id}, made from run ${input.sourceRunId} at ${input.nowIso}.`,
     `Model: ${model.instanceId} ${model.model}, ${effort === undefined ? "no effort set (warning)" : `effort ${String(effort)}`}.`,
+    ...(input.accountNote === undefined ? [] : [`Account order: ${input.accountNote}`]),
     children.length === 0
       ? "Open child tasks: none."
       : [
