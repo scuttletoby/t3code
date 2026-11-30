@@ -56,6 +56,8 @@ class FakeApi:
         self.steps_cut = False
         self.steps_contract = 2
         self.others = {}        # another parent's children (an old parent after a handover)
+        self.own = {}           # parent -> its children: a live parent other than the config's (its starts go here)
+        self.settled_ids = set()   # parents settled by hand (one of own, or the config's)
         self.gone = set()       # parents that are gone or archived (404 parent_missing)
         self.link_status = {}   # environmentId -> 'unreachable' | 'expired' (others: reachable); None: no route
         self.links_asked = 0
@@ -69,7 +71,9 @@ class FakeApi:
             raise sf.ApiError(f'parent thread {parent}: parent_missing', 'parent_missing')
         if parent in self.others:
             return {'children': list(self.others[parent]), 'parentSettled': True}
-        return {'children': list(self.live), 'parentSettled': self.settled}
+        if parent in self.own:
+            return {'children': list(self.own[parent]), 'parentSettled': parent in self.settled_ids}
+        return {'children': list(self.live), 'parentSettled': self.settled or parent in self.settled_ids}
 
     def start(self, body):
         if self.down:
@@ -92,8 +96,8 @@ class FakeApi:
             return {'state': 'refused', 'code': code, 'message': msg}
         if rid not in self.by_request:
             self.by_request[rid] = f'task-{len(self.by_request) + 1}'
-            self.live.append({'taskId': self.by_request[rid], 'status': 'running', 'live': True,
-                              'environmentId': env})
+            self.own.get(body['parentThreadId'], self.live).append(
+                {'taskId': self.by_request[rid], 'status': 'running', 'live': True, 'environmentId': env})
         if self.crash_after_start:
             self.crash_after_start = False
             raise Crash()
@@ -465,12 +469,43 @@ class Caps(Base):
         self.assertEqual(req['machines']['local']['refusals'], 3)          # the third wait: 4 minutes
         self.assertNotEqual(req['requestId'], self.w.api.starts[0]['requestId'])
 
-    def test_a_parent_settled_by_hand_stops_the_run(self):
-        self.w.api.settled = True
-        self.item('w1')
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.w.api.starts, [])
-        self.assertTrue(any('was settled by hand (handed over to a new orchestrator?)' in l for l in self.log_lines()))
+    def test_each_item_starts_under_its_own_parent_and_a_settled_or_gone_one_stops_only_its_items(self):
+        # item id -> (its parent fields, the parent its start names or None: kept, its log line). One pool of slots.
+        rows = {
+            'mine': ({'parentThreadId': 'thread-reviews'}, 'thread-reviews', 'started mine'),
+            'plain': ({}, 'thread-orch', 'started plain'),                       # no field: the config's
+            'stray': ({'parentThreadId': 'thread-x'}, None,
+                      'refused stray.json: its parent thread thread-x is not in the config\'s "parents" list'),
+            'held': ({'parentThreadId': 'thread-ops'}, None,
+                     'waiting held: its parent thread thread-ops was settled by hand'),
+            'lost': ({'parentThreadId': 'thread-old'}, None, 'waiting lost: its parent thread thread-old is gone'),
+            'far': ({'parentThreadId': 'thread-reviews', 'parentEnvironmentId': 'env-north'}, None,
+                    'refused far.json: its parent thread lives on environment env-north'),
+        }
+        self.cfg['parents'] = [{'id': t, 'name': t[7:]} for t in ('thread-reviews', 'thread-ops', 'thread-old')]
+        self.w.api.own = {'thread-reviews': [], 'thread-ops': []}
+        self.w.api.settled_ids, self.w.api.gone = {'thread-ops'}, {'thread-old'}
+        for iid, (fields, _, _) in rows.items():
+            self.item(iid, **fields)
+        self.assertEqual(self.run_filler(), 0)
+        for iid, (_, parent, line) in rows.items():
+            with self.subTest(iid):
+                asked = [b['parentThreadId'] for b in self.w.api.starts if b['task']['title'] == f'Task {iid}']
+                self.assertEqual(asked, [parent] if parent else [])
+                self.assertEqual(os.path.exists(os.path.join(self.q, iid + '.json')), parent is None)
+                self.assertTrue(any(line in l for l in self.log_lines()), line)
+        with open(os.path.join(self.q, 'started', 'mine.json')) as f:
+            self.assertEqual(json.load(f)['parentThreadId'], 'thread-reviews')
+        self.assertEqual(len(self.w.api.own['thread-reviews']), 1)   # its child, counted in the shared pool
+        # The config's parent settled: only items that fall back to it wait; another parent's start goes on.
+        self.w.api.settled_ids.add('thread-orch')
+        self.item('plain2')
+        self.item('mine2', parentThreadId='thread-reviews')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertIn('mine2', self.started_ids())
+        self.assertNotIn('plain2', self.started_ids())
+        self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled by hand' in l
+                            for l in self.log_lines()))
 
     def test_the_token_file_must_be_private(self):
         path = self.write('token', 'secret-token-value\n')
@@ -483,13 +518,16 @@ class Caps(Base):
         os.chmod(path, 0o600)
         self.assertEqual(api._token(), 'secret-token-value')
 
-    def test_a_gone_parent_stops_the_run(self):
-        self.w.api.refuse[None] = ('parent_missing', 'no such thread')
-        self.item('w1', priority=2)
-        self.item('w2', priority=1)
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(len(self.w.api.starts), 1)
-        self.assertTrue(any('stopped this run: the parent thread is gone' in l for l in self.log_lines()))
+    def test_a_parent_gone_at_its_start_keeps_its_items_and_the_others_start(self):
+        self.w.api.refuse_next = [('parent_missing', 'no such thread')]
+        self.w.api.own = {'thread-reviews': []}
+        self.item('w1', priority=3)
+        self.item('w2', priority=2)
+        self.item('w3', priority=1, parentThreadId='thread-reviews')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1', 'Task w3'])   # w2 not asked
+        self.assertEqual(self.started_ids(), ['w3'])
+        self.assertTrue(any('waiting w2: its parent thread thread-orch is gone' in l for l in self.log_lines()))
 
 
 class Usage(Base):
@@ -1057,7 +1095,7 @@ class StopsHalfWay(Base):
                             'did not answer' in l for l in self.log_lines()), self.log_lines())
         self.assertFalse(any('parent idle' in l for l in self.log_lines()))
 
-    def test_a_settled_parent_stops_before_a_left_over_start_is_asked(self):
+    def test_a_settled_parent_keeps_its_left_over_start_unasked(self):
         self.item('w1')
         real = self.w.api.start
         self.w.api.start = lambda body: (_ for _ in ()).throw(Crash())
@@ -1065,8 +1103,11 @@ class StopsHalfWay(Base):
             self.run_filler()
         self.w.api.start = real
         self.w.api.settled = True
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.run_filler(), 0)
+        self.assertTrue(self.w.api.starts and all(b.get('lookupOnly') for b in self.w.api.starts))   # only looked up
+        self.assertEqual(self.w.api.by_request, {})
+        self.assertTrue(any('kept the intent for w1 on local: its parent thread thread-orch was settled' in l
+                            for l in self.log_lines()))
 
     def test_a_left_over_start_of_an_old_parent_is_only_looked_up(self):
         # started under thread-orch, answer lost, then the config names a new orchestrator
@@ -1340,6 +1381,10 @@ class BrokenQueueFiles(Base):
         r = subprocess.run([sys.executable, '-I', '-B', BIN, '--config', cfg], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertIn('"stateDir" is required', r.stderr)
+        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, **bad))))
 
     def test_an_item_whose_id_was_already_started_is_refused(self):
         self.cfg['machines']['north']['maxAgents'] = 0
@@ -1847,6 +1892,13 @@ class IdleAlarm(Base):
         self.assertEqual(len(self.w.api.notified), 2)
         self.assertEqual(len(self.alarm_lines()), 2)        # every alarm is logged
         self.assertTrue(all('idle alarm sent to thread-orch' in l for l in self.alarm_lines()))
+        # idleAlarm.to: each parent named there gets it; a settled one is skipped, and the log says so
+        self.cfg['idleAlarm'] = {'to': ['thread-orch', 'thread-reviews']}
+        self.w.api.own, self.w.api.settled_ids = {'thread-reviews': []}, {'thread-orch'}
+        self.runs(1, start=33)
+        self.assertEqual([n[0] for n in self.w.api.notified[2:]], ['thread-reviews'])
+        self.assertTrue(any('idle alarm NOT sent to thread-orch: its parent thread thread-orch was settled' in l
+                            for l in self.alarm_lines()))
 
     def test_a_busy_run_restarts_the_count(self):
         self.runs(2)
@@ -2030,6 +2082,8 @@ class Autostep(Base):
 
     def test_a_green_head_without_a_lens_queues_one_opus_medium_lens(self):
         self.w.api.steps = [row(7, LENS1)]
+        self.cfg['autostep']['parentThreadId'] = 'thread-reviews'     # its items report to that thread
+        self.w.api.own = {'thread-reviews': []}
         self.assertEqual(self.run_filler(), 0)
         self.assertEqual(self.w.api.steps_calls, [{
             'repository': 'example/app', 'configPath': '.github/fork-pr-queue.json',
@@ -2040,6 +2094,7 @@ class Autostep(Base):
         it = self.record(iid)
         self.assertEqual((it['kind'], it['role'], it['model'], it['effort']), ('lens', 'review', 'claude-opus-5-5',
                                                                                'medium'))
+        self.assertEqual((it['parentThreadId'], len(self.w.api.own['thread-reviews'])), ('thread-reviews', 1))
         self.assertIn(iid, self.started_ids())   # started in the same run
         b = self.brief(iid)
         self.assertIn(HEAD, b)
@@ -2060,10 +2115,11 @@ class Autostep(Base):
         failing = [{'name': 'test (2)', 'url': 'https://github.com/example/app/actions/runs/1/job/99'},
                    {'name': 'outside', 'url': 'https://ci.example/x'}]
         self.w.api.steps = [row(7, {'type': 'fix', 'failing': failing})]
+        self.cfg['autostep']['parentThreadId'] = 'thread-reviews'
         self.run_filler()
         iid = f'auto-7-{H7}-fix'
         self.assertEqual(self.ids(), [iid])
-        self.assertEqual(self.record(iid)['kind'], 'writer')
+        self.assertEqual((self.record(iid)['kind'], self.record(iid)['parentThreadId']), ('writer', 'thread-reviews'))
         b = self.brief(iid)
         self.assertTrue(b.startswith('Writer rules.'))
         self.assertIn('Error: boom in thing.test.ts', b)
@@ -3195,9 +3251,13 @@ class FixRed(Base):
         self.w.prs[7] = red()
         self.w.prs[8] = pending(HEAD2)
         self.cfg['fixRed']['priority'] = 2
-        self.item('w7', priority=1, machines=['north', 'local'], pr=7, readyWhen={'type': 'pr-green', 'pr': 7})
-        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}], 'priority': 5,
-                                                            'machines': ['north']}))
+        self.w.api.own = {'thread-reviews': []}            # the waiters' own parent gets the writer's result
+        mine = {'parentThreadId': 'thread-reviews'}
+        self.item('l7', kind='lens', priority=3, machines=['local'], readyWhen={'type': 'pr-green', 'pr': 7}, **mine)
+        self.item('w7', priority=1, machines=['north', 'local'], pr=7, readyWhen={'type': 'pr-green', 'pr': 7},
+                  **mine)
+        self.write('queue/lens-watch/pr7.json', json.dumps(dict({'pr': 7, 'lenses': [{'lens': 'code'}], 'priority': 5,
+                                                                 'machines': ['north']}, **mine)))
         self.item('l8', kind='lens', priority=9, readyWhen={'type': 'pr-green', 'pr': 8})
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
@@ -3206,6 +3266,7 @@ class FixRed(Base):
         self.assertEqual(rec['priority'], 10)                    # above every lens (l8: 9)
         self.assertIn('Waiting on it: l7, lens-watch/pr7.json, w7.', self.text(rec['brief']))
         self.assertEqual(len(self.w.api.starts), 1)
+        self.assertEqual((rec['parentThreadId'], self.w.api.starts[0]['parentThreadId']), ('thread-reviews',) * 2)
 
     def test_one_per_head_a_new_head_gets_another_and_two_red_runs_are_listed_in_status(self):
         self.w.prs[7] = red()
@@ -3479,9 +3540,6 @@ MUTATIONS = {
     'memory: a live start counts until its task ends': (
         " or (sane(rec.get('startedAt')) and live(rec))", "",
         'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
-    'memory: a live start under the old parent counts too': (
-        "                return self.run_live(rec)\n", "                return rec.get('taskId') in self.live_tasks\n",
-        'Memory.test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover'),
     'memory: an older linked T3 with no memory is placed by its count': (
         "elif a.get('noMemory') is True:", "elif False:",
         'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
@@ -3649,11 +3707,11 @@ MUTATIONS = {
         "    'usage_pacing_hold', 'slots_full',", "    'usage_pacing_hold',",
         'StopsHalfWay.test_an_unclear_answer_then_a_clear_refusal_moves_on'),
     'an old parent is only looked up': (
-        "        look_only = parent != self.cfg['parentThreadId']\n", "        look_only = False\n",
+        "        look_only = parent != current or bool(hold)\n", "        look_only = bool(hold)\n",
         'StopsHalfWay.test_an_unstarted_start_of_an_old_parent_is_never_started'),
     'settled before recovery': (
-        "        children = self.children()     #", "        self.recover(); children = self.children()     #",
-        'StopsHalfWay.test_a_settled_parent_stops_before_a_left_over_start_is_asked'),
+        "                hold = self.parent_hold(parent)\n", "                hold = None\n",
+        'StopsHalfWay.test_a_settled_parent_keeps_its_left_over_start_unasked'),
     'a far wait is capped': (
         "        if nxt - now > BACKOFF_MAX_S:\n", "        if False:\n",
         'Caps.test_a_wait_set_far_ahead_is_capped'),
@@ -3664,9 +3722,9 @@ MUTATIONS = {
     'token file mode': (
         "                if mode & 0o077:\n", "                if False:\n",
         'Caps.test_the_token_file_must_be_private'),
-    'settled parent stops': (
-        "        if answer.get('parentSettled') is True:\n", "        if False:\n",
-        'Caps.test_a_parent_settled_by_hand_stops_the_run'),
+    'settled parent stops only its items': (
+        "            hold = self.parent_hold(self.parent_of(it))\n", "            hold = None\n",
+        'Caps.test_each_item_starts_under_its_own_parent_and_a_settled_or_gone_one_stops_only_its_items'),
     'notes stay quiet': (
         "        if AGE_RE.sub('is old', self.notes.get(key) or '') != AGE_RE.sub('is old', line):\n", "        if True:\n",
         'Quiet.test_a_second_run_with_nothing_new_writes_nothing'),
@@ -3699,10 +3757,6 @@ MUTATIONS = {
     'a one-off backlog item moves to started': (
         "                run, keep = dict(it, backlog=bid), False\n", "                run, keep = dict(it, backlog=bid), True\n",
         'Backlog.test_a_backlog_item_killed_half_way_is_never_started_twice'),
-    'a repeat under an old parent is looked up there': (
-        "        if parent == self.cfg['parentThreadId']:\n            return rec.get('taskId') in self.live_tasks\n",
-        "        if True:\n            return rec.get('taskId') in self.live_tasks\n",
-        'Backlog.test_a_repeat_still_live_under_the_old_parent_is_not_run_again_after_a_handover'),
     'a gone old parent shows no live runs': (
         "                if e.code != 'parent_missing':\n", "                if True:\n",
         'Backlog.test_a_repeat_whose_old_parent_is_gone_runs_again'),
@@ -4273,10 +4327,13 @@ class Memory(Base):
     def test_a_lens_watch_with_machines_renders_items_with_none(self):
         self.w.prs[7] = green()
         self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}],
-                                                            'machines': ['north']}))
+                                                            'machines': ['north'], 'parentThreadId': 'thread-reviews'}))
+        self.w.api.own = {'thread-reviews': []}
         self.run_filler()
         with open(os.path.join(self.q, 'started', f'lens-7-code-{HEAD[:7]}.json')) as f:
-            self.assertNotIn('machines', json.load(f))
+            rec = json.load(f)
+        self.assertNotIn('machines', rec)
+        self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
 
 
 class RedCheck(unittest.TestCase):
