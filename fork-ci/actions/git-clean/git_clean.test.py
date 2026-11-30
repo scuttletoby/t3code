@@ -308,6 +308,48 @@ class Allowed(Base):
         code, out = self.run_cli('check', '--path', '.', '--require', env=self.env('github-hosted'))
         self.assertEqual(code, 0, out)
 
+    def test_checkouts_own_sparse_checkout_disable_passes(self):
+        # actions/checkout runs `git sparse-checkout disable` whenever its sparse-checkout input is empty, then unsets
+        # extensions.worktreeConfig. The runner's own git does it here: git 2.43 writes core.sparseCheckout,
+        # core.sparseCheckoutCone and index.sparse to config.worktree even in a new repository.
+        repo = self.checkout()
+        git(repo, 'sparse-checkout', 'disable')
+        git(repo, 'config', '--local', '--unset', 'extensions.worktreeConfig')
+        self.assertEqual(G.problems(repo, self.env()), [])
+        code, out = self.run_cli('check', '--path', '.', '--require', env=self.env('github-hosted'))
+        self.assertEqual(code, 0, out)
+
+    def test_checkouts_own_sparse_checkout_set_passes(self):   # the sparse-checkout input, cone and not
+        for cone in ('--cone', '--no-cone'):
+            with self.subTest(cone=cone):
+                self.rm(self.ws)
+                os.makedirs(self.ws)
+                repo = self.checkout()
+                git(repo, 'sparse-checkout', 'set', cone, 'a.txt' if cone == '--no-cone' else 'd')
+                self.assertEqual(G.problems(repo, self.env()), [])
+
+    def test_the_switches_that_turn_auto_maintenance_off_pass_off_only(self):
+        """Fork CI's tests make each repository from .github/scripts/fork-ci-git-template, whose config turns git's
+        auto maintenance off: switches that run nothing. Only the off value passes."""
+        repo = self.checkout()
+        self.plant(repo, ('maintenance.auto', 'false'), ('receive.autogc', 'false'))
+        self.assertEqual(G.problems(repo, self.env()), [])
+        for key in ('maintenance.auto', 'receive.autogc'):
+            with self.subTest(key=key):
+                self.plant(repo, (key, 'true'))
+                found = G.problems(repo, self.env())
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f"{key} = 'true', not a value actions/checkout writes", found[0])
+                self.plant(repo, (key, 'false'))
+
+    def test_index_sparse_holds_a_boolean_only(self):
+        repo = self.checkout()
+        git(repo, 'sparse-checkout', 'disable')
+        git(repo, 'config', '--worktree', 'index.sparse', 'sh -c x')
+        found = G.problems(repo, self.env())
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("index.sparse = 'sh -c x', not a value actions/checkout writes", found[0])
+
     def test_values_are_checked_not_only_keys(self):
         for key, value in (('gc.auto', '1'), ('remote.origin.url', 'ext::sh -c touch% /tmp/x'),
                            ('filter.lfs.smudge', 'sh -c x'), ('branch.main.remote', '.'),

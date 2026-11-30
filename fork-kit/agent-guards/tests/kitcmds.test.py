@@ -9,7 +9,7 @@ import json, os, shutil, subprocess, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
-from agent_guards import facts  # noqa: E402
+from agent_guards import facts, kitcmds  # noqa: E402
 
 KIT = fx.KIT
 SYSTEM_PATH = '/usr/bin:/bin'   # git, python3 and sh; never /usr/local/bin (a real t3-capacity or vp there)
@@ -47,6 +47,15 @@ class Base(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'FORK_', 'FAKE_'))}
         self.env.update(GIT_ENV, PATH=f'{self.bin}:{SYSTEM_PATH}', HOME=self.tmp, FAKE_LOG=self.log,
                         GIT_CONFIG_GLOBAL=os.path.join(self.tmp, 'gitconfig'))
+
+    def only_these_tools(self):
+        """PATH: the stand-ins and links to git, env, sh and python3 only, so no real vp, pnpm or corepack the
+        machine has is found (CI's and VM106's differ)."""
+        sysbin = os.path.join(self.tmp, 'sysbin')
+        os.makedirs(sysbin, exist_ok=True)
+        for t in ('git', 'env', 'sh', 'python3'):
+            os.symlink(shutil.which(t, path=SYSTEM_PATH), os.path.join(sysbin, t))
+        self.env['PATH'] = f'{self.bin}:{sysbin}'
 
     def fake(self, name, body=''):
         write(os.path.join(self.bin, name), f'#!{sys.executable}\n{LOGGER}{body}\n', 0o755)
@@ -188,6 +197,13 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
 
 # fork-clone -----------------------------------------------------------------------------------------------------
 
+INSTALL = '''
+if os.environ.get('FAKE_INSTALL_FAIL') or ('--offline' in sys.argv and os.environ.get('FAKE_OFFLINE_FAIL')):
+    sys.exit(1)
+os.makedirs('node_modules', exist_ok=True)
+open('node_modules/.modules.yaml', 'w').close()'''
+
+
 class Clone(Base):
     def setUp(self):
         super().setUp()
@@ -205,11 +221,7 @@ class Clone(Base):
         self.work = os.path.join(self.tmp, 'work')
         # vp install: logged; makes node_modules/.modules.yaml as a real install would. FAKE_INSTALL_FAIL fails it,
         # FAKE_OFFLINE_FAIL fails only an offline one.
-        self.fake('vp', '''
-if os.environ.get('FAKE_INSTALL_FAIL') or ('--offline' in sys.argv and os.environ.get('FAKE_OFFLINE_FAIL')):
-    sys.exit(1)
-os.makedirs('node_modules', exist_ok=True)
-open('node_modules/.modules.yaml', 'w').close()''')
+        self.fake('vp', INSTALL)
 
     def clone(self, *args, env=None):
         return self.run_cmd('fork-clone', *args, '--repo', self.url, '--into', self.work, env=env)
@@ -347,6 +359,57 @@ open('node_modules/.modules.yaml', 'w').close()''')
         self.assertEqual(r.returncode, 2)
         self.assertIn('no repository', r.stderr)
         self.assertEqual(self.run_cmd('fork-clone', '../x', '--into', self.work).returncode, 2)
+
+    def test_without_vp_it_installs_with_pnpm_else_with_corepack_s_pnpm(self):
+        """Which tool installs when vp is not on PATH (VM106 has only corepack, which Node.js brings)?"""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.fake('pnpm', INSTALL)
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls('pnpm'), [['pnpm', os.path.join(self.work, 'a'), 'install', '--frozen-lockfile']])
+        os.unlink(os.path.join(self.bin, 'pnpm'))
+        self.fake('corepack', 'assert os.environ.get("COREPACK_ENABLE_DOWNLOAD_PROMPT") == "0", "a prompt waits"\n'
+                              + INSTALL)
+        r = self.clone('b')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c[2:] for c in self.calls('corepack')], [['pnpm', 'install', '--frozen-lockfile',
+                                                                    '--offline']])
+        self.assertIn('dependencies: offline from the store a uses', r.stdout)
+
+    def test_no_installer_on_path_says_what_is_missing_and_the_next_run_installs(self):
+        """With none of vp, pnpm or corepack: a clear message (no traceback), and the clone is not counted as
+        installed, so the run after the tool is there installs it."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('none of vp, pnpm or corepack is on PATH', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        dest = os.path.join(self.work, 'a')
+        self.assertTrue(os.path.exists(os.path.join(dest, '.git', 'fork-clone-pending')))
+        self.fake('corepack', INSTALL)
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c[2:] for c in self.calls('corepack')], [['pnpm', 'install', '--frozen-lockfile']])
+        self.assertIn('dependencies: installed', r.stdout)
+
+    def test_a_clone_installed_by_hand_is_installed_again_by_the_tool_there(self):
+        """A clone someone installed by hand (`corepack pnpm install`, no record of it): fork-clone installs it
+        again (into the same node_modules, never a link) and records it, so the run after keeps it."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.fake('corepack', INSTALL)
+        dest = os.path.join(self.work, 'a')
+        git('clone', '-q', self.url, dest, cwd=self.tmp)
+        os.makedirs(os.path.join(dest, 'node_modules'))
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls('corepack')), 1)
+        r = self.clone('a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('dependencies: kept (already installed)', r.stdout)
+        self.assertEqual(len(self.calls('corepack')), 1)
 
     def test_two_runs_for_one_name_do_not_overlap(self):
         os.makedirs(self.work)
@@ -585,6 +648,154 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('OK: fmt, lint', r.stdout)
         self.assertNotIn('fork checks', r.stdout)
+
+    # --push: the step before every push (docs/fork/agent-rules.md) -------------------------------------------
+
+    def test_push_checks_only_the_pushed_commits_and_never_writes_or_tests(self):
+        self.capacity()
+        self.fake('vp', 'sys.exit(1 if os.environ.get("FAKE_FMT_FAIL") and "--check" in sys.argv else 0)')
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.words('vp'), [['fmt', '--check', '--no-error-on-unmatched-pattern', 'src/a.ts'],
+                                            ['lint', '--no-error-on-unmatched-pattern', 'src/a.ts']],
+                         'only the committed change (unstaged and new files are not pushed); fmt only checks')
+        self.assertEqual(self.calls('t3-capacity'), [], 'no test, so no capacity check')
+        self.assertNotIn('x ok', r.stdout)
+        self.assertIn('OK: fmt check, lint, fork checks', r.stdout)
+        self.assertIn('note: uncommitted changes to other files are not in the push', r.stdout)
+        r = self.precheck('--push', env={'FAKE_FMT_FAIL': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAILED: fmt check (exit 1)', r.stdout)
+
+    def test_push_fetches_the_base_first_so_a_stale_main_is_not_the_base(self):
+        def stand_ins():
+            for f in FORK_CHECK_FILES[1:]:
+                write(os.path.join(self.repo, f), NODE_LOGGER)
+            git('commit', '-q', '-am', 'stand-in checks', cwd=self.repo)
+            git('push', '-q', 'origin', 'main', cwd=self.repo)
+        git('checkout', '-q', 'main', cwd=self.repo)
+        stand_ins()
+        git('checkout', '-q', 'change', cwd=self.repo)
+        main = git('rev-parse', 'main', cwd=self.repo)
+        git('update-ref', 'refs/remotes/origin/main', 'main~1', cwd=self.repo)   # last fetched before main moved
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(git('rev-parse', 'origin/main', cwd=self.repo), main)
+        self.assertIn(['--config-ref', main], [c[2:4] for c in self.calls('fork-seam-check.cjs')],
+                      'the seam check reads the remote main\'s config, as CI does')
+
+    def test_every_node_check_step_of_the_workflow_runs_with_no_second_list(self):
+        def extra_step():
+            wf = os.path.join(self.repo, FORK_CHECK_FILES[0])
+            with open(wf) as f:
+                text = f.read()
+            step = ('\n      - name: One more check\n'
+                    '        env:\n          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n'
+                    '        run: node .github/scripts/fork-extra-check.cjs "$HEAD_SHA"\n')
+            self.assertIn('\n\n  outside_pr:', text)
+            write(wf, text.replace('\n\n  outside_pr:', step + '\n  outside_pr:', 1))
+            write(os.path.join(self.repo, '.github/scripts/fork-extra-check.cjs'),
+                  'console.error("extra says no to " + process.argv[2]); process.exit(1);\n')
+            git('add', '-A', cwd=self.repo)
+            git('commit', '-q', '-m', 'one more check', cwd=self.repo)
+        self.on_main(extra_step)
+        r = self.precheck('--no-tests')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('fork-precheck: extra check FAILED (exit 1):', r.stderr)
+        self.assertIn('extra says no to ' + git('rev-parse', 'HEAD', cwd=self.repo), r.stderr)
+        self.assertIn('FAILED: extra check (exit 1)', r.stdout)
+
+    def test_push_fails_when_a_checked_file_differs_from_the_commit(self):
+        # an unformatted commit with the formatted file on disk (plain fork-precheck's vp fmt, or --no-verify):
+        # fmt and lint read the disk, so they would pass while the push sends the unformatted commit
+        self.fake('vp', 'sys.exit(0)')
+        write(os.path.join(self.repo, 'src/a.ts'), 'a2 formatted\n')
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('1 checked file(s) differ from the commit (src/a.ts)', r.stderr)
+        self.assertIn('FAILED: uncommitted changes to 1 checked file(s)', r.stdout)
+        self.assertNotIn('note: uncommitted changes to other files', r.stdout)
+        git('add', 'src/a.ts', cwd=self.repo)     # staged is not committed either
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        git('commit', '-q', '-m', 'formatted', cwd=self.repo)
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_without_vp_on_path_the_checkout_s_own_vp_runs_else_it_says_how_to_get_it(self):
+        """Where does vp come from when it is not on PATH (VM106)? The checkout's node_modules/.bin/vp, which its
+        install puts there; with none, fmt and lint fail with what to run, not a bare `vp: not found`."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.fake('corepack')
+        r = self.precheck('--no-tests', '--no-fork-checks')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('vp is not on PATH and not installed in', r.stderr)
+        self.assertIn('run `corepack pnpm install` there', r.stderr)
+        self.assertIn('FAILED: fmt and lint (no vp)', r.stdout)
+        write(os.path.join(self.repo, 'node_modules', '.bin', 'vp'), f'#!{sys.executable}\n{LOGGER}', 0o755)
+        r = self.precheck('--no-tests', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([w[0] for w in self.words('vp')], ['fmt', 'lint'])
+        self.assertTrue(all(c[1] == self.repo for c in self.calls('vp')))
+
+    def test_push_fails_when_the_base_cannot_be_fetched(self):
+        self.fake('vp', 'sys.exit(0)')
+        git('remote', 'set-url', 'origin', os.path.join(self.tmp, 'gone.git'), cwd=self.repo)
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('cannot fetch origin/main', r.stderr)
+        self.assertIn('FAILED: base fetch (origin/main)', r.stdout)
+        self.assertNotIn('OK:', r.stdout)
+        r = self.precheck('--no-tests')      # the plain mode keeps it a note
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('note: cannot fetch origin/main', r.stdout)
+
+    def test_a_check_step_in_another_yaml_form_fails_closed_never_skipped(self):
+        forms = {
+            'block': '        run: |\n          node .github/scripts/fork-extra-check.cjs "$HEAD_SHA"\n',
+            'quoted': "        run: 'node .github/scripts/fork-extra-check.cjs'\n",
+            'two commands': '        run: node .github/scripts/fork-extra-check.cjs && echo done\n',
+        }
+        wf = git('show', f'origin/main:{FORK_CHECK_FILES[0]}', cwd=self.repo)   # each form alone on this one
+        for form, run in forms.items():
+            with self.subTest(form):
+                self.assertIn('\n\n  outside_pr:', wf)
+                text = wf.replace('\n\n  outside_pr:', '\n      - name: One more check\n' + run + '\n  outside_pr:', 1)
+
+                def extra_step(text=text):
+                    write(os.path.join(self.repo, FORK_CHECK_FILES[0]), text + '\n')
+                    git('commit', '-q', '-am', 'one more check', cwd=self.repo)
+                self.on_main(extra_step)
+                r = self.precheck('--push')
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('fork-extra-check.cjs is not in a one-line `run: node', r.stderr)
+                self.assertIn('FAILED: fork checks (not runnable)', r.stdout)
+        cmds, problem = kitcmds.fork_check_commands(
+            REPO_TOP, 'HEAD', {'DEFAULT_SHA': 'd', 'BASE_SHA': 'b', 'HEAD_SHA': 'h'}, self.tmp)
+        self.assertIsNone(problem, 'this repository\'s own workflow still reads')
+        self.assertEqual([n for n, _ in cmds], ['schema', 'upstream-files', 'seam'])
+
+    def test_a_dash_run_step_is_read(self):
+        def extra_step():
+            wf = os.path.join(self.repo, FORK_CHECK_FILES[0])
+            with open(wf) as f:
+                text = f.read()
+            write(wf, text.replace('\n\n  outside_pr:',
+                                   '\n      - run: node .github/scripts/fork-extra-check.cjs\n\n  outside_pr:', 1))
+            write(os.path.join(self.repo, '.github/scripts/fork-extra-check.cjs'),
+                  'console.error("extra says no"); process.exit(1);\n')
+            git('add', '-A', cwd=self.repo)
+            git('commit', '-q', '-m', 'one more check', cwd=self.repo)
+        self.on_main(extra_step)
+        r = self.precheck('--no-tests')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAILED: extra check (exit 1)', r.stdout)
+
+    def test_the_agent_rules_name_the_push_check(self):
+        with open(os.path.join(REPO_TOP, 'docs/fork/agent-rules.md')) as f:
+            rules = f.read()
+        self.assertTrue('fork-kit/agent-guards/bin/fork-precheck --push' in rules, 'the push step is not named')
 
     def test_no_change_runs_nothing_and_outside_a_checkout_is_exit_2(self):
         git('reset', '-q', '--hard', 'origin/main', cwd=self.repo)

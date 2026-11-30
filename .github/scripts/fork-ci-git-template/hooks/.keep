@@ -1,0 +1,1 @@
+Git skips a template's dot files: this one only makes git create hooks/ in each new repository, as its own template does.
