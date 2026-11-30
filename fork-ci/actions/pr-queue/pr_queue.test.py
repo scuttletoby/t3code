@@ -6111,11 +6111,15 @@ class PriorityLabels(unittest.TestCase):
                                                                   [pr(1, state='BLOCKED', rollup=running),
                                                                    pr(2, ['speed'])]], []),
                 ('up to date but red: told and passed over', [[pr(1, state='BLOCKED', rollup=red), pr(2, ['speed']),
-                                                              pr(3)]], [2])):
+                                                              pr(3)]], [2]),
+                # without the key the oldest behind PR goes first; with it a younger one in flight holds the queue
+                ('older behind, younger up to date running', [[pr(1), pr(2, state='BLOCKED', rollup=running)]],
+                 {'with': [], 'without': [1]})):
             for raw in (self.PRIO, CFG_RAW):
-                with self.subTest(name, key='priority_labels' in raw):
+                key = 'with' if 'priority_labels' in raw else 'without'
+                with self.subTest(name, key=key):
                     order, _, out = self.sweep(lists, raw, passed=False)
-                    self.assertEqual(order, want, out)
+                    self.assertEqual(order, want[key] if isinstance(want, dict) else want, out)
 
     def test_the_key_is_checked(self):
         self.assertEqual(CFG.priority_labels, ())

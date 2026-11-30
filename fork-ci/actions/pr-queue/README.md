@@ -998,7 +998,12 @@ mechanism is general. Each run sorts the armed pull requests by:
    the queue while its checks run (or, when it cannot merge, is told and passed
    over as before), and `UNKNOWN` is listed again as without the key. A behind
    priority pull request is not updated meanwhile: with two in flight, the one
-   that merges second is behind again and needs a second CI run.
+   that merges second is behind again and needs a second CI run. Unlike
+   without the key, this holds whatever the in-flight pull request's age: a
+   younger one that is up to date, or stuck at `UNKNOWN`, also holds the queue,
+   and an armed `UNKNOWN` one makes each run list again (up to the wait for an
+   `UNKNOWN` state, 60 s by default). That costs delay only, never a wrong
+   update.
 2. then the earliest label of the list that the pull request carries (a pull
    request with `speed` and `usage` counts as the earlier of the two); one with
    none of them comes after all that carry one;
