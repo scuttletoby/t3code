@@ -317,7 +317,11 @@ same checks pass for the clone itself; its working files go first and `.git` las
 
 `git worktree remove` leaves the worktree's branch in its clone. With `"mergedBranches": true` on a repository
 (it needs `branches`: only a branch a pattern names is ever looked at), the rule also deletes such a local branch of
-a full clone directly in `root` (a clone elsewhere is not looked at, nor the branches of a clone that goes itself).
+a full clone directly in `root` (nor the branches of a clone that goes itself). A clone elsewhere is looked at only
+when `clones` names it: the clone the worktrees in `root` were made from keeps their branches after they go, and
+`"clones": ["~/projects/app"]` lets the rule delete those too. Such a clone itself is never a candidate; one that
+is not a full clone of the repository (gone, a worktree, another origin) is kept as `not a clone` or `another
+repository`, and its branches are not looked at.
 A branch some worktree has checked out (also one whose folder is gone), rebases or bisects is that worktree's: it
 is not listed, and goes in a later run than its worktree. The others go only when all of this holds:
 
@@ -891,44 +895,45 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 }
 ```
 
-| Key                                      | Default                                   | Meaning                                                                                              |
-| ---------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `logFile`                                | `~/.local/state/fork-cleaner/cleaner.log` | the log; its locks, journal and report mark are beside it (new, or the cleaner's own)                |
-| `logLines`                               | 5000                                      | lines the log keeps (10 or more)                                                                     |
-| `mustKeep`                               | none                                      | more paths that are never deleted (`*` within one part)                                              |
-| `worktrees.repos[].root`                 | required                                  | the folder the clones and worktrees are directly in                                                  |
-| `worktrees.repos[].github`               | required                                  | `owner/name` on GitHub                                                                               |
-| `worktrees.repos[].regenerable`          | none                                      | plain names of ignored build folders, on top of `node_modules`, `__pycache__` and `.pytest_cache`    |
-| `worktrees.repos[].branches`             | all                                       | branch patterns (shell style, case as written; `*` crosses `/`): only these branches are taken       |
-| `worktrees.repos[].mergedBranches`       | false                                     | also deletes merged local branches the patterns name (see Merged branches); needs `branches`         |
-| `worktrees.repos[].pushedToDefault`      | false                                     | a branch no pull request has goes once GitHub's default branch holds it (see above)                  |
-| `worktrees.mergedHours`                  | 24                                        | hours after the merge or close (24 or more)                                                          |
-| `worktrees.usedHours`                    | 24                                        | hours since the worktree or clone was last used (24 or more)                                         |
-| `docker.enabled`                         | false                                     | turns the rule on                                                                                    |
-| `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                        |
-| `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                      |
-| `tmp.patterns`                           | none                                      | name pattern to days without a change (1 or more)                                                    |
-| `idle.folders[].root`                    | required                                  | the folders whose direct entries it looks at (`*` and `?` within one part)                           |
-| `idle.folders[].names`                   | all                                       | entry name patterns it looks at (a hidden entry never)                                               |
-| `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                             |
-| `idle.folders[].depth`                   | 3                                         | folders down `holds` looks (1: directly in the entry; 1 to 8)                                        |
-| `idle.folders[].days`                    | required                                  | days nothing in the entry changed (7 or more)                                                        |
-| `idle.folders[].keepNewest`              | 0                                         | the newest entries it takes that always stay, by when each was made (see above)                      |
-| `agentScratch.enabled`                   | false                                     | turns the rule on                                                                                    |
-| `agentScratch.root`                      | `/tmp/claude-{uid}`                       | the folder of the project folders; `{uid}` is the user's id; one user's own folder (see above)       |
-| `agentScratch.transcripts`               | `["~/.claude*/projects/*"]`               | the folders of the sessions' transcripts (patterns; at least one; one matching nothing keeps all)    |
-| `agentScratch.days`                      | 3                                         | days without a change, of the folder and of its transcript (3 or more)                               |
-| `agentScratch.keepFirst.archive`         | `~/.local/state/fork-cleaner/kept`        | where the files kept first go (never in a folder the cleaner deletes from)                           |
-| `agentScratch.keepFirst.patterns`        | the list above                            | the reports kept first, relative to the session folder; at least one; a larger one keeps the session |
-| `agentScratch.keepFirst.outputs`         | `["tasks/*.output"]`                      | the command outputs kept first; at least one; a larger one is named in the manifest, not copied      |
-| `agentScratch.keepFirst.maxFileBytes`    | 262144                                    | the largest file kept first (65536 or more)                                                          |
-| `agentScratch.keepFirst.maxSessionBytes` | 8388608                                   | more than this to keep first: the session stays whole                                                |
-| `daily.mode`                             | `compare`                                 | what the timer does: `compare` (deletes nothing) or `run`                                            |
-| `daily.oldTimers`                        | none                                      | timers (user or system) of the tools this one replaces: `run` refuses while one is on or unknown     |
-| `daily.outDir`                           | `~/.local/state/fork-cleaner/daily`       | where `daily` writes its files                                                                       |
-| `daily.keepDays`                         | 30                                        | days `daily` keeps its dated files (1 or more)                                                       |
-| `daily.compare[]`                        | none                                      | the old tools' dry runs: `name`, `command` (absolute program, no shell), `pattern` (one group)       |
-| `report.warnFreeGB`                      | 60                                        | the report warns below this many GB free on the home folder's disk (0: never); see The report        |
+| Key                                      | Default                                   | Meaning                                                                                                   |
+| ---------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `logFile`                                | `~/.local/state/fork-cleaner/cleaner.log` | the log; its locks, journal and report mark are beside it (new, or the cleaner's own)                     |
+| `logLines`                               | 5000                                      | lines the log keeps (10 or more)                                                                          |
+| `mustKeep`                               | none                                      | more paths that are never deleted (`*` within one part)                                                   |
+| `worktrees.repos[].root`                 | required                                  | the folder the clones and worktrees are directly in                                                       |
+| `worktrees.repos[].github`               | required                                  | `owner/name` on GitHub                                                                                    |
+| `worktrees.repos[].regenerable`          | none                                      | plain names of ignored build folders, on top of `node_modules`, `__pycache__` and `.pytest_cache`         |
+| `worktrees.repos[].branches`             | all                                       | branch patterns (shell style, case as written; `*` crosses `/`): only these branches are taken            |
+| `worktrees.repos[].mergedBranches`       | false                                     | also deletes merged local branches the patterns name (see Merged branches); needs `branches`              |
+| `worktrees.repos[].pushedToDefault`      | false                                     | a branch no pull request has goes once GitHub's default branch holds it (see above)                       |
+| `worktrees.repos[].clones`               | none                                      | more full clones of the repository, outside `root`: only their merged branches go; needs `mergedBranches` |
+| `worktrees.mergedHours`                  | 24                                        | hours after the merge or close (24 or more)                                                               |
+| `worktrees.usedHours`                    | 24                                        | hours since the worktree or clone was last used (24 or more)                                              |
+| `docker.enabled`                         | false                                     | turns the rule on                                                                                         |
+| `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                             |
+| `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                           |
+| `tmp.patterns`                           | none                                      | name pattern to days without a change (1 or more)                                                         |
+| `idle.folders[].root`                    | required                                  | the folders whose direct entries it looks at (`*` and `?` within one part)                                |
+| `idle.folders[].names`                   | all                                       | entry name patterns it looks at (a hidden entry never)                                                    |
+| `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                                  |
+| `idle.folders[].depth`                   | 3                                         | folders down `holds` looks (1: directly in the entry; 1 to 8)                                             |
+| `idle.folders[].days`                    | required                                  | days nothing in the entry changed (7 or more)                                                             |
+| `idle.folders[].keepNewest`              | 0                                         | the newest entries it takes that always stay, by when each was made (see above)                           |
+| `agentScratch.enabled`                   | false                                     | turns the rule on                                                                                         |
+| `agentScratch.root`                      | `/tmp/claude-{uid}`                       | the folder of the project folders; `{uid}` is the user's id; one user's own folder (see above)            |
+| `agentScratch.transcripts`               | `["~/.claude*/projects/*"]`               | the folders of the sessions' transcripts (patterns; at least one; one matching nothing keeps all)         |
+| `agentScratch.days`                      | 3                                         | days without a change, of the folder and of its transcript (3 or more)                                    |
+| `agentScratch.keepFirst.archive`         | `~/.local/state/fork-cleaner/kept`        | where the files kept first go (never in a folder the cleaner deletes from)                                |
+| `agentScratch.keepFirst.patterns`        | the list above                            | the reports kept first, relative to the session folder; at least one; a larger one keeps the session      |
+| `agentScratch.keepFirst.outputs`         | `["tasks/*.output"]`                      | the command outputs kept first; at least one; a larger one is named in the manifest, not copied           |
+| `agentScratch.keepFirst.maxFileBytes`    | 262144                                    | the largest file kept first (65536 or more)                                                               |
+| `agentScratch.keepFirst.maxSessionBytes` | 8388608                                   | more than this to keep first: the session stays whole                                                     |
+| `daily.mode`                             | `compare`                                 | what the timer does: `compare` (deletes nothing) or `run`                                                 |
+| `daily.oldTimers`                        | none                                      | timers (user or system) of the tools this one replaces: `run` refuses while one is on or unknown          |
+| `daily.outDir`                           | `~/.local/state/fork-cleaner/daily`       | where `daily` writes its files                                                                            |
+| `daily.keepDays`                         | 30                                        | days `daily` keeps its dated files (1 or more)                                                            |
+| `daily.compare[]`                        | none                                      | the old tools' dry runs: `name`, `command` (absolute program, no shell), `pattern` (one group)            |
+| `report.warnFreeGB`                      | 60                                        | the report warns below this many GB free on the home folder's disk (0: never); see The report             |
 
 An empty section (`"cleaner": {}`) is valid and does nothing. An unknown key, a wrong type, a number below its
 floor, a root folder that is `/`, the home folder or a folder above it: the command names the file and the key,
