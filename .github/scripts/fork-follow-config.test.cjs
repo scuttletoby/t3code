@@ -63,6 +63,71 @@ test("a series branch that is a pattern or not a git branch name is refused", ()
   }
 });
 
+test("a series branch git check-ref-format --branch refuses, or a full ref name, is refused", () => {
+  for (const seriesBranch of ["HEAD", "refs/heads/main", "refs/main", "origin/main"]) {
+    assert.match(
+      check(json({ version: 1, seriesBranch })).problem,
+      /^"seriesBranch" /,
+      String(seriesBranch),
+    );
+  }
+  assert.deepEqual(check(json({ version: 1, seriesBranch: "HEADS" })), {
+    lines: ["seriesBranch=HEADS"],
+  });
+});
+
+test("every series branch it accepts, git check-ref-format --branch accepts too", () => {
+  for (const seriesBranch of [
+    "HEAD",
+    "main",
+    "release/v2",
+    "a.b",
+    "refs/heads/main",
+    "x.lock",
+    "a/.b",
+    "@",
+    "-x",
+  ]) {
+    if (check(json({ version: 1, seriesBranch })).problem) continue;
+    const git = spawnSync("git", ["check-ref-format", "--branch", seriesBranch], {
+      encoding: "utf8",
+      cwd: __dirname,
+    });
+    assert.equal(git.status, 0, `${seriesBranch}: ${git.stderr}`);
+  }
+});
+
+test("a key given twice is refused, not read last-wins", () => {
+  assert.equal(
+    check('{"version": 1, "upstream": "a/b", "upstream": "c/d"}').problem,
+    'has a key given twice: "upstream"',
+  );
+  assert.equal(
+    check('{"version": 1, "chan\\u006eel": "stable", "channel": "nightly"}').problem,
+    'has a key given twice: "channel"',
+  );
+  assert.deepEqual(check('{"version": 1, "upstream": "a/b", "channel": "stable"}'), {
+    lines: ["upstream=a/b", "channel=stable"],
+  });
+  assert.equal(
+    check('{"version": 1, "upstream": "o/\\"upstream\\":"}').problem,
+    '"upstream" has a name GitHub would not accept',
+  );
+});
+
+test("an upstream named with .git is refused", () => {
+  for (const upstream of ["o/n.git", "o/n.GIT"]) {
+    assert.equal(
+      check(json({ version: 1, upstream })).problem,
+      '"upstream" must name the repository without ".git"',
+      upstream,
+    );
+  }
+  assert.deepEqual(check(json({ version: 1, upstream: "o/n.gitx" })), {
+    lines: ["upstream=o/n.gitx"],
+  });
+});
+
 test("a channel other than nightly or stable is refused", () => {
   assert.equal(
     check(json({ version: 1, channel: "beta" })).problem,
