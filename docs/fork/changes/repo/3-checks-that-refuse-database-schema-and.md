@@ -1,4 +1,4 @@
-- Change: Checks that refuse database schema and migration changes, fork changes to some upstream files, and fork lines outside the pinned seams.
+- Change: Checks that refuse database schema and migration changes, fork changes to some upstream files, fork lines outside the pinned seams, and new tooling tests named after a pull request or round.
 - Why: Keep the fork thin, so upstream syncs stay easy and a database never needs a fork step.
 - Setting: none
 - Default: always
