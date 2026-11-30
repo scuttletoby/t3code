@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """A merge queue for a repository whose branch ruleset requires pull requests to be up to date with their base
 (README.md). Each run brings exactly ONE waiting PR up to date: the oldest open, non-draft PR with auto-merge on that is
-BEHIND its base and has no failing required check. Its CI runs, it merges itself, and the run after the next push to
-the base moves the queue on. An armed PR that is already up to date holds the queue while its required checks run. One
-whose required check ended without passing (cancelled) or never reported cannot merge and nothing re-runs that check:
-it is told once per head and passed over, as is a red one, and one that conflicts with its base (DIRTY).
+BEHIND its base and has no failing required check (with priority_labels: up-to-date PRs first, then by label, then
+oldest; queue_order). Its CI runs, it merges itself, and the run after the next push to the base moves the queue on.
+An armed PR that is already up to date holds the queue while its required checks run. One whose required check ended
+without passing (cancelled) or never reported cannot merge and nothing re-runs that check: it is told once per head and
+passed over, as is a red one, and one that conflicts with its base (DIRTY).
 
 Auto-merge only ever merges a head someone checked. Whether GitHub checks --match-head-commit again after the head
 moved is not documented, and "armed" does not say at which head (a plain push keeps auto-merge on), so the queue relies
@@ -2141,10 +2142,24 @@ class Queue:
             waits -= 1
             self.sleep(self.cfg.poll_seconds)
 
+    def queue_order(self, p):
+        """The sweep's sort key: oldest first. With priority_labels (README.md, "Priority") a PR that may be in
+        flight comes first whatever its labels: up to date (it holds the queue while its checks run, or is told and
+        passed over) or UNKNOWN (GitHub is still computing it: listed again, as without the key, before a behind PR
+        moves). Then the PRs carrying an earlier one of the labels; ties stay oldest first."""
+        created = p.get('createdAt') or ''
+        wanted = self.cfg.priority_labels
+        if not wanted:
+            return (0, 0, created)
+        names = {(x.get('name') or '').casefold() for x in (p.get('labels') or []) if isinstance(x, dict)}
+        rank = next((i for i, w in enumerate(wanted) if w.casefold() in names), len(wanted))
+        return (0 if p.get('mergeStateStatus') in WAITS_FOR + ('UNKNOWN',) else 1, rank, created)
+
     def sweep(self, dry, may_wait):
         """run()'s one look at the list; None: list again (an UNKNOWN merge state, only when may_wait)."""
         limit = self.cfg.list_limit
-        r = self.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(limit), '--json', LIST)
+        fields = LIST + ',labels' if self.cfg.priority_labels else LIST   # without the key: today's call exactly
+        r = self.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(limit), '--json', fields)
         try:
             prs = json.loads(r.stdout) if r.returncode == 0 else None
         except ValueError:
@@ -2156,7 +2171,7 @@ class Queue:
             print(f'WARNING: gh listed {len(prs)} open PRs, the list_limit: GitHub lists the newest first, so the '
                   'oldest waiting ones may be missing. Raise list_limit (at most 100) or close old PRs')
         cache = {}   # commit_checks: the base's checks read once per run
-        for p in sorted(prs, key=lambda p: p.get('createdAt') or ''):
+        for p in sorted(prs, key=self.queue_order):
             n = p['number']
             if p.get('isDraft') or not p.get('autoMergeRequest'):
                 continue
