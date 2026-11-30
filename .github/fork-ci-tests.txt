@@ -166,6 +166,7 @@ fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
 fork-kit/gardener/tests/checks.test.py ~31s unittest
+fork-kit/gardener/tests/ci_cost.test.py unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
