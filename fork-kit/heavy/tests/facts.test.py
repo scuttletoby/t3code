@@ -14,8 +14,8 @@ stopped half-way, a broken cost file), two callers at once, and a caller whose `
 never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
-import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import math, pwd, re, sys, tempfile, time, types, unittest
+import ast, contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
+import inspect, math, pwd, re, sys, tempfile, textwrap, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -231,11 +231,15 @@ class Ledger(Case):
         """systemd 255 kept hundreds of tmux-spawn-*.scope folders active below one agent slice after their panes
         ended (cgroup.events: populated 0, no process, 0 MB): each owed a whole agent and every start was refused.
         Empty is gone, for this user's agents and plain heavy jobs and another user's alike; a missing, unreadable
-        or garbled cgroup.events still counts (fail closed); a live ticket owes its cost however its scope reads."""
-        def scope(folder, events):
+        or garbled cgroup.events still counts (fail closed), and so does a folder too young to be sure (systemd makes
+        it a moment before it moves the process in) or whose age cannot be read; a live ticket owes its cost however
+        its scope reads."""
+        def scope(folder, events, age=60):
             self.m.write(folder + '/memory.stat', 'anon 0\nshmem 0\n')
             if events is not None:
                 self.m.write(folder + '/cgroup.events', events)
+            then = time.time() - age
+            os.utime(self.m.root + folder, (then, then))
         self.m.agent('live', 100)
         self.m.write(f'{AGENTS}/t3code-live-0a1b2c3d.scope/cgroup.events', 'populated 1\nfrozen 0\n')
         for i in range(40):                                                     # the leak: 40 empty pane scopes
@@ -263,8 +267,24 @@ class Ledger(Case):
             d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 4, d['notes'])
         self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 3 * self.cost(WRITER))
-        # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
+        # just made: systemd has not moved its process in yet, so populated 0 is not proof; nor is an unknown age
         for name in ('run-none', 'run-garbled', 'run-locked'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        scope(f'{AGENTS}/run-starting.scope', 'populated 0\n', age=0)
+        scope(f'{AGENTS}/run-ageless.scope', 'populated 0\n')
+        real_stat = os.stat
+
+        def no_age(path, *a, **k):
+            if str(path).endswith('/run-ageless.scope'):
+                raise PermissionError(13, 'Permission denied')
+            return real_stat(path, *a, **k)
+        with mock.patch.object(hf.os, 'stat', no_age):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 3, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 2 * self.cost(WRITER))
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
+        for name in ('run-starting', 'run-ageless'):
             shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
         build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
         self.m.job('build', BUILD_MB, seq=7)
@@ -3391,6 +3411,18 @@ class OneScopeRule(unittest.TestCase):
         self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope/sub', box, None), seen, 'below a scope: not it')
         self.assertIn((f'{box}/run-j2.scope', box, None), seen, 'a scope heavy did not make')
 
+    def test_the_two_copies_have_the_same_body(self):
+        """The table above holds a dozen shapes; an edit to one copy alone on a shape it lacks would pass it. The two
+        bodies, docstrings and comments left out, are the same code."""
+        heavy = load_module('heavy_bin', HEAVY)
+
+        def body(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+            if isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+                tree.body = tree.body[1:]
+            return ast.dump(tree)
+        self.assertEqual(body(heavy.heavy_scope_of), body(hf.heavy_scope_of))
+
 
 class RedCheck(Case):
     """Each fix line taken out of a copy of lib/heavy_facts.py makes its test fail."""
@@ -3432,7 +3464,9 @@ class RedCheck(Case):
         name = 'test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts'
         for line, instead in (('    if empty_cgroup(folder):\n', '    if False:\n'),    # empty scopes owe an agent
                               ("        return False\n    for line in text.splitlines():",      # unreadable = empty
-                               "        return True\n    for line in text.splitlines():")):
+                               "        return True\n    for line in text.splitlines():"),
+                              ('            return age >= EMPTY_MIN_AGE_SECONDS\n',          # any age = empty
+                               '            return True\n')):
             with self.subTest(line=line):
                 self.assertGreater(self.failing(Ledger, name, self.broken(line, instead)), 0)
         self.assertEqual(self.failing(Ledger, name, hf), 0)

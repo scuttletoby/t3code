@@ -972,13 +972,17 @@ def debt(rule, learned, piece, total_mb):
     return max(0, cost - d)
 
 
+EMPTY_MIN_AGE_SECONDS = 2                       # empty_cgroup: a younger empty scope may be about to get its process
+
+
 def empty_cgroup(folder):
     """True when the kernel says no process is left in a cgroup folder or below it (cgroup.events: populated 0).
     systemd can keep such a scope active long after its last process ended (systemd 255 does with a tmux pane's
     tmux-spawn-*.scope: hundreds of them below one agent slice once owed a whole agent each, 67 GB, and refused every
     start: the fork-kit heavy empty-scopes fix). A missing, unreadable or garbled file is not empty: the scope is
-    still counted (fail closed). A scope never gains a process back: systemd-run --scope (T3's agents, heavy's jobs)
-    moves itself in before the scope's folder can be listed."""
+    still counted (fail closed). systemd makes a scope's folder a moment before it moves the process in, so a folder
+    younger than EMPTY_MIN_AGE_SECONDS (or whose age cannot be read) is not empty either: a job or agent that is just
+    starting still counts."""
     try:
         text = _read(folder + '/cgroup.events', 4096)
     except OSError:
@@ -986,7 +990,13 @@ def empty_cgroup(folder):
     for line in text.splitlines():
         words = line.split()
         if len(words) == 2 and words[0] == 'populated':
-            return words[1] == '0'
+            if words[1] != '0':
+                return False
+            try:
+                age = time.time() - os.stat(ROOT + folder).st_mtime
+            except OSError:
+                return False
+            return age >= EMPTY_MIN_AGE_SECONDS
     return False
 
 
@@ -1227,7 +1237,7 @@ def read_machine(rule, where, carry, now):
             notes += blind
     if empty:
         notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
-                     f'systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}')
+                     f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
     learned_notes = []
     learned = where['learned'](learned_notes)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
@@ -1386,8 +1396,9 @@ def own(r, cwds):
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
     One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
-    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
-    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneScopeRule
+    checks the two copies agree: the same body, and the same answers; plain heavy loads no kit module, so that copy
+    stays). Only the scope itself: a cgroup below it is
     not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
     if not cgroup or not slice_cg:
         return None
