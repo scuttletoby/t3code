@@ -141,7 +141,8 @@ menu (**Role**) or in Settings.
 An orchestrator row that holds its role also has `modelProblem`: `null`, or a text when its
 thread names no effort, so it runs at its provider's default effort (see
 [An orchestrator's own effort](model-policy.md#an-orchestrators-own-effort)). The assistant tells
-you, and you pick an effort in that thread's model picker. The assistant's own row and a row with a
+you, and you pick an effort in that thread's model picker. That thread also shows one warning when
+such a turn starts. The assistant's own row and a row with a
 `problem` always have `null`.
 
 The tool is in the group `threads` and in the narrow group `read`, so the profile `assistant` keeps
