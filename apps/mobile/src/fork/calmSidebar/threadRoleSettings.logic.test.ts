@@ -69,6 +69,23 @@ describe("phone thread roles rows", () => {
     ]);
   });
 
+  it("a scratch project's orchestrator pointer is a leftover row: its title, and Remove only", () => {
+    const leftover = roleSettingsRows({
+      roles: {
+        assistant: null,
+        orchestrators: { "project-scratch": "jot" },
+      } as unknown as ThreadRoles,
+      threads: [
+        ...THREADS,
+        thread("jot", "project-scratch", "2026-11-29T00:00:00.000Z"),
+        thread("jot2", "project-scratch", "2026-11-30T00:00:00.000Z"),
+      ],
+      projects: [...PROJECTS, { id: "project-scratch", title: "Scratch", isScratch: true }],
+    }).at(-1)!;
+    expect([leftover.label, leftover.value]).toEqual(["Orchestrator of Scratch", "Thread jot"]);
+    expect(leftover.actions.map((action) => action.title)).toEqual(["Remove role"]);
+  });
+
   it("a role no thread can hold says so instead of an empty menu", () => {
     const [assistant] = roleSettingsRows({ roles: ROLES, threads: [], projects: [] });
     expect(assistant!.actions).toEqual([
