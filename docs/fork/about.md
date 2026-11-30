@@ -1,13 +1,21 @@
 # About this fork
 
-Fork only. This page says what the fork is, how to install and update it, what it adds today and
-what is planned. Every change, one file each, is listed from [FORK_CHANGES.md](../../FORK_CHANGES.md); every
-setting with its default is in [README.md](README.md).
+Fork only. T3 Code gives every coding agent one fast interface. This fork is for the next step:
+many agents, on several machines, on plans with limits, working while you are away. It adds an
+assistant you talk to, threads that hand off instead of compacting, limits that protect your
+machines and your subscriptions, and reviews agents start themselves.
+
+This page is the one list of what the fork adds and why. A feature with no tag is merged on `main`;
+_coming soon_ marks what is not, and [Coming soon](#coming-soon) lists the rest. Every setting with
+its default is in [README.md](README.md); every change, one file each, is listed from
+[FORK_CHANGES.md](../../FORK_CHANGES.md).
 
 ## What it is
 
 This fork is [T3 Code](https://github.com/pingdotgg/t3code) with a thin set of changes on top, for
-people who run many coding agents on their own machines and plan limits.
+people who run many coding agents on their own machines and plan limits. Everything upstream ships
+is here too: workflows, linked environments, the Environments map of your machines and the resume
+after a usage limit are upstream's, and the fork builds on them.
 
 - **It follows upstream.** Once a day, fork-follow rebases the fork's changes onto upstream's newest
   release tag, runs the tests, and releases only when they pass. On trouble it opens one issue
@@ -15,8 +23,9 @@ people who run many coding agents on their own machines and plan limits.
 - **Versions** are upstream's version plus `.fork.<n>`, for example
   `v0.1.12-nightly.20261121.5051.fork.1`: the first fork release built on that upstream release.
 - **Off by default.** A machine whose settings never name a fork setting behaves like upstream's
-  T3 Code, except that it looks for updates in the fork's releases. Every fork switch starts off; the
-  one exception only reads usage limits.
+  T3 Code, except that it looks for updates in the fork's releases. Every fork switch on the server
+  starts off; the exceptions only read usage limits. The settings table in
+  [README.md](README.md#settings) has each default.
 - **Thin.** Fork code lives in its own files where it can, so following upstream stays cheap.
 
 ## Install and update
@@ -27,62 +36,189 @@ source. A release build's `t3 update` takes only the fork's releases. A server t
 computer (a boot service) can also update itself (**Settings → Fork → Automatic updates**, below). A machine that already runs
 T3 as a boot service moves over with the go-live kit ([go-live.md](go-live.md)).
 
-## What it adds
+## What it adds, and why
 
 Most settings are on the app's **Settings → Fork** page, grouped by what you want to do. The top row,
 **What the fork has on**, lists every feature with on or off. "Settings file only" means the setting
-has no row yet (usage history, busy check, placement, thread roles): set it in `settings.json`
-([where settings live](README.md#where-settings-live)).
+has no row yet: set it in `settings.json` ([where settings live](README.md#where-settings-live)).
 
-**Plan usage and machine load**
+### The assistant
 
-- Plan usage pacing: keeps a share of each plan's usage window free for you and paces agents evenly
-  across the window. Settings → Fork → Plan usage pacing.
-- Usage history: the server records each account's usage-limit readings and reads them every 10
-  minutes while no app is open. On by default (read only); settings file only
-  (`headlessUsageRefreshInterval`).
-- Antigravity limits: a Google account Antigravity instance shows its plan limits from the CLI's
-  own `/usage` report, read with that instance's own sign-in. On by default (read only); settings
-  file only (`antigravityUsageLimits`).
-- Limit on running agents: a new sub-agent is refused above a number of running agents per machine
-  or account, or below a free-memory floor, and can wait for a free slot. Settings → Fork → Limit on
+- **One thread for everything.** The assistant is one long-lived thread you talk to across all your
+  projects. It reads your threads and starts and messages work in any project, so you ask in one
+  place instead of hunting for the right thread. Settings → Fork → Assistant, then **Make assistant**
+  ([assistant.md](assistant.md)). Claude only.
+- **It reaches everything and has few tools.** The assistant gets only T3's read, start and message
+  tools: no shell, no file tools, no web, and nothing that deletes, stops or reconfigures. The thread
+  that can see every project is also the one with the fewest tools.
+- **It finds your orchestrators.** With `t3_thread_roles` it lists each project's orchestrator and
+  messages it, without guessing from thread titles. Always on (read only).
+- **It reads like a chat.** In the assistant's thread, replies are bubbles with a small face, on web
+  and phone, so it feels like texting one helper, not reading a work log. Settings → Fork →
+  Assistant chat view (on by default; nothing changes until a thread is the assistant).
+- **Mail and calendar** _(coming soon)_: simple tools for the assistant, read-only first
+  ([#879](https://github.com/scuttletoby/t3code/issues/879)).
+
+### Orchestrators and long threads
+
+- **Handoff instead of compaction.** When a thread gets big, or sits idle while its prompt cache is
+  about to run out, T3 starts a fresh session in the same thread with a written handoff. The thread
+  keeps its id, its running sub-agents, its watched pull requests and its waits, so a long-running
+  orchestrator stays small without losing track of its work. **Hand off now** in a thread's menu
+  does it at once. Settings → Fork → Handoff instead of compaction ([handoff.md](handoff.md)).
+- **Thread roles.** Name one thread the assistant and one orchestrator per project, from a thread's
+  menu (**Role**). Roles are what the calm sidebar, the assistant and the badges in the thread header
+  read, and an orchestrator can pass its role to another thread of its project (`role_pass`). The
+  list is in Settings → Fork → Calm sidebar.
+- **Lanes: sub-orchestrators.** A lane is a long-lived child thread under a project's orchestrator
+  that owns one kind of work, such as the pull request queue, so one thread no longer does
+  everything or spends every token. The settings, the lane store and the lane tools (`lane_start`,
+  `lane_stop`, `lane_board`, `lane_claim`, `lane_release`) are merged; settings file only (`lanes`).
+  Lanes that are switched out on a schedule are _coming soon_
+  ([#1156](https://github.com/scuttletoby/t3code/issues/1156)).
+- **A watch on your sub-agents' pull requests.** A pull request a delegated sub-agent links is
+  watched for its parent, so the parent hears about its CI and merge without asking each time.
+  Settings file only (`childPullRequestWatch`).
+- **No result left unread.** `task_list` lists a thread's delegated tasks whose result it has not
+  read, and its running sub-agents. Always on.
+
+### A calm app
+
+- **Calm sidebar.** The assistant and your orchestrators sit on top; every other thread folds into
+  **Other threads (N)** with a count of those waiting for you. You see the few threads you steer,
+  and still never miss a question. Each device chooses, on web (Settings → Fork → Calm sidebar) and
+  phone (Settings → General → Calm view).
+- **Waiting on you.** The Issues entry lists the open owner questions of every project on every
+  connected server, each with its recommendation and an answer box, and each connected machine's
+  signed-out provider with a button to its settings. Everything that waits on you is in one inbox.
+  **Post answer** posts the comment "Owner decision: ..." as the account the server signs in with
+  and takes the label `status:needs-owner-decision` off. On by default; Settings → Fork → Issues
+  page turns it off for upstream's Issues page. On the phone: _coming soon_
+  ([#887](https://github.com/scuttletoby/t3code/issues/887)).
+- **A sub-agent's question reaches you.** A delegated task wakes its parent once for each approval,
+  secret card or pairing card it waits on, here and on linked machines, so a blocked sub-agent no
+  longer sits unseen. Always on. Showing every such prompt in the thread you read is _coming soon_
+  ([#808](https://github.com/scuttletoby/t3code/issues/808)).
+- **Work panel.** A thread's side panel shows the CI of its pull requests and its sub-agents', how
+  full each repository's CI queue is, and one bar for the fleet: agent slots in use, free memory,
+  busy CI runners and each account's room left. You see how full the setup is before you start more
+  work, without opening GitHub. Settings → Fork → Work panel.
+
+### All your machines
+
+Linked environments are upstream's (Settings → Labs). The fork makes work across them dependable.
+
+- **Delegated work that is not lost.** A task delegated to another linked machine is still followed
+  if the call is cut off, and reports what its thread there waits on. Always on.
+- **Usage across machines.** The Usage tab lists every provider account across your linked machines,
+  once each, with the room left and when it was read: one place to see how much of every plan is
+  left. On with a linked machine.
+- **Machine facts.** `t3_environment_read` also returns a machine's CPU, cores and memory, so an
+  agent choosing where to run work can see which machine has room. Always on.
+- **Placement.** Label what each machine has and what a project's work needs; T3 then says where a
+  delegated task would run (`advise`) or sends it there (`enforce`). Work lands on a machine that
+  has what it needs, and never where it must not run. Settings file only (`placement`,
+  `placementNeeds`). More rules are _coming soon_
+  ([#883](https://github.com/scuttletoby/t3code/issues/883)).
+- **File links across machines.** A file link in chat opens in the files viewer or an editor, or
+  downloads, also when the file lives on another linked machine. Always on.
+- **Host tools** _(coming soon)_: agents read files and run named commands on your other computers
+  without reaching secrets ([#885](https://github.com/scuttletoby/t3code/issues/885)). The settings
+  and the policy core are merged; no host tool exists yet.
+
+### Machines that are never overloaded
+
+- **Agent slots.** A new agent is refused above a number of running agents per machine or account,
+  or below a free-memory floor, and can wait for a free slot. Too many agents at once can take a
+  small machine down; this stops them at the door. In `enforce` mode a capacity rule decides from
+  live memory, with each agent kind's cost learned from its last runs. Settings → Fork → Limit on
   running agents.
-- Stop finished sub-agents: a delegated sub-agent's process stops once its task is over and it has
-  been idle a short while. Settings → Fork → Stop finished sub-agents.
-- Machine facts: `t3_environment_read` also returns the machine's CPU, cores and memory. Always on.
+- **Slot filler.** A host kit that starts queued agent tasks as slots free up, each on the machine
+  with the most memory left. Free capacity is filled by code, not by an orchestrator remembering to
+  hand out work ([`fork-kit/slot-filler`](../../fork-kit/slot-filler/README.md); Linux).
+- **Capacity guard.** Host kits run builds and tests in a capped slice after asking the machine's
+  capacity rule ([`heavy`](../../fork-kit/heavy/README.md)), and a hook stops an agent from hiding a
+  "not OK" capacity check behind a pipe ([`agent-guards`](../../fork-kit/agent-guards/README.md)).
+  A heavy test run waits its turn instead of starving the agents beside it. Linux.
+- **Stop finished sub-agents.** A delegated sub-agent's process stops once its task is over and it
+  has been idle a short while, and resumes on the next message. A finished sub-agent no longer
+  holds memory and a slot. Settings → Fork → Stop finished sub-agents.
 
-**Waiting instead of polling**
+### Plans that last
 
-- Agent waits: an agent waits for a pull request, a file, a system unit, a custom check or a free
-  agent slot, ends its turn, and is woken once when it happens. Settings → Fork → Agent waits.
-- Custom wait checks: named commands an agent can wait on, per machine or per project. Settings →
-  Fork → Custom wait checks.
-- Delegated results: `task_list` lists a thread's delegated tasks whose result it has not read, and
-  its running sub-agents. Always on.
+- **Plan usage pacing.** Keeps a share of each plan's usage window free for you and paces agents
+  evenly across the rest, so agents do not use up a subscription before you need it. Settings →
+  Fork → Plan usage pacing.
+- **Pacing gate.** A delegated task on an account that is ahead of pace is moved, has its effort
+  lowered, or is held (or you are only told). Delegated work follows the pace without each agent
+  having to check. Same section.
+- **Account order.** When an account is spent, delegated work moves to the next account in your
+  order that has room, without the agent picking one. With handoff on, a thread hands off to an
+  account with room before its own runs out; a Claude thread leaves a spent account between two
+  tool calls, so no call runs twice or half-way. Settings → Fork → Plan usage pacing, "Account
+  order". One thread can be pinned to its account while the rest follow the order (settings file
+  only, `accountThreadRules`).
+- **Resume after a limit, without a stampede.** Upstream resumes each thread that failed on a usage
+  limit when the limit resets. In the fork each resume waits for a free agent slot, so a reset does
+  not start every thread at once. On with agent slots.
+- **Usage history.** The server records each account's usage-limit readings and reads them every 10
+  minutes while no app is open, so pacing has current numbers on a machine nobody is looking at. On
+  by default (read only); settings file only (`headlessUsageRefreshInterval`).
+- **Antigravity limits.** A Google account Antigravity instance shows its plan limits from the
+  CLI's own `/usage` report, read with that instance's own sign-in. On by default (read only);
+  settings file only (`antigravityUsageLimits`).
 
-**Models and tools agents get**
+### Agents that wait instead of polling
 
-- Models agents may use: which models and efforts agents may pick, as advice or enforced. Settings
-  → Fork → Models agents may use.
-- Tool profiles: named sets of outside tool servers (MCP) and T3 tool groups, with one for new
-  threads, one for sub-agents, and a pick per thread. Settings → Fork → Tool profiles.
+- **Agent waits.** An agent waits for a pull request, a file, a system unit, a custom check or a
+  free agent slot, ends its turn, and is woken once when it happens. An agent no longer polls or
+  sleeps while it waits. Settings → Fork → Agent waits.
+- **Custom wait checks.** Named commands an agent can wait on, per machine or per project, so
+  agents can wait on anything you can script. Settings → Fork → Custom wait checks.
 
-**Long threads**
+### Your rules for models, tools and reviews
 
-- Handoff instead of compaction: a big or idle thread hands its work to a fresh session in the same
-  thread, with a short handoff note. Settings → Fork → Handoff instead of compaction
-  ([handoff.md](handoff.md)).
+- **Models agents may use.** Say which models and efforts agents may pick, as advice or enforced,
+  so each kind of work runs on the model you chose for it. Settings → Fork → Models agents may use
+  ([model-policy.md](model-policy.md)).
+- **Tool profiles.** Named sets of outside tool servers (MCP) and T3 tool groups, with one for new
+  threads, one for sub-agents, and a pick per thread. Fewer tools per thread saves tokens and keeps
+  agents away from tools they should not use. Settings → Fork → Tool profiles.
+- **Review rules and lenses.** A lens is one independent review of a pull request from one angle.
+  The repository says which lenses a pull request needs and CI enforces it; review rules say how
+  this machine runs them, and the Recommended preset turns the fork's defaults on. While on, agents
+  start the lenses a pull request still needs (`lens_start`), and each lens posts its result
+  (`lens_report`). Settings → Fork → Review rules.
 
-**Reviews**
+### Playtesting
 
-- Review rules: how this machine runs a review lens; the Recommended preset turns the fork's defaults
-  on. While on, agents can start the lenses a pull request still needs (`lens_start`). Settings →
-  Fork → Review rules.
+- **Playtest sessions.** An agent claims a test place, pushes its build there in steps, and
+  releases it, using commands only you set. You try unfinished work round after round, with no pull
+  request per round, and a chip above the composer ends the session. Settings → Fork → Playtest
+  sessions ([playtest.md](playtest.md)).
 
-**Assistant and your threads**
+### Updates that take care of themselves
 
-- Assistant: Settings offers **Make assistant**, one thread that can reach every project.
-  Settings → Fork → Assistant ([assistant.md](assistant.md)).
+- **Fork releases.** The server, CLI and desktop app look for updates in the fork's releases, so a
+  fork build never "updates" to an upstream build and loses the fork's changes. Always on.
+- **Automatic updates.** A server that starts with the computer updates itself once no thread is
+  working, after an optional "is it quiet?" program agrees: updates with nobody watching, and
+  without cutting off running work. Settings → Fork → Automatic updates ([updates.md](updates.md)).
+- **A phone app of its own.** A workflow builds the phone app as an Android APK that installs next
+  to the stock app, with the calm view and the assistant's chat look
+  ([phone-build.md](phone-build.md)). Run by hand.
+
+### Also in the box
+
+- `t3 serve --hold-work`: try a build on a copy of a T3 home with all agent work held.
+- Fork report: `t3 __fork-report --base-dir <home>` prints which fork features are on, and where,
+  without changing anything; `--activity` says whether T3 is busy.
+- Busy check: a local read-only "is T3 busy?" answer. Settings file only (`activityProbe`).
+- Run records: one line per finished agent run (model, effort, times, tokens) and a weekly summary
+  ([run-records.md](run-records.md)). Always on.
+- Delegate prepare: a script merges the base, installs and runs the baseline tests of the touched
+  files before a delegated agent starts, by the project's `.t3code/prepare.json`
+  ([delegate-prepare.md](delegate-prepare.md)). Run by hand or as a project's worktree setup script.
 - A project's repositories for issues: a committed `.t3code/issues.json` with
   `{ "repositories": ["owner/repo"] }` narrows the repositories T3 guesses from git remotes (which,
   in a fork checkout, include its upstream) to the named ones: only they are listed and writable.
@@ -94,45 +230,8 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
   The rule is per project: another project on the same repository without the file (a clone, an
   older branch) still lists and writes upstream, from that project only, so commit the file on the
   branch every checkout uses.
-- Thread roles: which thread is the assistant and which is each project's orchestrator. Only you
-  set them (**Make assistant** sets the assistant); the app does not show them yet. Settings file
-  only (`threadRoles`).
-- Waiting on you: the Issues entry lists the open owner questions of every project on every
-  connected server, each with its recommendation and an answer box. **Post answer** posts the
-  comment "Owner decision: ..." as the account the server signs in with and takes the label
-  `status:needs-owner-decision` off. Settings → Fork → Issues page turns it off for upstream's Issues page
-  (on by default).
-  The same page lists each connected machine's signed-out provider under **Needs you on a
-  machine**, with a button to that provider's settings.
 
-**Playtesting**
-
-- Playtest sessions: an agent claims a test place, pushes its build there in steps, and releases it,
-  using commands only you set. Settings → Fork → Playtest sessions ([playtest.md](playtest.md)).
-
-**Updates and machines**
-
-- Fork releases: the server, CLI and desktop app look for updates in the fork's releases. Always on.
-- Automatic updates: a server that starts with the computer updates itself once no thread is working, after an
-  optional "is it quiet?" program agrees. Settings → Fork → Automatic updates
-  ([updates.md](updates.md)).
-- `t3 serve --hold-work`: try a build on a copy of a T3 home with all agent work held.
-- Fork report: `t3 __fork-report --base-dir <home>` prints which fork features are on, and where,
-  without changing anything; `--activity` says whether T3 is busy.
-- Busy check: a local read-only "is T3 busy?" answer. Settings file only (`activityProbe`).
-- Placement: labels for which machine may run which work. Settings file only (`placement`,
-  `placementNeeds`); not acted on yet.
-- Run records: one line per finished agent run (model, effort, times, tokens) and a weekly summary
-  ([run-records.md](run-records.md)). Always on.
-- Delegate prepare: a script merges the base, installs and runs the baseline tests of the touched
-  files before a delegated agent starts, by the project's `.t3code/prepare.json`
-  ([delegate-prepare.md](delegate-prepare.md)). Run by hand or as a project's worktree setup script.
-- File links: a file link in chat opens in the files viewer or an editor, or downloads, also from
-  another linked machine. Always on.
-- Linked machines: a task delegated to another linked machine is still followed if the call is cut
-  off, and reports what its thread there waits on. Always on.
-
-**Repository, CI and releases** (for people who build the fork)
+### Repository, CI and releases (for people who build the fork)
 
 - fork-follow and the fork release workflow: the daily rebase and `.fork.<n>` releases.
 - Fleet runners: one-job CI runners started on demand on your own machines, each behind walls.
@@ -144,14 +243,14 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
 - Guards: checks that keep fork lines inside agreed places in upstream files, refuse schema changes,
   scan for secrets and keep outside pull requests from running anything.
 
-## Planned
+## Coming soon
 
-From the fork's open issues, grouped. Each is one line; the issue has the detail.
+Not merged yet. From the fork's open issues, grouped. Each is one line; the issue has the detail.
 
 **Plan usage and machine load**
 
-- Account failover: move work to the next account before one runs out
-  ([#881](https://github.com/scuttletoby/t3code/issues/881)).
+- Account failover: what is left after the account order above, such as a thread menu pick to pin
+  or pause a thread ([#881](https://github.com/scuttletoby/t3code/issues/881)).
 - Dynamic agent slots: slot counts come from the machine, not from instructions
   ([#882](https://github.com/scuttletoby/t3code/issues/882)); one source for counting them
   ([#849](https://github.com/scuttletoby/t3code/issues/849)).
@@ -160,8 +259,6 @@ From the fork's open issues, grouped. Each is one line; the issue has the detail
   [#902](https://github.com/scuttletoby/t3code/issues/902)).
 - Machine loss: drain a machine, tell the parent, move threads
   ([#884](https://github.com/scuttletoby/t3code/issues/884)).
-- Memory reservations that hold only what is used
-  ([#861](https://github.com/scuttletoby/t3code/issues/861)).
 - Hard budgets and a loop detector, so unattended work stops itself
   ([#860](https://github.com/scuttletoby/t3code/issues/860)).
 - Waste report: usage, CI minutes and idle memory made visible
@@ -174,8 +271,7 @@ From the fork's open issues, grouped. Each is one line; the issue has the detail
 - Tool profiles: the remaining T3 tool groups, Codex and optional narrowing
   ([#875](https://github.com/scuttletoby/t3code/issues/875)).
 - Review rules: the rest of the review runner
-  ([#888](https://github.com/scuttletoby/t3code/issues/888)); one review kit with thin project
-  adapters ([#1011](https://github.com/scuttletoby/t3code/issues/1011)).
+  ([#888](https://github.com/scuttletoby/t3code/issues/888)).
 - Check a sub-agent's final report against the real pull request and CI
   ([#810](https://github.com/scuttletoby/t3code/issues/810)).
 
@@ -183,11 +279,13 @@ From the fork's open issues, grouped. Each is one line; the issue has the detail
 
 - Handoff: an agent-written note, a thread menu entry and more
   ([#877](https://github.com/scuttletoby/t3code/issues/877)).
-- Calm sidebar: show only the assistant and the project orchestrators
+- Calm sidebar: what is left, such as dragging a role row
   ([#878](https://github.com/scuttletoby/t3code/issues/878)).
-- Personal assistant across projects ([#879](https://github.com/scuttletoby/t3code/issues/879)).
-- Playtest: a thread chip with an End button
-  ([#889](https://github.com/scuttletoby/t3code/issues/889)) and what blocks turning it on
+- Assistant: mail (read-only first), drafts and calendar
+  ([#879](https://github.com/scuttletoby/t3code/issues/879)).
+- Lanes: sub-orchestrators switched out on a schedule
+  ([#1156](https://github.com/scuttletoby/t3code/issues/1156)).
+- Playtest: what blocks turning it on
   ([#901](https://github.com/scuttletoby/t3code/issues/901)).
 - Waiting on you on the phone, and a fork-ci action that lists and labels owner questions
   ([#887](https://github.com/scuttletoby/t3code/issues/887)).
@@ -212,11 +310,8 @@ From the fork's open issues, grouped. Each is one line; the issue has the detail
   ([#1045](https://github.com/scuttletoby/t3code/issues/1045)).
 - Host tools: agents use your other computers safely
   ([#885](https://github.com/scuttletoby/t3code/issues/885)).
-- Leak guard: refuse posts and pushes with personal details
-  ([#892](https://github.com/scuttletoby/t3code/issues/892)).
 - One general way to run, list and restart services and on-demand jobs
   ([#994](https://github.com/scuttletoby/t3code/issues/994)).
-- Capacity rules enforced by the tools ([#866](https://github.com/scuttletoby/t3code/issues/866)).
 
 **CI and repository tooling**
 
