@@ -109,6 +109,13 @@ class Fake:
         raise AssertionError(f'unexpected API call {path}')
 
 
+def add_base(fake, sha, repo, rid=1):
+    """A green full-suite push run of `sha` (it saved the caches) in the fake's run list, unless one is there."""
+    if rid not in [r['id'] for r in fake.runs]:
+        fake.runs = fake.runs + [run(rid, event='push', head=sha, ago=3600)]
+        fake.jobs = {**fake.jobs, rid: [result_job(repo.tree(sha))]}
+
+
 class Find(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -120,10 +127,13 @@ class Find(unittest.TestCase):
         self.push = self.repo.commit('b', 'pushed')
         self.tree = self.repo.tree(self.push)
 
-    def find(self, fake, **env):
-        full = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'BEFORE': self.before, 'RUN_ID': '99', 'RUN_ATTEMPT': '1',
-                'MACOS': 'false', **env}
-        return ftt.find(full, fake, rev_parse=self.repo.rev_parse, now=lambda: NOW)
+    def find(self, fake, base='before', rev_parse=None, **env):
+        """The lookup for this push. `base`: the commit of the newest push run that ran every job and passed (run 1,
+        an hour old, added to the fake's runs); main before the push unless said otherwise, None for no such run."""
+        if base:
+            add_base(fake, self.before if base == 'before' else base, self.repo)
+        full = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'RUN_ID': '99', 'RUN_ATTEMPT': '1', 'MACOS': 'false', **env}
+        return ftt.find(full, fake, rev_parse=rev_parse or self.repo.rev_parse, now=lambda: NOW)
 
     def train(self, rid=10, **kw):
         """A green merge-train run (a dispatch on main) that tested this push's tree, with these workflow files."""
@@ -184,7 +194,7 @@ class Find(unittest.TestCase):
                 r, jobs, wfs = self.train(**kw)
                 fake = Fake([r], jobs, wfs)
                 self.assertIsNone(self.find(fake)[0])
-                self.assertEqual(len(fake.calls), 1, fake.calls)
+                self.assertNotIn('actions/runs/10/jobs?filter=latest&per_page=100', fake.calls)
 
     def test_a_re_run_that_passed_again_still_counts(self):
         r, jobs, wfs = self.train(attempt=2)
@@ -216,9 +226,10 @@ class Find(unittest.TestCase):
         self.assertEqual(found['id'], 10, why)
 
     def test_a_push_that_changes_a_cache_input_runs_everything(self):
-        # Only a push to main that runs its jobs saves the node_modules, Vitest, task and Cargo caches. A push that
-        # changes what a cache key hashes (lockfile, manifests, patches, toolchain versions, the keys themselves) must
-        # run, or no run saves the new entry and every pull request installs from scratch (#1399 state lens).
+        # Only a run on main whose jobs run saves the node_modules, Vitest, task and Cargo caches. A push that changes
+        # what a cache key hashes (lockfile, manifests, patches, toolchain versions, the keys themselves) since the
+        # newest push that ran every job must run, or no run saves the new entry and every pull request installs from
+        # scratch (#1399 state lens).
         for path in ('pnpm-lock.yaml', 'package.json', 'apps/web/package.json', 'pnpm-workspace.yaml', '.npmrc',
                      '.pnpmfile.cjs', 'patches/x@1.0.0.patch', 'native/resource-monitor/Cargo.lock',
                      '.github/actions/fork-setup-ci-deps/node-modules-key.cjs', '.github/workflows/fork-tests.yml'):
@@ -227,23 +238,74 @@ class Find(unittest.TestCase):
                 (self.repo.path / path).parent.mkdir(parents=True, exist_ok=True)
                 pushed = self.repo.commit(path, 'changed')
                 r = run(10, head=pushed)
-                fake = Fake([r], {10: [result_job(self.repo.tree(pushed))]}, {pushed: self.repo.workflows(pushed)})
-                found, why = self.find(fake, SHA=pushed)
+                fake = lambda: Fake([r], {10: [result_job(self.repo.tree(pushed))]}, {pushed: self.repo.workflows(pushed)})
+                f = fake()
+                found, why = self.find(f, SHA=pushed)
                 self.assertIsNone(found)
-                self.assertIn(f'changes a cache input ({path}', why)
-                self.assertEqual(fake.calls, [])   # decided before any API call
-                # The same change one push later (main already has it) skips again.
-                self.assertEqual(self.find(fake, SHA=pushed, BEFORE=pushed)[0]['id'], 10)
+                self.assertIn(f'changes a cache input ({path}) since {self.before[:12]}', why)
+                self.assertNotIn('actions/runs/10/jobs?filter=latest&per_page=100', f.calls)   # the train is not read
+                # Once a push with the change ran every job (it saved the caches), the same tree skips again.
+                self.assertEqual(self.find(fake(), base=pushed, SHA=pushed)[0]['id'], 10)
 
-    def test_a_push_with_no_known_commit_before_it_runs_everything(self):
+    def test_a_cache_input_changed_by_an_earlier_member_of_a_train_runs_everything(self):
+        # The merge conveyor cancels the push runs of a train's earlier members, so the last member's `before` is the
+        # previous member, whose run saved nothing. The inputs are compared with the newest push that ran every job
+        # (main before the train), not with `before` (#1399 state lens, round 2).
+        main0 = self.push
+        a = self.repo.commit('pnpm-lock.yaml', 'bumped')   # member 1: its push run is cancelled
+        b = self.repo.commit('src.ts', 'code')             # member 2, the last: its push compares with main0
+        r = run(10, head=main0)                            # the train dispatch, which tested tree(b)
+        fake = lambda: Fake([r], {10: [result_job(self.repo.tree(b))]}, {main0: self.repo.workflows(main0)})
+        found, why = self.find(fake(), base=main0, SHA=b, BEFORE=a)
+        self.assertIsNone(found)
+        self.assertIn(f'changes a cache input (pnpm-lock.yaml) since {main0[:12]}', why)
+        # A cancelled member-1 run is not green, so not listed; a skip run of it has no mark: both are passed over.
+        f = fake()
+        f.runs = f.runs + [run(2, event='push', head=a, ago=60)]
+        f.jobs = {**f.jobs, 2: [result_job('')]}
+        self.assertIsNone(self.find(f, base=main0, SHA=b)[0])
+        # Had member 1's push run every job and passed, member 2 would skip.
+        self.assertEqual(self.find(fake(), base=a, SHA=b)[0]['id'], 10)
+
+    def test_no_push_run_that_ran_every_job_runs_everything(self):
         r, jobs, wfs = self.train()
-        for before in ('', '0' * 40, 'main', '8' * 40):
-            with self.subTest(before=before):
-                try:
-                    found, why = self.find(Fake([r], jobs, wfs), BEFORE=before)
-                except subprocess.CalledProcessError:
-                    found = None   # an unknown commit: find_main turns this into a full run
-                self.assertIsNone(found)
+        found, why = self.find(Fake([r], jobs, wfs), base=None)
+        self.assertIsNone(found)
+        self.assertIn('no push run among the newest green ones ran every job', why)
+        # Push runs that skipped (no mark), were red, are this run, came from another repository or another workflow,
+        # or have no commit: none of them saved the caches, so none is a base.
+        full = [result_job(self.repo.tree(self.before))]
+        others = [(run(2, event='push', head=self.before), [result_job('')]),
+                  (run(3, event='push', head=self.before, conclusion='failure'), full),
+                  (run(99, event='push', head=self.before), full),
+                  (run(4, event='push', head=self.before, repo='x/r'), full),
+                  (run(5, event='push', head=self.before, path='.github/workflows/x.yml'), full),
+                  (run(6, event='push', head=''), full)]
+        fake = Fake([r] + [o for o, _ in others], {**jobs, **{o['id']: j for o, j in others}}, wfs)
+        self.assertIsNone(self.find(fake, base=None)[0])
+        # Only the newest few push runs are read: a full one behind as many skip runs as that is not found.
+        skips = [run(20 + i, event='push', head=self.before, ago=60 + i) for i in range(ftt.MAX_BASE_READS)]
+        fake = Fake([r] + skips, {**jobs, **{x['id']: [result_job('')] for x in skips}}, wfs)
+        self.assertIsNone(self.find(fake)[0])   # the full push run (run 1, an hour old) is older than them all
+        fake = Fake([r] + skips[1:], {**jobs, **{x['id']: [result_job('')] for x in skips[1:]}}, wfs)
+        self.assertEqual(self.find(fake)[0]['id'], 10)
+
+    def test_a_base_commit_outside_the_shallow_checkout_is_fetched_trees_only(self):
+        r, jobs, wfs = self.train()
+        calls = []
+
+        def rev_parse(*args):
+            calls.append(args)
+            if args[:2] == ('cat-file', '-e'):
+                raise subprocess.CalledProcessError(1, 'git')
+            return '' if args[0] == 'fetch' else self.repo.rev_parse(*args)
+
+        self.assertEqual(self.find(Fake([r], jobs, wfs), rev_parse=rev_parse)[0]['id'], 10)
+        self.assertIn(('fetch', '--quiet', '--no-tags', '--depth=1', '--filter=blob:none', 'origin', self.before), calls)
+        # A base commit that cannot be had (gone, or the fetch failed) is a git error: find_main runs every job.
+        gone = Fake([r, run(1, event='push', head='8' * 40, ago=3600)], {**jobs, 1: [result_job('9' * 40)]}, wfs)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.find(gone)
 
     def test_a_push_that_needs_the_macos_lint_needs_a_run_that_had_it(self):
         r, _, wfs = self.train()
@@ -329,11 +391,19 @@ class Find(unittest.TestCase):
         fake = Fake(prs + [r], {**jobs, **{p['id']: [result_job('')] for p in prs}}, wfs)
         found, _ = self.find(fake)
         self.assertEqual(found['id'], 10)
-        self.assertEqual([c for c in fake.calls if c.startswith('actions/runs/')][0], 'actions/runs/10/jobs?filter=latest&per_page=100')
+        reads = [c for c in fake.calls if c.startswith('actions/runs/') and not c.startswith('actions/runs/1/')]
+        self.assertEqual(reads[0], 'actions/runs/10/jobs?filter=latest&per_page=100')
         many = [run(200 + i, ago=60 + i) for i in range(20)]
         fake = Fake(many, {m['id']: [result_job('')] for m in many})
         self.assertIsNone(self.find(fake)[0])
-        self.assertEqual(len([c for c in fake.calls if c.startswith('actions/runs/')]), ftt.MAX_JOB_READS)
+        self.assertEqual(len([c for c in fake.calls if c.startswith('actions/runs/2')]), ftt.MAX_JOB_READS)
+        # The base search and the lookup share reads: a push run read for one is not read again for the other.
+        pushes = [run(300 + i, event='push', head=self.before, ago=60 + i) for i in range(20)]
+        fake = Fake(pushes, {x['id']: [result_job('')] for x in pushes})
+        self.assertIsNone(self.find(fake, base=None)[0])
+        reads = [c for c in fake.calls if c.startswith('actions/runs/')]
+        self.assertEqual(len(reads), len(set(reads)))
+        self.assertLessEqual(len(reads), ftt.MAX_BASE_READS + ftt.MAX_JOB_READS)
 
 
 class FindMain(unittest.TestCase):
@@ -352,7 +422,8 @@ class FindMain(unittest.TestCase):
         self.sum.write_text('')
 
     def main(self, fake):
-        env = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'BEFORE': self.before, 'RUN_ID': '99', 'RUN_ATTEMPT': '1',
+        add_base(fake, self.before, self.repo)
+        env = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'RUN_ID': '99', 'RUN_ATTEMPT': '1',
                'MACOS': 'false', 'GITHUB_OUTPUT': str(self.out), 'GITHUB_STEP_SUMMARY': str(self.sum)}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
@@ -515,12 +586,10 @@ class Wiring(unittest.TestCase):
         self.assertIn('/.github/scripts/fork-tested-tree.py', step('changes', 'Checkout')['with']['sparse-checkout'])
         self.assertEqual(self.jobs['changes']['permissions'].get('actions'), 'read')
         self.assertEqual(self.jobs['changes']['outputs']['tested_by'], '${{ steps.already.outputs.tested_by }}')
-        self.assertEqual(s['env']['BEFORE'], '${{ github.event.before }}')
-        # The lookup diffs against `before`, which the detector fetched first (trees only).
-        steps = [x.get('id') for x in self.jobs['changes']['steps']]
-        self.assertLess(steps.index('detect'), steps.index('already'))
-        self.assertIn('git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$base"',
-                      (ROOT / '.github/actions/ci-changes/action.yml').read_text())
+        # The cache inputs are compared with the newest full push run's commit, not `before` (#1399 round 2); the
+        # lookup fetches that commit itself, with the checkout's credentials.
+        self.assertNotIn('BEFORE', s['env'])
+        self.assertNotEqual(step('changes', 'Checkout')['with'].get('persist-credentials', True), False)
 
     def test_every_file_a_cache_key_hashes_is_a_cache_input(self):
         # One source: the files the cache keys of fork-tests.yml and fork-setup-ci-deps hash, and the files
@@ -592,6 +661,34 @@ class Wiring(unittest.TestCase):
         job = d['jobs']['tests']
         self.assertEqual(job['uses'], './.github/workflows/fork-tests.yml')
         self.assertEqual(job['with'], {'ref': 'main'})   # release mode: every job, never a skip
+
+    def test_fork_tests_daily_saves_the_caches_only_a_push_saved(self):
+        # Almost no push to main runs its test jobs any more, so Fork tests daily (a schedule run of this workflow,
+        # always on main, whose saves pull requests read) saves the per-commit Vitest caches and the Cargo cache
+        # (#1399 state lens, round 2). Every actions/cache/save step of the test jobs saves on a schedule too, and
+        # none on a pull request.
+        saves = [(k, x) for k, j in self.jobs.items() for x in j.get('steps') or []
+                 if str(x.get('uses', '')).startswith('actions/cache/save@')]
+        self.assertEqual(sorted(x['name'] for _, x in saves), ['Save Cargo cache'] + ['Save Vitest module cache'] * 3)
+        for k, x in saves:
+            with self.subTest(job=k, step=x['name']):
+                self.assertIn("(github.event_name == 'push' || github.event_name == 'schedule')", f"({x['if']})")
+                self.assertNotIn('pull_request', x['if'])
+        cargo = step('rust', 'Save Cargo cache')
+        self.assertIn("steps.cargo.outputs.cache-hit != 'true'", cargo['if'])
+        self.assertEqual(cargo['with']['key'], '${{ steps.cargo.outputs.cache-primary-key }}')
+        # The keys allow it: a Vitest entry is per commit (the daily run's is main's tip) and pull requests restore by
+        # prefix; the Cargo key is exact and holds rustc, so a new runner rustc is a miss the daily run saves.
+        for k in ('test', 'test_web', 'test_server'):
+            restore = step(k, 'Restore Vitest module cache')
+            save = [x for j, x in saves if j == k]
+            self.assertEqual(len(save), 1, k)
+            self.assertTrue(save[0]['with']['key'].startswith(restore['with']['restore-keys']), k)
+            self.assertTrue(save[0]['with']['key'].endswith('-${{ github.sha }}'), k)
+        self.assertIn('rustc${{ steps.rustc.outputs.version }}', step('rust', 'Restore Cargo cache')['with']['key'])
+        # Fork tests daily is a schedule: the run whose github.event_name these saves check.
+        d = yaml.safe_load(DAILY.read_text())
+        self.assertIn('schedule', d.get('on', d.get(True)))
 
 
 if __name__ == '__main__':

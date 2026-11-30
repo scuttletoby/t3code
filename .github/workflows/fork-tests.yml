@@ -350,8 +350,10 @@ jobs:
       # files, same suite. The summary names that run. Fail closed: anything unclear (no such run among the newest
       # green ones, not a full suite, another version of the workflow files, a macOS lint this push needs and that run
       # did not have, "Re-run all jobs" of this run, an API or git error) runs every job, and this step never fails.
-      # A push that changes a cache input (a file a cache key hashes, against `before`, which `detect` fetched) runs
-      # every job too: only a push that runs saves the caches. "Re-run failed jobs" keeps this step's answer.
+      # A push that changes a cache input (a file a cache key hashes) since the newest push run that ran every job and
+      # passed (that run saved the caches; not `before`, whose run the merge conveyor may have cancelled) runs every
+      # job too, and so does a push with no such run among the newest green ones. "Re-run failed jobs" keeps this
+      # step's answer.
       # Release runs, dispatches and pull requests never skip; Fork tests daily (fork-tests-daily.yml) runs the full
       # suite on main once a day, so flakes and drift still show. Test: fork-tested-tree.test.py.
       - name: Tree already tested
@@ -360,7 +362,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
-          BEFORE: ${{ github.event.before }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           MACOS: ${{ steps.fork.outputs.mobile_native }}
@@ -1417,8 +1418,10 @@ jobs:
           done
           exit "$status"
 
+      # Saved by a push to main and by Fork tests daily (a schedule, always on main, so pull requests read it too):
+      # a push whose tree was already tested skips this job, so the daily run keeps main's entry at most a day old.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && github.event_name == 'push'
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1525,8 +1528,9 @@ jobs:
         working-directory: apps/web
         run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD"
 
+      # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.event_name == 'schedule'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1646,8 +1650,9 @@ jobs:
             --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
             --verify-hits 1 "${files[@]}"
 
+      # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.event_name == 'schedule'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1758,8 +1763,12 @@ jobs:
             cargo test --locked --manifest-path "native/$crate/Cargo.toml"
           done
 
+      # A push to main or Fork tests daily (a schedule, on main) saves on a miss. The key holds the runner's rustc
+      # and has no restore keys on purpose (a target dir built by another rustc is rebuilt anyway and only grows the
+      # entry), so after a runner-image rustc update the daily run saves the new key within a day, even when no
+      # push runs this job.
       - name: Save Cargo cache
-        if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |

@@ -4,6 +4,10 @@ name: Fork tests daily
 # jobs (fork-tests.yml, the `already` step of `changes`), so main is no longer tested after every merge. This runs the
 # full suite on main's tip once a day, as a release-mode run of fork-tests.yml (every Linux job, no path filter; it
 # never skips), so a flaky test or drift outside the tree (runner image, outside services) still shows within a day.
+# It also keeps main's caches fresh: as a schedule run (on main, so pull requests read what it saves) it saves the
+# per-commit Vitest module caches and, on a miss, the Cargo cache (whose key holds the runner's rustc), which only a
+# push to main saved before; the actions/cache steps (vp tasks, Electron, Playwright) save on a miss in any run. A run
+# by hand (workflow_dispatch) tests the same but saves only what those actions/cache steps save.
 # A red run here is red on main: look at it as at a red push run. By hand: Run workflow on main.
 on:
   schedule:

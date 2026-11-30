@@ -12,17 +12,20 @@ fork-ci-result has a passed `Tested tree <this tree> full suite` step and that r
 secret scan of the push still runs). A tree, not a commit: a merge train's commit and the squash merges that land it
 differ, but the last one carries the same files.
 
-A push that changes a cache input never skips: only a push to main whose jobs run saves the node_modules, Vitest, task
-and Cargo caches, so a skip there would leave no entry for the new key and every pull request would start cold. The
-inputs are the files those keys hash (CACHE_INPUT), compared with main before the push (`before`). What is outside
-the repository (the runner image's rustc or OS release) is not seen: the next push that runs saves those.
+A push that changes a cache input never skips: only a run on main whose jobs run saves the node_modules, Vitest, task
+and Cargo caches (a push, or Fork tests daily once a day), so a skip there would leave no entry for the new key and
+every pull request would start cold. The inputs are the files those keys hash (CACHE_INPUT), compared with the commit
+of the newest push run that ran every job and passed (its fork-ci-result has a passed mark step; a skip run has none),
+not with `before`: the merge conveyor cancels the push runs of a train's earlier members, so `before` is often a
+commit whose run saved nothing. No such run among the newest green ones (MAX_BASE_READS job lists): every job runs.
+What is outside the repository (the runner image's rustc or OS release) is not seen: Fork tests daily saves those.
 
 "Re-run all jobs" of the push run never skips: re-running is how to test a skipped tree again by hand. "Re-run failed
 jobs" keeps the first attempt's `changes` job and its answer, so the test jobs skip again.
 
 Fail closed: anything unclear (no such run among the newest green ones, not a full suite, not green, other workflow
-files, a macOS lint this push needs and that run did not have, a changed cache input or no known commit before the
-push, an API or git error) writes nothing, and the push runs
+files, a macOS lint this push needs and that run did not have, a changed cache input or no full push run to compare
+the cache inputs with, an API or git error) writes nothing, and the push runs
 every job. It never fails its step: a skip it cannot prove is just a full run. Each answer is one summary line.
 
 Test: fork-tested-tree.test.py.
@@ -36,6 +39,7 @@ SHA = re.compile(r'[0-9a-f]{40}')
 # A run counts only when it started recently (drift between the daily full runs) and is one of the newest green ones.
 MAX_AGE_SECONDS = 24 * 3600
 MAX_JOB_READS = 6                                   # job lists read per push: the shared 1,000/h token budget
+MAX_BASE_READS = 4                                  # push runs' job lists read to find the newest full one (same budget)
 API_TIMEOUT, GIT_TIMEOUT = 20, 30
 EVENTS = ('workflow_dispatch', 'push', 'pull_request')   # this order: merge trains and release-mode runs first
 # What the cache keys of fork-tests.yml and fork-setup-ci-deps hash (node-modules-key.cjs: the lockfile, every
@@ -91,6 +95,16 @@ def candidates(runs, repo, run_id, now):
     return keep[:MAX_JOB_READS]
 
 
+def pushes(runs, repo, run_id):
+    """Green push runs of this workflow (pushes to main: its only push branch), newest first, any age."""
+    keep = [r for r in runs
+            if isinstance(r, dict) and r.get('id') != run_id and r.get('event') == 'push'
+            and r.get('status') == 'completed' and r.get('conclusion') == 'success' and r.get('path') == WORKFLOW
+            and (r.get('head_repository') or {}).get('full_name') == repo
+            and SHA.fullmatch(r.get('head_sha') or '') and isinstance(r.get('run_started_at'), str)]
+    return sorted(keep, key=lambda r: r['run_started_at'], reverse=True)
+
+
 def workflows_tree(api, sha):
     """The tree id of .github/workflows at `sha`: the workflow files a run of that commit ran."""
     entries = api.get(f'contents/.github?ref={sha}')
@@ -99,8 +113,19 @@ def workflows_tree(api, sha):
     return found[0] if len(found) == 1 and SHA.fullmatch(found[0] or '') else None
 
 
+class Unclear(Exception):
+    """An answer the lookup cannot read: no skip, and the message says why."""
+
+
 def find(env, api, rev_parse=git, now=time.time):
     """(run, why): the run that already tested this push's tree in full and green, or None and why not."""
+    try:
+        return lookup(env, api, rev_parse, now)
+    except Unclear as e:
+        return None, str(e)
+
+
+def lookup(env, api, rev_parse, now):
     repo, sha = env.get('GITHUB_REPOSITORY', ''), env.get('SHA', '')
     try:
         run_id = int(env.get('RUN_ID', ''))
@@ -110,41 +135,61 @@ def find(env, api, rev_parse=git, now=time.time):
         return None, f'the pushed commit is {sha!r}, not a full SHA'
     if env.get('RUN_ATTEMPT', '1') != '1':
         return None, 'this is a re-run of all jobs, and that tests again'
-    before = env.get('BEFORE', '')
-    if not SHA.fullmatch(before) or before == '0' * 40:
-        return None, f'the commit before this push is {before!r}, so whether it changes a cache input is unknown'
     tree = rev_parse('rev-parse', '--verify', f'{sha}^{{tree}}')
     own = rev_parse('rev-parse', '--verify', f'{sha}:.github/workflows')
     if not SHA.fullmatch(tree) or not SHA.fullmatch(own):
         return None, f'the tree of {sha} is unknown'
-    # `before` was fetched (trees only) by the detector; --no-renames needs no file contents.
-    inputs = [p for p in rev_parse('diff', '--name-only', '--no-renames', before, sha).splitlines()
-              if CACHE_INPUT.search(p)]
-    if inputs:
-        return None, (f'this push changes a cache input ({", ".join(inputs[:3])}{", …" if len(inputs) > 3 else ""}), '
-                      'and only a push that runs saves the caches for it')
     macos_needed = env.get('MACOS') != 'false'
     runs = api.get(f'actions/workflows/{os.path.basename(WORKFLOW)}/runs?'
                    + urllib.parse.urlencode({'status': 'success', 'per_page': 100, 'exclude_pull_requests': 'true'}))
     runs = runs.get('workflow_runs') if isinstance(runs, dict) else None
     if not isinstance(runs, list):
         return None, 'the run list is unreadable'
-    seen = []
-    for run in candidates(runs, repo, run_id, now()):
-        jobs = api.get(f'actions/runs/{run["id"]}/jobs?' + urllib.parse.urlencode({'filter': 'latest', 'per_page': 100}))
-        jobs = jobs.get('jobs') if isinstance(jobs, dict) else None
-        if not isinstance(jobs, list):
-            return None, f'the job list of run {run["id"]} is unreadable'
-        result = [j for j in jobs if isinstance(j, dict) and j.get('name') == RESULT_JOB]
+    read = {}
+
+    def mark_of(run):
+        """(match, None) for the passed `Tested tree` step of the run's green fork-ci-result, else (None, why not)."""
+        if run['id'] not in read:
+            jobs = api.get(f'actions/runs/{run["id"]}/jobs?' + urllib.parse.urlencode({'filter': 'latest', 'per_page': 100}))
+            jobs = jobs.get('jobs') if isinstance(jobs, dict) else None
+            if not isinstance(jobs, list):
+                raise Unclear(f'the job list of run {run["id"]} is unreadable')
+            read[run['id']] = jobs
+        result = [j for j in read[run['id']] if isinstance(j, dict) and j.get('name') == RESULT_JOB]
         if len(result) != 1 or result[0].get('conclusion') != 'success':
-            seen.append(f'{run["id"]}: no green {RESULT_JOB}')
-            continue
+            return None, f'no green {RESULT_JOB}'
         marks = [(m, s) for s in result[0].get('steps') or [] if isinstance(s, dict)
                  for m in [STEP.fullmatch(s.get('name') or '')] if m]
         if len(marks) != 1 or marks[0][1].get('conclusion') != 'success':
-            seen.append(f'{run["id"]}: no full-suite tree mark')
+            return None, 'no full-suite tree mark'
+        return marks[0][0], None
+
+    # The cache inputs, against the newest push run that ran every job and passed: that run saved the caches.
+    base = None
+    for run in pushes(runs, repo, run_id)[:MAX_BASE_READS]:
+        if mark_of(run)[0]:
+            base = run
+            break
+    if base is None:
+        return None, ('no push run among the newest green ones ran every job, so whether the caches hold this push\'s '
+                      'cache inputs is unknown')
+    since = base['head_sha']
+    try:
+        rev_parse('cat-file', '-e', f'{since}^{{commit}}')
+    except subprocess.CalledProcessError:   # not in the shallow checkout; trees only, as the detector fetches `before`
+        rev_parse('fetch', '--quiet', '--no-tags', '--depth=1', '--filter=blob:none', 'origin', since)
+    inputs = [p for p in rev_parse('diff', '--name-only', '--no-renames', since, sha).splitlines()
+              if CACHE_INPUT.search(p)]
+    if inputs:
+        return None, (f'this push changes a cache input ({", ".join(inputs[:3])}{", …" if len(inputs) > 3 else ""}) '
+                      f'since {since[:12]}, the newest push that ran every job (run {base["id"]}), and only a run '
+                      'that runs its jobs saves the caches for it')
+    seen = []
+    for run in candidates(runs, repo, run_id, now()):
+        m, why_not = mark_of(run)
+        if not m:
+            seen.append(f'{run["id"]}: {why_not}')
             continue
-        m = marks[0][0]
         if m[1] != tree:
             seen.append(f'{run["id"]}: another tree')
             continue
@@ -158,7 +203,8 @@ def find(env, api, rev_parse=git, now=time.time):
         if not SHA.fullmatch(head) or workflows_tree(api, head) != own:
             seen.append(f'{run["id"]}: same tree, but it ran other workflow files (from {head[:12]})')
             continue
-        return run, f'tree {tree} was tested in full and green'
+        return run, (f'tree {tree} was tested in full and green (no cache input changed since {since[:12]}, the '
+                     f'newest push that ran every job, run {base["id"]})')
     return None, f'no green full-suite run of tree {tree} among the newest runs' + (f' ({"; ".join(seen)})' if seen else '')
 
 
