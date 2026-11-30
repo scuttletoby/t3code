@@ -78,6 +78,38 @@ export const ForkCapacityPart = Schema.Struct({
 });
 export type ForkCapacityPart = typeof ForkCapacityPart.Type;
 
+/** The slot gate's last ask of the host kit (memory only, since the server started). */
+export const ForkHostKitAnswer = Schema.Struct({
+  /** When (the server's clock, ms). */
+  at: NonNegativeInt,
+  /** The capacity kind it asked for (`agent-writer`, `agent-light`, ...). */
+  kind: Schema.String,
+  /** `unavailable`: no answer (a timeout, a broken answer): the gate's own rule decided. */
+  answer: Schema.Literals(["free", "busy", "unavailable"]),
+  /** Busy: the kit's own reason; unavailable: why there was no answer. */
+  reason: Schema.optionalKey(Schema.String),
+});
+export type ForkHostKitAnswer = typeof ForkHostKitAnswer.Type;
+
+/** The host kit the slot gate asks (dynamic slots D8, `fork-kit/heavy`'s `heavy facts`). */
+export const ForkHostKit = Schema.Struct({
+  /**
+   * `absent`: not installed, or not looked for (only Linux has it); `present`: found and safe to
+   * run; `unsafe`: found, but a part of its path someone else could change, so it is never run.
+   */
+  kit: Schema.Literals(["absent", "present", "unsafe"]),
+  /** Where the server looks for it; `null` where it looks for none. */
+  path: Schema.NullOr(Schema.String),
+  /** `unsafe`: why. */
+  problem: Schema.optionalKey(Schema.String),
+  /** The gate asks the kit now: found, and agent slots in `enforce` mode. */
+  asks: Schema.Boolean,
+  last: Schema.NullOr(ForkHostKitAnswer),
+  /** After no answer: not asked again before this time (the server's clock, ms). */
+  retryAt: Schema.optionalKey(NonNegativeInt),
+});
+export type ForkHostKit = typeof ForkHostKit.Type;
+
 /** The machine's capacity, from the same facts placement reads (`t3_environment_read`). */
 export const ForkMachineCapacity = Schema.Struct({
   /** Agent sessions running or holding a slot, of those the slot gate allows. */
@@ -88,6 +120,8 @@ export const ForkMachineCapacity = Schema.Struct({
   memoryFloorMb: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   /** When the facts were read (ms); absent when no source gave a time. */
   factsAt: Schema.optionalKey(NonNegativeInt),
+  /** Absent from a server that predates the host kit's line. */
+  hostKit: Schema.optionalKey(ForkHostKit),
 });
 export type ForkMachineCapacity = typeof ForkMachineCapacity.Type;
 

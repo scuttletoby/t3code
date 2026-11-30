@@ -811,7 +811,7 @@ describe("UsagePacingGate decide", () => {
         for (const order of [[], [MAIN], [ProviderInstanceId.make("gone")]]) {
           const { outcome, calls } = yield* run(providers, { order });
           assert.strictEqual(outcome.action, "hold", JSON.stringify(order));
-          assert.include(noteOf(outcome), "No other account in the account order has room.");
+          assert.include(noteOf(outcome), "No other account in the account order has room");
           assert.notInclude(noteOf(outcome), "claude_second");
           assert.deepStrictEqual(calls.targetOn, []);
           // With no way out in the order, the owner's lower effort applies, as with no room.
@@ -841,6 +841,67 @@ describe("UsagePacingGate decide", () => {
         assert.include(noteOf(pinnedNone.outcome), "Only accounts in the account order are named");
         // A caller that did not name its instance is not told: T3 picks only from the order.
         assert.notInclude(noteOf(cannot.outcome), "Only accounts in the account order");
+      }),
+  );
+
+  it.effect.each(MODES)(
+    "%s, ahead, an order with ids the server lacks: the reply names them (#1257)",
+    (mode) =>
+      Effect.gen(function* () {
+        const gone = ProviderInstanceId.make("gone");
+        const providers = [main([weekly(60)]), second([weekly(10)])];
+        const named = "(the account order also names gone, which this server has no account for)";
+        const held = yield* run(providers, { mode, order: [gone] });
+        assert.include(
+          noteOf(held.outcome),
+          `No other account in the account order has room ${named}.`,
+        );
+        const lower = yield* run(providers, {
+          mode,
+          order: [gone],
+          lowerEffort: { high: "medium" },
+        });
+        assert.include(
+          noteOf(lower.outcome),
+          `no other account in the account order has room ${named}`,
+        );
+        // Every id the server has: nothing extra is said.
+        const known = yield* run(providers, { mode, order: [MAIN] });
+        assert.notInclude(noteOf(known.outcome), "which this server has no account for");
+      }),
+  );
+
+  it.effect.each(MODES)(
+    "%s, ahead, a named instance at a lower effort hears the list is the order's (#1257)",
+    (mode) =>
+      Effect.gen(function* () {
+        const providers = [main([weekly(60)]), second([weekly(10)])];
+        const note =
+          "Only accounts in the account order are named here; one outside it may still have room.";
+        const lowered = yield* run(providers, {
+          mode,
+          pinned: true,
+          order: [],
+          lowerEffort: { high: "medium" },
+        });
+        if (mode === "enforce") assert.strictEqual(lowered.outcome.action, "lowerEffort");
+        assert.include(noteOf(lowered.outcome), note);
+        const asIs = yield* run(providers, {
+          mode,
+          pinned: true,
+          order: [],
+          lowerEffort: { high: "high" },
+        });
+        assert.include(noteOf(asIs.outcome), note);
+        // Not named, or no order: not told.
+        const free = yield* run(providers, { mode, order: [], lowerEffort: { high: "medium" } });
+        assert.notInclude(noteOf(free.outcome), "Only accounts in the account order");
+        const none = yield* run([main([weekly(60)])], {
+          mode,
+          pinned: true,
+          lowerEffort: { high: "medium" },
+        });
+        assert.notInclude(noteOf(none.outcome), "Only accounts in the account order");
       }),
   );
 
