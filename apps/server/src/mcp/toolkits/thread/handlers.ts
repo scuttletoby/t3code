@@ -14,6 +14,7 @@ import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 import * as AgentSlotRoutes from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots
 import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
 import * as ModelPolicyCheck from "../../../fork/modelPolicyCheck.ts"; // Fork: model policy
+import * as ForkApprovals from "../../../fork/pendingRequestDecision.ts"; // Fork: task approvals
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -280,6 +281,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             requestIds: projection.runtimeRequests
               .filter((request) => request.kind === "user_input" && request.status === "pending")
               .map((request) => request.id),
+            ...(yield* ForkApprovals.listApprovals(input.threadId)), // Fork: task approvals
           };
         }
         const requestId = yield* required(input.requestId, "requestId");
@@ -289,6 +291,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
     writesThread((input) =>
       Effect.gen(function* () {
+        if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals
         const requestId = yield* required(input.requestId, "requestId");
         const answers = yield* required(input.answers, "answers");
         const { threads, projection } = yield* readQuestion({
