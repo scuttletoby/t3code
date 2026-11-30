@@ -76,6 +76,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
 | [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
@@ -2037,6 +2038,73 @@ then a bad setting, then the computer, then the project.
     "computers": { "<environment id>": { "offUntil": "2026-12-01T08:00:00Z" } },
     "projects": ["<project id>"]
   }
+}
+```
+
+### `server.hostToolsOutsideInput`
+
+Threads marked **outside input** ([#885](https://github.com/scuttletoby/t3code/issues/885), design
+[host-tools.md](host-tools.md) §4.3 rule 9): threads that mostly read outside text (outside
+contributions, public issues, web research). Such a thread gets the host tools that only read
+(`host_status`, `host_list`, `host_stat`, `host_read`, `host_search`, `host_observe`) and no tool that
+writes or acts. No host tool exists yet, so nothing checks a call against it yet; the thread-menu pick
+and marks set by a launcher for outside work come later.
+
+The mark follows the threads a marked thread starts, at any depth:
+
+- A `delegate_task` child and a `t3_thread_transfer` fork reach it through their parent.
+- A thread started with `t3_thread_launch` or `create_threads`, or a fork of another thread, is
+  marked itself before it is made, as the assistant's launches are marked. When that mark cannot
+  be saved (past the 500 marks, or a settings file that cannot be written), the thread is not
+  started: it would get the write tools.
+- A start that cannot carry the mark is refused: a scheduled task whose runs start a new thread
+  (bind it to the thread instead), and a thread, a scheduled task or a delegated task on another
+  machine (that machine reads its own settings). With `"*"` set these are refused for every thread
+  too: `*` does not reach another machine, and a task's runs would lose it with `*`.
+- While any thread is marked, a thread with a thread above it the server cannot read at all (gone
+  from the store, a repeat, past 64 deep) counts as marked: the marks above it cannot be checked.
+  With no thread marked (the default `{}`), nothing is refused and nothing is marked.
+
+When a thread is deleted, its children keep running. A deleted marked thread's mark moves to its
+live children and forks first (through deleted ones, to the nearest live ones), in the same save
+that removes its own mark; the deleted thread then counts as unmarked, and the check reads through
+it to the threads above. This happens when it is deleted and, for threads already deleted, when the
+server starts, so the 500 marks do not fill with gone threads. When that save is refused (past the
+500 marks) or the store cannot be read, the marks stay as they are (the children still reach the
+deleted thread's mark), the server logs it, and the next server start tries again. A mark for a
+thread the server does not have is kept (a launch marks its thread before making it).
+
+Not covered:
+
+- What a marked thread asks an existing thread to do, running or idle: `t3_thread_send` (an idle
+  thread starts a new turn), `t3_thread_transfer` `merge_back` (a marked thread's changes go into
+  another thread's worktree), a change to a task bound to another thread.
+- A mark set later does not reach back: threads a thread launched (`t3_thread_launch`,
+  `create_threads`) and unbound scheduled tasks it made before it was marked stay unmarked, and so
+  do threads started under `"*"` once `"*"` is removed (`*` is not carried). A `create_threads`
+  retry of a creation already accepted sends its prompt into the existing thread, as it is.
+
+A launcher that marks threads for outside work must refuse the launch when saving the mark fails,
+never start the thread unmarked.
+
+The value maps a thread id to `true`; `"*"` marks every thread. Only the person can change it. A
+save changes one mark per thread: `true` marks it, `null` removes the mark, and a save for one thread
+never touches another's mark, so two windows marking different threads keep both. A save that names
+an id with spaces at the ends, a blank id, or a value other than `true` or `null` is refused, and so
+is a save past 500 marks (remove old marks first; none is dropped to make room).
+
+A value written another way in the file reads so that no thread loses its mark, with a warning: an
+id with spaces at the ends is read trimmed, a mark whose value is not `true` (`false` included) reads
+as marked, and a list of ids reads as those ids. A value that names no thread it can trust (`null`,
+text, a number, a list with an item that is not text) reads as every thread. The next save writes
+the marks it was read as, and a mark for the thread id `__proto__` is kept like any other.
+`hostToolsAccess` checks it last, after the project: a write tool is refused (`outsideInput`) when
+the call names no thread, the calling thread or one above it is marked, or (while any thread is
+marked) a thread above it cannot be read.
+
+```json
+{
+  "hostToolsOutsideInput": { "<thread id>": true }
 }
 ```
 
