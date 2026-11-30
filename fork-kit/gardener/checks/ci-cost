@@ -22,9 +22,13 @@ Options (the repository is always the project's own "repo": the report masks and
 GitHub: one `gh api rate_limit` (free), the closed pull requests newest first (pages of 100, until one was updated
 before the window), then per merged pull request its branch's runs and per run its jobs. The check's cache folder
 (the context's "cacheDir") keeps each finished run's job time and each pull request whose runs were all finished at
-its read, so a day's run reads only what was merged since. A run cut off by maxCalls or minRemaining reports what it
-read (`ci-cost.partial`), keeps it, and the next run goes on. A GitHub error fails the check and writes nothing. An
-old, broken or other-repository cache is read as empty; a newer one is not used and not overwritten.
+its read, so a day's run reads only what was merged since, plus the runs listing (1 call) of each pull request merged
+in the last RELIST_DAYS days: a run re-run (a higher attempt) or updated after its read is read again. A run still
+going is not cached, is read again next run, and makes the report `ci-cost.partial` (its pull request's minutes are
+of the finished runs only). A run cut off by maxCalls or minRemaining reports what it read (`ci-cost.partial`), keeps
+it, and the next run goes on. A GitHub error fails the check and writes nothing. An old, broken or other-repository
+cache (one holding a time that is not a valid time, too) is read as empty and rewritten; a newer one is not used and not
+overwritten.
 
 Findings: `ci-cost.summary` (info): the window's pull requests, job minutes (total, median, most), runs, re-runs
 and cancelled runs with their minutes; `ci-cost.pr-over` (warn, `#N`): over maxMinutesPerPr; `ci-cost.reruns` and
@@ -34,14 +38,16 @@ import datetime, json, os, re, shlex, statistics, subprocess, sys, urllib.parse
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 CACHE_FILE = 'ci-cost.json'
 OPTIONS = ('days', 'branch', 'maxMinutesPerPr', 'maxRerunShare', 'maxCancelledShare', 'maxCalls', 'minRemaining')
 STAMP = '%Y-%m-%dT%H:%M:%SZ'
 STAMP_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
-RUN_KEYS = {'created': str, 'attempts': int, 'seconds': int, 'rerunSeconds': int, 'cancelled': bool}
+RUN_KEYS = {'created': str, 'updated': str, 'attempts': int, 'seconds': int, 'rerunSeconds': int, 'cancelled': bool}
 PR_KEYS = {'mergedAt': str, 'branch': str, 'runs': list}
+TIME_KEYS = ('created', 'updated', 'mergedAt')
 KEEP_RUN_DAYS = 120     # a cached run older than this (by its start) is dropped: no pull request in a window needs it
+RELIST_DAYS = 2         # a cached pull request merged since this many days before today has its runs listed again
 
 
 def fail(msg):
@@ -63,7 +69,10 @@ def stamp(v):
     """A GitHub time (YYYY-MM-DDTHH:MM:SSZ) as a datetime, or None."""
     if not isinstance(v, str) or not STAMP_RE.fullmatch(v):
         return None
-    return datetime.datetime.strptime(v, STAMP).replace(tzinfo=datetime.timezone.utc)
+    try:
+        return datetime.datetime.strptime(v, STAMP).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:      # the right shape, not a time (month 13)
+        return None
 
 
 class Budget(Exception):
@@ -135,8 +144,10 @@ def read_cache(path, key):
 
 
 def good_entry(e, keys):
+    """Every key of its type, and every time a time (a bad one would crash the window's sums and the clean-up)."""
     return isinstance(e, dict) and set(e) == set(keys) and \
-        all(isinstance(e[k], t) and not (t is int and isinstance(e[k], bool)) for k, t in keys.items())
+        all(isinstance(e[k], t) and not (t is int and isinstance(e[k], bool)) for k, t in keys.items()) \
+        and all(stamp(e[k]) for k in TIME_KEYS if k in e)
 
 
 def write_cache(path, data):
@@ -172,15 +183,21 @@ def read_run(api, run):
         total += s
         if isinstance(job.get('run_attempt'), int) and job['run_attempt'] < attempt:
             rerun += s
-    return {'created': run['created_at'], 'attempts': max(1, attempt), 'seconds': total, 'rerunSeconds': rerun,
-            'cancelled': run.get('conclusion') == 'cancelled'}
+    return {'created': run['created_at'], 'updated': updated_of(run), 'attempts': max(1, attempt), 'seconds': total,
+            'rerunSeconds': rerun, 'cancelled': run.get('conclusion') == 'cancelled'}
+
+
+def updated_of(run):
+    """A run's last update time, or (none from GitHub) its start."""
+    return run['updated_at'] if stamp(run.get('updated_at')) else run['created_at']
 
 
 def read_pr(api, pr, runs_cache):
-    """(run ids, every run finished) of a merged pull request's branch, filling runs_cache with finished runs."""
+    """(run ids, runs not finished) of a merged pull request's branch, filling runs_cache with finished runs. A cached
+    run is read again when it was re-run (a higher attempt) or updated since its read."""
     opened, merged = stamp(pr['created_at']), stamp(pr['merged_at'])
     head_repo = ((pr.get('head') or {}).get('repo') or {}).get('full_name')
-    ids, final = [], True
+    ids, unfinished = [], 0
     branch = pr['head']['ref']
     for run in api.paged(f'repos/{api.repo}/actions/runs?branch={quote(branch)}', 'workflow_runs'):
         created = stamp(run.get('created_at'))
@@ -190,13 +207,14 @@ def read_pr(api, pr, runs_cache):
             continue
         rid = str(run['id'])
         ids.append(rid)
-        if rid in runs_cache and runs_cache[rid]['attempts'] >= (run.get('run_attempt') or 1):
+        if rid in runs_cache and runs_cache[rid]['attempts'] >= (run.get('run_attempt') or 1) \
+                and runs_cache[rid]['updated'] == updated_of(run):
             continue
         if run.get('status') != 'completed':
-            final = False
+            unfinished += 1
             continue
         runs_cache[rid] = read_run(api, run)
-    return ids, final
+    return ids, unfinished
 
 
 def quote(s):
@@ -239,8 +257,10 @@ def main():
     cache, newer = read_cache(cache_path, f'{repo}\0{branch}')
     api = GitHub(ctx['gh'], repo, max_calls)
 
+    relist_from = datetime.datetime.combine(today - datetime.timedelta(days=RELIST_DAYS), datetime.time(),
+                                            datetime.timezone.utc)
     why = ''
-    merged, listed, opened = {}, False, {}
+    merged, listed, opened, unfinished = {}, False, {}, {}
     try:
         rate = api.get('rate_limit', free=True)
         left = ((rate.get('resources') or {}).get('core') or {}).get('remaining') if isinstance(rate, dict) else None
@@ -261,14 +281,16 @@ def main():
         listed = True
         for num, pr in sorted(merged.items(), key=lambda kv: (kv[1]['merged_at'], int(kv[0]))):
             known = cache['prs'].get(num)
-            if known and known['mergedAt'] == pr['merged_at'] and all(r in cache['runs'] for r in known['runs']):
+            # A recent merge's runs are listed again: a run re-run after its pull request was cached is read again.
+            if known and known['mergedAt'] == pr['merged_at'] and all(r in cache['runs'] for r in known['runs']) \
+                    and stamp(known['mergedAt']) < relist_from:
                 continue
-            ids, final = read_pr(api, pr, cache['runs'])
-            if final:
+            ids, going = read_pr(api, pr, cache['runs'])
+            if not going:
                 cache['prs'][num] = {'mergedAt': pr['merged_at'], 'branch': pr['head']['ref'], 'runs': ids}
             else:
                 cache['prs'].pop(num, None)
-                note(f'#{num}: a run on its branch was not finished; read again next run')
+                unfinished[num] = going
                 opened[num] = {'mergedAt': pr['merged_at'], 'branch': pr['head']['ref'], 'runs': ids}
     except Budget:
         if not why:
@@ -330,12 +352,19 @@ def main():
                  'a flaky test or a runner fault is behind most re-runs; pushes that cancel the run before it are '
                  'behind most cancelled ones' if what == 're-run' else
                  'pushes to a branch while its run is going cancel it (a concurrency group): push once, when ready')
+    parts = []
     if why:
         read = f'{len(rows)} of {len(merged)} merged pull requests read' if listed else \
             'the merged pull requests were not listed; the cache alone'
-        emit('ci-cost.partial', 'warn', f'{why}: {read}{f", {unread} not yet" if listed and unread else ""}', '',
+        parts.append(f'{why}: {read}{f", {unread} not yet" if listed and unread else ""}')
+    if unfinished:
+        n = sum(unfinished.values())
+        prs = ', '.join(f'#{k}' for k in sorted(unfinished, key=int))
+        parts.append(f'{n} run{"" if n == 1 else "s"} not finished ({prs}): the minutes are of the finished runs only')
+    if parts:
+        emit('ci-cost.partial', 'warn', '; '.join(parts), '',
              'nothing to do: the next run goes on from the cache (raise maxCalls, with the timeout, if it stays '
-             'behind)')
+             'behind)' if why else 'nothing to do: the next run reads the unfinished runs again')
     note(f'{api.calls} calls')
 
 
