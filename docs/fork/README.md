@@ -254,8 +254,21 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   it through.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
-- `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
-  read an order.
+- A thread whose run stopped at its account's usage limit, with upstream's resume armed
+  (`autoResumeLimitedThreads`, or the "Resume at reset" switch on the thread's banner) and not
+  snoozed past now, resumes now on the first account in the order (the project's own, else this
+  one) with room that lists its model, instead of waiting for the reset: "Continue where you left
+  off." with one line naming the account it left, when that resets, and the account it moved to
+  (`apps/server/src/fork/limitResumeAccount.ts`, checked once a minute). Upstream's provider switch
+  carries the thread over, and its resume at the reset no longer applies (the thread's latest run
+  is the new one). The move counts for "once per reset window" as a handoff's does, so a thread
+  moved in this window waits for its reset instead. It takes an agent slot like upstream's resume;
+  refused, it asks again next minute. A handoff thread is the handoff's
+  ([handoff.md](handoff.md#on-the-account-order)); with no order, no account with room or a failed
+  send, upstream's resume runs at the reset as before. A thread pinned to its account is not
+  covered yet.
+- `delegate_task` on this server, the usage-limit resume and the thread handoff
+  ([handoff.md](handoff.md#on-the-account-order)) read an order.
 - An agent's `t3_thread_launch` (from a thread on this server) that names no model follows the
   same order: on a spent account the thread starts on the first account in the order with room
   that lists the same model, takes the same options unchanged, is not turned off for the project
@@ -1104,7 +1117,9 @@ These routes start a new agent run and go through the same gate, with the same c
   reset does not start every failed thread at once. Refused, nothing is sent: the thread stays
   failed and armed, and upstream's recovery worker asks again on its next tick (every 5 s; logged
   once per resume). An armed resume has no time limit, a restart finds it from the stored thread,
-  and its id is fixed per failed run and reset, so it is sent once.
+  and its id is fixed per failed run and reset, so it is sent once. The fork's early resume on the next
+  account in the account order ([`accountOrder`](#serveraccountorder)) takes a slot on that
+  account the same way, asked again once a minute.
 - One line, oldest first ([#738](https://github.com/scuttletoby/t3code/issues/738)): every
   wake-up that asks again while refused keeps a place in the gate's line from its first ask (the
   PR-watch wake-up, the usage-limit resume, a wait's message, a waiting scheduled run or webhook
