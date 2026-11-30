@@ -215,14 +215,23 @@ def machine_section():
         return lambda v: None if lo <= v <= hi else f'{lo} to {hi}'
     try:
         section = mf.read_section('desk', MACHINE, ROOT_UID)
-        return mf.fields(section, {'pool': (str, mf.REQUIRED, shape('pool')), 'host': (str, mf.REQUIRED, shape('host')),
+        m = mf.fields(section, {'pool': (str, mf.REQUIRED, shape('pool')), 'host': (str, mf.REQUIRED, shape('host')),
                                    'port': (int, 22, within(1, 65535)), 'user': (str, 'fleet-desk', shape('user')),
                                    'hostKey': (str, mf.REQUIRED, shape('hostKey')), 'slots': (int, 1, within(1, 8)),
                                    'reserveMb': (int, None, within(0, 1000000)),
                                    'netBase': (str, None, shape('netBase')),
-                                   'freeCommand': (str, None, shape('freeCommand'))}, 'desk')
+                                   'freeCommand': (str, None, shape('freeCommand')),
+                                   # the launcher's JOB_MEMORY_MAX_MB (at least its JOB_MEMORY_MIN), JOB_MEMORY_HIGH_MB
+                                   # and JOB_CPU_QUOTA (percent, 100 = one CPU); default none, the launcher's own
+                                   'jobMemoryMaxMb': (int, None, within(1024, 1000000)),
+                                   'jobMemoryHighMb': (int, None, within(1, 1000000)),
+                                   'jobCpuQuota': (int, None, within(1, 99999))}, 'desk')
     except mf.MachineFileError as e:
         raise Refused(f'machine file: {e}') from None
+    high, top = m['jobMemoryHighMb'], m['jobMemoryMaxMb']
+    if high is not None and top is not None and high > top:
+        raise Refused(f'machine file: desk.jobMemoryHighMb ({high}) is above desk.jobMemoryMaxMb ({top})')
+    return m
 
 
 def read_state():
@@ -468,7 +477,11 @@ def settings(m, users):
     files = {ETC + '/launch.conf': (f'RUNNER_USERS={",".join(users)}\nALLOW_PATHS={SEEDS}\n'
                                     + (f'RESERVE_MB={m["reserveMb"]}\n' if m['reserveMb'] is not None else '')
                                     + (f'NET_BASE={m["netBase"]}\n' if m['netBase'] else '')
-                                    + (f'FREE_COMMAND={m["freeCommand"]}\n' if m['freeCommand'] else ''), 0o600),
+                                    + (f'FREE_COMMAND={m["freeCommand"]}\n' if m['freeCommand'] else '')
+                                    + ''.join(f'{k}={m[f]}\n' for k, f in (('JOB_MEMORY_MAX_MB', 'jobMemoryMaxMb'),
+                                                                          ('JOB_MEMORY_HIGH_MB', 'jobMemoryHighMb'),
+                                                                          ('JOB_CPU_QUOTA', 'jobCpuQuota'))
+                                              if m[f] is not None), 0o600),
              ETC + '/desk.conf': (f'POOL={m["pool"]}\nHOST={m["host"]}\nPORT={m["port"]}\nUSER={m["user"]}\n', 0o600),
              ETC + '/desk-known_hosts': (known + '\n', 0o644),
              ETC + '/resolv.conf': ('nameserver 1.1.1.1\nnameserver 9.9.9.9\n', 0o644),
