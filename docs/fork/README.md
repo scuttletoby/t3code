@@ -611,6 +611,14 @@ browser request (one with `Origin`) gets a plain `404`.
 - `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
+- `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
+  `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt} |
+  {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
+  the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
+  that machine's memory pressure level, `labels` its placement labels. A machine whose read carries no memory (an
+  older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
+  It starts nothing and needs no parent run;
+  `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
 ### `server.modelPolicy`
 
@@ -1180,8 +1188,9 @@ Programs on this machine read the same count from `agent-slots.json` beside the 
 "writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
 20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
 machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
-fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
-of counting processes.
+Both `agent-slots` hooks read it through one reader (`fork-kit/common/t3_slot_count.py`), instead
+of counting processes: fork-kit/agent-guards' when its `t3ServerState` names the home, fork-kit/heavy's
+when its `t3_server_state` does.
 
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is
@@ -2149,7 +2158,9 @@ count upstream's order.
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
 the Issues entry opens **Waiting on you**, the open owner questions of every project on every
-connected server, instead of upstream's Issues page. Off: upstream's page. It changes which page the
+connected server, and under **Needs you on a machine** each enabled, installed provider a connected
+machine reports as signed out (with a button to its provider settings; a machine not connected now
+is named as not read), instead of upstream's Issues page. Off: upstream's page. It changes which page the
 Issues entry opens, nothing else; upstream's page files stay as they are (one seam in
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
