@@ -657,13 +657,13 @@ class Route(unittest.TestCase):
 
     def test_jobs_that_do_not_run_stay_hosted(self):
         gates = {g: 'false' for j in CFG['jobs'] for g in j['gates']}
-        gates['rust'] = 'true'
+        gates['build'] = 'true'
         running = [k for k, j in ff.job_keys(CFG) if ff.runs(j, gates)]
-        self.assertEqual(running, ['lint', 'rust'])   # lint has no gates: it always runs
+        self.assertEqual(running, ['build', 'lint'])   # lint has no gates: it always runs
         _, out, _ = self.route('fleet', gates=gates)
-        self.assertEqual(self.fleet(out), {'lint': labels(WAITING, 'lint'), 'rust': labels(WAITING, 'rust')})
+        self.assertEqual(self.fleet(out), {'build': labels(WAITING, 'build'), 'lint': labels(WAITING, 'lint')})
         _, out, _ = self.route(beacons={SECOND: beacon(2)}, gates=gates)
-        self.assertEqual(self.fleet(out), {'lint': labels(SECOND, 'lint'), 'rust': labels(SECOND, 'rust')})
+        self.assertEqual(self.fleet(out), {'build': labels(SECOND, 'build'), 'lint': labels(SECOND, 'lint')})
 
     def test_untrusted_runs_are_hosted_in_every_mode(self):
         for mode in ('auto', 'fleet'):
@@ -984,7 +984,7 @@ class Dispatch(unittest.TestCase):
     def test_the_owners_pull_request_and_a_re_run(self):
         self.gh.own_pr()
         self.gh.add(a_run(event='pull_request', branch='fork/x', prs=[7]), a_job(11, job_labels(FIRST, 'lint')))
-        self.gh.add(a_run(6, attempt=2), a_job(12, job_labels(WAITING, 'rust', attempt=2)))
+        self.gh.add(a_run(6, attempt=2), a_job(12, job_labels(WAITING, 'build', attempt=2)))
         self.dispatch()
         self.assertEqual(self.started(FIRST), [self.name(11, FIRST)])
         self.assertEqual(self.fake[WAITING].started[0][1].splitlines()[1:], ['FORK_FLEET_RUN=6', 'FORK_FLEET_ATTEMPT=2'])
@@ -1058,30 +1058,30 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.started(), [self.name(11)])
 
     def test_jobs_of_one_run_and_hosted_jobs_are_no_rivals(self):
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')), a_job(13, [HOSTED]))
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')), a_job(13, [HOSTED]))
         self.dispatch()
         self.assertEqual(self.started(), [self.name(11), self.name(12)])
 
     def test_slots(self):
-        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'rust', 'build'))])
+        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'test_server-1', 'build'))])
         self.dispatch()
         self.dispatch()
         self.assertEqual(self.started(), [self.name(10), self.name(11)])
         self.assertEqual(POOLS[WAITING]['slots'], 2)
 
     def test_memory(self):
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')))
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
         self.fake[WAITING].memory_ok = False
         self.dispatch()
         self.dispatch()
         self.assertEqual(self.started(), [])
         self.assertEqual(self.log.count(f'waits for {MEMORY["lint"]} MB'), 1)
         self.setUp()
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')))
-        self.fake[WAITING].memory_ok = lambda mb: mb <= MEMORY['lint'] + MEMORY['rust'] - 1
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
+        self.fake[WAITING].memory_ok = lambda mb: mb <= MEMORY['lint'] + MEMORY['build'] - 1
         self.dispatch()
         self.assertEqual(self.started(), [self.name(11)])   # the second asks with the first one's memory added
-        self.assertEqual(self.fake[WAITING].fits_asked[:2], [MEMORY['lint'], MEMORY['lint'] + MEMORY['rust']])
+        self.assertEqual(self.fake[WAITING].fits_asked[:2], [MEMORY['lint'], MEMORY['lint'] + MEMORY['build']])
 
     def test_a_name_taken_meanwhile_is_left_to_the_next_pass(self):
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
@@ -1092,7 +1092,7 @@ class Dispatch(unittest.TestCase):
         self.dispatch()
         self.assertEqual(self.started(), [self.name(11)])
         self.gh.trouble.append(('POST actions/runners/generate-jitconfig', http_error(500)))
-        self.gh.add(a_run(6), a_job(12, job_labels(WAITING, 'rust')))
+        self.gh.add(a_run(6), a_job(12, job_labels(WAITING, 'build')))
         with self.assertRaises(urllib.error.HTTPError):
             self.dispatch()
 
@@ -1258,7 +1258,7 @@ class Dispatch(unittest.TestCase):
     def test_a_host_that_cannot_answer_skips_only_its_pool(self):
         """s1/s2 item 3: one dispatcher for both pools; one host down leaves the other pool working."""
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
-        self.gh.add(a_run(6), a_job(12, job_labels(FIRST, 'rust')))
+        self.gh.add(a_run(6), a_job(12, job_labels(FIRST, 'build')))
         self.registration(40, status='offline', pool=FIRST)   # FIRST's: not touched while its host cannot answer
         self.fake[FIRST].fail = 'active'
         self.assertEqual(self.dispatch().count(f'pool {FIRST} is left alone'), 1)
@@ -1293,7 +1293,7 @@ class Dispatch(unittest.TestCase):
         self.assertIn(f'pool {FIRST} is left alone for this pass', self.dispatch())   # a new outage: said at once
 
     def test_a_failed_start_skips_only_its_pool_and_is_tried_again(self):
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')))
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
         self.gh.add(a_run(6), a_job(13, job_labels(FIRST, 'build')))
         self.fake[WAITING].fail = 'start'
         log = self.dispatch()
@@ -1408,7 +1408,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.beacons()), 2)
         self.gh.calls.clear()
         self.clock[0] += 5
-        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'rust', 'build'))])
+        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'test_server-1', 'build'))])
         self.dispatch()
         self.assertEqual(self.beacons(), [('PATCH', f'actions/variables/{vm}')])   # changed: written at once
         self.assertEqual(json.loads(self.gh.variables[vm])['free'], 0)   # 2 slots, 2 started, 1 more waiting
@@ -1463,6 +1463,64 @@ class Dispatch(unittest.TestCase):
             self.assertEqual((got, one.call_count), (0, 2))
             self.assertIn(f'{config} changed since this dispatcher started', log)
             os.close(ff.take_locks(os.path.join(d, 'locks'), [WAITING])[0])   # and it let go of its lock
+
+    def passes(self, outcomes, every=20):
+        """cmd_dispatch over outcomes (None: the pass goes through; an exception: the pass raises it), every s apart
+        on a fake clock: (each line it said, the clock when it was said)."""
+        class Done(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as d:
+            token = os.path.join(d, 'token')
+            with open(token, 'w') as f:
+                f.write('tok\n')
+            os.chmod(token, 0o600)
+            clock, todo, said = [T0], list(outcomes), []
+
+            def one(*_):
+                got = todo.pop(0)
+                if got is not None:
+                    raise got
+
+            def sleep(_):
+                if not todo:
+                    raise Done()
+                clock[0] += every
+
+            args = ff.argparse.Namespace(pool=[WAITING], token_file=token, lock_dir=os.path.join(d, 'locks'),
+                                         once=False, config=ff.CONFIG)
+            with unittest.mock.patch.object(ff, 'dispatch_pass', side_effect=one), \
+                    unittest.mock.patch.object(ff, 'GitHub'), \
+                    unittest.mock.patch.object(ff, 'say', side_effect=lambda m: said.append((m, clock[0]))), \
+                    self.assertRaises(Done):
+                ff.cmd_dispatch(CFG, args, sleep=sleep, now=lambda: clock[0])
+            return [(m.replace(token, 'TOKEN'), t - T0) for m, t in said]
+
+    def test_a_refused_token_is_said_once_not_every_pass_and_its_end_is_said(self):
+        """#929 item 12: while GitHub refuses the token (expired, revoked), every pass stops the same way. That is
+        said once, with the token file, then only every DOWN_EVERY s with the count of passes; the first pass that
+        goes through again says so once. A pass that goes through after passes that did too says nothing."""
+        said = self.passes([http_error(401)] * 5 + [None, None])
+        self.assertEqual(len(said), 2, said)
+        (stopped, at), (back, back_at) = said
+        self.assertEqual(at, 0)
+        self.assertTrue(stopped.startswith('::warning::fork-fleet: this pass stopped (HTTPError: HTTP Error 401: no)'),
+                        stopped)
+        self.assertIn('TOKEN', stopped)   # where the token that GitHub refused is read
+        self.assertEqual(back_at, 100)
+        self.assertEqual(back, 'fork-fleet: passes go through again after 5 stopped passes in a row')
+
+    def test_a_failure_that_lasts_is_said_again_every_down_every_with_its_count(self):
+        said = self.passes([http_error(401)] * 40)   # 800 s of passes 20 s apart
+        self.assertEqual([t for _, t in said], [0, ff.DOWN_EVERY])
+        self.assertIn('still stops every pass (31 passes in a row)', said[1][0])
+
+    def test_another_reason_is_said_at_once_and_a_reason_that_is_not_githubs_names_no_token(self):
+        said = self.passes([http_error(401), http_error(401), urllib.error.URLError('timed out'), None])
+        self.assertEqual([t for _, t in said], [0, 40, 60])
+        self.assertIn('URLError', said[1][0])
+        self.assertNotIn('TOKEN', said[1][0])
+        self.assertEqual(said[2][0], 'fork-fleet: passes go through again after 3 stopped passes in a row')
 
     def test_a_beacon_write_other_than_missing_fails(self):
         self.gh.trouble.append((r'PATCH actions/variables/\w+', http_error(403)))
@@ -1728,9 +1786,14 @@ class Launcher(unittest.TestCase):
     def env(self):
         return {'PATH': f'{self.path("bin")}:/usr/bin:/bin', 'FORK_FLEET_LAUNCH_CONF': self.path('launch.conf')}
 
-    def launch(self, *args, stdin=''):
-        return subprocess.run(['bash', LAUNCH, *args], input=stdin, env=self.env(), capture_output=True, text=True,
+    def launch(self, *args, stdin='', launcher=LAUNCH):
+        return subprocess.run(['bash', launcher, *args], input=stdin, env=self.env(), capture_output=True, text=True,
                               timeout=60)
+
+    def quick_looks(self):
+        """A copy of the launcher whose kill_unit waits 10 ms between its looks, not half a second: a test that has it
+        look all ten times takes no 5 s for each case (it counts the looks, not the time)."""
+        return self.launcher_with(KILL_LOOK='0.01')
 
     def rec_text(self, name):
         try:
@@ -1966,6 +2029,7 @@ class Launcher(unittest.TestCase):
         keeps a cgroup that is not empty): not killed, and a kill that failed says so. State: a unit that dies on the
         third look is killed, and so is one whose cgroup goes on the third look; a unit already gone when the kill
         failed (no unit to kill) is gone (#667: it said killed)."""
+        launcher = self.quick_looks()
         unit = 'fork-fleet-{}.service'
         cg = '/system.slice/' + unit + '\n'
         for i, (states, cgroups, kill_fails, says, looks) in enumerate((
@@ -1997,7 +2061,7 @@ class Launcher(unittest.TestCase):
                     self.write('rec/cgroup', cgroups.replace('{}', name), 0o644)
                 if kill_fails:
                     self.write('rec/kill-fails', '', 0o644)
-                got = self.launch('start', name, stdin=self.INPUT)
+                got = self.launch('start', name, stdin=self.INPUT, launcher=launcher)
                 self.assertNotEqual(got.returncode, 0)
                 self.assertIn(f'fork-fleet-{name}.service has TimeoutStopUSec=infinity: endless', got.stderr)
                 self.assertIn(says.replace('{}', name), got.stderr)
@@ -2111,6 +2175,7 @@ class Launcher(unittest.TestCase):
         is left in it) is not killed and says so. State: a systemd-run that never made the unit (D-Bus, say) has
         nothing to kill (the kill fails: no such unit) and nothing left: gone; and the kill can reach no other
         start's unit (a name that ran already is refused before, test_a_name_that_ran_already_is_refused)."""
+        launcher = self.quick_looks()
         unit = 'fork-fleet-{}.service'
         for i, (cgroups, kill_fails, code, says) in enumerate((
                 (None, False, 3, 'killed and refused'),
@@ -2129,7 +2194,7 @@ class Launcher(unittest.TestCase):
                     self.write('rec/cgroup', cgroups.replace('{}', name), 0o644)
                 if kill_fails:
                     self.write('rec/kill-fails', '', 0o644)
-                got = self.launch('start', name, stdin=self.INPUT)
+                got = self.launch('start', name, stdin=self.INPUT, launcher=launcher)
                 self.assertIn(f'start: fork-fleet-{name}.service failed to start (its start exited {code}): what '
                               'it started could run on, unchecked; ' + says.replace('{}', name), got.stderr)
                 self.assertEqual(got.returncode, 1 if cgroups else code, got.stderr)
@@ -2144,6 +2209,7 @@ class Launcher(unittest.TestCase):
         KillMode=process leftover shows inactive with no ControlGroup. kill_unit also asks pgrep for the runner user's
         processes (each job has a user of its own, free_user): any left, or a pgrep that fails, is "could not kill
         it". State: processes that are still there on every look are never killed."""
+        launcher = self.quick_looks()
         uid = pwd.getpwnam(self.USERS[0]).pw_uid
         for i, (leaves, says) in enumerate(((f'procs-{uid}', f'no ControlGroup; {self.USERS[0]} has processes left'),
                                             ('pgrep-fails', 'no ControlGroup; pgrep failed (2)'))):
@@ -2154,7 +2220,7 @@ class Launcher(unittest.TestCase):
                         os.remove(os.path.join(self.rec, f))
                 self.write('rec/timeouts', shown(TimeoutStopUSec='infinity'), 0o644)
                 self.write('rec/kill-leaves', leaves, 0o644)
-                got = self.launch('start', name, stdin=self.INPUT)
+                got = self.launch('start', name, stdin=self.INPUT, launcher=launcher)
                 self.assertEqual(got.returncode, 1, got.stderr)
                 self.assertIn(f'could not kill it (ActiveState=inactive, {says}): refused; kill it by hand', got.stderr)
                 self.assertEqual(len(self.rec_text('states').splitlines()), 10)
@@ -2198,6 +2264,9 @@ class Launcher(unittest.TestCase):
         self.assertGreaterEqual(mod.VERBS['start'][2] - (n['KILL_BY'] + 1 + 1 + 1), 5)
         self.assertGreaterEqual(n['START_MIN'], 10)
         self.assertTrue(1 <= n['CALL_MAX'] <= n['KILL_BY'] - n['START_BY'] - 3)
+        # kill_unit's wait between looks: half a second, as the agent's budget above counts it (tests use a copy).
+        self.assertIn('\nKILL_TRIES=10\nKILL_LOOK=0.5\n', text)
+        self.assertIn('    sleep "$KILL_LOOK"\n', text)
 
     def test_start_stop_max_is_the_walls_own(self):
         """Issue #365 item 1: start's STOP_MAX and the walls' are one number (each refuses what the other would)."""
@@ -5109,7 +5178,10 @@ class Wiring(unittest.TestCase):
                     self.assertNotIn(runs_on.lower(), never)
         self.assertEqual(self.release['jobs']['tests']['uses'], './.github/workflows/fork-tests.yml')
         self.assertEqual(self.release['jobs']['tests']['with']['ref'], '${{ needs.preflight.outputs.ref }}')
-        self.assertEqual(self.tests['jobs']['changes']['steps'][-1]['if'], "inputs.ref == ''")
+        # A release run passes a ref, so it never routes (every job on GitHub-hosted runners). A push to main whose
+        # tree was already tested skips routing too: every other job skips (fork-tested-tree.test.py).
+        self.assertEqual(self.tests['jobs']['changes']['steps'][-1]['if'],
+                         "inputs.ref == '' && !steps.already.outputs.tested_by")
 
     def test_the_launcher_runs_as_root_in_ci(self):
         """LauncherAsRoot needs root and real users: the workflow lint job (GitHub-hosted, throwaway) runs it."""
@@ -5128,7 +5200,8 @@ class Wiring(unittest.TestCase):
         changes = self.tests['jobs']['changes']
         step = changes['steps'][-1]
         self.assertEqual((step['id'], step['if'], step['run']),
-                         ('route', "inputs.ref == ''", 'python3 -I .github/scripts/fork-fleet.py route'))
+                         ('route', "inputs.ref == '' && !steps.already.outputs.tested_by",
+                          'python3 -I .github/scripts/fork-fleet.py route'))
         want = {'FLEET_MODE': f'${{{{ vars.{CFG["variable"]} }}}}',
                 # A fork-only or partly fork-owned pull request routes on the fork_only step's gates whenever it
                 # printed them (fork-owned-paths.test.py).
