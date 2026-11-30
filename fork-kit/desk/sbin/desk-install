@@ -237,7 +237,7 @@ def machine_section():
 
 def mem_total_mb():
     """MemTotal in MB, read the way the launcher's job_limits reads it, or None."""
-    with contextlib.suppress(OSError, ValueError):
+    with contextlib.suppress(OSError, ValueError, IndexError):
         with open(p(MEMINFO), encoding='ascii') as f:
             for line in f:
                 k, _, v = line.partition(':')
