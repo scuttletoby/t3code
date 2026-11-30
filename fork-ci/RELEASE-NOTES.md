@@ -17,8 +17,9 @@ nothing.
 
 New optional config key `priority_labels`: an ordered list of label names. Among armed pull requests that are behind,
 one carrying an earlier label is updated first; ties keep the old order (oldest first). An up-to-date pull request
-still holds the queue while its checks run whatever its labels, so a priority pull request never costs another one a
-second CI run. Labels are read from the pull request list each run: a label added or removed counts from the next run.
+(or one in merge state `UNKNOWN`) still holds the queue while its checks run whatever its labels, so a priority pull
+request never costs another one a second CI run. Labels are read from the pull request list each run: a label added
+or removed counts from the next run.
 Without the key (or with `[]`) the order and the `gh pr list` call are exactly as before.
 
 **Upgrade:** move the pin first, then add the key: a release before this one refuses the unknown key (exit 2, no pull

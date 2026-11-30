@@ -992,11 +992,13 @@ each queue its own `--state-file` and `--cache`.
 that make CI or merging faster. The label names are the project's; the
 mechanism is general. Each run sorts the armed pull requests by:
 
-1. up to date with the base first, whatever their labels. Such a pull request
-   is in flight: it holds the queue while its checks run (or, when it cannot
-   merge, is told and passed over as before). A behind priority pull request is
-   not updated meanwhile: with two in flight, the one that merges second is
-   behind again and needs a second CI run.
+1. up to date with the base first, whatever their labels, and so is merge
+   state `UNKNOWN` (GitHub is still computing it, often a pull request the
+   queue just updated). Such a pull request is or may be in flight: it holds
+   the queue while its checks run (or, when it cannot merge, is told and passed
+   over as before), and `UNKNOWN` is listed again as without the key. A behind
+   priority pull request is not updated meanwhile: with two in flight, the one
+   that merges second is behind again and needs a second CI run.
 2. then the earliest label of the list that the pull request carries (a pull
    request with `speed` and `usage` counts as the earlier of the two); one with
    none of them comes after all that carry one;
@@ -1016,7 +1018,18 @@ stops one that is already updating or running its checks, and a plan in
   only when the key names one).
 - A label that does not exist in the repository is not an error: the queue
   reads no label list, so no pull request carries it and it never matches. A
-  typo is therefore silent; `gh label list` shows the names.
+  typo is therefore silent, and so is a label renamed or deleted later: its
+  pull requests quietly lose their priority. `gh label list` shows the names.
+- There is no ageing: a pull request without a label waits as long as some
+  labelled one that can move is behind on every run. What bounds that wait is
+  only how fast labelled pull requests arrive (a red, conflicting or stuck one
+  is passed over and blocks nothing), so keep the labels for the few that
+  should jump.
+- An up-to-date pull request that stays `BLOCKED` with every check green (for
+  example a ruleset that wants an approving review) holds the queue whatever
+  its age, where before it held only the younger ones. That is the in-flight
+  rule above, on purpose: the queue cannot tell such a wait from checks that
+  have not reported yet. Merge it, or turn its auto-merge off.
 
 ## Notify
 

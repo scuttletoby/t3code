@@ -2143,16 +2143,17 @@ class Queue:
             self.sleep(self.cfg.poll_seconds)
 
     def queue_order(self, p):
-        """The sweep's sort key: oldest first. With priority_labels (README.md, "Priority") an up-to-date PR comes
-        first whatever its labels (it is in flight: it holds the queue while its checks run, or is told and passed
-        over), then the PRs carrying an earlier one of the labels; ties stay oldest first."""
+        """The sweep's sort key: oldest first. With priority_labels (README.md, "Priority") a PR that may be in
+        flight comes first whatever its labels: up to date (it holds the queue while its checks run, or is told and
+        passed over) or UNKNOWN (GitHub is still computing it: listed again, as without the key, before a behind PR
+        moves). Then the PRs carrying an earlier one of the labels; ties stay oldest first."""
         created = p.get('createdAt') or ''
         wanted = self.cfg.priority_labels
         if not wanted:
             return (0, 0, created)
         names = {(x.get('name') or '').casefold() for x in (p.get('labels') or []) if isinstance(x, dict)}
         rank = next((i for i, w in enumerate(wanted) if w.casefold() in names), len(wanted))
-        return (0 if p.get('mergeStateStatus') in WAITS_FOR else 1, rank, created)
+        return (0 if p.get('mergeStateStatus') in WAITS_FOR + ('UNKNOWN',) else 1, rank, created)
 
     def sweep(self, dry, may_wait):
         """run()'s one look at the list; None: list again (an UNKNOWN merge state, only when may_wait)."""

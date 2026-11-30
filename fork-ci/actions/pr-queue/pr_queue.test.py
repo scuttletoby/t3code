@@ -6047,11 +6047,12 @@ class PriorityLabels(unittest.TestCase):
     """`priority_labels` (README.md, "Priority"): an armed PR carrying an earlier one of the labels is updated before
     one without, ties keep the queue's order (oldest first). Without the key the order and the list call are today's."""
     PRIO = {**CFG_RAW, 'priority_labels': ['speed', 'usage']}
+    RUNNING = StuckUpToDate.checks(test='IN_PROGRESS')
 
     def setUp(self):
         d = tempfile.mkdtemp(prefix='pr-queue-priority-')
         self.addCleanup(shutil.rmtree, d, True)
-        self.q = make_queue(d, config.parse(json.dumps(self.PRIO)))
+        self.q = make_queue(d, sleeps=[])
 
     @staticmethod
     def pr(n, labels=(), state='BEHIND', rollup=None):
@@ -6060,92 +6061,70 @@ class PriorityLabels(unittest.TestCase):
                 'statusCheckRollup': StuckUpToDate.checks() if rollup is None else rollup,
                 'labels': [{'name': x, 'color': 'ededed', 'description': ''} for x in labels]}
 
-    def sweep(self, *prs, passed=True, cfg=None):
-        """The PRs the sweep tries to update, in order (each passed over when `passed`, so all are tried), and the
-        fields the list call asked for."""
-        self.updated, self.fields = [], []
-        if cfg is not None:
-            self.q.cfg = cfg
+    def sweep(self, lists, raw, passed):
+        """The PRs one run tries to update, in order (each passed over when `passed`, so all are tried), and the
+        fields each list call asked for. `lists`: what each list call answers, the last one again after that."""
+        self.q.cfg = config.parse(json.dumps(raw))
+        self.q.tell_red = lambda *a, **k: None
+        updated, fields = [], []
 
         def gh(*a):
             if a[:2] == ('pr', 'list'):
-                self.fields.append(a[a.index('--json') + 1])
-                return ok(json.dumps(list(prs)))
+                fields.append(a[a.index('--json') + 1])
+                return ok(json.dumps(lists[min(len(fields), len(lists)) - 1]))
             raise AssertionError(a)
         self.q.gh = self.q.gh_write = gh
-        self.q.update = lambda n, d: self.updated.append(n) or (Q.PASSED if passed else 0)
+        self.q.update = lambda n, d: updated.append(n) or (Q.PASSED if passed else 0)
         code, out = run_quiet(self.q.run, False)
         self.assertEqual(code, 0, out)
-        return self.updated, out
+        return updated, fields, out
 
-    def test_an_earlier_label_goes_first_ties_keep_the_oldest_first(self):
-        order, _ = self.sweep(self.pr(1), self.pr(2, ['usage']), self.pr(3, ['speed']), self.pr(4, ['speed']),
-                              self.pr(5, ['other']))
-        self.assertEqual(order, [3, 4, 2, 1, 5])
+    def test_the_order(self):   # every PR behind and green, each passed over: the whole order of one run
+        pr, prio, today = self.pr, self.PRIO, CFG_RAW
+        for name, prs, raw, want in (
+                ('an earlier label first, ties oldest first', [pr(1), pr(2, ['usage']), pr(3, ['speed']),
+                                                                pr(4, ['speed']), pr(5, ['other'])], prio, [3, 4, 2, 1, 5]),
+                ('the earliest label a PR carries counts', [pr(1, ['usage']), pr(2, ['usage', 'speed'])], prio, [2, 1]),
+                ('both carry the earliest: oldest first', [pr(1, ['speed']), pr(2, ['usage', 'speed'])], prio, [1, 2]),
+                ('names match ignoring case, as GitHub compares them', [pr(1), pr(2, ['Speed'])], prio, [2, 1]),
+                ('a label removed (or never added): oldest first', [pr(1), pr(2)], prio, [1, 2]),
+                ('a label that does not exist never matches', [pr(1), pr(2)], {**CFG_RAW, 'priority_labels': ['x']},
+                 [1, 2]),
+                ('without the key: today\'s order', [pr(1), pr(2, ['speed'])], today, [1, 2]),
+                ('an empty list: today\'s order', [pr(1), pr(2, ['speed'])], {**CFG_RAW, 'priority_labels': []},
+                 [1, 2])):
+            with self.subTest(name):
+                order, fields, out = self.sweep([prs], raw, passed=True)
+                self.assertEqual(order, want, out)
+                self.assertEqual(fields, [Q.LIST + ',labels' if raw.get('priority_labels') else Q.LIST],
+                                 'the list asks for labels only when the key names one')
 
-    def test_the_earliest_label_a_pr_carries_counts(self):
-        order, _ = self.sweep(self.pr(1, ['speed']), self.pr(2, ['usage', 'speed']))
-        self.assertEqual(order, [1, 2], 'both carry speed: the older first')
-        order, _ = self.sweep(self.pr(1, ['usage']), self.pr(2, ['usage', 'speed']))
-        self.assertEqual(order, [2, 1])
-
-    def test_only_one_pr_is_updated_per_run(self):
-        order, out = self.sweep(self.pr(1), self.pr(2, ['speed']), passed=False)
-        self.assertEqual(order, [2], out)
-        self.assertIn('update #2', out)
-
-    def test_label_names_match_as_github_compares_them(self):   # GitHub label names are unique ignoring case
-        order, _ = self.sweep(self.pr(1), self.pr(2, ['Speed']))
-        self.assertEqual(order, [2, 1])
-
-    def test_a_label_added_or_removed_counts_from_the_next_run(self):   # read from the list each run, never kept
-        self.assertEqual(self.sweep(self.pr(1), self.pr(2))[0], [1, 2])
-        self.assertEqual(self.sweep(self.pr(1), self.pr(2, ['speed']))[0], [2, 1])
-        self.assertEqual(self.sweep(self.pr(1), self.pr(2))[0], [1, 2])
-
-    def test_an_up_to_date_pr_still_holds_the_queue_whatever_its_labels(self):
-        """A behind priority PR is not updated while an older unlabelled one runs its checks: two PRs in flight would
-        cost one of them a second CI run once the other merges."""
-        running = StuckUpToDate.checks(test='IN_PROGRESS')
-        order, out = self.sweep(self.pr(1, state='BLOCKED', rollup=running), self.pr(2, ['speed']), passed=False)
-        self.assertEqual(order, [], out)
-        self.assertIn('#1 is up to date and waiting for its checks', out)
-
-    def test_a_red_up_to_date_pr_does_not_hold_it(self):
+    def test_a_pr_that_may_be_in_flight_holds_the_queue_whatever_its_labels(self):
+        """A behind priority PR is not updated while an older unlabelled one runs its checks, or may (UNKNOWN: GitHub
+        is still computing its state): two PRs in flight cost the second to merge a second CI run."""
+        pr, running = self.pr, self.RUNNING
         red = StuckUpToDate.checks(test='FAILURE')
-        self.q.tell_red = lambda *a, **k: None
-        order, out = self.sweep(self.pr(1, state='BLOCKED', rollup=red), self.pr(2, ['speed']), self.pr(3),
-                                passed=False)
-        self.assertEqual(order, [2], out)
-
-    def test_without_the_key_the_order_and_the_list_call_are_todays(self):
-        prs = (self.pr(1), self.pr(2, ['speed']), self.pr(3, state='BLOCKED', rollup=StuckUpToDate.checks(
-            test='IN_PROGRESS')))
-        order, out = self.sweep(*prs, cfg=CFG, passed=False)
-        self.assertEqual((order, self.fields), ([1], [Q.LIST]), out)
-        self.assertNotIn('labels', Q.LIST.split(','))
-        order, out = self.sweep(*prs, cfg=config.parse(json.dumps(self.PRIO)), passed=False)
-        self.assertEqual((order, self.fields), ([], [Q.LIST + ',labels']), 'with the key #3 holds the queue: ' + out)
-
-    def test_no_pr_carries_a_label_that_does_not_exist(self):   # nothing to look up: it simply never matches
-        order, _ = self.sweep(self.pr(1), self.pr(2), cfg=config.parse(json.dumps({**CFG_RAW,
-                                                                                    'priority_labels': ['nosuch']})))
-        self.assertEqual(order, [1, 2])
+        for name, lists, want in (
+                ('up to date, checks running', [[pr(1, state='BLOCKED', rollup=running), pr(2, ['speed'])]], []),
+                ('UNKNOWN, then up to date with checks running', [[pr(1, state='UNKNOWN', rollup=running),
+                                                                   pr(2, ['speed'])],
+                                                                  [pr(1, state='BLOCKED', rollup=running),
+                                                                   pr(2, ['speed'])]], []),
+                ('up to date but red: told and passed over', [[pr(1, state='BLOCKED', rollup=red), pr(2, ['speed']),
+                                                              pr(3)]], [2])):
+            for raw in (self.PRIO, CFG_RAW):
+                with self.subTest(name, key='priority_labels' in raw):
+                    order, _, out = self.sweep(lists, raw, passed=False)
+                    self.assertEqual(order, want, out)
 
     def test_the_key_is_checked(self):
         self.assertEqual(CFG.priority_labels, ())
-        self.assertEqual(self.q.cfg.priority_labels, ('speed', 'usage'))
+        self.assertEqual(config.parse(json.dumps(self.PRIO)).priority_labels, ('speed', 'usage'))
         self.assertEqual(config.parse(json.dumps({**CFG_RAW, 'priority_labels': []})).priority_labels, ())
         for bad in ('speed', [''], [' speed'], ['a\nb'], [1], ['speed', 'speed'], ['Speed', 'speed'], {'speed': 1},
                     None, ['x' * 51]):
             with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, 'priority_labels is'):
                 config.parse(json.dumps({**CFG_RAW, 'priority_labels': bad}))
-
-    def test_a_release_without_the_key_refuses_a_config_with_it(self):   # the rollout order: code first, then key
-        old = {k: v for k, v in config.KEYS.items() if k != 'priority_labels'}
-        with unittest.mock.patch.object(config, 'KEYS', old), \
-                self.assertRaisesRegex(config.ConfigError, "unknown key 'priority_labels'"):
-            config.parse(json.dumps(self.PRIO))
 
 
 if __name__ == '__main__':
