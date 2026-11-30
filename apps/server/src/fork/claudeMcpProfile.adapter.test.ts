@@ -31,6 +31,7 @@ import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import { type LineageThread, makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
+import { registerCleanPauseCheck } from "./cleanPauseGate.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 
 const MODEL = {
@@ -315,70 +316,144 @@ describe("ClaudeAdapterV2 MCP profile", () => {
       assert.lengthOf(opened, 1);
       assert.notProperty(opened[0], "strictMcpConfig");
       assert.notProperty(opened[0], "managedSettings");
-      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__github__x"), []);
+      // The clean pause's hook answers too: it lets the call run.
+      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__github__x"), [{}]);
     }),
   );
 
-  it.effect("every query carries the model policy's check of Claude's Agent tool once (#128)", () =>
-    Effect.gen(function* () {
-      const modelPolicy = {
-        mode: "enforce",
-        allow: [{ driver: "claudeAgent", model: "claude-opus-5-5", efforts: ["high"] }],
-      } as never;
-      const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
-      // With no profile, and with a profile that adds its own PreToolUse hooks.
-      for (const settings of [
-        { modelPolicy },
-        { modelPolicy, mcpProfile: "t3-only" },
-        { modelPolicy, mcpProfile: "bare", mcpProfiles: { bare } },
-      ] as ReadonlyArray<McpSettings>) {
-        // Runs again: a second turn on the same thread.
-        const { opened, refusal } = yield* runTurns(
-          settings,
-          settings.mcpProfile === "t3-only" ? [] : "unexpected",
-          [settings],
-        );
-        assert.isUndefined(refusal);
-        assert.isAtLeast(opened.length, 1);
-        const reasons = (answers: ReadonlyArray<unknown>) =>
-          answers.map(
-            (answer) =>
-              (answer as { hookSpecificOutput?: { permissionDecisionReason?: string } })
-                .hookSpecificOutput?.permissionDecisionReason,
-          );
-        for (const options of opened) {
-          // Once per query, first, refusing when it cannot answer: never stacked.
-          const policyHooks = (options.hooks?.PreToolUse ?? []).filter(
-            (matcher) => matcher.matcher === "^(Agent|Task|Skill)$",
-          );
-          assert.lengthOf(policyHooks, 1, JSON.stringify(settings));
-          assert.strictEqual(options.hooks?.PreToolUse?.[0], policyHooks[0]);
-          assert.strictEqual(policyHooks[0]?.onFailure, "block");
-          const refused = yield* preToolUse(options, "Agent", undefined, {
-            model: "sonnet",
-            effort: "high",
-          });
-          assert.lengthOf(
-            reasons(refused).filter((text) =>
-              text?.startsWith(
-                "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
-              ),
-            ),
-            1,
-            JSON.stringify(settings),
-          );
-          // Inside the rows: the policy's hook lets it run (builtinTools "none" refuses Agent anyway).
-          const inside = yield* preToolUse(options, "Agent", undefined, {
-            model: "opus",
-            effort: "high",
-          });
-          assert.isFalse(
-            reasons(inside).some((text) => text?.startsWith("Model policy")),
-            JSON.stringify(settings),
-          );
+  it.effect("every query's calls ask the clean pause for the thread, last, any tool (#881)", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const asks: Array<{ readonly threadId: string; readonly tool: string }> = [];
+        yield* registerCleanPauseCheck(async (ask) => {
+          asks.push({ threadId: ask.threadId, tool: ask.tool.name });
+          return ask.tool.name === "Bash"
+            ? { kind: "hold", refusal: "held by the clean pause" }
+            : { kind: "run" };
+        });
+        const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
+        for (const settings of [
+          {},
+          { mcpProfile: "bare", mcpProfiles: { bare } },
+        ] as ReadonlyArray<McpSettings>) {
+          asks.length = 0;
+          const { opened, refusal } = yield* runTurns(settings, "unexpected");
+          assert.isUndefined(refusal);
+          assert.isAtLeast(opened.length, 1);
+          for (const options of opened) {
+            const last = options.hooks?.PreToolUse?.at(-1);
+            assert.isUndefined(last?.matcher);
+            const held = yield* preToolUse(options, "Bash");
+            assert.deepInclude(held, {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason: "held by the clean pause",
+              },
+            });
+            const runs = yield* preToolUse(options, "mcp__t3__t3_thread_read");
+            assert.notDeepInclude(runs, {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason: "held by the clean pause",
+              },
+            });
+          }
+          assert.deepInclude(asks, { threadId: "thread-mcp-profile", tool: "Bash" });
+          assert.isTrue(asks.every((ask) => ask.threadId === "thread-mcp-profile"));
         }
-      }
-    }),
+      }),
+    ),
+  );
+
+  it.effect(
+    "every query carries the model policy's check of Claude's Agent tool and slash commands once (#128, #987)",
+    () =>
+      Effect.gen(function* () {
+        const modelPolicy = {
+          mode: "enforce",
+          allow: [{ driver: "claudeAgent", model: "claude-opus-5-5", efforts: ["high"] }],
+        } as never;
+        const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
+        // With no profile, and with a profile that adds its own PreToolUse hooks.
+        for (const settings of [
+          { modelPolicy },
+          { modelPolicy, mcpProfile: "t3-only" },
+          { modelPolicy, mcpProfile: "bare", mcpProfiles: { bare } },
+        ] as ReadonlyArray<McpSettings>) {
+          // Runs again: a second turn on the same thread.
+          const { opened, refusal } = yield* runTurns(
+            settings,
+            settings.mcpProfile === "t3-only" ? [] : "unexpected",
+            [settings],
+          );
+          assert.isUndefined(refusal);
+          assert.isAtLeast(opened.length, 1);
+          const reasons = (answers: ReadonlyArray<unknown>) =>
+            answers.map(
+              (answer) =>
+                (answer as { hookSpecificOutput?: { permissionDecisionReason?: string } })
+                  .hookSpecificOutput?.permissionDecisionReason,
+            );
+          for (const options of opened) {
+            // Once per query, first, refusing when it cannot answer: never stacked.
+            const policyHooks = (options.hooks?.PreToolUse ?? []).filter(
+              (matcher) => matcher.matcher === "^(Agent|Task|Skill)$",
+            );
+            assert.lengthOf(policyHooks, 1, JSON.stringify(settings));
+            assert.strictEqual(options.hooks?.PreToolUse?.[0], policyHooks[0]);
+            assert.strictEqual(policyHooks[0]?.onFailure, "block");
+            const refused = yield* preToolUse(options, "Agent", undefined, {
+              model: "sonnet",
+              effort: "high",
+            });
+            assert.lengthOf(
+              reasons(refused).filter((text) =>
+                text?.startsWith(
+                  "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+                ),
+              ),
+              1,
+              JSON.stringify(settings),
+            );
+            // Inside the rows: the policy's hook lets it run (builtinTools "none" refuses Agent anyway).
+            const inside = yield* preToolUse(options, "Agent", undefined, {
+              model: "opus",
+              effort: "high",
+            });
+            assert.isFalse(
+              reasons(inside).some((text) => text?.startsWith("Model policy")),
+              JSON.stringify(settings),
+            );
+            // A slash command that expands a skill is checked too, once, first.
+            const expansions = options.hooks?.UserPromptExpansion ?? [];
+            assert.lengthOf(expansions, 1, JSON.stringify(settings));
+            assert.strictEqual(expansions[0]?.onFailure, "block");
+            const expanded = yield* Effect.promise(() =>
+              expansions[0]!.hooks[0]!(
+                {
+                  hook_event_name: "UserPromptExpansion",
+                  expansion_type: "slash_command",
+                  command_name: "simplify",
+                  command_args: "",
+                  prompt: "/simplify",
+                  session_id: NATIVE_THREAD,
+                  transcript_path: "/tmp/transcript.jsonl",
+                  cwd: "/workspace",
+                } as unknown as HookInput,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            );
+            assert.strictEqual((expanded as { decision?: string }).decision, "block");
+            assert.include(
+              (expanded as { reason?: string }).reason ?? "",
+              "Model policy refused this call (fail closed)",
+            );
+          }
+        }
+      }),
   );
 
   it.effect("t3-only opens Claude in strict MCP mode", () =>
@@ -416,7 +491,7 @@ describe("ClaudeAdapterV2 MCP profile", () => {
           permissionDecisionReason: `MCP profile "docs" leaves out the MCP server "github", so T3 refused this call. Claude loaded it anyway: a managed Claude policy on this machine, --mcp-config in the Claude launch arguments, or an agent file's servers can add one. To use it, pick "all" for this thread, or fix the profile in Settings so the profile names it.`,
         },
       });
-      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__docs__search"), [{}]);
+      assert.deepStrictEqual(yield* preToolUse(opened[0], "mcp__docs__search"), [{}, {}]);
     }),
   );
 
@@ -487,7 +562,10 @@ describe("ClaudeAdapterV2 MCP profile", () => {
             .hookSpecificOutput.permissionDecisionReason,
           'MCP profile "bare" has builtinTools "none", so T3 refused the built-in tool "Bash"',
         );
-        assert.deepStrictEqual(yield* preToolUse(opened[1], "mcp__t3-code__t3_thread_list"), [{}]);
+        assert.deepStrictEqual(yield* preToolUse(opened[1], "mcp__t3-code__t3_thread_list"), [
+          {},
+          {},
+        ]);
       }),
   );
 

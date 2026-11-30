@@ -1,6 +1,7 @@
 /**
  * Fork (calm sidebar): the phone home list's calm view (rules: calmHome.logic.ts), one hook call
- * and one props spread in HomeScreen. `listProps` is `{}` while the calm view is off.
+ * and one props spread in HomeScreen. `listProps` is `{}` while the calm view is off. While this
+ * device's assistant chat view switch is on, the assistant's role row is drawn as a card.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
@@ -14,9 +15,14 @@ import {
   SwipeRowActivationContext,
 } from "../../features/home/swipe-row-activation";
 import type { ThreadListV2ListItem } from "../../features/threads/threadListV2";
+import { useAssistantChatView } from "../assistantLook/assistantLookDeviceStore";
+import { AssistantCard } from "./AssistantCard";
 import {
+  calmGroupWakeKeys,
   calmHomeLayout,
   calmHomeListProps,
+  calmRolesAtom,
+  calmRowIsActive,
   type CalmHomeGroup,
   type CalmHomeListProps,
 } from "./calmHome.logic";
@@ -41,32 +47,49 @@ export function useForkCalmHome(
 ): ForkCalmHome {
   const [enabled] = useCalmHomeSwitch(CALM_HOME_ENABLED_KEY);
   const [expanded, setExpanded] = useCalmHomeSwitch(CALM_HOME_OTHER_EXPANDED_KEY);
-  const roles = useAtomValue(forkThreadRolesAtom);
+  const [assistantCard] = useAssistantChatView();
+  const roles = useAtomValue(calmRolesAtom(enabled, forkThreadRolesAtom));
   const searching = props.searchQuery.trim().length > 0;
   return {
     listProps: <Info extends RowInfo>(
       items: ReadonlyArray<ThreadListV2ListItem>,
       renderRow: (info: Info) => ReactNode,
     ) => {
-      const layout = calmHomeLayout({
-        items,
-        roles,
-        enabled,
-        searching,
-        expanded,
-        openThreadKey,
-        now,
-        scopeTitle: scope?.title ?? null,
-      });
+      const layoutFor = (open: boolean) =>
+        calmHomeLayout({
+          items,
+          roles,
+          enabled,
+          searching,
+          expanded: open,
+          openThreadKey,
+          now,
+          scopeTitle: scope?.title ?? null,
+          assistantCard,
+        });
+      const layout = layoutFor(expanded);
       if (layout.kind === "off") return {};
-      return calmHomeListProps<Info>(layout, (info, group) => (
+      const toggle = (activation: SwipeRowActivation | null) => {
+        const next = !expanded;
+        const wake =
+          activation === null
+            ? null
+            : calmGroupWakeKeys(layout, layoutFor(next), activation.isActive);
+        if (activation !== null && wake !== null) activation.activate(wake);
+        setExpanded(next);
+      };
+      return calmHomeListProps<Info>(layout, (info, group, card) => (
         <CalmRowActivation aliases={layout.aliases}>
-          {group === null ? (
+          {group === null && card === null ? (
             renderRow(info)
           ) : (
             <View>
-              {renderRow(info)}
-              <CalmGroupRow group={group} onToggle={() => setExpanded(!group.expanded)} />
+              {card === null ? (
+                renderRow(info)
+              ) : (
+                <AssistantCard card={card}>{renderRow(info)}</AssistantCard>
+              )}
+              {group === null ? null : <CalmGroupRow group={group} onToggle={toggle} />}
             </View>
           )}
         </CalmRowActivation>
@@ -87,17 +110,21 @@ function CalmRowActivation(props: {
   if (inner === null || props.aliases.size === 0) return props.children;
   const activation: SwipeRowActivation = {
     ...inner,
-    isActive: (key) => {
-      if (inner.isActive(key)) return true;
-      const alias = props.aliases.get(key);
-      return alias !== undefined && inner.isActive(alias);
-    },
+    isActive: (key) => calmRowIsActive(props.aliases, inner.isActive, key),
   };
   return <SwipeRowActivationContext value={activation}>{props.children}</SwipeRowActivationContext>;
 }
 
-function CalmGroupRow(props: { readonly group: CalmHomeGroup; readonly onToggle: () => void }) {
+/**
+ * Upstream's list wakes nothing when only the calm rows change, so the toggle wakes them. The
+ * activation here is CalmRowActivation's: its isActive already applies the aliases.
+ */
+function CalmGroupRow(props: {
+  readonly group: CalmHomeGroup;
+  readonly onToggle: (activation: SwipeRowActivation | null) => void;
+}) {
   const { group } = props;
+  const activation = use(SwipeRowActivationContext);
   return (
     <Pressable
       accessibilityRole="button"
@@ -105,7 +132,7 @@ function CalmGroupRow(props: { readonly group: CalmHomeGroup; readonly onToggle:
       accessibilityHint={group.expanded ? "Folds the other threads." : "Shows the other threads."}
       accessibilityState={{ expanded: group.expanded }}
       className="mb-1.5 mt-4 flex-row items-center gap-2.5 px-5"
-      onPress={props.onToggle}
+      onPress={() => props.onToggle(activation)}
       style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
     >
       <Text className="text-xs font-t3-medium text-foreground-tertiary">{group.label}</Text>
