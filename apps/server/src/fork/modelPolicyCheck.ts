@@ -10,6 +10,7 @@ import {
   modelPolicyAliasTargets,
   type ModelPolicyFix,
   modelPolicyCatalogEffortIds,
+  modelPolicyListedEfforts,
   type ModelPolicyPick,
   modelPolicyPickEfforts,
   type ModelPolicyRow,
@@ -299,6 +300,29 @@ const withUltracodeDefault = (
   ultracodeByDefault(lists, model, options)
     ? [...(options ?? []), { id: "ultracode", value: true }]
     : options;
+
+/**
+ * Whether this instance lists the model with an effort to pick: a choice that sends one in the
+ * select its driver reads (OpenCode's `variant`, Pi's `thinking`, which no catalog marks as a
+ * reasoning control), else in the control the catalog marks, as Settings reads a new row
+ * (`modelPolicyListedEfforts`). An alias reads its model's. An instance not listed here has none.
+ */
+export function selectionHasEffortControl(
+  providers: ReadonlyArray<ServerProvider>,
+  selection: Pick<ModelSelection, "instanceId" | "model">,
+): boolean {
+  const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
+  if (provider === undefined) return false;
+  const lists = modelLists(provider);
+  const model = aliasTarget(lists, selection.model) ?? selection.model;
+  return lists.some((list) =>
+    list.some(
+      (candidate) =>
+        candidate.slug === model &&
+        modelPolicyListedEfforts(provider.driver, candidate).efforts.length > 0,
+    ),
+  );
+}
 
 /**
  * A resolved selection as the policy reads it: its driver from the instance, the model as named
