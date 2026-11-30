@@ -2488,7 +2488,7 @@ def fed_file_text(path):
         return text, None
     if text is None:
         why = unread(path)
-        if why or not os.path.exists(path) or os.path.realpath(path) == os.devnull:
+        if why or not os.path.exists(path) or null_file(path):
             return None, why
     name = redact(os.path.basename(path))
     if not os.path.isfile(path):
@@ -2540,6 +2540,22 @@ def resolve_path(tok, cwd):
     return os.path.normpath(tok if os.path.isabs(tok) else os.path.join(cwd, tok))
 
 
+def null_file(path):
+    """Whether path is /dev/null, or a symlink to it by name. Not through /dev/stdin, /dev/fd/N or /proc: where
+    those lead is decided by the reading process (the guard's own stdin may be /dev/null, the command's is not)."""
+    for _ in range(40):
+        path = os.path.normpath(path)
+        if path == os.devnull:
+            return True
+        if STREAM_RE.match(path) or not os.path.islink(path):
+            return False
+        try:
+            path = os.path.join(os.path.dirname(path), os.readlink(path))
+        except OSError:
+            return False
+    return False
+
+
 def real_path(tok, cwd):
     """resolve_path() with every symlink on the way followed (a link not there yet: the name itself)."""
     return os.path.realpath(resolve_path(tok, cwd))
@@ -2552,8 +2568,7 @@ def stream_script_reason(tok, ctx):
         return None
     for d in folders(ctx):
         p = resolve_path(tok, d)
-        if os.path.exists(p) and not os.path.isfile(p) and not os.path.isdir(p) \
-                and os.path.realpath(p) != os.devnull:
+        if os.path.exists(p) and not os.path.isfile(p) and not os.path.isdir(p) and not null_file(p):
             return reason(f'the file {redact(os.path.basename(p))} goes to a shell as its script, and it is no '
                           'regular file (a named pipe, socket or device, or a link to one such as /dev/stdin): its '
                           'text comes only while the command runs',
@@ -6086,12 +6101,12 @@ class Fed:
         copier's source that is there and is no regular file or folder (a named pipe: its text comes at run time)."""
         if hidden(name):
             return
-        if std_stream(name) and word == 'ln' and os.path.realpath(name) != os.devnull:
+        if std_stream(name) and word == 'ln' and not null_file(name):
             raise NotRead('a link to a stream (ln -s /dev/stdin q)')
         for d in folders(self.ctx):
             p = resolve_path(name, d)
             if not std_stream(name) and os.path.exists(p) and not os.path.isfile(p) and not os.path.isdir(p) \
-                    and os.path.realpath(p) != os.devnull:
+                    and not null_file(p):
                 raise NotRead(f'a copy or link of {redact(os.path.basename(p))}, which is no regular file (a named '
                               'pipe, socket or device)')
 
