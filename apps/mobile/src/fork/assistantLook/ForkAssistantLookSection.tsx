@@ -24,7 +24,9 @@ export function ForkAssistantLookSection() {
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">
         Show the assistant's thread as a text chat: its replies in bubbles on the left with a small
-        face. Other threads are unchanged. This switch is for this device only.
+        face. In the calm view, the assistant's row on the home list becomes a card that says when
+        it has a new reply or waits on you. Other threads are unchanged. This switch is for this
+        device only.
       </Text>
     </View>
   );
