@@ -989,6 +989,17 @@
         "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
       ]
     },
+    "apps/mobile/src/App.tsx": {
+      "why": "The assistant's app-icon badge on the phone (#879 item 15 part 2; fork/assistantIconBadge): one import and one entry in the app's service list, beside upstream's own install calls, so it runs once for the app's life and is disposed with the others on a reload. The install reads the badge rule of the assistant card (calmHome.logic.ts) for the thread that holds the assistant role now, and sets the icon count to 1 while that thread has a new reply or waits on you, else 0. It changes the icon only when this device's Assistant chat view switch is on, the server's assistant role points at a thread and notifications may show a badge; otherwise it leaves the icon as upstream sets it, except that it clears a count it set itself.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { installForkAssistantIconBadge } from \"./fork/assistantIconBadge/installForkAssistantIconBadge\"; // Fork (assistant icon badge)",
+          "installForkAssistantIconBadge(appAtomRegistry), // Fork (assistant icon badge): fork/assistantIconBadge"
+        ]
+      }
+    },
     "apps/mobile/src/features/home/HomeScreen.tsx": {
       "why": "The calm view on the phone (#878 CAL5; fork/calmSidebar): one hook call, read after the list's clock, and its list props spread after upstream's own on the home list. While the calm view is off the spread is empty and the list is upstream's. While it is on, the rows are the role rows on top (drawn with the list's own row), the Other threads group, then upstream's rows without the role rows and, while the group is closed, without the folded ones; search turns it off.",
       "added": [
