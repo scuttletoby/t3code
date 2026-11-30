@@ -1,10 +1,7 @@
 /**
- * Fork (model policy, issue 876): an orchestrator's turn that starts with no effort named shows
- * one notice in its thread (upstream's `system_notice` turn item), once until a turn names one
- * (a turn on a model with no effort to pick, or on an instance this machine does not list, does
- * not end the streak).
- * Read from upstream's domain events; it refuses and changes nothing. The notice is read back from
- * the thread, so a restart does not repeat it. Docs: docs/fork/model-policy.md.
+ * Fork (issue 876): an orchestrator turn with no effort named shows one `system_notice`, once until a
+ * turn names one (no-effort models and unlisted instances do not end the streak). Read-only; read back
+ * from the thread, so a restart does not repeat it. Docs: docs/fork/model-policy.md.
  */
 import {
   type OrchestrationV2DomainEvent,
