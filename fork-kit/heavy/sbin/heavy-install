@@ -24,7 +24,7 @@ turn it off again. With --sweep-timer it also writes the user units heavy-sweep.
 /etc/systemd/user/ (each user enables the timer); --no-sweep-timer removes them. Safe to run again, and to stop at any
 step.
 """
-import argparse, contextlib, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, stat, subprocess, sys
+import argparse, contextlib, hashlib, json, os, re, shutil, stat, subprocess, sys
 import tempfile
 
 PREFIX = ''          # tests only: every fixed path below is read under this folder
@@ -53,7 +53,7 @@ LINKS = {WRAPPER: CURRENT + '/bin/heavy', INSTALLER: CURRENT + '/sbin/heavy-inst
 KEPT = {WRAPPER: (REPLACED, 'heavy'), CAPACITY: (KEPT_CAPACITY, 't3-capacity')}   # where a plain old file goes
 
 SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'README.md', 'lib/heavy_sweep.py', 'lib/heavy_queue.py',
-                'lib/heavy_measure.py', 'common/machine_file.py', 'systemd/heavy-sweep.service',
+                'lib/heavy_measure.py', 'lib/kit_load.py', 'common/machine_file.py', 'systemd/heavy-sweep.service',
                 'systemd/heavy-sweep.timer', 'lib/heavy_facts.py', 'lib/capacity_rule.py', 'lib/capacity_readings.py',
                 'bin/t3-capacity', 'bin/agent-slots', 'common/free_contract.py', 'capacity/capacity-rule.json',
                 'capacity/capacity-format.json', 'capacity/capacity-vectors.json')
@@ -319,13 +319,21 @@ def meminfo():
     return total, None if swap_total == 0 else {'totalMb': swap_total, 'freeMb': swap_free}
 
 
+def kit_load():
+    """The kit's one loader (lib/kit_load.py, #800 item 5) of the kit that holds this installer."""
+    lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib')
+    sys.path[:] = [lib] + [p for p in sys.path if p != lib]
+    if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != lib:
+        sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+    import kit_load
+    return kit_load
+
+
 def capacity_rule_lib(source):
-    """The release's own lib/capacity_rule.py (the kit's evaluator of the capacity rule), loaded from SOURCE."""
-    path = source_file(source, 'lib/capacity_rule.py')
-    loader = importlib.machinery.SourceFileLoader('heavy_install_capacity_rule', path)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(mod)
-    return mod
+    """The release's own lib/capacity_rule.py (the kit's evaluator of the capacity rule), loaded from SOURCE (the
+    loader looks it up in the kit that holds the file it is given, so the file itself names SOURCE)."""
+    return kit_load().load('heavy_install_capacity_rule', 'lib/capacity_rule.py',
+                           source_file(source, 'lib/capacity_rule.py'))
 
 
 def auto_caps(source):
