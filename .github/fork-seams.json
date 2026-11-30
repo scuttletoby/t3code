@@ -606,7 +606,16 @@
         "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
         "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
         "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkAccountRuleMenu from \"./fork/accountRule/threadAccountRuleMenu.logic\"; // Fork (account order)",
+          "| ForkAccountRuleMenu.AccountRuleMenuId // Fork (account order)",
+          "readonly forkAccountRule?: ForkAccountRuleMenu.AccountRuleMenuState | undefined; // Fork (account order)",
+          "...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)"
+        ]
+      }
     },
     "apps/web/src/hooks/useThreadActionMenu.ts": {
       "why": "The thread menu's hook reads the handoff state for \"Hand off now\" when the menu opens (openMenu, before it builds the menu, and only for a thread on the app's own server, so a menu for any other thread still opens at once; the command palette's synchronous readMenu has no handoff entry) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The thread menu's hook fills the Role entry's state (read synchronously) and hands its picks to the fork, which saves one threadRoles pointer (calm sidebar, #878 CAL4; fork/calmSidebar/threadRoleMenu.ts).",
@@ -622,7 +631,15 @@
         "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
         "if (threadRef.environmentId === primaryEnvironmentId)",
         "// Fork (HO5): only the app's own server hands off"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkAccountRule from \"../components/fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
+          "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, action)) return; // Fork (account order)"
+        ]
+      }
     },
     "apps/web/src/components/Sidebar.tsx": {
       "why": "The sidebar builds its own thread menu: it reads the handoff state for \"Hand off now\" before the menu opens (the menu is built in a callback that does not await) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The sidebar builds its own thread menu: it reads the MCP profile entry's state before the menu opens (the profile the server applies needs the server's fork.mcpProfileFacts, so the read waits for them, at most 300 ms, then shows the profile as unknown) and hands the entry's clicks to the fork, which saves that one thread's pick (MCP profile design PR 3, fork issue 875; fork/mcpProfile/threadMcpProfileMenu.ts). The calm sidebar (#878 CAL3, CAL4, CAL7; fork/calmSidebar): one hook call; its list input spread after upstream's `threads:` (empty while calm is off); its top rows (role rows drawn with the list's own row, the Other threads group) spread into the rows after the draft rows, the order the jump keys count in; the role rows passed into the list's own data (the `forkTop` input: leading the ordered rows, their sections, their settled and snoozed keys; fork/calmSidebar/calmSidebarList.ts), so jump keys, shift-click ranges, the bulk-selection menu, swipes, the menu's Un-settle and Wake and the next thread after a settle all hold them; and the menu's Role entry, filled and run like the MCP profile entry's.",
@@ -651,10 +668,13 @@
         "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
       ],
       "announced": {
-        "since": "2026-11-29",
+        "since": "2026-11-30",
         "added": [
           "...ForkCalmList.dragKeys(partition, input), // Fork (calm sidebar): role rows drag out",
-          "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out"
+          "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out",
+          "import * as ForkAccountRule from \"./fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
+          "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)"
         ]
       }
     },
