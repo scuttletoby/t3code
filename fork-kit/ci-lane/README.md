@@ -29,8 +29,8 @@ anything else that could change the call: step keys other than `name`, `env` and
 `ci-lane tick`, one at a time (a lock in the state folder):
 
 1. **Collect.** For each running job, the launcher's `lane-result`: `done` is judged (below); `gone` (the machine
-   died, the unit was removed, or it was stopped) is **lost**; still running past its lease (`leaseMinutes`, 40 by default) is stopped
-   and lost. A launcher that cannot answer leaves the job to its lease.
+   died, the unit was removed, or it was stopped) is **lost**; still running past its lease (`leaseMinutes`, 40 by
+   default) is stopped and lost. A launcher that cannot answer leaves the job to its lease.
 2. **Heads.** One GraphQL call: the default branch's tip and the 100 open pull requests updated last, with each
    pull request's author. Only trusted heads count (see "Who may run code here" below).
 3. **Superseded.** A head that is no longer a head (a new push to its branch, a closed PR, a new tip) has its running
@@ -100,7 +100,8 @@ the upstream sync tag prefix):
     stays a failure). Neither (`gone`: never started, removed, or stopped by the lane): the one retry. A unit the
     lane stopped (its lease out, its head superseded) is `gone`, never `done` (see the launcher's side), so a rebuild
     never judges a stopped unit as a failure, or as a pass. A retry whose own unit was started and stopped is
-    refused by name three times and falls back to Actions (`neutral`), as with the journal. A posted early failure is a completed check: kept, nothing runs again.
+    refused by name three times and falls back to Actions (`neutral`), as with the journal. A posted early failure
+    is a completed check: kept, nothing runs again.
   - A verdict that GitHub refused is posted again next tick. A cancel GitHub refused stays `cancelling` and is tried
     again each tick; if the head is a head again it is cancelled, then planned again as a new generation; after 5
     refusals it is an `ALERT` and let go.
