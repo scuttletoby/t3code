@@ -4,14 +4,19 @@
  * never stored. A pointer to a missing, deleted, archived or child thread, or to another project's
  * thread for an orchestrator, counts as no role; the pointer itself is left alone.
  */
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
   type EnvironmentId,
   isListedThreadLineage,
   type OrchestrationV2ThreadShell,
   type ProjectId,
+  type ServerSettingsPatch,
   type ThreadId,
+  type ThreadRoleProblem,
   type ThreadRoles,
+  type ThreadRoleSubject,
   threadRoleProblem,
+  threadRoleTitle,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
@@ -240,4 +245,183 @@ export function createThreadRolesAtom(input: {
     previous = next.size === 0 ? NO_ROLES_BY_ENVIRONMENT : next;
     return previous;
   }).pipe(Atom.withLabel("fork-thread-roles"));
+}
+
+// The Settings list of `threadRoles` (web Settings and the phone's Calm view section): one line per
+// pointer, each marked when its thread cannot hold the role now (contracts threadRoles.ts, the rule
+// the calm view and `t3_thread_roles` read too). A marked pointer still counts as no role.
+
+/** What the list reads of a thread (a client thread shell fits). */
+export interface RoleListThread extends ThreadRoleSubject {
+  readonly id: string;
+  readonly title: string;
+  /** Orders the threads offered for a role, newest first. */
+  readonly updatedAt?: string;
+}
+
+/** Why a pointer gives no role now; `null`: it does. */
+export type RoleProblem = ThreadRoleProblem | null;
+
+export interface RoleListEntry {
+  readonly key: string;
+  readonly role: "assistant" | "orchestrator";
+  /** The project an orchestrator pointer is for. */
+  readonly projectId: string | null;
+  readonly threadId: string;
+  /** The thread's title; `null` while this client does not have the thread, or it was deleted. */
+  readonly title: string | null;
+  readonly problem: RoleProblem;
+}
+
+const roleKey = (role: RoleListEntry["role"], projectId: string | null) =>
+  role === "assistant" ? "assistant" : `orchestrator:${projectId}`;
+
+/** The pointers of one server's roles, the assistant first, orchestrators in the file's order. */
+export function roleListEntries(
+  roles: ThreadRoles | null | undefined,
+  threads: ReadonlyArray<RoleListThread>,
+): ReadonlyArray<RoleListEntry> {
+  if (roles == null) return [];
+  const byId = new Map(threads.map((thread) => [thread.id, thread] as const));
+  const entry = (
+    role: RoleListEntry["role"],
+    projectId: string | null,
+    threadId: string,
+  ): RoleListEntry => {
+    const thread = byId.get(threadId);
+    return {
+      key: roleKey(role, projectId),
+      role,
+      projectId,
+      threadId,
+      title: threadRoleTitle(thread),
+      problem: threadRoleProblem(thread, projectId),
+    };
+  };
+  return [
+    ...(roles.assistant == null ? [] : [entry("assistant", null, roles.assistant)]),
+    ...Object.entries(roles.orchestrators ?? {}).map(([projectId, threadId]) =>
+      entry("orchestrator", projectId, threadId),
+    ),
+  ];
+}
+
+const PROBLEM_TEXT: Record<Exclude<RoleProblem, null>, string> = {
+  missing: "missing: no such thread here",
+  deleted: "missing: the thread was deleted",
+  archived: "paused: the thread is archived (unarchive it to bring the role back)",
+  child: "not used: a sub-agent, side chat or delegated task cannot hold a role",
+  moved: "not used: the thread is in another project now",
+};
+
+/** A role as the list names it: "Assistant", or the orchestrator of a project. */
+export function roleTitle(
+  role: RoleListEntry["role"],
+  projectId: string | null,
+  projectTitle: (projectId: string) => string | null,
+): string {
+  return role === "assistant"
+    ? "Assistant"
+    : `Orchestrator of ${projectTitle(projectId!) ?? `project ${projectId}`}`;
+}
+
+/** One entry as the list shows it. */
+export function roleEntryText(
+  entry: RoleListEntry,
+  projectTitle: (projectId: string) => string | null,
+): { readonly role: string; readonly thread: string; readonly problem: string | null } {
+  return {
+    role: roleTitle(entry.role, entry.projectId, projectTitle),
+    thread: entry.title ?? `thread ${entry.threadId}`,
+    problem: entry.problem === null ? null : PROBLEM_TEXT[entry.problem],
+  };
+}
+
+/** Remove clears this one pointer; a concurrent change to another pointer stays. */
+export function removeRolePatch(
+  entry: Pick<RoleListEntry, "role" | "projectId">,
+): ServerSettingsPatch {
+  return (
+    entry.role === "assistant"
+      ? { threadRoles: { assistant: null } }
+      : { threadRoles: { orchestrators: { [entry.projectId!]: null } } }
+  ) as ServerSettingsPatch;
+}
+
+/**
+ * A role a person may set from a list: the assistant, or one project's orchestrator, with the
+ * pointer that holds it now (`entry`, `null` for none).
+ */
+export interface RoleSlot {
+  readonly key: string;
+  readonly role: RoleListEntry["role"];
+  readonly projectId: string | null;
+  readonly entry: RoleListEntry | null;
+}
+
+/**
+ * The roles one server's list offers: the assistant, then each project that is not archived (in
+ * the given order), then each other pointer (an archived or unknown project), so it can be removed.
+ * Empty while the server's settings are not loaded or predate roles.
+ */
+export function roleSlots(
+  roles: ThreadRoles | null | undefined,
+  threads: ReadonlyArray<RoleListThread>,
+  projects: ReadonlyArray<{ readonly id: string; readonly archivedAt?: string | null }>,
+): ReadonlyArray<RoleSlot> {
+  if (roles == null) return [];
+  const entries = new Map(roleListEntries(roles, threads).map((entry) => [entry.key, entry]));
+  const slot = (role: RoleSlot["role"], projectId: string | null): RoleSlot => {
+    const key = roleKey(role, projectId);
+    const entry = entries.get(key) ?? null;
+    entries.delete(key);
+    return { key, role, projectId, entry };
+  };
+  const listed = [
+    slot("assistant", null),
+    ...projects
+      .filter((project) => project.archivedAt == null)
+      .map((project) => slot("orchestrator", project.id)),
+  ];
+  return [
+    ...listed,
+    ...[...entries.values()].map((entry) => ({
+      key: entry.key,
+      role: entry.role,
+      projectId: entry.projectId,
+      entry,
+    })),
+  ];
+}
+
+/**
+ * The threads a slot offers, newest first, at most `limit`: each thread that would hold the role
+ * (a live, unarchived top-level thread; for an orchestrator, of its project), without the one that
+ * holds it now.
+ */
+export function roleCandidates(
+  slot: RoleSlot,
+  threads: ReadonlyArray<RoleListThread>,
+  limit = 20,
+): ReadonlyArray<RoleListThread> {
+  // `filter` makes a copy, so `sort` leaves the caller's list alone (the phone's Hermes has no `toSorted`).
+  return threads
+    .filter(
+      (thread) =>
+        thread.id !== slot.entry?.threadId && threadRoleProblem(thread, slot.projectId) === null,
+    )
+    .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+    .slice(0, limit);
+}
+
+/** The settings patch that gives a slot's role to `threadId` (its old holder loses it). */
+export function setRolePatch(
+  slot: Pick<RoleSlot, "role" | "projectId">,
+  threadId: ThreadId,
+): ServerSettingsPatch {
+  return (
+    slot.role === "assistant"
+      ? { threadRoles: { assistant: threadId } }
+      : { threadRoles: { orchestrators: { [slot.projectId!]: threadId } } }
+  ) as ServerSettingsPatch;
 }
