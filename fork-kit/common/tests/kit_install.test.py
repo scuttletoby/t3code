@@ -5,7 +5,7 @@ and shows its test then fails.
 
   python3 -I -B fork-kit/common/tests/kit_install.test.py
 """
-import contextlib, errno, fcntl, os, shutil, subprocess, sys, unittest
+import contextlib, errno, fcntl, os, shutil, stat, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -695,6 +695,72 @@ class Bootstrap(fx.FakeHost):
                          ['--no-settings', '--kit', 'agent-guards']):
                 with self.subTest(args=args):
                     self.assertIn('run this as root', self.refused('--repo', 'a/b', '--sha', SHA1, *args))
+
+
+class SelfTestRuns(unittest.TestCase):
+    """The fixture's self-test runs: a pass is run once per command and tree, wherever the tree is; a failure, or any
+    change to the tree or the command, runs again (so the shortcut never hides a broken copy)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='self-test-runs-')
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.count = os.path.join(self.dir, 'count')           # outside the tree: not part of its digest
+        self.tree = os.path.join(self.dir, 'tree')
+        os.mkdir(self.tree)
+        self.write('ok.py', 'usage\n')
+        self.runs = fx.SelfTestRuns(passed={})
+
+    def write(self, name, says, code=0, tree=None):
+        with open(os.path.join(tree or self.tree, name), 'w') as f:
+            f.write(f'import sys\nopen({self.count!r}, "a").write("x")\nprint({says!r}, end="")\nsys.exit({code})\n')
+
+    def run_in(self, tree, name='ok.py', *args):
+        return self.runs.run([sys.executable, '-I', '-B', os.path.join(tree, name), *args], capture_output=True,
+                             text=True, timeout=60, stdin=subprocess.DEVNULL, cwd=tree)
+
+    def ran(self):
+        with open(self.count) as f:
+            return len(f.read())
+
+    def test_a_pass_runs_once_for_the_same_tree_wherever_it_is(self):
+        self.assertEqual(self.run_in(self.tree).stdout, 'usage\n')
+        other = os.path.join(self.dir, 'other')
+        shutil.copytree(self.tree, other)
+        os.chmod(other, os.stat(self.tree).st_mode)
+        for tree in (self.tree, other):
+            done = self.run_in(tree)
+            self.assertEqual((done.returncode, done.stdout), (0, 'usage\n'))
+        self.assertEqual(self.ran(), 1)
+
+    def test_a_failure_always_runs_again(self):
+        self.write('bad.py', 'broken', code=1)
+        for _ in range(2):
+            self.assertEqual(self.run_in(self.tree, 'bad.py').returncode, 1)
+        self.assertEqual(self.ran(), 2)
+
+    def test_a_changed_tree_or_command_runs_again(self):
+        self.run_in(self.tree)
+        self.write('ok.py', 'usage!\n')                         # a byte
+        self.assertEqual(self.run_in(self.tree).stdout, 'usage!\n')
+        ok = os.path.join(self.tree, 'ok.py')
+        os.chmod(ok, stat.S_IMODE(os.stat(ok).st_mode) ^ 0o100)  # a mode
+        self.run_in(self.tree)
+        with open(os.path.join(self.tree, 'new.py'), 'w'):      # a file
+            pass
+        self.run_in(self.tree)
+        self.run_in(self.tree, 'ok.py', '--help')               # the command
+        self.assertEqual(self.ran(), 5)
+
+    def test_other_commands_are_the_real_subprocess(self):
+        self.assertIs(self.runs.DEVNULL, subprocess.DEVNULL)
+        for _ in range(2):                                      # no cwd: not a self-test run
+            subprocess_run = self.runs.run([sys.executable, '-I', '-B', os.path.join(self.tree, 'ok.py')],
+                                           capture_output=True, text=True, timeout=60)
+            self.assertEqual(subprocess_run.returncode, 0)
+        self.assertEqual(self.ran(), 2)
+
+    def test_the_engine_runs_its_self_tests_through_it(self):
+        self.assertIs(fx.load(KITS['cleaner']).kit_install.subprocess, fx.SELF_TEST_RUNS)
 
 
 MUTATIONS = {
