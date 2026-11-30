@@ -16,23 +16,26 @@ Options:
   units      unit names to check (for example "example-cleaner.service": name the service a timer starts, not the
              timer; a name without its suffix is a service, and an alias is the unit it names, as systemctl reads
              them); default: every failed unit of the scopes
-  transient  false: without `units`, transient units that systemd-run started (run-u<N>.*) are left out: a
-             failed one stays failed until someone runs reset-failed, so it would come back every day; true
-             counts them too
+  transient  false: without `units`, the transient units systemd-run names run-u<N> (run-u<digits>.<suffix>,
+             such as run-u123.service) are left out: a failed one stays failed until someone runs reset-failed,
+             so it would come back every day; true counts them too. Other systemd-run names (run-r<hex>, say)
+             and names that only start like one (run-u9backup.service) are still counted
   scopes     ["user"]: whose service manager is asked: "user" (systemctl --user) and "system"
   ignore     unit name patterns (shell style) never reported, for example ["snap-*"]
   systemctl  "/usr/bin/systemctl": an absolute path
-  timeoutSeconds  60 (1 to 600): how long systemctl may take to answer
+  timeoutSeconds  60 (1 to 600): how long all the systemctl calls of one run may take together (one deadline,
+             not one per call); keep it under the check's own timeoutSeconds in the gardener config, so this
+             check's one-line message shows instead of the runner's generic timeout
 
 A service manager that cannot answer (no user bus, say, or one that hangs) fails the check: one
 gardener.check-failed finding, never "nothing failed"."""
-import fnmatch, os, shlex, subprocess, sys
+import fnmatch, os, re, shlex, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
 PROPS = ('Id', 'Names', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 'StateChangeTimestamp')
 SCOPES = ('user', 'system')
-TRANSIENT = 'run-u[0-9]*.*'   # systemd-run's own unit names
+TRANSIENT = re.compile(r'run-u[0-9]+\.[a-z]+')   # systemd-run's run-u<N> unit names, and only them
 q = shlex.quote
 
 ctx = read_context()
@@ -61,14 +64,19 @@ if not isinstance(transient, bool):
 timeout = opt.get('timeoutSeconds', 60)
 if not (isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 600):
     sys.exit('timeoutSeconds must be a whole number from 1 to 600')
+deadline = time.monotonic() + timeout   # one deadline for every systemctl call of the run
 
 
 def systemctl(scope, *args):
+    late = f'systemctl --{scope} {args[0]} did not answer within the {timeout} s of timeoutSeconds'
+    left = deadline - time.monotonic()
+    if left <= 0:
+        sys.exit(late)
     try:
         r = subprocess.run([tool, f'--{scope}', '--no-pager', *args], capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+                           timeout=left, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        sys.exit(f'systemctl --{scope} {args[0]} did not answer within {timeout} s')
+        sys.exit(late)
     if r.returncode != 0:
         sys.exit(f'systemctl --{scope} {args[0]} exited with {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}')
     return r.stdout
@@ -99,7 +107,7 @@ for scope in scopes:
     else:
         wanted = list(units)
     if units is None and not transient:
-        wanted = [u for u in wanted if not fnmatch.fnmatchcase(u, TRANSIENT)]
+        wanted = [u for u in wanted if not TRANSIENT.fullmatch(u)]
     wanted = [u for u in wanted if not any(fnmatch.fnmatchcase(u, g) for g in ignore)]
     if not wanted:
         continue
