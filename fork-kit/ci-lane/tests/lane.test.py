@@ -141,7 +141,8 @@ def records(commit, part, shard, of, run_no, **over):
 
 
 class FakeLauncher:
-    """The launcher's lane verbs; like the real one, lane-start refuses a NAME that exists."""
+    """The launcher's lane verbs; like the real one, lane-start refuses a NAME that exists (a stopped one too), and
+    lane-result answers `gone` for a unit it stopped."""
 
     def __init__(self):
         self.units = {}             # name -> {'sha', 'part', 'shard', 'of', 'run', 'result'}
@@ -167,7 +168,7 @@ class FakeLauncher:
     def stop(self, name):
         self.stopped.append(name)
         if name in self.units and self.units[name]['result']['state'] == 'running':
-            self.units[name]['result'] = {'state': 'done', 'exit': 143}     # as systemd saw it: SIGTERM
+            self.units[name]['result'] = {'state': 'gone'}      # the contract: a stopped unit has no result
 
     def pass_all(self, **over):
         for u in self.units.values():
@@ -822,6 +823,22 @@ class State(Case):
         self.tick()
         self.assertEqual(self.conclusion(PR1), 'success')
         self.assertFalse(any(line.startswith(f'FAILED {PR1[:12]}') for line in self.lines))
+        self.assertEqual(len(self.launcher.started), len(set(self.launcher.started)))
+
+    def test_a_stopped_retry_then_a_lost_journal_falls_back_to_actions(self):
+        self.tick()
+        self.tick(minutes=40)                             # attempt 1 out: stopped, attempt 2 started
+        self.launcher.pass_all()
+        self.launcher.finish(self.unit(PR1, 'kit-1', 2), {'state': 'running'})      # only PR1's kit:1 hangs
+        self.gh.fail.add('update_check')
+        self.tick(minutes=40)                             # attempt 2 out too: stopped; the verdict is refused
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.stopped)
+        self.gh.fail.clear()
+        self.state = empty()                              # journal lost
+        for _ in range(lane.START_TRIES + 1):
+            self.tick()
+        self.assertEqual(self.conclusion(PR1), 'neutral')  # never failure, never success; Actions counts
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.refused)
         self.assertEqual(len(self.launcher.started), len(set(self.launcher.started)))
 
     def test_broken_or_old_journal_files_are_read_as_empty(self):
