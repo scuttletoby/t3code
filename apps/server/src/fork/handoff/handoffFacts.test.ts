@@ -4,6 +4,7 @@ import {
   MessageId,
   type OrchestrationV2ThreadProjection,
   ProviderThreadId,
+  RunAttemptId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -220,6 +221,26 @@ describe("handoffThreadFacts", () => {
     expect(handoffThreadFacts(compacted).lastRun?.kind).toBe("compact");
     const handedOff = { ...base, runs: [run({ userMessageId: handoffMessageId })] };
     expect(handoffThreadFacts(handedOff).lastRun?.kind).toBe("handoff");
+    // The fresh session's start size: its handoff run's first turn; later turns give the size.
+    const attempt = RunAttemptId.make("attempt-handoff");
+    const startTurn = { ...base.providerTurns[0]!, runAttemptId: attempt };
+    const fresh = {
+      ...base,
+      runs: [run({ userMessageId: handoffMessageId, activeAttemptId: attempt })],
+      providerTurns: [
+        {
+          ...startTurn,
+          tokenUsage: {
+            ...startTurn.tokenUsage!,
+            usedTokens: 54_000,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+        ...base.providerTurns,
+      ],
+    };
+    expect(handoffThreadFacts(fresh)).toMatchObject({ usedTokens: 160_000, startTokens: 54_000 });
+    expect(handoffThreadFacts(base).startTokens).toBeUndefined();
     const written = {
       ...base,
       runs: [run({ userMessageId: MessageId.make(handoffWriteIds(threadId, runId).messageId) })],

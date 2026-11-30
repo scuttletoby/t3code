@@ -40,6 +40,10 @@ describe("handoffDecision: when", () => {
   it("hands off at the size backstop when a turn ends quiet", () => {
     expect(handoffDecision(facts())).toEqual({ kind: "handoff", reason: "size", ...IDS });
     expect(handoffDecision(facts({ usedTokens: 150_000 }))).toMatchObject({ reason: "size" });
+    // A fresh session is due once it grew the minimum past its own start (130K + 30K).
+    expect(handoffDecision(facts({ startTokens: 130_000 }))).toMatchObject({ reason: "size" });
+    const timer = idle({ trigger: "idle-timer", cacheExpiresAtMs: NOW + 3 * MINUTE });
+    expect(handoffDecision({ ...timer, startTokens: 50_000 })).toMatchObject({ reason: "idle" });
   });
 
   it.each<[string, HandoffBlocker]>([
@@ -211,6 +215,17 @@ describe("handoffDecision: never", () => {
     ["an interrupted run", { lastRun: { ...run, state: "interrupted" } }, "last-run-not-completed"],
     ["no size reading", { usedTokens: undefined }, "no-size"],
     ["under the idle size", { usedTokens: 74_999 }, "too-small"],
+    // A fresh session that starts near a threshold is not due again until it grew past its start.
+    [
+      "a fresh session past the backstop, under its start plus the growth",
+      { startTokens: 130_001 },
+      "too-small",
+    ],
+    [
+      "a fresh session past the idle size, under its start plus the growth",
+      { usedTokens: 80_000, startTokens: 54_000 },
+      "too-small",
+    ],
     ["idle off (0) under the backstop", { usedTokens: 80_000, idleTokens: 0 }, "idle-off"],
     [
       "an unknown cache expiry",

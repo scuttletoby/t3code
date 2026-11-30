@@ -136,6 +136,18 @@ export function latestStartedRun(
 }
 
 /**
+ * The run that started the current fresh session: the newest handoff run that started. Absent for
+ * a thread never handed off. Its first provider turn's size is the session's start size.
+ */
+export function sessionStartRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined {
+  return latestStartedRun(
+    runs.filter((run) => run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX)),
+  );
+}
+
+/**
  * The run a tool call belongs to: the one under way. A queued follow-up is newer but has not
  * started; the newest run stands in when none reads as under way yet.
  */
@@ -213,15 +225,25 @@ export function handoffThreadFacts(
   records: HandoffRecords,
 ): Pick<
   HandoffFacts,
-  "threadAvailable" | "lastRun" | "usedTokens" | "cacheExpiresAtMs" | "blockers"
+  "threadAvailable" | "lastRun" | "usedTokens" | "startTokens" | "cacheExpiresAtMs" | "blockers"
 > {
   const { thread } = records;
   const run = latestStartedRun(records.runs);
   const text = records.messages.find((message) => message.id === run?.userMessageId)?.text;
-  const usage = records.providerTurns
-    .filter((turn) => turn.providerThreadId === thread.activeProviderThreadId)
+  const active = records.providerTurns.filter(
+    (turn) => turn.providerThreadId === thread.activeProviderThreadId,
+  );
+  const usage = active
     .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
     .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+  // The fresh session's start size: its handoff run's first measured turn in the active session.
+  const startAttempt = sessionStartRun(records.runs)?.activeAttemptId ?? null;
+  const start =
+    startAttempt === null
+      ? undefined
+      : active
+          .filter((turn) => turn.runAttemptId === startAttempt && turn.tokenUsage !== undefined)
+          .toSorted((left, right) => left.ordinal - right.ordinal)[0]?.tokenUsage;
   return {
     threadAvailable: thread.deletedAt === null && thread.archivedAt === null,
     lastRun:
@@ -240,6 +262,7 @@ export function handoffThreadFacts(
               run.status === "completed" || run.status === "failed" ? run.status : "interrupted",
           },
     usedTokens: usage?.usedTokens,
+    startTokens: start?.usedTokens,
     cacheExpiresAtMs:
       usage?.promptCacheExpiresAt === undefined
         ? undefined

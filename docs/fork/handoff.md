@@ -22,6 +22,11 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
   run has finished since, that newer run decides instead. A late update of an older run (a child
   of an earlier run settling, say) does not lose the timer: the service takes over the latest
   completed run, as upstream's idle compaction does.
+- **Growth after a handoff.** A fresh session starts at about 54,000 tokens (system prompt, tools,
+  instructions and the handoff text). Its size and idle handoffs are due only once it is at least
+  30,000 tokens past that start (`HANDOFF_MIN_GROWTH_TOKENS`), whatever the thresholds: below it,
+  a handoff's own cost (the note turn and a fresh cache write) is not won back. The start is the
+  handoff run's first reading in the active session; a thread never handed off has none.
 - **Before the account runs out.** With an [account order](#on-the-account-order) set, at the end
   of a turn on an account that is at its limit, a thread hands off at any size from 20,000 when an
   account in the order has room for the new session.
