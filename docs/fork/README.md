@@ -77,6 +77,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.roleQuestionsWait`](#serverrolequestionswait)                       | `true`                                  | yes | [#808](https://github.com/scuttletoby/t3code/issues/808)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
 | [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
@@ -2136,6 +2137,28 @@ marked) a thread above it cannot be read.
 {
   "hostToolsOutsideInput": { "<thread id>": true }
 }
+```
+
+### `server.roleQuestionsWait`
+
+Whether a question from the assistant or a project's orchestrator thread (the threads
+[`threadRoles`](#serverthreadroles) names) holds its turn until the owner answers
+([#808](https://github.com/scuttletoby/t3code/issues/808)). On (the default), it waits, as upstream's
+does. Off, the question is meant to be kept as an open owner question: the call returns "not answered
+yet" at once, so the thread can carry on, and the owner's answer arrives later as a message in that
+thread. Not wired yet: no provider reads this setting, so every question waits whatever it says.
+
+Only the person can change it. Anything but `false` in the file reads as on; a save with a value that
+is not `true` or `false` is refused.
+
+Each kept question is one record, one file under the server's state folder (`owner-questions/`): one
+per thread and tool call, so the same call seen again (a replay, a restart) finds the record it made
+and never opens the question again. The record is written before the "not answered yet" reply, and a
+record that cannot be written leaves the call waiting, so no question is lost. A record file that
+cannot be read is kept as it is and never overwritten.
+
+```json
+{ "roleQuestionsWait": false }
 ```
 
 ### `projectOverride.waitChecks`
