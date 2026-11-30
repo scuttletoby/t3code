@@ -657,13 +657,13 @@ class Route(unittest.TestCase):
 
     def test_jobs_that_do_not_run_stay_hosted(self):
         gates = {g: 'false' for j in CFG['jobs'] for g in j['gates']}
-        gates['rust'] = 'true'
+        gates['build'] = 'true'
         running = [k for k, j in ff.job_keys(CFG) if ff.runs(j, gates)]
-        self.assertEqual(running, ['lint', 'rust'])   # lint has no gates: it always runs
+        self.assertEqual(running, ['build', 'lint'])   # lint has no gates: it always runs
         _, out, _ = self.route('fleet', gates=gates)
-        self.assertEqual(self.fleet(out), {'lint': labels(WAITING, 'lint'), 'rust': labels(WAITING, 'rust')})
+        self.assertEqual(self.fleet(out), {'build': labels(WAITING, 'build'), 'lint': labels(WAITING, 'lint')})
         _, out, _ = self.route(beacons={SECOND: beacon(2)}, gates=gates)
-        self.assertEqual(self.fleet(out), {'lint': labels(SECOND, 'lint'), 'rust': labels(SECOND, 'rust')})
+        self.assertEqual(self.fleet(out), {'build': labels(SECOND, 'build'), 'lint': labels(SECOND, 'lint')})
 
     def test_untrusted_runs_are_hosted_in_every_mode(self):
         for mode in ('auto', 'fleet'):
@@ -984,7 +984,7 @@ class Dispatch(unittest.TestCase):
     def test_the_owners_pull_request_and_a_re_run(self):
         self.gh.own_pr()
         self.gh.add(a_run(event='pull_request', branch='fork/x', prs=[7]), a_job(11, job_labels(FIRST, 'lint')))
-        self.gh.add(a_run(6, attempt=2), a_job(12, job_labels(WAITING, 'rust', attempt=2)))
+        self.gh.add(a_run(6, attempt=2), a_job(12, job_labels(WAITING, 'build', attempt=2)))
         self.dispatch()
         self.assertEqual(self.started(FIRST), [self.name(11, FIRST)])
         self.assertEqual(self.fake[WAITING].started[0][1].splitlines()[1:], ['FORK_FLEET_RUN=6', 'FORK_FLEET_ATTEMPT=2'])
@@ -1058,30 +1058,30 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.started(), [self.name(11)])
 
     def test_jobs_of_one_run_and_hosted_jobs_are_no_rivals(self):
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')), a_job(13, [HOSTED]))
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')), a_job(13, [HOSTED]))
         self.dispatch()
         self.assertEqual(self.started(), [self.name(11), self.name(12)])
 
     def test_slots(self):
-        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'rust', 'build'))])
+        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'test_server-1', 'build'))])
         self.dispatch()
         self.dispatch()
         self.assertEqual(self.started(), [self.name(10), self.name(11)])
         self.assertEqual(POOLS[WAITING]['slots'], 2)
 
     def test_memory(self):
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')))
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
         self.fake[WAITING].memory_ok = False
         self.dispatch()
         self.dispatch()
         self.assertEqual(self.started(), [])
         self.assertEqual(self.log.count(f'waits for {MEMORY["lint"]} MB'), 1)
         self.setUp()
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')))
-        self.fake[WAITING].memory_ok = lambda mb: mb <= MEMORY['lint'] + MEMORY['rust'] - 1
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
+        self.fake[WAITING].memory_ok = lambda mb: mb <= MEMORY['lint'] + MEMORY['build'] - 1
         self.dispatch()
         self.assertEqual(self.started(), [self.name(11)])   # the second asks with the first one's memory added
-        self.assertEqual(self.fake[WAITING].fits_asked[:2], [MEMORY['lint'], MEMORY['lint'] + MEMORY['rust']])
+        self.assertEqual(self.fake[WAITING].fits_asked[:2], [MEMORY['lint'], MEMORY['lint'] + MEMORY['build']])
 
     def test_a_name_taken_meanwhile_is_left_to_the_next_pass(self):
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
@@ -1092,7 +1092,7 @@ class Dispatch(unittest.TestCase):
         self.dispatch()
         self.assertEqual(self.started(), [self.name(11)])
         self.gh.trouble.append(('POST actions/runners/generate-jitconfig', http_error(500)))
-        self.gh.add(a_run(6), a_job(12, job_labels(WAITING, 'rust')))
+        self.gh.add(a_run(6), a_job(12, job_labels(WAITING, 'build')))
         with self.assertRaises(urllib.error.HTTPError):
             self.dispatch()
 
@@ -1258,7 +1258,7 @@ class Dispatch(unittest.TestCase):
     def test_a_host_that_cannot_answer_skips_only_its_pool(self):
         """s1/s2 item 3: one dispatcher for both pools; one host down leaves the other pool working."""
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
-        self.gh.add(a_run(6), a_job(12, job_labels(FIRST, 'rust')))
+        self.gh.add(a_run(6), a_job(12, job_labels(FIRST, 'build')))
         self.registration(40, status='offline', pool=FIRST)   # FIRST's: not touched while its host cannot answer
         self.fake[FIRST].fail = 'active'
         self.assertEqual(self.dispatch().count(f'pool {FIRST} is left alone'), 1)
@@ -1293,7 +1293,7 @@ class Dispatch(unittest.TestCase):
         self.assertIn(f'pool {FIRST} is left alone for this pass', self.dispatch())   # a new outage: said at once
 
     def test_a_failed_start_skips_only_its_pool_and_is_tried_again(self):
-        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'rust')))
+        self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
         self.gh.add(a_run(6), a_job(13, job_labels(FIRST, 'build')))
         self.fake[WAITING].fail = 'start'
         log = self.dispatch()
@@ -1408,7 +1408,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.beacons()), 2)
         self.gh.calls.clear()
         self.clock[0] += 5
-        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'rust', 'build'))])
+        self.gh.add(a_run(), *[a_job(10 + i, job_labels(WAITING, k)) for i, k in enumerate(('lint', 'test_server-1', 'build'))])
         self.dispatch()
         self.assertEqual(self.beacons(), [('PATCH', f'actions/variables/{vm}')])   # changed: written at once
         self.assertEqual(json.loads(self.gh.variables[vm])['free'], 0)   # 2 slots, 2 started, 1 more waiting
