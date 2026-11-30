@@ -194,6 +194,12 @@ LOG_JOBS_MAX = 3
 LOG_LINES_MAX = 60
 
 
+def thread_id_ok(v):
+    """Whether v can be a thread id T3 takes: a non-empty string with no spaces around it (T3 answers any other
+    with a 400 that would stop the whole run)."""
+    return isinstance(v, str) and bool(v) and v == v.strip()
+
+
 def expand(p):
     return os.path.expanduser(os.path.expandvars(p)) if isinstance(p, str) else p
 
@@ -336,7 +342,7 @@ def load_config(path):
         raise ConfigError(f'config {path}: "machines" must name at least one machine')
     parents = c.get('parents')
     if parents is not None and not (isinstance(parents, list) and all(
-            isinstance(p, dict) and isinstance(p.get('id'), str) and p['id'] for p in parents)):
+            isinstance(p, dict) and thread_id_ok(p.get('id')) for p in parents)):
         raise ConfigError(f'config {path}: "parents" must list the parent threads items may name, as '
                           '[{"id": "<thread id>", "name": "<workstream>"}]')
     to = (c.get('idleAlarm') or {}).get('to') if isinstance(c.get('idleAlarm'), dict) else None
@@ -436,11 +442,13 @@ class BriefTooLong(Exception):
 
 class ApiError(Exception):
     """No answer from T3 (down, 5xx, unreadable): nothing is known, so nothing more starts this run. `code` is the
-    refusal code when T3 answered one (`parent_missing`: that thread is gone or archived)."""
+    refusal code when T3 answered one (`parent_missing`: that thread is gone or archived); `children` what T3 still
+    lists under that gone thread (an archived thread keeps its children's records), or None."""
 
-    def __init__(self, message, code=None):
+    def __init__(self, message, code=None, children=None):
         super().__init__(message)
         self.code = code
+        self.children = children
 
 
 class Api:
@@ -487,7 +495,9 @@ class Api:
         """The answer: {'children': [...], 'parentSettled': bool}."""
         status, data = self._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.request.quote(parent, safe=''))
         if status != 200:
-            raise ApiError(f'parent thread {parent}: {data.get("code", status)}', data.get('code'))
+            kids = data.get('children')
+            raise ApiError(f'parent thread {parent}: {data.get("code", status)}', data.get('code'),
+                           kids if isinstance(kids, list) else None)
         return data
 
     def start(self, body):
@@ -752,17 +762,18 @@ class Filler:
 
     # --- parent threads --------------------------------------------------------------------------------------
     def parent_of(self, it):
-        """The thread an item's child reports to: its own `parentThreadId`, else the config's."""
+        """The thread an item's child reports to: its own `parentThreadId`, else the config's. A malformed one
+        (refused at the item check) is never asked of T3: the config's stands in."""
         p = it.get('parentThreadId') if isinstance(it, dict) else None
-        return p if isinstance(p, str) and p else self.cfg['parentThreadId']
+        return p if thread_id_ok(p) else self.cfg['parentThreadId']
 
     def parent_problem(self, it):
         """Why an item's parent fields are refused, or None. With a `parents` list, only the threads it names (and
         the config's parentThreadId) may be named. A parent on another machine's T3 (parentEnvironmentId other than
         the config's environmentId) is refused: this T3 starts children only as its own threads."""
         for k in PARENT_KEYS:
-            if k in it and not (isinstance(it[k], str) and it[k]):
-                return f'"{k}" must be a thread id (a non-empty string), or left out'
+            if k in it and not thread_id_ok(it[k]):
+                return f'"{k}" must be a thread id (a non-empty string, no spaces around it), or left out'
         parent = self.parent_of(it)
         allowed = self.cfg.get('parents')
         if allowed is not None and parent != self.cfg['parentThreadId'] and parent not in {p['id'] for p in allowed}:
@@ -777,14 +788,15 @@ class Filler:
 
     def ask_parent(self, parent):
         """T3's answer for one parent thread, asked once per run: {'children', 'settled', 'gone'}. A gone parent
-        (parent_missing) has no children; any other failure raises ApiError (nothing is known: nothing starts)."""
+        (parent_missing: archived or deleted) keeps the children T3 still lists for it, so they hold their slots and
+        memory until each ends; any other failure raises ApiError (nothing is known: nothing starts)."""
         if parent not in self.parents:
             try:
                 a = self.w.api.children(parent)
             except ApiError as e:
                 if e.code != 'parent_missing':
                     raise
-                a = {'gone': True}
+                a = {'gone': True, 'children': e.children}
             self.parents[parent] = {'children': a.get('children') or [], 'settled': a.get('parentSettled') is True,
                                     'gone': a.get('gone') is True}
         return self.parents[parent]
@@ -2450,9 +2462,16 @@ class Filler:
                 self.log(f'dropped the intent for {it["id"]} under the old parent {parent}: refused there for good, '
                          'nothing started')
                 return code
+            if code == 'parent_missing' or (code == 'not_found' and self.ask_parent(parent)['gone']):
+                # Nothing starts under a gone parent, and this id has no task there: the item waits in its file.
+                os.remove(mk)
+                self.log(f'dropped the intent for {it["id"]} on {machine}: its parent thread {parent} is gone or '
+                         f'archived and request {rid} has no task there ({code}); the item stays queued')
+                return 'parent_missing'
             if hold:
                 self.note(f'inflight/{it["id"]}', f'kept the intent for {it["id"]} on {machine}: {hold}; it is '
-                          f'only looked up (request {rid}: {code}), and recorded as started if found')
+                          f'only looked up (request {rid}: {code}), and recorded as started if found; delete {mk} '
+                          'to drop it')
                 return 'unknown'
             self.note(f'inflight/{it["id"]}', f'cannot tell whether {it["id"]} started on {machine} under the old '
                       f'parent {parent} (request {rid}: {code}); it is looked up there each run and never started '
@@ -2603,7 +2622,8 @@ class Filler:
                 continue        # kept for when it is back: the read_offline line says why
             parent = intent.get('parentThreadId') or self.cfg['parentThreadId']
             if parent == self.parent_of(intent['item']):
-                hold = self.parent_hold(parent)
+                # The config may have changed since: a parent no longer allowed is only looked up, as a held one.
+                hold = self.parent_problem(intent['item']) or self.parent_hold(parent)
                 if hold:
                     self.start(intent['item'], machine, hold=hold)   # a task its first try made is still recorded
                     continue
@@ -2663,8 +2683,7 @@ class Filler:
 
     def run_live(self, rec):
         """Whether a started record's task is live in T3, under the parent it started under (after a handover,
-        an old one; looked up once per run). A parent that is gone or archived shows nothing any more: its runs
-        count as ended."""
+        an old one; looked up once per run). A gone or archived parent still shows the children T3 lists for it."""
         return rec.get('taskId') in self.live_of(rec.get('parentThreadId') or self.cfg['parentThreadId'])
 
     def collect_backlog(self, queue_ids):
@@ -2995,7 +3014,7 @@ class Filler:
     # --- one run ---------------------------------------------------------------------------------------------
     def children(self):
         """The children of every parent it knows (each asked once; a child has one parent): one pool of slots. A
-        settled parent's children still hold their slots until they end; a gone parent shows none."""
+        settled or gone parent's children still hold their slots until they end."""
         return [c for parent in self.known_parents() for c in self.ask_parent(parent)['children']]
 
     def run(self):
