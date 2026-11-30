@@ -100,6 +100,7 @@ describe("settings saved by an older build", () => {
         "server.lanes",
         "server.hostTools",
         "server.hostToolsOutsideInput",
+        "server.roleQuestionsWait",
         "projectOverride.waitChecks",
         "projectOverride.mcpProfile",
         "projectOverride.mcpSubagentProfile",
