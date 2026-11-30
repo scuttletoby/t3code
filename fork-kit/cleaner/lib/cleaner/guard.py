@@ -44,6 +44,7 @@ class Look:
         self.linked = set()         # the inodes in `seen` of files with several hard links
         self.checked = None         # agent-scratch: when the last liveness check began (rules.clock); see _clear
         self.orphans = []           # tmp: (where, its gone git folder) of each orphaned worktree passed over in it
+        self.gits = []              # 'path': each folder in it that holds a git folder or is a bare repository
 
 
 def changed(st):
@@ -172,7 +173,7 @@ def _mount_refusal(path, here, mounts, index, fd=None):
     return None, now
 
 
-def above_refusal(path, mounts, layered=False):
+def above_refusal(path, mounts, layered=False, gits=None):
     """A KEEP file or a git folder (`marker`) in a folder above the configured folder `path`: everything under it is
     kept, as below it (a work tree's files are git's; a KEEP file keeps its whole folder). None when there is none.
     The rules that only look from a configured folder down (compress-cold, dedupe) ask this at the plan and again
@@ -199,7 +200,10 @@ def above_refusal(path, mounts, layered=False):
     first check, so they are that folder's. A mount taken away, put over a folder or moved after the list was read
     keeps it. Mount ids are used again once freed, so at the end the list is read once more (`own_mounts`): each
     folder must still be held by the same line (mount point, device, root, type, id and parent id); any change, a
-    mount with a reused id among them, keeps it."""
+    mount with a reused id among them, keeps it.
+
+    With `gits` (a list), a git folder above is not a refusal: each folder above that holds one is added to it, and
+    the caller judges what git holds there (the idle rule: only what git ignores may go). A KEEP file still refuses."""
     stack, seen, used = [(path, False)], set(), []
     while stack:
         here, look = stack.pop()
@@ -228,7 +232,7 @@ def above_refusal(path, mounts, layered=False):
             if not stat.S_ISDIR(hst.st_mode):
                 return Refusal('could not read', f'{here} is a link or not a folder now, where '
                                                  f'the mount list shows a folder above {path}')
-        refusal = _read_folder(path, here, mounts, index, look)
+        refusal = _read_folder(path, here, mounts, index, look, gits)
         if refusal is not None:
             return refusal
         if here == point and root != '/':
@@ -247,9 +251,10 @@ def above_refusal(path, mounts, layered=False):
     return _still_true(path, mounts, used)
 
 
-def _read_folder(path, here, mounts, index, look):
+def _read_folder(path, here, mounts, index, look, gits=None):
     """The kernel check of one folder of the walk (`_mount_refusal`) and, for a folder above (`look`), its markers,
-    read through the folder that check opened, then the check again by its path: the refusal, or None."""
+    read through the folder that check opened, then the check again by its path: the refusal, or None. A git folder
+    there is added to `gits` when that is a list (above_refusal)."""
     fd = None
     if mounts.own:
         try:
@@ -266,8 +271,10 @@ def _read_folder(path, here, mounts, index, look):
             return Refusal('could not read', f'{here}: {ex.strerror}')
         if found is not None and found[0] == 'KEEP file':
             return Refusal('KEEP file', f'{found[1]} ({here}, above {path})')
-        if found is not None:
+        if found is not None and gits is None:
             return Refusal('git folder', f'{here}, above {path}: git needs its files as they are')
+        if found is not None and here not in gits:
+            gits.append(here)
         refusal, after = _mount_refusal(path, here, mounts, index)
         if refusal is not None:
             return refusal
@@ -519,6 +526,7 @@ def _check(cfg, facts, path, kind, look, orphans):
                 stack.append((entry.path, names and not quiet, plain and not is_git))
 
     if kind == 'path':
+        look.gits = [where for where, _ in gits]
         for where, bare in gits:
             gone = None if bare else orphaned_worktree(where)
             if gone is not None:
