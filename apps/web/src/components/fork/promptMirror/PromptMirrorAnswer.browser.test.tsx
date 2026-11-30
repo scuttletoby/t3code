@@ -3,6 +3,7 @@
 // (never submitting the composer around it), and is the machine named as this app names it?
 // The server read, the task's thread, the machine names and upstream's two cards are stubbed.
 import type { MirrorEntry, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -27,7 +28,19 @@ vi.mock(import("../../../state/entities"), async (original) => ({
     state.childRefs.push(ref);
     return ref === null ? null : { projection: { visibleTurnItems: state.childItems } };
   }) as never,
+  useChildThreadInputs: (() => []) as never,
 }));
+const NO_RUN_STOP = Atom.make(null);
+vi.mock(import("../../../state/threads"), async (original) => {
+  const threads = await original();
+  return {
+    ...threads,
+    environmentThreadDetails: {
+      ...threads.environmentThreadDetails,
+      runStopAtom: (() => NO_RUN_STOP) as never,
+    },
+  };
+});
 vi.mock(import("../../../state/environments"), async (original) => ({
   ...(await original()),
   useConnectedEnvironmentIds: (() => state.connected) as never,
