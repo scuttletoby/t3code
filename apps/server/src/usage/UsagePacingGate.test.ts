@@ -811,7 +811,14 @@ describe("UsagePacingGate decide", () => {
         for (const order of [[], [MAIN], [ProviderInstanceId.make("gone")]]) {
           const { outcome, calls } = yield* run(providers, { order });
           assert.strictEqual(outcome.action, "hold", JSON.stringify(order));
-          assert.include(noteOf(outcome), "No other account in the account order has room");
+          // [] and [MAIN] name only ids the server has: nothing follows "has room".
+          assert.include(
+            noteOf(outcome),
+            order.length === 0 || order[0] === MAIN
+              ? "No other account in the account order has room."
+              : "No other account in the account order has room (",
+            JSON.stringify(order),
+          );
           assert.notInclude(noteOf(outcome), "claude_second");
           assert.deepStrictEqual(calls.targetOn, []);
           // With no way out in the order, the owner's lower effort applies, as with no room.
