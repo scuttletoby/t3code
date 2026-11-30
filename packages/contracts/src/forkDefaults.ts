@@ -291,6 +291,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#885",
   },
   {
+    scope: "server",
+    key: "hostToolsOutsideInput",
+    default: {},
+    off: true,
+    reason: "No thread is marked outside input; host tools are still off for every project.",
+    decidedIn: "#885",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,
