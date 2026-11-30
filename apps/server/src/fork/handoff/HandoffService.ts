@@ -7,10 +7,13 @@
 import {
   CommandId,
   MessageId,
+  type ModelSelection,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  type ProviderInstanceId,
   type RunId,
   type ThreadId,
+  TurnId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -64,6 +67,14 @@ import {
 } from "./handoffDecision.ts";
 import { leaveLine } from "../agentSlotRoutes.ts";
 import {
+  type CleanPauseAccounts,
+  type CleanPauseHold,
+  type CleanPauseToolCall,
+  cleanPauseDecision,
+  cleanPauseResumeMessage,
+} from "../cleanPause.ts";
+import { type CleanPauseGateAnswer, registerCleanPauseCheck } from "../cleanPauseGate.ts";
+import {
   dispatchHandoff,
   handoffPlace,
   type HandoffWaitsForSlot,
@@ -87,6 +98,24 @@ import { handoffInstanceBlocked, threadHandoff, threadHandoffSettings } from "./
 
 /** Part 3 reads the turn items of this many latest runs; the budget keeps the newest of them. */
 const TRANSCRIPT_RUNS = 20;
+
+const CLEAN_PAUSE_RUN: CleanPauseGateAnswer = { kind: "run" };
+
+/** A clean pause check slower than this lets the call run: a pause never rests on no reading. */
+const CLEAN_PAUSE_CHECK_TIMEOUT = Duration.seconds(10);
+
+/** Added to a held call's refusal: the turn's end is what hands the thread off. */
+export const CLEAN_PAUSE_END_TURN =
+  "End this turn now with a short note of where the work stands: every further call in it is held too.";
+
+/** A held turn's later calls read no accounts: the kept hold decides them. */
+const noAccounts = (selection: ModelSelection): CleanPauseAccounts => ({
+  order: undefined,
+  selection,
+  providers: [],
+  stateOf: () => AccountOrder.accountStateOf(undefined),
+  blocked: new Set(),
+});
 
 /**
  * The idle timers live in memory, so a restart drops them; at start the service sets them again
@@ -242,11 +271,10 @@ export const make = Effect.gen(function* () {
     Effect.logInfo("handoff waits for an agent slot", { threadId, detail: outcome.detail });
 
   /**
-   * The account order's plan (handoffAccount.ts), read at every step; null: no order or no pacer.
-   * A read that fails moves nothing. The last kept move holds the thread until its window resets;
-   * `keep` is the move to keep once this plan's handoff is sent.
+   * The account order's plan input (handoffAccount.ts) for the thread; null: no order or no pacer.
+   * The plan and the clean pause both read it, so a hold rests on the plan a turn end would make.
    */
-  const accountPlan = Effect.fn("HandoffService.accountPlan")(
+  const accountInput = Effect.fn("HandoffService.accountInput")(
     function* (
       current: Effect.Success<typeof serverSettings.getSettings>,
       thread: Effect.Success<ReturnType<typeof projections.getThread>>,
@@ -282,12 +310,32 @@ export const make = Effect.gen(function* () {
         blocked,
         ...(lastMove === null ? {} : { lastMove: { move: lastMove, nowMs } }),
       };
-      const plan = handoffAccountPlan(input);
-      return plan === null ? null : { ...plan, keep: accountMoveOf(input, plan, nowMs) };
+      return { input, nowMs };
+    },
+    (effect) =>
+      effect.pipe(
+        Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+      ),
+  );
+
+  /**
+   * The account order's plan (handoffAccount.ts), read at every step; null: no order or no pacer.
+   * A read that fails moves nothing. The last kept move holds the thread until its window resets;
+   * `keep` is the move to keep once this plan's handoff is sent.
+   */
+  const accountPlan = Effect.fn("HandoffService.accountPlan")(
+    function* (
+      current: Effect.Success<typeof serverSettings.getSettings>,
+      thread: Effect.Success<ReturnType<typeof projections.getThread>>,
+      selection: Effect.Success<ReturnType<typeof projections.getThread>>["modelSelection"],
+    ) {
+      const read = yield* accountInput(current, thread, selection);
+      if (read === null) return null;
+      const plan = handoffAccountPlan(read.input);
+      return plan === null ? null : { ...plan, keep: accountMoveOf(read.input, plan, read.nowMs) };
     },
     (effect, _current, thread) =>
       effect.pipe(
-        Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
@@ -298,6 +346,85 @@ export const make = Effect.gen(function* () {
         ),
       ),
   );
+
+  // Clean pause (cleanPause.ts): each thread's last hold, in memory. A restart drops it: the held
+  // turn has ended by then, and its handoff's message only loses the "Paused before" line.
+  const cleanPauseHolds = new Map<ThreadId, CleanPauseHold>();
+
+  /**
+   * Before a Claude tool call starts (cleanPauseGate.ts): whether it runs, or is held because the
+   * thread's account is spent and the order moves the thread now. A thread with handoff off, no
+   * order or no pacer, and the handoff's own write turn, always run. Every rule reads as `follow`
+   * for now. The decision and the turn end read the same plan, so the turn a hold ends hands off.
+   */
+  const cleanPause = Effect.fn("HandoffService.cleanPause")(function* (
+    threadId: ThreadId,
+    tool: CleanPauseToolCall,
+  ) {
+    const current = yield* serverSettings.getSettings;
+    const thread = yield* projections.getThread(threadId);
+    const kept = cleanPauseHolds.get(threadId);
+    const order = AccountOrder.orderThatApplies(current, thread.projectId);
+    if (kept === undefined && (order === undefined || order.length === 0 || Option.isNone(pacer)))
+      return CLEAN_PAUSE_RUN;
+    const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+    const run = latestStartedRun(runs);
+    if (run === undefined || handoffWriteChain(threadId, run, runs) !== null)
+      return CLEAN_PAUSE_RUN;
+    const turnId = TurnId.make(run.id);
+    // A held turn stays held for its later calls, whatever the order or the handoff reads now.
+    let accounts: CleanPauseAccounts = noAccounts(thread.modelSelection);
+    if (kept?.turnId !== turnId) {
+      const { blocked, ...resolved } = yield* threadHandoff(current, thread).pipe(
+        Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+      );
+      if (resolved.mode !== "handoff" || blocked !== null) return CLEAN_PAUSE_RUN;
+      const read = yield* accountInput(
+        current,
+        thread,
+        resolved.settings.modelSelection ?? thread.modelSelection,
+      );
+      if (read === null) return CLEAN_PAUSE_RUN;
+      const { threadInstanceId: _threadInstanceId, ...rest } = read.input;
+      accounts = rest;
+    }
+    const decision = cleanPauseDecision({
+      threadId,
+      turnId,
+      instanceId: thread.modelSelection.instanceId,
+      rule: undefined,
+      accounts,
+      tool,
+      hold: kept,
+      now: DateTime.formatIso(yield* DateTime.now),
+    });
+    if (decision.kind === "run") return CLEAN_PAUSE_RUN;
+    if (decision.write) {
+      cleanPauseHolds.set(threadId, decision.hold);
+      if (decision.hold.alsoHeld.length === 0) {
+        yield* Effect.logInfo("clean pause holds the thread's tool call", {
+          threadId,
+          runId: run.id,
+          tool: tool.name,
+          reason: decision.hold.reason,
+        });
+      }
+    }
+    return {
+      kind: "hold",
+      refusal: `${decision.refusal} ${CLEAN_PAUSE_END_TURN}`,
+    } satisfies CleanPauseGateAnswer;
+  });
+
+  /** The "Paused before tool X" line for the handoff that moves a held turn's thread. */
+  const cleanPauseLine = (hold: CleanPauseHold, runsOn: ProviderInstanceId) =>
+    (Option.isNone(pacer)
+      ? Effect.succeed(AccountOrder.accountStateOf(undefined))
+      : pacer.value.paceOf(runsOn).pipe(
+          Effect.map(AccountOrder.accountStateOf),
+          Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
+        )
+    ).pipe(Effect.map((state) => cleanPauseResumeMessage(hold, { runsOn, state })));
 
   // The cause last logged for a thread whose handoff cannot run; cleared when it can again.
   const blockedLogged = new Map<ThreadId, string>();
@@ -385,6 +512,12 @@ export const make = Effect.gen(function* () {
     // the order moves it to when that one is spent.
     const modelSelection =
       read.account?.selection ?? read.settings.modelSelection ?? read.records.thread.modelSelection;
+    // The turn a clean pause held is the one handing off: its message says what did not run.
+    const held = cleanPauseHolds.get(threadId);
+    const pauseNote =
+      held !== undefined && held.turnId === TurnId.make(run.id)
+        ? yield* cleanPauseLine(held, modelSelection.instanceId)
+        : undefined;
     if (read.account?.moved !== undefined) {
       yield* Effect.logInfo("handoff moves the thread's new session to another account", {
         threadId,
@@ -424,6 +557,7 @@ export const make = Effect.gen(function* () {
             nowIso: DateTime.formatIso(yield* DateTime.now),
             modelSelection,
             accountNote: read.account?.note,
+            pauseNote,
             command,
             agent,
           });
@@ -436,6 +570,9 @@ export const make = Effect.gen(function* () {
         dispatchMode: { type: "start_immediately" },
       }),
     );
+    if (outcome === "sent" && pauseNote !== undefined && cleanPauseHolds.get(threadId) === held) {
+      cleanPauseHolds.delete(threadId);
+    }
     if (outcome === "sent" && read.account?.keep != null) {
       yield* keepAccountMove(threadId, read.account.keep);
     }
@@ -1316,6 +1453,21 @@ export const make = Effect.gen(function* () {
   });
 
   const start = Effect.fn("HandoffService.start")(function* () {
+    // Claude's tool calls ask the clean pause through the gate (the adapter is built below this).
+    const runCleanPause = Effect.runPromiseWith(yield* Effect.context<never>());
+    yield* registerCleanPauseCheck(({ threadId, tool }) =>
+      runCleanPause(
+        cleanPause(threadId, tool).pipe(
+          Effect.timeout(CLEAN_PAUSE_CHECK_TIMEOUT),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("clean pause unread; the tool call runs", {
+              threadId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(CLEAN_PAUSE_RUN)),
+          ),
+        ),
+      ),
+    );
     // Off the event stream: a dispatch from inside its handler would wait on the stream itself.
     const followUps = yield* FiberSet.make();
     yield* forkParked(
@@ -1387,7 +1539,7 @@ export const make = Effect.gen(function* () {
       ),
     );
   });
-  return { start, ask, threadState };
+  return { start, ask, threadState, cleanPause };
 });
 
 /** The running handoff service: a person's "Hand off now" and a thread's state (fork/handoff/handoffRoutes.ts). */
