@@ -1,13 +1,15 @@
-> **This is a fork of [T3 Code](https://github.com/pingdotgg/t3code)** for people who run many coding agents on their own
-> machines and plans. It rebases onto upstream's newest release daily and ships it as `v<upstream>.fork.<n>`. With no fork
-> settings it behaves like upstream, except that it updates from this fork's releases. Every fork switch is off until you
-> turn it on, most in **Settings → Fork** (a few only in the settings file). Among what it adds:
->
-> - **Plan usage pacing and a limit on running agents:** agents leave you part of each plan, and a machine never runs too many.
-> - **Agent waits**, **models agents may use**, **tool profiles**, **handoff instead of compaction**, **automatic updates**.
->
-> About the fork, every feature with where to turn it on, and what is planned: [docs/fork/about.md](docs/fork/about.md).
-> Install and every setting: [docs/fork/README.md](docs/fork/README.md). Every change: [FORK_CHANGES.md](FORK_CHANGES.md).
+**This is a fork of [T3 Code](https://github.com/pingdotgg/t3code) for people who run a whole fleet of coding agents on their own machines and plans.** Upstream gives every agent one fast interface. This fork adds what it takes to leave them running: an assistant you talk to, threads that hand off instead of compacting, and limits that protect your machines and your subscriptions. It rebases onto upstream's newest release every day and ships it as `v<upstream>.fork.<n>`. Almost every fork feature starts off, and most are one switch away in **Settings → Fork**.
+
+- **An assistant for all your projects.** One long-lived thread you text like a person. It reads your threads, starts and messages work in any project, and finds each project's orchestrator by itself. It has only T3's read, start and message tools: no shell, no files, no web. Mail and calendar are _coming soon_.
+- **Orchestrators that keep going.** Give each project one orchestrator thread. When it grows big or sits idle, it hands off to a fresh session in the same thread with a written note, and keeps its sub-agents, watched pull requests and waits, where compaction would rewrite its context. Lanes split its work across long-lived sub-orchestrators: the lane tools are in, lanes that run by themselves are _coming soon_.
+- **A calm sidebar.** The assistant and your orchestrators sit on top, and every other thread folds into one group that counts what is waiting for you. Each device chooses, on web and phone. **Waiting on you** gathers the open owner questions of every connected server, and every provider that is signed out on one of your machines, in one inbox.
+- **All your machines, one fleet.** Built on upstream's linked environments. A task delegated to another machine is still followed when the call is cut off, and tells its parent what it waits on. The Usage tab shows every plan across your machines, the work panel shows the fleet's agent slots, free memory and CI at a glance, and agents see each machine's CPU and memory before they pick one.
+- **Machines that never drown.** Agent slots refuse a new agent above your limit per machine or account, or below a free-memory floor, and an agent can wait for a slot instead of retrying. The slot filler starts queued tasks as slots free up, finished sub-agents give their memory back, and the capacity guard keeps heavy builds and tests inside a capped slice.
+- **Plans that last the week.** Usage pacing keeps a share of every usage window free for you and spreads agents evenly over the rest. The pacing gate moves, lowers the effort of or holds delegated work that runs ahead of pace, and the account order moves work to your next account when one is spent. With agent slots on, upstream's resume after a usage limit waits for a free slot, so a reset never starts everything at once.
+- **Agents that wait, inside your rules.** Agents wait for a pull request, a file, a system service or your own check and are woken once, instead of polling. You choose which models and efforts they may pick, which tools each thread gets and how review lenses run, and agents start the lenses a pull request still needs. Playtest sessions let you try unfinished work on a test target, round after round.
+- **Current without babysitting.** A daily job rebases the fork onto upstream's newest release, runs the tests and releases only when they pass. A server that starts with the computer can update itself once no thread is working.
+
+Every feature with why it is there, where to turn it on, and what is coming: [docs/fork/about.md](docs/fork/about.md). Install and every setting: [docs/fork/README.md](docs/fork/README.md). Every change: [FORK_CHANGES.md](FORK_CHANGES.md).
 
 <p align="center">
   <a href="https://t3.codes">
