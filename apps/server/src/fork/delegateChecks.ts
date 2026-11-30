@@ -15,8 +15,6 @@ import {
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
-  type ProjectId,
-  type ProviderInstanceId,
   type ProviderOptionSelection,
   type RuntimeMode,
   type ServerProvider,
@@ -322,20 +320,8 @@ const NO_HOLD: DelegateHold = { started: () => Effect.void, release: Effect.void
  * server runs them; they are optional so no test of the host has to provide them (server.ts
  * refuses to compile without them).
  */
-/**
- * The account order that applies to a project's delegated tasks: the project's own when it has one
- * (an empty one too: nothing moves there; null is unset), else the server's. Undefined only when neither names one
- * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
- * any account with room, as before there was an order. Read by the order and the pacing gate.
- */
-export const orderThatApplies = (
-  settings: Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides">,
-  projectId: ProjectId,
-): ReadonlyArray<ProviderInstanceId> | undefined => {
-  const own = settings.projectSettingsOverrides[projectId]?.accountOrder;
-  if (own !== undefined && own !== null) return own;
-  return settings.accountOrder.length === 0 ? undefined : settings.accountOrder;
-};
+/** Moved to `usage/accountOrder.ts` (the handoff and launches read it too); kept here for its callers. */
+export const orderThatApplies = AccountOrder.orderThatApplies;
 
 export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -444,11 +430,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         .pipe(Effect.result);
     return Effect.fnUntraced(function* (
       candidate: ServerProvider["instanceId"],
-    ): Effect.fn.Return<UsagePacingGate.TargetOn<DelegateTarget>> {
-      const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
-        projectId: input.parent.thread.projectId,
-        instanceId: candidate,
-      });
+    ): Effect.fn.Return<UsagePacingGate.TargetOn<DelegateTarget>, AccountOrder.SettingsUnreadable> {
+      const enabled = yield* AccountOrder.projectAllows(
+        threadManagement.isProviderInstanceEnabledForProject({
+          projectId: input.parent.thread.projectId,
+          instanceId: candidate,
+        }),
+      );
       if (!enabled) return { cannot: "this project turned it off" };
       let resolved = yield* sameTaskOn(candidate, providers);
       const missing = (result: typeof resolved) =>
@@ -521,8 +509,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The account order (`accountOrder`, empty by default): a task with no named instance, on a spent
    * account, moves to the first account in the order with room that can run it. Unknown usage takes
-   * no work; with no room anywhere the task stays (holding is the pacing gate's call). The parent's
-   * project may have its own order, which replaces the server's (an empty one moves nothing).
+   * no work; with no room anywhere, or settings a candidate's check cannot read, the task stays
+   * (holding is the pacing gate's call). A project's own order replaces the server's.
    */
   const orderTarget = Effect.fn("DelegateChecks.orderTarget")(function* (
     input: BeforeWorkspaceInput,
@@ -533,57 +521,28 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
       return unchanged;
     }
-    const paceOf = (id: ServerProvider["instanceId"]) =>
-      Option.match(usagePacer, {
-        onNone: () => Effect.undefined,
-        onSome: (pacer) => pacer.paceOf(id).pipe(Effect.orElseSucceed(() => undefined)),
-      });
-    const from = input.target.modelSelection.instanceId;
     const providers = withFolderModels(yield* providerRegistry.getProviders, input.cwd);
-    const current = providers.find((provider) => provider.instanceId === from);
-    if (current === undefined) return unchanged;
     const nowMs = yield* Clock.currentTimeMillis;
-    const fromState = AccountOrder.accountStateOf(yield* paceOf(from));
-    if (fromState.kind !== "spent") return unchanged;
-    const ids = AccountOrder.orderCandidateIds({
+    const moved = yield* AccountOrder.moveByOrder({
       order: accountOrder,
-      current,
+      from: input.target.modelSelection.instanceId,
       providers,
-    });
-    if (ids.length === 0) return unchanged;
-    const paces = yield* Effect.forEach(ids, paceOf);
-    const candidates = ids.map((instanceId, index): AccountOrder.OrderCandidate => ({
-      instanceId,
-      state: AccountOrder.accountStateOf(paces[index]),
-    }));
-    const full = `${from} is at its limit (${AccountOrder.describeSpent(fromState.windows)})`;
-    const targetOn = targetOnFor(input, settings, providers, nowMs, true);
-    const skipped: Array<string> = [];
-    for (const candidate of candidates) {
-      if (candidate.state.kind !== "open") {
-        skipped.push(AccountOrder.describeSkipped(candidate));
-        continue;
-      }
-      const on = yield* targetOn(candidate.instanceId);
-      if ("cannot" in on) {
-        skipped.push(`${candidate.instanceId} has room, but ${on.cannot}`);
-        continue;
-      }
-      const passed = skipped.length === 0 ? "" : ` (passed over: ${skipped.join("; ")})`;
-      return {
-        target: on.target,
-        note: `Account order: ${full}, so this task runs on ${candidate.instanceId}, the first account in the order with room${passed}.`,
-      };
-    }
-    return {
-      target: input.target,
-      note: `Account order: ${full} and no account in the order can take this task (${skipped.join("; ")}), so it runs on ${from} as asked.`,
-    };
+      paceOf: (id) =>
+        Option.match(usagePacer, {
+          onNone: () => Effect.undefined,
+          onSome: (pacer) => pacer.paceOf(id).pipe(Effect.orElseSucceed(() => undefined)),
+        }),
+      targetOn: targetOnFor(input, settings, providers, nowMs, true),
+      work: "this task",
+    }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
+    return moved === undefined
+      ? unchanged
+      : { target: moved.target ?? input.target, note: moved.note };
   });
 
   /**
-   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting or a pace that
-   * cannot be read lets the task through as asked. The pacer moves a task only to a target with
+   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting (also one a
+   * candidate's project check reads) or a pace that cannot be read lets the task through as asked. The pacer moves a task only to a target with
    * the same runtime mode, so the mode the caller checked on the requested target still holds, and
    * only within the account order that applies to the task, when one is set.
    */
@@ -619,7 +578,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           onSome: (pacer) => pacer.paceOf(id).pipe(Effect.orElseSucceed(() => undefined)),
         }),
       targetOn: targetOnFor(input, settings, providers, nowMs, mayScan),
-    });
+    }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
+    if (outcome === undefined) return { target: input.target };
     switch (outcome.action) {
       case "hold":
         return yield* failure("usage_pacing_hold", outcome.message);

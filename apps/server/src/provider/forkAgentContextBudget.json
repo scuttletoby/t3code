@@ -1,4 +1,5 @@
 {
-  "mcpToolListJsonBytes": 4873,
-  "upstreamToolForkInputJsonBytes": 134
+  "mcpToolListJsonBytes": 5395,
+  "upstreamToolForkInputJsonBytes": 134,
+  "laneToolsJsonBytesWhenLanesOn": 1503
 }

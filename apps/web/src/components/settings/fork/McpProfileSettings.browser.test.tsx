@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../../test/render";
+import { render, type Screen } from "../../../../test/render";
 
 type Settings = ServerSettings;
 type UpdateOptions = { readonly onFailed?: () => void; readonly onSaved?: () => void };
@@ -22,6 +22,8 @@ const state = vi.hoisted(() => ({
   /** The server's `fork.mcpProfileFacts`: the starters' picks, and the threads last asked about. */
   starterPicks: {} as Record<string, string>,
   factsAskedFor: [] as ReadonlyArray<string>,
+  /** Set when the server's facts are late or unknown: the profile logic then has none. */
+  factsUnknown: null as string | null,
 }));
 
 const shellOf = (id: string, title: string, parent: string | null = null) => ({
@@ -100,6 +102,7 @@ vi.mock(import("../../fork/mcpProfile/mcpProfileFactsAtom"), async (original) =>
   ...(await original()),
   useMcpProfileFacts: ((_environmentId: string, threadIds: ReadonlyArray<string>) => {
     state.factsAskedFor = threadIds;
+    if (state.factsUnknown !== null) return { _tag: "Unknown", message: state.factsUnknown };
     return {
       _tag: "Answered",
       answer: {
@@ -125,6 +128,27 @@ import { McpProfileSettings } from "./McpProfileSettings";
 
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 
+/**
+ * Opens the Advanced fold and waits until it has finished growing. Clicked while it grows, a control
+ * under it is first scrolled into the clipped panel by Playwright, the growing panel moves it between
+ * press and release, and the click is lost (CI: "Add thread" opened no form, the fill timed out).
+ */
+async function openAdvanced(screen: Screen) {
+  const trigger = screen.getByRole("button", { name: "Advanced" });
+  await userEvent.click(trigger);
+  await expect
+    .poll(() => {
+      const panel = document.getElementById(trigger.element().getAttribute("aria-controls") ?? "");
+      return (
+        panel !== null &&
+        panel.hasAttribute("data-open") &&
+        panel.clientHeight > 0 &&
+        panel.clientHeight >= panel.scrollHeight
+      );
+    })
+    .toBe(true);
+}
+
 function setup(file: object) {
   state.settings = decodeServerSettings(file);
   state.environments = [{ environmentId: "env-a", providers: [] }];
@@ -132,6 +156,7 @@ function setup(file: object) {
   state.shells = [shellOf("thread-1", "Fix the login page")];
   state.starterPicks = {};
   state.factsAskedFor = [];
+  state.factsUnknown = null;
   state.update.mockReset();
 }
 
@@ -230,7 +255,7 @@ describe("McpProfileSettings", () => {
       mcpThreadProfiles: { "thread-2": "t3-only" },
     });
     await using screen = await render(<McpProfileSettings isProjectScope={false} />);
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await openAdvanced(screen);
     await userEvent.click(screen.getByRole("button", { name: "Add thread" }));
     const id = screen.getByRole("textbox", { name: "Thread id for an MCP profile pick" });
     await userEvent.fill(id, "thread-1");
@@ -261,7 +286,7 @@ describe("McpProfileSettings", () => {
   it("writes nothing on cancel, also after a profile was chosen", async () => {
     setup({});
     await using screen = await render(<McpProfileSettings isProjectScope={false} />);
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await openAdvanced(screen);
     await userEvent.click(screen.getByRole("button", { name: "Add thread" }));
     await userEvent.fill(
       screen.getByRole("textbox", { name: "Thread id for an MCP profile pick" }),
@@ -309,6 +334,35 @@ describe("McpProfileSettings", () => {
     expect(state.update).not.toHaveBeenCalled();
   });
 
+  it("says a pick may give more than its parent has when the server's facts are not known", async () => {
+    setup({
+      mcpProfiles: { narrow: { servers: ["docs"], t3Tools: "all" } },
+      mcpThreadProfiles: { parent: "narrow", child: "all" },
+    });
+    state.shells = [shellOf("parent", "Lead"), shellOf("child", "Helper", "parent")];
+    state.factsUnknown =
+      "The server did not answer in time, so the MCP profile it applies is not known here.";
+    await using screen = await render(<McpProfileSettings isProjectScope={false} />);
+    await expect
+      .element(
+        screen.getByText(
+          "Under Advanced: 1 thread pick may give more than the thread's parent has (it cannot be told here).",
+        ),
+      )
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await expect
+      .element(
+        screen.getByText(
+          "With this pick the thread gets Servers: all · T3 tools: all. Whether that is more than its parent has cannot be told (its parent's profile cannot be worked out here); a pick is never cut down to the parent's.",
+        ),
+      )
+      .toBeVisible();
+    // The parent is a top thread: no note for its pick. (The line above the fold says "cannot be told" too.)
+    expect(screen.getByText(/^With this pick .* cannot be told/).elements()).toHaveLength(1);
+    expect(state.update).not.toHaveBeenCalled();
+  });
+
   it("counts a parent's profile as its starter narrowed it, as the server applies it", async () => {
     setup({
       mcpProfiles: { narrow: { servers: ["docs"], t3Tools: "all" } },
@@ -346,7 +400,7 @@ describe("McpProfileSettings", () => {
     await expect
       .element(screen.getByText("Under Advanced: 1 thread pick is blank and ignored."))
       .toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await openAdvanced(screen);
     await expect
       .element(screen.getByText(/Its pick in settings.json is blank, so it is ignored/))
       .toBeVisible();

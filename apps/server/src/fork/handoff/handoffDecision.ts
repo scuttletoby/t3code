@@ -56,6 +56,11 @@ export interface HandoffFacts {
   readonly nowMs: number;
   /** Empty when the thread is quiet. Running T3 children never block, so they are not listed. */
   readonly blockers: ReadonlyArray<HandoffBlocker>;
+  /**
+   * The thread's account is spent and the account order has another with room for the new session
+   * (`handoffAccountPlan`'s `due`): a turn end hands off now, below the size backstop too.
+   */
+  readonly accountDue?: boolean | undefined;
 }
 
 export type HandoffSkipReason =
@@ -73,6 +78,9 @@ export type HandoffSkipReason =
   | "cache-expired"
   | "busy";
 
+/** `account`: the thread's account is spent and the order moves the new session (`accountDue`). */
+export type HandoffReason = "size" | "idle" | "asked" | "account";
+
 export type HandoffDecision =
   /** Nothing now; the next turn end decides again. */
   | { readonly kind: "skip"; readonly reason: HandoffSkipReason }
@@ -83,7 +91,7 @@ export type HandoffDecision =
   /** Hand off now. Ids are per run, so every trigger for one run shares them: only one runs. */
   | {
       readonly kind: "handoff";
-      readonly reason: "size" | "idle" | "asked";
+      readonly reason: HandoffReason;
       readonly commandId: string;
       readonly messageId: string;
     };
@@ -111,7 +119,7 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   if (size === undefined && !asked) return skip("no-size");
   if (size !== undefined && size < HANDOFF_MIN_TOKENS) return skip("too-small");
 
-  const handoff = (reason: "size" | "idle" | "asked"): HandoffDecision =>
+  const handoff = (reason: HandoffReason): HandoffDecision =>
     facts.blockers.length > 0
       ? { kind: "wait", blockers: facts.blockers }
       : {
@@ -122,6 +130,8 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
         };
   if (asked) return handoff("asked");
   if (facts.trigger === "turn-end" && (size ?? 0) >= facts.sizeTokens) return handoff("size");
+  // Before the account runs out: the next turn would spend the reserve the order keeps.
+  if (facts.trigger === "turn-end" && facts.accountDue === true) return handoff("account");
 
   // The idle trigger: only while the cache is warm, and only at a quiet thread.
   if (facts.idleTokens === 0) return skip("idle-off");
@@ -133,4 +143,20 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   if (facts.nowMs < windowStartMs) return { kind: "sleep", untilMs: windowStartMs };
   // Inside the window a busy thread is not waited for: its next turn end starts over.
   return facts.blockers.length > 0 ? skip("busy") : handoff("idle");
+}
+
+/**
+ * What the turn end would decide if the turn under way ended now, completed: the clean pause
+ * (cleanPause.ts) holds a call only when this hands off, so a held turn is never left without
+ * its handoff. The same rule as the turn end, not a copy: the run's own activity is no blocker
+ * then, every other one (a goal, background work, a pending request) still is.
+ */
+export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffDecision {
+  const run = facts.lastRun;
+  return handoffDecision({
+    ...facts,
+    trigger: "turn-end",
+    lastRun: run === undefined ? undefined : { ...run, state: "completed" },
+    blockers: facts.blockers.filter((blocker) => blocker.kind !== "run-active"),
+  });
 }
