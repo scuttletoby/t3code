@@ -42,8 +42,25 @@ How it reads a command (by parsing, not by pattern):
      Files it is handed are looked at too: a shell script is read in full, a file that looks like code in another
      language (.py/.js/.. name, a `#!` line, the executable bit) may not name a guarded token. An interpreter's
      script is found behind its own words (`deno run x.ts`, `python3 -m x`, `node -r ./x.js`). A wrapper is a
-     wrapper only under its own name or in a system folder: `./sudo` and the `nice` of `bash nice` are files.
-     Files that carry arguments are read: `curl -K`, `wget -i`, `xargs -a`.
+     wrapper only under its own name or in a system folder: `./sudo` and the `nice` of `bash nice` are files, and so
+     is the `a=b.sh` of `bash a=b.sh`. A script name a shell gets that the guard cannot spell out but that shows some
+     of the name (a glob `o*.sh`, `*`, `@(o).sh`, `$((1)).sh`, "$PWD/a/x.sh", ~+/x.sh, a `for`/`select` value made
+     by a glob and its copies, `f=*; bash $f`; also at `bash <`, in `cat .. | bash`, `eval "$(cat *)"`, `bash <(cat
+     *)`, `bash $(echo *)`) is each file it can be, found part by part along its path below each folder the command
+     may run in (a hidden part is that folder or one in it, `**` any below; `..` too; letters of any case, as
+     nocaseglob matches), each read whole. A glob a copy carries (cp/mv/ln/install o*.sh q, cat o*.sh > q, tee q <
+     o*.sh) is every match's text where the copy is run. A name that shows nothing and is no glob (`bash "$X"`) is a
+     script the guard cannot name. Past a limit (a folder of more than 200 000 entries, 64 files it can be, more
+     than 200 000 glob words in one command, a script too deep to read, or out of time) the command is refused: the
+     guard could not check every match. Each folder is listed once per command. A shell's flags are read by its own
+     rules (-e/-i/-l switches, -o/-O/+O take a word, -s: stdin), and one it cannot read refuses; the file of
+     --rcfile F / --init-file F, and BASH_ENV=F / ENV=F in front of a shell, is read as a script it runs. An extglob
+     word's $(..), `..` and <(..) are read. In a script, $0 and ${BASH_SOURCE[0]} are known: `cd "$(dirname "$0")"`,
+     `cd "${0%/*}/.."`, `D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"` go to the script's own folder (a sourced
+     file keeps its caller's $0). After another `cd` it cannot follow, a script (or a file run through `bash <`,
+     `cat .. | bash`, `eval "$(cat ..)"`) named from the folder is refused; a cd inside ( .. ) holds only there, and
+     one between pushd and popd only up to the popd. Files that carry arguments are read: `curl -K`, `wget -i`,
+     `xargs -a`.
   5. Flow. Token text that goes on (a pipe into anything but a DATA word, a file, $(..), an exported variable, a
      file that names a token and gets another name with cp/mv/ln/install, dd of=, sed w or awk print >) in a
      command that also runs a word the guard cannot read is refused: `echo '<the command>' | at now`,
@@ -90,14 +107,18 @@ Refused:
     `.. | bash` (also sh -s, sudo -s, bash /dev/stdin, `source /dev/stdin`, `sh -c sh`, `sh -c 'cat | sh'`, `bash -c
     "$(cat)"`, `.. | while read l; do eval "$l"; done`) or an interpreter that reads its program there (`.. |
     python3 -`). Only these stages may feed it: echo/printf words, a heredoc or <<< word, a file that cat or `< f`
-    reads, also through tee and `tr -d '\r'`; their text is read as the script (`cat a.sh | bash` as `bash <
-    a.sh`). Any other stage is refused, whatever it does: base64 -d, rev, tr, sed, awk, dd, head, sort, gzip -d,
-    perl, python3, curl, an unknown program, a ( .. ) or { ..; } group, a loop. The same holds for a file that the
-    command writes (>, >>, tee, dd of=, cp/mv/ln/install/rsync, xxd, openssl -out, base64 -o, gunzip/unzip) and a
-    later part of it runs or feeds to a shell (`bash y.sh`, `./y.sh`, `source y.sh`, `sh < y.sh`, `cat y.sh |
+    reads, also through tee and `tr -d '\r'`; their text is read as the script (`cat a.sh | bash` as `bash < a.sh`);
+    a glob there (`cat ok*.sh | bash`, `cat * | sh`) is each name it makes, read in name order (#1387's name_files;
+    a symlink to another match is read twice, as cat prints it; not with a $X or $(..) part in the command, after a
+    `cd` the guard cannot follow, or when the command writes a file it can name or a folder on its path: cp -r/mv/ln
+    -s ev dx; cat d*/ok.sh). A file there that is no regular file (a named pipe) or holds a NUL byte is refused
+    (#1387 round 3). Any other stage is refused, whatever it does: base64 -d, rev, tr, sed, awk, dd, head, sort,
+    gzip -d, perl, python3, curl, an unknown program, a ( .. ) or { ..; } group, a loop. The same holds for a file
+    that the command writes (>, >>, tee, dd of=, cp/mv/ln/install/rsync, xxd, openssl -out, base64 -o, gunzip/unzip)
+    and a later part of it runs or feeds to a shell (`bash y.sh`, `./y.sh`, `source y.sh`, `sh < y.sh`, `cat y.sh |
     bash`): its writer must be such a stage, and what it writes is read. Way out: write the text to a file in one
-    Bash call and run it in another, where the file is read. xargs is judged by its own script (`.. | xargs -I{}
-    sh -c 'echo {}'`), and `bash -n` / `sh -n < f` (a syntax check) runs nothing
+    Bash call and run it in another, where the file is read. xargs is judged by its own script (`.. | xargs -I{} sh
+    -c 'echo {}'`), and `bash -n` / `sh -n < f` (a syntax check) runs nothing
   - `gh` with a word that is no gh command when the gh config holds YAML outside the small subset this reader
     follows (`!!str` tags, `? ` keys, anchors, flow maps ..), or sits in a folder the guard cannot read
     (GH_CONFIG_DIR, XDG_CONFIG_HOME or HOME from a variable): the word may be an alias
@@ -133,6 +154,9 @@ Known over-refusals (harmless, but not provable from the text; the message says 
     ok.sh`: any name may come out of the archive; `sed -i .. y.sh; bash y.sh`), or such a stage into `sh -c` whose
     script itself pipes into a shell (`x | sh -c 'echo hi | sh'`): write the text to a file in one Bash call, run it
     in another
+  - (#1208) several files a glob joins into a shell (`cat *.sh | bash`) where one does not end whole (no newline
+    at its end, an open quote, heredoc, group, loop or `|`): the shell's order (locale, GLOBSORT) is not in the
+    text, and a line may run on into the next file. Name the files in the order they run (`cat a.sh b.sh | bash`)
   - a file that only mentions a refuseScripts line, piped or substituted into a program that may run what it
     reads (a bare `python3`, `ssh host` with no command, a pipe that ends in a shell); into a script, a pager, a
     compressor, `ssh host CMD` or `claude -p` it passes (issue 999). A program that takes its code inline and
@@ -145,6 +169,19 @@ Known over-refusals (harmless, but not provable from the text; the message says 
   - a GraphQL query from a variable or command output, also a read (`-f query="$(cat q.graphql)"`): use
     `-F query=@q.graphql`; a $variable inside "quotes" in the query (an id) is fine
   - a gh word that is no gh command (an alias) while the gh config is half-written or uses YAML outside the subset
+  - a shell's script name with text the guard cannot know (`bash $((2)).sh`, `bash "$X.sh"`) while a file that
+    name can be (any *.sh here) holds a refused call: write the name out (#1208). Also `bash */x.sh` while ./x.sh
+    holds one (a hidden part may be no folder, as $PWD is), and `@(ok).sh` while any *.sh does (an extglob part is
+    read as any text)
+  - (#1208 round 1) a glob or hidden script name with a folder of more than 200 000 entries on its way, with more
+    than 64 files it can be (`for f in *.sh` over 65 scripts), or in a script that scripts run, 3 deep: write the
+    name out. A glob's files are read as scripts whatever they hold (`bash $(echo *)` in a folder of notes)
+  - a relative script after a `cd` the guard cannot follow (`cd "$X" && bash x.sh`, `cd "$(git rev-parse
+    --show-toplevel)" && ./x.sh`, `cd "$TMPDIR"; ./configure`, `cd "$X"; source y.sh`; not a cd inside $(..) or one
+    that ( .. ) or popd ends, and not `cd "$(dirname "$0")"` in a script): `cd /full/path`, or the full path
+  - (#1208 round 2) a script that reaches, through its own folder (`"$(dirname "$0")/lib.sh"`), a script this
+    guard refuses when it is run by itself: the same answer as that script's (it was hidden before)
+  - a shell flag the guard cannot read before the script (`bash -$X x.sh`, `zsh -9 x.sh`): write the flags out
   - a rules write to a ruleset that never had required checks (a tag ruleset), or a protection body written by the
     same command: the owner marker, or write the body file in a command before
 
@@ -157,7 +194,13 @@ package.json scripts), a gh copy made by an earlier command when there is no gh 
 compiled program that shadows a DATA or wrapper word on PATH (a text script there is read), a PATH set by the
 command itself, a remote shell's own config, raw clients (openssl s_client), GraphQL sent through curl/wget. Also
 not covered (a review round; each needs a command built to hide the action; closed by the token layer):
-  - known words that run code: find -exec, BASH_ENV, git diff.external / core.fsmonitor
+  - known words that run code: find -exec (also `find . -name 'o*' -exec bash {} +`), BASH_ENV/ENV exported
+    apart from the shell (`export BASH_ENV=f; bash x.sh`; in front of it, `BASH_ENV=f bash x.sh`, it is read), git
+    diff.external / core.fsmonitor
+  - (#1208) a script name whose hidden part is an ancestor folder or a folder named by command output:
+    `bash "$(dirname "$PWD")/x.sh"`, `"$(git rev-parse --show-toplevel)/x.sh"`, `"$OLDPWD/x.sh"`, `bash $(ls)`; a
+    hidden name that is no glob in $(..) (`eval "$(cat "$PWD/x.sh")"`, as `bash "$X"`); `xargs -a f` after a cd
+    the guard cannot follow
   - protection writes that keep a check but weaken the rest: a PUT that replaces the checks with other ones, drops
     the review rules or enforce_admins, a ruleset whose conditions leave `main` out or that adds bypass actors (the
     guard cannot ask GitHub what is there now)
@@ -410,12 +453,13 @@ class Lex:
     is where it starts in the text. subs: the texts inside $(..), `..`, <(..), which are commands too. taint: names that get a value no reader can know. Never raises:
     an unclosed quote or bracket runs to the end (a shell runs the lines before it all the same)."""
 
-    def __init__(self, text, run=True):
-        self.t, self.n = text, len(text)
+    def __init__(self, text, run=True, me=None):
+        self.t, self.n, self.me = text, len(text), me   # me: the folders of $0 and ${BASH_SOURCE[0]} (self_dir)
         self.cmds, self.subs, self.taint, self.spans, self.notes = [], [], set(), [], []
         self.cur, self.word, self.redir, self.pending, self.depth = self.new(), None, None, [], 0
         self.at, self.test, self.arrays = 0, False, set()   # test: inside [[ .. ]]; arrays: subs that are NAME=( .. )
         self.groups = []   # the ( .. ) and { ..; } groups around the current command, by id
+        self.shells = []   # the ( .. ) groups alone: a subshell, where a `cd` ends with the group (#1208)
         self.closed = False   # a ( .. ) group ended just now: a | or > after it is the group's (#1208)
         self.subscript = 0   # NAME[ .. ]= before the command word: blanks and operators before here are the word's
         if run:
@@ -507,6 +551,7 @@ class Lex:
         if first == [('L', '{', False)]:
             self.groups.append(next(GROUP_IDS))
         self.cur['groups'] = tuple(self.groups)   # a pipe into a group feeds every command in it (pipe_span)
+        self.cur['shells'] = tuple(self.shells)
         if first == [('L', '}', False)] and self.groups:
             self.groups.pop()
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
@@ -599,6 +644,13 @@ class Lex:
                 self.lit('((')
                 self.subs += Lex(t[i + 2:j - 1]).subs
                 i = j + 1
+            elif c == '(' and self.word and self.word[-1][0] == 'L' and not self.word[-1][2] \
+                    and self.word[-1][1][-1:] in ('?', '*', '+', '@', '!') \
+                    and not (self.word == [('L', '!', False)] and self.compound_start()):
+                j = self.close(i, '(', ')')   # @(a|b).sh, o+(f).sh: an extglob pattern is one word (#1208)
+                self.lit(t[i:j + 1])
+                self.subs += self.pattern_subs(t[i + 1:j])
+                i = j + 1
             elif c == '(':
                 w = self.word
                 if w and len(w) == 1 and w[0][0] == 'L' and not w[0][2] and re.fullmatch(r'[A-Za-z_]\w*\+?=', w[0][1]):
@@ -612,12 +664,14 @@ class Lex:
                     self.end_cmd()
                     self.depth += 1
                     self.groups.append(next(GROUP_IDS))
+                    self.shells.append(self.groups[-1])
                     i += 1
             else:   # ')': the end of a ( .. ) group, or of a `case` pattern
                 if self.depth:
                     self.end_cmd()   # the group's last command, still inside it
                     self.depth -= 1
                     self.groups.pop() if self.groups else None
+                    self.shells.pop() if self.shells else None
                     self.closed = True
                 else:
                     self.cur['pat'] = True
@@ -718,6 +772,9 @@ class Lex:
             j = self.close(i + 1, '(', ')')
             if t[i + 2:i + 3] == '(' and self.close(i + 2, '(', ')') + 1 == j:
                 self.subs += Lex(t[i + 3:j - 1]).subs   # $(( .. )): arithmetic; only its $(..) run
+            elif self.self_dir(t[i + 2:j]):   # $(dirname "$0") in a script the guard reads: its folder
+                self.lit(self.self_dir(t[i + 2:j]), q)
+                return j + 1
             else:
                 self.subs.append(t[i + 2:j])
             self.piece('H', '', q)
@@ -733,6 +790,8 @@ class Lex:
                 self.piece('H' if q and '*' in body else 'M', '$' + body if body in '@*' else '', q)
             elif re.fullmatch(r'[1-9]\d*', body):
                 self.piece('H', '$' + body, q)
+            elif SELF_CUT.fullmatch(body) and self.self_dir('dirname "${%s}"' % body[:-3]):   # ${0%/*}
+                self.lit(self.self_dir('dirname "${%s}"' % body[:-3]), q)
             elif re.fullmatch(r'[@*]:\d+(?::\d+)?', body):   # ${@:2}, ${*:2:1}: some of the positional parameters
                 self.piece('H' if q and body[0] == '*' else 'M', '$' + body, q)
             else:   # ${X:-y}, ${X/a/b}, ${#X}, ${!X}: unknown text; ${X:=y} also sets X
@@ -772,9 +831,40 @@ class Lex:
         t, j = self.t, i + 1
         while j < self.n and t[j] != '`':
             j += 2 if t[j] == '\\' else 1
-        self.subs.append(re.sub(r'\\([`$\\])', r'\1', t[i + 1:j]))
+        inner = re.sub(r'\\([`$\\])', r'\1', t[i + 1:j])
+        if self.self_dir(inner):   # `dirname $0`
+            self.lit(self.self_dir(inner), q)
+            return j + 1
+        self.subs.append(inner)
         self.piece('H', '', q)
         return j + 1
+
+    @staticmethod
+    def pattern_subs(text):
+        """The $(..), `..` and <(..) inside an extglob pattern (@($(..)), x?(`..`)): bash runs them (#1208)."""
+        return Lex(text).subs
+
+    def self_dir(self, inner):
+        """The folder a substitution's text gives in a script the guard reads, when it is one of the idioms for the
+        script's own folder: `dirname "$0"`, `dirname "${BASH_SOURCE[0]}"` (also of `realpath`/`readlink -f` of
+        it), and `cd "$(dirname "$0")/.." && pwd`. bash sets $0 to the path the script was run by, and
+        ${BASH_SOURCE[0]} to the file being read (a sourced one too), so the guard knows both (me). None for any
+        other text, outside a script, or for a folder name with blanks or glob letters in it (#1208)."""
+        if not self.me or '$' not in inner:
+            return None
+        m = SELF_DIR.fullmatch(inner) or SELF_CD.fullmatch(inner)
+        if not m:
+            return None
+        cd = m.re is SELF_CD
+        src = m.group('src') or m.group('rsrc') or (m.group('cut') if cd else None)
+        k = 0 if src in ('$0', '${0}', '0') else 1
+        d, path = self.me[k], self.me[k + 2]
+        if d and m.group('real'):
+            d = os.path.dirname(os.path.realpath(path)) if path else None
+        if d and cd:
+            d = os.path.normpath(d + '/' + (m.group('rest') or ''))
+            d = os.path.realpath(d) if m.group('phys') else d
+        return d if d and PLAIN_DIR.fullmatch(d) else None
 
     def close(self, i, opener, closer):
         """Index of the bracket that closes the one at i (quotes and backslashes respected); the end if none does."""
@@ -824,14 +914,28 @@ class Lex:
         return i
 
 
-def parse(text):
+# The idioms for a script's own folder (Lex.self_dir): $0 or ${BASH_SOURCE[0]}, quoted or not, maybe through
+# realpath / readlink -f; dirname of it, or a cd to that (or to ${0%/*}; /.. and the like after it) and pwd.
+_ME = r'(?:\$0|\$\{0\}|\$\{BASH_SOURCE(?:\[0\])?\}|\$BASH_SOURCE)'
+_ME_ARG = (rf'"?(?P<src>{_ME})"?|"?\$\(\s*(?P<real>realpath(?:\s+-[es])?|readlink\s+-[fem])\s+(?:--\s+)?'
+           rf'"?(?P<rsrc>{_ME})"?\s*\)"?')
+SELF_DIR = re.compile(rf'\s*dirname\s+(?:--\s+)?(?:{_ME_ARG})\s*')
+SELF_CD = re.compile(rf'\s*cd\s+(?:-[PL]\s+)?(?:--\s+)?"?(?:\$\(\s*dirname\s+(?:--\s+)?(?:{_ME_ARG})\s*\)|'
+                     rf'\$\{{(?P<cut>0|BASH_SOURCE(?:\[0\])?)%/\*\}})(?P<rest>(?:/[\w.-]+)*/?)"?\s*'
+                     r'(?:>\s*/dev/null\s*)?(?:2>\s*&1\s*|&>\s*/dev/null\s*)?(?:&&|;)\s*'
+                     r'pwd(?:\s+(?P<phys>-P)|\s+-L)?\s*')
+SELF_CUT = re.compile(r'(?:0|BASH_SOURCE(?:\[0\])?)%/\*')
+PLAIN_DIR = re.compile(r'/[\w./@+:,%=-]*')
+
+
+def parse(text, me=None):
     """(every simple command of the text, also those inside $(..) `..` <(..); the text without heredoc bodies;
     names that get a value no reader can know; the pieces left unread at the 400-piece limit, which decide_text
     refuses or marks unknown: never a shorter command list without saying so)."""
     cmds, taint, queue, plain, done = [], set(), [(text, False)], None, 0
     while queue and done < 400:
         sub, array = queue.pop(0)
-        lx = Lex(sub)
+        lx = Lex(sub, me=me)
         done += 1
         plain = lx.plain() if plain is None else plain
         for c in lx.cmds:
@@ -913,13 +1017,15 @@ def variables(cmds, taint):
             if setter or len(found) == len(ws):
                 standalone.add(name)
         for n, x in enumerate(texts):
-            if x == 'for' and n + 1 < len(ws):
+            if x in ('for', 'select') and n + 1 < len(ws):   # select f in *: f is one of the words, as in a `for`
                 name = texts[n + 1]
                 if name and NAME.fullmatch(name) and n + 2 < len(ws) and texts[n + 2] == 'in':
                     vals.setdefault(name, []).extend((True, w) for w in ws[n + 3:])
                 elif name:
                     taint.add(name)
-            if x in TAINTERS and (x != 'printf' or '-v' in texts):
+            if x == 'select':
+                taint.add('REPLY')   # the line it reads
+            elif x in TAINTERS and (x != 'printf' or '-v' in texts):
                 taint.update(y for y in texts[n + 1:] if y and NAME.fullmatch(y))
                 taint.update(y for y in (indexed_name(w, True, False) for w in ws[n + 1:]) if y)   # read a[0]
         if runs_unseen_code(texts) or \
@@ -937,15 +1043,31 @@ def var_texts(name, env, stack=()):
         if base and name not in env['set'] and not hidden(base):
             return [base, HID] if env['open'] else [base]
         return [HID]
-    out = []
+    out, seen = [], set()
     for from_for, value in vals[name]:
+        if (from_for, tuple(value)) in seen:   # 2000 lines of `for f in lib/*.sh`: one value, read once
+            continue
+        seen.add((from_for, tuple(value)))
         texts = ['']
-        if from_for and any(not q and (k != 'L' or re.search(r'[{}*?\[]', t)) for k, t, q in value):
-            texts = [HID]   # for x in $LIST *.sh {a,b}: the shell makes the values, they are not in the text
+        if from_for and any(not q and (k != 'L' or re.search(r'[{}*?\[]', t) or GLOB.search(t))
+                            for k, t, q in value):
+            # for x in $LIST *.sh {a,b}: the shell makes the values, they are not in the text. A glob keeps what it
+            # shows (*.sh: hidden text, then .sh; "$PWD"/o*.sh: hidden, /o, hidden, .sh), so a script it names can
+            # be looked for (#1208); a word without one is hidden text as a whole ($LIST).
+            if any(k == 'L' and not q and (BRACE.search(t) or GLOB.search(t)) for k, t, q in value):
+                texts = [''.join((t if q else GLOB.sub(HID, BRACE.sub(HID, t))) if k == 'L' else HID
+                                 for k, t, q in value)]
+                GLOB_VALUES.update(t for t in texts if re.sub('[' + HID + WILD + ']', '', t))
+                if any(not re.sub('[' + HID + WILD + ']', '', t) for t in texts):
+                    GLOB_NAMES.add(name)   # for f in *: its value shows nothing, so the name says it is a glob's
+            else:
+                texts = [HID]
             value = ()
         for kind, text, _ in value:
             opts = [text] if kind == 'L' else var_texts(text, env, stack + (name,)) if kind == 'V' else \
                 [WILD if kind == 'M' else HID]
+            if kind == 'V' and text in GLOB_NAMES:
+                GLOB_NAMES.add(name)   # g="$f" in a `for f in *`: a copy is the glob's word too (#1208)
             texts = [a + b for a in texts for b in opts]
             if len(texts) > 32:
                 return [HID]
@@ -957,10 +1079,12 @@ def var_texts(name, env, stack=()):
 
 # Quoted text and $X values take no part in {a,b} expansion, quoted text also none in * ? [..] matching: their
 # characters are swapped for private ones while a word is put together, and swapped back when it is done.
-SHIELD_QUOTED = str.maketrans('{},.*?[', '')
+SHIELD_QUOTED = str.maketrans('{},.*?[(', '')
 SHIELD_VALUE = str.maketrans('{},.', '')
 UNSHIELD = {v: k for k, v in SHIELD_QUOTED.items()}
-GLOB = re.compile(r'[*?]|\[[^\]\s]+\]')
+# * ? [..], and the extglob patterns ?(..) *(..) +(..) @(..) !(..) (bash reads them as one word with extglob on,
+# and stops at a syntax error with it off: Lex keeps such a word whole, #1208)
+GLOB = re.compile(r'[?*+@!]\((?:[^()]|\([^()]*\))*\)|[*?]|\[[^\]\s]+\]')
 IFS = ' \t\n'
 
 
@@ -977,33 +1101,43 @@ def arith_code(env):
     return out
 
 
-def finish(tok, wild):
+def finish(tok, wild, globbed=False):
     """A word, once put together: an unquoted {a,b} or * ? [..] becomes hidden text (the shell fills it in from
-    the folder), and the word gets the WILD mark when it may come out as several words or as none."""
+    the folder), and the word gets the WILD mark when it may come out as several words or as none. A word made by
+    a glob (globbed: it holds a `for` value made by one) is noted as such (glob_mark)."""
+    star = '**' in tok
     while True:
         tok, k = BRACE.subn(HID, tok)
         if not k:
             break
-        wild = True
+        wild = globbed = True
     if GLOB.search(tok):
         wild = wild or GLOB.match(tok) is not None   # a leading * can match a file named like a flag
-        tok = GLOB.sub(HID, tok)
+        tok, globbed = GLOB.sub(HID, tok), True
     tok = tok.translate(UNSHIELD)
-    return tok + WILD if wild and WILD not in tok else tok
+    tok = tok + WILD if wild and WILD not in tok else tok
+    return glob_mark(tok, star) if globbed else tok
 
 
 def expand_word(w, bind):
     """The tokens one word becomes. Quoted text stays one piece. An unquoted $X with a known value is split at
     blanks (at $IFS when the text sets it). Unknown text is HID inside the word; when it is unquoted the shell may
     split it anywhere, so the word also gets the WILD mark: it may be no word at all, or several."""
-    out, cur, has, wild = [], '', False, False
+    out, cur, has, wild, globbed, by = [], '', False, False, False, []
     ifs = bind.get('IFS', IFS)
+    if w and w[0][0] == 'L' and not w[0][2] and re.match(r'~[+-](?=/|$)', w[0][1]):
+        w = [('H', '', True), ('L', w[0][1][2:], False)] + list(w[1:])   # ~+ is $PWD, ~- is $OLDPWD (#1208)
     for kind, text, quoted in w:
         if kind == 'L':
             cur += text.translate(SHIELD_QUOTED) if quoted else text
             has = True
             continue
         val = WILD if kind == 'M' else HID if kind == 'H' else bind.get(text, HID)
+        globbed = globbed or (kind == 'V' and (val in GLOB_VALUES or text in GLOB_NAMES))   # for f in *.sh; "$f"
+        if kind == 'V' and val in GLOB_VALUES:
+            by.append(text)   # for f in "$PWD"/sub/*: the words a loop value made by a glob makes
+        if kind == 'V' and not quoted and not hidden(val) and GLOB.search(val):
+            by.append(text)   # f=*; bash $f: the shell globs an unquoted value (the words it makes: GLOB_BY_NAME)
         if quoted or kind == 'M':
             cur += val.translate(SHIELD_QUOTED)
             has = True
@@ -1014,14 +1148,18 @@ def expand_word(w, bind):
             continue
         for k, part in enumerate(re.split('[' + re.escape(ifs) + ']+', val) if ifs else [val]):
             if k and has:
-                out.append(finish(cur, wild))
+                out.append(finish(cur, wild, globbed))
+                for n in by:
+                    GLOB_BY_NAME.setdefault(n, set()).add(out[-1])
             if k:
                 cur, has, wild = '', False, False
             if part:
                 cur += part.translate(SHIELD_VALUE)
                 has = True
     if has:
-        out.append(finish(cur, wild))
+        out.append(finish(cur, wild, globbed))
+        for n in by:
+            GLOB_BY_NAME.setdefault(n, set()).add(out[-1])
     return out
 
 
@@ -1130,15 +1268,64 @@ def head(toks):
     return got
 
 
+# A shell's own flags (bash, sh, dash, zsh, ksh, fish --help): the letters it knows, those that take the next word,
+# the long flags that take one (the rest are switches). -c: its text is the next word; -s: the script comes on stdin.
+SHELL_LETTERS = set('abBcCDeEfhHiklmnoOprsStTuvVxP')
+SHELL_VALUE_LETTERS = {'fish': 'Cdfo'}   # other shells: -o NAME, -O NAME (+o, +O the same)
+FISH_LETTERS = set('cCdfhilnopPvD')
+SHELL_LONG_VALUE = {'--rcfile', '--init-file', '--emulate'}
+FISH_LONG_VALUE = {'--command', '--init-command', '--debug', '--debug-output', '--features', '--profile',
+                   '--profile-startup'}
+
+
+def shell_flag(t, shell):
+    """How a shell reads a word that starts with - or + before its script: (the words after it that it takes, 's'
+    when it reads its commands from stdin (-s), whether the guard knows the flag). `--` and `-` end the flags."""
+    fish = shell == 'fish'
+    if re.fullmatch(r'--[A-Za-z][\w-]*(=.*)?', t, re.S):
+        name, eq, _ = t.partition('=')
+        takes = name in (FISH_LONG_VALUE if fish else SHELL_LONG_VALUE)
+        return (0 if eq or not takes else 1), '', True
+    m = re.fullmatch(r'([-+])([A-Za-z]+)', t)
+    if not m:
+        return 0, '', False
+    letters = m.group(2)
+    takes = sum(c in SHELL_VALUE_LETTERS.get(shell, 'oO') for c in letters)
+    stdin = 's' if m.group(1) == '-' and 's' in letters and 'c' not in letters and not fish else ''
+    return takes, stdin, set(letters) <= (FISH_LETTERS if fish else SHELL_LETTERS)
+
+
 def head_of(toks):
     i, via, prev_flag, script_next = 0, set(), False, False
+    skip, shell, ended, rc = 0, '', False, False
     while i < len(toks):
         t = toks[i]
         base = os.path.basename(t)
-        if prev_flag:
+        if skip:   # the word a shell flag takes (-o pipefail, -O extglob, --rcfile f)
+            skip -= 1
+            via.add(f'took:{i}')   # not a flag of its own: `bash --rcfile -c x.sh` runs x.sh
+            if rc:
+                via.add(f'rc:{i}')   # --rcfile F, --init-file F: the shell runs F (shell_start_reason)
+            rc = False
+        elif script_next and ended:
+            return i, via
+        elif script_next and t in ('--', '-'):   # the next word is the script, whatever it looks like
+            ended = True
+        elif script_next and (t[:1] in '-+' and len(t) > 1 and not hidden(t[:2]) or t.startswith(('-', '+')) and
+                              hidden(t)):
+            # bash -e o*.sh, bash -i x.sh, bash +O nullglob x.sh: the shell's own flags, read by its own rules (#1208)
+            skip, stdin, known = shell_flag(t, shell)
+            rc = skip and shell != 'fish' and t in ('--rcfile', '--init-file')
+            if shell != 'fish' and t.startswith(('--rcfile=', '--init-file=')):
+                via.add(f'rc=:{i}')
+            if stdin:
+                return None, via
+            if not known:
+                via.add('odd_flag')   # a flag the guard cannot read: what it takes is not known
+        elif prev_flag:
             prev_flag = False
-        elif is_assign(t) or t in ('export', 'local', 'declare'):
-            pass
+        elif (is_assign(t) or t in ('export', 'local', 'declare')) and not script_next:
+            pass   # after a shell it is the script: `bash a=b.sh` runs the file a=b.sh (#1208)
         elif t == 'function':   # function NAME { ..
             i += 1
         # A wrapper only under its own name or in a system folder (`./sudo` is a file of the project), and not as
@@ -1146,14 +1333,14 @@ def head_of(toks):
         elif base in WRAPPERS and not script_next and ('/' not in t or os.path.dirname(t) in STD_BINS):
             if base in SHELLS or base in ('source', '.'):
                 via.add('shell')
-                script_next = base != 'busybox'
+                script_next, shell = base != 'busybox', base
             if base in ('eval', 'xargs'):
                 via.add(base)
         elif t.startswith('-'):
             prev_flag = t in ARG_FLAGS
-        elif is_dur(t):
+        elif is_dur(t) and (not script_next or t == '{}'):   # `timeout 5 ..`; after a shell `bash 5` runs 5
             pass
-        elif base == 'uv' and i + 1 < len(toks) and toks[i + 1] == 'run':
+        elif base == 'uv' and not script_next and i + 1 < len(toks) and toks[i + 1] == 'run':
             i += 1
             via.add('shell')
         else:
@@ -1196,12 +1383,19 @@ def forms(tok):
     return out
 
 
+_SPELLS = {}   # spells(): a word's expression, made once (a script read whole asks ~500 000 times, of ~1000 words)
+
+
 def spells(tok, want):
     """Whether a word is `want`, or has hidden parts that can make it so."""
     if not hidden(tok):
         return tok == want
-    rx = '.*'.join(re.escape(x) for x in re.split(f'[{HID}{WILD}]+', tok))
-    return re.fullmatch(rx, want, re.S | re.I) is not None
+    rx = _SPELLS.get(tok)
+    if rx is None:
+        if len(_SPELLS) > 20_000:
+            _SPELLS.clear()
+        rx = _SPELLS[tok] = re.compile('.*'.join(re.escape(x) for x in re.split(f'[{HID}{WILD}]+', tok)), re.S | re.I)
+    return rx.fullmatch(want) is not None
 
 
 def seg_match(segs, pat, more):
@@ -2248,6 +2442,53 @@ def unread(path, any_file=True):
                           f'Split the file, or run the part you need from a file under {mb} MB.')
 
 
+def fed_file_text(path):
+    """(text, why) of a file whose text a shell or an interpreter gets on stdin (`cat f | bash`, each file `cat o*.sh
+    | bash` names, `bash < f`): why refuses a file that is there but gives no text to read: one read_text() cannot
+    read whole (unread), one that is no regular file (a named pipe, socket or device: its text comes only while the
+    command runs), and one with a NUL byte (bash skips the line with the NUL and runs the lines after it; read_text()
+    gives no text for it). (None, None) for no file, /dev/null and a big file that names nothing (unread)."""
+    text = read_text(path)
+    if text is not None and '\0' not in text:
+        return text, None
+    if text is None:
+        why = unread(path)
+        if why or not os.path.exists(path) or os.path.realpath(path) == os.devnull:
+            return None, why
+    name = redact(os.path.basename(path))
+    if not os.path.isfile(path):
+        return None, reason(f'the file {name} goes to a shell or interpreter as its script, and it is no regular '
+                            'file (a named pipe, socket or device): its text comes only while the command runs',
+                            'Write the text to a regular file, look at it, and run that file.')
+    if text is None:
+        try:
+            with open(path, 'rb') as f:
+                if b'\0' not in f.read(8192):
+                    return None, None   # a file over MAX_FILE that names no token (unread)
+        except OSError:
+            return None, None
+    return None, reason(f'the file {name} goes to a shell or interpreter as its script, and it holds a NUL byte: '
+                        'the guard reads no text from it, and bash skips the line with the NUL and runs the lines '
+                        'after it', 'Take the NUL bytes out of the file, or run the text you need from a file of '
+                        'its own.')
+
+
+def glob_shown(tok):
+    """A glob's word as a refusal shows it (a WILD at its end only says "words", as name_files() reads it)."""
+    return shown_name(tok[:-1] if tok.endswith(WILD) and hidden(tok[:-1]) else tok)
+
+
+def lost_glob_reason(tok):
+    """A glob of files a shell gets, named from the folder the command is in, after a `cd` to a folder the guard
+    cannot know (cd "$X" && cat *.sh | bash, bash < *.sh, eval "$(cat *.sh)"): what the named file gets
+    (lost_folder_reason), for each file the glob can be there (#1387 round 3). None for a path from /."""
+    if os.path.isabs(os.path.expanduser(tok)):
+        return None
+    return reason(f'it hands a shell the files the glob {glob_shown(tok)} names in the folder it is in, after a '
+                  '`cd` to a folder the guard cannot know (a variable, $(..), or a glob it could not check)',
+                  'Write the folder out (cd /full/path), or give the files\' full path.')
+
+
 def script_like(path, unopened=True):
     """A file that looks like a script (its name, the executable bit, a `#!` line) and is no compiled binary.
     unopened: the answer for a file the guard cannot open (True where a shell or interpreter runs it)."""
@@ -2322,7 +2563,8 @@ def file_reason(path, ctx, force_shell=False):
     memo = ctx.setdefault('memo', {})
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
-           ctx.get('fn_texts', ()))
+           ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
+           ctx.get('me') if ctx.get('sourcing') else None)
     if key not in memo:
         memo[key] = None   # a script that runs itself: the run that is being read already answers for it
         memo[key] = deep_reason(path, ctx) if ctx['depth'] >= MAX_DEPTH else file_reason_now(path, ctx, force_shell)
@@ -2361,7 +2603,12 @@ def file_reason_now(path, ctx, force_shell):
     text = body(path, ctx)
     if text is None:
         return unread(path, any_file=force_shell)
-    sub_ctx = dict(ctx, depth=ctx['depth'] + 1, raw=text, nest=0, script=os.path.basename(path))
+    # $0 and ${BASH_SOURCE[0]} in it (Lex.self_dir): the script's own path; a sourced script keeps its caller's $0
+    me = ctx.get('me') or (None, None, None, None)
+    me = (me[0], os.path.dirname(path), me[2], path) if ctx.get('sourcing') else \
+        (os.path.dirname(path), os.path.dirname(path), path, path)
+    sub_ctx = dict(ctx, depth=ctx['depth'] + 1, raw=text, nest=0, script=os.path.basename(path), me=me,
+                   sourcing=False, file_text_nest=1 if ctx.get('sourcing') else None)
     inner = decide_text(text, sub_ctx, scan_raw=False)
     if inner:   # say what in the script is refused, not only that something is
         what = inner[len(PREFIX):] if inner.startswith(PREFIX) else inner
@@ -3420,7 +3667,7 @@ def sed_reason(args, ctx, own, fed):
     return None
 
 
-def data_token(tok, ctx, runs=False):
+def data_token(tok, ctx, runs=False, copy=False, reads=True):
     """The guarded token in a file that cat/cp/.. hand on: its text as read_text() gives it, so data over MAX_FILE or
     that cannot be opened passes unread (lockout care), whatever its name (`cat app.js | gzip`). Only in a run
     position, where a shell or interpreter runs the text (`cat f | grep x | bash`, `eval "$(cat f)"`; runs: the
@@ -3431,8 +3678,17 @@ def data_token(tok, ctx, runs=False):
     ends_text) passes; elsewhere the refusal names the way out (`< msg.md`). A copy under a name the text runs is
     read where it is written (segment_reason)."""
     runs = runs or ctx.get('feeds_code')
-    for d in [] if hidden(tok) else folders(ctx):
-        p = resolve_path(tok, d)
+    paths = [resolve_path(tok, d) for d in folders(ctx)] if not hidden(tok) else []
+    # cat o*.sh | bash, eval "$(cat *)", cp o*.sh q.sh, cat o*.sh > q: each file the glob can be (#1208); also any
+    # name with hidden parts down a pipe into what runs it (cat "$PWD/x.sh" | bash). In $(..) and at a copy only a
+    # glob's word (glob_made): another hidden name there ("$(cat /tmp/out_$N.json)") is what a variable can name.
+    sub = (ctx.get('cmd') or {}).get('sub')
+    if hidden(tok) and reads and (runs or copy) and (glob_made(tok, ctx)[0] or runs and not sub):
+        found, why = name_files(tok, ctx)
+        if why:
+            return f'whatever {shown_name(tok)} can be (the guard could not check every file it can be: {why})'
+        paths = [p for p, _, _ in found or ()]
+    for p in paths:
         f = facts(p, ctx, ('named',))
         t = f['named'] if f['text'] else runs and file_token(p)
         if t:
@@ -3570,8 +3826,26 @@ def data_gate(word, args, ctx, own, fed, loose):
     if not tok and (ctx.get('leak') and (word in TEXT_FILTERS or ctx.get('feeds_code')) or word in COPIERS):
         # cat x | ..: the file's text goes on; cp x run.sh: it gets a name the next word may run; sort x | bash,
         # nl x | cut -f2 | at now: whatever the filter, the text that goes on comes from the files it reads
-        tok = next((t for t in (data_token(a, ctx) for a in args if not a.startswith('-')) if t), None)
+        copy = word in COPIERS or bool(ctx.get('targets'))   # the text gets a name the text may run later
+        if ctx.get('feeds_code') and ctx.get('cwd_lost') and not ctx.get('guess') and word in READERS:
+            # cd "$X" && cat x.sh | bash, eval "$(cat x.sh)": x.sh of a folder the guard cannot know (#1208)
+            # (a glob's word too: each file it can be there, #1387 round 3)
+            tok = next((f'whatever {glob_shown(a)} is in the folder a `cd` went to that the guard cannot know'
+                        for a in args if not a.startswith('-') and (not hidden(a) or glob_made(a, ctx)[0])
+                        and not std_stream(a) and not os.path.isabs(os.path.expanduser(a))), None)
+        reads = word in TEXT_FILTERS | COPIERS | {'tee'}   # basename o*.sh reads no file: its words are names
+        tok = tok or next((t for t in (data_token(a, ctx, copy=copy, reads=reads) for a in args
+                                       if not a.startswith('-')) if t), None)
         moved = word in COPIERS
+    if not tok and word in ('echo', 'printf') and ctx.get('feeds_code') and (ctx.get('cmd') or {}).get('sub'):
+        # bash $(echo *), eval "$(echo o*.sh)": the words a glob makes are file names, and the text they go into
+        # runs them; read each file the glob can be as a script (#1208)
+        words = (ctx.get('cmd') or {}).get('words', ())
+        names = any(k == 'L' and not q and GLOB.search(t) for w in words for k, t, q in w)   # a glob, no {1..20}
+        r = names and next((r for a in args if hidden(a) and glob_made(a, ctx)[0]
+                            for r in [hidden_name_reason(a, dict(ctx, guess=True))] if r), None)
+        if r:
+            return r
     if not tok and ctx.get('leak') and word in TEXT_FILTERS | {'tee'} and REFUSE_SCRIPTS \
             and (ctx.get('feeds_code') or not ctx.get('quiet')):   # sort < q.txt | bash: a line of its stdin
         tok = refuse_script_named(ctx.get('stdin') or '')
@@ -3814,6 +4088,246 @@ def cmd_files(tok, ctx, via_shell):
     return out
 
 
+# files a hidden script name can be (each read whole); entries of one folder the guard lists (an 81 000-entry /tmp
+# lists in 0.06 s; each folder is listed once per command, kept in ctx['listings'])
+NAME_READ, NAME_SCAN = 64, 200_000
+# Words a glob made (* ? [..] {a,b} @(..), also from a `for`/`select` value made by one, or an unquoted $f whose value
+# is a glob), and those with a `**`: their hidden text is the folder's to fill in, so a name of only wildcards
+# (`bash *`) is each file there, not a name the guard cannot know (`bash "$X"`). Filled while words are put together
+# (finish, expand_word; the `for` values and names in var_texts), emptied by decide() only: never while one command
+# is read. Past GLOB_CAP words no more are noted, and GLOB_OVER says so: then every name of only wildcards refuses
+# (name_files). A word noted by mistake (the same text from a variable) is only read more.
+GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME = set(), set(), set(), set(), [], {}
+GLOB_CAP = 200_000
+# shopt -s nocaseglob makes a glob match without regard to case: names are always matched so (it only reads more)
+GLOB_FLAGS = re.S | re.I
+
+
+def glob_mark(tok, star=False):
+    """Note a word as made by a glob (star: by a `**`); the word itself."""
+    if len(GLOBBED) >= GLOB_CAP and tok not in GLOBBED:
+        GLOB_OVER[:] = [True]
+        return tok
+    GLOBBED.add(tok)
+    if star:
+        GLOBSTAR.add(tok)
+    return tok
+
+
+def glob_made(tok, ctx):
+    """(made by a glob, by a `**`): the word was noted so (glob_mark) and its command shows a glob or a `for` value
+    made by one, so a word of the same text from elsewhere (`done < <(..)`, "$X") is not taken for one."""
+    words = (ctx.get('cmd') or {}).get('words', ())
+    seen = tok in GLOBBED and any((k == 'L' and not q and (GLOB.search(t) or BRACE.search(t))) or
+                                  (k == 'V' and (t in GLOB_NAMES or tok in GLOB_BY_NAME.get(t, ())))
+                                  for w in words for k, t, q in w)
+    return seen, seen and tok in GLOBSTAR
+
+
+def shown_name(tok):
+    """A word with hidden parts as a refusal shows it: `*` for each hidden part."""
+    return redact(re.sub('[' + HID + WILD + ']+', '*', tok))
+
+
+def hidden_levels():
+    """The folder levels a part of a path made only of hidden text stands for (`*/`, "$PWD/"): none (the folder
+    itself, as $PWD is) and one (a folder in it). More levels: the `**` of globstar (all), or a variable that holds
+    `a/b`, which is a name the guard cannot know, as `bash "$X"` is."""
+    return (0, 1)
+
+
+class NameOver(Exception):
+    """A search for the files a hidden name can be stopped at a limit."""
+
+
+def name_files(tok, ctx, exe=False, dirs=False, each=False):
+    """(matches, why) for a script word with hidden parts (a glob, $((..)), "$PWD/a/x.sh", a `for` over a glob):
+    matches are [(path, folder, shown)], each file (dirs: each folder) it can name below each folder the command
+    may run in, found part by part along the path (any depth, `..` too; letters of any case, as nocaseglob matches).
+    why: the limit that stopped the search (a folder of more than NAME_SCAN entries, more than NAME_READ matches,
+    more glob words than the guard notes): the caller refuses rather than check some of them. (None, None) when the
+    word shows nothing of the file's name and is no glob (`"$X"`, `"$D/$F"`, `$X.`): a script the guard cannot
+    name, as before. exe: only executable files (run as a command). each: every name the glob makes, also two names
+    of one file (a symlink to another match) and a file that is no regular one (a named pipe), as `cat o*.sh` reads
+    each (#1387 round 3); else one name per file. Each folder is listed once per command, and the same question is
+    answered once (ctx 'listings', 'names'); out of time, it raises Slow."""
+    core = tok[:-1] if tok.endswith(WILD) and hidden(tok[:-1]) else tok   # a WILD at the end only says "words"
+    core = re.sub('/{2,}', '/', core)
+    (globbed, star), parts = glob_made(tok, ctx), core.split('/')
+    if not globbed and not re.sub('[' + HID + WILD + r'.]', '', parts[-1]):
+        if GLOB_OVER:   # glob words past the cap were not noted: this one may be a glob's
+            return None, f'more than {GLOB_CAP} glob words in one command'
+        return None, None
+    key = (core, tuple(folders(ctx)), exe, dirs, star, each)
+    names = ctx.get('names')
+    if names is not None and key in names:
+        return names[key]
+    got = name_files_now(core, parts, star, ctx, exe, dirs, each)
+    if names is not None:
+        names[key] = got
+    return got
+
+
+def name_files_now(core, parts, star, ctx, exe, dirs, each=False):
+    pure = re.compile('[' + HID + WILD + ']+')
+    level = [('/', d, '/') for d in folders(ctx)[:1]] if core.startswith('/') else [(d, d, '') for d in folders(ctx)]
+    parts = parts[1:] if core.startswith('/') else parts
+    listings = ctx.get('listings')
+    listings = {} if listings is None else listings
+    stop = ctx.get('stop_at')
+
+    def listing(at):   # [(name, path, is a folder)], each folder once per command
+        got = listings.get(at)
+        if got is None:
+            got = []
+            try:
+                with os.scandir(at) as it:
+                    for k, e in enumerate(it):
+                        if k >= NAME_SCAN:
+                            got = f'a folder of more than {NAME_SCAN} entries to look through'
+                            break
+                        if not k % 4096 and stop is not None and time.monotonic() > stop:
+                            raise Slow()
+                        got.append((e.name, e.path, is_dir(e)))
+            except OSError:
+                got = []
+            listings[at] = got
+        if isinstance(got, str):
+            raise NameOver(got)
+        return got
+
+    def folders_below(at, seen):   # `**`: the folder and every folder below it, each once
+        out, todo = [], [at]
+        while todo:
+            d = todo.pop()
+            real = os.path.realpath(d)
+            if real not in seen:
+                seen.add(real)
+                out.append(d)
+                todo += [p for _, p, isdir in listing(d) if isdir]
+        return out
+
+    try:
+        for k, part in enumerate(parts):
+            if stop is not None and time.monotonic() > stop:
+                raise Slow()
+            last, nxt, seen = k == len(parts) - 1, [], set()
+            for at, d, shown in level:
+                if not hidden(part):
+                    nxt.append((resolve_path(part, at) if part else at, d, shown + part + '/'))
+                    continue
+                spots = folders_below(at, seen) if star else [at]
+                rel = {p: '' if p == at else os.path.relpath(p, at) + '/' for p in spots}
+                if pure.fullmatch(part) and not last and star:   # **/: the folder or any folder below it
+                    nxt += [(p, d, shown + rel[p]) for p in spots]
+                    continue
+                if pure.fullmatch(part) and not last:   # */, "$PWD/": the folder itself or one in it
+                    nxt += [(at, d, shown)] if 0 in hidden_levels() else []
+                    if 1 not in hidden_levels():
+                        continue
+                rx = re.compile(''.join('.*' if pure.fullmatch(x) else re.escape(x)
+                                        for x in re.split('([' + HID + WILD + ']+)', part) if x), GLOB_FLAGS)
+                nxt += [(path, d, shown + rel[p] + name + '/') for p in spots for name, path, isdir in listing(p)
+                        if (last or isdir) and rx.fullmatch(name)]
+            uniq = {}
+            for x in nxt:
+                if last or os.path.isdir(x[0]):
+                    uniq.setdefault((os.path.normpath(x[0]), x[1]), x)
+            level = list(uniq.values())
+    except NameOver as e:
+        return None, str(e)
+    out, seen = [], set()
+    for p, d, shown in level:
+        if each:   # a broken symlink: cat fails on it and prints nothing
+            ok = os.path.exists(p) and not os.path.isdir(p)
+        else:
+            ok = os.path.isdir(p) if dirs else os.path.isfile(p) and (not exe or os.access(p, os.X_OK))
+        key = p if each else os.path.realpath(p)
+        if ok and key not in seen:
+            seen.add(key)
+            out.append((p, d, shown.rstrip('/') or '/'))
+    if len(out) > NAME_READ:
+        return None, f'more than {NAME_READ} files it can be'
+    return out, None
+
+
+def glob_texts(word, ctx, cmd=None):
+    """(the texts of every file a glob's word can be, why the guard could not check them all) for a file whose text
+    goes on (cp o*.sh q.sh, cat o*.sh > q, tee q < o*.sh): [] and None for a word that is no glob's (glob_made).
+    cmd: the command whose words show the glob (a redirect's word), else the one being read."""
+    c = ctx if cmd is None else dict(ctx, cmd=cmd)
+    if not hidden(word) or not glob_made(word, c)[0]:
+        return [], None
+    found, why = name_files(word, c)
+    if why:
+        return [], why
+    return [t for p, _, _ in found or () for t in [read_text(p)] if t is not None], None
+
+
+def is_dir(entry):
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False
+
+
+def name_limit(tok, why, what='the name of the script it runs'):
+    """The refusal for a script name the guard could not check in full: a limit stopped it (#1208)."""
+    return reason(f'{what} ({shown_name(tok)}) is a glob or text the shell makes, and the '
+                  f'guard could not check every file it can be: {why}',
+                  'Write the script name out (or run it from a folder that holds fewer files).')
+
+
+def hidden_name_reason(tok, ctx, exe=False):
+    """Why a shell (or exe: a path run as a command) refuses a script word whose name it cannot spell out: a file
+    it can name holds what this guard refuses, or the guard could not check every file it can name (a limit, or
+    matches it could only look through for tokens, too deep). None when each match was read and none does, or when
+    the word shows nothing of itself (`"$X"`: the caller notes a script the guard cannot name)."""
+    files, why = name_files(tok, ctx, exe)
+    if why:
+        return name_limit(tok, why)
+    if files and ctx['depth'] >= MAX_DEPTH:
+        return name_limit(tok, 'a script that scripts run names it, too deep for the guard to read what it can be')
+    for p, d, shown in files or ():
+        # run as a command, a text file without a `#!` line is run by the shell itself
+        r = file_reason(p, dict(ctx, cwd=d), force_shell=not exe or facts(p, ctx).get('bang') is None)
+        if r:
+            what = r[len(PREFIX):] if r.startswith(PREFIX) else r
+            return PREFIX + (f'the name of the script it runs is a glob or text the shell makes, and it can be '
+                             f'{redact(shown)}: {what}')
+    return None
+
+
+PATH_WORD = re.compile(r'[\w.@+~%s%s-]+(?:/[\w.@+%s%s-]+)+' % (HID, WILD, HID, WILD))   # sub/x.sh, ./o*.sh
+
+
+def lost_folder_reason(tok, ctx):
+    """A script named from the folder the command is in, after a `cd` to a folder the guard cannot know (`cd "$X"`,
+    `cd "$(..)"`, a glob it could not check): the file may be any file of that name anywhere (#1208)."""
+    if not ctx.get('cwd_lost') or ctx.get('guess') or os.path.isabs(os.path.expanduser(tok)) \
+            or tok.startswith((HID, WILD)):   # guess: text read as shell only in case it is (sed 's/^/ /')
+        return None
+    return reason(f'it runs the script {shown_name(tok)} by a name from the folder it is in, after a `cd` to a '
+                  'folder the guard cannot know (a variable, $(..), or a glob it could not check)',
+                  'Write the folder out (cd /full/path), or give the script\'s full path.')
+
+
+def shell_start_reason(toks, h, via, ctx):
+    """A file a shell runs before its script: the F of --rcfile F / --init-file F (also --rcfile=F; bash runs it
+    when the shell is interactive, the guard reads it either way) and BASH_ENV=F / ENV=F set in front of the shell.
+    Read as a script the shell runs, a hidden name as each file it can be (#1208)."""
+    words = [toks[int(v[3:])] for v in via if v.startswith('rc:')]
+    words += [toks[int(v[4:])].partition('=')[2] for v in via if v.startswith('rc=:')]
+    words += [t.partition('=')[2] for t in toks[:len(toks) if h is None else h]
+              if re.match(r'(?:BASH_ENV|ENV)=.', t)]
+    for w in words:
+        r = hidden_name_reason(w, ctx) if hidden(w) else next(
+            (r for p, d in cmd_files(w, ctx, True) for r in [file_reason(p, dict(ctx, cwd=d), True)] if r), None)
+        if r:
+            return r
+    return None
+
+
 def flag_values(toks, h):
     """The words head() took as the value of a wrapper's flag (`sudo -u NAME`). Which flags take a value depends
     on the wrapper, so such a word may be the command word itself (`env -i bash x.sh`, `bash -e x.sh`)."""
@@ -3958,6 +4472,19 @@ def start_files(ctx):
     return None
 
 
+_NAMES_CODEX = {}
+
+
+def names_codex(raw):
+    """Whether a text names codex: asked once per text (a long script asks it of each of its lines)."""
+    got = _NAMES_CODEX.get(raw)
+    if got is None:
+        if len(_NAMES_CODEX) > 256:
+            _NAMES_CODEX.clear()   # a cache of a pure function: clearing it changes no answer
+        got = _NAMES_CODEX[raw] = re.search(r'(?<![\w-])codex(?![\w-])', raw, re.I) is not None
+    return got
+
+
 def nested_agent(toks, h, ctx):
     """Why this command word starts an agent session without this machine's hooks, or None."""
     if h is None:
@@ -3977,7 +4504,7 @@ def nested_agent(toks, h, ctx):
                 return (f'`{os.path.basename(toks[j])}` behind a word the guard cannot read (`env $(..)`, `$X`), '
                         f'which may set {NO_HOOKS_ENV}, starts a session that may run without this machine\'s hooks')
             return nested_agent(toks, j, ctx)
-        if re.search(r'(?<![\w-])codex(?![\w-])', ctx.get('raw') or '', re.I) and codex_sub(args) not in CODEX_SAFE:
+        if names_codex(ctx.get('raw') or '') and codex_sub(args) not in CODEX_SAFE:
             return ('a program the guard cannot name, in a command that names codex (`$(which codex) exec`), may start '
                     'an agent session that runs no Claude Code hooks')
         kind, shown = 'maybe', 'a program the guard cannot name'
@@ -4066,7 +4593,13 @@ def segment_reason(toks, ctx, loose):
         if r:
             return r
     flow = ctx['flow']
+    r = 'shell' in via and shell_start_reason(toks, h, via, ctx)   # bash --rcfile f -i, BASH_ENV=f bash x.sh
+    if r:
+        return r
     for j in flag_values(toks, h):   # the other reading: the flag takes no value and the word starts the command
+        r = 'shell' in via and hidden(toks[j]) and hidden_name_reason(toks[j], ctx)   # bash -o o*.sh (#1208)
+        if r:
+            return r
         base = os.path.basename(toks[j])
         if base in SHELLS or base in NET_CLIENTS or base in TEXT_ARGS or base in AWKS or INTERPRETERS.match(base) \
                 or is_gh(toks[j], ctx) or (not hidden(toks[j]) and cmd_files(toks[j], ctx, True)) \
@@ -4102,10 +4635,15 @@ def segment_reason(toks, ctx, loose):
     lost = h is not None and not (shellish or gh_word or interp or kind in DATA or kind in NET_CLIENTS
                                   or kind in TEXT_ARGS or kind == 'git' or gh_as is not None)
     texts = []   # words that are shell text themselves
-    if 'eval' in via and h is not None:
-        texts.append(' '.join(toks[h:]))
+    if 'eval' in via and h is not None:   # eval bash x.sh: the text is what follows eval, not the command word
+        at = max((i for i in range(h) if os.path.basename(toks[i]) == 'eval'), default=h - 1)
+        texts.append(' '.join(toks[at + 1:]))
+    guesses = set()   # words read as shell text only in case they are (loose, a word the guard does not know)
+    foreign = set()
     if (shellish and not interp) or loose or kind in TEXT_ARGS or lost:
-        texts += [t for t in toks if SHELL_TEXT.search(t)]   # also behind a word the guard does not know (sg -c ..)
+        words = [t for t in toks if SHELL_TEXT.search(t)]   # also behind a word the guard does not know (sg -c ..)
+        texts += words
+        guesses = set() if (shellish and not interp) or kind in TEXT_ARGS else set(words) - set(texts[:-len(words)])
     elif h is not None and re.search(r'\s', toks[h]):   # env -S ".." and other wrappers that take one string
         texts.append(toks[h])
     for t in toks[:h] if h is not None else toks:   # --split-string=".." and the like
@@ -4124,6 +4662,11 @@ def segment_reason(toks, ctx, loose):
             srcs = file_writes(toks, h, ctx)[1] if kind in FILE_WRITERS else \
                 code_args(said, kind.startswith('perl'), script=True)[1] if perlish else said
             filed += [ctx['stdin']] if ctx.get('stdin') else []
+            for a in (a for a in srcs if not a.startswith('-') and hidden(a)):   # cp o*.sh q.sh: every match (#1208)
+                got, why = glob_texts(a, ctx)
+                if why:
+                    return name_limit(a, why, 'it writes under a name the same command runs')
+                filed += got
             for a in (a for a in srcs if not a.startswith('-') and not hidden(a)):
                 text = read_named(a, ctx)
                 tok = text is None and named_file(a, ctx)
@@ -4141,12 +4684,19 @@ def segment_reason(toks, ctx, loose):
                               'scripts only, not code', 'Run the calls as gh commands the guard can read.')
         else:
             texts += made + filed
+            guesses |= set(filed) - set(made)   # a file's text, read as shell in case it is the script (#1208)
+            foreign |= set(made + filed)   # another file's text: its $0 is not this script's
             proven = True
     ctx = dict(ctx, writes='', feeds_script='', proven=proven, written_at=(ctx['depth'], ctx.get('nest')))
     texts += [t.replace('\\n', '\n') for t in texts if '\\n' in t]   # printf 'a\ngh ..' | sh
+    foreign |= {t.replace('\\n', '\n') for t in foreign}
+    guesses |= {t.replace('\\n', '\n') for t in guesses}
     inner = dict(ctx, nogate=True) if lost and not loose else ctx   # the gate below speaks for the whole command
     for text in dict.fromkeys(texts):
-        r = text and decide_text(text, inner)
+        r = text and decide_text(text, dict(inner, guess=text in guesses or inner.get('guess'),
+                                            me=None if text in foreign else inner.get('me'),
+                                            file_text_nest=inner.get('nest', 0) + 1 if text in foreign else
+                                            inner.get('file_text_nest')))
         if r and lost and not loose and text in toks[h + 1:]:   # -m/--what/-p text of a tool the guard does not know
             what = r[len(PREFIX):] if r.startswith(PREFIX) else r
             return PREFIX + (f'an argument of `{redact(word)}`, a tool the guard does not know, is text that reads as '
@@ -4238,13 +4788,33 @@ def segment_reason(toks, ctx, loose):
             if any(hidden(t) for t in toks[h:]):
                 flow['unknown'] = 'eval'
             return None
-        if any(re.fullmatch(r'-[A-Za-z]*c', t) for t in toks[:h]):   # sh -c word: the word is the whole text
-            return None if SHELL_TEXT.search(toks[h]) else decide_text(toks[h], ctx)
+        if 'odd_flag' in via:   # bash -$X x.sh, zsh -9 x.sh: which word is the script is not known (#1208)
+            return reason('a shell gets a flag the guard cannot read (made at run time, or one it does not know), so '
+                          'it cannot tell which of the words after it is the script the shell runs',
+                          'Write the shell\'s flags out (bash -e, -o NAME, -O NAME), or drop them.')
+        if any(re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', t) and f'took:{i}' not in via for i, t in enumerate(toks[:h])):
+            # sh -c word: the word is the text (not a -c that --rcfile takes); $0 there is the word after it
+            return None if SHELL_TEXT.search(toks[h]) else decide_text(toks[h], dict(ctx, me=None))
+        r = lost_folder_reason(toks[h], ctx)
+        if r:
+            return r
+        # `. f` / `source f`: f runs in this shell, so its $0 is the caller's (file_reason_now)
+        src = dict(ctx, sourcing=any(os.path.basename(t) in ('source', '.') for t in toks[:h]))
         files = [] if hidden(toks[h]) else cmd_files(toks[h], ctx, True)
         for p, d in files:
-            r = file_reason(p, dict(ctx, cwd=d), force_shell=True)
+            r = file_reason(p, dict(src, cwd=d), force_shell=True)
             if r:
                 return r
+        r = hidden(toks[h]) and hidden_name_reason(toks[h], src)   # bash o*.sh, bash "$PWD/x.sh" (#1208)
+        if r:
+            return r
+        if toks[h].endswith(WILD) and hidden(toks[h]):   # bash $OPTS x.sh: $OPTS may be no word, or flags
+            for w in toks[h + 1:]:
+                r = hidden_name_reason(w, ctx) if hidden(w) else next(
+                    (r for p, d in cmd_files(w, ctx, True) for r in [file_reason(p, dict(ctx, cwd=d), True)] if r),
+                    None)
+                if r:
+                    return r
         if not files and not SHELL_TEXT.search(toks[h]):
             flow['unknown'] = 'a script that is not there to read (written later, or named by a variable)'
         return None
@@ -4271,8 +4841,12 @@ def segment_reason(toks, ctx, loose):
                 return r
         return git_gate(args, ctx, own, fed)
     # Every other command word: a script file the guard can read, a function, or a word it does not know.
+    r = PATH_WORD.fullmatch(toks[h]) and lost_folder_reason(toks[h], ctx)   # cd "$X" && ./x.sh
+    if r:
+        return r
     if hidden(toks[h]):
-        return launcher_gate(toks, h, ctx, own, fed, loose)
+        r = '/' in toks[h] and hidden_name_reason(toks[h], ctx, exe=True)   # ./o*.sh, "$PWD/x.sh" (#1208)
+        return r or launcher_gate(toks, h, ctx, own, fed, loose)
     if toks[h] in ctx.get('funcs', ()) or expansions:
         if own or fed:   # its body is in the text and was read; the words it gets may go anywhere
             flow['free'] = own or fed
@@ -4670,6 +5244,9 @@ def stdin_of(cmd, env, ctx):
         words = redir_texts(op, w, env)
         word = words[0] if len(words) == 1 else HID   # a variable with several values: not known
         text = word if op == '<<<' else read_named(word, ctx)
+        if text is None and op == '<' and ctx is not None:   # < o*.sh: the file the glob makes (#1208)
+            got, why = glob_texts(word, ctx, {'words': [w]})
+            text = '\n'.join(got) if got and not why else None
         if text is None:
             return None
         parts.append(text)
@@ -4688,8 +5265,8 @@ def fed_texts(cmd, env, ctx):
         if op in ('<<<', '<'):
             for word in redir_texts(op, w, env):
                 text = word if op == '<<<' else read_named(word, ctx)
-                if text and text not in out:
-                    out.append(text)
+                texts = [text] if text or op == '<<<' else glob_texts(word, ctx, {'words': [w]})[0]
+                out += [t for t in texts if t and t not in out]
     return out
 
 
@@ -5125,12 +5702,46 @@ def fed_all(opts):
     return out
 
 
+UNORDERED = ('several files a glob names, joined in an order the guard cannot know, where the text of one runs on '
+             'into the next (an open quote, heredoc, group, loop or `|` at its end, or no newline)')
+
+
+def ends_whole(text):
+    """Whether a shell text ends where a new command starts, so the text after it is read as commands of their own
+    whatever it is: empty, or ending in a newline with no open quote, heredoc, `\\` line, ( .. ) or { .. group,
+    loop, `if` or `case` and no `|` at its end. Files a glob names are joined in an order the guard cannot know
+    (the locale, GLOBSORT): only such texts run the same commands in any order (#1208, #1387 with the pipe rule)."""
+    if not text:
+        return True
+    if not text.endswith('\n'):
+        return False
+    lx = Lex(text + ':\n')
+    if lx.depth or not lx.cmds:
+        return False
+    *rest, last = lx.cmds
+    if last['words'] != [[('L', ':', False)]] or last['redirs'] or last['docs'] or last.get('groups') \
+            or last.get('pat') or rest and rest[-1].get('pipe'):
+        return False
+    opened = 0
+    for c in rest:
+        for w in c['words']:
+            t = word_text(w)
+            if t in OPENERS:
+                opened += 1
+            elif t in CLOSERS - {'}'}:
+                opened -= 1
+            elif t not in LEAD:
+                break
+    return opened == 0
+
+
 class Fed:
     """The texts the stages of one shell text hand on, worked out where a shell (or an interpreter) runs them. A stage
     the guard cannot work out raises NotRead."""
 
-    def __init__(self, runs, env, ctx, writes=True):
+    def __init__(self, runs, env, ctx, writes=True, lost=()):
         self.runs, self.env, self.ctx, self.busy, self._ran, self._index = runs, env, ctx, set(), None, None
+        self.lost = list(lost) + [False] * (len(runs) - len(lost))   # the command runs after a cd it cannot follow
         self.feeder = [None] * len(runs)   # the command whose pipe a command reads (the nearest one)
         for k in range(len(runs)):
             for j in fed_span(runs, k):
@@ -5269,11 +5880,16 @@ class Fed:
                     opts += self.file(t, k)
         return opts or self.piped(k)
 
-    def file(self, name, k, disk=True):
+    def file(self, name, k, disk=True, copied=False):
         """The texts of the file `name` as command k reads it: what another command of the text writes there (read
-        by the rule for that writer), and the file as it is now."""
+        by the rule for that writer), and the file as it is now. A glob's word is every file it names (glob_file).
+        A file that is there but gives no text (a NUL byte, a named pipe: fed_file_text) is refused, but where a
+        copier's source is read (copied: cp app q; ./q runs a compiled binary as before)."""
         if hidden(name) or not name:
-            raise NotRead('a file named at run time ($X, a glob, $(..))')
+            texts = self.glob_file(name, k, copied) if name else None
+            if texts is None:
+                raise NotRead('a file named at run time ($X, a glob, $(..))')
+            return [''.join(texts)]   # bash < o*.sh with two files: an ambiguous redirect (read all the same)
         if std_stream(name):   # cat -, /dev/stdin, /dev/fd/0: what comes in (any other stream: read the same way)
             return self.stdin(k)
         writers = [j for j, ts in enumerate(self.targets) if j != k and any(self.same_file(t, name) for t in ts)]
@@ -5287,9 +5903,9 @@ class Fed:
         disk = disk and not data_token(name, self.ctx, runs=True)
         for d in folders(self.ctx) if disk else ():
             p = resolve_path(name, d)
-            text = read_text(p)
-            if text is None and unread(p):
-                raise NotRead(full=unread(p))
+            text, why = fed_file_text(p) if not copied else (read_text(p), unread(p))
+            if why:
+                raise NotRead(full=why)
             opts += [] if text is None else [text]
         return opts or ['']   # not there: cat fails, nothing runs
 
@@ -5306,7 +5922,7 @@ class Fed:
                 srcs = [a for a in toks[h + 1:] if not a.startswith('-')]
                 srcs = srcs if any(a.startswith(('-t', '--target')) for a in toks[h + 1:]) else srcs[:-1]
                 for s in srcs:
-                    opts += self.file(s, j)
+                    opts += self.file(s, j, copied=True)
             else:
                 opts += self.out(j)
         self.busy.discard(('wrote', j))
@@ -5358,7 +5974,72 @@ class Fed:
                 files.append(a)
         if not files:
             return self.stdin(k)
-        return fed_all([self.file(f, k) for f in files])
+        parts, unordered = [], False
+        for f in files:
+            texts = self.glob_file(f, k) if f and hidden(f) else None
+            if texts is None:
+                parts.append(self.file(f, k))
+                continue
+            unordered = unordered or len(texts) > 1
+            # no file: the word stays (cat fails), or with nullglob it goes and cat reads its stdin
+            parts.append([''.join(texts)] if texts else [''] + self.stdin(k))
+        if unordered and not all(ends_whole(t) for p in parts for t in p):   # cat a.sh o*.sh: a.sh runs on too
+            raise NotRead(UNORDERED)
+        return fed_all(parts)
+
+    def glob_written(self, name, k):
+        """Whether another command of the text writes what the glob `name` of command k can name: echo .. > o2.sh;
+        cat o*.sh | bash. Also a folder on its path that one makes, copies, moves or links (cp -r ev dx; cat d*/ok.sh,
+        #1387 round 3), and a write into the folder it starts in (cp -r ev/. .; cat *.sh): a target whose name fits
+        any part of the glob's path, or that is that folder or one above it, or a target made at run time. Its own
+        command's writes come after the shell expands its words (cp ok*.sh q.sh)."""
+        rxs = [re.compile(''.join('.*' if re.fullmatch('[' + HID + WILD + ']+', x) else re.escape(x)
+                                  for x in re.split('([' + HID + WILD + ']+)', part) if x), GLOB_FLAGS)
+               for part in self.home(name).split('/') if part]
+        lead = name[:len(name) - len(name.lstrip('/'))]
+        start = lead + '/'.join(itertools.takewhile(lambda x: not hidden(x), name.lstrip('/').split('/')))
+        start = start.rstrip('/') or lead or '.'   # the folder the glob starts in
+        return any(hidden(t) or any(rx.fullmatch(os.path.basename(t.rstrip('/'))) for rx in rxs)
+                   or self.same_file(t, start) for j, ts in enumerate(self.targets) if j != k for t in ts)
+
+    def glob_file(self, name, k, copied=False):
+        """The texts of the files a glob's word in command k names (`cat ok*.sh`, `cat *`, `< o*.sh`), in name order:
+        each file the glob can be is read, as #1387's name_files() finds them for `bash o*.sh`, so a match that holds
+        what this guard refuses is read into the shell and refused (#1208). None for a word no glob made, or a
+        command with a $X or $(..) part (a hidden part may name a file elsewhere: the caller refuses). NotRead for a
+        search stopped at a limit, a file it cannot read whole, a file or folder the same command writes that the
+        glob's path can name, or several files whose text runs on from one into the next (ends_whole). Round 3 of
+        #1387: every name the glob makes is read, two names of one file too (cat prints a file and a symlink to it
+        both, joined); a glob after a `cd` the guard cannot follow is refused as a named file is; a match that is
+        no regular file or holds a NUL byte is refused (fed_file_text; copied: a copier's source, as before)."""
+        cmd = self.runs[k][0]
+        words = cmd['words'] + [w for _, w in cmd['redirs']]
+        gctx = dict(self.ctx, cmd={'words': words})
+        if not glob_made(name, gctx)[0] or any(p[0] != 'L' for w in words for p in w):
+            return None
+        if self.lost[k]:   # cd "$X" && cat *.sh | bash: the files of a folder the guard cannot know
+            why = lost_glob_reason(name)
+            if why:
+                raise NotRead(full=why)
+        if self.glob_written(name, k):
+            raise NotRead('a glob that can name a file the same command writes (or a folder it makes, copies, '
+                          'moves or links on the way to one)')
+        found, why = name_files(name, gctx, each=True)
+        if why:
+            raise NotRead(full=name_limit(name, why, 'a file it hands a shell'))
+        texts = []
+        for p, _, shown in sorted(found or ()):
+            text, why = fed_file_text(p) if not copied else (read_text(p), unread(p))
+            if why:
+                raise NotRead(full=why)
+            # a copier's source (copied) that is a binary: its bytes run on into the next match
+            if text is None and len(found) > 1 and os.path.isfile(p) and os.path.getsize(p):
+                raise NotRead(f'a file the glob {shown_name(name)} names that is no text the guard reads '
+                              f'({redact(shown)})')
+            texts.append(text or '')
+        if len(texts) > 1 and not all(ends_whole(t) for t in texts):
+            raise NotRead(UNORDERED)
+        return texts
 
 
 def said(word, args):
@@ -5420,12 +6101,13 @@ def fed_texts_reason(kind, texts, ctx):
     return None
 
 
-def stdin_text_reason(runs, env, ctx, wrote):
+def stdin_text_reason(runs, env, ctx, wrote, lost=()):
     """The #1208 rule over one text: every pipe into a shell or interpreter, every `sh < f`, and every file the text
-    writes and runs (wrote: text_writes() of this text found a file it writes)."""
+    writes and runs (wrote: text_writes() of this text found a file it writes; lost: for each command, whether it
+    runs after a `cd` the guard cannot follow)."""
     if not wrote and not any(cmd.get('pipe') for cmd, _ in runs):
         return None
-    fed = Fed(runs, env, ctx, wrote)
+    fed = Fed(runs, env, ctx, wrote, lost)
     for k in range(len(runs)):
         kind = fed.sink(k)
         if kind:
@@ -5752,7 +6434,7 @@ def call_reason(toks, env, ctx, texts, cue, stack=()):
         text = func_body(toks[h], texts)
         bodies[key] = []
         if text:
-            cmds, _, taint, _ = parse(text)
+            cmds, _, taint, _ = parse(text, ctx.get('me'))
             runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
             bodies[key] = [t for v in positional_readings(runs, env) for t in v if t]
     if not bodies[key]:
@@ -5842,7 +6524,8 @@ def runs_written(cmd, runs, targets, toks, h, ctx):
              if visible(os.path.basename(t))}
     def run_words(c):   # the words from the command word on: not `then`, `!`, `A=1`
         ws = [tuple(p[:2] for p in w) for w in c['words']]
-        while ws and len(ws[0]) == 1 and ws[0][0][0] == 'L' and (ws[0][0][1] in RESERVED or ASSIGNS.match(ws[0][0][1])):
+        while ws and ws[0][0][0] == 'L' and (len(ws[0]) == 1 and ws[0][0][1] in RESERVED or ASSIGNS.match(ws[0][0][1])):
+            # an assignment of any pieces (d="$(cd "$(dirname "$0")" && pwd)" is all literal in a script, #1208)
             ws = ws[1:]
         return ws
     tee = h is not None and os.path.basename(toks[h]) in ('tee', 'cp', 'mv', 'install', 'ln', 'rsync', 'dd')
@@ -5890,10 +6573,19 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
     top = in_file and ctx.get('nest') == 1   # the script's own text, not shell text it runs
     lit = not ctx.get('built_args')   # at the top, the agent's shell has no positional parameters of its own
     reads = positional_readings(runs, env) if lit else [v for _, v in runs]
+    # a file's text (sourced by a script that got made words, or copied: file_text_nest) whose own "$@" is made: a
+    # function it defines is called elsewhere, and its "$@" is decided at those calls (fork-gh-guard.sh's `gh() {
+    # command gh "$@"; }`, read once `. "$(dirname "$0")/fork-gh-guard.sh"` names it, #1208). Not other texts: a git
+    # alias's `!f(){ gh "$@"; }; f` gets the made words at its end.
+    sourced_fns = not lit and ctx.get('file_text_nest') == ctx.get('nest')
+    if sourced_fns:
+        spans = func_spans(text)
+        reads = [p if scope_of(text_at(text, c), spans) is not None else v
+                 for (c, v), p in zip(runs, positional_readings(runs, env))]
     sets = [cmd for (cmd, _), v in zip(runs, reads) if any(
         h is not None and toks[h] == 'set' and sets_args(toks[h + 1:]) and any(hidden(t) for t in toks[h + 1:])
         for toks in v if toks for h in [head(toks)[0]])]
-    if lit and sets:   # set -- $(..): the positional parameters of that function (or of the text) are made
+    if (lit or sourced_fns) and sets:   # set -- $(..): the positional parameters of that function (or text) are made
         spans = func_spans(text)
         made = {scope_of(text_at(text, c), spans) for c in sets}
         reads = [v0 if text_at(text, c) is None or scope_of(text_at(text, c), spans) in made else v
@@ -5960,7 +6652,7 @@ def decide_text(text, ctx, scan_raw=True):
         raise Slow()
     if nest > MAX_NEST:
         return stopped(text, 'shell text nested too deep to read', flow)
-    cmds, plain, taint, rest = parse(text)
+    cmds, plain, taint, rest = parse(text, ctx.get('me'))
     if rest:   # more than 400 $(..) `..` <(..): what was not read is no harmless text
         r = stopped('\n'.join(rest) + '\n' + text, 'more than 400 $(..), `..` or <(..) in one text, more than the '
                     'guard reads', flow, 'Run it as smaller commands.')
@@ -5999,11 +6691,32 @@ def decide_text(text, ctx, scan_raw=True):
                 if eq:
                     aliases.setdefault(name, []).append(val)
     cwds, lost = list(folders(ctx)), False   # where the commands may run: `cd a && ./x` runs a/x
+    # A `cd` to a folder the guard cannot know (#1208): for the whole text (cwd_lost), for the commands of the
+    # ( .. ) it is in (lost_shells: a subshell's cd ends with it), or between a `pushd` and the `popd` that undoes
+    # it (pushed, in text order; one never popped holds for the whole text). A cd inside $(..) moves only that shell.
+    cwd_lost, lost_shells, pushed, in_push = ctx.get('cwd_lost', False), set(), [], {}
     every = cwds[-1]   # the folder after every `cd` so far worked
-    for toks in firsts:
+    for cmd, (toks, *_) in ((c, r) for c, r in runs if r[0]):
         h, _ = head(toks)
+        if h is not None and toks[h] in ('pushd', 'popd') and not cmd.get('sub') and not cmd.get('shells'):
+            if toks[h] == 'popd':
+                pushed = pushed[:-1]
+            else:
+                to = [a for a in toks[h + 1:] if not a.startswith('-')][:1]
+                pushed = pushed + [bool(to) and hidden(to[0]) and name_files(
+                    to[0], dict(ctx, cwds=cwds, cmd=cmd), dirs=True)[0] is None]
+        in_push[id(cmd)] = any(pushed)
         if h is not None and toks[h] in ('cd', 'pushd', 'popd'):
             to = [a for a in toks[h + 1:] if not a.startswith('-')][:1]
+            if to and hidden(to[0]):   # cd s*: each folder the glob can be; cd "$X": not known
+                found, _ = name_files(to[0], dict(ctx, cwds=cwds, cmd=cmd), dirs=True)
+                if found is None or len(cwds) + len(found) > 16:
+                    if cmd.get('shells') and not cmd.get('sub'):
+                        lost_shells.add(cmd['shells'])
+                    elif toks[h] != 'pushd' and not cmd.get('sub'):
+                        cwd_lost = True
+                else:
+                    cwds += [p for p, _, _ in found if p not in cwds]
             if to and not hidden(to[0]):
                 every = resolve_path(to[0], every)
             if to and not hidden(to[0]) and len(cwds) < 16:
@@ -6021,8 +6734,17 @@ def decide_text(text, ctx, scan_raw=True):
         cfg += [resolve_path(os.path.join(d, tail), w) for d in dirs if d and not hidden(d) for w in cwds]
         cfg_hidden = cfg_hidden or (name in env['standalone'] and any(hidden(d) for d in dirs)) or \
             (lost and any(d and not hidden(d) and not os.path.isabs(os.path.expanduser(d)) for d in dirs))
+    cwd_lost = cwd_lost or any(pushed)   # a pushd no popd undoes
+
+    def lost_at(cmd):   # whether the command runs after a cd the guard cannot follow
+        if cwd_lost or in_push.get(id(cmd)):
+            return True
+        if cmd.get('sub'):   # $(..) in a subshell or between pushd and popd: it may run there
+            return bool(lost_shells) or any(in_push.values())
+        return any(cmd.get('shells', ())[:len(sh)] == sh for sh in lost_shells)
+
     c = dict(ctx, raw=plain if scan_raw else ctx.get('raw', text), scan_raw=scan_raw, nest=nest + 1, funcs=funcs,
-             aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds)
+             aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost)
     gh_set = list(ctx.get('gh_set', ()))
     for cmd, variants in runs:
         for toks in variants:
@@ -6112,8 +6834,19 @@ def decide_text(text, ctx, scan_raw=True):
         no_cmd = h0 is None and not via0 & {'shell', 'eval', 'xargs'} and not cmd.get('sub')
         for op, w in cmd['redirs']:   # bash < big.sh: a file the shell runs that the guard could not read whole
             if op == '<' and stdin_runs(variants[0], how, loose):
-                r = next((r for word in redir_texts(op, w, env) if not hidden(word) for d in folders(c)
-                          for r in [unread(resolve_path(word, d))] if r), None)
+                # (or no text: a NUL byte, a named pipe, #1387 round 3)
+                r = next((r for word in redir_texts(op, w, env) if not hidden(word) and not std_stream(word)
+                          for d in folders(c) for r in [fed_file_text(resolve_path(word, d))[1]] if r), None)
+                # bash < o*.sh: bash fills in a glob there when it makes one file, read as the script (#1208)
+                r = r or next((r for word in redir_texts(op, w, env) if hidden(word)
+                               for r in [hidden_name_reason(word, dict(c, cmd={'words': [w]}))] if r), None)
+                # cd "$X" && bash < x.sh: x.sh of a folder the guard cannot know
+                r = r or lost_at(cmd) and next((r for word in redir_texts(op, w, env)
+                                                if re.fullmatch(r'[\w.@+~/-]+', word)   # a file name, not `[^`
+                                                for r in [lost_folder_reason(word, dict(c, cwd_lost=True))] if r), None)
+                r = r or lost_at(cmd) and next((r for word in redir_texts(op, w, env)   # bash < *.sh
+                                                if hidden(word) and glob_made(word, dict(c, cmd={'words': [w]}))[0]
+                                                for r in [lost_glob_reason(word)] if r), None)
                 if r:
                     return r
         for body in fed:
@@ -6133,6 +6866,7 @@ def decide_text(text, ctx, scan_raw=True):
                     return r
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
+                  cwd_lost=lost_at(cmd),
                   feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks
                                                         for h in [head(toks)[0]] if h is not None
@@ -6141,7 +6875,8 @@ def decide_text(text, ctx, scan_raw=True):
             r = toks and not syntax_only(toks) and segment_reason(toks, cc, loose)
             if r:
                 return r
-    return stdin_text_reason(runs, env, c, bool(wrote))   # what a shell gets on stdin, or in a file it runs (#1208)
+    # what a shell gets on stdin, or in a file it runs (#1208); lost: each command that runs after a cd it cannot follow
+    return stdin_text_reason(runs, env, c, bool(wrote), [lost_at(cmd) for cmd, _ in runs])
 
 
 def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
@@ -6152,8 +6887,11 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     (cache_save catches it) must not leave the marker's reads with no time limit."""
     if not cmd or (QUICK and quick_pass(cmd) and not quick_shadowed(cmd, cwd, env)):
         return None
+    for marks in (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME):   # which glob made which
+        marks.clear()                                                                     # word: this command's only
     ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
-           'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': []}
+           'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
+           'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
     try:   # late: built_reason's made program words, said only when nothing more exact refuses (see built_reason)
         why = decide_text(cmd, ctx) or flow_reason(ctx['flow']) or next(iter(ctx['late']), None)
     except Slow:
