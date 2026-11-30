@@ -43,6 +43,7 @@
 # A present test that is not listed fails. A listed file that is not present yet
 # is a note; one that was present and then deleted fails.
 .github/scripts/fork-ci-tests.test.cjs ~24s
+.github/scripts/fork-ci-quarantine.test.cjs
 .github/scripts/fork-ci-cache-keys.test.cjs
 .github/scripts/fork-merge-skip.test.cjs
 .github/scripts/fork-checks-ran.test.py unittest
@@ -143,6 +144,7 @@ fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/rule-guard.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
+fork-kit/ci-lane/tests/install.test.py unittest
 fork-kit/ci-lane/tests/lane.test.py unittest
 fork-kit/ci-lane/tests/parity.test.py unittest
 fork-kit/ci-lane/tests/parts.test.py unittest
@@ -181,7 +183,7 @@ fork-kit/golive/tests/gap.test.py ~84s unittest
 fork-kit/golive/tests/install.test.py ~50s unittest
 fork-kit/golive/tests/journal.test.py unittest
 fork-kit/golive/tests/rehearse.test.py ~56s unittest
-fork-kit/golive/tests/switch.test.py ~109s unittest
+fork-kit/golive/tests/switch.test.py ~105s unittest
 fork-kit/gh-apps/tests/install.test.py unittest
 fork-kit/gh-apps/tests/mint.test.py unittest
 fork-kit/gh-apps/tests/parity.test.py unittest
@@ -220,7 +222,7 @@ fork-kit/schedule-kick/tests/keepon.test.py unittest
 fork-kit/schedule-kick/tests/kick.test.py unittest
 fork-kit/schedule-kick/tests/late.test.py unittest
 fork-kit/slot-filler/tests/catch-up.test.py unittest
-fork-kit/slot-filler/tests/filler.test.py unittest
+fork-kit/slot-filler/tests/filler.test.py ~33s unittest
 fork-kit/update-policy/tests/baseline.test.py unittest
 fork-kit/update-policy/tests/exposure.test.py unittest
 fork-kit/update-policy/tests/idle.test.py unittest

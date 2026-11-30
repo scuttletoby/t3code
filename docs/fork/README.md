@@ -77,6 +77,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.roleQuestionsWait`](#serverrolequestionswait)                       | `true`                                  | yes | [#808](https://github.com/scuttletoby/t3code/issues/808)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
 | [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
@@ -265,7 +266,12 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   the order is read, so the order moves only launches under a policy that is off or `advise` (the
   moved launch keeps its driver, model and options, so the policy is not asked again). A model only
   the folder's own provider config adds is not looked for on another account: such a launch stays.
-- Remote handoffs and `create_threads` read no account order yet, neither a project's nor the
+- `create_threads` follows the same order for each thread it creates, on that thread's own
+  runtime mode. Its reply has no place for a note, so the move (or why none was possible) goes to
+  the server log. The call names no folder, so a model only the folder's own provider config adds
+  is not looked for there, and such a thread stays where it is. A retry of an accepted creation
+  keeps the account it was created on.
+- Remote handoffs read no account order yet, neither a project's nor the
   server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
@@ -291,8 +297,16 @@ Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null`
 a thread's rule. At most 500 rules are kept: a save that would add more is refused until old rules
 are removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
 `pin` with a warning, so a typo never moves its thread; a save with such a value is refused. A
-managed policy can lock it only as a whole value, not one thread's rule. No Settings row yet: the
-thread menu pick is the next part.
+managed policy can lock it only as a whole value, not one thread's rule.
+
+Set: **Settings → Fork**, section Plan usage pacing, "Per-thread account rules" (one server at a
+time). It lists the pinned and paused threads by title (a thread this server no longer lists shows
+as "Unknown thread" with its id, and can still be removed). **Add thread** offers the server's
+threads that have no rule, newest first, without sub-agents, side chats, workflow steps or
+archived threads; pick **Pin to its account** or **Pause instead of moving** and **Save rule**.
+**Remove** gives the thread back to the order. Each save writes that one thread's entry, so two
+people saving rules for different threads keep both. A pick from the thread's own menu is a later
+part.
 
 ### `server.waitFor`
 
@@ -896,8 +910,8 @@ record cannot be read is refused rather than started twice. A retry to a linked 
 is no longer unexpired and full-access is refused, never sent elsewhere or run here. Picks older
 than 7 days are dropped at the next write; a file this build cannot decode gives no picks and is
 replaced at the next write. A file that is there but cannot be read is left as it is, and a call
-whose receipts do not answer is refused (nothing sent; retry). When a machine refused in the call
-and the pick of this machine cannot be stored, the call is refused rather than run here. Two tries
+whose receipts do not answer is refused (nothing sent; retry). When the pick of this machine
+cannot be stored, the call is refused rather than run here (nothing has started; retry). Two tries
 of one call at the same time run one after the other.
 
 A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).
@@ -2125,6 +2139,28 @@ marked) a thread above it cannot be read.
 }
 ```
 
+### `server.roleQuestionsWait`
+
+Whether a question from the assistant or a project's orchestrator thread (the threads
+[`threadRoles`](#serverthreadroles) names) holds its turn until the owner answers
+([#808](https://github.com/scuttletoby/t3code/issues/808)). On (the default), it waits, as upstream's
+does. Off, the question is meant to be kept as an open owner question: the call returns "not answered
+yet" at once, so the thread can carry on, and the owner's answer arrives later as a message in that
+thread. Not wired yet: no provider reads this setting, so every question waits whatever it says.
+
+Only the person can change it. Anything but `false` in the file reads as on; a save with a value that
+is not `true` or `false` is refused.
+
+Each kept question is one record, one file under the server's state folder (`owner-questions/`): one
+per thread and tool call, so the same call seen again (a replay, a restart) finds the record it made
+and never opens the question again. The record is written before the "not answered yet" reply, and a
+record that cannot be written leaves the call waiting, so no question is lost. A record file that
+cannot be read is kept as it is and never overwritten.
+
+```json
+{ "roleQuestionsWait": false }
+```
+
 ### `projectOverride.waitChecks`
 
 A project's own list of wait checks. It replaces the server's list for that project as a whole (a
@@ -2209,7 +2245,8 @@ value that is not a list, or a list of only bad entries, reads as `[]` (with a w
 log), so with the gate on that
 project's tasks are held or run at a lower effort, never moved; a well-formed id the server has no
 account for is kept and moves nothing. An agent's `t3_thread_launch` reads it as `delegate_task`
-does. Remote handoffs and `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+does. `create_threads` reads it for its moves by order (the pacing gate does not run there). Remote
+handoffs read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
 either is refused. A project save that leaves this key out (an older client) keeps the stored
@@ -2268,8 +2305,10 @@ which stays inside the card, so tap, swipe and the row menu work as on any row. 
 badge when the assistant has something for you: **Waiting on you** for an approval, a question or a
 guest message (the calm view's waiting rule), else **New reply** when its latest run finished after
 you last opened the thread (upstream's unread rule; a run you stopped does not count). Opening the
-thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
-plain row too.
+thread clears it. With several environments connected, each environment's assistant row gets its
+own card and badge. While a swipe archives or deletes the assistant's row, the card's frame and
+header go with it, so no empty card stays behind; if the command fails the row and card come back.
+Orchestrator rows stay plain rows. With the switch off, the assistant's row is a plain row too.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in

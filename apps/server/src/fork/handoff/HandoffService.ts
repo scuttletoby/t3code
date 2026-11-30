@@ -48,6 +48,7 @@ import {
   handoffAccountPlan,
 } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
+import { handoffModelPlan, handoffModelPolicyOn } from "./handoffModel.ts";
 import {
   HANDOFF_AGENT_MARKER,
   HANDOFF_WRITE_STOP_REASON,
@@ -90,6 +91,8 @@ import {
   handoffWriteChain,
   handoffWriteIds,
   latestStartedRun,
+  recordsAtRunEnd,
+  runUnderWay,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
 } from "./handoffFacts.ts";
@@ -391,7 +394,7 @@ export const make = Effect.gen(function* () {
       if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
     }
     const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
-    const run = latestStartedRun(runs);
+    const run = runUnderWay(runs);
     if (run === undefined || handoffWriteChain(threadId, run, runs) !== null) return null;
     const turnId = TurnId.make(run.id);
     // A hold of an earlier turn that no handoff used (its turn end missed, a restart of the loop).
@@ -433,7 +436,7 @@ export const make = Effect.gen(function* () {
     // Only a turn whose end hands off is held: the turn end's own rule, as if it ended now.
     const records = yield* withStores(readHandoffRecords(threadId));
     const atEnd = handoffAtTurnEnd({
-      ...handoffThreadFacts(records),
+      ...handoffThreadFacts(recordsAtRunEnd(records, run.id)),
       runId: run.id,
       threadId,
       mode: resolved.mode,
@@ -535,7 +538,12 @@ export const make = Effect.gen(function* () {
       thread,
       resolved.settings.modelSelection ?? thread.modelSelection,
     );
-    return { ...resolved, account, records: yield* withStores(readHandoffRecords(threadId)) };
+    return {
+      ...resolved,
+      account,
+      modelPolicy: current.modelPolicy,
+      records: yield* withStores(readHandoffRecords(threadId)),
+    };
   });
 
   /**
@@ -590,9 +598,19 @@ export const make = Effect.gen(function* () {
       }),
     );
     // The setting, else the thread's current model, always written out in full; on the account
-    // the order moves it to when that one is spent.
-    const modelSelection =
+    // the order moves it to when that one is spent. Then the model policy decides (handoffModel.ts):
+    // a model outside its rows is replaced on the same account in `enforce`.
+    // With no policy on, the providers are not read.
+    const proposed =
       read.account?.selection ?? read.settings.modelSelection ?? read.records.thread.modelSelection;
+    const policyPlan = handoffModelPolicyOn(read.modelPolicy)
+      ? handoffModelPlan({
+          policy: read.modelPolicy,
+          providers: yield* providerRegistry.getProviders,
+          selection: proposed,
+        })
+      : { selection: proposed, switched: false, note: undefined };
+    const modelSelection = policyPlan.selection;
     // The turn a clean pause held is the one handing off: its message says what did not run.
     const held = cleanPauseHolds.get(threadId);
     const pauseNote =
@@ -604,6 +622,14 @@ export const make = Effect.gen(function* () {
         threadId,
         ...read.account.moved,
       });
+    }
+    if (policyPlan.note !== undefined) {
+      yield* (policyPlan.switched ? Effect.logInfo : Effect.logWarning)(
+        policyPlan.switched
+          ? "handoff: the model policy picks the new session's model"
+          : "handoff: the new session's model is outside the model policy",
+        { threadId, note: policyPlan.note },
+      );
     }
     const outcome = yield* withStores(
       dispatchHandoff({
@@ -638,6 +664,7 @@ export const make = Effect.gen(function* () {
             nowIso: DateTime.formatIso(yield* DateTime.now),
             modelSelection,
             accountNote: read.account?.note,
+            modelNote: policyPlan.note,
             pauseNote,
             command,
             agent,
