@@ -23,7 +23,6 @@ import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { LaneStore } from "../fork/lanes/LaneStore.ts";
 import { LANE_TOOLS } from "../fork/lanes/laneToolsVisibility.ts";
-import { ServerSettingsService } from "../serverSettings.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import budget from "./forkAgentContextBudget.json" with { type: "json" };
 
@@ -32,7 +31,6 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ThreadManagementService)({}),
   Layer.mock(Waits)({}),
   Layer.mock(LaneStore)({}),
-  Layer.mock(ServerSettingsService)({}),
   Layer.mock(RemoteDelegation)({}),
   Layer.mock(PeerForwarding)({}),
   Layer.mock(Playtest)({ filePath: "unused" }),

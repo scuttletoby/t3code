@@ -23,6 +23,8 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../playtest/PlaytestLayer.ts";
+import { ProjectService } from "../../project/ProjectService.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { Waits } from "../../waits/WaitWorker.ts";
 import * as LaneStore from "./LaneStore.ts";
@@ -109,6 +111,8 @@ const toolsLayerWith = <E>(directory: string, settings: Layer.Layer<ServerSettin
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(Playtest)({ filePath: "unused" }),
+    Layer.mock(ProjectService)({}),
+    Layer.mock(ProviderRegistry)({}),
   );
   const store = Layer.effect(LaneStore.LaneStore, LaneStore.make({ directory }));
   return McpHttpServer.layerForkTools.pipe(
