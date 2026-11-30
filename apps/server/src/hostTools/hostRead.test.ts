@@ -12,6 +12,7 @@ import type { HostPathKeys, HostReadContext, HostReadPolicy } from "./hostPolicy
 import {
   HOST_LIST_MAX_ENTRIES,
   HOST_READ_MAX_BYTES,
+  hostName,
   hostRead,
   type HostReadFs,
   type HostReadHandle,
@@ -479,6 +480,25 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
             { name: "notes.txt", kind: "file" },
           ],
         });
+        // Names that are not UTF-8 stay apart and page on (Node's own decoding gives "b\uFFFD" for both).
+        await NodeFSP.mkdir(`${dir}/odd`);
+        for (const byte of [0xff, 0xfe]) {
+          await NodeFSP.writeFile(
+            Buffer.concat([Buffer.from(`${dir}/odd/b`), Buffer.of(byte)]),
+            "",
+          );
+        }
+        expect(await hostRead({ op: "list", path: `${dir}/odd` }, options)).toMatchObject({
+          ok: true,
+          total: 2,
+          entries: [
+            { name: "b\udcfe", kind: "file" },
+            { name: "b\udcff", kind: "file" },
+          ],
+        });
+        expect(
+          await hostRead({ op: "list", path: `${dir}/odd`, after: "b\udcfe" }, options),
+        ).toMatchObject({ ok: true, entries: [{ name: "b\udcff", kind: "file" }] });
         // A link to a secret folder is followed by the path layer and refused as the secret it reaches.
         expect(
           await hostRead({ op: "read", path: `${dir}/keylink/id_rsa` }, options),
@@ -979,6 +999,30 @@ describe("hostRead: pages (written failing first)", () => {
     expect(binary.ok && binary.op === "read" && "text" in binary).toBe(false);
     const zeros = await read({ "/home/me/docs/big.bin": { size: 10 } }, "/home/me/docs/big.bin");
     expect(zeros).toMatchObject({ ok: true, text: "\0".repeat(10) });
+    // A /sys-like file says 4096 bytes and holds fewer: the short read is the end, so paging stops.
+    const sys = "/home/me/docs/sys";
+    for (const [bytes, offset, nextOffset] of [
+      [Uint8Array.of(0x61, 0x62, 0x63), 0, 3],
+      [Uint8Array.of(0x61, 0x62, 0x63), 3, 3],
+      [Uint8Array.of(0x61, 0xe2), 0, 2],
+    ] as const) {
+      expect(await read({ [sys]: { bytes, size: 4096 } }, sys, offset)).toMatchObject({
+        ok: true,
+        truncated: false,
+        nextOffset,
+      });
+    }
+    // File names: whole characters as they are, every other byte as one lone surrogate, so none merge.
+    for (const [bytes, name] of [
+      [[0x61, 0xe2, 0x82, 0xac], "a€"],
+      [[0x62, 0xff], "b\udcff"],
+      [[0x62, 0xfe], "b\udcfe"],
+      [[0x61, 0xe2, 0x82], "a\udce2\udc82"],
+      [[0xc0, 0x80, 0x7a], "\udcc0\udc80z"],
+      [[0xed, 0xa0, 0x80], "\udced\udca0\udc80"],
+    ] as const) {
+      expect(hostName(Uint8Array.from(bytes))).toBe(name);
+    }
   });
 
   const many = (count: number, order: (names: string[]) => string[] = (n) => n) => {
@@ -988,8 +1032,13 @@ describe("hostRead: pages (written failing first)", () => {
     return fakeFs([], files).fs;
   };
 
-  it("pages a listing past 2,000 entries with `after` and `next`", async () => {
-    const fs = many(HOST_LIST_MAX_ENTRIES * 2 + 7, (names) => [...names].reverse());
+  // Falling order is what tmpfs gives for names made in rising order (the slow case before two-page buffering).
+  it.each([
+    ["falling", (names: string[]) => [...names].reverse()],
+    ["rising", (names: string[]) => names],
+    ["mixed", (names: string[]) => names.map((_, i) => names[(i * 7919) % names.length]!)],
+  ])("pages a listing past 2,000 entries with `after` and `next` (%s order)", async (_, order) => {
+    const fs = many(HOST_LIST_MAX_ENTRIES * 2 + 7, order);
     const pages: string[][] = [];
     let after: string | undefined;
     for (let i = 0; i < 5; i++) {
