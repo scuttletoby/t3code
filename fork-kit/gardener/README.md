@@ -211,10 +211,13 @@ All report only, and none needs root. Options as in each script's header.
   one was updated before the window, then per merged pull request its branch's runs and per run its jobs, at most
   `maxCalls` (600) calls a run, none below `minRemaining` (1000) left this hour; give the check about half a second
   a call in its `timeoutSeconds`. The cache (in `cacheDir`) keeps each finished run's job time and each pull request
-  whose runs were all finished, so a day's run reads only what was merged since; a run still going is read again
-  next time, and so is one re-run after it was read. A run cut off by `maxCalls` or `minRemaining` reports what it
-  read (`ci-cost.partial`, warn) and the next run goes on. A GitHub error fails the check and writes nothing; an
-  old, broken or other-repository cache is read as empty, a newer one is not used and not overwritten. Never fixes.
+  whose runs were all finished, so a day's run reads only what was merged since, plus the runs listing of each pull
+  request merged in the last 2 days: a run re-run or updated after it was read is read again. A run still going is
+  read again next time, and the report says so (`ci-cost.partial`, warn: its pull request's minutes are of the
+  finished runs only). A run cut off by `maxCalls` or `minRemaining` reports what it read (`ci-cost.partial`) and the
+  next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
+  holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
+  overwritten. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
