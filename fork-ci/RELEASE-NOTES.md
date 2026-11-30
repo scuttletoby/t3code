@@ -13,11 +13,25 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue: `priority_labels`, a merge priority by label (#862)
+
+New optional config key `priority_labels`: an ordered list of label names. Among armed pull requests that are behind,
+one carrying an earlier label is updated first; ties keep the old order (oldest first). An up-to-date pull request
+(or one in merge state `UNKNOWN`) still holds the queue while its checks run whatever its labels, so a priority pull
+request never costs another one a second CI run. Labels are read from the pull request list each run: a label added
+or removed counts from the next run.
+Without the key (or with `[]`) the order and the `gh pr list` call are exactly as before.
+
+**Upgrade:** move the pin first, then add the key: a release before this one refuses the unknown key (exit 2, no pull
+request touched). The config has no version number; nothing else changes.
+
 ### owner-questions: the owner-question template check (#868)
 
 Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
 job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
 parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+Indented code blocks are not read (as fenced ones are not), and a paragraph after the options list does not count as
+part of the last option.
 
 **Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
 summary.
