@@ -335,7 +335,7 @@ class Rounds(unittest.TestCase):
             'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
             'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
             'agents post under their own GitHub App identity, issue #916)',))
-        self.assertNotIn('override comment `', r.problems[0])   # never tells an agent to write one (#1287)
+        self.assertNotIn('override comment', r.problems[0])   # names no override as the way out (#1287)
         r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
         self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
                       'than every lens comment', r.problems[0])
@@ -659,8 +659,10 @@ FORK_CONFIG = '.github/fork-pr-queue.json'
 #     code rule (#1287: the merge dry run held #1252, #1253, #1296 and #1304 for the gate lenses on seam lines). A
 #     pull request is judged by main's list, so a list change never loosens its own seam check, and the merge-path
 #     files keep both gate lenses whatever list comes with them (below).
+#   - fork-test-names.json, the test-name check's roots and allow list (#1493): its check refuses any growth of the
+#     list and any root left out, so a change can only tighten it; the cleanup pull requests each shrink it.
 # Every other file under .github stays critical: a new one fails this test until it is sorted.
-NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json')
+NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/fork-test-names.json')
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
 # report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
 # other kits run machines and agents (placement-facts: example scripts a machine runs for its facts; slot-filler:
@@ -670,7 +672,9 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json')
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings', 'cleaner',
               'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents',
-              'placement-facts', 'schedule-kick', 'slot-filler', 'update-policy')
+              'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
+# toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
+# nor holds its keys, so it stays normal with the code lens.
 
 
 class ForkConfig(unittest.TestCase):

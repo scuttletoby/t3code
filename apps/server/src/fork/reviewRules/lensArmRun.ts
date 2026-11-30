@@ -14,7 +14,13 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
-import { planLensArm, type LensArmCode, type LensArmPlan, type MergeMethod } from "./lensArm.ts";
+import {
+  planLensArm,
+  type LensArmCode,
+  type LensArmInput,
+  type LensArmPlan,
+  type MergeMethod,
+} from "./lensArm.ts";
 import type { LensArmRecordError, PostedOverrides } from "./lensArmOverrides.ts";
 import {
   ARM_CALL_BUDGET,
@@ -24,6 +30,7 @@ import {
   type HeadChecksDone,
 } from "./lensArmRerun.ts";
 import { sameLogin } from "./lensStart.ts";
+import { planRoundStep, roundCiOf } from "./roundStep.ts";
 import {
   LensReadError,
   lensPosts,
@@ -262,9 +269,20 @@ function planOf(
   read: ArmRead,
   poster: string | null,
 ): LensArmPlan {
+  return planLensArm(armInputOf(world, repo, request, read, poster));
+}
+
+/** lensArm.ts's input from what was read: lens_arm's plan and the round step (roundRun.ts) judge the same input. */
+function armInputOf(
+  world: LensArmWorld,
+  repo: string,
+  request: LensArmRequest,
+  read: ArmRead,
+  poster: string | null,
+): LensArmInput {
   const { pull, config } = read;
   const enforce = config?.review?.mode === "enforce";
-  return planLensArm({
+  return {
     rules: world.rules,
     repo,
     // No config read: the plan refuses on the pull request or the base before it reads the prefix.
@@ -299,8 +317,34 @@ function planOf(
             requiredLenses: enforce ? [] : null,
             mergeMethod: config.mergeMethod,
           },
-  });
+  };
 }
+
+/**
+ * The round step (roundStep.ts) for one pull request as it stands now, from lens_arm's own reads, and the CI result
+ * of its head: the runs of the config's head check on that commit (roundCiOf), or unknown when the config names no
+ * head check. Null: review rules are off, or the project has no GitHub repository.
+ */
+export const readRoundStep = Effect.fn("lensArm.readRoundStep")(function* (
+  world: LensArmWorld,
+  pr: number,
+) {
+  if (world.rules.preset === "off" || world.repo === null) return null;
+  const poster = yield* world.poster;
+  const read = yield* readArm(world, pr);
+  const head = read.pull?.head.toLowerCase() ?? null;
+  // An empty name is no head check (the parser takes any string).
+  const check = read.config?.headCheck || null;
+  // No head check in the config: CI is unknown, never pending forever (the orchestrator is told to arm).
+  const ci =
+    head === null
+      ? null
+      : check === null
+        ? { sha: head, result: "unknown" as const }
+        : { sha: head, result: roundCiOf(yield* world.headCheckRuns(head, check)) };
+  const { pr: call, ...input } = armInputOf(world, world.repo, { pr }, read, poster);
+  return planRoundStep({ ...input, pr: { number: call.number }, ci });
+});
 
 /**
  * T3's own override for the head on the pull request (`<prefix> <head>:`, any why), if GitHub lists it: posted by an

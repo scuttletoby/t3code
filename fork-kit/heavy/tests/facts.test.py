@@ -14,8 +14,8 @@ stopped half-way, a broken cost file), two callers at once, and a caller whose `
 never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
-import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import math, pwd, re, sys, tempfile, time, types, unittest
+import ast, contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
+import inspect, math, pwd, re, sys, tempfile, textwrap, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -226,6 +226,72 @@ class Ledger(Case):
         self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(WRITER) - 100))
         self.assertTrue(any('t3code-b-0a1b2c3d.scope is not below an app-t3code slice' in n for n in d['notes']),
                         d['notes'])
+
+    def test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts(self):
+        """systemd 255 kept hundreds of tmux-spawn-*.scope folders active below one agent slice after their panes
+        ended (cgroup.events: populated 0, no process, 0 MB): each owed a whole agent and every start was refused.
+        Empty is gone, for this user's agents and plain heavy jobs and another user's alike; a missing, unreadable
+        or garbled cgroup.events still counts (fail closed), and so does a folder too young to be sure (systemd makes
+        it a moment before it moves the process in) or whose age cannot be read; a live ticket owes its cost however
+        its scope reads."""
+        def scope(folder, events, age=60):
+            self.m.write(folder + '/memory.stat', 'anon 0\nshmem 0\n')
+            if events is not None:
+                self.m.write(folder + '/cgroup.events', events)
+            then = time.time() - age
+            os.utime(self.m.root + folder, (then, then))
+        self.m.agent('live', 100)
+        self.m.write(f'{AGENTS}/t3code-live-0a1b2c3d.scope/cgroup.events', 'populated 1\nfrozen 0\n')
+        for i in range(40):                                                     # the leak: 40 empty pane scopes
+            scope(f'{AGENTS}/tmux-spawn-{i:08x}-0000-4000-8000-000000000000.scope', 'populated 0\nfrozen 0\n')
+        scope(MANAGER + '/heavy.slice/run-empty.scope', 'populated 0\nfrozen 0\n')          # a plain heavy job
+        self.m.write(MANAGER + '/heavy.slice/memory.pressure', CALM)
+        scope(OTHER + '/app.slice/app-t3code.slice/t3code-z-1.scope', 'populated 0\nfrozen 0\n')  # another user's
+        scope(OTHER + '/heavy.slice/run-x1.scope', 'populated 0\nfrozen 0\n')
+        self.m.write(OTHER + '/heavy.slice/memory.pressure', CALM)
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(d['queue'], {'running': 0, 'waiting': 0, 'agents': 1}, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100)
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # fail closed: no file (an old kernel or a fake tree), a garbled one, an unreadable one each count in full
+        scope(f'{AGENTS}/run-none.scope', None)
+        scope(f'{AGENTS}/run-garbled.scope', 'populated\nfrozen 0\n')
+        scope(f'{AGENTS}/run-locked.scope', 'populated 0\n')
+        real = hf._read
+
+        def refused(path, limit=1 << 16):
+            if path.endswith('/run-locked.scope/cgroup.events'):
+                raise PermissionError(13, 'Permission denied')
+            return real(path, limit)
+        with mock.patch.object(hf, '_read', refused):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 4, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 3 * self.cost(WRITER))
+        # just made: systemd has not moved its process in yet, so populated 0 is not proof; nor is an unknown age
+        for name in ('run-none', 'run-garbled', 'run-locked'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        scope(f'{AGENTS}/run-starting.scope', 'populated 0\n', age=0)
+        scope(f'{AGENTS}/run-ageless.scope', 'populated 0\n')
+        real_stat = os.stat
+
+        def no_age(path, *a, **k):
+            if str(path).endswith('/run-ageless.scope'):
+                raise PermissionError(13, 'Permission denied')
+            return real_stat(path, *a, **k)
+        with mock.patch.object(hf.os, 'stat', no_age):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 3, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 2 * self.cost(WRITER))
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
+        for name in ('run-starting', 'run-ageless'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('build', BUILD_MB, seq=7)
+        scope(MANAGER + '/heavy.slice/run-j7.scope', 'populated 0\n')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['running'], 1, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + self.cost(build))
 
     def test_heavy_jobs_live_waiting_stale_and_garbled(self):
         build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
@@ -2905,14 +2971,15 @@ class CpuBrake(Case):
 
 
 class AgentSlots(Case):
-    def hook(self, event, alive, heavy=None, active=False, max_alive=10):
+    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None):
         q, s, conf = (os.path.join(self.tmp, n) for n in ('q.md', 's.txt', 'c.json'))
         with open(q, 'w') as f:
             f.write('# Q\n## Ready\n- #1 a\n- #2 b\n## Waiting\n- #3 c\n')
         with open(s, 'w') as f:
             f.write('# orchestrators\nORCH\n')
         with open(conf, 'w') as f:
-            json.dump({'sessions_file': s, 'queue': q, 'max_alive': max_alive}, f)
+            json.dump(dict({'sessions_file': s, 'queue': q, 'max_alive': max_alive},
+                           **({'t3_server_state': t3_state} if t3_state else {})), f)
         env = self.m.env(AGENT_SLOTS_CONFIG=conf, AGENT_SLOTS_ALIVE=str(alive), PWD=self.work)
         if heavy:
             env['AGENT_SLOTS_HEAVY'] = heavy
@@ -2935,6 +3002,69 @@ class AgentSlots(Case):
         msg = self.hook('UserPromptSubmit', 2)['hookSpecificOutput']['additionalContext']
         self.assertIn('0 free (machine fits 0 more', msg)
         self.assertIsNone(self.hook('Stop', 2))
+
+    def fits(self, n):
+        """A heavy whose `facts` answers free/v1 with `n` more agent-writers fitting (no /proc needed)."""
+        return fake_heavy(self.tmp, 'printf \'{"v":1,"free":true,"at":"%s","kind":"%s","fits":{"%s":%d}}\' '
+                          f'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" {WRITER} {WRITER} {n}')
+
+    def t3(self, slots, pid=4242, file_pid=None, age=0, runtime=True):
+        """A T3 home (#849): server-runtime.json for `pid` and the server's agent-slots.json beside it; the path
+        a t3_server_state names."""
+        home = os.path.join(self.tmp, 't3-home', 'userdata')
+        os.makedirs(home, exist_ok=True)
+        state, count = os.path.join(home, 'server-runtime.json'), os.path.join(home, 'agent-slots.json')
+        for path in (state, count):
+            if os.path.lexists(path):
+                os.unlink(path)
+        if runtime:
+            with open(state, 'w') as f:
+                json.dump({'version': 1, 'pid': pid, 'host': '127.0.0.1', 'port': 3773}, f)
+        written = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+        with open(count, 'w') as f:
+            json.dump({'version': 1, 'pid': pid if file_pid is None else file_pid,
+                       'writtenAt': written.strftime('%Y-%m-%dT%H:%M:%S.000Z'), 'slots': slots}, f)
+        return state
+
+    def context(self, alive, heavy, **kw):
+        return self.hook('UserPromptSubmit', alive, heavy, **kw)['hookSpecificOutput']['additionalContext']
+
+    def test_the_count_is_t3s_slot_gate_when_t3_server_state_names_it(self):
+        heavy = self.fits(5)
+        state = self.t3({'used': 2, 'max': 4})
+        msg = self.context(9, heavy, t3_state=state)                # processes would say 1 free
+        self.assertIn(f"Agent slots: 2/4 taken in T3's slot gate, 2 free (machine fits 5 more {WRITER})", msg)
+        self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
+        self.t3({'used': 4, 'max': 4})                              # full in T3: a stop passes, whatever pgrep says
+        self.assertIsNone(self.hook('Stop', 0, heavy, t3_state=state))
+
+    def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
+        heavy = self.fits(5)
+        state = self.t3({'used': 4, 'max': 4})
+        self.assertIsNone(self.hook('Stop', 9, heavy, t3_state=state))
+        self.t3({'used': 3, 'max': 4})                              # the gate no longer counts the child
+        self.assertIn("3/4 taken in T3's slot gate, 1 free", self.context(9, heavy, t3_state=state))
+        self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
+
+    def test_the_machine_still_limits_t3s_count_and_no_t3_limit_uses_max_alive(self):
+        state = self.t3({'used': 1, 'max': 10})
+        self.assertIn("1/10 taken in T3's slot gate, 1 free (machine fits 1 more", self.context(0, self.fits(1),
+                                                                                                t3_state=state))
+        self.t3({'used': 1, 'max': None})
+        self.assertIn("1/4 taken in T3's slot gate (no machine limit there; max_alive here), 3 free",
+                      self.context(0, self.fits(5), max_alive=4, t3_state=state))
+
+    def test_a_count_it_cannot_trust_falls_back_to_processes_and_says_why(self):
+        heavy = self.fits(5)
+        for label, kw, why in (('no server', dict(runtime=False), 'T3 is not running (no server-runtime.json)'),
+                               ('another process', dict(file_pid=99), 'agent-slots.json is from another T3 process'),
+                               ('stale', dict(age=600), 'agent-slots.json is stale (60'),   # 600 or 601 s
+                               ('slots off', dict(slots=None), "T3's agent slots are off, or it could not count")):
+            with self.subTest(label):
+                state = self.t3(**dict({'slots': {'used': 1, 'max': 6}}, **kw))
+                msg = self.context(3, heavy, t3_state=state)
+                self.assertIn(f"Agent slots: 3/10 claude processes alive (T3's slot count not read: {why}", msg)
+                self.assertIn(', 5 free (machine fits 5 more', msg)
 
     def test_facts_that_do_not_answer_give_no_slot(self):
         for body in ('exit 1', 'exec sleep 60'):
@@ -3281,6 +3411,18 @@ class OneScopeRule(unittest.TestCase):
         self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope/sub', box, None), seen, 'below a scope: not it')
         self.assertIn((f'{box}/run-j2.scope', box, None), seen, 'a scope heavy did not make')
 
+    def test_the_two_copies_have_the_same_body(self):
+        """The table above holds a dozen shapes; an edit to one copy alone on a shape it lacks would pass it. The two
+        bodies, docstrings and comments left out, are the same code."""
+        heavy = load_module('heavy_bin', HEAVY)
+
+        def body(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+            if isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+                tree.body = tree.body[1:]
+            return ast.dump(tree)
+        self.assertEqual(body(heavy.heavy_scope_of), body(hf.heavy_scope_of))
+
 
 class RedCheck(Case):
     """Each fix line taken out of a copy of lib/heavy_facts.py makes its test fail."""
@@ -3317,6 +3459,17 @@ class RedCheck(Case):
             for name in names:
                 self.assertGreater(self.failing(Holds, name, mod), 0, name)
                 self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
+    def test_without_the_empty_scope_check_or_with_it_failing_open_the_empty_scope_test_fails(self):
+        name = 'test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts'
+        for line, instead in (('    if empty_cgroup(folder):\n', '    if False:\n'),    # empty scopes owe an agent
+                              ("        return False\n    for line in text.splitlines():",      # unreadable = empty
+                               "        return True\n    for line in text.splitlines():"),
+                              ('            return age >= EMPTY_MIN_AGE_SECONDS\n',          # any age = empty
+                               '            return True\n')):
+            with self.subTest(line=line):
+                self.assertGreater(self.failing(Ledger, name, self.broken(line, instead)), 0)
+        self.assertEqual(self.failing(Ledger, name, hf), 0)
 
     def test_without_unknown_kinds_as_jobs_the_kinds_tests_fail(self):
         mod = self.broken("    return rule['unknownKinds']['job']\n\n\ndef folder_prefixes",

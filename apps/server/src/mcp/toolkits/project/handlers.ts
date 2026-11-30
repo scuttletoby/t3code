@@ -477,6 +477,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           });
         }
         yield* ModelPolicyCheck.checkLaunch(caller, modelSelection, input, replaying); // Fork: model policy
+        const forkLaunch = { projectId, runtimeMode: startedRuntimeMode, attachments }; // Fork: account order
         const result = yield* ThreadMessageIntake.launchThread({
           commandId,
           threadId,
@@ -485,7 +486,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
           ...(input.generateTitle === true ? {} : { titleRenamed: true }),
           modelSelection,
-          ...(yield* launchGate(caller, threadId, modelSelection, replaying, input, attachments)), // Fork: agent slots, linked pacing
+          ...(yield* launchGate(caller, threadId, modelSelection, replaying, input, forkLaunch)), // Fork: agent slots, linked pacing, account order
           runtimeMode: startedRuntimeMode,
           interactionMode,
           workspaceStrategy: strategy ?? { type: "root" },
