@@ -490,12 +490,13 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
     return HttpServerResponse.text("parentThreadId is required", { status: 400 });
   const answer = yield* Effect.gen(function* () {
     const shell = yield* threads.getThreadShell(threadId.value);
-    if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return null;
+    if (shell === null) return null;
     const records = yield* threads.getThreadRecords(threadId.value, ["subagents"]);
     // Settled by hand: a handover moved the work to a new orchestrator; the filler stops on it.
     return {
       children: childrenOf(records.subagents),
       settled: shell.settledOverride === "settled",
+      gone: shell.deletedAt !== null || shell.archivedAt !== null,
     };
   }).pipe(
     Effect.asSome,
@@ -503,8 +504,14 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
   );
   // A read that failed is no answer: the filler then starts nothing (it cannot count).
   if (Option.isNone(answer)) return HttpServerResponse.text("Unavailable", { status: 503 });
-  if (answer.value === null) {
-    return json(404, { state: "refused", code: "parent_missing", children: [] });
+  // A gone (archived or deleted) parent takes no start, but its children may still run: they are listed, so the
+  // filler keeps counting their slots until each ends.
+  if (answer.value === null || answer.value.gone) {
+    return json(404, {
+      state: "refused",
+      code: "parent_missing",
+      children: answer.value?.children ?? [],
+    });
   }
   return json(200, {
     state: "ok",
