@@ -53,6 +53,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`server.accountThreadRules`](#serveraccountthreadrules)                     | `{}`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
@@ -72,6 +73,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
 | [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 | [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
+| [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
@@ -85,6 +87,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
 | [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
 | [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
+| [`client.assistantChatView`](#clientassistantchatview)                       | `true`                                  | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 
 For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch is pinned, and for `handoff`
 and `placement` only `mode`; their other fields are tuning that does nothing while the switch is off.
@@ -253,6 +256,28 @@ Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `s
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
 work moves to it), a value that is not a list reads as empty; a save with either is refused.
 
+### `server.accountThreadRules`
+
+The person's rule per thread for the account order, by thread id. A thread without an entry follows
+the order (`follow`). `pin` keeps the thread on its own account: the order never moves it, so its
+handoff's new session runs where it would with no order, and nothing hands off early because its
+account is spent (the handoff message says so in its `Account order:` line). `pause` moves nothing
+either; holding the thread's next tool call until its account has room comes with the clean pause
+([#881](https://github.com/scuttletoby/t3code/issues/881)), and until then `pause` keeps the thread
+on its account as `pin` does. The rule is about the order only: a handoff's own `modelSelection`
+still names the new session's account.
+
+The rule is read by the moves that take an existing thread off its account: the thread handoff
+([handoff.md](handoff.md#on-the-account-order)). New work (`delegate_task` children and the threads
+an agent creates) starts on a new thread, so a parent's rule does not reach it.
+
+Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null` in a save removes
+a thread's rule. At most 500 rules are kept: a save that would add more is refused until old rules
+are removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
+`pin` with a warning, so a typo never moves its thread; a save with such a value is refused. A
+managed policy can lock it only as a whole value, not one thread's rule. No Settings row yet: the
+thread menu pick is the next part.
+
 ### `server.waitFor`
 
 Waits: an agent calls `wait_for` to wait for a pull request (checks done or merged), a file (there or
@@ -415,7 +440,15 @@ checks its runner as any lens's. T3 requires it where the gate does not: while a
 names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
 head with no blocker and no major, so a second reviewer still running, crashed or refused (no
 runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
-of the head newer than its newest comment decides without it. A weight without an entry starts no
+of the head newer than its newest comment decides without it. When its provider cannot run it
+(`delegate_task` refuses it as `provider_unavailable`, for example signed out, or as
+`usage_pacing_hold`, out of usage), the second reviewer waits: `lens_start` starts the other lenses,
+lists it under `waiting` (with why), never starts it on another model or runner, and gives the line
+to tell the owner (`owner`). The line is in every answer with a wait, as an answer can be lost; a
+repeat for the same pull request head, runner and reason asks the caller not to tell the owner
+twice (held in memory, newest 500, so a wait counts as new again after a restart). The after-CI
+wake always carries the line, as only its delivered run reaches the thread. The head stays held; call `lens_start` again once that provider is signed in
+or has usage. An after-CI start says the same in its wake. A weight without an entry starts no
 second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
 never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
 kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
@@ -501,8 +534,9 @@ hidden), and an override a person deleted is respected (`withdrawn`). A record f
 read refuses (`record`) until a person moves it aside. An override the gate
 does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
 refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
-(`poster`): its override would count as a person's decision or not at all. Only a top-level thread
-in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
+(`poster`): its override would count as a person's decision or not at all. The fork's own
+`override_authors` is empty until agents post under their own GitHub App identity (issue
+#916). Only a top-level thread in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
 linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
 caller's `required-lenses` input. It posts one at a time with lens_report.
 
@@ -617,8 +651,12 @@ full id); a skill that runs inline and names neither runs on the session's model
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
 plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
 server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
-`enforce` and runs with a note in `advise`. `enforce` refuses with the rows, `advise` runs it with a
-note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
+`enforce` and runs with a note in `advise`. A slash command that expands a skill (`/name` in a turn's
+text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
+(`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
+find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
+Local commands (`/compact`, `/context`) do not expand and are not read, nor is an MCP server's prompt.
+`enforce` refuses with the rows, `advise` runs it with a note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
 pick" with route `Agent` or `Skill`. A check that fails refuses the call; while a policy is on when
 the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
 in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
@@ -1839,6 +1877,30 @@ Switch on: **Settings → Fork**, section Stop finished sub-agents, or in `setti
 `"stopFinishedChildren": { "enabled": true, "graceSeconds": 60 }`. Anything but `"enabled": true`
 reads as off, and a bad `graceSeconds` as 60; a save with a bad value is refused.
 
+### `server.childPullRequestWatch`
+
+A pull request that a delegated child links is watched for its parent, with no `watch_pull_request`
+call. A child cannot watch (upstream refuses a sub-agent's watch), so without this the parent has
+to watch every pull request its children open, or it does not hear when CI ends or the PR merges.
+
+- When: the child's link list changes and it holds a link the child made itself
+  (`link_pull_request`, or a pull request it created). A person's link (`manual`) and stack links
+  are not the child's. Links older than 10 minutes are left alone.
+- How: the parent's watch is upstream's own `watch_pull_request` watch (`PullRequestWatchService`),
+  with the same start read and wake-ups. A pull request that already merged or closed is not
+  watched, as upstream does.
+- The parent's own choice wins: a parent that already has the pull request on its list (watched,
+  unwatched or dismissed) is left as it is.
+- Once per child and pull request. A watch that fails (a host or store error) is tried again at the
+  child's next list change. A parent that is itself a sub-agent cannot watch, so nothing is done.
+- Only `delegate_task` children on this machine. A provider's own subagent shares its parent's
+  turn. A child on a linked machine is not covered yet.
+- The handled list lives in memory. After a restart only links of the last 10 minutes can be acted
+  on again, and the parent's own list still wins.
+
+Switch on in `settings.json`: `"childPullRequestWatch": true` (read at each list change, no
+restart).
+
 ### `server.lanes`
 
 Lanes under a project's orchestrator
@@ -2165,6 +2227,21 @@ window it does not report, a window whose reset has passed since it was read, an
 than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
 file without it reads as off.
 
+### `client.assistantChatView`
+
+Draws the assistant's thread as texting on this device
+([#879](https://github.com/scuttletoby/t3code/issues/879), item 17). In the thread that holds the
+assistant role now (`threadRoles.assistant`, the calm sidebar's rule), the assistant's replies and
+the text it sent with `send_to_user` are bubbles on the left with a small face (a circle with two
+eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. Every other
+thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
+`data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
+(`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
+`MessagesTimeline.tsx`). When the role moves to another thread, the look moves with it; a thread
+not loaded yet shows upstream's timeline until its shell arrives. On (the default): it changes
+nothing until a thread holds the assistant role, which needs `server.assistant` (off). A client
+settings file without it reads as on. Settings → Fork → Assistant chat view.
+
 ### A setting the fork removed
 
 An early draft had a client setting for one "anchor machine" for new work. It was removed before it
@@ -2333,6 +2410,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [owner-questions.md](owner-questions.md): what an owner question says (recommendation first,
+  options with their cost, if no answer, not checked), its check, and the decision brief.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.
 - [`fork-ci/README.md`](../../fork-ci/README.md) and [`fork-kit/README.md`](../../fork-kit/README.md):
   CI actions and host kits.

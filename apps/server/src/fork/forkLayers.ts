@@ -20,6 +20,7 @@ import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
+import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -32,6 +33,7 @@ import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
@@ -64,7 +66,7 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff service (beside upstream's idle compaction worker), run records, result
  * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
- * `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
+ * `factsCommand` runs, shared runs read, fleet usage round and orchestrator effort notice.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -89,6 +91,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   FleetUsage.layer,
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
+  // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
+  OrchestratorEffortNotice.layer,
 );
 
 /**
@@ -144,6 +148,8 @@ export const layerRoutes = Layer.mergeAll(
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
   PromptMirror.layer,
+  // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
+  ChildPullRequestWatch.layer,
 );
 
 /**
