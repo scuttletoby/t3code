@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { rolePassCall } from "../../../fork/threadRolePassTool.ts";
+import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import { ThreadRoleTargets } from "../../../fork/threadRoleTargets.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
@@ -161,6 +162,7 @@ const toolsLayer = (
         ),
         // The other fork tools' services; these tests never call them.
         Layer.mock(Waits)({}),
+        Layer.mock(LaneStore)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
         Layer.mock(Playtest)({ filePath: "unused" }),
