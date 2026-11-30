@@ -3,7 +3,7 @@ copy with one text broken, in it or in kit_install.py) on a fake host in a tempo
 PREFIX and the current user as root, with a fake process list and runtime folder of its own (PROC, RUN). No root,
 no systemd, no network. A link the installer writes names a host path: resolve() follows it inside the fake host
 only, never onto the real machine."""
-import contextlib, importlib.util, io, os, shutil, signal, subprocess, sys, tempfile, unittest
+import contextlib, hashlib, importlib.util, io, os, shutil, signal, stat, subprocess, sys, tempfile, types, unittest
 from unittest import mock
 
 FORK_KIT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,9 +34,60 @@ def _module(name, path, text):
     return mod
 
 
+def tree_digest(folder):
+    """Every name under `folder` with its mode, owner and bytes (or link target): two copies with one digest are the
+    same tree, wherever each one is."""
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames.sort()
+        for name in sorted(dirnames + filenames):
+            path = os.path.join(dirpath, name)
+            st = os.lstat(path)
+            h.update(f'{os.path.relpath(path, folder)}\0{st.st_mode}\0{st.st_uid}\0{st.st_gid}\0'.encode())
+            if stat.S_ISLNK(st.st_mode):
+                h.update(os.readlink(path).encode())
+            elif stat.S_ISREG(st.st_mode):
+                with open(path, 'rb') as f:
+                    h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+
+
+class SelfTestRuns(types.ModuleType):
+    """kit_install's `subprocess` in these tests: a self-test run (this Python in a copied tree, `cwd` that tree)
+    that passed is not run again for the same command on the same tree. Every install self-tests its copy with
+    three Python starts, nearly all of an installer test's time, and the copies of one test file are nearly all
+    alike. Only a pass is kept: a run that fails always runs again, and any change to the tree (a byte, a mode, a
+    file) or to the command (the modules, the --help asked for, a RedCheck break) is a new run. Everything else is
+    the real subprocess module."""
+
+    def __init__(self, passed=None):
+        super().__init__('subprocess')
+        self.passed = {} if passed is None else passed
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    def run(self, argv, **kw):
+        cwd = kw.get('cwd')
+        if not cwd or not argv or argv[0] != sys.executable:
+            return subprocess.run(argv, **kw)
+        key = (tuple(a.replace(cwd, '<copy>') for a in argv),
+               repr(sorted((k, v) for k, v in kw.items() if k != 'cwd')), tree_digest(cwd))
+        if key in self.passed:
+            return self.passed[key]
+        done = subprocess.run(argv, **kw)
+        if done.returncode == 0:
+            self.passed[key] = done
+        return done
+
+
+SELF_TEST_RUNS = SelfTestRuns()     # one per test process: shared by every test (and RedCheck mutant) in it
+
+
 def load(installer, engine_replace=None, installer_replace=None):
     """The installer module of a kit (its `INSTALLER` and `main`), on the shared engine, either broken as asked."""
     engine = _module('kit_install', ENGINE, source_of(ENGINE, engine_replace))
+    engine.subprocess = SELF_TEST_RUNS
     saved_path, saved = list(sys.path), sys.modules.get('kit_install')
     sys.modules['kit_install'] = engine
     try:
