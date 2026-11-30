@@ -46,6 +46,7 @@ export function roleSettingsRows(input: {
     readonly id: string;
     readonly title: string;
     readonly archivedAt?: string | null;
+    readonly isScratch?: boolean;
   }>;
 }): ReadonlyArray<RoleSettingsRow> {
   const projectTitle = (projectId: string) =>
