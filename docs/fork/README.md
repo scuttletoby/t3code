@@ -244,14 +244,29 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   An order that names no account of the task's provider (only Claude accounts, a Codex task) is no
   order for that task: the gate moves it as with none. An id the server does not have (an account
   removed from the provider list but left in the order) still counts as the order's, so it never
-  moves a task past the order: a Claude-only order with one removed Claude id holds or lowers every
-  Codex task too. The hold or lower-effort reply names such ids.
+  moves a task past the order: with a Claude-only order with one removed Claude id, a Codex task
+  ahead of its usage pace is held or lowered too (one on pace runs as asked). The hold or
+  lower-effort reply names such ids.
 - An instance the agent named itself is never moved.
+- Settings that cannot be read move nothing, also when a candidate's check for the project's own
+  switches is the read that fails: the task (or launch) starts as asked, and the pacing gate lets
+  it through.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
 - `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
-  read an order. Remote handoffs and `create_threads` read no account order yet, neither a
-  project's nor the server's.
+  read an order.
+- An agent's `t3_thread_launch` (from a thread on this server) that names no model follows the
+  same order: on a spent account the thread starts on the first account in the order with room
+  that lists the same model, takes the same options unchanged, is not turned off for the project
+  and offers the runtime mode the thread starts at. The reply's `modelSelection` shows the account
+  it got; the move, or why none was possible, goes to the server log. A launch that names its
+  model, a retry of an accepted launch, the owner's own launches and those a linked machine sends
+  keep their account. Under `modelPolicy` `enforce` a launch that names no model is refused before
+  the order is read, so the order moves only launches under a policy that is off or `advise` (the
+  moved launch keeps its driver, model and options, so the policy is not asked again). A model only
+  the folder's own provider config adds is not looked for on another account: such a launch stays.
+- Remote handoffs and `create_threads` read no account order yet, neither a project's nor the
+  server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -660,7 +675,9 @@ full id); a skill that runs inline and names neither runs on the session's model
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
 plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
 server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
-`enforce` and runs with a note in `advise`. A slash command that expands a skill (`/name` in a turn's
+`enforce` and runs with a note in `advise`. So is a name in more than one of the managed, config
+and project folders unless every copy reads and runs the same model and effort (#987): T3's list
+passes over a copy it cannot parse, and Claude Code may run another copy than the first one T3 lists. A slash command that expands a skill (`/name` in a turn's
 text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
 (`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
 find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
@@ -2191,8 +2208,8 @@ for a task of that provider; only an empty one keeps every task. A typo there is
 value that is not a list, or a list of only bad entries, reads as `[]` (with a warning in the server
 log), so with the gate on that
 project's tasks are held or run at a lower effort, never moved; a well-formed id the server has no
-account for is kept and moves nothing. Remote handoffs and
-`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+account for is kept and moves nothing. An agent's `t3_thread_launch` reads it as `delegate_task`
+does. Remote handoffs and `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
 either is refused. A project save that leaves this key out (an older client) keeps the stored
@@ -2519,6 +2536,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [tooling-tests.md](tooling-tests.md): the one place for tooling test rules (upstream's
+  baseline, is a test worth keeping, a few core tests per tool, where tests live).
 - [owner-questions.md](owner-questions.md): what an owner question says (recommendation first,
   options with their cost, if no answer, not checked), its check, and the decision brief.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.

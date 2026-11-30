@@ -161,10 +161,75 @@ type SkillCall = {
 } & Pick<PreToolUseHookInput, "transcript_path" | "cwd">;
 
 /**
- * The pick a skill run makes: its skill's frontmatter `model` and `effort` when it runs in a
- * sub-agent (`context: fork`) or names either; `undefined` for a skill that runs inline and names
- * neither (it runs on the session's own model). Found as T3 finds Claude's skills
- * (`discoverClaudeSkills`, first name wins); a skill that cannot be found or read is unreadable.
+ * The folders T3's skill list reads for a skill without a plugin prefix, in its order
+ * (`discoverClaudeSkills`: managed, the config folder's, the project's). The hook does not see the
+ * instance's launch args, so their `--add-dir` folders are not read here either.
+ */
+function claudeSkillFolders(
+  path: Path.Path,
+  platform: NodeJS.Platform,
+  environment: NodeJS.ProcessEnv,
+  configDir: string,
+  cwd: string | undefined,
+): ReadonlyArray<string> {
+  // As `claudeManagedDirectory` in ClaudeSkills.ts (Windows keys read without case).
+  const programFiles = Object.entries(environment)
+    .find(([key]) => key.toLowerCase() === "programfiles")?.[1]
+    ?.trim();
+  const managed =
+    platform === "darwin"
+      ? "/Library/Application Support/ClaudeCode"
+      : platform === "win32"
+        ? programFiles
+          ? path.join(programFiles, "ClaudeCode")
+          : undefined
+        : "/etc/claude-code";
+  return [
+    ...(managed === undefined ? [] : [path.join(managed, ".claude", "skills")]),
+    path.join(configDir, "skills"),
+    ...(cwd ? [path.join(cwd, ".claude", "skills")] : []),
+  ];
+}
+
+/** One copy of a skill: what it runs (`undefined` inline on the session's model), or unreadable. */
+type SkillCopy =
+  | { readonly kind: "read"; readonly pick: ServerPick | undefined; readonly text: string }
+  | { readonly kind: "unreadable" };
+
+const readSkillCopy = Effect.fn("readSkillCopy")(function* (
+  catalog: ClaudeModelCatalog,
+  file: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const text = yield* fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
+  const frontmatter = text === undefined ? undefined : skillFrontmatter(text);
+  if (frontmatter === undefined) return { kind: "unreadable" } satisfies SkillCopy;
+  const { context, model, effort } = frontmatter;
+  const named = (value: unknown) => value !== undefined && value !== null;
+  const shown = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+  const inline = context !== "fork" && !named(model) && !named(effort);
+  return {
+    kind: "read",
+    pick: inline ? undefined : claudeModelPick(catalog, model, effort),
+    text: inline
+      ? "runs inline, names no model"
+      : [
+          context === "fork" ? "context: fork" : "inline",
+          named(model) ? `model ${shown(model)}` : "no model",
+          named(effort) ? `effort ${shown(effort)}` : "no effort",
+        ].join(", "),
+  } satisfies SkillCopy;
+});
+
+/** What a copy runs: its model (an alias as its full id here) and effort, or inline. */
+const runsKey = (pick: ServerPick | undefined) =>
+  pick === undefined ? "inline" : JSON.stringify([pick.model ?? null, pick.options ?? null]);
+
+/**
+ * The pick a skill run makes (`undefined`: it runs inline on the session's model), found as T3's
+ * skill list finds it (first name wins). Unreadable: a skill T3 cannot find or read, or a name in
+ * more than one folder T3 reads whose copies do not all read and run the same, since the list passes
+ * over a copy it cannot parse and Claude Code may run another copy than the one it lists.
  */
 const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
   catalog: ClaudeModelCatalog,
@@ -179,28 +244,59 @@ const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
   if (configDir === undefined) {
     return unreadableSkill(`T3 cannot tell which Claude config folder holds the skill ${name}`);
   }
-  const skills = yield* discoverClaudeSkills(
-    { homePath: configDir },
-    input.cwd,
-    yield* HostProcess.Environment,
-  );
+  const environment = yield* HostProcess.Environment;
+  const skills = yield* discoverClaudeSkills({ homePath: configDir }, input.cwd, environment);
   const skill = skills.find((candidate) => candidate.name === name);
   if (skill === undefined) {
     return unreadableSkill(
       `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills): a skill bundled with Claude Code, an MCP server's, a command or one in another folder cannot be read`,
     );
   }
-  const text = yield* fileSystem
-    .readFileString(skill.path)
-    .pipe(Effect.orElseSucceed(() => undefined));
-  const frontmatter = text === undefined ? undefined : skillFrontmatter(text);
-  if (frontmatter === undefined) {
+  const first = yield* readSkillCopy(catalog, skill.path);
+  if (first.kind === "unreadable") {
     return unreadableSkill(`T3 cannot read the frontmatter of the skill ${name}`);
   }
-  const { context, model, effort } = frontmatter;
-  const named = (value: unknown) => value !== undefined && value !== null;
-  if (context !== "fork" && !named(model) && !named(effort)) return undefined;
-  return claudeModelPick(catalog, model, effort);
+  // A plugin's skill is named with its plugin's prefix; a folder's by its folder, trimmed as the
+  // skill list does. A folder without a SKILL.md is not a skill.
+  const others: Array<string> = [];
+  if (!name.includes(":")) {
+    const folders = claudeSkillFolders(
+      path,
+      yield* HostProcess.Platform,
+      environment,
+      configDir,
+      input.cwd,
+    );
+    for (const folder of folders) {
+      const entries = yield* fileSystem
+        .readDirectory(folder)
+        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+      for (const entry of [...entries].sort()) {
+        if (entry.trim() !== name) continue;
+        const file = path.join(folder, entry, "SKILL.md");
+        if (file === skill.path) continue;
+        const exists = yield* fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false));
+        if (exists) others.push(file);
+      }
+    }
+  }
+  const copies = [{ file: skill.path, copy: first }];
+  for (const file of others) {
+    const copy = yield* readSkillCopy(catalog, file);
+    if (copy.kind === "unreadable") {
+      return unreadableSkill(
+        `T3 cannot read the frontmatter of the skill ${name} at ${file} (T3's skill list passes it over for ${skill.path}, and Claude Code may run it)`,
+      );
+    }
+    copies.push({ file, copy });
+  }
+  if (new Set(copies.map(({ copy }) => runsKey(copy.pick))).size > 1) {
+    const listed = copies.map(({ file, copy }) => `${file} (${copy.text})`).join("; ");
+    return unreadableSkill(
+      `the skill ${name} is in more than one place T3 reads, and the copies run differently: ${listed}. Claude Code may run another copy than the first one T3 lists`,
+    );
+  }
+  return first.pick;
 });
 
 const deny = (reason: string) => ({

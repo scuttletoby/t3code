@@ -85,6 +85,7 @@
 .github/scripts/fork-temp-files.test.sh
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
 .github/scripts/fork-setup-copy-check.test.cjs
+.github/scripts/fork-test-names-check.test.cjs
 .github/scripts/fork-test-seconds.test.cjs
 .github/scripts/fork-test-shards.test.cjs
 .github/scripts/fork-tests-drift.test.cjs
@@ -238,5 +239,5 @@ fork-kit/update-policy/tests/tick.test.py unittest
 .github/scripts/workflow-credentials.test.cjs run by .github/workflows/fork-tests.yml
 # Upstream runs this one from thread-transfer-report.yml (workflow_run of the disabled CI).
 .github/scripts/thread-transfer-report.test.cjs run by .github/workflows/fork-tests.yml
-# Release Smoke runs scripts/release-smoke.ts, which runs this one.
+# Lint's Release Smoke step runs scripts/release-smoke.ts, which runs this one.
 .github/scripts/relay-state-output.test.cjs run by scripts/release-smoke.ts
