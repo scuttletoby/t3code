@@ -448,7 +448,15 @@ checks its runner as any lens's. T3 requires it where the gate does not: while a
 names a second reviewer, `lens_arm` arms the head only once `second-review` posted a report of that
 head with no blocker and no major, so a second reviewer still running, crashed or refused (no
 runner) holds it, and T3's own override (`why`) does not stand in for it; only a person's override
-of the head newer than its newest comment decides without it. A weight without an entry starts no
+of the head newer than its newest comment decides without it. When its provider cannot run it
+(`delegate_task` refuses it as `provider_unavailable`, for example signed out, or as
+`usage_pacing_hold`, out of usage), the second reviewer waits: `lens_start` starts the other lenses,
+lists it under `waiting` (with why), never starts it on another model or runner, and gives the line
+to tell the owner (`owner`). The line is in every answer with a wait, as an answer can be lost; a
+repeat for the same pull request head, runner and reason asks the caller not to tell the owner
+twice (held in memory, newest 500, so a wait counts as new again after a restart). The after-CI
+wake always carries the line, as only its delivered run reaches the thread. The head stays held; call `lens_start` again once that provider is signed in
+or has usage. An after-CI start says the same in its wake. A weight without an entry starts no
 second reviewer. An unknown weight or a bad entry is refused on save and reads as off in the file,
 never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
 kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
@@ -534,8 +542,9 @@ hidden), and an override a person deleted is respected (`withdrawn`). A record f
 read refuses (`record`) until a person moves it aside. An override the gate
 does not count (T3's login lacks `override.author_association`, or a lens posted after it) is
 refused as `notCounted`. T3 never posts as a login in `override_authors` or `bot_logins`
-(`poster`): its override would count as a person's decision or not at all. Only a top-level thread
-in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
+(`poster`): its override would count as a person's decision or not at all. The fork's own
+`override_authors` is empty until agents post under their own GitHub App identity (issue
+#916). Only a top-level thread in full access and default mode may call it, not a delegated, sub-agent or workflow thread nor a
 linked environment's work. In shadow mode lens_arm refuses, since T3 does not read the gate
 caller's `required-lenses` input. It posts one at a time with lens_report.
 
@@ -610,6 +619,14 @@ browser request (one with `Origin`) gets a plain `404`.
 - `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
+- `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
+  `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt} |
+  {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
+  the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
+  that machine's memory pressure level, `labels` its placement labels. A machine whose read carries no memory (an
+  older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
+  It starts nothing and needs no parent run;
+  `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
 ### `server.modelPolicy`
 
@@ -1179,8 +1196,9 @@ Programs on this machine read the same count from `agent-slots.json` beside the 
 "writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
 20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
 machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
-fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
-of counting processes.
+Both `agent-slots` hooks read it through one reader (`fork-kit/common/t3_slot_count.py`), instead
+of counting processes: fork-kit/agent-guards' when its `t3ServerState` names the home, fork-kit/heavy's
+when its `t3_server_state` does.
 
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is
@@ -1846,7 +1864,8 @@ moves, the look moves with it. A change (the switch flipped, or the role moved o
 thread) shows when the thread is opened again: rows already drawn keep the look they had, and while
 you scroll an open thread new rows can show the new look beside old ones. Two upstream files hold the seam lines (pinned in
 `.github/fork-seams.json`): eight in `ThreadFeed.tsx` and `<ForkAssistantLookSection />` on the
-Appearance page.
+Appearance page. The same switch also draws the assistant's row on the home list's calm view as a
+card with a badge (item 15; see `client.calmSidebarEnabled`).
 
 ### `server.stopFinishedChildren`
 
@@ -2129,7 +2148,8 @@ settings file, so the switch is kept per device in the fork's own key-value stor
 `true` is on: a phone that never set it, a value that could not be read or any other value reads as
 off, and the group as closed. With it on, the home list shows:
 
-- the role threads first (assistant, then orchestrators), drawn with the list's own row;
+- the role threads first (assistant, then orchestrators), drawn with the list's own row (the
+  assistant's inside a card, below);
 - **Other threads (N)** (or "Other threads in _project_ (N)" while a project is picked), with "W
   waiting" as on the web. Tapping it opens or folds the group; it starts closed;
 - upstream's rows without the role threads and, while the group is closed, without the folded ones.
@@ -2137,6 +2157,16 @@ off, and the group as closed. With it on, the home list shows:
   upstream draws them, with upstream's own "Show more" footer. The thread open in the side column is
   never folded. A role thread listed in an open shelf moves to the top and leaves that shelf's count
   (a shelf left with none loses its header), as the web puts role rows on top.
+
+While **Settings → Appearance → Assistant chat view** is on (the assistant's texting look switch,
+on by default), the assistant's row is drawn as a card ([#879](https://github.com/scuttletoby/t3code/issues/879)
+item 15, `AssistantCard.tsx`): the assistant's small face and "Assistant" above upstream's own row,
+which stays inside the card, so tap, swipe and the row menu work as on any row. The card carries a
+badge when the assistant has something for you: **Waiting on you** for an approval, a question or a
+guest message (the calm view's waiting rule), else **New reply** when its latest run finished after
+you last opened the thread (upstream's unread rule; a run you stopped does not count). Opening the
+thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
+plain row too.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
@@ -2148,7 +2178,9 @@ count upstream's order.
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
 the Issues entry opens **Waiting on you**, the open owner questions of every project on every
-connected server, instead of upstream's Issues page. Off: upstream's page. It changes which page the
+connected server, and under **Needs you on a machine** each enabled, installed provider a connected
+machine reports as signed out (with a button to its provider settings; a machine not connected now
+is named as not read), instead of upstream's Issues page. Off: upstream's page. It changes which page the
 Issues entry opens, nothing else; upstream's page files stay as they are (one seam in
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
@@ -2206,7 +2238,12 @@ Draws the assistant's thread as texting on this device
 ([#879](https://github.com/scuttletoby/t3code/issues/879), item 17). In the thread that holds the
 assistant role now (`threadRoles.assistant`, the calm sidebar's rule), the assistant's replies and
 the text it sent with `send_to_user` are bubbles on the left with a small face (a circle with two
-eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. Every other
+eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. The cards
+the assistant shows sit in the same column beside the same face and keep their own frame: an
+`html_render` visual, an MCP app, a proposed plan, and an open secret, link or feedback card. On a
+wide window, where upstream runs a visual's lane wider than the chat column, the visual's face and
+its start still line up with the bubbles; the lane keeps its extra width on the right. A
+settled request's one-line note, tool rows and T3's own lifecycle rows stay upstream's. Every other
 thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
 `data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
 (`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
@@ -2383,6 +2420,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [owner-questions.md](owner-questions.md): what an owner question says (recommendation first,
+  options with their cost, if no answer, not checked), its check, and the decision brief.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.
 - [`fork-ci/README.md`](../../fork-ci/README.md) and [`fork-kit/README.md`](../../fork-kit/README.md):
   CI actions and host kits.
