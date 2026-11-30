@@ -17,6 +17,12 @@ export interface PushedHead {
    * Empty or absent on a red head: its failures are not known.
    */
   readonly failures?: ReadonlyArray<string>;
+  /**
+   * A re-run of this head's checks, not a new push: it gives the head its newest result and keeps
+   * the head's place. Absent: a push, so a head pushed again (a force-push back to an older commit)
+   * moves to this place and can be the newest head.
+   */
+  readonly rerun?: boolean;
 }
 
 export interface LoopLimits {
@@ -31,7 +37,10 @@ const DEFAULT_LOOP_LIMITS: LoopLimits = { sameFailure: 3, noProgress: 3 };
 export interface LoopInput {
   /** The task the heads belong to; part of the stop's key. */
   readonly task: string;
-  /** Every push of the task in push order; a head may repeat (a re-run of its checks). */
+  /**
+   * Every push of the task in push order; a head may repeat (pushed again, or a re-run of its
+   * checks marked `rerun`). A head sits at its last push.
+   */
   readonly heads: ReadonlyArray<PushedHead>;
   /** A limit that is not a whole number of at least 2 reads as its default. */
   readonly limits?: Partial<LoopLimits>;
@@ -55,9 +64,12 @@ export type LoopVerdict =
       readonly failures: ReadonlyArray<string>;
       /** Why, in plain words. */
       readonly why: string;
-      /** What lets the task go on. */
+      /** What lets the task go on; names the full head, to give as `continuedAfter`. */
       readonly toContinue: string;
-      /** One stop per task, head and reason: a repeat with the same key tells nobody again. */
+      /**
+       * One stop per task and head: a repeat with the same key tells nobody again, also when a
+       * re-run of an older head changes the reason.
+       */
       readonly key: string;
     };
 
@@ -75,17 +87,19 @@ function limit(value: number | undefined, fallback: number): number {
 }
 
 /**
- * One entry per head at its first push, with the newest judged result of that head (a re-run
- * replaces an earlier result). A head that was never judged is left out.
+ * One entry per head at its last push (a re-run keeps the place), with the newest judged result
+ * of that head (a later result replaces an earlier one; a pending one keeps it). A head that was
+ * never judged is left out.
  */
 function judgedHeads(heads: ReadonlyArray<PushedHead>): Judged[] {
-  const order: string[] = [];
+  const place = new Map<string, number>();
   const newest = new Map<string, PushedHead>();
-  for (const pushed of heads) {
+  heads.forEach((pushed, index) => {
     const head = pushed.head.trim().toLowerCase();
-    if (!newest.has(head)) order.push(head);
+    if (pushed.rerun !== true || !place.has(head)) place.set(head, index);
     if (pushed.result !== "pending" || !newest.has(head)) newest.set(head, pushed);
-  }
+  });
+  const order = [...place.keys()].toSorted((a, b) => place.get(a)! - place.get(b)!);
   return order.flatMap((head) => {
     const pushed = newest.get(head)!;
     if (pushed.result === "pending") return [];
@@ -122,7 +136,7 @@ export function detectLoop(input: LoopInput): LoopVerdict {
   const counted = countedHeads(judgedHeads(input.heads), input.continuedAfter);
   const newest = counted.at(-1);
   if (newest === undefined) return { kind: "continue" };
-  const toContinue = `Fix the cause by hand or change the approach, then let the task go on past ${short(newest.head)}.`;
+  const toContinue = `Fix the cause by hand or change the approach, then let the task go on past ${newest.head}.`;
   const stop = (
     reason: "sameFailure" | "noProgress",
     heads: ReadonlyArray<Judged>,
@@ -136,7 +150,7 @@ export function detectLoop(input: LoopInput): LoopVerdict {
     failures,
     why,
     toContinue,
-    key: `loop-stop:${input.task}:${newest.head}:${reason}`,
+    key: `loop-stop:${input.task}:${newest.head}`,
   });
 
   // The same failure: red on the newest heads whose failures are known, the newest included. A red
