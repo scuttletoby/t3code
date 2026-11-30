@@ -29,10 +29,10 @@ anything else that could change the call: step keys other than `name`, `env` and
 `ci-lane tick`, one at a time (a lock in the state folder):
 
 1. **Collect.** For each running job, the launcher's `lane-result`: `done` is judged (below); `error` (its setup
-   failed: no checkout, a tool missing, so no test ran) and `gone` (the machine died, the unit was removed) are
-   **lost**, as is an answer that names another whole commit than the head (the unit name holds only its first 12
-   hex); still running past its lease (`leaseMinutes`, 40 by default) is stopped and lost. A launcher that cannot
-   answer leaves the job to its lease.
+   failed: no checkout, a tool missing, so no test ran) and `gone` (the machine died, the unit was removed, or it was
+   stopped) are **lost**, as is an answer that names another whole commit than the head (the unit name holds only its
+   first 12 hex); still running past its lease (`leaseMinutes`, 40 by default) is stopped and lost. A launcher that
+   cannot answer leaves the job to its lease.
 2. **Heads.** One GraphQL call: the default branch's tip and the 100 open pull requests updated last, with each
    pull request's author. Only trusted heads count (see "Who may run code here" below).
 3. **Superseded.** A head that is no longer a head (a new push to its branch, a closed PR, a new tip) has its running
@@ -105,7 +105,11 @@ the upstream sync tag prefix):
   - The journal lost while jobs ran: the next tick finds our `in_progress` check and asks the launcher for each
     job's units of that check: an attempt 2 unit, else an attempt 1 unit (one of another commit is none). Running:
     kept. Done: judged (so a failure stays a failure). `error`: lost (attempt 1: the retry; attempt 2: Actions).
-    Neither: the one retry. A posted early failure is a completed check: kept, nothing runs again.
+    Neither (`gone`: never started, removed, or stopped by the lane): the one retry. A unit the lane stopped (its
+    lease out, its head superseded) is `gone`, never `done` (see the launcher's side), so a rebuild never judges a
+    stopped unit as a failure, or as a pass. A retry whose own unit was started and stopped is refused by name three
+    times and falls back to Actions (`neutral`), as with the journal. A posted early failure is a completed check:
+    kept, nothing runs again.
     A unit no `lane-result` reads again (an older attempt's, a cancelled check's) ends at its `RuntimeMaxSec`, and
     the launcher lets go of it an hour after it ended (at once if its answer is kept), so it does not hold its runner
     user for good. Each `lane-start` does that first, as prune does, so it happens even on a host whose pools are
@@ -215,9 +219,13 @@ as `/opt/fork-fleet/fork-fleet-launch.sh`), as root through `sudo -n`:
   meanwhile gets `null`, never root's file and never a hang. The answer is kept root's (`RUN_DIR/NAME.result`,
   written whole to a new file and renamed into place) before the unit is let go (`reset-failed`), so a lane that
   stopped before writing its journal gets the same answer again, not `gone`; prune removes it a day later.
-- `stop NAME` (the launcher's existing verb): for a lane job, also lets go of a unit that had ended. A NAME that
-  begins `lane-` must be a whole lane job name, and no runner's NAME may begin `lane-`, so the lane's `stop lane-*`
-  can stop no runner.
+  A unit that `stop NAME` ended answers `{"state": "gone"}`, never `done` (systemd would show it as exit 143): a
+  stopped job has no result, and after a lost journal the lane must read it as lost (its one retry), not as a
+  failure. Its NAME is still refused by `lane-start`: `stop` keeps that `gone` as its answer (unless `lane-result`
+  kept one already), for the same day.
+- `stop NAME` (the launcher's existing verb): for a lane job, also lets go of a unit that had ended, and keeps its
+  answer `gone` (above). A NAME that begins `lane-` must be a whole lane job name, and no runner's NAME may begin
+  `lane-`, so the lane's `stop lane-*` can stop no runner.
 
 A lane job holds its runner user from its start until `lane-result` read it (or `stop`). The dispatcher's pools and
 the lane draw from the same `RUNNER_USERS`, so give the host at least the pools' slots plus `maxJobs` of them. The

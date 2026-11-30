@@ -2257,6 +2257,21 @@ lane_result() {
   cat -- "$kept"
 }
 
+# After `stop` of lane job $1: a stopped job has no result, so lane-result answers gone, never the exit 143 systemd
+# would show, and lane-start still refuses its NAME (its copy goes with prune). Kept as lane-result keeps an answer
+# (a new file renamed into place, prune removes it a day later), under the launch lock; an answer lane-result kept
+# already stays.
+lane_stopped() {
+  local kept
+  setup
+  kept=$RUN_DIR/$1.result
+  [[ ! -e $kept && ! -L $kept ]] || return 0
+  rm -f -- "$kept.new"
+  (set -o noclobber && printf '{"state": "gone"}\n' >"$kept.new") ||
+    die "stop: could not keep the answer in $kept.new, a new file"
+  mv -f -T -- "$kept.new" "$kept" || die "stop: could not keep the answer in $kept"
+}
+
 # The whole commit lane-start checked for lane job $1 (its LANE_SHA_FILE, root's), which must begin with the 12 hex
 # its name holds.
 lane_sha() {
@@ -2396,7 +2411,10 @@ case "${1-}:$#" in
     if [[ $2 == lane-* ]]; then lane_name_ok "$2"; else name_ok "$2"; fi
     "$SYSTEMCTL" stop -- "fork-fleet-$2.service"
     # A lane unit is not collected: one that had ended already stays failed until it is let go.
-    if [[ $2 =~ $LANE_NAME ]]; then "$SYSTEMCTL" reset-failed -- "fork-fleet-$2.service" 2>/dev/null || true; fi
+    if [[ $2 =~ $LANE_NAME ]]; then
+      "$SYSTEMCTL" reset-failed -- "fork-fleet-$2.service" 2>/dev/null || true
+      lane_stopped "$2"
+    fi
     ;;
   prune:1) prune ;;
   refresh:1) refresh ;;

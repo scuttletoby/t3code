@@ -125,7 +125,7 @@ fork-ci/actions/test-select/trace-check.test.py unittest
 fork-ci/actions/weakened-tests/weakened_tests.test.py unittest
 fork-ci/lanes/lanes.test.py unittest
 fork-ci/laws/laws.test.py unittest
-fork-kit/agent-guards/tests/actions-disable.test.py ~60s unittest
+fork-kit/agent-guards/tests/actions-disable.test.py ~127s unittest
 fork-kit/agent-guards/tests/agent-slots.test.py unittest
 fork-kit/agent-guards/tests/batch-nudge.test.py unittest
 fork-kit/agent-guards/tests/bg-guard.test.py unittest
@@ -167,6 +167,7 @@ fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
 fork-kit/gardener/tests/checks.test.py ~31s unittest
+fork-kit/gardener/tests/ci_cost.test.py unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
@@ -190,7 +191,7 @@ fork-kit/gh-apps/tests/wrapper.test.py unittest
 # Real users and sudo on the throw-away runner, as root (it refuses anywhere else).
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
 fork-kit/heavy/tests/capacity_rule.test.py ~5s unittest
-fork-kit/heavy/tests/facts.test.py ~62s unittest
+fork-kit/heavy/tests/facts.test.py ~64s unittest
 fork-kit/heavy/tests/install.test.py ~14s unittest
 fork-kit/heavy/tests/measure.test.py ~10s unittest
 fork-kit/heavy/tests/queue.test.py ~18s unittest

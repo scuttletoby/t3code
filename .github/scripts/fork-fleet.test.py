@@ -3384,6 +3384,31 @@ class Launcher(unittest.TestCase):
         os.remove(os.path.join(self.rec, 'reset-failed'))
         self.assertEqual(self.launch('stop', self.NAME).returncode, 0)     # a runner's is collected anyway
         self.assertIsNone(self.rec_text('reset-failed'))
+        self.assertFalse(os.path.exists(self.path(f'run/{self.NAME}.result')))
+
+    def test_a_stopped_lane_job_answers_gone_and_its_name_stays_refused(self):
+        """A stopped job has no result: lane-result answers gone (never systemd's exit 143), and lane-start still
+        refuses its NAME once prune removed its copy, so the lane never starts one name twice. An answer lane-result
+        kept before the stop stays."""
+        self.conf(LANE_REPO=self.LANE_REPO)
+        shutil.rmtree(self.template)
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        os.remove(os.path.join(self.rec, 'systemd-run'))
+        self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
+        self.assertEqual(self.lane_result(), {'state': 'gone'})
+        os.remove(os.path.join(self.rec, 'units'))                         # let go: no unit of that name left
+        self.assertEqual(self.launch('prune').returncode, 0)
+        self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
+        got = self.launch('lane-start', self.LANE_NAME, stdin=self.LANE_INPUT)
+        self.assertEqual(got.returncode, 1)
+        self.assertIn('ran already (lane-result kept its answer): refused', got.stderr)
+        self.assertIsNone(self.rec_text('systemd-run'))
+        self.assertEqual(self.lane_result(), {'state': 'gone'})
+        done = '{"state": "done", "exit": 0, "records": null}\n'
+        self.write(f'run/{self.LANE_NAME}.result', done, 0o600)
+        self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
+        self.assertEqual(self.lane_result(), {'state': 'done', 'exit': 0, 'records': None})
 
     def test_prune_lets_go_of_a_lane_unit_nobody_read_an_hour_after_it_ended(self):
         """A lane that lost its journal never asks for its old attempt's units again: an hour after one ended
