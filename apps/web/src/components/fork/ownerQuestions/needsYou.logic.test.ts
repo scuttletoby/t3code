@@ -6,7 +6,13 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { isSignedOut, needsYou, needsYouCountText, type NeedsYouMachine } from "./needsYou.logic";
+import {
+  isSignedOut,
+  needsYou,
+  needsYouCountText,
+  needsYouMachines,
+  type NeedsYouMachine,
+} from "./needsYou.logic";
 
 const laptop = EnvironmentId.make("laptop");
 const server = EnvironmentId.make("server");
@@ -113,6 +119,28 @@ describe("needsYou", () => {
   });
 });
 
+describe("needsYouMachines", () => {
+  const environment = (environmentId: EnvironmentId, label: string, phase: string) => ({
+    environmentId,
+    label,
+    connection: { phase },
+  });
+
+  it("keeps only the enabled, supported machines, so one turned off is never named as not read", () => {
+    const off = EnvironmentId.make("off");
+    const machines = needsYouMachines(
+      [
+        environment(laptop, "Laptop", "connected"),
+        environment(server, "Server", "connecting"),
+        environment(off, "Old box", "available"),
+      ],
+      [laptop, server],
+    );
+    expect(machines).toEqual([machine(laptop, "Laptop"), machine(server, "Server", false)]);
+    expect(needsYou(machines, () => undefined).unread).toEqual(["Server"]);
+  });
+});
+
 describe("needsYouCountText", () => {
   it("keeps the owner-question line when no sign-in waits", () => {
     expect(needsYouCountText(1, 0)).toBe("1 open owner question across your projects.");
@@ -126,5 +154,11 @@ describe("needsYouCountText", () => {
     expect(needsYouCountText(2, 3)).toBe(
       "2 open owner questions across your projects, and 3 sign-ins on your machines.",
     );
+  });
+
+  it("gives only the sign-ins when this server cannot read issues", () => {
+    expect(needsYouCountText(0, 0, false)).toBe("No sign-in waits on your machines.");
+    expect(needsYouCountText(0, 1, false)).toBe("1 sign-in waits on your machines.");
+    expect(needsYouCountText(0, 2, false)).toBe("2 sign-ins wait on your machines.");
   });
 });

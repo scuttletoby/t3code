@@ -56,6 +56,28 @@ function signInStep(provider: ServerProvider, machineLabel: string): string {
     : `Sign in with its CLI on ${machineLabel}, then refresh it in its provider settings.`;
 }
 
+/**
+ * The machines to read: only enabled, supported ones (upstream's enabledEnvironmentIds), so a
+ * machine the owner turned off is not named as not connected.
+ */
+export function needsYouMachines(
+  environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+    readonly connection: { readonly phase: string };
+  }>,
+  enabledIds: Iterable<EnvironmentId>,
+): NeedsYouMachine[] {
+  const enabled = new Set(enabledIds);
+  return environments
+    .filter((environment) => enabled.has(environment.environmentId))
+    .map((environment) => ({
+      environmentId: environment.environmentId,
+      label: environment.label,
+      connected: environment.connection.phase === "connected",
+    }));
+}
+
 export function needsYou(
   machines: ReadonlyArray<NeedsYouMachine>,
   providersOf: (environmentId: EnvironmentId) => ReadonlyArray<ServerProvider> | undefined,
@@ -89,8 +111,21 @@ export function needsYou(
   return { signedOut, unread: unread.toSorted(byText) };
 }
 
-/** The page's first line when sign-ins wait too, so it never reads "nothing" beside them. */
-export function needsYouCountText(questions: number, signIns: number): string {
+/**
+ * The page's first line when sign-ins wait too, so it never reads "nothing" beside them. When this
+ * server cannot read issues, it gives only the sign-ins.
+ */
+export function needsYouCountText(
+  questions: number,
+  signIns: number,
+  issuesSupported = true,
+): string {
+  if (!issuesSupported) {
+    if (signIns === 0) return "No sign-in waits on your machines.";
+    return signIns === 1
+      ? "1 sign-in waits on your machines."
+      : `${signIns} sign-ins wait on your machines.`;
+  }
   const questionText =
     questions === 1 ? "1 open owner question" : `${questions} open owner questions`;
   if (signIns === 0) return `${questionText} across your projects.`;
