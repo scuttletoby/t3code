@@ -14,7 +14,13 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
+import {
+  HttpClient,
+  HttpClientRequest,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { handleDone, handleList } from "./needsYouRoutes.ts";
@@ -46,6 +52,18 @@ const step = (id: string, threadId: string, createdAt: number): StepRecord => ({
   settledAt: null,
 });
 
+/** `thread:a` is titled "Build", `thread:broken` dies on read, any other thread is gone. */
+const threads = {
+  getThreadShell: (threadId: ThreadId) =>
+    threadId === "thread:broken"
+      ? Effect.die("read failed")
+      : Effect.succeed(
+          threadId === "thread:a"
+            ? ({ title: "Build", deletedAt: null } as unknown as OrchestrationV2ThreadShell)
+            : null,
+        ),
+};
+
 const serve = (initial: StepsRead) =>
   Effect.gen(function* () {
     let current = initial;
@@ -58,16 +76,6 @@ const serve = (initial: StepsRead) =>
           if (decided.records !== null) current = { ok: true, records: decided.records };
           return Effect.succeed(decided.answer);
         }),
-    };
-    const threads = {
-      getThreadShell: (threadId: ThreadId) =>
-        threadId === "thread:broken"
-          ? Effect.die("read failed")
-          : Effect.succeed(
-              threadId === "thread:a"
-                ? ({ title: "Build", deletedAt: null } as unknown as OrchestrationV2ThreadShell)
-                : null,
-            ),
     };
     const routes = Layer.mergeAll(
       HttpRouter.add("GET", NEEDS_YOU_STEPS_PATH, handleList(auth, store, threads)),
@@ -112,6 +120,27 @@ describe("needs-you step routes (#808 row 7)", () => {
         ["gone", null],
         ["late", "Build"],
       ]);
+    }),
+  );
+
+  it.effect("a thread read that dies lists its step without a title, not a 500", () =>
+    Effect.gen(function* () {
+      const store = {
+        read: Effect.succeed<StepsRead>({ ok: true, records: [step("s", "thread:broken", 1)] }),
+      };
+      const request = HttpServerRequest.fromWeb(
+        new Request(`http://localhost${NEEDS_YOU_STEPS_PATH}`, { headers: READ }),
+      );
+      const response = HttpServerResponse.toWeb(
+        yield* handleList(auth, store, threads).pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        ),
+      );
+      expect(response.status).toBe(200);
+      const body = (yield* Effect.promise(() => response.json())) as {
+        steps: ReadonlyArray<{ id: string; threadTitle: string | null }>;
+      };
+      expect(body.steps.map((s) => [s.id, s.threadTitle])).toEqual([["s", null]]);
     }),
   );
 

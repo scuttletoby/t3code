@@ -46,11 +46,15 @@ const authorize = Effect.fn("fork.needsYou.authorize")(function* (
   return null;
 });
 
-/** A thread's title now; `null` when it is gone or its read failed. */
+/**
+ * A thread's title now; `null` when it is gone or its read failed, a defect included: one broken
+ * thread read must not turn the whole list into a 500.
+ */
 const titleOf = (threads: Threads, threadId: string) =>
   threads.getThreadShell(ThreadId.make(threadId)).pipe(
     Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell.title)),
     Effect.orElseSucceed(() => null),
+    Effect.catchDefect(() => Effect.succeed(null)),
   );
 
 export const handleList = Effect.fn("fork.needsYou.list")(function* (
