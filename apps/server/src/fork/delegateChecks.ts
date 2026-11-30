@@ -155,10 +155,9 @@ export interface DelegateChecks {
     input: AfterWorkspaceInput,
   ) => Effect.Effect<DelegateHold, OrchestratorMcpFailure, Scope.Scope>;
   /**
-   * `create_threads`, per thread before its dispatch. A caller with a narrower MCP profile than
-   * `all` is refused a thread that would get more (`launchMcpProfile.ts`): it has no parent. A
-   * thread that starts a run takes an agent slot last, on the final target, or is refused
-   * `slots_full` (`agentSlotRoutes.ts`).
+   * `create_threads`, per thread before its dispatch: the MCP profile check, the account order
+   * (`usage/accountOrder.ts`) for a thread with no named instance, the model policy, and last the
+   * agent slot on the final target, refused `slots_full` (`agentSlotRoutes.ts`).
    */
   readonly beforeCreateThread: (
     input: BeforeCreateThreadInput,
@@ -607,6 +606,38 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     }
   });
 
+  /**
+   * `create_threads`: the account order of {@link orderTarget} for one new thread, on the thread's
+   * own runtime mode. The reply has no place for a note, so a move or a stay goes to the log. The
+   * call gives no folder: a model only the folder's own provider config adds is not looked for,
+   * so such a thread stays where it is. A settings read that fails moves nothing.
+   */
+  const orderCreateThread = Effect.fn("DelegateChecks.orderCreateThread")(function* (
+    input: BeforeCreateThreadInput,
+    target: DelegateTarget,
+  ) {
+    const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+    if (Option.isNone(settings)) return target;
+    const ordered = yield* orderTarget(
+      {
+        isRetry: false,
+        parent: input.parent,
+        requested: input.requested,
+        runtimeMode: input.child.batch[input.child.index]?.runtimeMode,
+        cwd: undefined,
+        target,
+      },
+      settings.value,
+    );
+    if (ordered.note !== undefined) {
+      yield* Effect.logInfo("create_threads: account order", {
+        threadId: input.child.threadId,
+        note: ordered.note,
+      });
+    }
+    return ordered.target;
+  });
+
   /** The account order, then the pacing gate on the task where the order left it. */
   const paceTarget = Effect.fn("DelegateChecks.paceTarget")(function* (
     input: BeforeWorkspaceInput,
@@ -760,6 +791,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         ),
       ),
     // Placement (P1) adds its check here. The MCP profile check is first: a refusal starts nothing.
+    // The account order moves a thread with no named instance off a spent account, before the
+    // model policy and the slot see the final target.
     // The slot is last, on the final target; a retry of an accepted creation starts nothing new.
     beforeCreateThread: (input) => {
       const slot = (target: DelegateTarget, retry: AgentSlotRoutes.CreateThreadSlot["retry"]) =>
@@ -787,6 +820,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             route: "create_threads",
           }).pipe(
             Effect.andThen(ownTarget(input.target, input.requested)),
+            // The account order: a thread on a spent account starts on the next one with room.
+            Effect.flatMap((target) => orderCreateThread(input, target)),
             // The model policy (advice goes to the log: the reply has no place for a note).
             Effect.tap((target) => policyCheck("create_threads", target, input.requested)),
             Effect.tap((target) => slot(target, null)),
