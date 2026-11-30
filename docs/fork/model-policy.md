@@ -85,10 +85,19 @@ the provider's default (the owner's decision on
 only the effort can be left out. `t3_thread_roles` reports it: each orchestrator row that holds
 its role has `modelProblem`, a text when the thread's model has an effort control in this
 machine's catalog and the thread names no effort (an option the policy does not read as an effort,
-or a model's ultracode default, does not count), else `null`. A model with no effort control, or a
+a model's ultracode default, or a driver's no-effort choice such as Claude's `default` or
+OpenCode's Default variant, does not count), else `null`. A model with no effort to pick, or a
 provider instance this machine does not list, is not reported. This holds with the policy `off`
 too: it is a rule for orchestrators, not a pick the rows allow. Nothing is refused; a person picks
-an effort in the thread's model picker. The composer's banner for a turn that names no effort
+an effort in the thread's model picker.
+
+The thread shows it too. When an orchestrator's turn starts with no effort named, by the same
+reading of the model that turn runs with, the server writes one warning into the thread ("Orchestrator
+effort not set"). It writes it once: later turns stay quiet until a turn names an effort, and a turn
+after that which names none again gets a new one. A restart does not repeat it, because the server
+reads the warning back from the thread (the last 50 turns; a longer run of unset turns is warned
+again). A turn that starts before this machine's model list is loaded is read as fine, so the next
+turn warns instead. The warning changes nothing and holds up no turn. The composer's banner for a turn that names no effort
 (while the policy is on) is the same reading for every thread.
 
 ## A check an agent cannot turn off
