@@ -66,6 +66,11 @@ pull request is held and the held line names the file to pass.
   block's `override_authors`, and then it clears every lens report older than it, blockers too, in any round. The fork
   lists no one until agents post under their own GitHub App identity (issue #916): until then an orchestrator's vouch
   would read as the owner's decision.
+- The change that first lists a login in `override_authors` must also make the gate ignore that login's override
+  comments posted before the listing (comment time older than the base commit that adds the login). Agents have posted
+  overrides as the owner's login; once it is listed, every one of them on an open pull request would at once clear
+  older reports and pass the round cap. The gate reads no listing time today, so that change adds the input and a
+  shared `review.vectors.json` case: an override older than the listing of its author does not count.
 - Fail closed: it merges only after a pass. It holds (exit 1, and says why) when:
   - a required lens has not read the head, or a finding or round is open;
   - the config at the base tip is missing, has no `review` block or is refused;
