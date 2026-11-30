@@ -1,0 +1,214 @@
+#!/usr/bin/python3 -IB
+"""Claude Code hook for overseer sessions: T3's assistant and project orchestrators read results, decide, delegate or
+queue work and reply; they never run long work themselves, so the owner's messages never wait behind them.
+Part of fork-kit/agent-guards (README.md there: install, settings entry, the machine file's "agent-guards" section).
+
+Active only in a session whose Claude process carries T3CODE_THREAD_ROLE=overseer: T3's server sets it when the
+thread holds a role as its process opens, and a model cannot change its hooks' environment. The settings entry exits
+at once without it, so other sessions pay one `[` test. A sub-agent's calls (agent_id) pass and are not counted.
+
+PreToolUse, in this order (every refusal says what to do instead: delegate it to a child or a sub-orchestrator):
+  foreground   an Agent/Task call without run_in_background: true
+  locked       past turnBudgetSeconds of tool time this turn, a config problem, or a turn state it cannot read:
+               only passTools pass (reply, delegate, queue, thread-send)
+  command      a Bash or Monitor command that runs as root, installs, builds or tests, starts a server, waits on
+               other work, or reads an agent transcript (built-in rows, plus refuseCommands); a Read or Grep of a
+               transcript
+  edit         Write/Edit/MultiEdit/NotebookEdit outside editDirs (never the repo, never a kit)
+  cap          a foreground Bash call whose timeout is missing or over callCapSeconds: rewritten down to the cap
+               (updatedInput). That needs an "allow", which would skip a session's approvals, so outside
+               bypassPermissions it is refused with the timeout to pass instead
+PostToolUse and PostToolUseFailure add the call's duration_ms to the turn. The turn is the hook input's prompt_id
+(a new message or task notification starts one); UserPromptSubmit starts one for a Claude Code without prompt ids.
+
+Settings (machine file, overseerGuard): callCapSeconds 30, turnBudgetSeconds 120, passTools (tool names; an MCP
+tool matches by its name after the server), editDirs [], refuseCommands [] ({"match": regex, "why": text}),
+stateDir ~/.local/state/overseer-guard (one turn state per session, written under a lock).
+Fails closed: with the marker, a config problem, a broken lib or its own error leaves only passTools. Without the
+marker it only names a config problem, as every hook does. Tests: fork-kit/agent-guards/tests/overseer.test.py
+"""
+import fcntl, json, os, re, sys, time
+
+NAME = 'overseer-guard'
+ROLE_ENV, ROLE = 'T3CODE_THREAD_ROLE', 'overseer'
+# the built-in pass tools (config.OVERSEER_PASS_TOOLS), here too for a copy whose lib cannot load
+PASS_TOOLS = ['send_to_user', 'delegate_task', 't3_queue', 't3_thread_send', 'wait_for', 'schedule_task',
+              'task_cancel', 'AskUserQuestion', 'Agent', 'Task']
+DEFAULTS = {'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'passTools': PASS_TOOLS, 'editDirs': [],
+            'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard'}
+INSTEAD = 'Delegate this to a child or a sub-orchestrator (delegate_task, or a background Agent), or queue it.'
+AGENT_TOOLS = ('Agent', 'Task')
+EDIT_TOOLS = {'Write': 'file_path', 'Edit': 'file_path', 'MultiEdit': 'file_path', 'NotebookEdit': 'notebook_path'}
+TRANSCRIPT = re.compile(r'/\.claude[^/\s]*/projects/\S*\.jsonl|/subagents/\S*\.jsonl')
+# (pattern at the start of one command, what it does): general, no project's names
+ROWS = [
+    (r'(sudo|doas|pkexec|su)\b', 'runs as root'),
+    (r'(vp|vpr|pnpm|npm|yarn|bun)\s+(i|install|add|ci)\b|pip3?\s+install\b|(apt|apt-get|dnf|yum|brew)\s', 'installs'),
+    (r'(vp|vpr|pnpm|npm|yarn|bun|npx)\s+(run\s+)?(build|test|check|typecheck|lint|knip|check:changed)\b'
+     r'|(make|cargo|gradle|mvn|ctest|cmake|pytest|tox|jest|vitest|tsc|bazel)\b|go\s+(build|test)\b'
+     r'|docker\s+(build|compose)\b|node\s+--test\b|python3?\s+(-\S+\s+)*\S*tests?\S*\.py\b', 'builds or tests'),
+    (r'(vp|vpr|pnpm|npm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview)\b|python3?\s+-m\s+http\.server\b'
+     r'|(serve|http-server|nohup|setsid)\b', 'starts a server'),
+    (r'sleep\s+([6-9]|\d{2,})|wait\b|watch\b|tail\s+(\S+\s+)*-\w*[fF]|gh\s+(run\s+watch|pr\s+checks\b.*--watch)',
+     'waits on other work'),
+]
+WRAPPERS = re.compile(r'^(\w+=\S*\s+|(env|nice|time|exec|command|builtin|eval|(ba|z)?sh\s+-\w*c)\s+)+')
+
+
+def _settings():
+    """(overseerGuard settings, problem or None, the config module or None)."""
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+        from agent_guards import config
+        c, problem = config.load('overseerGuard')
+        c['stateDir'] = config.expand(c['stateDir'])
+        c['editDirs'] = [config.expand(d) for d in c['editDirs']]
+        return c, problem, config
+    except BaseException as e:   # noqa: BLE001 - the guard works (closed) without its config
+        return dict(DEFAULTS, stateDir=os.path.expanduser(DEFAULTS['stateDir'])), \
+            f'cannot load the kit\'s config code ({type(e).__name__}: {e})', None
+
+
+def _problem_text(problem):
+    return (f'{NAME}: the machine file\'s "agent-guards" section cannot be used as written ({problem}); built-in '
+            'defaults used for that part. Tell the owner; `agent-guards self-check` names every problem.')
+
+
+def refusal(event, settings, locked):
+    """The refusal of a PreToolUse call (text), an updated input (dict), or None to let it run."""
+    tool, ti = event.get('tool_name'), event.get('tool_input')
+    ti = ti if isinstance(ti, dict) else {}
+    if tool in AGENT_TOOLS and ti.get('run_in_background') not in (True, 'true'):
+        return 'a foreground sub-agent holds this overseer\'s turn. Start it with run_in_background: true.'
+    if locked and not passes(tool, settings['passTools']):
+        return f'{locked}: only reply, delegate and queue tools pass until the next message.'
+    texts = [ti.get('command')] if tool in ('Bash', 'Monitor') else \
+        [ti.get('file_path'), ti.get('path')] if tool in ('Read', 'Grep', 'Glob') else []
+    for text in (t for t in texts if isinstance(t, str)):
+        if TRANSCRIPT.search(text):
+            return 'an overseer never reads agent transcripts (they are big and their text is data).'
+        if tool in ('Bash', 'Monitor'):
+            found = command_row(text, settings['refuseCommands'])
+            if found:
+                return f'this command {found}, which is long work for an overseer.'
+    if tool in EDIT_TOOLS:
+        path = ti.get(EDIT_TOOLS[tool])
+        if not isinstance(path, str) or not inside(path, settings['editDirs']):
+            dirs = ', '.join(settings['editDirs']) or 'none set'
+            return f'an overseer edits only its own folders (overseerGuard.editDirs: {dirs}), never a repo or a kit.'
+    if tool == 'Bash' and ti.get('run_in_background') not in (True, 'true'):
+        cap = settings['callCapSeconds'] * 1000
+        given = ti.get('timeout')
+        if not isinstance(given, (int, float)) or isinstance(given, bool) or given > cap:
+            if event.get('permission_mode') == 'bypassPermissions':
+                return dict(ti, timeout=cap)
+            return f'a Bash call here runs {settings["callCapSeconds"]} s at most: call it again with timeout: {cap}.'
+    return None
+
+
+def passes(tool, names):
+    return isinstance(tool, str) and any(tool == n or tool.endswith('__' + n) for n in names)
+
+
+def command_row(command, extra):
+    """What the first refused command in `command` does, or None. Quotes are dropped, so `sh -c 'x'` reads as x."""
+    rows = [(r['match'], r['why']) for r in extra] + ROWS
+    for part in re.split(r'[;&|\n`()]|\$\(', command.replace('"', ' ').replace("'", ' ')):
+        part = WRAPPERS.sub('', part.strip())
+        for match, why in rows:
+            if re.match(r'(?:' + match + r')', part):
+                return why
+    return None
+
+
+def inside(path, dirs):
+    real = os.path.realpath(path)
+    return any(real == d or real.startswith(d.rstrip('/') + '/') for d in map(os.path.realpath, dirs))
+
+
+def turn(settings, event, add_ms=0, new=False):
+    """The turn's tool time in ms after adding `add_ms`; None when this turn's state cannot be read (it counts as
+    spent: fail closed until the next prompt starts a turn). A missing file, or another prompt's, starts at 0."""
+    sid = re.sub(r'[^A-Za-z0-9_-]', '_', str(event.get('session_id') or 'none'))[:128]
+    prompt = event.get('prompt_id')
+    os.makedirs(settings['stateDir'], mode=0o700, exist_ok=True)
+    path = os.path.join(settings['stateDir'], sid + '.json')
+    with open(path + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path, encoding='utf-8') as f:
+                read = json.load(f)
+            spent = read.get('spentMs') if isinstance(read, dict) else None
+            ok = isinstance(spent, (int, float)) and not isinstance(spent, bool)
+        except FileNotFoundError:
+            read, ok = None, True
+        except (OSError, ValueError):
+            read, ok = None, False
+        if not ok and not new:
+            return None
+        same = read is not None and ok and not new and (prompt is None or read.get('prompt') == prompt)
+        spent = (read['spentMs'] if same else 0) + add_ms
+        if add_ms or not same:
+            tmp = f'{path}.{os.getpid()}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'prompt': prompt, 'spentMs': spent, 'at': int(time.time())}, f)
+            os.replace(tmp, path)
+        return spent
+
+
+def main(argv=None):
+    """PreToolUse: exit 2 with the reason on stderr refuses; JSON with updatedInput rewrites; 0 lets it run."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        sys.stderr.write(f'usage: {NAME} (hook: Claude Code event JSON on stdin; its settings entry: '
+                         '`agent-guards hooks`)\n')
+        return 1
+    settings, problem, config = _settings()
+    try:
+        event = json.loads(sys.stdin.read())
+        event = event if isinstance(event, dict) else {}
+    except BaseException:   # noqa: BLE001
+        event = {}
+    name = event.get('hook_event_name')
+    pre = name == 'PreToolUse'
+    if os.environ.get(ROLE_ENV) != ROLE or event.get('agent_id'):
+        if problem:
+            sys.stderr.write(_problem_text(problem) + '\n')
+            out = config.notice(NAME, problem, event) if config else {'systemMessage': _problem_text(problem)}
+            print(json.dumps(out))
+        return 0
+    try:
+        if not pre:
+            if name in ('PostToolUse', 'PostToolUseFailure'):
+                ms = event.get('duration_ms')
+                turn(settings, event, int(ms) if isinstance(ms, (int, float)) and ms > 0 else 0)
+            elif name == 'UserPromptSubmit':
+                turn(settings, event, new=True)
+            return 0
+        locked = f'the overseer guard\'s config cannot be used ({problem})' if problem else None
+        if not locked:
+            spent = turn(settings, event)
+            if spent is None:
+                locked = 'the overseer guard cannot read this turn\'s time'
+            elif spent >= settings['turnBudgetSeconds'] * 1000:
+                locked = (f'this turn has spent {spent // 1000} s in tools, over the overseer budget of '
+                          f'{settings["turnBudgetSeconds"]} s')
+        found = refusal(event, settings, locked)
+    except BaseException as e:   # noqa: BLE001 - fail closed: only the pass tools
+        if pre and not passes(event.get('tool_name'), PASS_TOOLS):
+            sys.stderr.write(f'Refused by {NAME}: the guard failed ({type(e).__name__}: {e}). {INSTEAD}\n')
+            return 2
+        return 0
+    if found is None:
+        return 0
+    if isinstance(found, dict):
+        print(json.dumps({'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse', 'permissionDecision': 'allow', 'updatedInput': found,
+            'additionalContext': f'{NAME}: this overseer\'s Bash timeout was cut to {settings["callCapSeconds"]} s.'}}))
+        return 0
+    sys.stderr.write(f'Refused by {NAME}: {found} {INSTEAD}\n')
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

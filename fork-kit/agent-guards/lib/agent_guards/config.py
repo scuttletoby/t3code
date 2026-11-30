@@ -28,6 +28,9 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "batchNudge":     {"enabled": true, "afterTurns": 3, "tailBytes": 1048576,
                        "readOnlyTools": ["Read", "Grep", "Glob", "LS", "NotebookRead"],
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
+    "overseerGuard":  {"callCapSeconds": 30, "turnBudgetSeconds": 120, "passTools": ["send_to_user", ...],
+                       "editDirs": ["~/.local/state/example-orch"], "refuseCommands": [{"match": "guest-run\\b",
+                       "why": "runs a VM guest script"}], "stateDir": "~/.local/state/overseer-guard"},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...]}
@@ -100,6 +103,26 @@ def _records(value):
     return None
 
 
+def _command_row_problem(k, v):
+    """The problem of one overseerGuard.refuseCommands row, or None."""
+    if not isinstance(v, dict) or set(v) - {'match', 'why'} or not isinstance(v.get('match'), str) \
+            or not v['match'] or not isinstance(v.get('why'), str) or not v['why']:
+        return f'entry {k} must be {{"match": "<regex at the start of a command>", "why": "<what it does>"}}'
+    try:
+        re.compile(v['match'])
+    except re.error as e:
+        return f'entry {k}: "match" is not a regular expression ({e})'
+    return None
+
+
+def _command_rows(value):
+    for k, v in enumerate(value):
+        p = _command_row_problem(k, v)
+        if p:
+            return p
+    return None
+
+
 def _tools(value):
     for v in value:
         if not isinstance(v, str) or not re.match(r'^[A-Za-z][A-Za-z0-9_]{0,63}$', v):
@@ -128,6 +151,9 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
                       'git', 'facts', 'true']
 
 
+# overseer-guard's tools that pass when an overseer's turn is locked: reply, delegate, queue, thread-send
+OVERSEER_PASS_TOOLS = ['send_to_user', 'delegate_task', 't3_queue', 't3_thread_send', 'wait_for', 'schedule_task',
+                       'task_cancel', 'AskUserQuestion', 'Agent', 'Task']
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc')   # rule-guard's patterns (ruleGuard.off)
 # rule-guard's heavyCommands: whole-repo runs that belong to CI, not to a shared machine (#1220). A row's "words" are
 # the command's first words (globs allowed), its "scopedBy" the flags that narrow it to a part; any other argument
@@ -234,6 +260,14 @@ SPEC = {
         't3Names': (list, ['t3'], _commands),
         't3Binaries': (list, [], _paths),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
+    },
+    'overseerGuard': {
+        'callCapSeconds': (int, 30, _positive),
+        'turnBudgetSeconds': (int, 120, _positive),
+        'passTools': (list, OVERSEER_PASS_TOOLS, _tools),
+        'editDirs': (list, [], _paths),
+        'refuseCommands': (list, [], _command_rows),
+        'stateDir': (str, '~/.local/state/overseer-guard', _path),
     },
     'batchNudge': {
         'enabled': (bool, True, None),
@@ -367,7 +401,7 @@ def _record_problem(k, v):
 
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
-              'heavyCommands': _heavy_problem}
+              'heavyCommands': _heavy_problem, 'refuseCommands': _command_row_problem}
 
 
 def _own(section, hook):

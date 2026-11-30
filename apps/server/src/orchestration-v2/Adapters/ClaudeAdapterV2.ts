@@ -1795,6 +1795,7 @@ export const layerQueryRunner: Layer.Layer<
               }
             : {}),
           [PortScanner.AGENT_THREAD_ENV]: input.threadId,
+          ...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads
         },
       };
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
