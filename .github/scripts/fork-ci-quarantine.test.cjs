@@ -289,7 +289,8 @@ test("the age check reads the test as the base had it 7 days ago, and says no on
     false,
   );
   // Only a method in the entry's own class counts, not one of the same name in another class.
-  const two = "class Old:\n    def test_a(self):\n        pass\n\nclass T:\n    def test_b(self):\n        pass\n";
+  const two =
+    "class Old:\n    def test_a(self):\n        pass\n\nclass T:\n    def test_b(self):\n        pass\n";
   assert.equal(quarantineOldEnough(PY, "T.test_a", NOW, fake({ text: two })), false);
   assert.equal(quarantineOldEnough(PY, "Old.test_a", NOW, fake({ text: two })), true);
 });

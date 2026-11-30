@@ -1301,9 +1301,7 @@ function definesMethod(text, name) {
 // The quarantine verdict on one finished test (null: it passed, or no live entry names its file):
 // {excused, why, entries}. Excused only when every failed test of the file has a live entry, the file failed
 // through its tests alone (each failure named, none in a class or module fixture, no time-out), the pull request
-// changes neither the test nor any of those entries, and each of those tests is QUARANTINE_MIN_AGE_DAYS old.
-// `changes` null (not a pull request, or its change cannot be read) still blocks: a run that cannot tell what it
-// changes could be adding its own entry.
+// changes neither the test nor any of those entries (null `changes`: unknown, so still blocks), and each test is old.
 function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () => false } = {}) {
   if (run.status === 0) return null;
   const mine = live.filter((entry) => entry.test === run.file);
