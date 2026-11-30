@@ -942,7 +942,8 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer,
+    // Fork: a settings save reads which threads exist (accountThreadRulesPrune.ts).
+    Ws.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
     speechStreamRouteLayer,
   ),
   McpHttpServer.layer.pipe(
