@@ -53,6 +53,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`server.accountThreadRules`](#serveraccountthreadrules)                     | `{}`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
@@ -254,6 +255,28 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
 work moves to it), a value that is not a list reads as empty; a save with either is refused.
+
+### `server.accountThreadRules`
+
+The person's rule per thread for the account order, by thread id. A thread without an entry follows
+the order (`follow`). `pin` keeps the thread on its own account: the order never moves it, so its
+handoff's new session runs where it would with no order, and nothing hands off early because its
+account is spent (the handoff message says so in its `Account order:` line). `pause` moves nothing
+either; holding the thread's next tool call until its account has room comes with the clean pause
+([#881](https://github.com/scuttletoby/t3code/issues/881)), and until then `pause` keeps the thread
+on its account as `pin` does. The rule is about the order only: a handoff's own `modelSelection`
+still names the new session's account.
+
+The rule is read by the moves that take an existing thread off its account: the thread handoff
+([handoff.md](handoff.md#on-the-account-order)). New work (`delegate_task` children and the threads
+an agent creates) starts on a new thread, so a parent's rule does not reach it.
+
+Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null` in a save removes
+a thread's rule. At most 500 rules are kept: a save that would add more is refused until old rules
+are removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
+`pin` with a warning, so a typo never moves its thread; a save with such a value is refused. A
+managed policy can lock it only as a whole value, not one thread's rule. No Settings row yet: the
+thread menu pick is the next part.
 
 ### `server.waitFor`
 
