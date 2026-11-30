@@ -2149,7 +2149,9 @@ count upstream's order.
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
 the Issues entry opens **Waiting on you**, the open owner questions of every project on every
-connected server, instead of upstream's Issues page. Off: upstream's page. It changes which page the
+connected server, and under **Needs you on a machine** each enabled, installed provider a connected
+machine reports as signed out (with a button to its provider settings; a machine not connected now
+is named as not read), instead of upstream's Issues page. Off: upstream's page. It changes which page the
 Issues entry opens, nothing else; upstream's page files stay as they are (one seam in
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
