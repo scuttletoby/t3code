@@ -227,6 +227,52 @@ class Ledger(Case):
         self.assertTrue(any('t3code-b-0a1b2c3d.scope is not below an app-t3code slice' in n for n in d['notes']),
                         d['notes'])
 
+    def test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts(self):
+        """systemd 255 kept hundreds of tmux-spawn-*.scope folders active below one agent slice after their panes
+        ended (cgroup.events: populated 0, no process, 0 MB): each owed a whole agent and every start was refused.
+        Empty is gone, for this user's agents and plain heavy jobs and another user's alike; a missing, unreadable
+        or garbled cgroup.events still counts (fail closed); a live ticket owes its cost however its scope reads."""
+        def scope(folder, events):
+            self.m.write(folder + '/memory.stat', 'anon 0\nshmem 0\n')
+            if events is not None:
+                self.m.write(folder + '/cgroup.events', events)
+        self.m.agent('live', 100)
+        self.m.write(f'{AGENTS}/t3code-live-0a1b2c3d.scope/cgroup.events', 'populated 1\nfrozen 0\n')
+        for i in range(40):                                                     # the leak: 40 empty pane scopes
+            scope(f'{AGENTS}/tmux-spawn-{i:08x}-0000-4000-8000-000000000000.scope', 'populated 0\nfrozen 0\n')
+        scope(MANAGER + '/heavy.slice/run-empty.scope', 'populated 0\nfrozen 0\n')          # a plain heavy job
+        self.m.write(MANAGER + '/heavy.slice/memory.pressure', CALM)
+        scope(OTHER + '/app.slice/app-t3code.slice/t3code-z-1.scope', 'populated 0\nfrozen 0\n')  # another user's
+        scope(OTHER + '/heavy.slice/run-x1.scope', 'populated 0\nfrozen 0\n')
+        self.m.write(OTHER + '/heavy.slice/memory.pressure', CALM)
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(d['queue'], {'running': 0, 'waiting': 0, 'agents': 1}, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100)
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # fail closed: no file (an old kernel or a fake tree), a garbled one, an unreadable one each count in full
+        scope(f'{AGENTS}/run-none.scope', None)
+        scope(f'{AGENTS}/run-garbled.scope', 'populated\nfrozen 0\n')
+        scope(f'{AGENTS}/run-locked.scope', 'populated 0\n')
+        real = hf._read
+
+        def refused(path, limit=1 << 16):
+            if path.endswith('/run-locked.scope/cgroup.events'):
+                raise PermissionError(13, 'Permission denied')
+            return real(path, limit)
+        with mock.patch.object(hf, '_read', refused):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 4, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 3 * self.cost(WRITER))
+        # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
+        for name in ('run-none', 'run-garbled', 'run-locked'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('build', BUILD_MB, seq=7)
+        scope(MANAGER + '/heavy.slice/run-j7.scope', 'populated 0\n')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['running'], 1, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + self.cost(build))
+
     def test_heavy_jobs_live_waiting_stale_and_garbled(self):
         build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
         self.m.job('build', BUILD_MB, demand_mb=1000)                       # live, admitted
@@ -3381,6 +3427,15 @@ class RedCheck(Case):
             for name in names:
                 self.assertGreater(self.failing(Holds, name, mod), 0, name)
                 self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
+    def test_without_the_empty_scope_check_or_with_it_failing_open_the_empty_scope_test_fails(self):
+        name = 'test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts'
+        for line, instead in (('    if empty_cgroup(folder):\n', '    if False:\n'),    # empty scopes owe an agent
+                              ("        return False\n    for line in text.splitlines():",      # unreadable = empty
+                               "        return True\n    for line in text.splitlines():")):
+            with self.subTest(line=line):
+                self.assertGreater(self.failing(Ledger, name, self.broken(line, instead)), 0)
+        self.assertEqual(self.failing(Ledger, name, hf), 0)
 
     def test_without_unknown_kinds_as_jobs_the_kinds_tests_fail(self):
         mod = self.broken("    return rule['unknownKinds']['job']\n\n\ndef folder_prefixes",
