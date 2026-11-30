@@ -97,7 +97,7 @@ class Classes(Case):
         sources = [s for _, s in cf.CLASSES]
         self.assertEqual(sorted(s for s in sources if isinstance(s, str)),
                          ['rule:agent-scratch', 'rule:clones', 'rule:compress-cold', 'rule:dedupe', 'rule:docker',
-                          'rule:pack-backups', 'rule:tmp', 'rule:worktrees'])
+                          'rule:idle', 'rule:pack-backups', 'rule:tmp', 'rule:worktrees'])
         self.assertEqual(sorted(p for s in sources if isinstance(s, tuple) for p in s), sorted(cf.MUST_KEEP))
         self.assertEqual(cf.MUST_KEEP, cf.AGENT_HOMES + cf.T3_DATA)
         # Every rule of the rule list (rules.RULES, which plan() runs) has its class, and every class names a rule.
@@ -120,6 +120,8 @@ class Classes(Case):
         os.chmod(scratch, 0o300)
         dd = self.mkdir('dd')
         os.chmod(dd, 0o300)
+        idle = self.mkdir('idle')
+        os.chmod(idle, 0o300)
         loose = self.mkdir('loose')
         os.chmod(loose, 0o300)
         backups = self.mkdir('backups')
@@ -128,6 +130,7 @@ class Classes(Case):
                             compressCold={'folders': [{'path': cold, 'days': 7}]},
                             dedupe={'folders': [{'path': dd, 'days': 7}]},
                             agentScratch={'enabled': True, 'root': scratch},
+                            idle={'folders': [{'root': idle, 'days': 7}]},
                             clones={'roots': [{'root': loose}]}, backups={'folder': backups})
 
         def dangling():
@@ -135,6 +138,18 @@ class Classes(Case):
         plan = self.plan(cfg, dangling=dangling)
         named = {entry.rule for entry in plan.items + plan.kept}
         self.assertEqual(named, set(self.c.rules.RULES))
+
+    def test_idle_folders_are_the_entries_its_names_take(self):
+        backups = self.mkdir('backups')
+        self.big(os.path.join(backups, 'copy-1.tar'), 2)
+        self.big(os.path.join(backups, 'other.tar'), 1)
+        self.big(os.path.join(backups, '.hidden.tar'), 1)
+        cfg = self.cfg(idle={'folders': [{'root': backups, 'names': ['copy-*'], 'days': 7}]})
+        sized = self.classes(cfg)['idle folders']
+        self.assertEqual(sized.problems, [])
+        self.assertGreaterEqual(sized.total, 2 * MB)
+        self.assertLess(sized.total, 3 * MB)
+        self.assertEqual(self.classes(self.cfg())['idle folders'].total, 0)
 
     def test_worktrees_are_the_folders_the_rule_looks_at(self):
         clone = self.clone('base')

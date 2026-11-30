@@ -40,6 +40,7 @@ CLASSES = (
     ('cold folders', 'rule:compress-cold'),
     ('dedupe folders', 'rule:dedupe'),
     ('agent scratch', 'rule:agent-scratch'),
+    ('idle folders', 'rule:idle'),
     ('loose clones', 'rule:clones'),
     ('update backups', 'rule:pack-backups'),
     ('agent tool homes', AGENT_HOMES),
@@ -54,6 +55,8 @@ MIN_DOCKER_DAYS = 7      # an unused anonymous volume goes no sooner than this a
 MIN_LOG_LINES = 10
 MIN_COLD_DAYS = 7        # compress-cold: a file is compressed no sooner than this after it was last changed or read
 MIN_KEEP_FREE_GB = 1     # compress-cold: the disk keeps at least this much free with a whole copy written
+MIN_IDLE_DAYS = 7        # idle: an entry goes no sooner than this after anything in it last changed
+MAX_IDLE_DEPTH = 8       # idle: `holds` looks this many folders down at most
 # Folders compress-cold never takes, whatever the section says, nor a folder inside one or holding one: Claude Code
 # reads its transcripts as plain text (resume, usage scans), so they stay as they are (#468).
 COMPRESS_NEVER = ('~/.claude*',)
@@ -176,6 +179,16 @@ def _globs_abs(value):
     return next((problem for problem in map(_path, value) if problem), None)
 
 
+def _root_glob(value):
+    """A folder pattern: a path (_path) whose parts may hold * and ? (within that one part), no [ ] or \\."""
+    problem = _path(value)
+    if problem is None and any(c in value for c in '[]\\'):
+        problem = f'may hold * and ? as wildcards, not [ ] or \\ (not {value!r})'
+    return problem
+
+
+def _between(low, high):
+    return lambda value: None if low <= value <= high else f'must be a whole number from {low} to {high}'
 def _prefixes(value):
     """Literal name starts (no wildcard, no /), at least 3 characters: a prefix such as '' or 't' would make every
     folder there a backup."""
@@ -199,6 +212,7 @@ SPEC = {
     'compressCold': (dict, {}, None),
     'dedupe': (dict, {}, None),
     'report': (dict, {}, None),
+    'idle': (dict, {}, None),
     'clones': (dict, {}, None),
     'backups': (dict, {}, None),
 }
@@ -218,6 +232,7 @@ REPO_SPEC = {
     'regenerable': (list, (), _names),                  # names of ignored build output, on top of REGENERABLE
     'branches': (list, (), _globs),                     # branch name patterns a worktree must be on; none: any
     'mergedBranches': (bool, False, None),              # also delete merged local branches `branches` names (#519)
+    'pushedToDefault': (bool, False, None),             # no PR needed once the default branch holds it (#855)
     # more clones of the repository, outside `root`, whose merged branches mergedBranches deletes (a main clone the
     # worktrees hang off): only their branches; the clone folders themselves are never this rule's
     'branchClones': (list, (), _paths),
@@ -287,6 +302,19 @@ COMPARE_SPEC = {
     'command': (list, machine_file.REQUIRED, None),     # argv; the first is an absolute path; run without a shell
     'pattern': (str, machine_file.REQUIRED, None),      # a regular expression whose one group is a path it would delete
 }
+# `idle` (idle.py): the direct entries of these folders that nothing changed in for `days`. Without folders the
+# rule does nothing.
+IDLE_SPEC = {
+    'folders': (list, (), None),                        # each an IDLE_FOLDER_SPEC
+}
+IDLE_FOLDER_SPEC = {
+    'root': (str, machine_file.REQUIRED, _root_glob),   # the folders, * and ? within one part; their direct entries
+    'names': (list, ('*',), _name_globs),               # name patterns of the entries looked at (never a hidden one)
+    'holds': (list, (), _names),                        # literal names; an entry must be a folder holding one
+    'depth': (int, 3, _between(1, MAX_IDLE_DEPTH)),     # how many folders down `holds` looks (1: directly in it)
+    'days': (int, machine_file.REQUIRED, _at_least(MIN_IDLE_DAYS)),
+    'keepNewest': (int, 0, _at_least(0)),               # the newest this many entries it takes always stay
+}
 # The clones rule (rules.py): loose clones directly in each root, of any GitHub repository, go when nothing in
 # them is only here and either their branch is finished (its pull request merged or closed, or its remote branch is
 # gone) and finishedHours passed, or nothing changed in them for usedHours. Without roots the rule does nothing.
@@ -327,6 +355,9 @@ KEY_KINDS = {
     'repos.github': 'picks', 'repos.regenerable': 'loosens', 'docker.enabled': 'picks', 'docker.days': 'floor',
     'tmp.root': 'picks', 'tmp.patterns': 'picks', 'worktrees.usedHours': 'floor', 'repos.branches': 'picks',
     'repos.mergedBranches': 'picks', 'repos.branchClones': 'picks',
+    # pushedToDefault takes `no merged PR` away, only for a branch whose HEAD GitHub's default branch holds right now
+    # (#855); every other refusal, `used under N h ago` among them, still holds.
+    'repos.pushedToDefault': 'loosens',
     'daily': 'picks', 'daily.mode': 'picks', 'daily.oldTimers': 'keeps more', 'daily.outDir': 'own file',
     'daily.keepDays': 'floor', 'daily.compare': 'compare only',
     # how often, not what: a run more takes nothing a run once a day would not (every check is made again).
@@ -349,6 +380,12 @@ KEY_KINDS = {
     'keepFirst.maxFileBytes': 'floor', 'keepFirst.maxSessionBytes': 'picks',
     # report: read by `fork-cleaner report` alone, which deletes nothing; it says when to warn of a low disk (#982).
     'report': 'report only', 'report.warnFreeGB': 'report only',
+    # idle: its folders, names and depth pick what it looks at; `holds` and keepNewest only keep more (an entry must
+    # hold a name; the newest stay); every refusal holds for each entry, and inside a git work tree an entry goes
+    # only when git has no file in it that is not ignored (idle.py).
+    'idle': 'picks', 'idle.folders': 'picks', 'idleFolder.root': 'picks', 'idleFolder.names': 'picks',
+    'idleFolder.holds': 'keeps more', 'idleFolder.depth': 'picks', 'idleFolder.days': 'floor',
+    'idleFolder.keepNewest': 'keeps more',
     # clones: the roots pick what it looks at; the hours have floors. The workspace databases pick where a live
     # thread's workspace is looked for: a pattern that matches nothing protects no workspace (as without T3), but
     # every other refusal still holds.
@@ -393,9 +430,11 @@ def must_keep_match(patterns, path):
 
 
 class Repo:
-    def __init__(self, root, github, regenerable, branches=(), merged_branches=False, branch_clones=()):
+    def __init__(self, root, github, regenerable, branches=(), merged_branches=False, pushed_to_default=False,
+                 branch_clones=()):
         self.root, self.github, self.regenerable, self.branches = root, github, regenerable, branches
-        self.merged_branches, self.branch_clones = merged_branches, branch_clones
+        self.merged_branches, self.pushed_to_default = merged_branches, pushed_to_default
+        self.branch_clones = branch_clones
 
 
 class CloneRoot:
@@ -410,6 +449,15 @@ class ColdFolder:
 
     def __init__(self, path, days, layered=False):
         self.path, self.days, self.layered = path, days, layered
+
+
+class IdleFolder:
+    """One folder entry of the idle rule: `text` as written, `roots` the folders it matched when the config was
+    read."""
+
+    def __init__(self, text, roots, names, holds, depth, days, keep):
+        self.text, self.roots, self.names, self.holds = text, roots, names, holds
+        self.depth, self.days, self.keep = depth, days, keep
 
 
 class Source:
@@ -442,6 +490,7 @@ class Config:
         values = machine_file.fields(section, SPEC, where)
         self.home = os.path.realpath(home or pwd.getpwuid(os.getuid()).pw_dir)
         self.log_lines = values['logLines']
+        self.idle_roots = frozenset()       # set once its section is read (_idle): roots() holds them
         self.warn_free_gb = machine_file.fields(values['report'], REPORT_SPEC, f'{where}.report')['warnFreeGB']
         self.must_keep_text = MUST_KEEP + tuple(values['mustKeep'])
         # A path written through a symbolic link is kept as written and as the link resolves: both forms count.
@@ -516,7 +565,7 @@ class Config:
             clones = tuple(dict.fromkeys(self._expand(text) for text in repo['branchClones']))
             self.repos.append(Repo(self._root(repo['root'], f'{at}.root'), repo['github'],
                                    REGENERABLE + tuple(repo['regenerable']), tuple(repo['branches']),
-                                   repo['mergedBranches'], clones))
+                                   repo['mergedBranches'], repo['pushedToDefault'], clones))
 
         clones = machine_file.fields(values['clones'], CLONES_SPEC, f'{where}.clones')
         self.clone_used_hours, self.clone_finished_hours = clones['usedHours'], clones['finishedHours']
@@ -565,6 +614,9 @@ class Config:
         if _holds(self.daily_dir, self.home):
             raise machine_file.MachineFileError(f'{where}.daily.outDir: {daily["outDir"]} is the home folder or holds it')
 
+        self.idle_folders = self._idle(values['idle'], f'{where}.idle')
+        self.idle_roots = frozenset(root for folder in self.idle_folders for root in folder.roots)
+
         # The archive is written only while the rule is on: then it may not be where the cleaner deletes or
         # compresses either.
         archive = (('agentScratch.keepFirst.archive', keep['archive'], self.keep_archive),) if self.scratch_enabled else ()
@@ -579,6 +631,52 @@ class Config:
                 if _holds(root, own) or _holds(own, root):
                     raise machine_file.MachineFileError(f'{where}.{key}: {text} is inside {root}, a folder '
                                                         'the cleaner deletes from')
+
+    def _idle(self, section, where):
+        """The folders of the idle rule, each pattern matched now. A folder it matches is never the home folder or
+        above it, never in or holding a must-keep path or name, never another rule's folder or one holding it, and
+        never in or holding another folder of this rule (the cleaner's own files and compress-cold and dedupe are
+        kept apart from it with every rule's folders, below)."""
+        values = machine_file.fields(section, IDLE_SPEC, where)
+        others = set(self.roots()) | ({self.scratch_root} if self.scratch_enabled else set())
+        folders, seen = [], []
+        for i, entry in enumerate(values['folders']):
+            at = f'{where}.folders[{i}]'
+            v = machine_file.fields(entry, IDLE_FOLDER_SPEC, at)
+            if not v['names']:
+                raise machine_file.MachineFileError(f'{at}.names: must name at least one pattern')
+            roots = []
+            for found in sorted(glob.glob(self._expand(v['root']))):
+                place = os.path.normpath(found)
+                if not os.path.isdir(place):
+                    continue
+                if _holds(place, self.home):
+                    raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, the home folder or '
+                                                        'a folder above it')
+                for form in (place, os.path.realpath(place)):
+                    held = must_keep_match(self.must_keep, form)
+                    if held is not None:
+                        raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which is in or '
+                                                            f'holds the must-keep path /{"/".join(held)}')
+                    if any(matches(part.lower(), MUST_KEEP_NAMES) for part in form.split('/')):
+                        raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which is or is in '
+                                                            f'a must-keep name ({", ".join(MUST_KEEP_NAMES)})')
+                for other in others:
+                    if _holds(place, other):
+                        raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which is or holds '
+                                                            f'{other}, a folder another rule deletes from')
+                if self.scratch_enabled and _holds(self.scratch_root, place):
+                    raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which is in the '
+                                                        'agent-scratch root (that rule judges agent sessions)')
+                for other in seen:      # the same folder in two entries is fine: each takes its own names
+                    if other != place and (_holds(place, other) or _holds(other, place)):
+                        raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which holds or is '
+                                                            f'in {other}, another folder of this rule')
+                roots.append(place)
+            seen += [place for place in roots if place not in seen]
+            folders.append(IdleFolder(v['root'], frozenset(roots), tuple(v['names']), tuple(v['holds']), v['depth'],
+                                      v['days'], v['keepNewest']))
+        return tuple(folders)
 
     def _cold(self, section, where, log_text, out_text, archive=()):
         """The folders of compress-cold. A folder may be inside a must-keep path (the rule keeps every file's
@@ -717,7 +815,7 @@ class Config:
             roots.add(self.tmp_root)
         if self.backup_folder:
             roots.add(self.backup_folder)
-        return frozenset(roots)
+        return frozenset(roots | self.idle_roots)
 
     def session_parent(self, folder):
         """True when `folder` is a project folder directly in the agent-scratch root (the rule is on): its direct

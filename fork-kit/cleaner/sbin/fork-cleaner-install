@@ -48,7 +48,7 @@ class CleanerInstaller(kit_install.Installer):
                     'systemd/fork-cleaner.timer')
     EXECUTABLE = frozenset({'bin/fork-cleaner', 'sbin/fork-cleaner-install'})
     PACKAGE = 'cleaner'
-    MODULES = ('__init__', 'compare', 'compress', 'config', 'daily', 'dedupe', 'engine', 'facts', 'guard',
+    MODULES = ('__init__', 'compare', 'compress', 'config', 'daily', 'dedupe', 'engine', 'facts', 'guard', 'idle',
                'pack', 'report', 'rules')
     HELP = ('bin/fork-cleaner', 'fork-cleaner daily')
     HAS_CONFIG = True

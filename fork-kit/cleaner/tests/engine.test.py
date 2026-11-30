@@ -880,13 +880,14 @@ class Config(Case):
             | {f'compressCold.{k}' for k in cf.COMPRESS_SPEC} | {f'folders.{k}' for k in cf.FOLDER_SPEC} \
             | {f'agentScratch.{k}' for k in cf.SCRATCH_SPEC} | {f'keepFirst.{k}' for k in cf.KEEP_FIRST_SPEC} \
             | {f'dedupe.{k}' for k in cf.DEDUPE_SPEC} | {f'report.{k}' for k in cf.REPORT_SPEC} \
+            | {f'idle.{k}' for k in cf.IDLE_SPEC} | {f'idleFolder.{k}' for k in cf.IDLE_FOLDER_SPEC} \
             | {f'clones.{k}' for k in cf.CLONES_SPEC} | {f'roots.{k}' for k in cf.CLONE_ROOT_SPEC} \
             | {f'backups.{k}' for k in cf.BACKUPS_SPEC}
         self.assertEqual(set(cf.KEY_KINDS), keys)
         self.assertLessEqual(set(cf.KEY_KINDS.values()), {'own file', 'floor', 'keeps more', 'picks', 'loosens', 'compare only',
                                                           'report only'})
         self.assertEqual([k for k, v in cf.KEY_KINDS.items() if v == 'loosens'],
-                         ['repos.regenerable', 'folders.layered', 'roots.regenerable'])
+                         ['repos.regenerable', 'repos.pushedToDefault', 'folders.layered', 'roots.regenerable'])
 
     def test_the_launcher_runs(self):
         exe = os.path.join(fx.KIT, 'bin', 'fork-cleaner')

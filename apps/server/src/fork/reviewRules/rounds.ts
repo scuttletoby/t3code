@@ -60,9 +60,11 @@ export interface Rounds {
 function personWay(review: ReviewBlock, prefix = "override for head"): string {
   const who = review.override_authors ?? [];
   if (who.length === 0) {
+    // never tells an agent to write an override: it would decide nothing
     return (
-      "a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted " +
-      "(issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+      "the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the " +
+      "owner's login, so an override from it proves no person; the list stays empty until agents post under their " +
+      "own GitHub App identity, issue #916)"
     );
   }
   return `an override comment \`${prefix} <head sha>: <why>\` for this head by ${who.join(" or ")}, newer than every lens comment`;
@@ -88,10 +90,13 @@ export function judgeRounds(
   if (overCap) {
     problems.push(
       `review round ${n} is past the cap of ${cap} rounds (issue #100): no more rounds; a person decides: close the ` +
-        `pull request, or ${way}. A person's override alone is enough` +
-        (review.rounds.approach_at === null
+        `pull request, or ${way}` +
+        ((review.override_authors ?? []).length === 0
           ? ""
-          : ", also for a required approach lens that never posted"),
+          : ". A person's override alone is enough" +
+            (review.rounds.approach_at === null
+              ? ""
+              : ", also for a required approach lens that never posted")),
     );
   }
   const found: Array<[string, FindingKind, string]> = [];
