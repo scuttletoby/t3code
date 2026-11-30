@@ -13,6 +13,38 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue: `priority_labels`, a merge priority by label (#862)
+
+New optional config key `priority_labels`: an ordered list of label names. Among armed pull requests that are behind,
+one carrying an earlier label is updated first; ties keep the old order (oldest first). An up-to-date pull request
+(or one in merge state `UNKNOWN`) still holds the queue while its checks run whatever its labels, so a priority pull
+request never costs another one a second CI run. Labels are read from the pull request list each run: a label added
+or removed counts from the next run.
+Without the key (or with `[]`) the order and the `gh pr list` call are exactly as before.
+
+**Upgrade:** move the pin first, then add the key: a release before this one refuses the unknown key (exit 2, no pull
+request touched). The config has no version number; nothing else changes.
+
+### owner-questions: the owner-question template check (#868)
+
+Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
+job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
+parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+Indented code blocks are not read (as fenced ones are not), and a paragraph after the options list does not count as
+part of the last option.
+
+**Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
+summary.
+
+### frame-time: a p99 frame-time gate per scene (#863)
+
+New action: [`frame-time`](actions/frame-time/README.md). It reads a benchmark step's frame times (one JSON file per
+run, pooled per scene) for the base build and the change, measured on the same machine, and fails when a scene's p99
+frame time is more than `max_slower_pct` percent and more than `min_slower_ms` slower than the base, is over its
+`budget_ms`, or was not measured (missing, or fewer than `min_samples` frames). Files from two machines, in a bad
+format or given twice, and a scene the baseline has no usable frames of (unless the config marks it `budget_only`),
+judge nothing (exit 2).
+
 ### deploy: the general deploy flow, project adapters (#856)
 
 New action: [`deploy`](actions/deploy/README.md). It runs build, migrate, install, smoke test and tag for one version

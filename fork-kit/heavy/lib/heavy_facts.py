@@ -37,6 +37,9 @@ then the first by name), and a piece's debt is split over its processes by their
 reservations (#945). It does not hold back a caller whose working folder is in it. Every line ends: at its until=
 or ttl=, else RESERVE_DEFAULT_DAYS (7) after its file was last written; past its end, or broken, it holds nothing (a
 note says so; t3-capacity prints the "expired" ones on a line of their own). Every person's readable reservations count in the full tier too (#800).
+The machine file's heavy.capacity.reserveDirs (#844) names a folder others can read for a person whose home they
+cannot: it is read for that person in place of their home's, and by that person as their own. Its holds
+(held_cgroups) are cgroups outside the user managers, or a slice in a user's own manager (#949).
 
 Readings are kept 5 seconds in /run/user/<uid>/heavy-facts-v<version>-<hash of the settings>.json, one file per
 version and settings, so callers of one user with other settings (slice, queue, reservations folder) or another
@@ -469,8 +472,11 @@ def on_autofs(home, mounts):
     return deepest is not None and deepest[1] == 'autofs'
 
 
-def other_reserve_dirs(uid):
-    """For the machine tier (#844): every other person's reserve.d, ([(user name, uid, folder)], blind, notes). The
+def other_reserve_dirs(uid, listed=None):
+    """For the machine tier (#844): every other person's reserve.d, ([(user name, uid, folder)], blind, notes).
+    listed: {user name: folder} of the machine file's heavy.capacity.reserveDirs (#844): that folder is read for that
+    person in place of their home's (a home closed to others then needs no opening), also for a person without a
+    home or session here (uid -1 when the name is not known). The
     people are the /etc/passwd entries in login_range() and every user.slice user in it; a user with a session but no
     home that can be found is 'blind'. Root and system users are not read (their homes are closed to others). A
     person without a session whose home is behind an automount trigger is not read (#951: each read would mount
@@ -504,10 +510,14 @@ def other_reserve_dirs(uid):
             homes[u] = (pw.pw_name, pw.pw_dir)
         except KeyError:
             blind.append(f'user {u} has a session but no home that can be found: its reservations cannot be read')
+    listed = dict(listed or {})
     mounts, note = autofs_points() if sessions is not None else ([], None)
     notes += [note] if note else []
     out, skipped = [], []
     for u, (n, h) in sorted(homes.items()):
+        if n in listed:
+            out.append((n, u, ROOT + listed.pop(n)))
+            continue
         if not os.path.isabs(h) or h == '/':
             continue
         if mounts and u not in sessions and on_autofs(os.path.normpath(h), mounts):
@@ -517,6 +527,14 @@ def other_reserve_dirs(uid):
     if skipped:
         notes.append(f'reservations not read for {len(skipped)} people without a session whose home is not mounted '
                      f'(autofs): {", ".join(skipped[:5])}{" ..." if len(skipped) > 5 else ""}')
+    for n, folder in sorted(listed.items()):        # named in the machine file, not a person read above
+        try:
+            u = pwd.getpwnam(n).pw_uid
+        except KeyError:
+            u = -1
+            notes.append(f'reserveDirs: user {n} is not known here: its reservations hold for everyone')
+        if u != uid:
+            out.append((n, u, ROOT + folder))
     return out, blind, notes
 
 
@@ -718,6 +736,21 @@ def hold_spec(required):
 
 
 MAX_HOLDS = 8
+MAX_RESERVE_DIRS = 8
+USER_NAME_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z')
+
+
+def _reserve_dir(value):
+    parts = value.split('/')
+    ok = (value.startswith('/') and value != '/' and len(value) <= 512 and not value.endswith('/')
+          and all(p not in ('.', '..') for p in parts[1:]) and '' not in parts[1:])
+    return None if ok else 'must be an absolute folder, like "/var/lib/t3-capacity/owner/reserve.d"'
+
+
+def reserve_dir_spec(required):
+    """One entry of heavy.capacity.reserveDirs (#844): the folder that holds one person's reservations."""
+    return {'user': (str, required, lambda v: None if USER_NAME_RE.match(v) else 'must be a user name'),
+            'dir': (str, required, _reserve_dir)}
 
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
@@ -726,9 +759,10 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': []}
+        return {'holds': [], 'reserveDirs': []}
     section = mf.fields(section, section_spec, f'{where}: heavy')
-    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None)}, f'{where}: heavy.capacity')
+    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None), 'reserveDirs': (list, [], None)},
+                    f'{where}: heavy.capacity')
     if len(cap['holds']) > MAX_HOLDS:
         raise mf.MachineFileError(f'{where}: heavy.capacity.holds: at most {MAX_HOLDS}')
     spec = hold_spec(mf.REQUIRED)
@@ -743,7 +777,15 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
                 raise mf.MachineFileError(f'{where}: heavy.capacity.holds[{i}]: cgroup {h["cgroup"]!r} is in or the '
                                           f'same as {o["cgroup"]!r} of hold {o["label"]!r} (held twice)')
         holds.append(h)
-    return {'holds': holds}
+    if len(cap['reserveDirs']) > MAX_RESERVE_DIRS:
+        raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs: at most {MAX_RESERVE_DIRS}')
+    dirs, spec = [], reserve_dir_spec(mf.REQUIRED)
+    for i, d in enumerate(cap['reserveDirs']):
+        d = mf.fields(d, spec, f'{where}: heavy.capacity.reserveDirs[{i}]')
+        if any(d['user'] == o['user'] for o in dirs):
+            raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
+        dirs.append(d)
+    return {'holds': holds, 'reserveDirs': dirs}
 
 
 DISK_FLOOR_GB = 25     # #982: below this much free disk on the work filesystem t3-capacity says NOT OK
@@ -930,16 +972,53 @@ def debt(rule, learned, piece, total_mb):
     return max(0, cost - d)
 
 
-def scope_demand(host, folder):
-    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended."""
+EMPTY_MIN_AGE_SECONDS = 2                       # empty_cgroup: a younger empty scope may be about to get its process
+
+
+def empty_cgroup(folder):
+    """True when the kernel says no process is left in a cgroup folder or below it (cgroup.events: populated 0).
+    systemd can keep such a scope active long after its last process ended (systemd 255 does with a tmux pane's
+    tmux-spawn-*.scope: hundreds of them below one agent slice once owed a whole agent each, 67 GB, and refused every
+    start: the fork-kit heavy empty-scopes fix). A missing, unreadable or garbled file is not empty: the scope is
+    still counted (fail closed). systemd makes a scope's folder a moment before it moves the process in, so a folder
+    younger than EMPTY_MIN_AGE_SECONDS (or whose age cannot be read) is not empty either: a job or agent that is just
+    starting still counts."""
+    try:
+        text = _read(folder + '/cgroup.events', 4096)
+    except OSError:
+        return False
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == 'populated':
+            if words[1] != '0':
+                return False
+            try:
+                age = time.time() - os.stat(ROOT + folder).st_mtime
+            except OSError:
+                return False
+            return age >= EMPTY_MIN_AGE_SECONDS
+    return False
+
+
+def scope_demand(host, folder, empty=None):
+    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
+    left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
+    scope is read in read_machine, and a live ticket owes its cost however its scope reads."""
     d = rd.read_piece_demand(host, 'v2', cg(folder))
-    return False if d['gone'] else d['demandMb']
+    if d['gone']:
+        return False
+    if empty_cgroup(folder):
+        if empty is not None:
+            empty.append(folder)
+        return False
+    return d['demandMb']
 
 
-def other_users(rule, host, uid, heavy_rel, owners, base):
+def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
     """The other users' heavy jobs and T3 agent scopes, from their user managers' cgroups (readable by every user):
     (pieces, jobs, agents, blind, notes). A folder that exists but cannot be listed is a note and 'blind'. owners gets
-    {pid: base + the piece's index} for their processes (count_in_reservations)."""
+    {pid: base + the piece's index} for their processes (count_in_reservations); `empty` the scopes with no process
+    left (scope_demand)."""
     pieces, jobs, agents, blind, notes = [], 0, 0, [], []
     try:
         names = sorted(os.listdir(ROOT + USERS))
@@ -961,7 +1040,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
             blind.append(f'{box} cannot be listed ({e.strerror})')
             continue
         for n in scopes:
-            demand = scope_demand(host, f'{box}/{n}')
+            demand = scope_demand(host, f'{box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{box}/{n}'), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
@@ -969,7 +1048,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
         found, _box, more = agent_scopes(manager)
         notes += [f'user {m.group(1)}: {n}' for n in more]
         for s in found:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})
@@ -1099,7 +1178,7 @@ def read_machine(rule, where, carry, now):
     full = tier != 'basic'
     heavy_rel = '/' + slice_path(where['slice'])
     heavy_box = manager + heavy_rel
-    pieces, running, waiting, owners, ticketed = [], 0, 0, {}, set()
+    pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
@@ -1129,7 +1208,7 @@ def read_machine(rule, where, carry, now):
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
         for n in plain:
-            demand = scope_demand(host, f'{heavy_box}/{n}')
+            demand = scope_demand(host, f'{heavy_box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
@@ -1140,13 +1219,14 @@ def read_machine(rule, where, carry, now):
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
         for s in scopes:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})   # no kind label: a writer
                 agents += 1
     if full:
-        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces))
+        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
+                                                                  empty)
         notes += more_notes
         pieces += more
         running, agents = running + jobs, agents + other_agents
@@ -1155,19 +1235,33 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
+    if empty:
+        notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
+                     f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
     learned_notes = []
     learned = where['learned'](learned_notes)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
         return cr.cost_of(rule, ask_kind(rule, kind), learned, None)['mb']
     res, more, _ = reservation_files(where['reserveDir'], now, size=size)
     notes += more
+    listed = {d['user']: d['dir'] for d in where.get('reserveDirs', ())}
+    if where['user'] in listed:
+        # #844: the caller's own folder in the machine file is its too (unless it is the one just read)
+        try:
+            again = os.path.samefile(ROOT + listed[where['user']], where['reserveDir'])
+        except OSError:
+            again = False
+        if not again:
+            more_res, more, _ = reservation_files(ROOT + listed[where['user']], now, size=size)
+            res += more_res
+            notes += more
     if tier != 'basic':
         # #945: a caller with no user manager is often another user (a CI runner, root), whose own reserve.d is not
         # the owner's: read every person's, so it never takes the room they keep. One it cannot read: never free.
         # #800: the full tier reads them too, so one person's reservation holds against every other person's work;
         # there one it cannot read (a home closed to others, as most are by default) is a note, as before #800 it
         # was not read at all: a person who wants it seen makes ~/.config/t3-capacity/reserve.d readable to others.
-        dirs, blind, more = other_reserve_dirs(uid)
+        dirs, blind, more = other_reserve_dirs(uid, listed)
         notes += more
         for more_res, more, cannot in read_homes(dirs, now, size):
             res += more_res
@@ -1302,8 +1396,9 @@ def own(r, cwds):
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
     One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
-    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
-    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneScopeRule
+    checks the two copies agree: the same body, and the same answers; plain heavy loads no kit module, so that copy
+    stays). Only the scope itself: a cgroup below it is
     not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
     if not cgroup or not slice_cg:
         return None
@@ -1998,11 +2093,13 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'reserveDir': reserve_dir()}
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
-        where['holds'] = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
-                                           os.getuid() if ROOT else 0)['holds']
+        settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
+                                     os.getuid() if ROOT else 0)
+        where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
         where['user'] = user_name()
         where['key'] = '\n'.join((slice_name, where['queueDir'], where['reserveDir'], where['user'],
-                                  json.dumps(where['holds'], sort_keys=True)))
+                                  json.dumps(where['holds'], sort_keys=True),
+                                  json.dumps(where['reserveDirs'], sort_keys=True)))
         given = os.environ.get('HEAVY_FACTS_CACHE')
         if given:
             name = os.path.basename(given)
@@ -2150,17 +2247,16 @@ def ready(hq, slice_name=None):
     return None
 
 
+_LIB = os.path.dirname(os.path.realpath(__file__))
+sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
+if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != _LIB:
+    sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
+
+
 def load(name, rel):
-    """A kit file: in the installed version folder, or next to the kit in the repository (fork-kit/<rel>)."""
-    import importlib.machinery, importlib.util
-    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    for path in (os.path.join(kit, rel), os.path.join(os.path.dirname(kit), rel)):
-        if os.path.isfile(path):
-            loader = importlib.machinery.SourceFileLoader(name, path)
-            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-            loader.exec_module(mod)
-            return mod
-    raise ImportError(f'{rel} not found in {kit} or next to it')
+    """A kit file of this kit (kit_load.load: the installed version folder, or next to the kit in the repository)."""
+    return kit_load.load(name, rel, __file__)
 
 
 cr = load('capacity_rule', 'lib/capacity_rule.py')
