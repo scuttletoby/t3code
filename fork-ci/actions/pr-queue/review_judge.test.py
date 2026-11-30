@@ -644,9 +644,9 @@ NOT_GATE = ('.github/fork-ci-tests.txt',)
 # conveyor's two by name only; claude-settings: merges one config's keys into each user's Claude Code settings.json),
 # and the merge gate reads none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk',
-              'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents', 'placement-facts',
-              'schedule-kick', 'slot-filler', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings', 'cleaner',
+              'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents',
+              'placement-facts', 'schedule-kick', 'slot-filler', 'update-policy')
 
 
 class ForkConfig(unittest.TestCase):

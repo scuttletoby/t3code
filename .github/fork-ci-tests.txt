@@ -46,6 +46,7 @@
 .github/scripts/fork-ci-cache-keys.test.cjs
 .github/scripts/fork-merge-skip.test.cjs
 .github/scripts/fork-checks-ran.test.py unittest
+.github/scripts/fork-ci-plan.test.py unittest
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
 .github/scripts/fork-ci-tested-main.test.py unittest
@@ -110,7 +111,7 @@ fork-ci/actions/nightly-lock/nightly_lock.test.py ~16s unittest
 fork-ci/actions/owner-questions/owner_questions.test.py unittest
 fork-ci/actions/pinned/pinned.test.py unittest
 fork-ci/actions/pr-queue/lens.test.py unittest
-fork-ci/actions/pr-queue/pr_queue.test.py ~42s unittest
+fork-ci/actions/pr-queue/pr_queue.test.py ~89s unittest
 fork-ci/actions/pr-queue/pr_queue_laws.test.py ~23s unittest
 fork-ci/actions/pr-queue/review_config.test.py unittest
 fork-ci/actions/pr-queue/review_glob.test.py unittest
@@ -138,6 +139,9 @@ fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/rule-guard.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
+fork-kit/ci-lane/tests/lane.test.py unittest
+fork-kit/ci-lane/tests/parity.test.py unittest
+fork-kit/ci-lane/tests/parts.test.py unittest
 fork-kit/claude-login/tests/claude-login.test.py unittest
 fork-kit/claude-login/tests/install.test.py unittest
 fork-kit/claude-settings/tests/settings.test.py unittest
