@@ -8,6 +8,7 @@ import * as Predicate from "effect/Predicate";
 /** Each upstream tool's fork input fields, by tool name. */
 export const FORK_INPUT_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = {
   delegate_task: ["narrowMcpProfile"],
+  t3_pending_request: ["decision"],
 };
 
 /**
