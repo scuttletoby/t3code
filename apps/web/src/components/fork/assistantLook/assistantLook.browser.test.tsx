@@ -3,7 +3,7 @@
 // the computed style: if upstream changes a row's markup and the selector stops matching, they fail.
 // Each test names the question it answers.
 import { useAtomSet } from "@effect/atom-react";
-import { EnvironmentId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, PlanId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type { LegendListRef } from "@legendapp/list/react";
 import { createRef, useEffect, type ComponentProps } from "react";
@@ -102,6 +102,27 @@ const ENTRIES: ReadonlyArray<Entry> = [
     runId: RunId.make("run-sent"),
     text: "The draft you asked for",
   } as Entry,
+  // Cards the assistant shows: a visual (html_render) and a proposed plan.
+  {
+    id: "visual",
+    kind: "html-render",
+    createdAt: CREATED_AT,
+    runId: RunId.make("run-visual"),
+    htmlRender: { attachmentId: "visual", title: "Weekly chart", height: 200 },
+  } as Entry,
+  {
+    id: "plan",
+    kind: "proposed-plan",
+    createdAt: CREATED_AT,
+    proposedPlan: {
+      id: PlanId.make("plan-trip"),
+      runId: null,
+      planMarkdown: "# Trip plan\n\n- Book the train",
+      status: "active",
+      createdAt: CREATED_AT,
+      updatedAt: CREATED_AT,
+    },
+  } as Entry,
 ];
 
 let setRoles: ((value: ReturnType<typeof roles>) => void) | null = null;
@@ -146,7 +167,12 @@ async function renderTimeline(threadId: string, assistant: string, chatView: boo
   const screen = await render(
     <>
       <RolesHandle />
-      <MessagesTimeline {...props} timelineEntries={ENTRIES as Entry[]} />
+      <MessagesTimeline
+        {...props}
+        // A stand-in for the html_render frame: the row's wrapper is upstream's either way.
+        renderHtmlRender={() => <div>Weekly chart</div>}
+        timelineEntries={ENTRIES as Entry[]}
+      />
     </>,
     { container },
   );
@@ -164,6 +190,21 @@ function bubble(container: HTMLElement, selector: string): HTMLElement {
 const ASSISTANT_ROW = '[data-timeline-row-kind="message"][data-message-role="assistant"]';
 const SENT_ROW = '[data-timeline-row-kind="sent-message"]';
 const USER_ROW = '[data-timeline-row-kind="message"][data-message-role="user"]';
+const VISUAL_ROW = '[data-timeline-row-kind="html-render"]';
+const PLAN_ROW = '[data-timeline-row-kind="proposed-plan"]';
+
+/** A card keeps its own frame: it gets the assistant's column and face, but no bubble. */
+function sitsInAssistantColumn(element: HTMLElement): boolean {
+  const style = getComputedStyle(element);
+  const face = getComputedStyle(element, "::before");
+  return (
+    style.paddingInlineStart === "40px" &&
+    style.backgroundColor === "rgba(0, 0, 0, 0)" &&
+    face.content === '""' &&
+    face.width === "30px" &&
+    face.left === "0px"
+  );
+}
 
 function looksLikeBubble(element: HTMLElement): boolean {
   const style = getComputedStyle(element);
@@ -194,6 +235,20 @@ describe("assistant texting look", () => {
     expect(assistantBox.right).toBeLessThan(rowBox.right);
   });
 
+  it("sits the cards the assistant shows (a visual, a plan) in its column with the face, without a bubble", async () => {
+    const id = thread("assistant");
+    await using screen = await renderTimeline(id, id, true);
+    await expect.element(screen.getByText("Weekly chart")).toBeVisible();
+    await vi.waitFor(() => {
+      expect(sitsInAssistantColumn(bubble(screen.container, VISUAL_ROW))).toBe(true);
+      expect(sitsInAssistantColumn(bubble(screen.container, PLAN_ROW))).toBe(true);
+    });
+    // The card's content starts where the bubbles do, after the face.
+    const visual = screen.getByText("Weekly chart").element().getBoundingClientRect();
+    const bubbleLeft = bubble(screen.container, ASSISTANT_ROW).getBoundingClientRect().left;
+    expect(visual.left).toBeGreaterThanOrEqual(bubbleLeft - 1);
+  });
+
   it("keeps the user's own messages as upstream's bubbles, without a face", async () => {
     const id = thread("assistant");
     await using screen = await renderTimeline(id, id, true);
@@ -208,6 +263,10 @@ describe("assistant texting look", () => {
     expect(lookRoot(screen.container)).toBeNull();
     expect(looksLikeBubble(bubble(screen.container, ASSISTANT_ROW))).toBe(false);
     expect(looksLikeBubble(bubble(screen.container, SENT_ROW))).toBe(false);
+    for (const row of [VISUAL_ROW, PLAN_ROW]) {
+      expect(sitsInAssistantColumn(bubble(screen.container, row))).toBe(false);
+      expect(getComputedStyle(bubble(screen.container, row), "::before").content).toBe("none");
+    }
   });
 
   it("leaves a thread that is not the assistant unchanged", async () => {
@@ -216,6 +275,7 @@ describe("assistant texting look", () => {
     await using screen = await renderTimeline(other, assistant, true);
     expect(lookRoot(screen.container)).toBeNull();
     expect(looksLikeBubble(bubble(screen.container, ASSISTANT_ROW))).toBe(false);
+    expect(sitsInAssistantColumn(bubble(screen.container, VISUAL_ROW))).toBe(false);
   });
 
   it("follows the role: when it moves to another thread, the look goes", async () => {
@@ -231,5 +291,70 @@ describe("assistant texting look", () => {
   it("an unknown thread key (no shell yet) shows upstream's timeline", async () => {
     await using screen = await renderTimeline("not-loaded", "not-loaded", true);
     expect(lookRoot(screen.container)).toBeNull();
+  });
+
+  // The request cards need a live server to render, so these rows copy their markup: the row's own
+  // child carries `data-v2-item-type`, and only the open card has the frame class `rounded-xl`
+  // (SecretRequestCard.tsx, LinkRequestCard.tsx, FeedbackRequestCard.tsx); a settled request is a
+  // WorkLogRow line without it.
+  it("sits an open secret, link or feedback card in the assistant's column; settled lines and T3's rows stay", async () => {
+    const CARD = "flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4";
+    await using screen = await render(
+      <div data-fork-look="assistant">
+        <div data-timeline-row-kind="event">
+          <form data-v2-item-type="secret_request" className={CARD} data-testid="secret">
+            Paste the token
+          </form>
+        </div>
+        <div data-timeline-row-kind="event">
+          <div data-v2-item-type="link_request" className={CARD} data-testid="link">
+            Link the laptop
+          </div>
+        </div>
+        <div data-timeline-row-kind="event">
+          <section data-v2-item-type="feedback_request" className={CARD} data-testid="feedback">
+            Send this report?
+          </section>
+        </div>
+        <div data-timeline-row-kind="event">
+          <div data-v2-item-type="secret_request" className="flex" data-testid="settled">
+            Saved
+          </div>
+        </div>
+        <div data-timeline-row-kind="event">
+          <div data-v2-item-type="subagent" className={CARD} data-testid="lifecycle">
+            Reviewer started
+          </div>
+        </div>
+      </div>,
+    );
+    const at = (id: string) => screen.getByTestId(id).element() as HTMLElement;
+    await expect.element(screen.getByTestId("secret")).toBeVisible();
+    for (const id of ["secret", "link", "feedback"]) {
+      const style = getComputedStyle(at(id));
+      const face = getComputedStyle(at(id), "::before");
+      expect(style.marginInlineStart, id).toBe("40px");
+      expect(face.content, id).toBe('""');
+      expect(face.width, id).toBe("30px");
+      expect(face.left, id).toBe("-40px");
+    }
+    for (const id of ["settled", "lifecycle"]) {
+      expect(getComputedStyle(at(id)).marginInlineStart, id).toBe("0px");
+      expect(getComputedStyle(at(id), "::before").content, id).toBe("none");
+    }
+  });
+
+  it("outside the assistant's timeline, an open request card is upstream's", async () => {
+    await using screen = await render(
+      <div data-timeline-row-kind="event">
+        <form data-v2-item-type="secret_request" className="rounded-xl" data-testid="secret">
+          Paste the token
+        </form>
+      </div>,
+    );
+    await expect.element(screen.getByTestId("secret")).toBeVisible();
+    const form = screen.getByTestId("secret").element() as HTMLElement;
+    expect(getComputedStyle(form).marginInlineStart).toBe("0px");
+    expect(getComputedStyle(form, "::before").content).toBe("none");
   });
 });
