@@ -162,7 +162,23 @@ export interface ThreadPickEffect {
    * pick is never cut down to the parent's, so the thread gets more than it would without it.
    */
   readonly widerThanParent: boolean;
+  /**
+   * The parent's limit cannot be worked out here (its facts are late or unknown, or it is not
+   * loaded), and the pick keeps something, so it may be more than the parent has.
+   */
+  readonly mayBeWiderThanParent: boolean;
 }
+
+/** A pick that keeps nothing: within any parent's set. */
+const KEEPS_NOTHING: McpProfileSet = { servers: [], t3Tools: [], builtinTools: "none" };
+
+/** The mark a pick's label gets, the same in the thread menu and Settings; null for none. */
+export const threadPickMark = (effect: ThreadPickEffect): string | null =>
+  effect.widerThanParent
+    ? "wider than its parent's"
+    : effect.mayBeWiderThanParent
+      ? "may be wider than its parent's"
+      : null;
 
 /** The limit the thread has without a pick of its own, or why this client cannot tell. */
 function parentLimit(
@@ -220,29 +236,34 @@ export function threadPickEffect(
     return {
       text: `With this pick the thread cannot start: ${picked.message}`,
       widerThanParent: false,
+      mayBeWiderThanParent: false,
     };
   }
   const gets = `With this pick the thread gets ${describeMcpProfileSet(picked.profile)}.`;
+  const within = { text: gets, widerThanParent: false, mayBeWiderThanParent: false };
+  const mayBeWiderThanParent = !isWithinMcpProfile(picked.profile, KEEPS_NOTHING);
   const self = shells.find((shell) => shell.id === threadId);
   if (self === undefined) {
     return {
       text: `${gets} This thread is not loaded here, so whether that is more than its parent has cannot be told; a pick is never cut down to the parent's.`,
       widerThanParent: false,
+      mayBeWiderThanParent,
     };
   }
   const limit = parentLimit(settings, self, shells, facts);
-  if (limit.kind === "none") return { text: gets, widerThanParent: false };
+  if (limit.kind === "none") return within;
   if (limit.kind === "unknown") {
     return {
       text: `${gets} Whether that is more than its parent has cannot be told (${limit.why}); a pick is never cut down to the parent's.`,
       widerThanParent: false,
+      mayBeWiderThanParent,
     };
   }
-  if (isWithinMcpProfile(picked.profile, limit.profile))
-    return { text: gets, widerThanParent: false };
+  if (isWithinMcpProfile(picked.profile, limit.profile)) return within;
   return {
     text: `${gets} That is more than ${limit.name} (${describeMcpProfileSet(limit.profile)}): a pick is never cut down to the parent's, so this thread gets the wider set.`,
     widerThanParent: true,
+    mayBeWiderThanParent: false,
   };
 }
 
@@ -277,7 +298,8 @@ export interface McpProfileMenuState {
   readonly pick: string | null;
   /** settings.json has a blank pick for this thread (a hand edit): ignored, and clearable. */
   readonly blankPick: boolean;
-  readonly choices: ReadonlyArray<string>;
+  /** Each profile the owner may pick, with what that pick gives the thread ({@link threadPickEffect}). */
+  readonly choices: ReadonlyArray<{ readonly name: string; readonly effect: ThreadPickEffect }>;
   /** False for a client that may not change settings: the entry then only shows the profile. */
   readonly canWrite: boolean;
 }
@@ -298,7 +320,13 @@ export function mcpProfileMenuState(
     profile: threadMcpProfile(settings, threadId, shells, facts),
     pick,
     blankPick: stored !== undefined && pick === null,
-    choices: mcpProfileChoices(settings),
+    // Only a client that may write gets picks, so only it works out what each would give.
+    choices: canWrite
+      ? mcpProfileChoices(settings).map((name) => ({
+          name,
+          effect: threadPickEffect(settings, threadId, name, shells, facts),
+        }))
+      : [],
     canWrite,
   };
 }
@@ -328,11 +356,19 @@ export function mcpProfileMenuItems(
     {
       ...entry,
       children: [
-        ...state.choices.map((name) => ({
-          id: `${PICK_PREFIX}${name}` as const,
-          label: name,
-          checked: state.pick === name,
-        })),
+        // A pick is final, never cut down to the parent's: one wider than the parent's, or that
+        // may be when the parent's limit cannot be worked out, says so before the click, as
+        // Settings does.
+        ...state.choices.map(({ name, effect }) => {
+          const mark = threadPickMark(effect);
+          return {
+            id: `${PICK_PREFIX}${name}` as const,
+            label: mark === null ? name : `${name} (${mark})`,
+            detail: effect.text,
+            ...(effect.widerThanParent ? { destructive: true } : {}),
+            checked: state.pick === name,
+          };
+        }),
         {
           id: MCP_PROFILE_MENU_CLEAR,
           label: "Clear this thread's pick",
