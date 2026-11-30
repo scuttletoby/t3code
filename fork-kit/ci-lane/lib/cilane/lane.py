@@ -87,8 +87,11 @@ class Launcher:
             got = json.loads(out)
         except ValueError:
             raise LaunchError(f'lane-result {name}: not JSON') from None
-        if not isinstance(got, dict) or got.get('state') not in ('running', 'done', 'gone'):
+        if not isinstance(got, dict) or got.get('state') not in ('running', 'done', 'error', 'gone'):
             raise LaunchError(f'lane-result {name}: no state')
+        # The whole commit lane-start checked (the NAME holds only its first 12 hex): the caller matches it.
+        if got['state'] != 'gone' and not isinstance(got.get('sha'), str):
+            raise LaunchError(f'lane-result {name}: no commit')
         if got['state'] == 'done' and type(got.get('exit')) is not int:
             raise LaunchError(f'lane-result {name}: done without an exit code')
         return got
@@ -149,6 +152,8 @@ def judge(result, sha, job, run):
 
 
 def _judge(result, sha, job, run):
+    if result.get('sha') != sha:
+        return 'failed', f'the unit ran {str(result.get("sha"))[:60]!r}, not {sha!r}'
     code = result.get('exit')
     if not _int(code) or code != 0:
         return 'failed', f'exit {code!r}'
@@ -339,9 +344,14 @@ class Lane:
                 except LaunchError as e:
                     errors += 1
                     self.log(f'ERROR {sha[:12]} {job["key"]}: {e}')
-                    got = {'state': 'running'}      # cannot tell: the lease decides
+                    got = {'state': 'running', 'sha': sha}      # cannot tell: the lease decides
                 lease = parse_iso(job.get('lease'))
-                if got['state'] == 'done':
+                if got['state'] != 'gone' and got.get('sha') != sha:
+                    # The same 12 hex, another commit's unit (issue #1188): never this job's answer.
+                    lose(job, f'its unit is of another commit ({str(got.get("sha"))[:60]})', self.log, sha)
+                elif got['state'] == 'error':
+                    lose(job, 'its setup failed (no checkout, or a tool missing): no test ran', self.log, sha)
+                elif got['state'] == 'done':
                     job['state'], job['why'] = judge(got, sha, spec, self.run_of(head, job))
                     started = parse_iso(job.get('started'))
                     job['seconds'] = (self.now - started).total_seconds() if started else None
@@ -559,12 +569,22 @@ class Lane:
     def rebuilt(self, sha, generation, spec):
         """A job of a head whose journal was lost, from the launcher's units of this check: its attempt 2 unit if
         there is one, else its attempt 1 unit, as it is (running: kept, its lease from now; done: judged, so a
-        failure stays a failure); with neither, the one retry. A unit the lane stopped (lease out, superseded) is
-        `gone` by the launcher's contract, so it is never judged: lost, like one that never started. A lookup that
-        fails stops the rebuild (next tick)."""
+        failure stays a failure; error: lost, so the retry, or Actions after attempt 2); with neither, the one retry. A
+        unit the lane stopped (lease out, superseded) is `gone` by the launcher's contract, so it is never judged:
+        lost, like one that never started. A unit of another commit (the same 12 hex) is none. A lookup that fails
+        stops the rebuild (next tick)."""
         for attempt in (2, 1):
             name = unit_name(sha, spec, run_number(generation, attempt))
             got = self.launcher.result(name)
+            if got['state'] == 'gone' or got.get('sha') != sha:
+                continue
+            if got['state'] == 'error':
+                why = 'its setup failed (no checkout, or a tool missing): no test ran'
+                if attempt == 1:
+                    return {'attempt': 2, 'why': f'lost ({why}); one retry'}
+                self.log(f'ALERT {sha[:12]} {spec.key}: lost twice ({why}); Actions counts for it (read again)')
+                return {'attempt': 2, 'state': 'fallback', 'name': name,
+                        'why': f'lost twice ({why}): Actions counts for this part'}
             if got['state'] == 'running':
                 lease = self.now + datetime.timedelta(minutes=self.cfg['leaseMinutes'])
                 return {'attempt': attempt, 'state': 'running', 'name': name, 'started': iso(self.now),
@@ -594,20 +614,35 @@ class Lane:
                 name = unit_name(sha, spec, run)
                 try:
                     self.launcher.start(name, sha, spec, run)
+                    how = 'STARTED'
                 except LaunchError as e:
-                    errors += 1
-                    job['tries'] += 1
-                    self.log(f'ERROR {sha[:12]} {key}: {e}')
-                    if job['tries'] >= START_TRIES:
-                        lose(job, f'start refused {START_TRIES} times', self.log, sha)
-                    self.save()
-                    continue
+                    if not self.there(name, sha):
+                        errors += 1
+                        job['tries'] += 1
+                        self.log(f'ERROR {sha[:12]} {key}: {e}')
+                        if job['tries'] >= START_TRIES:
+                            lose(job, f'start refused {START_TRIES} times', self.log, sha)
+                        self.save()
+                        continue
+                    how = 'ADOPTED'
                 lease = self.now + datetime.timedelta(minutes=self.cfg['leaseMinutes'])
                 job.update(state='running', name=name, started=iso(self.now), lease=iso(lease))
                 self.save()
                 running += 1
-                self.log(f'STARTED {sha[:12]} {key} attempt {job["attempt"]} as {name}')
+                self.log(f'{how} {sha[:12]} {key} attempt {job["attempt"]} as {name}')
         return errors
+
+    def there(self, name, sha):
+        """A refused start whose unit is there all the same: a start that went through before the tick that made it
+        could write its journal (stopped half-way). The name is this commit, part, shard and run (of this check), and
+        only this lane starts lane units, so it is this job: adopted (its lease from now), never started twice; unless
+        it ran another commit with the same 12 hex (then not there: the refusal counts). A lookup that fails: not
+        there either."""
+        try:
+            got = self.launcher.result(name)
+            return got['state'] in ('running', 'done', 'error') and got.get('sha') == sha
+        except LaunchError:
+            return False
 
     def finish(self):
         """A head with a failed job gets `failure` at once (its other jobs still run, for the parity report); a head
