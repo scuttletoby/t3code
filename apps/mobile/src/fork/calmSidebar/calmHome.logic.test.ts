@@ -5,6 +5,7 @@ import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createSwipeRowActivation } from "../../features/home/swipe-row-activation";
+import { withThreadDismissal } from "../../features/home/thread-dismissal";
 import {
   buildThreadListV2ListItems,
   type ThreadListV2Item,
@@ -21,6 +22,7 @@ import {
   calmRolesAtom,
   calmRowIsActive,
   readCalmFlag,
+  registerAssistantCardDismissal,
   writeCalmFlag,
 } from "./calmHome.logic";
 
@@ -322,27 +324,72 @@ describe("calm home view: the assistant's card", () => {
   const ORCHESTRATOR_ONLY: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map([
     [environmentId, { assistant: null, orchestrators: new Map([[projectId, orchestrator.id]]) }],
   ]);
+  const dismissalKey = (shell: EnvironmentThreadShell) => `${shell.environmentId}:${shell.id}`;
+  const cardKeys = (view: ReturnType<typeof layout>) =>
+    view.kind === "calm" ? [...view.cards.keys()].map((item) => item.key) : [];
 
   it("draws the assistant's role row as a card, and no other row", () => {
     const view = layout({ assistantCard: true });
     if (view.kind !== "calm") throw new Error("expected the calm view");
-    expect(view.cardItem?.key).toBe(threadKey(assistant));
-    expect(view.card).toEqual({ badge: null });
-    expect(view.data.filter((item) => item === view.cardItem)).toHaveLength(1);
+    expect(cardKeys(view)).toEqual([threadKey(assistant)]);
+    const [item] = view.cards.keys();
+    expect(view.cards.get(item!)).toEqual({ badge: null, threadKey: dismissalKey(assistant) });
+    expect(view.data.filter((entry) => entry === item)).toHaveLength(1);
     expect(keys(view.data).slice(0, 2)).toEqual([threadKey(assistant), threadKey(orchestrator)]);
+  });
+
+  it("draws a card for each environment's assistant", () => {
+    const otherEnvironment = EnvironmentId.make("environment-2");
+    const otherAssistant = makeThreadShellFixture({
+      environmentId: otherEnvironment,
+      projectId,
+      id: ThreadId.make("assistant"),
+      title: "other assistant",
+      hasPendingApprovals: true,
+    });
+    const items = buildThreadListV2ListItems({
+      items: [plainA, assistant, otherAssistant, plainB].map(row),
+      pendingTasks: [],
+      settledCount: 0,
+      settledShelfHeaderIndex: null,
+      settledShelfExpanded: false,
+    });
+    const roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map([
+      [environmentId, { assistant: assistant.id, orchestrators: new Map() }],
+      [otherEnvironment, { assistant: otherAssistant.id, orchestrators: new Map() }],
+    ]);
+    const view = layout({ assistantCard: true, items, roles });
+    if (view.kind !== "calm") throw new Error("expected the calm view");
+    const otherKey = `v2-thread:${otherEnvironment}:${otherAssistant.id}`;
+    expect(cardKeys(view)).toEqual([threadKey(assistant), otherKey]);
+    expect([...view.cards.values()]).toEqual([
+      { badge: null, threadKey: dismissalKey(assistant) },
+      { badge: "Waiting on you", threadKey: dismissalKey(otherAssistant) },
+    ]);
+    const seen: Array<{ key: string; card: unknown }> = [];
+    const props = calmHomeListProps(view, (info: { item: ThreadListV2ListItem }, _group, card) => {
+      seen.push({ key: info.item.key, card });
+      return null;
+    });
+    for (const item of props.data ?? []) props.renderItem?.({ item });
+    expect(seen.filter((entry) => entry.card !== null).map((entry) => entry.key)).toEqual([
+      threadKey(assistant),
+      otherKey,
+    ]);
+    const types = (props.data ?? []).slice(0, 2).map((item) => props.getItemType?.(item));
+    expect(types).toEqual(["fork-calm-assistant-card", "fork-calm-assistant-card-group-row"]);
   });
 
   it("draws no card while this device's switch is off", () => {
     const view = layout({ assistantCard: false });
     if (view.kind !== "calm") throw new Error("expected the calm view");
-    expect(view.cardItem).toBeNull();
-    expect(view.card).toBeNull();
+    expect(view.cards.size).toBe(0);
   });
 
   it("draws no card when no listed thread is the assistant", () => {
     const view = layout({ assistantCard: true, roles: ORCHESTRATOR_ONLY });
     if (view.kind !== "calm") throw new Error("expected the calm view");
-    expect(view.cardItem).toBeNull();
+    expect(view.cards.size).toBe(0);
   });
 
   it("hands the card to the assistant's row only, with its own row type", () => {
@@ -354,7 +401,7 @@ describe("calm home view: the assistant's card", () => {
     });
     for (const item of props.data ?? []) props.renderItem?.({ item });
     expect(seen.filter((entry) => entry.card !== null)).toEqual([
-      { key: threadKey(assistant), card: { badge: null } },
+      { key: threadKey(assistant), card: { badge: null, threadKey: dismissalKey(assistant) } },
     ]);
     const card = props.data?.find((item) => item.key === threadKey(assistant));
     const other = props.data?.find((item) => item.key === threadKey(orchestrator));
@@ -383,6 +430,49 @@ describe("calm home view: the assistant's card", () => {
     expect(calmHomeItemsAreEqual(find(off.data), find(on.data))).toBe(false);
     const again = calmHomeListProps(layout({ assistantCard: true }), render);
     expect(calmHomeItemsAreEqual(find(on.data), find(again.data))).toBe(true);
+  });
+});
+
+describe("the assistant card while its row is swiped away", () => {
+  const key = `${environmentId}:${assistant.id}`;
+
+  it("hides the frame when the row's dismissal starts, before the command runs", async () => {
+    const hidden: boolean[] = [];
+    const unregister = registerAssistantCardDismissal(key, (value) => hidden.push(value));
+    try {
+      const result = await withThreadDismissal(
+        key,
+        async () => {
+          expect(hidden).toEqual([true]);
+          return true;
+        },
+        Boolean,
+      );
+      expect(result).toBe(true);
+      expect(hidden).toEqual([true]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("shows the frame again when the archive or delete fails", async () => {
+    const hidden: boolean[] = [];
+    const unregister = registerAssistantCardDismissal(key, (value) => hidden.push(value));
+    try {
+      await withThreadDismissal(key, async () => false, Boolean);
+      expect(hidden).toEqual([true, false]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("leaves another thread's dismissal alone, and stops after unregistering", async () => {
+    const hidden: boolean[] = [];
+    const unregister = registerAssistantCardDismissal(key, (value) => hidden.push(value));
+    await withThreadDismissal(`${environmentId}:${plainA.id}`, async () => true, Boolean);
+    unregister();
+    await withThreadDismissal(key, async () => true, Boolean);
+    expect(hidden).toEqual([]);
   });
 });
 

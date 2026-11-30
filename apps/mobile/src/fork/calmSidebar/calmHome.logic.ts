@@ -16,6 +16,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 
+import { registerThreadDismissal } from "../../features/home/thread-dismissal";
 import {
   threadHasUnseenCompletion,
   threadListV2ListItemsAreEqual,
@@ -25,11 +26,28 @@ import {
 import { scopedThreadKey } from "../../lib/scopedEntities";
 
 /**
- * The assistant's role row drawn as a card: upstream's row inside, the assistant's face and name
- * above it, and a badge when the assistant has something for the person.
+ * An assistant's role row drawn as a card: upstream's row inside, the assistant's face and name
+ * above it, and a badge when the assistant has something for the person. Each connected
+ * environment's assistant gets its own card.
  */
 export interface AssistantCard {
   readonly badge: AssistantCardBadge | null;
+  /** Upstream's swipe dismissal key for the row (`environmentId:threadId`). */
+  readonly threadKey: string;
+}
+
+/**
+ * The card hides its frame while upstream swipes its row away (archive or delete), so no empty card
+ * stays behind the collapsed row; a failed command restores the row and the frame.
+ */
+export function registerAssistantCardDismissal(
+  threadKey: string,
+  setHidden: (hidden: boolean) => void,
+): () => void {
+  return registerThreadDismissal(threadKey, () => {
+    setHidden(true);
+    return { finished: Promise.resolve(), restore: () => setHidden(false) };
+  });
 }
 
 export type AssistantCardBadge = "Waiting on you" | "New reply";
@@ -59,9 +77,8 @@ export type CalmHomeLayout =
       /** The last role row, which also draws the group heading; null when nothing folds. */
       readonly groupItem: ThreadListV2ListItem | null;
       readonly group: CalmHomeGroup | null;
-      /** The assistant's role row, drawn as a card; null when the card is off or none is listed. */
-      readonly cardItem: ThreadListV2ListItem | null;
-      readonly card: AssistantCard | null;
+      /** Each listed assistant's role row, drawn as a card; empty when the card switch is off. */
+      readonly cards: ReadonlyMap<ThreadListV2ListItem, AssistantCard>;
       /**
        * A calm row's key to upstream's row key at the same index. Upstream wakes the swipe rows
        * by index in its own list (onLoad and on every list change), so a calm row counts as awake
@@ -190,18 +207,24 @@ export function calmHomeLayout(input: {
     moved,
   );
   const data = withTrailingDividers([...roleRows, ...rest], groupKey);
-  const assistantRow = input.assistantCard
-    ? partition.roleRows.find((role) => role.role === "assistant")
-    : undefined;
-  const cardKey =
-    assistantRow === undefined ? null : (rowByThread.get(assistantRow.thread)?.key ?? null);
-  const cardIndex = cardKey === null ? -1 : data.findIndex((item) => item.key === cardKey);
-  const cardSource = data[cardIndex];
-  // A fresh object, as the group row is: the row type and equality key off the object.
-  const cardItem = cardSource === undefined ? null : { ...cardSource };
-  if (cardItem !== null) data[cardIndex] = cardItem;
-  const card: AssistantCard | null =
-    cardItem?.type === "v2-thread" ? { badge: assistantCardBadge(cardItem.item.thread) } : null;
+  const cards = new Map<ThreadListV2ListItem, AssistantCard>();
+  const assistantRows = input.assistantCard
+    ? partition.roleRows.filter((role) => role.role === "assistant")
+    : [];
+  for (const assistantRow of assistantRows) {
+    const cardKey = rowByThread.get(assistantRow.thread)?.key;
+    const cardIndex = cardKey === undefined ? -1 : data.findIndex((item) => item.key === cardKey);
+    const cardSource = data[cardIndex];
+    if (cardSource?.type !== "v2-thread") continue;
+    // A fresh object, as the group row is: the row type and equality key off the object.
+    const cardItem = { ...cardSource };
+    data[cardIndex] = cardItem;
+    const thread = cardItem.item.thread;
+    cards.set(cardItem, {
+      badge: assistantCardBadge(thread),
+      threadKey: `${thread.environmentId}:${thread.id}`,
+    });
+  }
   const groupItem = groupKey === null ? null : (data[roleRows.length - 1] ?? null);
   const waitingCount = folded.filter((row) => isWaitingOnPerson(row.item.thread)).length;
   const group: CalmHomeGroup | null =
@@ -225,8 +248,7 @@ export function calmHomeLayout(input: {
     data,
     groupItem,
     group,
-    cardItem: card === null ? null : cardItem,
-    card,
+    cards,
     aliases,
   };
 }
@@ -288,7 +310,7 @@ function sameGroup(a: CalmHomeGroup | undefined, b: CalmHomeGroup | undefined): 
 
 function sameCard(a: AssistantCard | undefined, b: AssistantCard | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
-  return a.badge === b.badge;
+  return a.badge === b.badge && a.threadKey === b.threadKey;
 }
 
 /** Upstream's row equality, plus the group heading the last role row draws and the card. */
@@ -324,13 +346,13 @@ export function calmHomeListProps<Info extends { readonly item: ThreadListV2List
   render: (info: Info, group: CalmHomeGroup | null, card: AssistantCard | null) => ReactNode,
 ): CalmHomeListProps<Info> {
   if (layout.kind === "off") return {};
-  const { groupItem, group, cardItem, card } = layout;
+  const { groupItem, group, cards } = layout;
   if (groupItem !== null && group !== null) GROUP_BY_ITEM.set(groupItem, group);
-  if (cardItem !== null && card !== null) CARD_BY_ITEM.set(cardItem, card);
+  for (const [cardItem, card] of cards) CARD_BY_ITEM.set(cardItem, card);
   return {
     data: layout.data,
     renderItem: (info) =>
-      render(info, info.item === groupItem ? group : null, info.item === cardItem ? card : null),
+      render(info, info.item === groupItem ? group : null, cards.get(info.item) ?? null),
     getItemType: calmItemType,
     itemsAreEqual: calmHomeItemsAreEqual,
   };

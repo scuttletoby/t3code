@@ -2276,8 +2276,10 @@ which stays inside the card, so tap, swipe and the row menu work as on any row. 
 badge when the assistant has something for you: **Waiting on you** for an approval, a question or a
 guest message (the calm view's waiting rule), else **New reply** when its latest run finished after
 you last opened the thread (upstream's unread rule; a run you stopped does not count). Opening the
-thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
-plain row too.
+thread clears it. With several environments connected, each environment's assistant row gets its
+own card and badge. While a swipe archives or deletes the assistant's row, the card's frame and
+header go with it, so no empty card stays behind; if the command fails the row and card come back.
+Orchestrator rows stay plain rows. With the switch off, the assistant's row is a plain row too.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
