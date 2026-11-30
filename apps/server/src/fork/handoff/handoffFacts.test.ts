@@ -26,6 +26,8 @@ import {
   parseHandoffMessageId,
   parseHandoffWrite,
   parseHandoffWriteMessageId,
+  recordsAtRunEnd,
+  runUnderWay,
 } from "./handoffFacts.ts";
 import { handoffMessageText } from "./handoffMessage.ts";
 
@@ -239,6 +241,26 @@ describe("handoffThreadFacts", () => {
     expect(handoffThreadFacts(otherSession).usedTokens).toBeUndefined();
     const deleted = { ...base, thread: { ...base.thread, deletedAt: at() } };
     expect(handoffThreadFacts(deleted).threadAvailable).toBe(false);
+  });
+});
+
+describe("runUnderWay and recordsAtRunEnd (the clean pause's turn)", () => {
+  const running = run({ status: "running", completedAt: null });
+  const queued = run({ id: RunId.make("run-2"), ordinal: 2, status: "queued", startedAt: null });
+
+  it("a queued follow-up: the turn under way is the running one, not the newest", () => {
+    expect(runUnderWay([running, queued])?.id).toBe(runId);
+    expect(runUnderWay([run(), queued])?.id).toBe("run-2");
+  });
+
+  it("drops only that run's activity: a queued follow-up still blocks and is the newer run", () => {
+    expect(kinds(recordsAtRunEnd({ ...base, runs: [running] }, runId))).toEqual([]);
+    const withQueued = recordsAtRunEnd({ ...base, runs: [running, queued] }, runId);
+    expect(kinds(withQueued)).toEqual(["run-active"]);
+    expect(handoffThreadFacts(withQueued).lastRun?.id).toBe("run-2");
+    expect(
+      handoffThreadFacts(recordsAtRunEnd({ ...base, runs: [running] }, runId)).lastRun,
+    ).toMatchObject({ id: runId, state: "completed" });
   });
 });
 
