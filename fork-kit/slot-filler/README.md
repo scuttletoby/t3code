@@ -25,6 +25,8 @@ uses):
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
+  `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
+  its children, so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
   wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
@@ -139,11 +141,14 @@ per workstream, that each queue their own work and get their own children's resu
   places the items of all parents in the one order (priority, then age).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
-  in the config's "parents" list"). Without the list any thread id is taken.
+  in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
+  has spaces around it is refused and kept too, never asked of T3. A left-over start (marker) whose parent left
+  the list since is only looked up, never started.
 - **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
   ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
   parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
-  that run, so its other items are not asked.
+  that run, so its other items are not asked. Archiving a parent frees no slot: T3 still lists its children, and
+  they count until each ends.
 - **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
   This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
   thread.
@@ -283,7 +288,7 @@ on GitHub next sweep, and a lost or broken file starts again empty without queue
 - `repeat`: minutes. A repeating item stays in the folder and runs again: each run gets the id `<id>.r<n>`
   (its record `started/<id>.r<n>.json`), and a new run starts only when the last one is no longer live in T3 and
   `repeat` minutes have passed since it started. A last run started under another parent (before a handover) is
-  looked up under that parent; when that thread is gone or archived, its runs count as ended. Only the newest 5
+  looked up under that parent, also when that thread is gone or archived (T3 still lists its children). Only the newest 5
   run records per item are kept in `started/`. Without `repeat` the item is a one-off: it moves to
   `started/<id>.json` like a queue item.
 - `expires`: an ISO UTC time; after it the item is not started (logged once, kept: delete it).
@@ -516,7 +521,8 @@ checkout:
   the item again with the same request id, so a task the first try made is found, not started twice.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
-  the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
+  the item waits with a note to check that thread's children and then delete the marker. When that old thread is
+  gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
 - **T3 down or the token bad:** the run stops at its first call, logs it once, and keeps everything. When T3 answers
   again it logs that and carries on.
@@ -575,8 +581,10 @@ checkout:
   slots until they end.
 - **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
   parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
-  and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent. Its
-  queued items wait. When the parent is unsettled, or the items name another, they start. A marker of an item
+  and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
+  log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds
+  no task, the marker is dropped ("dropped the intent for `<id>` ... is gone or archived") and the item waits in
+  its file, so giving it another `parentThreadId` starts it there. When the parent is unsettled, or the items name another, they start. A marker of an item
   without its own parent, after the config's `parentThreadId` changed, is only looked up, as after a handover.
 - **An old item without `parentThreadId`:** it reports to the config's `parentThreadId`, as before. Old markers,
   request files and started records without one are read as the config's.
