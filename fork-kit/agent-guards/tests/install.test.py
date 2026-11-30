@@ -99,8 +99,9 @@ class Install(fx.FakeHost):
         self.assertEqual(self.config(), {'version': 1, 'settings': False})
         self.assertIsNone(self.drop_in())
         self.assertIn('hooks not in managed settings', out)
-        for hook in wiring.HOOKS + ('agent-guards', 'facts', 'fork-lens-packet'):
+        for hook in wiring.HOOKS + ('agent-guards', 'facts', 'fork-lens-packet', 'usage-guard'):
             self.assertTrue(self.is_file(f'/usr/local/bin/{hook}'), hook)
+        self.assertTrue(self.is_file('/usr/local/libexec/agent-guards/current/common/t3_codex_usage.py'))
         self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_the_copy_carries_the_bytecode_of_the_fast_path(self):
