@@ -194,16 +194,23 @@
       ]
     },
     "packages/shared/src/AgentScope.ts": {
-      "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it.",
+      "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it. A second, markKind (dynamic slots D5), lets the slot gate tell the scope service the kind of a thread's agent, which its own scope's unit name then carries (apps/server/src/process/agentScope.ts).",
       "added": [
         "/** Fork: the thread's own systemd scope and slice, for reading its memory; none when shared. */",
         "readonly ownScope?: (",
         "threadId: string,",
         ") => Effect.Effect<{ unit: string; slice: string } | undefined>;"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "/** Fork (dynamic slots D5): the slot gate's kind for a thread's agent, named by its own scope. */",
+          "readonly markKind?: (threadId: string, kind: string | undefined) => Effect.Effect<void>;"
+        ]
+      }
     },
     "apps/server/src/process/agentScope.ts": {
-      "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it.",
+      "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it. markKind (dynamic slots D5) keeps the slot gate's kind for each thread's agent in a fork helper (slotObserve.ts makeAgentUnitKinds), and one line before upstream's unit line gives an agent's own scope (a thread's, not shared) that kind in its unit name (`t3code-claude-writer-<8 hex>.scope`), so the host kit learns each kind from the same runs as the gate. Upstream's lines stay as they are.",
       "added": [
         "ownScope: (threadId) =>",
         "Effect.sync(() => {",
@@ -212,7 +219,16 @@
         "? undefined",
         ": { unit: tracked.unit, slice: ownedSlice };",
         "}),"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "import { makeAgentUnitKinds } from \"@t3tools/shared/slotObserve\";",
+          "const unitKinds = makeAgentUnitKinds(); // Fork (dynamic slots D5): see markKind",
+          "name = unitKinds.unitName(name, threadId, shared); // Fork (D5): an own scope names its kind",
+          "markKind: unitKinds.markKind,"
+        ]
+      }
     },
     "apps/server/src/cli/connect.ts": {
       "why": "`serve --hold-work`: a held copy's home shares the live server's T3 Connect environment id and sign-in. The CLI's unlink path (disconnectCloud) and its turn-Connect-on check (requireConnectAllowed) each call the refusal in cloud/holdWorkConnect.ts once.",
