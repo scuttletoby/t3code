@@ -505,7 +505,10 @@ sparse = (next(st for st in jobs["changes"]["steps"] if st.get("name") == "Check
 check("workflow: the fork-owned files `changes` reads are the tooling step's, each running every tooling test",
       all(f in always_all and f"/{f}" in sparse.split() for f in TOOLING_STEP_FILES)
       and any(st.get("id") == "tooling" for st in jobs["changes"]["steps"]), sorted(TOOLING_STEP_FILES))
-named -= TOOLING_STEP_FILES
+# The step also reads this workflow (the tooling-only jobs' sparse checkouts); a change to it runs every test too.
+check("workflow: `changes` checks out this workflow for the tooling step, and the map's always_all holds it",
+      "/.github/workflows/fork-tests.yml" in sparse.split() and ".github/workflows/**" in always_all, sparse)
+named -= TOOLING_STEP_FILES | {".github/workflows/fork-tests.yml"}
 bad = sorted(p for p, v in owned(sorted(named)).items() if v)
 check("workflow: no file an app job or `changes` names is fork-owned", not bad and len(named) > 5,
       f"owned: {', '.join(bad)}; named: {', '.join(sorted(named))}")

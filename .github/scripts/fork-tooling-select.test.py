@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests of fork-tooling-select.py (#1390 tier 1): which fork tooling tests a pull request runs, one test per rule
-that runs every test, the gates of the tooling-only jobs, the map check, and the real map's cross-folder reads (each
-with a mutation that drops the read and must lose the catch). Run: python3 <this>."""
-import json, os, pathlib, shutil, subprocess, sys, tempfile, unittest
+that runs every test, the gates of the tooling-only jobs, the map check (the trace check too), and the real map's
+cross-folder reads (each with a mutation that drops the read and must lose the catch). Run: python3 <this>."""
+import importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -34,6 +34,51 @@ fork-ci/actions/gamma/g.test.py
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
 .github/scripts/fork-other.test.py
 """
+# The jobs of fork-tests.yml that run only tooling tests, each with its sparse checkout (lint: the whole tree).
+WORKFLOW = """on:
+  pull_request:
+jobs:
+  workflows:
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /.github/
+            /fork-ci/
+            !/.repos/
+          sparse-checkout-cone-mode: false
+  action_tests:
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /.github/
+            /fork-ci/
+  kit_tests:
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /fork-kit/
+  kit_root_tests:
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /fork-kit/
+            /packages/shared/src/capacity/
+  lint:
+    steps:
+      - uses: actions/checkout@v6
+"""
+
+
+def load_script(path=SCRIPT):
+    spec = importlib.util.spec_from_file_location('fork_tooling_select', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def git(cwd, *args):
@@ -63,11 +108,13 @@ class Fixture(unittest.TestCase):
         files = list(TESTS) + ['fork-kit/alpha/lib/a.py', 'fork-kit/beta/lib/b.py', 'fork-kit/beta/root.py',
                                'fork-ci/actions/gamma/g.py',
                                '.github/scripts/fork-fleet-walls/linux', '.github/scripts/fork-secret-scan.sh',
-                               '.github/scripts/fork-other.py', 'fork-kit/common/x.py', 'apps/web/main.ts']
+                               '.github/scripts/fork-other.py', 'fork-kit/common/x.py', 'apps/web/main.ts',
+                               '.github/fork-new.json', 'docs/other.md']
         for rel in files:
             self.write(rel, '# fixture\n')
         self.write('.github/fork-ci-tests.txt', LIST)
         self.write('.github/fork-test-select.json', json.dumps(config(), indent=1))
+        self.write('.github/workflows/fork-tests.yml', WORKFLOW)
         git(r, 'init', '-q', '-b', 'main')
         git(r, 'add', '-A')
         git(r, 'commit', '-q', '-m', 'base')
@@ -139,6 +186,7 @@ class EveryTestRuns(Fixture):
         self.runs_all('not (none)', changed=['fork-kit/alpha/lib/a.py'], default='')
 
     def test_the_merge_ready_label(self):
+        # A run that starts while the pull request has the label (adding it starts none: RealMap pins that).
         self.labels(['docs', 'fork:merge-ready'])
         self.runs_all('fork:merge-ready', changed=['fork-kit/alpha/lib/a.py'])
         self.labels(['docs', 'fork:merge-blocked'])
@@ -217,14 +265,95 @@ class Selection(Fixture):
         got = self.picks(['.github/scripts/fork-other.py'], ['.github/scripts/fork-other.test.py'])
         self.assertEqual({g: got[g] for g in GATES}, {g: 'false' for g in GATES})
 
+    def star(self, extra=None):
+        """The map plus a test that reads the whole tree (`**`)."""
+        tests = {**TESTS, '.github/scripts/fork-whole.test.py': ['**'], **(extra or {})}
+        for t in tests:
+            if not os.path.exists(os.path.join(self.root, t)):
+                self.write(t, '# fixture\n')
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.write('.github/fork-ci-tests.txt', LIST + ''.join(t + '\n' for t in sorted(set(tests) - set(TESTS))))
+        self.track()
+
+    def test_a_checked_out_path_only_the_whole_tree_tests_read_is_unknown(self):
+        self.star()
+        self.runs_all('.github/fork-new.json is named by no read of the map but `**`',
+                      changed=['.github/fork-new.json'])
+        self.runs_all('fork-kit/new/x.py is named by no read', changed=['fork-kit/alpha/lib/a.py', 'fork-kit/new/x.py'])
+        # Named by another read too: the selector decides (the `**` test and the reader).
+        self.picks(['fork-kit/alpha/lib/a.py'],
+                   ['fork-kit/alpha/tests/a.test.py', '.github/scripts/fork-whole.test.py'])
+
+    def test_a_path_no_tooling_job_checks_out_runs_only_the_whole_tree_tests(self):
+        self.star()
+        got = self.picks(['docs/other.md'], ['.github/scripts/fork-whole.test.py'])
+        self.assertEqual({g: got[g] for g in GATES}, {g: 'false' for g in GATES})
+        self.picks(['.repos/x/y.ts'], ['.github/scripts/fork-whole.test.py'])   # excluded by `!/.repos/`
+        # The map's no_test_reads say no test reads it: named, so not unknown (only `**` would read it).
+        self.picks(['apps/web/main.ts'], ['.github/scripts/fork-whole.test.py'])
+
+    def test_a_tooling_job_that_checks_out_the_whole_tree(self):
+        self.star()
+        self.write('.github/workflows/fork-tests.yml', WORKFLOW.replace(
+            '          sparse-checkout: |\n            /fork-kit/\n  kit_root_tests', '  kit_root_tests'))
+        self.track()
+        self.runs_all('docs/other.md is named by no read', changed=['docs/other.md'])
+
+    def test_a_workflow_it_cannot_read_fails_closed(self):
+        self.star()
+        for text in ('jobs:\n  lint:\n', WORKFLOW.replace('            /fork-kit/\n', '            fork-kit/\n', 1)):
+            self.write('.github/workflows/fork-tests.yml', text)
+            self.track()
+            self.runs_all('cannot read the sparse checkouts', changed=['fork-kit/alpha/lib/a.py'])
+        os.remove(os.path.join(self.root, '.github/workflows/fork-tests.yml'))
+        self.track()
+        self.runs_all('cannot read the sparse checkouts', changed=['fork-kit/alpha/lib/a.py'])
+
     def test_the_same_change_picks_the_same_again(self):
         # A rerun of the run reuses the Changes job's outputs; a new run of the same commit computes the same.
         first = self.picks(['fork-kit/beta/lib/b.py'], ['fork-kit/beta/tests/b.test.py'])
         self.assertEqual(first, self.run_select(['fork-kit/beta/lib/b.py'])[0])
 
 
+class Sparse(unittest.TestCase):
+    """checked_out(): a non-cone sparse checkout, as git reads one (gitignore rules; the last match decides)."""
+
+    def test_patterns(self):
+        fts = load_script()
+        def pats(*lines):
+            return [(x.startswith('!'), fts.sparse_re(x.lstrip('!/').rstrip('/')), x.endswith('/')) for x in lines]
+        everything = pats('/*', '!/.repos/', '!/apps/mobile/Vendor/**/*.a')
+        for path, want in (('README.md', True), ('apps/web/x.ts', True), ('.repos/a/b', False),
+                           ('apps/mobile/Vendor/x/y/lib.a', False), ('apps/mobile/Vendor/x/y/lib.h', True)):
+            self.assertEqual(fts.checked_out(everything, path), want, path)
+        narrow = pats('/.github/', '/*/package.json', '/*/*/package.json', '/packages/shared/src/model.ts')
+        for path, want in (('.github/a/b.yml', True), ('.github', False), ('apps/package.json', True),
+                           ('apps/web/package.json', True), ('apps/web/src/package.json', False),
+                           ('packages/shared/src/model.ts', True), ('packages/shared/src/model.tsx', False),
+                           ('package.json', False), ('x/.github/a', False)):
+            self.assertEqual(fts.checked_out(narrow, path), want, path)
+        self.assertTrue(fts.checked_out([], 'any/path'), 'no list: the whole tree')
+
+
 class MapCheck(Fixture):
-    """--check: the map's tests are exactly the runner's tooling tests, and the map has no gap."""
+    """--check: the map's tests are exactly the runner's tooling tests, the map has no gap, and the trace check."""
+
+    def setUp(self):
+        super().setUp()
+        self.script = os.path.join(self.root, '.github/scripts/fork-tooling-select.py')
+        with open(self.script) as f:
+            self.original = f.read()
+        self.lists()
+
+    def lists(self, fixtures=(), whole_tree=None):
+        """The copy's FIXTURES and WHOLE_TREE (the real ones name the real tests)."""
+        whole_tree = {'.github/scripts/fork-secret-scan.test.sh': 'fixture'} if whole_tree is None else whole_tree
+        text, n = re.subn(r'(?ms)^FIXTURES = \(\n.*?^\)\n', lambda _: f'FIXTURES = {tuple(fixtures)!r}\n',
+                          self.original)
+        text, m = re.subn(r'(?ms)^WHOLE_TREE = \{\n.*?^\}\n', lambda _: f'WHOLE_TREE = {whole_tree!r}\n', text)
+        self.assertEqual((n, m), (1, 1), 'FIXTURES and WHOLE_TREE are where the copy expects them')
+        with open(self.script, 'w') as f:
+            f.write(text)
 
     def runner(self, tests):
         self.write('.github/scripts/fork-ci-tests.cjs',
@@ -233,7 +362,7 @@ class MapCheck(Fixture):
         self.track()
 
     def check(self):
-        p = subprocess.run([sys.executable, '-I', str(SCRIPT), '--check'], capture_output=True, text=True,
+        p = subprocess.run([sys.executable, '-I', self.script, '--check'], capture_output=True, text=True,
                            env={**BASE_ENV, 'FORK_TOOLING_ROOT': self.root}, cwd=self.root)
         return p.returncode, p.stdout + p.stderr
 
@@ -265,6 +394,60 @@ class MapCheck(Fixture):
         rc, text = self.check()
         self.assertEqual(rc, 1, text)
         self.assertIn('no "inputs" entry says what it reads', text)
+
+    def test_a_read_the_trace_finds_and_the_map_lacks(self):
+        # Red first: a test that names another folder's file its reads leave out fails the check.
+        self.write('fork-kit/alpha/tests/a.test.py', "COUNT = 'fork-kit/beta/lib/b.py'\n")
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('fork-kit/alpha/tests/a.test.py: the trace reads fork-kit/beta/lib/b.py, which its reads in '
+                      '.github/fork-test-select.json do not cover', text)
+        # In the map: the check passes.
+        tests = {**TESTS, 'fork-kit/alpha/tests/a.test.py': ['fork-kit/alpha/**', 'fork-kit/beta/lib/b.py']}
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+        self.assertIn('trace check: every traced read is in the map', text)
+
+    def test_a_fixture_path_and_a_stale_one(self):
+        self.write('fork-kit/alpha/tests/a.test.py', "COUNT = 'fork-kit/beta/lib/b.py'\n")
+        self.runner(sorted(TESTS))
+        self.lists([('fork-kit/alpha/tests/a.test.py', 'fork-kit/beta/lib/b.py', 'a temporary file')])
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+        self.write('fork-kit/alpha/tests/a.test.py', '# fixture\n')
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('FIXTURES (fork-kit/alpha/tests/a.test.py, fork-kit/beta/lib/b.py): the trace no longer finds '
+                      'it', text)
+
+    def test_a_whole_tree_test_without_whole_tree_reads(self):
+        self.runner(sorted(TESTS))
+        self.lists(whole_tree={})
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('.github/scripts/fork-secret-scan.test.sh: run where the whole tree is checked out', text)
+        self.lists(whole_tree={'.github/scripts/fork-secret-scan.test.sh': 'x', 'fork-kit/alpha/tests/a.test.py': 'x'})
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('WHOLE_TREE fork-kit/alpha/tests/a.test.py: not a test of the map run in a whole-tree job', text)
+
+    def test_a_tooling_job_checkout_it_cannot_read(self):
+        self.runner(sorted(TESTS))
+        self.write('.github/workflows/fork-tests.yml', WORKFLOW.replace('  kit_root_tests:', '  other:'))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('has no job kit_root_tests with a checkout', text)
+        self.write('.github/workflows/fork-tests.yml', WORKFLOW.replace(
+            '          sparse-checkout: |\n            /fork-kit/\n  kit_root_tests', '  kit_root_tests'))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('kit_tests: checks out the whole tree', text)
 
     def test_the_runner_failing(self):
         self.write('.github/scripts/fork-ci-tests.cjs', 'process.exit(3);\n')
@@ -349,11 +532,36 @@ class RealMap(unittest.TestCase):
         self.assertIsNotNone(chosen)
         self.assertFalse([t for t in chosen if t.startswith('fork-kit/')], chosen)
 
+    def test_the_agent_slots_count_file_picks_the_agent_slots_test(self):
+        # Round 1 of #1401: agent-slots.test.py reads it; the map lacked it (now the trace check finds such a miss).
+        changed = ['apps/server/src/fork/agentSlotsCountFile.ts']
+        test = 'fork-kit/agent-guards/tests/agent-slots.test.py'
+        chosen = self.pick(self.cfg, changed)
+        self.assertIsNotNone(chosen)
+        self.assertIn(test, chosen)
+        mutated = self.pick(self.drop('fork-kit/agent-guards/**', read=changed[0]), changed)
+        self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
+
+    def test_only_the_whole_tree_tests_read_it(self):
+        fts = load_script()
+        # A tooling job checks it out and no read but `**` names it: unknown (every test). An app file no tooling
+        # job checks out: not unknown (the `**` tests run).
+        self.assertEqual(fts.star_only(str(ROOT), ['fork-kit/new-kit/x.py', 'apps/web/src/main.tsx']),
+                         ['fork-kit/new-kit/x.py'])
+        self.assertEqual(fts.star_only(str(ROOT), ['apps/server/src/fork/agentSlotsCountFile.ts']), [])
+
+    def test_adding_the_label_starts_no_run(self):
+        # fork:merge-ready picks every test only for a run that starts while the pull request has it. No run for
+        # the label itself: the merge conveyor never counts a pull request run (it starts a full head run), a
+        # label run would cancel the running one (the group cancels in progress), and every other label would
+        # start a run too. Adding `labeled` needs those answered first (#1401 round 1).
+        text = (ROOT / '.github/workflows/fork-tests.yml').read_text()
+        trigger = re.search(r'(?ms)^  pull_request:\n(.*?)^  \S', text)
+        self.assertIsNotNone(trigger)
+        self.assertNotIn('labeled', trigger.group(1))
+
     def test_the_part_prefixes_match_the_workflow(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('fork_tooling_select', SCRIPT)
-        fts = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(fts)
+        fts = load_script()
         text = (ROOT / '.github/workflows/fork-tests.yml').read_text()
         self.assertIn('node .github/scripts/fork-ci-tests.cjs ' + ' '.join(fts.ACTION_PART) + '\n', text)
         self.assertIn('node .github/scripts/fork-ci-tests.cjs ' + ' '.join(fts.KIT_PART) + '\n', text)

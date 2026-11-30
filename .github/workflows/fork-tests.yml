@@ -195,6 +195,7 @@ jobs:
             /.github/fork-ci-tests.txt
             /.github/fork-test-select.json
             /.github/scripts/fork-tooling-select.py
+            /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
             /fork-ci/actions/docs-scope/docs_scope.py
             !/.repos/
@@ -233,8 +234,11 @@ jobs:
       # Which fork tooling tests this run runs (#1390 tier 1; .github/scripts/fork-tooling-select.py). A pull request
       # into the default branch runs only the ones its change can affect, by the declared map
       # .github/fork-test-select.json; everything else runs every one, and so does a pull request that changes a CI
-      # file, the map, a ledger or shared code, has fork:merge-ready, or when the repository variable
-      # FORK_CI_TOOLING_SELECT is `off`. Never fails: any error means every test. Release runs skip it (every test).
+      # file, the map, a ledger or shared code, or a path only the whole-tree (`**`) tests read that a tooling-only
+      # job checks out (its sparse checkout below: why this job checks out this workflow), has fork:merge-ready when
+      # the run starts (adding the label starts no run: the merge conveyor starts its own full head run), or when the
+      # repository variable FORK_CI_TOOLING_SELECT is `off`. Never fails: any error means every test. Release runs
+      # skip it (every test).
       - name: Tooling tests to run
         id: tooling
         if: inputs.ref == ''
@@ -657,7 +661,8 @@ jobs:
             sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       # The map of what each tooling test reads (.github/fork-test-select.json, #1390) names exactly the tooling tests
-      # the runner runs, and every one has its reads: a new test that is not in it fails here.
+      # the runner runs, and every one has its reads: a new test that is not in it fails here, and so does a read the
+      # selector's own trace of a test finds that the map lacks (the trace check).
       - name: Tooling test map
         run: python3 -I .github/scripts/fork-tooling-select.py --check
       - name: Fork script tests

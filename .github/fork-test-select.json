@@ -6,6 +6,7 @@
     ".github/scripts/fork-merge-skip.test.cjs",
     ".github/scripts/fork-checks-ran.test.py",
     ".github/scripts/fork-ci-pressure.test.py",
+    ".github/scripts/fork-ci-plan.test.py",
     ".github/scripts/fork-ci-rerun.test.py",
     ".github/scripts/fork-ci-tested-main.test.py",
     ".github/scripts/fork-tooling-select.test.py",
@@ -98,6 +99,9 @@
     "fork-kit/agent-guards/tests/read-size.test.py",
     "fork-kit/agent-guards/tests/rule-guard.test.py",
     "fork-kit/agent-guards/tests/wiring.test.py",
+    "fork-kit/ci-lane/tests/lane.test.py",
+    "fork-kit/ci-lane/tests/parity.test.py",
+    "fork-kit/ci-lane/tests/parts.test.py",
     "fork-kit/claude-login/tests/claude-login.test.py",
     "fork-kit/claude-login/tests/install.test.py",
     "fork-kit/claude-settings/tests/settings.test.py",
@@ -585,6 +589,7 @@
         "apps/server/src/cloud/serviceProtocol.ts",
         "apps/server/src/config.ts",
         "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/agentSlotsCountFile.ts",
         "apps/server/src/fork/modelPolicyRoutesMarker.ts",
         "apps/server/src/golive/forkReport.ts",
         "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
@@ -617,6 +622,11 @@
         "fork-kit/heavy/**",
         "fork-kit/review/**"
       ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/ci-lane/**",
+      "reads": [".github/fork-ci-plan.json", ".github/fork-fleet.json", "fork-kit/ci-lane/**"],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     },
     {
@@ -792,12 +802,7 @@
         "docs/fork/**",
         "fork-kit/gardener/**",
         "fork-kit/heavy/**",
-        "packages/shared/src/capacity/README.md",
-        "packages/shared/src/capacity/capacity-format.json",
-        "packages/shared/src/capacity/capacity-readings.json",
-        "packages/shared/src/capacity/capacity-rule.json",
-        "packages/shared/src/capacity/capacity-vectors.json",
-        "packages/shared/src/capacity/free-fixtures.json",
+        "packages/shared/src/capacity/**",
         "packages/shared/src/cliRelease.ts",
         "packages/shared/src/model.ts"
       ],
@@ -940,6 +945,7 @@
       "test": "fork-kit/review/**",
       "reads": [
         ".gitattributes",
+        ".github/*review-kit*.json",
         ".github/fork-ci-tests.txt",
         ".github/fork-lens-approach.md",
         ".github/fork-lens-code.md",
@@ -1058,6 +1064,11 @@
       "test": ".github/scripts/fork-checks-ran.test.py",
       "reads": [".github/**", "fork-kit/schedule-kick/**"],
       "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-plan.test.py",
+      "reads": [".github/**", "fork-kit/ci-lane/**"],
+      "why": "all of .github, and the ci-lane kit whose plan reader it runs (bounded by what the workflows job checks out)"
     },
     {
       "test": ".github/scripts/fork-ci-pressure.test.py",
