@@ -5513,7 +5513,7 @@ class Issue1387Round3Test(Case):
         self.assertIsNone(self.decide('cp a.sh app && ./app'))   # a copier's source: a compiled binary runs as before
 
 
-class Issue1208RunnersTest(Case):
+class ScriptRunnersTest(Case):
     """#1208, the runner group: a shell handed a script whose name only exists while the command runs passed every
     shape here on main (red there). `find .. -exec bash {} \\;` runs each file find names, `ls | xargs bash` each name
     the listing prints, and `f() { bash "$1"; }; f off.sh` the word the call hands the function. The rule: the names
