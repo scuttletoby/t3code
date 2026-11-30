@@ -1,6 +1,7 @@
 /**
  * Fork (calm sidebar): the phone home list's calm view (rules: calmHome.logic.ts), one hook call
- * and one props spread in HomeScreen. `listProps` is `{}` while the calm view is off.
+ * and one props spread in HomeScreen. `listProps` is `{}` while the calm view is off. While this
+ * device's assistant chat view switch is on, the assistant's role row is drawn as a card.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
@@ -14,6 +15,8 @@ import {
   SwipeRowActivationContext,
 } from "../../features/home/swipe-row-activation";
 import type { ThreadListV2ListItem } from "../../features/threads/threadListV2";
+import { useAssistantChatView } from "../assistantLook/assistantLookDeviceStore";
+import { AssistantCard } from "./AssistantCard";
 import {
   calmGroupWakeKeys,
   calmHomeLayout,
@@ -44,6 +47,7 @@ export function useForkCalmHome(
 ): ForkCalmHome {
   const [enabled] = useCalmHomeSwitch(CALM_HOME_ENABLED_KEY);
   const [expanded, setExpanded] = useCalmHomeSwitch(CALM_HOME_OTHER_EXPANDED_KEY);
+  const [assistantCard] = useAssistantChatView();
   const roles = useAtomValue(calmRolesAtom(enabled, forkThreadRolesAtom));
   const searching = props.searchQuery.trim().length > 0;
   return {
@@ -61,6 +65,7 @@ export function useForkCalmHome(
           openThreadKey,
           now,
           scopeTitle: scope?.title ?? null,
+          assistantCard,
         });
       const layout = layoutFor(expanded);
       if (layout.kind === "off") return {};
@@ -73,14 +78,18 @@ export function useForkCalmHome(
         if (activation !== null && wake !== null) activation.activate(wake);
         setExpanded(next);
       };
-      return calmHomeListProps<Info>(layout, (info, group) => (
+      return calmHomeListProps<Info>(layout, (info, group, card) => (
         <CalmRowActivation aliases={layout.aliases}>
-          {group === null ? (
+          {group === null && card === null ? (
             renderRow(info)
           ) : (
             <View>
-              {renderRow(info)}
-              <CalmGroupRow group={group} onToggle={toggle} />
+              {card === null ? (
+                renderRow(info)
+              ) : (
+                <AssistantCard card={card}>{renderRow(info)}</AssistantCard>
+              )}
+              {group === null ? null : <CalmGroupRow group={group} onToggle={toggle} />}
             </View>
           )}
         </CalmRowActivation>
