@@ -2,4 +2,4 @@
 - Why: files agents load (an orchestrator's state file, its queue, a decisions file) grew far past their caps because agents appended to them by hand.
 - Setting: the machine file's `agent-guards.budgetedFiles` (`stateDir`, `minIntervalSeconds`, `files`)
 - Default: on with the kit; no files listed (nothing is generated or refused until some are)
-- PR: pending
+- PR: [#1519](https://github.com/scuttletoby/t3code/pull/1519)
