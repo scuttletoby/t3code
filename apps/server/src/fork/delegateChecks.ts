@@ -430,11 +430,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         .pipe(Effect.result);
     return Effect.fnUntraced(function* (
       candidate: ServerProvider["instanceId"],
-    ): Effect.fn.Return<UsagePacingGate.TargetOn<DelegateTarget>> {
-      const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
-        projectId: input.parent.thread.projectId,
-        instanceId: candidate,
-      });
+    ): Effect.fn.Return<UsagePacingGate.TargetOn<DelegateTarget>, AccountOrder.SettingsUnreadable> {
+      const enabled = yield* AccountOrder.projectAllows(
+        threadManagement.isProviderInstanceEnabledForProject({
+          projectId: input.parent.thread.projectId,
+          instanceId: candidate,
+        }),
+      );
       if (!enabled) return { cannot: "this project turned it off" };
       let resolved = yield* sameTaskOn(candidate, providers);
       const missing = (result: typeof resolved) =>
@@ -507,8 +509,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The account order (`accountOrder`, empty by default): a task with no named instance, on a spent
    * account, moves to the first account in the order with room that can run it. Unknown usage takes
-   * no work; with no room anywhere the task stays (holding is the pacing gate's call). The parent's
-   * project may have its own order, which replaces the server's (an empty one moves nothing).
+   * no work; with no room anywhere, or settings a candidate's check cannot read, the task stays
+   * (holding is the pacing gate's call). A project's own order replaces the server's.
    */
   const orderTarget = Effect.fn("DelegateChecks.orderTarget")(function* (
     input: BeforeWorkspaceInput,
@@ -532,15 +534,15 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         }),
       targetOn: targetOnFor(input, settings, providers, nowMs, true),
       work: "this task",
-    });
+    }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
     return moved === undefined
       ? unchanged
       : { target: moved.target ?? input.target, note: moved.note };
   });
 
   /**
-   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting or a pace that
-   * cannot be read lets the task through as asked. The pacer moves a task only to a target with
+   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting (also one a
+   * candidate's project check reads) or a pace that cannot be read lets the task through as asked. The pacer moves a task only to a target with
    * the same runtime mode, so the mode the caller checked on the requested target still holds, and
    * only within the account order that applies to the task, when one is set.
    */
@@ -576,7 +578,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           onSome: (pacer) => pacer.paceOf(id).pipe(Effect.orElseSucceed(() => undefined)),
         }),
       targetOn: targetOnFor(input, settings, providers, nowMs, mayScan),
-    });
+    }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
+    if (outcome === undefined) return { target: input.target };
     switch (outcome.action) {
       case "hold":
         return yield* failure("usage_pacing_hold", outcome.message);
