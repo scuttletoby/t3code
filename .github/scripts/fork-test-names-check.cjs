@@ -132,10 +132,24 @@ const allowed = (allow, file) => new Set(allow[file] ?? []);
 /**
  * One reason per refusal. `changed`: [{path, text}] for each test file the branch adds or changes (text
  * at head; undefined when deleted). `baseAllow`/`headAllow`: the allow lists of the base's and the
- * branch's config.
+ * branch's config, and the same for their roots.
  */
-function judge(changed, baseAllow, headAllow) {
+function judge(changed, baseAllow, headAllow, baseRoots = [], headRoots = []) {
   const reasons = [];
+  // Fewer roots would hide test files from the next branch's check, as a longer allow list would.
+  for (const root of baseRoots.filter((root) => !headRoots.includes(root))) {
+    reasons.push(`roots: this branch leaves out "${root}"; the roots may not shrink`);
+  }
+  // An entry goes with its name, in the branch that changes the file; else the next branch to touch it is blamed.
+  const touched = new Set(changed.map((entry) => entry.path));
+  for (const [file, names] of Object.entries(baseAllow)) {
+    const kept = allowed(headAllow, file);
+    for (const name of names.filter((name) => !kept.has(name) && !touched.has(file))) {
+      reasons.push(
+        `${file}: "${name}" is removed from the allow list, but this branch does not change the file`,
+      );
+    }
+  }
   for (const [file, names] of Object.entries(headAllow)) {
     const before = allowed(baseAllow, file);
     for (const name of names) {
@@ -227,7 +241,13 @@ function main(argv) {
     return 1;
   }
   const changed = changedTestFiles(base, head, baseConfig.roots);
-  const reasons = judge(changed, baseConfig.allow, headConfig.allow);
+  const reasons = judge(
+    changed,
+    baseConfig.allow,
+    headConfig.allow,
+    baseConfig.roots,
+    headConfig.roots,
+  );
   if (reasons.length === 0) {
     console.log(
       `Test names: no new PR- or round-named tests (${changed.length} changed test files).`,

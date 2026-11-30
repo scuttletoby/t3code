@@ -64,7 +64,7 @@ test("definedNames: classes, functions and test titles per language", () => {
 test("judge: new names refused, allowed ones kept, the allow list only shrinks", () => {
   const file = "kit/tests/a.test.py";
   const text = "class Pr1Test:\n    def test_ok(self):\n";
-  // [case, changed, baseAllow, headAllow, reasons (substrings, in order)]
+  // [case, changed, baseAllow, headAllow, reasons (substrings, in order), [baseRoots, headRoots]]
   const rows = [
     ["a new PR-named class", [{ path: file, text }], {}, {}, ['"Pr1Test" names a PR']],
     [
@@ -102,9 +102,17 @@ test("judge: new names refused, allowed ones kept, the allow list only shrinks",
       {},
       [],
     ],
+    ["a branch that drops a root", [], {}, {}, ['leaves out "kit/"'], [["kit/", "b/"], ["b/"]]],
+    [
+      "an entry removed for a file the branch leaves alone",
+      [],
+      { [file]: ["Pr1Test"] },
+      {},
+      ['"Pr1Test" is removed from the allow list, but this branch does not change the file'],
+    ],
   ];
-  for (const [name, changed, baseAllow, headAllow, want] of rows) {
-    const reasons = judge(changed, baseAllow, headAllow);
+  for (const [name, changed, baseAllow, headAllow, want, roots = [[], []]] of rows) {
+    const reasons = judge(changed, baseAllow, headAllow, ...roots);
     assert.equal(reasons.length, want.length, `${name}: ${reasons.join("; ")}`);
     want.forEach((part, i) =>
       assert.match(reasons[i], new RegExp(part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), name),

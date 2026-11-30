@@ -26,6 +26,9 @@ review round found that the general case already catches.
 - Name a test after its behaviour, never after a pull request, issue or round (`Pr1234Round2Test`,
   `repro_1234_r2.py`). [`fork-test-names-check.cjs`](../../.github/scripts/fork-test-names-check.cjs), run by Fork
   checks, refuses new ones; today's are in `.github/fork-test-names.json`, whose allow list may only shrink.
+  An entry is removed in the branch that renames or deletes its name in that file (the check refuses a removal for a
+  file the branch leaves alone), and its roots may not shrink. Moving a file means renaming its flagged tests in the
+  same branch: the new path's names count as new.
 - No hand-written mutants in test files (a copy of the code with a planted bug, as `RedCheck` classes do): that is
   a mutation job's work ([mutation-report](../../fork-ci/actions/mutation-report/README.md)). Show failing-first in
   the pull request instead. A table of bad inputs a checker must refuse is an ordinary case, not a mutant. Today's
