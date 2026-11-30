@@ -7,6 +7,7 @@ tests of the same tool.
 Run: python3 fork-ci/actions/nightly-lock/nightly_lock.test.py
 """
 import fcntl, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
+from unittest import mock
 
 import yaml
 
@@ -17,6 +18,9 @@ TOOL = os.path.join(HERE, 'nightly_lock.py')
 ACTION = os.path.join(HERE, 'action.yml')
 DEV = HERE
 LOCK, WANT, HOLDER = 'nightly.lock', 'nightly-first.lock', 'nightly.holder'
+sys.path.insert(0, HERE)
+import nightly_lock  # noqa: E402
+
 PROC_READS = 5   # /proc/locks is handed out one page at a time: a read can skip a lock held the whole time
 
 
@@ -88,12 +92,18 @@ def steps(wf, job):
     return [s.get('run', '') for s in workflow(wf)['jobs'][job]['steps']]
 
 
-def alive(pid):
+def state(pid):
+    """The state letter of a process (R, S, Z, ...), or None when /proc does not show it."""
     try:
         with open(f'/proc/{pid}/stat') as f:
-            return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
-    except OSError:
-        return False
+            return f.read().rsplit(')', 1)[1].split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def alive(pid):
+    """Not ended: a zombie (Z) and one its parent is collecting right now (X, dead) are gone too."""
+    return state(pid) not in (None, 'Z', 'X', 'x')
 
 
 def parent(pid):
@@ -502,6 +512,26 @@ class Lock(Base):
                 self.assertLess(time.monotonic() - t, ceiling)   # timing: see the loop's note
                 self.assertIn('still run', a.stderr.read())
                 self.assertTrue(free(self.locks))
+
+    def test_a_leftover_that_ends_just_as_it_is_checked_is_collected_before_the_lock_is_free(self):
+        # A loaded runner: the leftover ends on SIGTERM after the wrapper collected its ended children and before it
+        # looks at /proc again. That look shows only a zombie; let go then, the zombie goes to init uncollected (and a
+        # check of the pid sees it alive while init collects it: the flake on a fork-tests run).
+        pid = os.posix_spawnp('sleep', ['sleep', '60'], os.environ, setpgroup=0)   # own group: it is the pgid below
+        kill_later(self, pid)
+        self.addCleanup(lambda: state(pid) == 'Z' and os.waitpid(pid, 0))
+        real, looks = nightly_lock.descendants, []
+
+        def descendants(root):
+            looks.append(root)
+            if len(looks) > 1:   # after the SIGTERM: the leftover ends before /proc is read again (past the reap)
+                self.assertTrue(wait_for(lambda: state(pid) == 'Z', 20), 'the leftover did not end on SIGTERM')
+            return real(root)
+
+        with mock.patch.object(nightly_lock, 'descendants', descendants), mock.patch.object(nightly_lock, 'log'):
+            nightly_lock.end_the_rest(pid, lambda: False)
+        self.assertGreater(len(looks), 1)
+        self.assertIsNone(state(pid), 'the wrapper let go while a leftover it had stopped still waited as its zombie')
 
     def test_orphans_that_end_are_collected_while_the_command_still_runs(self):
         # A mutation night runs each covering test file per planted bug; a test killed by its timeout leaves orphans,
