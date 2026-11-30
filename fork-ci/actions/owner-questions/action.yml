@@ -2,8 +2,9 @@ name: owner-questions
 description: >-
   Lists a repository's open owner questions (an issue with the rule's label, or a title starting "Owner question" or
   "<Topic> Q<n>:", that no "Owner decision:" comment answers), as the job summary and outputs. In label mode it also
-  puts the rule's label on each waiting question and takes it off each answered one. The project's config file
-  (optional) names the repositories and may rename the rule. GitHub only; needs gh and python3. Usage: README.md next
+  puts the rule's label on each waiting question and takes it off each answered one. It also names the parts of the
+  owner-question template each waiting question lacks (report only). The project's config file (optional) names the
+  repositories and may rename the rule. GitHub only; needs gh and python3. Usage: README.md next
   to this file.
 inputs:
   config:
@@ -14,6 +15,10 @@ inputs:
     description: list (reads only) or label (also changes labels; the token needs issues write).
     required: false
     default: list
+  template:
+    description: report (name the owner-question template parts each waiting question lacks) or off.
+    required: false
+    default: report
   repo:
     description: The repository read when the config names none, owner/name.
     required: false
@@ -32,6 +37,11 @@ outputs:
   questions:
     description: The waiting questions as a JSON array of {repo, number, title, url, labelled} (empty when it failed).
     value: ${{ steps.scan.outputs.questions }}
+  incomplete:
+    description: >-
+      The waiting questions that lack template parts, a JSON array of {repo, number, missing} ([] with template off;
+      empty when the step failed).
+    value: ${{ steps.scan.outputs.incomplete }}
 runs:
   using: composite
   steps:
@@ -42,5 +52,8 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         CONFIG: ${{ inputs.config }}
         MODE: ${{ inputs.mode }}
+        TEMPLATE: ${{ inputs.template }}
         REPO: ${{ inputs.repo }}
-      run: exec python3 -I "$GITHUB_ACTION_PATH/owner_questions.py" --config "$CONFIG" --repo "$REPO" --mode "$MODE"
+      run: >-
+        exec python3 -I "$GITHUB_ACTION_PATH/owner_questions.py" --config "$CONFIG" --repo "$REPO" --mode "$MODE"
+        --template "$TEMPLATE"
