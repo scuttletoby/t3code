@@ -2176,7 +2176,10 @@ it. Each row has **Done**; a step is settled once (done or withdrawn, whichever 
 settled step is kept a week so its thread can still read that it was done. Every MCP profile keeps
 the tool, as `request_secret`. The steps live in `needs-you-steps.json` in the server's state
 folder; a file that cannot be read is named on the page, never shown as nothing waiting, and new
-steps are refused until it is fixed or removed. The page reads the machine this app talks to
+steps are refused until it is fixed or removed. A Done the server could not write shows "Done was
+not saved" and the row stays. The step, why and id are at most 4000 characters each in the tool's
+input (what is stored is folded to one line of at most 300). The count line counts the sign-ins and
+the steps together, and Refresh reads the steps again too. The page reads the machine this app talks to
 (`GET /api/fork/needs-you-steps`, Done is `POST /api/fork/needs-you-steps/done`); steps recorded on
 its linked machines are not listed yet.
 

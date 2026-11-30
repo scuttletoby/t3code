@@ -14,11 +14,13 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../../../config.ts";
-import { makeNeedsYouStore } from "../../../fork/needsYou/needsYouStore.ts";
+import { makeNeedsYouStore, NEEDS_YOU_STEPS_FILE } from "../../../fork/needsYou/needsYouStore.ts";
 import { settleStep } from "../../../fork/needsYou/needsYouSteps.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
@@ -194,6 +196,41 @@ describe("needs_you_step", () => {
         // A client outside any T3 thread is not offered the tool at all.
         const outside = yield* call({ step: "a" }, null).pipe(Effect.flip);
         assert.include(String(outside), "not found");
+      }).pipe(Effect.provide(toolsLayer)),
+  );
+
+  it.effect("refuses a huge step, why or id before reading it", () =>
+    Effect.gen(function* () {
+      const huge = "x".repeat(5_000);
+      for (const args of [{ step: huge }, { step: "a", why: huge }, { id: huge }]) {
+        const refused = yield* call(args).pipe(Effect.flip);
+        assert.include(String(refused), "at most 4000");
+      }
+      // Up to the limit is accepted (and folded to one stored line).
+      assert.strictEqual(answered(yield* call({ step: "y".repeat(4_000) })).state, "recorded");
+    }).pipe(Effect.provide(toolsLayer)),
+  );
+
+  it.effect(
+    "an id read of an unreadable file says to read again later, not that nothing was recorded",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(config.stateDir, { recursive: true });
+        yield* fs.writeFileString(path.join(config.stateDir, NEEDS_YOU_STEPS_FILE), "not json");
+
+        const read = answered(yield* call({ id: "step_0000000000000000" }));
+        assert.strictEqual(read.state, "refused");
+        assert.notInclude(read.next, "Nothing was recorded");
+        assert.notInclude(read.next, "Do not retry");
+        assert.include(read.next, "read it again later");
+
+        // Recording on that file still says nothing was recorded.
+        const record = answered(yield* call({ step: "Approve the dialog" }));
+        assert.strictEqual(record.state, "refused");
+        assert.include(record.next, "Nothing was recorded");
       }).pipe(Effect.provide(toolsLayer)),
   );
 });

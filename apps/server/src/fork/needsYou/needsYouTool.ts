@@ -14,17 +14,15 @@ import { callingThread } from "../../mcp/toolkits/waits/callingThread.ts";
 import { makeNeedsYouStore } from "./needsYouStore.ts";
 import { ownStep, recordStep, settleStep, type StepRecord } from "./needsYouSteps.ts";
 
+/** Bounds a huge payload before it is read; what is stored is folded to one shorter line. */
+const INPUT_MAX = 4_000;
+const BoundedText = Schema.String.check(Schema.isMaxLength(INPUT_MAX));
+
 export const NeedsYouStepToolInput = Schema.Struct({
-  step: Schema.optionalKey(
-    Schema.String.annotate({
-      description: "The exact step a person must take here, to record it.",
-    }),
-  ),
-  why: Schema.optionalKey(Schema.String.annotate({ description: "Why it is needed." })),
-  id: Schema.optionalKey(
-    Schema.String.annotate({ description: "A step this thread recorded: its state." }),
-  ),
-  withdraw: Schema.optionalKey(Schema.Boolean.annotate({ description: "With `id`: remove it." })),
+  step: Schema.optionalKey(BoundedText.annotate({ description: "The exact step to take." })),
+  why: Schema.optionalKey(BoundedText.annotate({ description: "Why it is needed." })),
+  id: Schema.optionalKey(BoundedText),
+  withdraw: Schema.optionalKey(Schema.Boolean),
 });
 export type NeedsYouStepToolInput = typeof NeedsYouStepToolInput.Type;
 
@@ -44,6 +42,14 @@ const refused = (reason: string, id: string | null = null): NeedsYouStepToolResu
   id,
   refused: reason,
   next: `Nothing was recorded: ${reason}. Do not retry the same call; tell the person in your reply instead.`,
+});
+
+/** An id read that could not read the steps: it changed nothing, and a later read may work. */
+const unreadable = (reason: string, id: string): NeedsYouStepToolResult => ({
+  state: "refused",
+  id,
+  refused: reason,
+  next: `The step's state could not be read: ${reason}. Its record, if any, is unchanged; read it again later.`,
 });
 
 const unknown = (id: string): NeedsYouStepToolResult => ({
@@ -103,7 +109,7 @@ export const needsYouStepCall = Effect.fn("needsYouStep.call")(function* (
     const id = input.id;
     if (input.withdraw !== true) {
       const loaded = yield* store.read;
-      if (!loaded.ok) return refused(loaded.issue, id);
+      if (!loaded.ok) return unreadable(loaded.issue, id);
       const record = ownStep(loaded.records, { id, threadId, now });
       return record === null ? unknown(id) : stateOf(record);
     }

@@ -256,7 +256,7 @@ const LensArmTool = Tool.make("lens_arm", {
 // may meet an operating system's prompt. Its description is also the guidance to avoid them.
 const NeedsYouStepTool = Tool.make("needs_you_step", {
   description:
-    "Avoid what makes this machine's OS ask a person (a password or permission dialog, a sign-in window): no one can answer it from elsewhere; use request_secret for a password or token. A step only a person here can take: record it with `step` for the owner. It does not wait: check later with `id`.",
+    "Only if a person at this machine must act (OS permission or password dialog, local sign-in window): record `step`; it shows to the owner. Avoid causing such prompts; use request_secret for passwords/tokens. Never waits: read later with `id`; `withdraw` removes it.",
   parameters: NeedsYouStepToolInput,
   success: NeedsYouStepToolResult,
   failure: OrchestratorMcpFailure,
