@@ -525,8 +525,19 @@
         "if (refused !== undefined) return refused; // Fork: a policy refusal keeps its text"
       ]
     },
+    "apps/web/src/components/chat/QueuedRunsControl.tsx": {
+      "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { ForkQueuedDeliveryNote } from \"./forkQueuedDeliveryNote\"; // Fork (steer in)",
+          "<ForkQueuedDeliveryNote entry={queued[item.serverIndex ?? -1]} />"
+        ]
+      }
+    },
     "apps/server/src/mcp/toolkits/orchestrator/handlers.ts": {
-      "why": "schedule_task from a thread whose MCP profile is narrower than \"all\" is refused when the task's runs would start a thread with more than the caller's profile, on create and on a change to a task whose runs start new threads (fork/launchMcpProfile.ts, #693). A change from such a thread to the prompt or thread of a task bound to a wider thread is refused there too, before the service uses up a webhook secretRef (#699). An agent's t3_thread_send that would start a run in an idle thread takes a slot from the agent slot gate, or is refused slots_full and nothing is sent; into a running thread it only queues and takes no slot (fork/agentSlotRoutes.ts, #711). Placement P8 (#883): with placement.mode enforce, delegate_task for a worktree child that names no machine goes through fork/placementEnforce.ts first: it picks the machine by the placement rules (most free room first, full-access links only, the parent commit pushed), stores the pick for the call so a retry goes to the same machine, sends the task there through the service's own delegate_task with target.environmentId set, and moves to the next candidate only on a typed refusal that started nothing (slots_full, usage_pacing_hold); a pick of this machine, or placement not enforcing, returns nothing and upstream's call runs as before.",
+      "why": "schedule_task from a thread whose MCP profile is narrower than \"all\" is refused when the task's runs would start a thread with more than the caller's profile, on create and on a change to a task whose runs start new threads (fork/launchMcpProfile.ts, #693). A change from such a thread to the prompt or thread of a task bound to a wider thread is refused there too, before the service uses up a webhook secretRef (#699). An agent's t3_thread_send that would start a run in an idle thread takes a slot from the agent slot gate, or is refused slots_full and nothing is sent; into a running thread it only queues and takes no slot (fork/agentSlotRoutes.ts, #711). Placement P8 (#883): with placement.mode enforce, delegate_task for a worktree child that names no machine goes through fork/placementEnforce.ts first: it picks the machine by the placement rules (most free room first, full-access links only, the parent commit pushed), stores the pick for the call so a retry goes to the same machine, sends the task there through the service's own delegate_task with target.environmentId set, and moves to the next candidate only on a typed refusal that started nothing (slots_full, usage_pacing_hold); a pick of this machine, or placement not enforcing, returns nothing and upstream's call runs as before. Announced (#1499 part 3): t3_thread_wait from a thread goes through fork/steerIn.ts's threadWait, which ends the wait as a timeout does once a person's steer arrives for the calling thread (the agent reads a steer only after the call returns), answers from a 1 ms wait on the same input and says why in `next`.",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkScheduleMcpProfile(input); // Fork: MCP profile launch",
@@ -536,7 +547,15 @@
         "import * as PlacementEnforce from \"../../../fork/placementEnforce.ts\"; // Fork: placement P8",
         "const placed = yield* PlacementEnforce.delegate(scope, input, service.delegateTask); // Fork: placement P8",
         "if (placed !== undefined) return placed; // Fork: placement P8 chose the machine"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkSteerIn from \"../../../fork/steerIn.ts\"; // Fork: a person's steer ends a wait",
+          "if (scope.thread !== undefined)",
+          "return yield* ForkSteerIn.threadWait(input, (wait) => service.waitForThread(scope, wait));"
+        ]
+      }
     },
     "apps/server/src/mcp/toolkits/orchestrator/tools.ts": {
       "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Still announced, not spent: the taskId alias of taskIds. Advertising it grows upstream's tool-list budget (agentContextBudget.json stays upstream's), and McpHttpServer refuses an argument it does not advertise. Additions only.",
@@ -866,7 +885,7 @@
       ]
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
-      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its primary remote (else parent_not_pushed), and the child there gets a worktree at that commit; a retry with the same clientRequestId gets the first call's commit, unchecked (recorded per key in the state folder).",
+      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its primary remote (else parent_not_pushed), and the child there gets a worktree at that commit; a retry with the same clientRequestId gets the first call's commit, unchecked (recorded per key in the state folder). Announced (#1499 part 3): delegate_task's blocking wait (waitForTask) ends as a timeout does once a person's steer arrives for the waiting thread, through the module's existing DelegateChecks object (one pipeline step after upstream's timeout), and readTask's read after that wait says why in `next` (one line before its return).",
       "added": [
         "import * as DelegateChecks from \"../fork/delegateChecks.ts\";",
         "// Fork: the fork's delegation checks (pacing, slots, a child's own options) at their seats.",
@@ -907,7 +926,14 @@
         "request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded",
         "isolation: input.isolation, // Fork: placement advises only a worktree child",
         "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "if (waitTimedOut) return yield* delegateChecks.steerNote(scope, taskId, response); // Fork: a wait a steer ended says so",
+          "(effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait"
+        ]
+      }
     },
     "apps/server/src/peer/PeerLinks.ts": {
       "why": "#959: a link the peer turned away ends here as an expired one (fork/peerLinkRevoke.ts makeLinkRevokes). recordRevoked moves expires_at to now, only for the linked_at the refused call resolved, so a link made again since keeps its end. A renewal that answers a call made before the refusal (recordExpiry) skips the ended link's linked_at, so it cannot bring that link back; a link made again renews as before. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
