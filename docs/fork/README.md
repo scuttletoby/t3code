@@ -265,7 +265,12 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   the order is read, so the order moves only launches under a policy that is off or `advise` (the
   moved launch keeps its driver, model and options, so the policy is not asked again). A model only
   the folder's own provider config adds is not looked for on another account: such a launch stays.
-- Remote handoffs and `create_threads` read no account order yet, neither a project's nor the
+- `create_threads` follows the same order for each thread it creates, on that thread's own
+  runtime mode. Its reply has no place for a note, so the move (or why none was possible) goes to
+  the server log. The call names no folder, so a model only the folder's own provider config adds
+  is not looked for there, and such a thread stays where it is. A retry of an accepted creation
+  keeps the account it was created on.
+- Remote handoffs read no account order yet, neither a project's nor the
   server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
@@ -2217,7 +2222,8 @@ value that is not a list, or a list of only bad entries, reads as `[]` (with a w
 log), so with the gate on that
 project's tasks are held or run at a lower effort, never moved; a well-formed id the server has no
 account for is kept and moves nothing. An agent's `t3_thread_launch` reads it as `delegate_task`
-does. Remote handoffs and `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+does. `create_threads` reads it for its moves by order (the pacing gate does not run there). Remote
+handoffs read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
 either is refused. A project save that leaves this key out (an older client) keeps the stored
