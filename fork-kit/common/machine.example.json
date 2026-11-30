@@ -224,6 +224,11 @@
     "agentScratch": { "enabled": true, "days": 3 },
     "compressCold": { "folders": [{ "path": "~/.codex/sessions", "days": 30 }] },
     "dedupe": { "folders": [{ "path": "~/mirrors", "days": 30 }], "writtenInPlace": [] },
+    "idle": {
+      "folders": [
+        { "root": "~/example-project/plugins/*/run", "holds": ["server.properties"], "days": 14 }
+      ]
+    },
     "report": { "warnFreeGB": 60 },
     "daily": {
       "mode": "compare",
