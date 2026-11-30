@@ -94,7 +94,8 @@ class Worktrees(Case):
         clone = self.clone('base')
         tree = self.worktree(clone, 'fix-2')
         self.pr(tree, 8)
-        self.assertKept(self.planned(), tree, 'no commits of its own')
+        kept = self.assertKept(self.planned(), tree, 'no commits of its own')
+        self.assertTrue(kept.detail.endswith('and its tip is in main'), kept.detail)   # #1360: say which case
         self.commit(clone, 'later.txt')
         self.git(tree, 'rebase', '-q', 'main')
         self.merged[0]['headRefOid'] = self.head(tree)
@@ -103,6 +104,81 @@ class Worktrees(Case):
         self.push(tree)
         self.merged[0]['headRefOid'] = self.head(tree)
         self.assertDeletes(self.planned(), tree)
+
+    def test_a_branch_moved_onto_a_pull_requests_work_is_judged_by_it(self):
+        """#1283 code lens: a worktree made, then moved onto a pull request's commits with `reset --hard` and pushed
+        without -u, holds that pull request's work: it is not "no commits of its own", the merged pull request
+        decides."""
+        clone = self.clone('base')
+        other = self.worktree(clone, 'elsewhere')
+        work = self.commit(other)
+        tree = self.worktree(clone, 'fix-2')
+        self.git(tree, 'reset', '-q', '--hard', work)
+        self.git(tree, 'push', '-q', 'origin', 'fix-2')
+        self.pr(tree, 8)
+        self.assertDeletes(self.planned(), tree)
+
+    def test_a_branch_made_or_moved_onto_a_pull_requests_head_is_judged_by_it(self):
+        """#1342 lenses: a worktree made on a pull request's commits (`worktree add -b x dir <its head>`), moved onto
+        them with `checkout -B`, or rebased onto them writes no commit entry, but its tip is that pull request's head:
+        the pull request decides, as for a reset."""
+        clone = self.clone('base')
+        other = self.worktree(clone, 'elsewhere')
+        routes = {'made': lambda name: self.git(clone, 'worktree', 'add', '-q', '-b', name, self.path('trees', name),
+                                                self.commit(other, f'{name}.txt')),
+                  'checkout -B': lambda name: self.git(self.worktree(clone, name), 'checkout', '-q', '-B', name,
+                                                       self.commit(other, f'{name}.txt')),
+                  'rebase': lambda name: self.git(self.worktree(clone, name), 'rebase', '-q',
+                                                  self.commit(other, f'{name}.txt'))}
+        for number, (route, make) in enumerate(routes.items(), 8):
+            with self.subTest(route=route):
+                name = f'take-{number}'
+                make(name)
+                tree = self.path('trees', name)
+                self.assertNotIn('commit', self.git(tree, 'reflog', 'show', '--format=%gs', f'refs/heads/{name}'))
+                self.git(tree, 'push', '-q', 'origin', name)
+                self.pr(tree, number)
+                self.assertDeletes(self.planned(), tree)
+
+    def test_no_base_branch_to_compare_with_keeps_the_tip_rule_off(self):
+        """The tip rule needs git to say the tip is outside the base; with neither origin/main nor main here it cannot,
+        so a branch made on a pull request's head stays "no commits of its own" (kept, as before the rule)."""
+        clone = self.clone('base')
+        other = self.worktree(clone, 'elsewhere')
+        tree = self.path('trees', 'take-8')
+        self.git(clone, 'worktree', 'add', '-q', '-b', 'take-8', tree, self.commit(other))
+        self.git(tree, 'push', '-q', 'origin', 'take-8')
+        self.pr(tree, 8)
+        self.assertDeletes(self.planned(), tree)
+        self.git(clone, 'checkout', '-q', '--detach')
+        self.git(clone, 'branch', '-q', '-D', 'main')
+        self.git(clone, 'update-ref', '-d', 'refs/remotes/origin/main')
+        kept = self.assertKept(self.planned(), tree, 'no commits of its own', 'there is no main here to compare its tip with')
+        self.assertNotIn('its tip is in', kept.detail)          # #1360 code lens: git compared nothing
+
+    def test_a_reflog_cut_short_keeps_it_and_says_so(self):
+        """#1342 state lens: expiry drops reflog entries oldest first, so a branch whose commits were made long ago
+        and that was reset back one commit last week reads as a lone `reset: moving to HEAD~1`. It is still kept, as
+        before, but not as "no commits of its own": its reflog cannot tell."""
+        clone = self.clone('base')
+        tree = self.worktree(clone, 'fix-2')
+        self.commit(tree, 'a.txt')
+        self.commit(tree, 'b.txt')
+        self.git(tree, 'push', '-q', 'origin', 'fix-2')         # no -u: an upstream of its own would be work
+        self.pr(tree, 8)
+        self.git(tree, 'reset', '-q', '--hard', 'HEAD~1')
+        for _ in range(3):
+            self.git(tree, 'reflog', 'delete', 'refs/heads/fix-2@{1}')
+        self.assertEqual(self.git(tree, 'reflog', 'show', '--format=%gs', 'refs/heads/fix-2'), 'reset: moving to HEAD~1')
+        self.assertKept(self.planned(), tree, 'reflog cannot tell', 'expired')
+
+    def test_the_default_branch_is_asked_once_per_worktree(self):
+        """#1283 code lens: one `ls-remote` per worktree, not two."""
+        tree = self.finished()
+        real = self.c.rules.default_branch
+        with mock.patch.object(self.c.rules, 'default_branch', side_effect=real) as asked:
+            self.assertDeletes(self.planned(), tree)
+        self.assertEqual([c.args[0] for c in asked.call_args_list].count(tree), 1, asked.call_args_list)
 
     def test_merged_less_than_a_day_ago_keeps_it(self):
         young, old = self.finished('young', number=1, hours=23), self.finished('old', number=2, hours=25)
@@ -1103,8 +1179,18 @@ MUTATIONS = {
     'orphaned worktree': ('rules', "gone = orphaned_worktree(path) if kind == 'worktree' else None", 'gone = None',
                           Worktrees, 'test_a_worktree_whose_main_repository_is_gone_is_kept_as_orphaned'),
     'no merged PR': ('rules', 'if not ended:', 'if False:', Worktrees, 'test_no_merged_pull_request_keeps_it'),
-    'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default_branch(path)) is False:',
+    'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default, head, heads) is False:',
                               'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
+    'no commits of its own: a tip at a PR head is work': ('rules', 'own_commits(subjects, upstream, default, head, heads)',
+                                                          'own_commits(subjects, upstream, default, head, ())', Worktrees,
+                                                          'test_a_branch_made_or_moved_onto_a_pull_requests_head_is_judged_by_it'),
+    'no commits of its own: a tip in the base is no PR head': ('rules', 'if not row[\'isCrossRepository\']} if outside else set()',
+                                                              'if not row[\'isCrossRepository\']}', Worktrees,
+                                                              'test_a_branch_with_no_commits_of_its_own_keeps_it'),
+    'no commits of its own: no base branch, no PR head': ('rules', 'outside = bool(bases) and all(', 'outside = all(', Worktrees,
+                                                          'test_no_base_branch_to_compare_with_keeps_the_tip_rule_off'),
+    'reflog cannot tell': ('rules', '        if doubt:\n', '        if False:\n', Worktrees,
+                           'test_a_reflog_cut_short_keeps_it_and_says_so'),
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
                                "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    if not ended",
                                Worktrees, 'test_a_pull_request_closed_without_a_merge_finishes_it_too'),
@@ -1146,7 +1232,9 @@ MUTATIONS = {
                                                Worktrees, 'test_ignored_files_that_are_not_build_output_keep_it'),
     'a fork PR': ('rules', " and not row['isCrossRepository']", '', Worktrees, 'test_a_fork_pull_request_with_the_same_branch_name_does_not_finish_it'),
     'a base branch': ('rules', 'if based:', 'if False:', Worktrees, 'test_a_branch_pull_requests_merge_into_is_kept'),
-    'the default branch': ('rules', 'if branch == default_branch(path):', 'if False:', Clones, 'test_a_clone_of_the_default_branch_is_kept'),
+    'the default branch': ('rules', "if branch == default:\n        return Refusal('base branch', f'{branch} is the default",
+                           "if False:\n        return Refusal('base branch', f'{branch} is the default",
+                           Clones, 'test_a_clone_of_the_default_branch_is_kept'),
     'a moved worktree': ('rules', "if len(mine) != 1 or (kind == 'clone') != (mine[0] is entries[0]) or 'bare' in entries[0]:",
                          "if False:", Worktrees, 'test_a_worktree_that_was_moved_is_kept'),
     'the last check: the same kind': ('rules', 'if answer is None or answer[0] != item.kind:', 'if answer is None:',

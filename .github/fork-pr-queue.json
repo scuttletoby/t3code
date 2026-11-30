@@ -27,6 +27,7 @@
           ".github/*.yml",
           ".github/*.yaml",
           ".github/fork-actions-policies.json",
+          ".github/fork-ci-plan.json",
           ".github/fork-ci-release*.json",
           ".github/fork-ci-rerun.json",
           ".github/fork-fleet.json",
@@ -48,6 +49,12 @@
           "fork-kit/review/**"
         ],
         "lenses": ["merge-path", "state"]
+      },
+      {
+        "name": "answer-rules",
+        "weight": "critical",
+        "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
+        "lenses": ["code", "merge-path", "state"]
       },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],
