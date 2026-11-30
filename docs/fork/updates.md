@@ -404,9 +404,12 @@ Every key but `version` may be left out. For each one the first that is set appl
 (`UPSTREAM`, `SERIES_BRANCH` from `FORK_SERIES_BRANCH`, `FORK_FOLLOW_CHANNEL`), then the file, then the default (the GitHub
 parent, `main`, `nightly`). A variable that is set wins, so an owner can switch a fork for one run
 without a commit. When the variable and the file disagree, the plan's log says which one it used.
-With no file nothing changes. A file the check refuses (not JSON, an unknown key, version not 1, an
-upstream that is not `owner/name`, a branch with a wildcard or one git refuses, a channel other than
-`nightly` or `stable`) stops the plan and resolve before anything is fetched. Nothing in it is used.
+With no file nothing changes. A file the check refuses (not JSON, a key given twice, an unknown
+key, version not 1, an upstream that is not `owner/name` or that ends in `.git`, a branch with a
+wildcard, `HEAD` or one `git check-ref-format --branch` refuses, a full ref such as `refs/heads/main`
+or `origin/main` instead of the short branch name, a channel other than `nightly` or `stable`) stops
+the plan and resolve before anything is fetched. Nothing in it is used. An empty file is refused
+too (it is not JSON): delete the file to go back to the variables and defaults.
 `bash .github/scripts/fork-follow-config.sh print` prints the values that apply. This repository
 has no file yet: the workflows still pass the repository variables (and `nightly` and `main` when
 they are unset), and the upstream is still read from the GitHub parent. Wiring the workflows to the
