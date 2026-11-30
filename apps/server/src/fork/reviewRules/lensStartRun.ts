@@ -4,7 +4,12 @@
  * refuses; this file reads what the plan needs, starts the children it names, stores each one, and with `afterCi`
  * hands the start to a wait on the head's CI checks instead. The world is injected, so the tests read no GitHub.
  */
-import type { EffectiveReviewRules, OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts";
+import {
+  type EffectiveReviewRules,
+  type OrchestratorMcpDelegateTaskInput,
+  REVIEW_SECOND_LENS,
+  type ReviewRunner,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -78,6 +83,31 @@ export type WaitForCiAnswer =
   | { readonly type: "met"; readonly outcome: string; readonly detail: string }
   | { readonly type: "refused"; readonly message: string };
 
+/** Why a lens waits instead of starting: its runner's provider cannot run it now, or is out of usage. */
+export type LensWaitWhy = "provider_unavailable" | "out_of_usage";
+
+/**
+ * The delegate_task refusals that make a second reviewer wait: `provider_unavailable` (its provider is signed out,
+ * disabled, not installed or has no adapter) and `usage_pacing_hold` (out of usage, with `usagePacingGate` on). Any
+ * other refusal is a refusal. A waiting second reviewer is never started on another runner.
+ */
+const lensWaitWhyOf = (code: string): LensWaitWhy | null =>
+  code === "provider_unavailable"
+    ? "provider_unavailable"
+    : code === "usage_pacing_hold"
+      ? "out_of_usage"
+      : null;
+
+/** A lens lens_start did not start because its runner's provider cannot run it now. */
+export interface LensStartWaiting {
+  readonly lens: string;
+  readonly requestId: string;
+  readonly runner: ReviewRunner;
+  readonly why: LensWaitWhy;
+  /** delegate_task's own words. */
+  readonly message: string;
+}
+
 /** A read that failed: lens_start starts nothing and says why. */
 export class LensReadError extends Schema.TaggedError<LensReadError>()("LensReadError", {
   message: Schema.String,
@@ -111,6 +141,12 @@ export interface LensStartWorld {
     readonly head: string;
     readonly checks: ReadonlyArray<string>;
   }) => Effect.Effect<WaitForCiAnswer>;
+  /**
+   * Whether an earlier answer already gave the owner line of a waiting lens (key: repository, pull request, head,
+   * lens, runner, why); it remembers this one. It only picks the words of `next`: an answer can be lost after it was
+   * built, so the line is carried every time and never said to be told (ownerLineMemory). Absent: never given before.
+   */
+  readonly ownerLineGivenBefore?: (key: string) => Effect.Effect<boolean>;
   /** The thread that starts the children; stored with each one. */
   readonly parentThreadId?: string;
   readonly now?: Effect.Effect<string>;
@@ -136,6 +172,10 @@ export interface LensStartResult {
   readonly running: ReadonlyArray<{ readonly requestId: string; readonly taskId: string | null }>;
   readonly alreadyRead: ReadonlyArray<string>;
   readonly refused: ReadonlyArray<string>;
+  /** Second reviewers whose provider is signed out, cannot run or is out of usage: not started, never swapped. */
+  readonly waiting: ReadonlyArray<LensStartWaiting>;
+  /** What to tell the owner about `waiting`, on every answer with a wait; `next` says if an earlier one gave it. */
+  readonly owner?: string;
   readonly notes: ReadonlyArray<string>;
   readonly waitId?: string;
   readonly next: string;
@@ -289,6 +329,22 @@ export const lensStartNamespace = (threadId: string) => `lens_start:${threadId}`
 
 const short = (sha: string) => sha.slice(0, 7);
 
+const runnerText = (runner: ReviewRunner) =>
+  `${runner.driver} ${runner.model}, effort ${runner.effort}`;
+
+const waitText = (waiting: LensStartWaiting) =>
+  waiting.why === "out_of_usage"
+    ? `its provider is out of usage (${waiting.message})`
+    : `its provider cannot run it now, for example signed out (${waiting.message})`;
+
+/** The owner's line for the waits of one call: what waits, why, and that nothing stands in for it. */
+const ownerLineOf = (pr: number, head: string, waiting: ReadonlyArray<LensStartWaiting>) =>
+  `Review of #${pr} at ${short(head)}: ${waiting
+    .map((w) => `the second reviewer (${runnerText(w.runner)}) waits: ${waitText(w)}`)
+    .join(
+      "; ",
+    )}. T3 does not swap it for another model; the pull request is not armed until it has read the head or a person overrides it. Sign that provider in, or wait for its usage, then lens_start starts it.`;
+
 const refusedResult = (
   pr: number,
   head: string | null,
@@ -301,6 +357,7 @@ const refusedResult = (
   running: [],
   alreadyRead: [],
   refused: reasons,
+  waiting: [],
   notes: [],
   next: `Nothing started. ${reasons.join(" ")}`,
 });
@@ -353,6 +410,45 @@ const readPlan = Effect.fn("lensStart.readPlan")(function* (
   const changes = yield* world.readChanges(pull.base, head);
   return { pull, head, config, prompts, changes } as const;
 });
+
+/**
+ * lens_start's `ownerLineGivenBefore` held in memory: the newest `max` keys, a key moved to the newest on each touch,
+ * so a wait that still holds is never the first one forgotten.
+ */
+export const ownerLineMemory = (max: number) => {
+  const given = new Set<string>();
+  return (key: string) =>
+    Effect.sync(() => {
+      const before = given.delete(key);
+      given.add(key);
+      if (given.size > max) {
+        const oldest = given.values().next().value;
+        if (oldest !== undefined) given.delete(oldest);
+      }
+      return before;
+    });
+};
+
+/**
+ * What the after-CI start tells its thread (the wait's wake): null when every lens started; else what was refused and
+ * what waits, and always the owner's line. The wait's action runs again after a restart, a timeout or a failed send,
+ * and only the delivered run's text reaches the thread, so the line is never left to an earlier run.
+ */
+export const afterCiReport = (pr: number, head: string, result: LensStartResult): string | null => {
+  if (result.refused.length === 0 && result.waiting.length === 0) return null;
+  const missed = [
+    ...result.refused,
+    ...result.waiting.map(
+      (w) => `lens ${w.lens} waits on its runner (${runnerText(w.runner)}): ${waitText(w)}`,
+    ),
+  ];
+  return (
+    `lens_start for #${pr} at ${short(head)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${missed.join("; ")}` +
+    (result.waiting.length === 0
+      ? ""
+      : `. Tell the owner: ${ownerLineOf(pr, head, result.waiting)}`)
+  );
+};
 
 /** One `lens_start` call. Every read problem is a refusal, never a partial start. */
 export const runLensStart = Effect.fn("lensStart.run")(function* (
@@ -429,7 +525,8 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
   const alreadyRead = plan.alreadyRead.map(({ lens }) => lens);
   const refused = plan.refused.map(({ reason }) => reason);
   notes.push(...plan.notes);
-  const base = { pr: request.pr, head, running, alreadyRead, notes };
+  const waitingNone: ReadonlyArray<LensStartWaiting> = [];
+  const base = { pr: request.pr, head, running, alreadyRead, notes, waiting: waitingNone };
 
   if (refused.length > 0 && plan.starts.length === 0) {
     return { ...refusedResult(request.pr, head, refused), ...base, refused };
@@ -513,6 +610,7 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
         );
   const allRefused = confirmed.refused.map(({ reason }) => reason);
   const started: Array<LensStartResult["started"][number]> = [];
+  const waiting: LensStartWaiting[] = [];
   /** Runners the model policy refused: their other children are not started either. */
   const forbidden = new Map<string, string>();
   for (const child of confirmed.starts) {
@@ -526,6 +624,18 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
     }
     const answer = yield* world.start(child);
     if (answer.type === "refused") {
+      // A second reviewer whose provider cannot run it now waits: no other runner stands in for it.
+      const why = child.lens === REVIEW_SECOND_LENS ? lensWaitWhyOf(answer.code) : null;
+      if (why !== null) {
+        waiting.push({
+          lens: child.lens,
+          requestId: child.requestId,
+          runner: child.runner,
+          why,
+          message: answer.message,
+        });
+        continue;
+      }
       if (answer.code === "model_unavailable") forbidden.set(runnerKey, answer.message);
       allRefused.push(`lens ${child.lens} is not started: ${answer.message}`);
       continue;
@@ -546,11 +656,46 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
       attempt: child.attempt,
     });
   }
+  // The owner hears of a wait once per pull request head, lens, runner and why. Only the caller knows whether an
+  // earlier answer reached it, so the line is in every answer, and a repeat asks it not to tell twice.
+  let newWait = false;
+  for (const w of waiting) {
+    const key = `${repo}#${request.pr}/${head}/${w.lens}/${w.runner.driver}\u0000${w.runner.model}\u0000${w.runner.effort}/${w.why}`;
+    if (world.ownerLineGivenBefore === undefined || !(yield* world.ownerLineGivenBefore(key)))
+      newWait = true;
+  }
+  const owner = waiting.length > 0 ? ownerLineOf(request.pr, head, waiting) : undefined;
+  const waitNext =
+    owner === undefined
+      ? ""
+      : ` Waiting, not started: ${waiting.map((w) => `lens ${w.lens} on its runner (${runnerText(w.runner)}): ${waitText(w)}`).join("; ")}. It is not swapped for another model, and it holds the head (lens_arm arms nothing it has not read): call lens_start again once that provider is signed in or has usage again.` +
+        (newWait
+          ? ` Tell the owner now, in these words: "${owner}"`
+          : ` An earlier lens_start answer gave this wait's owner line: if you told the owner then, do not tell them again; if that answer did not reach you, tell the owner now, in these words: "${owner}"`);
+  const told = { waiting, ...(owner === undefined ? {} : { owner }) };
+  if (started.length === 0 && allRefused.length === 0) {
+    return {
+      ...base,
+      ...told,
+      state: "nothing",
+      started: [],
+      refused: [],
+      next: `Nothing started.${waitNext}`,
+    } satisfies LensStartResult;
+  }
   if (started.length === 0) {
-    return { ...refusedResult(request.pr, head, allRefused), ...base, refused: allRefused };
+    const refusedNow = refusedResult(request.pr, head, allRefused);
+    return {
+      ...refusedNow,
+      ...base,
+      ...told,
+      refused: allRefused,
+      next: `${refusedNow.next}${waitNext}`,
+    };
   }
   return {
     ...base,
+    ...told,
     state: "started",
     started,
     refused: allRefused,
@@ -559,6 +704,7 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
       // A lens refused here (a second reviewer with no runner, say) still holds the head: lens_arm arms nothing it misses.
       (allRefused.length === 0
         ? ""
-        : ` Not started: ${allRefused.join("; ")}. A required lens or a second reviewer among them holds the head (lens_arm arms nothing it has not read): fix what refused them, then call lens_start again.`),
+        : ` Not started: ${allRefused.join("; ")}. A required lens or a second reviewer among them holds the head (lens_arm arms nothing it has not read): fix what refused them, then call lens_start again.`) +
+      waitNext,
   } satisfies LensStartResult;
 });
