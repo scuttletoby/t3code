@@ -10,6 +10,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { create } from "zustand";
 
+import type { ThreadSyncPhase } from "../../../threadSync";
 import type { ChatComposerProps } from "../../chat/ChatComposer";
 
 /** What a send may wait on: each passes without the person doing anything. */
@@ -17,6 +18,8 @@ export interface SendWaits {
   readonly disconnected: boolean;
   readonly previousSend: boolean;
   readonly messagesLoading: boolean;
+  /** Catching up after a reconnect: the client may not know yet of an approval or a turn change. */
+  readonly syncing: boolean;
   readonly preparingMachine: boolean;
   readonly preparingWorktree: boolean;
   readonly rewinding: boolean;
@@ -31,9 +34,18 @@ const WAIT_ORDER: ReadonlyArray<SendWait> = [
   "rewinding",
   "sendingFeedback",
   "messagesLoading",
+  "syncing",
   "preparingWorktree",
   "previousSend",
 ];
+
+/** The thread's sync waits: a held message goes only once the thread is live (a failed sync keeps it held). */
+export function syncWaits(phase: ThreadSyncPhase | null) {
+  return {
+    messagesLoading: phase === "loading",
+    syncing: phase === "syncing" || phase === "failed",
+  };
+}
 
 export function sendWaitOn(waits: SendWaits): SendWait | null {
   return WAIT_ORDER.find((wait) => waits[wait]) ?? null;
@@ -79,6 +91,8 @@ export function sendWaitText(wait: SendWait, environmentLabel: string | null): s
       return "Sends once your feedback is sent";
     case "messagesLoading":
       return "Sends once the messages load";
+    case "syncing":
+      return "Sends once the thread catches up";
     case "preparingWorktree":
       return "Sends once the worktree is set up";
     case "previousSend":
@@ -114,11 +128,11 @@ export interface ReleaseTurn {
   readonly followUpBehavior: ActiveTurnComposerAction;
 }
 
-/** Upstream's mode for a press now; a held message never restarts (redirects) a turn. */
-function releaseDispatchMode(turn: ReleaseTurn) {
+/** Upstream's mode for the same press now; a held message never restarts (redirects) a turn. */
+function releaseDispatchMode(turn: ReleaseTurn, submissionIntent: SubmissionIntent) {
   const mode = resolveComposerDispatchMode({
     running: turn.running,
-    alternateModifier: false,
+    alternateModifier: submissionIntent === "alternate",
     activeTurnDefault: turn.followUpBehavior,
     canSteer: turn.canSteer,
   });
@@ -127,6 +141,11 @@ function releaseDispatchMode(turn: ReleaseTurn) {
 
 interface HeldSend {
   readonly submissionIntent: SubmissionIntent;
+  /**
+   * A release upstream refused untouched (a send already under way, past its busy state) is held
+   * once more: "armed" until that send shows busy, then "ready" to go when it is through.
+   */
+  readonly retry?: "armed" | "ready";
 }
 
 export const useForkHeldSendStore = create<{
@@ -151,23 +170,61 @@ export function cancelForkHeldSend(targetKey: string): void {
   });
 }
 
+export function heldRetry(targetKey: string): HeldSend["retry"] {
+  return useForkHeldSendStore.getState().byTargetKey[targetKey]?.retry;
+}
+
 /**
- * Sends the held message once nothing waits and upstream does not own the send, in the mode a
- * press would get now; returns the send's result, or null when it stays held.
+ * Holds a refused release once more, behind the send under way; false when it was already a
+ * retry, so the caller says it was not sent.
+ */
+export function reholdRefusedSend(
+  targetKey: string,
+  release: { readonly retried: boolean; readonly submissionIntent: SubmissionIntent },
+): boolean {
+  if (release.retried) return false;
+  holdForkSend(targetKey, { submissionIntent: release.submissionIntent, retry: "armed" });
+  return true;
+}
+
+/**
+ * Sends the held message once nothing waits and upstream does not own the send, in the mode the
+ * same press would get now; returns the send's result, or null when it stays held.
  */
 export function releaseForkHeldSend(input: {
   readonly targetKey: string;
   readonly wait: SendWait | null;
   readonly owner: UpstreamOwner | null;
   readonly turn: ReleaseTurn;
+  /** The previous send shows busy now: arms a retry's release for when it is through. */
+  readonly previousSend: boolean;
   readonly send: ComposerSend;
-}): { readonly sent: unknown } | null {
-  if (input.wait !== null || input.owner !== null) return null;
+}): {
+  readonly sent: unknown;
+  readonly retried: boolean;
+  readonly submissionIntent: SubmissionIntent;
+} | null {
   const held = useForkHeldSendStore.getState().byTargetKey[input.targetKey];
   if (!held) return null;
+  if (held.retry === "armed") {
+    if (input.previousSend) {
+      useForkHeldSendStore.setState((state) => ({
+        byTargetKey: { ...state.byTargetKey, [input.targetKey]: { ...held, retry: "ready" } },
+      }));
+    }
+    return null;
+  }
+  if (input.wait !== null || input.owner !== null) return null;
   cancelForkHeldSend(input.targetKey);
+  const { submissionIntent } = held;
   return {
-    sent: input.send(undefined, releaseDispatchMode(input.turn), held.submissionIntent),
+    sent: input.send(
+      undefined,
+      releaseDispatchMode(input.turn, submissionIntent),
+      submissionIntent,
+    ),
+    retried: held.retry !== undefined,
+    submissionIntent,
   };
 }
 
@@ -191,10 +248,13 @@ export function forkSendWhenReadyProps(input: {
   readonly wait: SendWait | null;
   readonly owner: UpstreamOwner | null;
   readonly held: boolean;
+  /** An empty draft has nothing to hold: upstream's composer, with its disconnected state, shows. */
+  readonly hasContent: boolean;
   readonly waitText: string | null;
   readonly onRefused: (reason: string) => void;
 }): ForkSendWhenReadyProps {
   if (input.wait === null || input.owner !== null) return UPSTREAM_PROPS;
+  if (!input.held && !input.hasContent) return UPSTREAM_PROPS;
   if (input.held) {
     return { isSendBusy: false, environmentUnavailable: null, sendDisabledReason: input.waitText };
   }

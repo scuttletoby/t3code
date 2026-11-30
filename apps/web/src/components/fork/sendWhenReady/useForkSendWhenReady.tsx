@@ -3,7 +3,9 @@
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
 import { useEffect } from "react";
 
+import type { ThreadSyncPhase } from "../../../threadSync";
 import {
+  composerDraftHasUserContent,
   composerTargetKey,
   type ComposerThreadTarget,
   useComposerDraftStore,
@@ -11,13 +13,16 @@ import {
 import { composerDraftContentChanged } from "../../chat/composerSend.logic";
 import type { ChatComposerProps } from "../../chat/ChatComposer";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
-import { heldSendChip } from "./heldSendChip";
+import { disconnectedChip, heldSendChip } from "./heldSendChip";
 import {
   cancelForkHeldSend,
   type ForkSendWhenReadyProps,
   forkSendWhenReadyProps,
+  heldRetry,
   releaseForkHeldSend,
+  reholdRefusedSend,
   sendWaitOn,
+  syncWaits,
   sendWaitText,
   upstreamOwnerOf,
   upstreamOwnerText,
@@ -42,7 +47,7 @@ export function useForkSendWhenReady(input: {
   readonly disconnected: boolean;
   readonly environmentLabel: string | null;
   readonly previousSend: boolean;
-  readonly messagesLoading: boolean;
+  readonly syncPhase: ThreadSyncPhase | null;
   readonly preparingMachine: boolean;
   readonly preparingWorktree: boolean;
   readonly rewinding: boolean;
@@ -60,10 +65,14 @@ export function useForkSendWhenReady(input: {
   const { target, send } = input;
   const targetKey = composerTargetKey(target);
   const held = useForkHeldSendStore((state) => state.byTargetKey[targetKey] !== undefined);
+  const retry = useForkHeldSendStore((state) => state.byTargetKey[targetKey]?.retry);
+  const hasContent = useComposerDraftStore((state) =>
+    composerDraftHasUserContent(state.getComposerDraft(target)),
+  );
   const wait = sendWaitOn({
     disconnected: input.disconnected,
     previousSend: input.previousSend,
-    messagesLoading: input.messagesLoading,
+    ...syncWaits(input.syncPhase),
     preparingMachine: input.preparingMachine,
     preparingWorktree: input.preparingWorktree,
     rewinding: input.rewinding,
@@ -87,11 +96,22 @@ export function useForkSendWhenReady(input: {
   useEffect(() => {
     if (!held) return;
     const before = useComposerDraftStore.getState().getComposerDraft(target);
-    const release = releaseForkHeldSend({ targetKey, wait, owner, turn, send });
+    const release = releaseForkHeldSend({
+      targetKey,
+      wait,
+      owner,
+      turn,
+      previousSend: input.previousSend,
+      send,
+    });
     if (release === null) return;
-    // Upstream refused it untouched (a send it still blocks): say so instead of leaving it silent.
+    // Sent or edited, the draft's content changed. Untouched, upstream refused it: most often a
+    // send already under way, so it is held once more behind it; a second refusal is said, not silent.
     void Promise.resolve(release.sent).then(() => {
-      if (useComposerDraftStore.getState().getComposerDraft(target) !== before) return;
+      const after = useComposerDraftStore.getState().getComposerDraft(target);
+      if (composerDraftContentChanged(before, after)) return;
+      if (heldRetry(targetKey) !== undefined) return;
+      if (reholdRefusedSend(targetKey, release)) return;
       notSent("The thread could not take it yet. Send it again when it is ready.");
     });
   });
@@ -124,11 +144,24 @@ export function useForkSendWhenReady(input: {
     wait,
     owner,
     held,
+    hasContent,
     waitText,
     onRefused: notSent,
   });
-  if (!held) return props;
-  const status = owner !== null ? upstreamOwnerText(owner) : waitText;
+  if (!held) {
+    // Upstream's disconnected state is laid over while a draft can be held, so say it here.
+    if (wait !== "disconnected" || owner !== null || !hasContent) return props;
+    return {
+      ...props,
+      bannerItems: [...input.bannerItems, disconnectedChip(input.environmentLabel)],
+    };
+  }
+  const status =
+    owner !== null
+      ? upstreamOwnerText(owner)
+      : retry !== undefined
+        ? "Sends after the send under way goes through"
+        : waitText;
   const chip = heldSendChip(status, () => cancelForkHeldSend(targetKey));
   return { ...props, bannerItems: [...input.bannerItems, chip] };
 }

@@ -1,6 +1,6 @@
 /** Fork (send when ready): the chip above the composer while a held message waits to send. */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import { ClockIcon } from "lucide-react";
+import { ClockIcon, WifiOffIcon } from "lucide-react";
 
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 import { Button } from "../../ui/button";
@@ -22,5 +22,16 @@ export function heldSendChip(status: string | null, onCancel: () => void): Compo
         Cancel
       </Button>
     ),
+  };
+}
+
+/** While the machine is away and the draft can be held: the composer's own disconnected state is laid over. */
+export function disconnectedChip(environmentLabel: string | null): ComposerBannerStackItem {
+  return {
+    id: "fork-send-when-ready-disconnected",
+    variant: "warning",
+    icon: <WifiOffIcon />,
+    title: `${environmentLabel ?? "The machine"} is not connected`,
+    description: "A message you send now waits, then sends when it reconnects.",
   };
 }

@@ -3266,7 +3266,7 @@ export default function ChatView(props: ChatViewProps) {
     disconnected: activeEnvironmentUnavailable, // Fork (send when ready)
     environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)
     previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)
-    messagesLoading: threadDetailLoading, // Fork (send when ready)
+    syncPhase: threadSyncPhase, // Fork (send when ready)
     preparingMachine: isEnvironmentChanging, // Fork (send when ready)
     preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)
     rewinding: isRevertingCheckpoint, // Fork (send when ready)

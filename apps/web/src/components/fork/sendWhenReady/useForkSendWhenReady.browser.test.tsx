@@ -7,6 +7,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../../../test/render";
+import { resolveThreadSyncPhase } from "../../../threadSync";
 import { type ComposerThreadTarget, useComposerDraftStore } from "../../../composerDraftStore";
 import { ComposerBannerStack } from "../../chat/ComposerBannerStack";
 
@@ -27,6 +28,9 @@ interface Case {
   readonly target: ComposerThreadTarget;
   readonly disconnected: boolean;
   readonly approvalPending?: boolean;
+  /** The thread's status, turned into its sync phase as ChatView does. */
+  readonly status?: "live" | "synchronizing";
+  readonly previousSend?: boolean;
 }
 
 function Composer(props: Case & { readonly send: () => void }) {
@@ -36,8 +40,13 @@ function Composer(props: Case & { readonly send: () => void }) {
     bannerItems: [],
     disconnected: props.disconnected,
     environmentLabel: "Laptop",
-    previousSend: false,
-    messagesLoading: false,
+    previousSend: props.previousSend ?? false,
+    syncPhase: resolveThreadSyncPhase({
+      detailExists: true,
+      shellExists: true,
+      status: props.status ?? "live",
+      hasError: false,
+    }),
     preparingMachine: false,
     preparingWorktree: false,
     rewinding: false,
@@ -91,6 +100,32 @@ describe("a held send", () => {
     await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
   });
 
+  it("after a reconnect, waits for the thread to catch up before it sends", async () => {
+    const { send } = await setup(threadA, "after the reconnect");
+    await using screen = await render(<Composer target={threadA} disconnected send={send} />, {
+      router: false,
+    });
+    await expect.element(screen.getByText("Laptop is not connected")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    await expect
+      .element(screen.getByText("Sends when Laptop reconnects", { exact: false }))
+      .toBeVisible();
+
+    // Connected again, but the cached thread is still catching up: what came while away is unknown.
+    await screen.rerender(
+      <Composer target={threadA} disconnected={false} status="synchronizing" send={send} />,
+    );
+    await expect
+      .element(screen.getByText("Sends once the thread catches up", { exact: false }))
+      .toBeVisible();
+    expect(send).not.toHaveBeenCalled();
+
+    await screen.rerender(
+      <Composer target={threadA} disconnected={false} status="live" send={send} />,
+    );
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+  });
+
   it.each(["an edit", "Esc", "Cancel", "leaving for another thread"] as const)(
     "is dropped by %s, the text left as a draft and never sent",
     async (action) => {
@@ -118,7 +153,7 @@ describe("a held send", () => {
     },
   );
 
-  it("says so when the composer still refuses it at release, and keeps the text", async () => {
+  it("waits behind a send under way when refused, and says so if refused again", async () => {
     const { prompt } = await setup(threadB, "refused");
     const refusingSend = vi.fn();
     await using screen = await render(
@@ -127,13 +162,21 @@ describe("a held send", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
     await screen.rerender(<Composer target={threadB} disconnected={false} send={refusingSend} />);
+    await expect
+      .element(screen.getByText("Sends after the send under way goes through", { exact: false }))
+      .toBeVisible();
+    expect(state.toast).not.toHaveBeenCalled();
 
+    await screen.rerender(
+      <Composer target={threadB} disconnected={false} previousSend send={refusingSend} />,
+    );
+    await screen.rerender(<Composer target={threadB} disconnected={false} send={refusingSend} />);
     await vi.waitFor(() =>
       expect(state.toast).toHaveBeenCalledWith(
         expect.objectContaining({ title: "Message not sent: it is still in the composer" }),
       ),
     );
-    expect(refusingSend).toHaveBeenCalledOnce();
+    expect(refusingSend).toHaveBeenCalledTimes(2);
     expect(prompt()).toBe("refused");
   });
 });
