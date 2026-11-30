@@ -100,17 +100,58 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `parentThreadId` (optional): the thread the child reports to (see [Several parent threads](#several-parent-threads)).
+  Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
+  only this T3's own (the config's `environmentId`) is taken.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
   your whole brief." (`taskTemplate` changes it).
 
-A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId` and
-`startedAt`. An id that is already in `started/` is refused: use a new id.
+A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId`,
+`parentThreadId` and `startedAt`. An id that is already in `started/` is refused: use a new id.
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+A watch file's `parentThreadId` (and `parentEnvironmentId`) goes into each lens item it queues.
+
+## Several parent threads
+
+One filler serves several parent threads: an overseer (the config's `parentThreadId`) and sub-orchestrators, one
+per workstream, that each queue their own work and get their own children's results. An item names its parent with
+`parentThreadId`; an item without one reports to the config's. A sub-orchestrator queues work for itself like this
+(written whole, e.g. to a temporary name in the same folder and then renamed):
+
+```json
+{
+  "id": "rev-fix-round-412",
+  "title": "Fix round for #412",
+  "kind": "writer",
+  "brief": "/abs/path/briefs/rev-fix-round-412.md",
+  "priority": 4,
+  "parentThreadId": "<the sub-orchestrator's own thread id>"
+}
+```
+
+- **One pool:** slots, caps, memory, usage pacing and priority are shared: the filler counts the children of every
+  parent it knows (the config's, the `parents` list, and each queued, backlog, in-flight and started item's) and
+  places the items of all parents in the one order (priority, then age).
+- **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
+  names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
+  in the config's "parents" list"). Without the list any thread id is taken.
+- **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
+  ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
+  parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
+  that run, so its other items are not asked.
+- **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
+  This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
+  thread.
+- **What the filler queues itself:** a fix-red writer reports to the parent its waiting items share (else
+  `fixRed.parentThreadId`, else the config's); autostep items to `autostep.parentThreadId`, catch-up writers to
+  `catchUp.writer.parentThreadId`, lens items to their watch file's `parentThreadId` (each: else the config's).
+- **Ids:** the queue is one folder and the id is the file name, so ids must be unique across parents: start each
+  with the workstream's short name (`rev-`, `ops-`).
 
 ## Red PRs
 
@@ -288,6 +329,8 @@ items wait, cut here: the slot filler log names them" instead. It sends again at
 `idleAlarm.everyMinutes` (15) while that lasts, and logs every alarm, delivered or not ("idle alarm NOT
 delivered (...)": a T3 without the notify route, or no slot to wake the parent). A busy run, or full slots,
 restarts the count. `"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`.
+`idleAlarm.to` (a list of thread ids, default: the config's `parentThreadId`) names who gets it; one that is settled
+by hand or gone is skipped ("idle alarm NOT sent to X: ...").
 
 `slot-filler status` (read only) prints each machine's live agents and writers from T3, its free slots, the
 queue, backlog and in-flight counts, and an `idle:` line per idle machine (free slots, since when, the runs counted,
@@ -305,6 +348,8 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "stateDir": "~/.local/state/slot-filler",
   "log": "~/.local/state/slot-filler/filler.log",
   "parentThreadId": "<orchestrator thread id>",
+  "parents": [{ "id": "<sub-orchestrator thread id>", "name": "reviews" }],
+  "environmentId": "<this T3's environment id (optional)>",
   "server": { "url": "http://127.0.0.1:3773", "tokenFile": "~/.config/slot-filler/token" },
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
@@ -434,7 +479,8 @@ checkout:
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
-- Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
+- Slots are counted from the children of every parent the filler knows (see
+  [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
 
 ## The state question
@@ -523,9 +569,25 @@ checkout:
   an older filler (no `prompt`) is checked as a new start before it is asked again.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
-- **Parent thread gone:** the run stops, logs it and starts nothing.
-- **Parent handed over:** a parent settled by hand is taken as handed over to a new orchestrator. The run stops
-  before it asks anything (left-over starts too) with "set parentThreadId to the orchestrator that runs now".
+- **Parent thread gone, or settled by hand (handed over):** only the items that report to it stop. They stay in the
+  queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
+  the thread that runs now"); every other parent's items go on in the same run. Its children still hold their
+  slots until they end.
+- **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
+  parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
+  and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent. Its
+  queued items wait. When the parent is unsettled, or the items name another, they start. A marker of an item
+  without its own parent, after the config's `parentThreadId` changed, is only looked up, as after a handover.
+- **An old item without `parentThreadId`:** it reports to the config's `parentThreadId`, as before. Old markers,
+  request files and started records without one are read as the config's.
+- **A crash between the start and the move to `started/`:** the marker keeps the request id and the parent it
+  asked under. The next run asks that parent again with that id, and T3 answers with the task it already started,
+  so the move is finished, never a second start. The marker keeps the item as it was asked: a `parentThreadId`
+  edited in the queue file meanwhile does not move that start to another parent.
+- **Two parents queue the same id:** there is one queue file per id, so the last one written wins and the other is
+  lost; one written after the first started is refused ("started/`<id>`.json exists ... use a new id"). Keep ids
+  unique per workstream (a prefix). A request file made under one parent is replaced by a new request id when the
+  item now names another.
 - **Empty, broken or incomplete queue file:** refused with the reason, logged once, and kept.
 - **Missing queue folder, empty queue:** nothing to do. A missing backlog folder (an old config without
   `backlogDir`) is an empty backlog; the filler never makes it.
