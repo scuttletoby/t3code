@@ -391,6 +391,27 @@ change, or a fork line beyond the seams, it stops and opens one issue. Then:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
 5. Push with `--force-with-lease` and start fork-follow once, as its report says.
 
+### The follow config: `.github/fork-follow.json`
+
+One file names what fork-follow follows, so a fork can be set up with a file instead of repository
+variables. It is read at the series head (the plan) and at the commit being released (resolve):
+
+```json
+{ "version": 1, "upstream": "owner/name", "seriesBranch": "main", "channel": "nightly" }
+```
+
+Every key but `version` may be left out. For each one the first that is set applies: the variable
+(`UPSTREAM`, `SERIES_BRANCH` from `FORK_SERIES_BRANCH`, `FORK_FOLLOW_CHANNEL`), then the file, then the default (the GitHub
+parent, `main`, `nightly`). A variable that is set wins, so an owner can switch a fork for one run
+without a commit. When the variable and the file disagree, the plan's log says which one it used.
+With no file nothing changes. A file the check refuses (not JSON, an unknown key, version not 1, an
+upstream that is not `owner/name`, a branch with a wildcard or one git refuses, a channel other than
+`nightly` or `stable`) stops the plan and resolve before anything is fetched. Nothing in it is used.
+`bash .github/scripts/fork-follow-config.sh print` prints the values that apply. This repository
+has no file yet: the workflows still pass the repository variables (and `nightly` and `main` when
+they are unset), and the upstream is still read from the GitHub parent. Wiring the workflows to the
+file comes next (#854).
+
 ### The sync that brings upstream's updater
 
 When upstream's server updater (upstream PRs 17585 and 17586) reaches a nightly, the rebase stops on
