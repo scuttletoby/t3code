@@ -76,6 +76,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
 | [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
@@ -611,6 +612,14 @@ browser request (one with `Origin`) gets a plain `404`.
 - `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
+- `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
+  `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt} |
+  {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
+  the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
+  that machine's memory pressure level, `labels` its placement labels. A machine whose read carries no memory (an
+  older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
+  It starts nothing and needs no parent run;
+  `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
 ### `server.modelPolicy`
 
@@ -1180,8 +1189,9 @@ Programs on this machine read the same count from `agent-slots.json` beside the 
 "writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
 20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
 machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
-fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
-of counting processes.
+Both `agent-slots` hooks read it through one reader (`fork-kit/common/t3_slot_count.py`), instead
+of counting processes: fork-kit/agent-guards' when its `t3ServerState` names the home, fork-kit/heavy's
+when its `t3_server_state` does.
 
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is
@@ -1847,7 +1857,8 @@ moves, the look moves with it. A change (the switch flipped, or the role moved o
 thread) shows when the thread is opened again: rows already drawn keep the look they had, and while
 you scroll an open thread new rows can show the new look beside old ones. Two upstream files hold the seam lines (pinned in
 `.github/fork-seams.json`): eight in `ThreadFeed.tsx` and `<ForkAssistantLookSection />` on the
-Appearance page.
+Appearance page. The same switch also draws the assistant's row on the home list's calm view as a
+card with a badge (item 15; see `client.calmSidebarEnabled`).
 
 ### `server.stopFinishedChildren`
 
@@ -1906,8 +1917,8 @@ restart).
 Lanes under a project's orchestrator
 ([#1156](https://github.com/scuttletoby/t3code/issues/1156)): the orchestrator stays the one thread
 the person talks to, and each lane (a long-lived child thread) owns one kind of work, such as the
-pull request queue, with its own workers. So far: the settings, and the lane store below. No tool
-starts a lane yet (part 3), so no lane runs.
+pull request queue, with its own workers. So far: the settings, the lane store and the lane tools
+below.
 
 - `enabled` (off): no lane can be switched on, whatever is defined.
 - `definitions`: changes to the lanes that exist. The built-in lanes `pr-queue` (owns `pr`) and
@@ -1960,6 +1971,32 @@ names are looked up as the file's own keys only, so a name like `constructor` fi
 records name the lane a run worked for (a lane's thread, or one of its workers) in `lane`; for a
 stopped lane, only runs that ended by its stop.
 
+**The lane tools** (part 3), in the T3 tool group `lanes`, are listed and callable only while
+`enabled` is on (off: hidden from `tools/list` and `tool_search`, refused when called). Each acts on
+the calling thread's project, and each repeats safely:
+
+- `lane_start`: switches a defined lane on with a thread of the project acting for it (usually a
+  child the orchestrator started with `delegate_task`; a thread acts for at most one running lane,
+  and never for a lane it starts itself), and returns its generation. That thread passes the lane
+  and generation to `lane_claim` and `lane_release`; a thread that is not the lane's current one
+  is refused.
+- `lane_stop`: switches a lane off and releases its claims. The thread that started the lane stops
+  it (another lane's thread or worker is refused with `not-starter`); once that thread is no longer
+  a live thread of the project (deleted, or moved to another project), or none is recorded, any
+  thread of the project stops it, so a lane never outlives everyone who may stop it.
+- `lane_board`: every defined lane (`off` when it never ran, `undefined` when settings no longer
+  define it) with its thread and generation, the claims (stale ones marked), the escalations
+  waiting and each lane's last 3 notes, and who started each lane (`startedBy`). Settings that
+  cannot be read: refused with `settings-unreadable` (not `lanes-off`), not a board of `undefined`
+  lanes.
+
+Rollback: the lane file keeps its version 1 with `startedBy` as an optional key. A server from
+before it decodes the file and drops the key on its next write; that lane then has no starter
+recorded, so any thread of the project may stop it (as before the key existed). Nothing is lost
+or locked.
+
+- `lane_claim`, `lane_release`: from the lane's thread, one owner per item, as the store above.
+
 ```json
 {
   "lanes": {
@@ -2001,6 +2038,73 @@ then a bad setting, then the computer, then the project.
     "computers": { "<environment id>": { "offUntil": "2026-12-01T08:00:00Z" } },
     "projects": ["<project id>"]
   }
+}
+```
+
+### `server.hostToolsOutsideInput`
+
+Threads marked **outside input** ([#885](https://github.com/scuttletoby/t3code/issues/885), design
+[host-tools.md](host-tools.md) §4.3 rule 9): threads that mostly read outside text (outside
+contributions, public issues, web research). Such a thread gets the host tools that only read
+(`host_status`, `host_list`, `host_stat`, `host_read`, `host_search`, `host_observe`) and no tool that
+writes or acts. No host tool exists yet, so nothing checks a call against it yet; the thread-menu pick
+and marks set by a launcher for outside work come later.
+
+The mark follows the threads a marked thread starts, at any depth:
+
+- A `delegate_task` child and a `t3_thread_transfer` fork reach it through their parent.
+- A thread started with `t3_thread_launch` or `create_threads`, or a fork of another thread, is
+  marked itself before it is made, as the assistant's launches are marked. When that mark cannot
+  be saved (past the 500 marks, or a settings file that cannot be written), the thread is not
+  started: it would get the write tools.
+- A start that cannot carry the mark is refused: a scheduled task whose runs start a new thread
+  (bind it to the thread instead), and a thread, a scheduled task or a delegated task on another
+  machine (that machine reads its own settings). With `"*"` set these are refused for every thread
+  too: `*` does not reach another machine, and a task's runs would lose it with `*`.
+- While any thread is marked, a thread with a thread above it the server cannot read at all (gone
+  from the store, a repeat, past 64 deep) counts as marked: the marks above it cannot be checked.
+  With no thread marked (the default `{}`), nothing is refused and nothing is marked.
+
+When a thread is deleted, its children keep running. A deleted marked thread's mark moves to its
+live children and forks first (through deleted ones, to the nearest live ones), in the same save
+that removes its own mark; the deleted thread then counts as unmarked, and the check reads through
+it to the threads above. This happens when it is deleted and, for threads already deleted, when the
+server starts, so the 500 marks do not fill with gone threads. When that save is refused (past the
+500 marks) or the store cannot be read, the marks stay as they are (the children still reach the
+deleted thread's mark), the server logs it, and the next server start tries again. A mark for a
+thread the server does not have is kept (a launch marks its thread before making it).
+
+Not covered:
+
+- What a marked thread asks an existing thread to do, running or idle: `t3_thread_send` (an idle
+  thread starts a new turn), `t3_thread_transfer` `merge_back` (a marked thread's changes go into
+  another thread's worktree), a change to a task bound to another thread.
+- A mark set later does not reach back: threads a thread launched (`t3_thread_launch`,
+  `create_threads`) and unbound scheduled tasks it made before it was marked stay unmarked, and so
+  do threads started under `"*"` once `"*"` is removed (`*` is not carried). A `create_threads`
+  retry of a creation already accepted sends its prompt into the existing thread, as it is.
+
+A launcher that marks threads for outside work must refuse the launch when saving the mark fails,
+never start the thread unmarked.
+
+The value maps a thread id to `true`; `"*"` marks every thread. Only the person can change it. A
+save changes one mark per thread: `true` marks it, `null` removes the mark, and a save for one thread
+never touches another's mark, so two windows marking different threads keep both. A save that names
+an id with spaces at the ends, a blank id, or a value other than `true` or `null` is refused, and so
+is a save past 500 marks (remove old marks first; none is dropped to make room).
+
+A value written another way in the file reads so that no thread loses its mark, with a warning: an
+id with spaces at the ends is read trimmed, a mark whose value is not `true` (`false` included) reads
+as marked, and a list of ids reads as those ids. A value that names no thread it can trust (`null`,
+text, a number, a list with an item that is not text) reads as every thread. The next save writes
+the marks it was read as, and a mark for the thread id `__proto__` is kept like any other.
+`hostToolsAccess` checks it last, after the project: a write tool is refused (`outsideInput`) when
+the call names no thread, the calling thread or one above it is marked, or (while any thread is
+marked) a thread above it cannot be read.
+
+```json
+{
+  "hostToolsOutsideInput": { "<thread id>": true }
 }
 ```
 
@@ -2130,7 +2234,8 @@ settings file, so the switch is kept per device in the fork's own key-value stor
 `true` is on: a phone that never set it, a value that could not be read or any other value reads as
 off, and the group as closed. With it on, the home list shows:
 
-- the role threads first (assistant, then orchestrators), drawn with the list's own row;
+- the role threads first (assistant, then orchestrators), drawn with the list's own row (the
+  assistant's inside a card, below);
 - **Other threads (N)** (or "Other threads in _project_ (N)" while a project is picked), with "W
   waiting" as on the web. Tapping it opens or folds the group; it starts closed;
 - upstream's rows without the role threads and, while the group is closed, without the folded ones.
@@ -2139,17 +2244,42 @@ off, and the group as closed. With it on, the home list shows:
   never folded. A role thread listed in an open shelf moves to the top and leaves that shelf's count
   (a shelf left with none loses its header), as the web puts role rows on top.
 
+While **Settings → Appearance → Assistant chat view** is on (the assistant's texting look switch,
+on by default), the assistant's row is drawn as a card ([#879](https://github.com/scuttletoby/t3code/issues/879)
+item 15, `AssistantCard.tsx`): the assistant's small face and "Assistant" above upstream's own row,
+which stays inside the card, so tap, swipe and the row menu work as on any row. The card carries a
+badge when the assistant has something for you: **Waiting on you** for an approval, a question or a
+guest message (the calm view's waiting rule), else **New reply** when its latest run finished after
+you last opened the thread (upstream's unread rule; a run you stopped does not count). Opening the
+thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
+plain row too.
+
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
 `.github/fork-seams.json`): the hook call and its props spread in `HomeScreen.tsx`, and
 `<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
 count upstream's order.
 
+The phone sets roles in the same place, below the switch: **Thread roles** (one section per connected
+machine that has the setting, with the machine's name when there are several). Each row is a role:
+the assistant, then one orchestrator per project that is not archived (a scratch project gets none),
+then any other pointer (an archived or unknown project), so it can be removed. A row names the
+thread that holds it, or None, and the same mark as the web list when that thread cannot hold it now.
+Tapping a row opens the threads that would hold the role (live, unarchived top-level threads; for an
+orchestrator, of its project), newest first, at most 20, and Remove role when one holds it. A pick is
+one settings save: it gives that role alone to the thread (its old holder loses it), and Remove
+clears that one pointer. Without the right to change the machine's settings the rows only show. The
+phone's thread rows have no Role menu entry, which would need new seam lines. The list rules
+(`roleSlots`, `roleCandidates`, `setRolePatch`, and the web list's `roleListEntries`) live in
+`@t3tools/client-runtime/state/thread-roles`, shared with the web Settings list.
+
 ### `client.ownerQuestionsPage`
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
 the Issues entry opens **Waiting on you**, the open owner questions of every project on every
-connected server, instead of upstream's Issues page. Off: upstream's page. It changes which page the
+connected server, and under **Needs you on a machine** each enabled, installed provider a connected
+machine reports as signed out (with a button to its provider settings; a machine not connected now
+is named as not read), instead of upstream's Issues page. Off: upstream's page. It changes which page the
 Issues entry opens, nothing else; upstream's page files stay as they are (one seam in
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
@@ -2207,7 +2337,12 @@ Draws the assistant's thread as texting on this device
 ([#879](https://github.com/scuttletoby/t3code/issues/879), item 17). In the thread that holds the
 assistant role now (`threadRoles.assistant`, the calm sidebar's rule), the assistant's replies and
 the text it sent with `send_to_user` are bubbles on the left with a small face (a circle with two
-eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. Every other
+eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. The cards
+the assistant shows sit in the same column beside the same face and keep their own frame: an
+`html_render` visual, an MCP app, a proposed plan, and an open secret, link or feedback card. On a
+wide window, where upstream runs a visual's lane wider than the chat column, the visual's face and
+its start still line up with the bubbles; the lane keeps its extra width on the right. A
+settled request's one-line note, tool rows and T3's own lifecycle rows stay upstream's. Every other
 thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
 `data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
 (`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
