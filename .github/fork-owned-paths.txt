@@ -41,6 +41,9 @@ fork-kit/
 !.github/scripts/fork-typecheck-failures.py
 !.github/fork-fleet.json
 !.github/fork-upstream-mobile-eas-preview-fork.yml
+# The known-flake list: the server's known-flakes test (knownFlakes.test.ts) checks it, so a pull request changing
+# the list runs that test too.
+!.github/fork-known-flakes.json
 
 # The fork's changes list (the entry page and one file per change); fork-changes-list.test.cjs (the `workflows`
 # job) checks it against forkDefaults.ts.
