@@ -686,7 +686,7 @@
       ]
     },
     "apps/web/src/components/ChatView.tsx": {
-      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts).",
+      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced: a send the composer would refuse for a reason that passes on its own (the machine reconnecting, the previous message still sending, the messages loading, the machine or worktree being prepared) is held and sent once that reason ends (send when ready, #1499): one hook call after onComposerSendStable that reads those reasons and returns composer props, spread last into ChatComposer (fork/sendWhenReady/useForkSendWhenReady.tsx).",
       "added": [
         "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
         "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
@@ -704,7 +704,29 @@
         "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { useForkSendWhenReady } from \"./fork/sendWhenReady/useForkSendWhenReady\"; // Fork (send when ready)",
+          "const forkSendProps = useForkSendWhenReady({",
+          "target: composerDraftTarget, // Fork (send when ready)",
+          "send: onComposerSendStable, // Fork (send when ready)",
+          "bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)",
+          "disconnected: activeEnvironmentUnavailable, // Fork (send when ready)",
+          "environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)",
+          "previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)",
+          "messagesLoading: threadDetailLoading, // Fork (send when ready)",
+          "preparingMachine: isEnvironmentChanging, // Fork (send when ready)",
+          "preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)",
+          "canOperate: canOperateThread, // Fork (send when ready)",
+          "answering: activePendingApproval !== null || pendingUserInputs.length > 0, // Fork (send when ready)",
+          "editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)",
+          "cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)",
+          "}); // Fork (send when ready)",
+          "{...forkSendProps}"
+        ]
+      }
     },
     "apps/web/src/components/chat/MessagesTimeline.tsx": {
       "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes.",
