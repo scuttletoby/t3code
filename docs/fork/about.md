@@ -102,6 +102,8 @@ has no row yet (usage history, busy check, placement, thread roles): set it in `
   comment "Owner decision: ..." as the account the server signs in with and takes the label
   `status:needs-owner-decision` off. Settings → Fork → Issues page turns it off for upstream's Issues page
   (on by default).
+  The same page lists each connected machine's signed-out provider under **Needs you on a
+  machine**, with a button to that provider's settings.
 
 **Playtesting**
 
