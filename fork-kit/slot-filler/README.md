@@ -1,8 +1,9 @@
 # slot-filler
 
-Fills free agent slots from a queue folder, by code: a timer runs `slot-filler` every minute, it counts the live
-children of one parent (orchestrator) thread per machine from T3 itself, and starts the highest-priority ready
-items until every machine is full. Slots that no queue item fits take standing work from a backlog folder, and
+Fills free agent slots from a queue folder, by code: a queue change or a 15 s timer runs
+`slot-filler`, it reads each online machine's memory and counts the live children of one parent (orchestrator)
+thread per machine from T3 itself, and starts the highest-priority ready items, each on the machine with the most
+memory left, until nothing more fits ([Placement by memory](#placement-by-memory)). Slots that no queue item fits take standing work from a backlog folder, and
 slots that stay idle with nothing ready for them make the filler tell the parent. A PR that items wait on and whose CI
 check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
@@ -67,10 +68,19 @@ without printing it).
   `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
   field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
   items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
-- `machines`: allowed machines, in order of preference (default: every machine in the config that takes the
-  item's kind, in config order). Leave it out unless the work really needs one machine: an item pinned to one
-  machine waits for that machine while the others sit idle. `account`, `model`, `effort` default from the
+- `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
+  item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
+  machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
+  (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
+- `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine's GitHub
+  token can push `.github/workflows/` changes, measured, not listed by hand: on this machine the token's
+  `X-OAuth-Scopes` (`gh api -i /`, kept 6 hours in `<stateDir>/capabilities.json`, asked again after 10 minutes
+  when gh did not say), on a linked machine the placement label `github-scope:workflow` its T3 reports (its
+  `factsCommand` prints it). A machine without it is skipped ("cannot push workflow files"). The fix-red and
+  autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one whose PR's files
+  gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine is skipped for
+  it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a workflow change.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_second", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -309,8 +319,6 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "unknownKindCountsAs": "writer",
   "machines": {
     "main": {
-      "maxAgents": 10,
-      "maxWriters": 4,
       "capacity": {
         "writer": { "command": ["t3-capacity", "3072"] },
         "default": {
@@ -321,8 +329,6 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
     },
     "spare": {
       "environmentId": "<linked environment id>",
-      "maxAgents": 6,
-      "maxWriters": 3,
       "accounts": { "claudeAgent_second": "claudeAgent", "antigravity": null },
       "kinds": ["lens", "other"],
       "inlinePreamble": {
@@ -333,17 +339,16 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
     "wsl": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
-      "maxAgents": 2,
-      "maxWriters": 1
+      "memoryFloorMb": 2048
     },
     "mac": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
       "worktreeIsolation": false,
-      "maxAgents": 2,
-      "maxWriters": 1
+      "maxAgents": 2
     }
-  }
+  },
+  "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } }
 }
 ```
 
@@ -362,6 +367,10 @@ checkout:
 ```
 
 - A machine without `environmentId` is the server's own machine.
+- `maxAgents`, `maxWriters` (optional, whole numbers): a count cap, an owner setting only. Without them there is
+  none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
+  count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
+- `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projectId`: the project the child runs in, sent as `target.projectId`. A linked machine needs it; without it,
@@ -555,13 +564,70 @@ checkout:
   never makes a queued item look deleted. A start removes the queue file only after its started record is
   written, so a started item never looks deleted either.
 - **Fix-red, two items waiting on one PR** (two lens items, a lens-watch file and a writer, ...): one fix-red item
-  for the PR head, on the machines of all of them, named in its brief.
+  for the PR head, named in its brief, on no machine list: it goes wherever it fits.
+- **Placement by memory, runs again mid-start:** the lock holds the second run off; a queue file written meanwhile
+  gives the first run one more pass at once. A start that has no clear answer yet keeps its marker; its cost counts
+  as pending on its machine (from the marker) until settleSeconds, so a second run does not place on memory that
+  start will use.
+- **Stops after a start, before recording it:** the marker stays; the next run asks again only there with the same
+  request id (T3 answers the task it made), and the marker's cost counts as pending meanwhile.
+- **An old config with `maxAgents`/`maxWriters`:** still a cap there, an owner setting; memory is also checked when
+  read. A config without them has no cap.
+- **An empty queue:** nothing is placed; memory is read only for the idle alarm's free-room check.
+- **A machine goes offline between the reading and the start:** the start goes through T3 as before: a refusal
+  backs off on that machine, an unclear answer keeps the marker and is asked again only there; the next run's link
+  list marks it offline and nothing more is asked there.
+- **A pending reservation left by a crash:** it is read from the record's or marker's own time, so it ends after
+  settleSeconds (or at once when the task has ended, or when its time is more than 60 s ahead); it never blocks for
+  good.
+- **A reading that fails** (this machine's `/proc/meminfo`, or one linked machine's): that machine is skipped for
+  that run only; the others still fill.
+
+## Placement by memory
+
+Each run reads every online machine's memory once, when an item could start there or the idle alarm asks: this
+machine's from `/proc/meminfo` (`MemAvailable`, `SwapFree`) and `/proc/pressure/memory` in-process, the linked
+ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A start there fits when
+
+`available - pending - cost - floor >= 0`
+
+- `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
+  (one constant in the code) until the learned per-kind costs (#882 D5) are read.
+- `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
+  runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
+  starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
+  own use is in the reading too. So after the first fill (about `(available - floor) / cost` writers), refills run
+  at about half that rate until counted tasks end: slow, not a stall. A start whose task T3 does not show yet (its started record or
+  in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
+  whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
+  crash never leaves a reservation that blocks for good.
+- `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory (and swap, where the machine
+  has swap: free swap must stay at least the floor or half the swap) every start leaves. earlyoom stays the last
+  guard.
+- Memory pressure (PSI `some` avg10 >= 10 % or `full` >= 2 %, or the level a linked T3 reports) at `elevated` or
+  `severe` starts nothing there this run.
+
+The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
+the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose
+reading fails is skipped for that run only, never taken as free or full after it. A linked machine on an older
+T3 has no reading (this T3 has no route, or that machine's environment read carries no memory): with `maxAgents`
+it is placed by its count alone, as before; without, it waits (logged once). Capacity rules (`capacity.<kind>`)
+still run when set, after memory, as the outer guard: the example keeps `t3-capacity` on `main` for that.
+
+A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
+more), so an item written during a run does not wait for the timer.
 
 ## Install
 
+Install this filler before a config without `maxAgents`: an older filler reads a missing `maxAgents` as 0 and
+starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
+
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), and a timer with
-`OnUnitActiveSec=60s`. Enable with `systemctl --user enable --now slot-filler.timer`.
+`/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
+when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once), and a timer with
+`OnUnitInactiveSec=15s` as the fallback: a child that ends shows only in T3's answer, so its freed memory is used
+within 15 s (a completion event from T3 is a follow-up). Enable with `systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing
+to start reads, counts and writes nothing new; it takes well under a second (its time is T3's answers).
 
 ## After an upstream catch-up: `catch-up-rebase`
 
