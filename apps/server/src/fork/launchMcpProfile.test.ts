@@ -12,6 +12,8 @@ import {
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
   ProjectId,
+  HOST_TOOLS_OUTSIDE_INPUT_MAX,
+  hostToolsOutsideInputMark,
   ProviderInstanceId,
   type ServerProvider,
   ThreadId,
@@ -103,6 +105,8 @@ const harness = (
     readonly pacer?: Layer.Layer<UsagePacer.UsagePacer>;
     /** The server's base folder, kept across calls (a new one per build unless named). */
     readonly baseDir?: string;
+    /** One settings service for every call, so a call's save is seen by the next (and the test). */
+    readonly settingsService?: ServerSettings.ServerSettingsService["Service"];
   } = {},
 ) => {
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -114,10 +118,12 @@ const harness = (
       getProviders: Effect.succeed(options.providers ?? []),
       refreshWorkspaceSnapshot: () => Effect.succeed([]),
     }),
-    ServerSettings.layerTest({
-      fallbackModelSelection: { instanceId: INSTANCE, model: "claude-opus" },
-      ...settings,
-    } as Settings),
+    options.settingsService === undefined
+      ? ServerSettings.layerTest({
+          fallbackModelSelection: { instanceId: INSTANCE, model: "claude-opus" },
+          ...settings,
+        } as Settings)
+      : Layer.succeed(ServerSettings.ServerSettingsService, options.settingsService),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: HERE,
       requestNamespace: "thread:launcher:session",
@@ -640,6 +646,124 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         expect(yield* readText(file)).toBe(broken);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("a thread marked outside input keeps host tools to reading in what it launches (#885)", () => {
+  /** One settings service with `marks`, shared by the calls and the test. */
+  const sharedSettings = (marks: Record<string, true>) =>
+    ServerSettings.ServerSettingsService.pipe(
+      Effect.provide(
+        ServerSettings.layerTest({
+          fallbackModelSelection: { instanceId: INSTANCE, model: "claude-opus" },
+          hostToolsOutsideInput: marks,
+        } as Settings),
+      ),
+    );
+  const marksOf = (service: ServerSettings.ServerSettingsService["Service"]) =>
+    Effect.map(service.getSettings, (current) => current.hostToolsOutsideInput);
+
+  it.effect("t3_thread_launch from a marked thread marks the new thread before it starts", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ [CALLER]: true });
+      const { launched, launch } = harness({}, { settingsService });
+      expect(refusal(yield* launch({ clientRequestId: "k1" }))).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      const child = launched[0]!.threadId!;
+      expect(yield* marksOf(settingsService)).toEqual({ [CALLER]: true, [child]: true });
+      // The new top-level thread has no parent, and still carries the mark on itself.
+      expect(hostToolsOutsideInputMark(yield* marksOf(settingsService), [child])).toBe(child);
+      // Runs again with the same key: no second mark, nothing new.
+      expect(refusal(yield* launch({ clientRequestId: "k1" }))).toBeUndefined();
+      expect(Object.keys(yield* marksOf(settingsService)).toSorted()).toEqual(
+        [CALLER, child].toSorted(),
+      );
+    }),
+  );
+
+  it.effect("an unmarked thread's launch marks nothing", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ "thread:other": true });
+      const { launched, launch } = harness({}, { settingsService });
+      expect(refusal(yield* launch({}))).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      expect(yield* marksOf(settingsService)).toEqual({ "thread:other": true });
+    }),
+  );
+
+  it.effect("past the most marks the launch is refused, never started unmarked", () =>
+    Effect.gen(function* () {
+      const full: Record<string, true> = Object.fromEntries(
+        Array.from({ length: HOST_TOOLS_OUTSIDE_INPUT_MAX - 1 }, (_, i) => [`thread:${i}`, true]),
+      );
+      const settingsService = yield* sharedSettings({ ...full, [CALLER]: true });
+      const { launched, launch } = harness({}, { settingsService });
+      const message = refusal(yield* launch({}));
+      expect(message).toContain("This thread is marked outside input");
+      expect(message).toContain("so it was not started");
+      expect(message).toContain(`more than the ${HOST_TOOLS_OUTSIDE_INPUT_MAX} allowed`);
+      expect(launched).toHaveLength(0);
+      expect(Object.keys(yield* marksOf(settingsService))).toHaveLength(
+        HOST_TOOLS_OUTSIDE_INPUT_MAX,
+      );
+    }),
+  );
+
+  it.effect("a launch or a scheduled task on another machine is refused, nothing sent", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ [CALLER]: true });
+      const marked = harness({}, { settingsService });
+      expect(refusal(yield* marked.launch({ environmentId: THERE }))).toContain(
+        "a thread started on another machine would not carry the mark",
+      );
+      expect(refusal(yield* marked.schedule({ environmentId: THERE }))).toContain(
+        "would not carry the mark",
+      );
+      expect(marked.forwarded).toHaveLength(0);
+    }),
+  );
+
+  it.effect("every thread marked: a launch on another machine is refused", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ "*": true });
+      const marked = harness({}, { settingsService });
+      expect(refusal(yield* marked.launch({ environmentId: THERE }))).toContain(
+        "would not carry the mark",
+      );
+      expect(marked.forwarded).toHaveLength(0);
+      // A scheduled task there, or one whose runs start new threads here, is refused too: its runs
+      // would lose the mark with `*`.
+      expect(refusal(yield* marked.schedule({ environmentId: THERE }))).toContain(
+        "Every thread is marked outside input in Settings",
+      );
+      expect(refusal(yield* marked.schedule({ bindToCurrentThread: false }))).toContain(
+        "Every thread is marked outside input in Settings",
+      );
+      expect(marked.scheduled).toHaveLength(0);
+      // A launch here is covered by `*` itself: it goes, and no mark is added.
+      expect(refusal(yield* marked.launch({}))).toBeUndefined();
+      expect(yield* marksOf(settingsService)).toEqual({ "*": true });
+    }),
+  );
+
+  it.effect("a scheduled task whose runs start new threads is refused; one bound here goes", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ [CALLER]: true });
+      const marked = harness({}, { settingsService });
+      const message = refusal(yield* marked.schedule({ bindToCurrentThread: false }));
+      expect(message).toContain("capability_denied: This thread is marked outside input");
+      expect(message).toContain("bindToCurrentThread: true");
+      expect(marked.scheduled).toHaveLength(0);
+      // Bound to the marked thread, its runs keep its mark.
+      expect(refusal(yield* marked.schedule({ bindToCurrentThread: true }))).toContain(
+        "scheduled here",
+      );
+      // An unmarked thread schedules as before.
+      const plain = harness({}, { settingsService: yield* sharedSettings({}) });
+      expect(refusal(yield* plain.schedule({ bindToCurrentThread: false }))).toContain(
+        "scheduled here",
+      );
+    }),
   );
 });
 

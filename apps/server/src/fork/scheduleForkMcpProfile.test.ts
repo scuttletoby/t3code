@@ -6,10 +6,11 @@
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   EventId,
+  HOST_TOOLS_OUTSIDE_INPUT_MAX,
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
@@ -199,6 +200,8 @@ const withToolkits = <A, E>(
     readonly schedule: (params: object) => Effect.Effect<string | undefined>;
     readonly fork: (threadId: ThreadId, params?: object) => Effect.Effect<string | undefined>;
     readonly runNow: (taskId: string, params?: object) => Effect.Effect<string | undefined>;
+    /** The `hostToolsOutsideInput` setting now (the calls' saves included). */
+    readonly marks: Effect.Effect<Readonly<Record<string, true>>>;
   }) => Effect.Effect<A, E>,
   options: {
     readonly caller?: boolean;
@@ -347,7 +350,13 @@ const withToolkits = <A, E>(
             Effect.provide(context),
             Effect.orDie,
           );
-      return yield* body({ recorded, schedule, fork, runNow });
+      const marks = ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) => service.getSettings),
+        Effect.map((current) => current.hostToolsOutsideInput),
+        Effect.provide(context),
+        Effect.orDie,
+      );
+      return yield* body({ recorded, schedule, fork, runNow, marks });
     }),
   ).pipe(Effect.orDie);
 };
@@ -795,3 +804,70 @@ it.effect(
       ),
     ),
 );
+
+describe("a thread marked outside input keeps host tools to reading in what it starts (#885)", () => {
+  const MARKED = { hostToolsOutsideInput: { [CALLER]: true } };
+
+  it.effect("its fork of another thread is marked before it is made", () =>
+    withToolkits(MARKED, ({ recorded, fork, marks }) =>
+      Effect.gen(function* () {
+        expect(yield* fork(WIDE)).toBeUndefined();
+        const command = recorded.dispatched[0] as unknown as {
+          readonly type: string;
+          readonly targetThreadId: string;
+        };
+        expect(command.type).toBe("thread.fork");
+        // WIDE is not marked: the fork carries the mark on itself.
+        expect(yield* marks).toEqual({ [CALLER]: true, [command.targetThreadId]: true });
+      }),
+    ),
+  );
+
+  it.effect("past the most marks its fork is refused, nothing forked", () => {
+    const full = Object.fromEntries(
+      Array.from({ length: HOST_TOOLS_OUTSIDE_INPUT_MAX - 1 }, (_, i) => [`thread:${i}`, true]),
+    );
+    return withToolkits(
+      { hostToolsOutsideInput: { ...full, [CALLER]: true } },
+      ({ recorded, fork, marks }) =>
+        Effect.gen(function* () {
+          const message = yield* fork(WIDE);
+          expect(message).toContain("This thread is marked outside input");
+          expect(message).toContain("could not be marked outside input too");
+          expect(recorded.dispatched).toHaveLength(0);
+          expect(Object.keys(yield* marks)).toHaveLength(HOST_TOOLS_OUTSIDE_INPUT_MAX);
+        }),
+    );
+  });
+
+  it.effect("a task whose runs start new threads is refused, scheduled, changed or run", () =>
+    withToolkits(MARKED, ({ recorded, schedule, runNow }) =>
+      Effect.gen(function* () {
+        expect(yield* schedule({ bindToCurrentThread: false })).toContain(
+          "would not carry the mark",
+        );
+        expect(yield* schedule({ scheduledTaskId: TASKS.newThread.id, prompt: "New" })).toContain(
+          "would not carry the mark",
+        );
+        expect(yield* runNow(TASKS.newThread.id)).toContain("would not carry the mark");
+        expect(recorded.scheduled).toHaveLength(0);
+        expect(recorded.updated).toHaveLength(0);
+        expect(recorded.ran).toHaveLength(0);
+        // A task bound to the marked thread runs in it, and keeps its mark.
+        expect(yield* runNow(TASKS.bound.id)).toBeUndefined();
+        expect(recorded.ran).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("an unmarked thread forks and runs tasks as before, marking nothing", () =>
+    withToolkits({}, ({ recorded, fork, runNow, marks }) =>
+      Effect.gen(function* () {
+        expect(yield* fork(WIDE)).toBeUndefined();
+        expect(yield* runNow(TASKS.newThread.id)).toBeUndefined();
+        expect(recorded.ran).toHaveLength(1);
+        expect(yield* marks).toEqual({});
+      }),
+    ),
+  );
+});
