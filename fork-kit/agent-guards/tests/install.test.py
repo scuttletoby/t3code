@@ -14,7 +14,7 @@ KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
 import install_fixture as fx  # noqa: E402
-from agent_guards import config, wiring  # noqa: E402
+from agent_guards import codex, config, wiring  # noqa: E402
 
 SHA1, SHA2 = fx.SHA1, fx.SHA2
 DROP_IN = wiring.DROP_IN
@@ -86,12 +86,17 @@ class Install(fx.FakeHost):
         self.put_json(MACHINE, text if text is not None else {'version': 1, 'agent-guards': section})
 
     def assert_named_hooks_there(self):
-        """The rule: a drop-in names only hooks that are installed (links that end in a file)."""
-        if not os.path.lexists(self.path(DROP_IN)):
-            return
-        for _event, _matcher, cmd in wiring.commands_in(self.drop_in()):
-            path = cmd.split(';', 1)[0].split('=', 1)[1]
-            self.assertTrue(self.is_file(path), f'{DROP_IN} names {path}, which is not there')
+        """The rule: a drop-in or Codex policy names only hooks that are installed (links/files that exist)."""
+        if os.path.lexists(self.path(DROP_IN)):
+            for _event, _matcher, cmd in wiring.commands_in(self.drop_in()):
+                path = cmd.split(';', 1)[0].split('=', 1)[1]
+                self.assertTrue(self.is_file(path), f'{DROP_IN} names {path}, which is not there')
+        if os.path.lexists(self.path(codex.REQUIREMENTS)):
+            adapter = f'/usr/local/libexec/agent-guards/current/bin/{codex.ADAPTER}'
+            self.assertTrue(self.is_file(adapter), f'{codex.REQUIREMENTS} names {adapter}, which is not there')
+            for hook in codex.ALLOWED_HOOKS:
+                path = f'/usr/local/libexec/agent-guards/current/bin/{hook}'
+                self.assertTrue(self.is_file(path), f'{codex.REQUIREMENTS} names {path}, which is not there')
 
     def test_fresh_install_writes_no_drop_in(self):
         code, out, err = self.install()
@@ -139,6 +144,10 @@ class Install(fx.FakeHost):
             self.assertEqual(f.read(), wiring.drop_in_text(env=DEFAULT_ENV))
         self.assertEqual(self.config(), {'version': 1, 'settings': True})
         self.assertIn('hooks in managed settings', out)
+        adapter = '/usr/local/libexec/agent-guards/current/bin/agent-guards-codex'
+        self.assertTrue(self.is_file(adapter))
+        with open(self.path(codex.REQUIREMENTS)) as f:
+            self.assertEqual(f.read(), codex.requirements_text(os.path.dirname(adapter)))
         self.assert_named_hooks_there()
         for hook in wiring.HOOKS:
             for event in {e for e, _m, items in wiring.ENTRIES if hook in dict(items)}:
@@ -154,10 +163,88 @@ class Install(fx.FakeHost):
         self.assertEqual(code, 0, err)
         self.assertIsNone(self.drop_in())
         self.assertIn(f'removed {DROP_IN}', out)
+        self.assertFalse(os.path.lexists(self.path(codex.REQUIREMENTS)))
         self.assertEqual(self.install(sha=SHA1)[0], 0)
         self.assertIsNone(self.drop_in())
         self.assertEqual(self.config()['settings'], False)
         self.assertEqual(self.run_main('self-check')[0], 0)
+
+    def test_foreign_codex_policy_stops_install_before_switch(self):
+        path = self.path(codex.REQUIREMENTS)
+        os.makedirs(os.path.dirname(path))
+        with open(path, 'w') as f:
+            f.write('[features]\nhooks = false\n')
+        code, _, err = self.install('--settings')
+        self.assertNotEqual(code, 0)
+        self.assertIn('already contains administrator policy', err)
+        self.assertIsNone(self.drop_in())
+        with open(path) as f:
+            self.assertEqual(f.read(), '[features]\nhooks = false\n')
+
+    def test_codex_bad_dir_or_symlink_policy_refuses_settings(self):
+        etc_codex = self.path(os.path.dirname(codex.REQUIREMENTS))
+        os.makedirs(etc_codex)
+        os.chmod(etc_codex, 0o777)
+        code, _, err = self.install('--settings')
+        self.assertNotEqual(code, 0)
+        self.assertIn('root-owned directory', err)
+        self.assertIsNone(self.drop_in())
+        os.chmod(etc_codex, 0o755)
+        target = self.make('elsewhere.toml', '[features]\nhooks = true\n')
+        os.symlink(target, self.path(codex.REQUIREMENTS))
+        code, _, err = self.install('--settings')
+        self.assertNotEqual(code, 0)
+        self.assertIn('root-owned regular file', err)
+        self.assertIsNone(self.drop_in())
+
+    def test_codex_session_and_foreign_codex_config_block_uninstall(self):
+        self.assertEqual(self.install('--settings')[0], 0)
+        for argv in (('codex', 'exec'), ('/usr/bin/node', '/x/@openai/codex/bin/codex.js')):
+            with self.subTest(argv=argv):
+                d = self.session(4242, argv)
+                self.assert_uninstall_refused('process 4242', 'started while the hooks were in managed settings')
+                self.assertFalse(os.path.lexists(self.path(codex.REQUIREMENTS)))
+                shutil.rmtree(d)
+                self.assertEqual(self.install('--settings')[0], 0)
+
+        # Own Codex ancestor session gets its own message
+        self.session(os.getpid(), ('python3', 'agent-guards-install'), started=time.time(), ppid=5001)
+        self.session(5001, ('sudo', 'agent-guards-install'), started=time.time(), ppid=5000)
+        self.session(5000, ('codex',), ppid=1)
+        self.assert_uninstall_refused('inside Codex session process 5000', 'Run uninstall from a terminal')
+        for pid in (str(os.getpid()), '5001', '5000'):
+            shutil.rmtree(os.path.join(self.m.PROC, pid))
+        self.assertEqual(self.install('--settings')[0], 0)
+
+        # Foreign Codex configs (system, user, project, and symlink) refuse uninstall
+        proj = os.path.join(self.host, 'proj')
+        os.makedirs(os.path.join(proj, 'sub'), exist_ok=True)
+        for where, need_session in (
+            (self.path('/etc/codex/hooks.json'), False),
+            (os.path.join(self.m.HOMES[0], '.codex', 'hooks.json'), False),
+            (os.path.join(proj, '.codex', 'config.toml'), True),
+        ):
+            with self.subTest(where=where):
+                self.fresh()
+                self.assertEqual(self.install('--settings')[0], 0)
+                os.makedirs(os.path.dirname(where), exist_ok=True)
+                with open(where, 'w') as f:
+                    f.write(f'command = "/usr/local/libexec/agent-guards/current/bin/{codex.ADAPTER}"\n')
+                d = self.session(4242, ('codex',), started=time.time() + 5, cwd=os.path.join(proj, 'sub')) if need_session else None
+                self.assert_uninstall_refused('names the Codex guard adapter')
+                os.unlink(where)
+                if d:
+                    shutil.rmtree(d)
+                self.assertEqual(self.run_main('uninstall')[0], 0)
+
+        # Symlink at /etc/codex/hooks.json refuses cleanly instead of crashing
+        self.fresh()
+        self.assertEqual(self.install('--settings')[0], 0)
+        target = self.make('other.json', '{}')
+        os.symlink(target, self.path('/etc/codex/hooks.json'))
+        self.assert_uninstall_refused('cannot be read')
+        os.unlink(self.path('/etc/codex/hooks.json'))
+        self.assertEqual(self.run_main('uninstall')[0], 0)
 
     def test_an_unrelated_facts_command_is_left_alone_and_our_own_link_is_kept(self):
         # review round 1: `facts` is a common name; another program there is never replaced or removed

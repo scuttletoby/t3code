@@ -6,7 +6,9 @@
   agent-guards check [--settings F]    run each hook wired in F (default: the managed settings drop-in) with one
                                        case it must refuse and one it must pass (exit 1 on a problem). As root,
                                        F must be root's and only root may write it (its commands are run)
-  agent-guards hooks [--bin DIR]       print the "hooks" settings of every hook of the kit, for a settings file
+  agent-guards hooks [--bin DIR] [--codex]
+                                       print the "hooks" settings of every hook of the kit, for a settings file
+                                       (with --codex: print the Codex managed requirements.toml policy)
   agent-guards approve [--hours N] [--cwd DIR] --command 'CMD'
                                        as root: approve ONE command that actions-disable-guard refuses, run in
                                        DIR (default: this folder), once, within N hours (default 1, at most 24);
@@ -151,7 +153,8 @@ def main(argv):
     c = sub.add_parser('check')
     c.add_argument('--settings', default=wiring.DROP_IN)
     h = sub.add_parser('hooks')
-    h.add_argument('--bin', default=wiring.BIN)
+    h.add_argument('--bin', default=None)
+    h.add_argument('--codex', action='store_true')
     p = sub.add_parser('approve')
     p.add_argument('--hours', type=float, default=1.0)
     p.add_argument('--revoke', action='store_true')
@@ -161,7 +164,11 @@ def main(argv):
     if a.cmd == 'self-check':
         return self_check(os.path.dirname(os.path.realpath(__file__)), wiring.DROP_IN)
     if a.cmd == 'hooks':
-        print(json.dumps({'hooks': wiring.hooks(a.bin)}, indent=2))
+        if a.codex:
+            from agent_guards import codex
+            print(codex.requirements_text(a.bin or '/usr/local/libexec/agent-guards/current/bin'), end='')
+            return 0
+        print(json.dumps({'hooks': wiring.hooks(a.bin or wiring.BIN)}, indent=2))
         return 0
     if a.cmd == 'approve':
         return approve(a)

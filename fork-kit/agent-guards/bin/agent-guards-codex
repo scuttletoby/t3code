@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -IBS
+"""Codex command-hook entry point for the agent-guards kit."""
+import sys
+from pathlib import Path
+
+bin_dir = Path(__file__).resolve().parent
+sys.path.insert(0, str(bin_dir.parent / 'lib'))
+
+from agent_guards import codex  # noqa: E402
+
+sys.exit(codex.main(bin_dir, sys.argv[1:]))

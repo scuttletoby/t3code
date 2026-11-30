@@ -4,6 +4,8 @@ Eleven Claude Code hooks, a lookup command, a scan and ready-made commands for a
 the moment they make it. A line in the agents' instructions did not stop any of them. The hooks are general: a project gives only its facts
 (file paths, a command name, a budget) in the machine file's `"agent-guards"` section.
 
+The installer also wires supported guards for [Codex CLI 0.172.0](CODEX.md) when managed settings are enabled.
+
 Linux, Python 3 standard library only. One file per hook in [bin/](bin/), the shared parts in
 [lib/agent_guards/](lib/agent_guards/).
 
