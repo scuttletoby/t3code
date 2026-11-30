@@ -1,0 +1,160 @@
+{
+  "about": "The owner-question template check (docs/fork/owner-questions.md): each body (a list of lines joined by \"\\n\", or one string) and the parts it lacks, in this order: recommendation, recommendation first, options, option costs, if no answer, not checked. owner_questions.test.py runs every case; a later TypeScript copy must run them too.",
+  "cases": [
+    {
+      "name": "a full question with bold labels and numbered options",
+      "body": [
+        "**Recommendation:** option 1 (fairly sure).",
+        "",
+        "Context: the review lens needs a second model.",
+        "",
+        "**Options:**",
+        "1. Opus for both lenses. Cost: about 2x review usage.",
+        "2. Sonnet for the second lens. Cost: misses more minors.",
+        "",
+        "**If no answer:** option 1 from 2026-12-01.",
+        "",
+        "**Not checked:** the Sonnet miss rate on this repository."
+      ],
+      "missing": []
+    },
+    {
+      "name": "plain labels, dash options, a cost in a sub-item",
+      "body": [
+        "Recommendation: yes",
+        "Options:",
+        "- yes",
+        "  - cost: one more PR",
+        "- no",
+        "  - costs nothing now",
+        "If no answer: nothing changes.",
+        "Not checked:",
+        "the phone app."
+      ],
+      "missing": []
+    },
+    {
+      "name": "an Options heading with no colon",
+      "body": [
+        "## Recommendation: keep it",
+        "## Options",
+        "* keep it: cost none",
+        "* drop it: cost a migration",
+        "## If no answer: kept",
+        "## Not checked: old installs"
+      ],
+      "missing": []
+    },
+    {
+      "name": "Windows line ends",
+      "body": "Recommendation: a\r\nOptions:\r\n- a, cost: x\r\n- b, cost: y\r\nIf no answer: a\r\nNot checked: z\r\n",
+      "missing": []
+    },
+    {
+      "name": "an empty body",
+      "body": "",
+      "missing": ["recommendation", "options", "if no answer", "not checked"]
+    },
+    {
+      "name": "the options come before the recommendation",
+      "body": [
+        "Options:",
+        "1. a (cost: x)",
+        "2. b (cost: y)",
+        "Recommendation: a",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["recommendation first"]
+    },
+    {
+      "name": "only one option",
+      "body": [
+        "Recommendation: a",
+        "Options:",
+        "- a, cost: x",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["options"]
+    },
+    {
+      "name": "options written on the label's line are not a list",
+      "body": [
+        "Recommendation: a",
+        "Options: a or b, cost: x",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["options"]
+    },
+    {
+      "name": "an option without its cost",
+      "body": [
+        "Recommendation: a",
+        "Options:",
+        "- a, cost: x",
+        "- b",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["option costs"]
+    },
+    {
+      "name": "a label with nothing after it",
+      "body": [
+        "**Recommendation:**",
+        "",
+        "Options:",
+        "- a, cost: x",
+        "- b, cost: y",
+        "If no answer: a",
+        "Not checked:"
+      ],
+      "missing": ["recommendation", "not checked"]
+    },
+    {
+      "name": "the template quoted in a code block does not count",
+      "body": [
+        "Please use:",
+        "```",
+        "Recommendation: a",
+        "Options:",
+        "- a, cost: x",
+        "- b, cost: y",
+        "If no answer: a",
+        "Not checked: z",
+        "```"
+      ],
+      "missing": ["recommendation", "options", "if no answer", "not checked"]
+    },
+    {
+      "name": "a word in prose is not a label",
+      "body": [
+        "Recommendations differ.",
+        "The options are below.",
+        "Options:",
+        "- a, cost: x",
+        "- b, cost: y",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["recommendation"]
+    },
+    {
+      "name": "a question asked before the template (recommendation first, no cost per option)",
+      "body": [
+        "Owner question: may an orchestrator hand its role to a new thread without a click?",
+        "**Recommendation: not in the first version.**",
+        "",
+        "**The question:** may an orchestrator pass its own role to a new thread without you clicking?",
+        "",
+        "- **Not yet (recommended):** a person clicks.",
+        "- **Yes now:** handoffs move the role on their own.",
+        "",
+        "Reply \"not yet\" or \"yes now\"."
+      ],
+      "missing": ["options", "if no answer", "not checked"]
+    }
+  ]
+}

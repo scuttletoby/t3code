@@ -2,7 +2,7 @@
 import { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { needsYouStepsView, waitingCountText } from "./needsYouSteps.logic";
+import { needsYouStepsView } from "./needsYouSteps.logic";
 
 const step = (id: string, extra: { why?: string; threadTitle?: string | null } = {}) => ({
   id,
@@ -65,17 +65,5 @@ describe("needsYouStepsView", () => {
         "Desk",
       ).problem,
     ).toBe("The steps that need you at Desk cannot be read: it is not JSON.");
-  });
-});
-
-describe("waitingCountText", () => {
-  it("counts questions, and machine steps when there are any", () => {
-    expect(waitingCountText(1, 0)).toBe("1 open owner question across your projects.");
-    expect(waitingCountText(0, 1)).toBe(
-      "0 open owner questions across your projects, and 1 step on a machine.",
-    );
-    expect(waitingCountText(2, 3)).toBe(
-      "2 open owner questions across your projects, and 3 steps on a machine.",
-    );
   });
 });

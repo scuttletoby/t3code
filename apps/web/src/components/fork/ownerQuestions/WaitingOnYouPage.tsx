@@ -31,11 +31,12 @@ import {
 import { SidebarInset } from "~/components/ui/sidebar";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import { useEnvironments, useIssuesSupported } from "~/state/environments";
+import { useEnvironmentProviders, useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
+import { needsYou, needsYouCountText } from "./needsYou.logic";
+import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
-import { waitingCountText } from "./needsYouSteps.logic";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
@@ -121,6 +122,15 @@ export function WaitingOnYouPage() {
   const issuesSupported = useIssuesSupported();
   const openLink = useOpenLink(null);
   const machineSteps = useNeedsYouSteps();
+  const providersByEnvironment = useEnvironmentProviders();
+  const onMachines = needsYou(
+    environments.map((environment) => ({
+      environmentId: environment.environmentId,
+      label: environment.label,
+      connected: environment.connection.phase === "connected",
+    })),
+    (environmentId) => providersByEnvironment.get(environmentId),
+  );
 
   const targets = ownerQuestionTargets(
     environments
@@ -191,7 +201,7 @@ export function WaitingOnYouPage() {
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {machineSteps.view.rows.length > 0
+            {onMachines.signedOut.length > 0 || machineSteps.view.rows.length > 0
               ? "No owner question is waiting"
               : "Nothing is waiting on you"}
           </EmptyTitle>
@@ -251,7 +261,11 @@ export function WaitingOnYouPage() {
           <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
             <div className="flex items-center gap-2">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                {waitingCountText(view.waiting.length, machineSteps.view.rows.length)}
+                {needsYouCountText(
+                  view.waiting.length,
+                  onMachines.signedOut.length,
+                  machineSteps.view.rows.length,
+                )}
               </p>
               <Button
                 size="icon"
@@ -290,6 +304,7 @@ export function WaitingOnYouPage() {
                 {error.projectTitle}: {error.message}
               </p>
             ))}
+            <NeedsYouOnMachines view={onMachines} />
             <NeedsYouSteps steps={machineSteps} />
             {body}
           </WorkspacePageContainer>

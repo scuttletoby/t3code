@@ -5178,7 +5178,10 @@ class Wiring(unittest.TestCase):
                     self.assertNotIn(runs_on.lower(), never)
         self.assertEqual(self.release['jobs']['tests']['uses'], './.github/workflows/fork-tests.yml')
         self.assertEqual(self.release['jobs']['tests']['with']['ref'], '${{ needs.preflight.outputs.ref }}')
-        self.assertEqual(self.tests['jobs']['changes']['steps'][-1]['if'], "inputs.ref == ''")
+        # A release run passes a ref, so it never routes (every job on GitHub-hosted runners). A push to main whose
+        # tree was already tested skips routing too: every other job skips (fork-tested-tree.test.py).
+        self.assertEqual(self.tests['jobs']['changes']['steps'][-1]['if'],
+                         "inputs.ref == '' && !steps.already.outputs.tested_by")
 
     def test_the_launcher_runs_as_root_in_ci(self):
         """LauncherAsRoot needs root and real users: the workflow lint job (GitHub-hosted, throwaway) runs it."""
@@ -5197,7 +5200,8 @@ class Wiring(unittest.TestCase):
         changes = self.tests['jobs']['changes']
         step = changes['steps'][-1]
         self.assertEqual((step['id'], step['if'], step['run']),
-                         ('route', "inputs.ref == ''", 'python3 -I .github/scripts/fork-fleet.py route'))
+                         ('route', "inputs.ref == '' && !steps.already.outputs.tested_by",
+                          'python3 -I .github/scripts/fork-fleet.py route'))
         want = {'FLEET_MODE': f'${{{{ vars.{CFG["variable"]} }}}}',
                 # A fork-only or partly fork-owned pull request routes on the fork_only step's gates whenever it
                 # printed them (fork-owned-paths.test.py).

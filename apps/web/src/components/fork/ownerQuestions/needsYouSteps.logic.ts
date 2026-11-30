@@ -63,12 +63,3 @@ export function needsYouStepsView(
     problem: null,
   };
 }
-
-/** The page's count line with owner questions and machine steps together. */
-export function waitingCountText(questions: number, steps: number): string {
-  const questionText =
-    questions === 1 ? "1 open owner question" : `${questions} open owner questions`;
-  if (steps === 0) return `${questionText} across your projects.`;
-  const stepText = steps === 1 ? "1 step on a machine" : `${steps} steps on a machine`;
-  return `${questionText} across your projects, and ${stepText}.`;
-}

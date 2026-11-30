@@ -53,6 +53,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
 | [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`server.accountThreadRules`](#serveraccountthreadrules)                     | `{}`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
@@ -254,6 +255,28 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
 work moves to it), a value that is not a list reads as empty; a save with either is refused.
+
+### `server.accountThreadRules`
+
+The person's rule per thread for the account order, by thread id. A thread without an entry follows
+the order (`follow`). `pin` keeps the thread on its own account: the order never moves it, so its
+handoff's new session runs where it would with no order, and nothing hands off early because its
+account is spent (the handoff message says so in its `Account order:` line). `pause` moves nothing
+either; holding the thread's next tool call until its account has room comes with the clean pause
+([#881](https://github.com/scuttletoby/t3code/issues/881)), and until then `pause` keeps the thread
+on its account as `pin` does. The rule is about the order only: a handoff's own `modelSelection`
+still names the new session's account.
+
+The rule is read by the moves that take an existing thread off its account: the thread handoff
+([handoff.md](handoff.md#on-the-account-order)). New work (`delegate_task` children and the threads
+an agent creates) starts on a new thread, so a parent's rule does not reach it.
+
+Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null` in a save removes
+a thread's rule. At most 500 rules are kept: a save that would add more is refused until old rules
+are removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
+`pin` with a warning, so a typo never moves its thread; a save with such a value is refused. A
+managed policy can lock it only as a whole value, not one thread's rule. No Settings row yet: the
+thread menu pick is the next part.
 
 ### `server.waitFor`
 
@@ -588,6 +611,14 @@ browser request (one with `Origin`) gets a plain `404`.
 - `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
+- `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
+  `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt} |
+  {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
+  the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
+  that machine's memory pressure level, `labels` its placement labels. A machine whose read carries no memory (an
+  older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
+  It starts nothing and needs no parent run;
+  `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
 ### `server.modelPolicy`
 
@@ -1157,8 +1188,9 @@ Programs on this machine read the same count from `agent-slots.json` beside the 
 "writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
 20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
 machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
-fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
-of counting processes.
+Both `agent-slots` hooks read it through one reader (`fork-kit/common/t3_slot_count.py`), instead
+of counting processes: fork-kit/agent-guards' when its `t3ServerState` names the home, fork-kit/heavy's
+when its `t3_server_state` does.
 
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is
@@ -2126,7 +2158,9 @@ count upstream's order.
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
 the Issues entry opens **Waiting on you**, the open owner questions of every project on every
-connected server, instead of upstream's Issues page. Off: upstream's page. It changes which page the
+connected server, and under **Needs you on a machine** each enabled, installed provider a connected
+machine reports as signed out (with a button to its provider settings; a machine not connected now
+is named as not read), instead of upstream's Issues page. Off: upstream's page. It changes which page the
 Issues entry opens, nothing else; upstream's page files stay as they are (one seam in
 `apps/web/src/routes/_chat.issues.tsx`). A client setting, so each device chooses; a client settings
 file without it reads as on. Settings → Fork → Issues page.
@@ -2376,6 +2410,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [owner-questions.md](owner-questions.md): what an owner question says (recommendation first,
+  options with their cost, if no answer, not checked), its check, and the decision brief.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.
 - [`fork-ci/README.md`](../../fork-ci/README.md) and [`fork-kit/README.md`](../../fork-kit/README.md):
   CI actions and host kits.

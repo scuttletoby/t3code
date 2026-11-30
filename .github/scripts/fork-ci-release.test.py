@@ -540,6 +540,7 @@ NO_INSTALLER = {"common": "the code and the bootstrap the kits share", "review":
                 "placement-facts": "example scripts a person copies",
                 "labels": "a label tool run from a checkout or by a fork-ci action",
                 "slot-filler": "one script and a timer a person sets up from its README",
+                "toolfit": "a skill and a report checker an agent runs from a checkout",
                 # #1157 phase 2b adds ci-lane's installer (with the launcher's lane verbs) and moves this row to KITS
                 "ci-lane": "no installer yet: phase 2b of #1157 adds it and must move this row to KITS"}
 # What each kind of failure asks for
