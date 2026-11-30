@@ -1,8 +1,7 @@
 /**
- * Fork: the loop detector. The state cases: a re-run of one head is one push, a head not
- * judged yet changes nothing, a green head and the parent's go-on start the count again, a red head
- * whose failures are not known never makes a same-failure stop, and a verdict read again is the same
- * (same key, so the parent is told once).
+ * Fork: the loop detector's state cases: re-runs, heads not judged yet, a green head or a go-on
+ * starting the count again, unknown failures, a head pushed again at its last push, and one key
+ * per head so a verdict read again tells the parent once.
  */
 import { assert, describe, it } from "@effect/vitest";
 
@@ -15,6 +14,7 @@ const red = (head: string, ...failures: string[]): PushedHead => ({
 });
 const green = (head: string): PushedHead => ({ head, result: "green" });
 const pending = (head: string): PushedHead => ({ head, result: "pending" });
+const rerun = (pushed: PushedHead): PushedHead => ({ ...pushed, rerun: true });
 
 function stopped(verdict: LoopVerdict) {
   assert.strictEqual(verdict.kind, "stop");
@@ -50,9 +50,9 @@ describe("detectLoop", () => {
     );
     assert.strictEqual(
       verdict.toContinue,
-      "Fix the cause by hand or change the approach, then let the task go on past ccccccc.",
+      `Fix the cause by hand or change the approach, then let the task go on past ${C}.`,
     );
-    assert.strictEqual(verdict.key, `loop-stop:t1:${C}:sameFailure`);
+    assert.strictEqual(verdict.key, `loop-stop:t1:${C}`);
   });
 
   it("names every failure that is red on all of them", () => {
@@ -89,7 +89,7 @@ describe("detectLoop", () => {
     const heads = [red(A, "x"), pending(B), red(C, "x"), red(D, "x")];
     assert.deepStrictEqual(stopped(detectLoop({ task: "t1", heads })).heads, [A, C, D]);
     const later = stopped(detectLoop({ task: "t1", heads: [...heads, pending(E)] }));
-    assert.strictEqual(later.key, `loop-stop:t1:${D}:sameFailure`);
+    assert.strictEqual(later.key, `loop-stop:t1:${D}`);
   });
 
   it("starts again after a green head", () => {
@@ -133,7 +133,7 @@ describe("detectLoop", () => {
       verdict.why,
       "3 pushes since bbbbbbb (1 failure) brought no fewer failures (newest eeeeeee: 2 failures).",
     );
-    assert.strictEqual(verdict.key, `loop-stop:t1:${E}:noProgress`);
+    assert.strictEqual(verdict.key, `loop-stop:t1:${E}`);
   });
 
   it("goes on while each push brings fewer failures", () => {
@@ -183,6 +183,47 @@ describe("detectLoop", () => {
       kind: "continue",
     });
     assert.strictEqual(stopped(detectLoop({ task: "t1", heads: looping })).reason, "noProgress");
+  });
+
+  it("puts a head pushed again at its last push", () => {
+    // A force-push back to the green A: the newest push is green, so the stop at D lifts.
+    const heads = [green(A), red(B, "x"), red(C, "x"), red(D, "x")];
+    assert.strictEqual(stopped(detectLoop({ task: "t1", heads })).head, D);
+    assert.deepStrictEqual(detectLoop({ task: "t1", heads: [...heads, green(A)] }), {
+      kind: "continue",
+    });
+    // Back to the red B: B is the newest head, where the task stops.
+    const back = stopped(detectLoop({ task: "t1", heads: [...heads, red(B, "x")] }));
+    assert.strictEqual(back.head, B);
+    assert.deepStrictEqual(back.heads, [C, D, B]);
+  });
+
+  it("keeps a re-run of an older head in its place", () => {
+    const heads = [red(A, "x"), red(B, "x"), red(C, "x"), rerun(red(A, "x"))];
+    const verdict = stopped(detectLoop({ task: "t1", heads }));
+    assert.strictEqual(verdict.head, C);
+    assert.deepStrictEqual(verdict.heads, [A, B, C]);
+  });
+
+  it("lets the task go on past the head its stop names", () => {
+    const heads = [red(A, "x"), red(B, "x"), red(C, "x")];
+    const verdict = stopped(detectLoop({ task: "t1", heads }));
+    const named = verdict.toContinue.match(/past (\S+)\.$/)?.[1] ?? "";
+    assert.strictEqual(named, C);
+    assert.deepStrictEqual(detectLoop({ task: "t1", heads, continuedAfter: named }), {
+      kind: "continue",
+    });
+  });
+
+  it("tells the parent once per head, also when a re-run changes the reason", () => {
+    const heads = [red(A, "x"), red(B, "x", "y"), red(C, "x"), red(D, "x")];
+    const first = stopped(detectLoop({ task: "t1", heads }));
+    assert.strictEqual(first.reason, "sameFailure");
+    // B's re-run clears x: no same failure on three in a row, but no progress since A.
+    const again = stopped(detectLoop({ task: "t1", heads: [...heads, rerun(red(B, "y"))] }));
+    assert.strictEqual(again.reason, "noProgress");
+    assert.strictEqual(again.head, D);
+    assert.strictEqual(again.key, first.key);
   });
 
   it("gives the same verdict when read again", () => {
