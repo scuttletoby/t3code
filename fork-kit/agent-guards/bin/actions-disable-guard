@@ -4687,10 +4687,14 @@ def hidden_name_reason(tok, ctx, exe=False):
         return name_limit(tok, why)
     source_at_limit = False
     if files and ctx['depth'] >= MAX_DEPTH:
-        # A script can source a file under its own folder at the limit. Read every candidate as shell, once
-        # at this depth. A source from inside that file is back under the usual depth rule.
+        # A literal filename glob in a fixed directory can be checked one level deeper. A variable in the name
+        # can add path segments, so a search of the script's directory does not cover what it can name.
         me = ctx.get('me')
-        if ctx['depth'] == MAX_DEPTH and ctx.get('sourcing') and me and me[1]:
+        words = (ctx.get('cmd') or {}).get('words', ())
+        if ctx['depth'] == MAX_DEPTH and ctx.get('sourcing') and me and me[1] and len(words) == 2 \
+                and word_text(words[0]) in ('.', 'source') and os.path.isabs(tok) \
+                and not hidden(os.path.dirname(tok)) and glob_made(tok, ctx)[0] \
+                and re.fullmatch(r'[\w.+-]*\*[\w.+-]+', os.path.basename(word_text(words[1]) or '')):
             folder = os.path.join(os.path.realpath(me[1]), '')
             source_at_limit = all(os.path.realpath(p).startswith(folder) for p, _, _ in files)
         if not source_at_limit:

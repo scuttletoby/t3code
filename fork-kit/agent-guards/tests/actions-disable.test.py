@@ -5272,13 +5272,16 @@ class Issue1208ScriptNameTest(Case):
         with mock.patch.object(self.g, 'MAX_DEPTH', self.g.MAX_DEPTH + 1):
             self.assertIsNone(self.decide('bash l1.sh'), 'depth mutant')
 
-        self.write('l2.sh', 'D=$(dirname "$0")\n. "$D/conf/$PROFILE.conf"\n')
+        self.write('l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
         self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
         self.assertIsNone(self.decide('bash l1.sh'))
         self.write('conf/dev.conf', self.DIS + '\n', 0o644)
         self.assertIn('dev.conf', self.decide('bash l1.sh') or '')
         self.write('conf/dev.conf', '. "${PROFILE}.env"\n', 0o644)
         self.write('dev.env', 'SETTING=1\n', 0o644)
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
+        self.write('l2.sh', '. "$(dirname "$0")/conf/$PROFILE.conf"\n')
         self.assertIn('too deep', self.decide('bash l1.sh') or '')
 
     def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
@@ -5954,8 +5957,9 @@ class ShellTextEnvLinksAndXargsInputTest(Case):
 
     def test_a_written_file_from_another_folder_or_by_its_full_name(self):
         self.check(self.FOLDERS, True)
+        self.write('sub/ok.sh', '#!/bin/sh\necho ok\n')
         self.check(['mkdir sub; env -iC sub ls', "mkdir -p a/b; cp ok.sh a/b/; bash -c 'cd a; cd b; sh ok.sh'",
-                    'bash "$PWD/ok.sh"', 'cd /tmp; bash "$PWD/ok.sh"'], False)
+                    'bash "$PWD/ok.sh"', 'cd sub; bash "$PWD/ok.sh"'], False)
         self.mutant(self.FOLDERS[:2], self.g, 'chdir_of', lambda toks, h: None)
         self.mutant(self.FOLDERS[3:], self.g, 'pwd_base', lambda ctx, plain, nest: {})
 
