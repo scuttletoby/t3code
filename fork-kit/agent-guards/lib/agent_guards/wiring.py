@@ -75,7 +75,7 @@ ENTRIES = (
     ('PreToolUse', 'Bash|Monitor', [('leak-guard', 10)]),
     ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor', [('rule-guard', 10)]),
-    ('PreToolUse', None, [('overseer-guard', 5)]),
+    ('PreToolUse', None, [('overseer-guard', 10)]),   # closed: 10 s, as the other closed hooks
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('PostToolUse', None, [('overseer-guard', 5)]),

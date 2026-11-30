@@ -56,7 +56,7 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', 'Bash|Monitor', [10]),   # rule-guard (#1220)
                                  ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
                                  ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
-                                 ('PreToolUse', '', [5]), ('PostToolUse', '', [5]),   # overseer-guard
+                                 ('PreToolUse', '', [10]), ('PostToolUse', '', [5]),   # overseer-guard
                                  ('PostToolUseFailure', '', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),

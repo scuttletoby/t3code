@@ -151,9 +151,10 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
                       'git', 'facts', 'true']
 
 
-# overseer-guard's tools that pass when an overseer's turn is locked: reply, delegate, queue, thread-send
+# overseer-guard's tools that pass when an overseer's turn is locked: reply, delegate, queue, thread-send, and
+# ToolSearch, which loads them (T3's tools are deferred in Claude Code)
 OVERSEER_PASS_TOOLS = ['send_to_user', 'delegate_task', 't3_queue', 't3_thread_send', 'wait_for', 'schedule_task',
-                       'task_cancel', 'AskUserQuestion', 'Agent', 'Task']
+                       'task_cancel', 'AskUserQuestion', 'Agent', 'Task', 'ToolSearch']
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc')   # rule-guard's patterns (ruleGuard.off)
 # rule-guard's heavyCommands: whole-repo runs that belong to CI, not to a shared machine (#1220). A row's "words" are
 # the command's first words (globs allowed), its "scopedBy" the flags that narrow it to a part; any other argument
