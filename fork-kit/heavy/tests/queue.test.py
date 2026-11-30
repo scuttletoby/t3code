@@ -1161,7 +1161,8 @@ class QueueTests(unittest.TestCase):
     def step_run(self, kind, step, used_mb, code=0, stopped=False, peak_mb=None, high_water=True):
         """One finished run of `step` under `kind` as heavy records it: its Measurer (around the queue's sampler)
         looks at a scope that uses used_mb and whose memory.peak is peak_mb (high_water=False: a kernel without
-        memory.peak), then the command's wait status (code) and record(), or record_soon() for a run heavy stopped."""
+        memory.peak), then the command's wait status (code; None: heavy stopped it before it ended) and record(), or
+        record_soon() for a run heavy stopped."""
         hq = self.hq()
         with self.q:
             t = self.q.create(kind, 1536, f'heavy-{step}.scope', step, step=step)
@@ -1171,7 +1172,7 @@ class QueueTests(unittest.TestCase):
                           inner=hq.Sampler(self.q, t), now=self.clock.now, monotonic=self.clock.monotonic)
         self.host.set_scope(scope, used_mb, (peak_mb or used_mb) if high_water else None)
         s.sample()
-        s.status = code << 8
+        s.status = code << 8 if code is not None else None
         s.record_soon() if stopped else s.record()
         self.host.drop_scope(scope)
 
@@ -1207,6 +1208,8 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(res(), 384)
         self.step_run('ci-light', 'engine', 50, stopped=True)
         self.assertEqual(res(), 384)                   # the highest of the step's runs, failed and stopped ones too
+        self.step_run('ci-light', 'engine', 1000, code=None, stopped=True)
+        self.assertEqual(res(), 1152)                  # recorded before the scope stop, with no status yet: it raises
         self.step_run('ci-light', 'engine', 2000, code=137)
         self.assertEqual(res(), 2304)                  # a big failed run raises it at once
         # a run that the sampler sees at 300 MB but that spiked to 1400 MB between two looks: memory.peak decides
