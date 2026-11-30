@@ -263,8 +263,8 @@ const layerFakeAuth = Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
 } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
 
 interface Store {
-  /** null: the parent is gone; else its run. */
-  shell: { activeRunId: string | null; settled?: boolean } | null;
+  /** null: the parent is gone; else its run (archived: its records stay). */
+  shell: { activeRunId: string | null; settled?: boolean; archived?: boolean } | null;
   dispatched: Array<{ readonly commandId: string }>;
   calls: Array<Record<string, unknown>>;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
@@ -298,7 +298,7 @@ const layerStore = (store: Store) =>
             ? null
             : ({
                 deletedAt: null,
-                archivedAt: null,
+                archivedAt: store.shell.archived === true ? "2026-11-30T00:00:00.000Z" : null,
                 providerInstanceId: "claudeAgent",
                 activeRunId: store.shell.activeRunId,
                 settledOverride: store.shell.settled === true ? "settled" : null,
@@ -723,8 +723,15 @@ describe("the slot filler routes in the server's router", () => {
         expect(JSON.parse(settled.text).parentSettled).toBe(true);
         expect((yield* server.get({ authorization: "Bearer reader" }, "")).status).toBe(400);
         expect((yield* server.get({})).status).toBe(401);
+        store.shell = { activeRunId: null, archived: true };
+        const archived = yield* server.get({ authorization: "Bearer reader" });
+        expect(archived.status).toBe(404);
+        expect(JSON.parse(archived.text)).toMatchObject({ code: "parent_missing" });
+        expect(JSON.parse(archived.text).children).toEqual(JSON.parse(listed.text).children);
         store.shell = null;
-        expect((yield* server.get({ authorization: "Bearer reader" })).status).toBe(404);
+        const gone = yield* server.get({ authorization: "Bearer reader" });
+        expect(gone.status).toBe(404);
+        expect(JSON.parse(gone.text).children).toEqual([]);
       }),
     ),
   );
