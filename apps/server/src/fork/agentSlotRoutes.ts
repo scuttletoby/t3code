@@ -33,6 +33,7 @@ import { encodePendingTask } from "../scheduledTasks/webhookDedupe.ts";
 import type { WebhookRequest } from "../scheduledTasks/webhookTemplate.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { type ForkLaunch, orderLaunch } from "./launchAccountOrder.ts";
 import { checkLinkedLaunchPacing } from "./linkedLaunchPacing.ts";
 import { makeScheduledTaskMcpProfiles } from "./scheduledTaskMcpProfile.ts";
 
@@ -168,20 +169,23 @@ interface LaunchInput {
 }
 
 /**
- * `t3_thread_launch`: a launch that starts a run takes a slot, or is refused `slots_full`; a replay
- * is not counted again. A linked machine's delegated task is paced first (`linkedLaunchPacing.ts`);
- * the result, spread over the launch, carries the effort the owner's setting lowered.
+ * `t3_thread_launch`: the account order first (`launchAccountOrder.ts`; a launch without a message
+ * keeps the moved account for its first run), then a linked task's pacing, then a slot on the final
+ * account (`slots_full` when refused). A replay is not counted again. The result spreads over the launch.
  */
 export const launchGate = Effect.fn("AgentSlotRoutes.launchGate")(function* (
   caller: { readonly id: ThreadId } | undefined,
   threadId: ThreadId,
-  modelSelection: ModelSelection,
+  inherited: ModelSelection,
   replaying: boolean,
   input: LaunchInput,
-  attachments: ReadonlyArray<unknown>,
+  launch: ForkLaunch,
 ): Effect.fn.Return<{ readonly modelSelection?: ModelSelection }, OrchestratorMcpFailure> {
   if (replaying) return {};
-  if (input.message === undefined && attachments.length === 0) return {};
+  const moved = yield* orderLaunch(caller, threadId, inherited, input, launch);
+  const modelSelection = moved ?? inherited;
+  const started = moved === undefined ? {} : { modelSelection };
+  if (input.message === undefined && launch.attachments.length === 0) return started;
   const lowered = yield* checkLinkedLaunchPacing({
     modelSelection,
     delegatedFrom: input.delegatedFrom,
@@ -192,7 +196,7 @@ export const launchGate = Effect.fn("AgentSlotRoutes.launchGate")(function* (
     targetInstanceId: modelSelection.instanceId,
     childThreadId: threadId,
   });
-  return lowered === undefined ? {} : { modelSelection: lowered };
+  return lowered === undefined ? started : { modelSelection: lowered };
 });
 
 /** A message into an existing thread, as the gate is asked about it. */
