@@ -13,6 +13,9 @@ import owner_questions as oq   # noqa: E402
 
 with open(os.path.join(HERE, 'rule-cases.json'), encoding='utf-8') as f:
     CASES = json.load(f)
+with open(os.path.join(HERE, 'template-cases.json'), encoding='utf-8') as f:
+    TEMPLATE_CASES = json.load(f)['cases']
+DOC = os.path.join(HERE, '..', '..', '..', 'docs', 'fork', 'owner-questions.md')
 RULES = {'default': oq.DEFAULT_RULE, 'renamed': CASES['renamedRule']}
 LABEL = oq.DEFAULT_RULE['label']
 
@@ -24,10 +27,10 @@ def comment(body, association='OWNER', at=DECIDED_AT):
     return {'body': body, 'authorAssociation': association, 'createdAt': at}
 
 
-def issue(number, title, labels=(), comments=(), pull=False, labelled_at=()):
+def issue(number, title, labels=(), comments=(), pull=False, labelled_at=(), body=None):
     """A plain string comment is the owner's; `labelled_at` holds the rule label's events as (time, by a bot) or
-    (time, by a bot, the actor's login)."""
-    return {'number': number, 'title': title, 'labels': list(labels), 'pull': pull,
+    (time, by a bot, the actor's login). `body` None is an issue with no text (GitHub's null)."""
+    return {'number': number, 'title': title, 'labels': list(labels), 'pull': pull, 'body': body,
             'comments': [c if isinstance(c, dict) else comment(c) for c in comments],
             'events': [{'label': LABEL, 'bot': e[1], 'login': e[2] if len(e) > 2 else ('bot' if e[1] else 'someone'),
                         'createdAt': e[0]} for e in labelled_at]}
@@ -65,14 +68,14 @@ class FakeGh:
         repo = '/'.join(parts[1:3])
         if parts[3:] == ['issues']:
             rows = [{'number': i['number'], 'title': i['title'], 'url': f'https://github.com/{repo}/issues/{i["number"]}',
-                     'comments': len(i['comments']), 'labels': i['labels']}
+                     'comments': len(i['comments']), 'labels': i['labels'], 'body': i['body']}
                     for i in self.repos[repo] if not i['pull']]
             return done(''.join(json.dumps(r) + '\n' for r in rows))
         found = next(i for i in self.repos[repo] if i['number'] == int(parts[4]))
         return done(''.join(json.dumps(row) + '\n' for row in found[parts[5]]))   # comments or events
 
 
-def run(repos, mode='list', config=None, fail=None, user=None, gh=None):
+def run(repos, mode='list', config=None, fail=None, user=None, gh=None, template=None):
     gh, lines = gh or FakeGh(repos, fail, user), []
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'issues.json')
@@ -80,7 +83,8 @@ def run(repos, mode='list', config=None, fail=None, user=None, gh=None):
             with open(path, 'w', encoding='utf-8') as f:
                 f.write(config if isinstance(config, str) else json.dumps(config))
         env = {'GITHUB_OUTPUT': os.path.join(tmp, 'out'), 'GITHUB_STEP_SUMMARY': os.path.join(tmp, 'summary')}
-        code = oq.cli(['--config', path, '--repo', 'acme/web', '--mode', mode], env=env, gh=gh, out=lines.append)
+        argv = ['--config', path, '--repo', 'acme/web', '--mode', mode] + (['--template', template] if template else [])
+        code = oq.cli(argv, env=env, gh=gh, out=lines.append)
         def read(p):
             if not os.path.exists(p):
                 return ''
@@ -400,6 +404,91 @@ class Failures(unittest.TestCase):
         code, writes, outputs, _, lines = run(REPO, config='{ nope')
         self.assertEqual((code, writes, outputs), (1, [], {}))
         self.assertIn('could not be read', lines[0])
+
+FULL = '\n'.join(TEMPLATE_CASES[0]['body'])   # a body that follows the template
+
+
+class TemplateCases(unittest.TestCase):
+    """Which template parts does each shared case lack (template-cases.json)?"""
+
+    def test_template_cases(self):
+        self.assertGreater(len(TEMPLATE_CASES), 10)
+        for case in TEMPLATE_CASES:
+            body = case['body'] if isinstance(case['body'], str) else '\n'.join(case['body'])
+            with self.subTest(case['name']):
+                self.assertEqual(oq.template_gaps(body), case['missing'])
+
+    def test_no_text_lacks_every_part(self):
+        self.assertEqual(oq.template_gaps(None), ['recommendation', 'options', 'if no answer', 'not checked'])
+
+    def test_the_parts_are_named_in_one_order(self):
+        names = {name for case in TEMPLATE_CASES for name in case['missing']}
+        self.assertEqual(names, set(oq.TEMPLATE_PARTS))
+
+
+class TemplateReport(unittest.TestCase):
+    """Does the step say which parts each waiting question lacks, without failing or writing anything?"""
+
+    REPOS = {'acme/web': [
+        issue(1, 'Owner question: full', body=FULL),
+        issue(2, 'Owner question: bare', body='Which one?'),
+        issue(3, 'Owner question: answered', body='Which one?', comments=['Owner decision: a']),
+        issue(4, 'Owner question: no text'),
+    ]}
+
+    def test_reports_the_missing_parts_of_each_waiting_question(self):
+        code, writes, outputs, summary, lines = run(self.REPOS)
+        self.assertEqual((code, writes, outputs['count']), (0, [], '3'))
+        self.assertEqual(json.loads(outputs['incomplete']), [
+            {'repo': 'acme/web', 'number': 2, 'missing': ['recommendation', 'options', 'if no answer', 'not checked']},
+            {'repo': 'acme/web', 'number': 4, 'missing': ['recommendation', 'options', 'if no answer', 'not checked']},
+        ])
+        self.assertIn('| Issue | Title | Template |', summary)
+        self.assertIn('| [acme/web#1](https://github.com/acme/web/issues/1) | Owner question: full | ok |', summary)
+        self.assertIn('| Owner question: bare | lacks: recommendation, options, if no answer, not checked |', summary)
+        self.assertIn('template: acme/web#2 lacks recommendation, options, if no answer, not checked', lines)
+        self.assertFalse(any('#1 lacks' in line or '#3' in line for line in lines if line.startswith('template:')))
+
+    def test_label_mode_reports_too_and_labels_as_before(self):
+        code, writes, outputs, _, _ = run(self.REPOS, mode='label')
+        self.assertEqual(code, 0)
+        self.assertEqual([w[1] for w in writes], [f'repos/acme/web/issues/{n}/labels' for n in (1, 2, 4)])
+        self.assertEqual([q['number'] for q in json.loads(outputs['incomplete'])], [2, 4])
+
+    def test_off_reports_nothing(self):
+        code, writes, outputs, summary, lines = run(self.REPOS, template='off')
+        self.assertEqual((code, writes, outputs['count'], outputs['incomplete']), (0, [], '3', '[]'))
+        self.assertIn('| Issue | Title |\n', summary)
+        self.assertNotIn('Template', summary)
+        self.assertFalse(any(line.startswith('template:') for line in lines))
+
+    def test_a_body_cannot_reach_the_log_or_the_summary(self):
+        body = '::error::x\n| y |\nRecommendation: ::warning::z'
+        code, _, outputs, summary, lines = run({'acme/web': [issue(1, 'Owner question: q', body=body)]})
+        self.assertEqual(code, 0)
+        self.assertFalse(any('::' in line for line in lines))
+        self.assertNotIn('::', summary)
+        self.assertNotIn('::', outputs['incomplete'])
+
+    def test_the_question_list_output_keeps_its_fields(self):
+        _, _, outputs, _, _ = run(self.REPOS)
+        self.assertEqual(set(json.loads(outputs['questions'])[0]), {'repo', 'number', 'title', 'url', 'labelled'})
+
+
+class TemplateDoc(unittest.TestCase):
+    def test_the_documented_example_passes_the_check(self):
+        """docs/fork/owner-questions.md: the filled example follows its own template."""
+        with open(DOC, encoding='utf-8') as f:
+            text = f.read()
+        example = text.split('<!-- example -->', 1)[1].split('```markdown\n', 1)[1].split('```', 1)[0]
+        self.assertEqual(oq.template_gaps(example), [])
+
+    def test_the_documented_parts_are_the_checked_ones(self):
+        with open(DOC, encoding='utf-8') as f:
+            text = f.read()
+        for name in oq.TEMPLATE_PARTS:
+            with self.subTest(name):
+                self.assertIn(f'`{name}`', text)
 
 
 class Readme(unittest.TestCase):
