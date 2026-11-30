@@ -2160,6 +2160,21 @@ you last opened the thread (upstream's unread rule; a run you stopped does not c
 thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
 plain row too.
 
+The same switch puts the card's badge on the phone's app icon ([#879](https://github.com/scuttletoby/t3code/issues/879)
+item 15 part 2, `apps/mobile/src/fork/assistantIconBadge`): the icon shows **1** while the thread
+holding the assistant role has a badge (Waiting on you or New reply, the card's own rule), and the
+count goes away when it has none. It follows the assistant on every screen, not only Home, and does
+not need the calm view. Over several connected servers it is 1 when any one's assistant has a badge.
+It sets a count only while the switch is on, a thread holds the assistant role and notifications
+may show a badge (iOS: badges allowed for the app; Android: notifications allowed, and the
+launcher draws it if it draws counts); it checks the permission again when the app comes back to
+the front. Otherwise it leaves the icon alone, except that it clears a count it set itself: turning
+the switch off, the role going away or badges being turned off clears it. It never writes 0 over a
+count it did not set (upstream's mobile code sets none today). Whether the icon shows a count it set
+is kept in the fork's key-value store, so after a reload or a restart it still clears that count
+and does not set it twice. One import and one entry in upstream's app services in `App.tsx` hold
+the seam lines.
+
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
 `.github/fork-seams.json`): the hook call and its props spread in `HomeScreen.tsx`, and
