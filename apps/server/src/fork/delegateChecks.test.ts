@@ -199,8 +199,8 @@ describe("fork delegation checks: runs again", () => {
     Effect.gen(function* () {
       const checks = yield* DelegateChecks.make(host);
       // A target without options reads nothing on a retry; a new thread reads the settings for
-      // its MCP profile (launchMcpProfile.ts), its outside input mark (outsideInputMarks.ts) and
-      // the model policy (off: nothing more).
+      // its MCP profile (launchMcpProfile.ts), its outside input mark (outsideInputMarks.ts), the
+      // account order (empty: nothing more) and the model policy (off: nothing more).
       const fresh = yield* checks.beforeCreateThread({
         isRetry: false,
         child,
@@ -209,7 +209,7 @@ describe("fork delegation checks: runs again", () => {
         target,
       });
       assert.deepStrictEqual(fresh, { target });
-      assert.strictEqual(reads.count, 3);
+      assert.strictEqual(reads.count, 4);
       const result = yield* checks.beforeCreateThread({
         isRetry: true,
         child,
@@ -238,7 +238,7 @@ describe("fork delegation checks: runs again", () => {
         target: withAgent,
       });
       assert.deepStrictEqual(before, { target: withAgent });
-      assert.strictEqual(reads.count, 3, "the retries read nothing");
+      assert.strictEqual(reads.count, 4, "the retries read nothing");
     }).pipe(Effect.provide(settingsCounted(reads))),
   );
 });
@@ -543,8 +543,9 @@ describe("fork delegation checks: a child's own options", () => {
     Effect.gen(function* () {
       const checks = yield* DelegateChecks.make(host);
       const own = agentTarget([effort]);
-      // create_threads reads settings three times per thread: its MCP profile check, its outside
-      // input mark and the model policy (off here, so no provider is read).
+      // create_threads reads settings four times per thread: its MCP profile check, its outside
+      // input mark, the account order (empty here, so no pace is read) and the model policy (off,
+      // so no provider is read).
       const cases = [requested, undefined, { options: [effort] }];
       for (const req of cases) {
         const created = yield* checks.beforeCreateThread({
@@ -556,14 +557,14 @@ describe("fork delegation checks: a child's own options", () => {
         });
         assert.strictEqual(created.target, own);
       }
-      assert.strictEqual(reads.count, 3 * cases.length);
+      assert.strictEqual(reads.count, 4 * cases.length);
       const named = { model: "m", options: [agent] };
       assert.strictEqual(yield* checks.remoteTarget(named), named);
       const unnamed = { options: [agent] };
       assert.strictEqual(yield* checks.remoteTarget(unnamed), unnamed);
       assert.strictEqual(
         reads.count,
-        3 * cases.length + 2,
+        4 * cases.length + 2,
         "a remote target reads settings once, for the model policy alone",
       );
     }).pipe(Effect.provide(settingsCounted(reads))),
