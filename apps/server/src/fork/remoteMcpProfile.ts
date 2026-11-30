@@ -27,6 +27,7 @@ import {
   makeThreadMcpProfiles,
 } from "./claudeMcpProfile.ts";
 import { remoteStarterPick } from "./delegateMcpProfile.ts";
+import { makeOutsideInputCarry } from "./outsideInputMarks.ts";
 import { readForkFeatures } from "./forkFeatures.ts";
 import {
   MCP_PROFILE_REMOTE_DRIVERS,
@@ -58,6 +59,7 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
   const store = yield* makeStarterPickStore;
   const http = yield* HttpClient.HttpClient;
   const forwarding = yield* PeerForwarding.PeerForwarding;
+  const outsideInput = yield* makeOutsideInputCarry();
   return Effect.fn("RemoteMcpProfile.carry")(function* (
     parent: LineageThread,
     scope: McpInvocationContext.McpThreadInvocationScope,
@@ -79,6 +81,13 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     },
   ) {
     const { environmentId } = target;
+    // A parent marked outside input sends nothing: the machine there holds no mark of it.
+    yield* outsideInput.refuse(
+      parent,
+      "a task delegated to another machine",
+      "Delegate the task on this machine (its sub-agent keeps the mark through this thread).",
+      "the task was not sent",
+    );
     const unknown = (refusal: { readonly reason: string }) =>
       new OrchestratorMcpFailure({
         code: "invalid_request",

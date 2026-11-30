@@ -33,6 +33,11 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # while agents post as the owner's login, an override from it proves no person). A listed login's override clears every
 # lens report older than it, blockers too, in any round; so the fork lists none until agents post under their own GitHub
 # App identity (issue #916), or an agent's routine vouch for a read would count as a person's decision (issue #1287).
+# The change that first lists a login must also make the gate ignore that login's override comments posted before the
+# listing (comment time older than the base commit that adds the login): agents have posted overrides as the owner's
+# login, and once it is listed every one of them would at once clear older reports and pass the round cap. The gate
+# reads no listing time today, so that change adds the input and a shared review.vectors.json case for it ("an
+# override older than the listing of its author does not count").
 OPTIONAL = ('override_authors',)
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20

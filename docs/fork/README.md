@@ -76,6 +76,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
 | [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
 | [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
@@ -249,8 +250,19 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
 - `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
-  read an order. Remote handoffs and `create_threads` read no account order yet, neither a
-  project's nor the server's.
+  read an order.
+- An agent's `t3_thread_launch` (from a thread on this server) that names no model follows the
+  same order: on a spent account the thread starts on the first account in the order with room
+  that lists the same model, takes the same options unchanged, is not turned off for the project
+  and offers the runtime mode the thread starts at. The reply's `modelSelection` shows the account
+  it got; the move, or why none was possible, goes to the server log. A launch that names its
+  model, a retry of an accepted launch, the owner's own launches and those a linked machine sends
+  keep their account. Under `modelPolicy` `enforce` a launch that names no model is refused before
+  the order is read, so the order moves only launches under a policy that is off or `advise` (the
+  moved launch keeps its driver, model and options, so the policy is not asked again). A model only
+  the folder's own provider config adds is not looked for on another account: such a launch stays.
+- Remote handoffs and `create_threads` read no account order yet, neither a project's nor the
+  server's.
 
 Set: **Settings → Fork**, section Plan usage pacing, "Account order", or in `settings.json`:
 `"accountOrder": ["claude_main", "claude_second"]`. A bad entry or a repeat is dropped on read (no
@@ -659,7 +671,9 @@ full id); a skill that runs inline and names neither runs on the session's model
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
 plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
 server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
-`enforce` and runs with a note in `advise`. A slash command that expands a skill (`/name` in a turn's
+`enforce` and runs with a note in `advise`. So is a name in more than one of the managed, config
+and project folders unless every copy reads and runs the same model and effort (#987): T3's list
+passes over a copy it cannot parse, and Claude Code may run another copy than the first one T3 lists. A slash command that expands a skill (`/name` in a turn's
 text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
 (`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
 find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
@@ -1916,8 +1930,8 @@ restart).
 Lanes under a project's orchestrator
 ([#1156](https://github.com/scuttletoby/t3code/issues/1156)): the orchestrator stays the one thread
 the person talks to, and each lane (a long-lived child thread) owns one kind of work, such as the
-pull request queue, with its own workers. So far: the settings, and the lane store below. No tool
-starts a lane yet (part 3), so no lane runs.
+pull request queue, with its own workers. So far: the settings, the lane store and the lane tools
+below.
 
 - `enabled` (off): no lane can be switched on, whatever is defined.
 - `definitions`: changes to the lanes that exist. The built-in lanes `pr-queue` (owns `pr`) and
@@ -1970,6 +1984,32 @@ names are looked up as the file's own keys only, so a name like `constructor` fi
 records name the lane a run worked for (a lane's thread, or one of its workers) in `lane`; for a
 stopped lane, only runs that ended by its stop.
 
+**The lane tools** (part 3), in the T3 tool group `lanes`, are listed and callable only while
+`enabled` is on (off: hidden from `tools/list` and `tool_search`, refused when called). Each acts on
+the calling thread's project, and each repeats safely:
+
+- `lane_start`: switches a defined lane on with a thread of the project acting for it (usually a
+  child the orchestrator started with `delegate_task`; a thread acts for at most one running lane,
+  and never for a lane it starts itself), and returns its generation. That thread passes the lane
+  and generation to `lane_claim` and `lane_release`; a thread that is not the lane's current one
+  is refused.
+- `lane_stop`: switches a lane off and releases its claims. The thread that started the lane stops
+  it (another lane's thread or worker is refused with `not-starter`); once that thread is no longer
+  a live thread of the project (deleted, or moved to another project), or none is recorded, any
+  thread of the project stops it, so a lane never outlives everyone who may stop it.
+- `lane_board`: every defined lane (`off` when it never ran, `undefined` when settings no longer
+  define it) with its thread and generation, the claims (stale ones marked), the escalations
+  waiting and each lane's last 3 notes, and who started each lane (`startedBy`). Settings that
+  cannot be read: refused with `settings-unreadable` (not `lanes-off`), not a board of `undefined`
+  lanes.
+
+Rollback: the lane file keeps its version 1 with `startedBy` as an optional key. A server from
+before it decodes the file and drops the key on its next write; that lane then has no starter
+recorded, so any thread of the project may stop it (as before the key existed). Nothing is lost
+or locked.
+
+- `lane_claim`, `lane_release`: from the lane's thread, one owner per item, as the store above.
+
 ```json
 {
   "lanes": {
@@ -2011,6 +2051,73 @@ then a bad setting, then the computer, then the project.
     "computers": { "<environment id>": { "offUntil": "2026-12-01T08:00:00Z" } },
     "projects": ["<project id>"]
   }
+}
+```
+
+### `server.hostToolsOutsideInput`
+
+Threads marked **outside input** ([#885](https://github.com/scuttletoby/t3code/issues/885), design
+[host-tools.md](host-tools.md) §4.3 rule 9): threads that mostly read outside text (outside
+contributions, public issues, web research). Such a thread gets the host tools that only read
+(`host_status`, `host_list`, `host_stat`, `host_read`, `host_search`, `host_observe`) and no tool that
+writes or acts. No host tool exists yet, so nothing checks a call against it yet; the thread-menu pick
+and marks set by a launcher for outside work come later.
+
+The mark follows the threads a marked thread starts, at any depth:
+
+- A `delegate_task` child and a `t3_thread_transfer` fork reach it through their parent.
+- A thread started with `t3_thread_launch` or `create_threads`, or a fork of another thread, is
+  marked itself before it is made, as the assistant's launches are marked. When that mark cannot
+  be saved (past the 500 marks, or a settings file that cannot be written), the thread is not
+  started: it would get the write tools.
+- A start that cannot carry the mark is refused: a scheduled task whose runs start a new thread
+  (bind it to the thread instead), and a thread, a scheduled task or a delegated task on another
+  machine (that machine reads its own settings). With `"*"` set these are refused for every thread
+  too: `*` does not reach another machine, and a task's runs would lose it with `*`.
+- While any thread is marked, a thread with a thread above it the server cannot read at all (gone
+  from the store, a repeat, past 64 deep) counts as marked: the marks above it cannot be checked.
+  With no thread marked (the default `{}`), nothing is refused and nothing is marked.
+
+When a thread is deleted, its children keep running. A deleted marked thread's mark moves to its
+live children and forks first (through deleted ones, to the nearest live ones), in the same save
+that removes its own mark; the deleted thread then counts as unmarked, and the check reads through
+it to the threads above. This happens when it is deleted and, for threads already deleted, when the
+server starts, so the 500 marks do not fill with gone threads. When that save is refused (past the
+500 marks) or the store cannot be read, the marks stay as they are (the children still reach the
+deleted thread's mark), the server logs it, and the next server start tries again. A mark for a
+thread the server does not have is kept (a launch marks its thread before making it).
+
+Not covered:
+
+- What a marked thread asks an existing thread to do, running or idle: `t3_thread_send` (an idle
+  thread starts a new turn), `t3_thread_transfer` `merge_back` (a marked thread's changes go into
+  another thread's worktree), a change to a task bound to another thread.
+- A mark set later does not reach back: threads a thread launched (`t3_thread_launch`,
+  `create_threads`) and unbound scheduled tasks it made before it was marked stay unmarked, and so
+  do threads started under `"*"` once `"*"` is removed (`*` is not carried). A `create_threads`
+  retry of a creation already accepted sends its prompt into the existing thread, as it is.
+
+A launcher that marks threads for outside work must refuse the launch when saving the mark fails,
+never start the thread unmarked.
+
+The value maps a thread id to `true`; `"*"` marks every thread. Only the person can change it. A
+save changes one mark per thread: `true` marks it, `null` removes the mark, and a save for one thread
+never touches another's mark, so two windows marking different threads keep both. A save that names
+an id with spaces at the ends, a blank id, or a value other than `true` or `null` is refused, and so
+is a save past 500 marks (remove old marks first; none is dropped to make room).
+
+A value written another way in the file reads so that no thread loses its mark, with a warning: an
+id with spaces at the ends is read trimmed, a mark whose value is not `true` (`false` included) reads
+as marked, and a list of ids reads as those ids. A value that names no thread it can trust (`null`,
+text, a number, a list with an item that is not text) reads as every thread. The next save writes
+the marks it was read as, and a mark for the thread id `__proto__` is kept like any other.
+`hostToolsAccess` checks it last, after the project: a write tool is refused (`outsideInput`) when
+the call names no thread, the calling thread or one above it is marked, or (while any thread is
+marked) a thread above it cannot be read.
+
+```json
+{
+  "hostToolsOutsideInput": { "<thread id>": true }
 }
 ```
 
@@ -2097,8 +2204,8 @@ for a task of that provider; only an empty one keeps every task. A typo there is
 value that is not a list, or a list of only bad entries, reads as `[]` (with a warning in the server
 log), so with the gate on that
 project's tasks are held or run at a lower effort, never moved; a well-formed id the server has no
-account for is kept and moves nothing. Remote handoffs and
-`create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
+account for is kept and moves nothing. An agent's `t3_thread_launch` reads it as `delegate_task`
+does. Remote handoffs and `create_threads` read no account order yet, neither the project's nor the server's. Not set: the server's. It
 is read and saved as the server's is: a bad entry or a repeat is dropped on read, a value that is
 not a list reads as empty (nothing moves by order there, never by the server's order), and a save with
 either is refused. A project save that leaves this key out (an older client) keeps the stored
@@ -2165,6 +2272,19 @@ object, so the list is exactly upstream's. Two upstream files hold the seam line
 `.github/fork-seams.json`): the hook call and its props spread in `HomeScreen.tsx`, and
 `<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
 count upstream's order.
+
+The phone sets roles in the same place, below the switch: **Thread roles** (one section per connected
+machine that has the setting, with the machine's name when there are several). Each row is a role:
+the assistant, then one orchestrator per project that is not archived (a scratch project gets none),
+then any other pointer (an archived or unknown project), so it can be removed. A row names the
+thread that holds it, or None, and the same mark as the web list when that thread cannot hold it now.
+Tapping a row opens the threads that would hold the role (live, unarchived top-level threads; for an
+orchestrator, of its project), newest first, at most 20, and Remove role when one holds it. A pick is
+one settings save: it gives that role alone to the thread (its old holder loses it), and Remove
+clears that one pointer. Without the right to change the machine's settings the rows only show. The
+phone's thread rows have no Role menu entry, which would need new seam lines. The list rules
+(`roleSlots`, `roleCandidates`, `setRolePatch`, and the web list's `roleListEntries`) live in
+`@t3tools/client-runtime/state/thread-roles`, shared with the web Settings list.
 
 ### `client.ownerQuestionsPage`
 

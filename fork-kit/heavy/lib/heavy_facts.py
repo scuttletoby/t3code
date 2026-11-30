@@ -972,16 +972,43 @@ def debt(rule, learned, piece, total_mb):
     return max(0, cost - d)
 
 
-def scope_demand(host, folder):
-    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended."""
+def empty_cgroup(folder):
+    """True when the kernel says no process is left in a cgroup folder or below it (cgroup.events: populated 0).
+    systemd can keep such a scope active long after its last process ended (systemd 255 does with a tmux pane's
+    tmux-spawn-*.scope: hundreds of them below one agent slice once owed a whole agent each, 67 GB, and refused every
+    start: the fork-kit heavy empty-scopes fix). A missing, unreadable or garbled file is not empty: the scope is
+    still counted (fail closed). A scope never gains a process back: systemd-run --scope (T3's agents, heavy's jobs)
+    moves itself in before the scope's folder can be listed."""
+    try:
+        text = _read(folder + '/cgroup.events', 4096)
+    except OSError:
+        return False
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == 'populated':
+            return words[1] == '0'
+    return False
+
+
+def scope_demand(host, folder, empty=None):
+    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
+    left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
+    scope is read in read_machine, and a live ticket owes its cost however its scope reads."""
     d = rd.read_piece_demand(host, 'v2', cg(folder))
-    return False if d['gone'] else d['demandMb']
+    if d['gone']:
+        return False
+    if empty_cgroup(folder):
+        if empty is not None:
+            empty.append(folder)
+        return False
+    return d['demandMb']
 
 
-def other_users(rule, host, uid, heavy_rel, owners, base):
+def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
     """The other users' heavy jobs and T3 agent scopes, from their user managers' cgroups (readable by every user):
     (pieces, jobs, agents, blind, notes). A folder that exists but cannot be listed is a note and 'blind'. owners gets
-    {pid: base + the piece's index} for their processes (count_in_reservations)."""
+    {pid: base + the piece's index} for their processes (count_in_reservations); `empty` the scopes with no process
+    left (scope_demand)."""
     pieces, jobs, agents, blind, notes = [], 0, 0, [], []
     try:
         names = sorted(os.listdir(ROOT + USERS))
@@ -1003,7 +1030,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
             blind.append(f'{box} cannot be listed ({e.strerror})')
             continue
         for n in scopes:
-            demand = scope_demand(host, f'{box}/{n}')
+            demand = scope_demand(host, f'{box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{box}/{n}'), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
@@ -1011,7 +1038,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
         found, _box, more = agent_scopes(manager)
         notes += [f'user {m.group(1)}: {n}' for n in more]
         for s in found:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})
@@ -1141,7 +1168,7 @@ def read_machine(rule, where, carry, now):
     full = tier != 'basic'
     heavy_rel = '/' + slice_path(where['slice'])
     heavy_box = manager + heavy_rel
-    pieces, running, waiting, owners, ticketed = [], 0, 0, {}, set()
+    pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
@@ -1171,7 +1198,7 @@ def read_machine(rule, where, carry, now):
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
         for n in plain:
-            demand = scope_demand(host, f'{heavy_box}/{n}')
+            demand = scope_demand(host, f'{heavy_box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
@@ -1182,13 +1209,14 @@ def read_machine(rule, where, carry, now):
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
         for s in scopes:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})   # no kind label: a writer
                 agents += 1
     if full:
-        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces))
+        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
+                                                                  empty)
         notes += more_notes
         pieces += more
         running, agents = running + jobs, agents + other_agents
@@ -1197,6 +1225,9 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
+    if empty:
+        notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
+                     f'systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}')
     learned_notes = []
     learned = where['learned'](learned_notes)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
