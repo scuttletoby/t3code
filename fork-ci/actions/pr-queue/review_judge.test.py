@@ -335,7 +335,7 @@ class Rounds(unittest.TestCase):
             'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
             'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
             'agents post under their own GitHub App identity, issue #916)',))
-        self.assertNotIn('override comment `', r.problems[0])   # never tells an agent to write one (#1287)
+        self.assertNotIn('override comment', r.problems[0])   # names no override as the way out (#1287)
         r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
         self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
                       'than every lens comment', r.problems[0])
