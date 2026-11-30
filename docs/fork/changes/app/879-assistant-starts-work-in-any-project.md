@@ -2,4 +2,4 @@
 - Why: The owner said yes to the assistant starting work without a tap (#158).
 - Setting: `server.threadRoles`
 - Default: always (only the thread the person named the assistant)
-- PR: [#879](https://github.com/scuttletoby/t3code/issues/879)
+- PR: [#1514](https://github.com/scuttletoby/t3code/pull/1514)
