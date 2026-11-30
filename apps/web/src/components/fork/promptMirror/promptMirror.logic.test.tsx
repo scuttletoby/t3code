@@ -7,6 +7,8 @@ import type {
   ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
+import type { ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 const env = vi.hoisted(() => ({ primary: "env-a" as string | null, token: null as string | null }));
@@ -25,8 +27,10 @@ vi.mock("../../../environments/primary/desktopAuth", () => ({
 const { readPromptMirror } = await import("./promptMirrorApi");
 const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptMirrorItems } =
   await import("./promptMirrorItems");
+const { PromptMirrorAnswer, PromptMirrorMachineName } = await import("./PromptMirrorAnswer");
 const {
   nextPromptMirrorRead,
+  promptMirrorAnswerCard,
   promptMirrorEntries,
   readPromptMirrorWith,
   PROMPT_MIRROR_POLL_IDLE_MS,
@@ -51,9 +55,22 @@ const entry = (
     ...patch,
   }) as MirrorEntry;
 
+type AnswerCard = Parameters<typeof promptMirrorItems>[2];
+
 /** The cards with this app connected to `connected` (none by default). */
-const cards = (entries: ReadonlyArray<MirrorEntry>, connected: ReadonlyArray<string> = []) =>
-  promptMirrorItems(entries, new Set(connected) as unknown as ReadonlySet<EnvironmentId>);
+const cards = (
+  entries: ReadonlyArray<MirrorEntry>,
+  connected: ReadonlyArray<string> = [],
+  answerCard?: AnswerCard,
+) =>
+  promptMirrorItems(
+    entries,
+    new Set(connected) as unknown as ReadonlySet<EnvironmentId>,
+    answerCard,
+  );
+
+const text = (node: ReactNode) =>
+  typeof node === "string" ? node : renderToStaticMarkup(node).replaceAll("&#x27;", "'");
 
 const mirror = (entries: ReadonlyArray<MirrorEntry>, threadId = "thread-parent") =>
   ({ threadId, entries }) as unknown as PromptMirror;
@@ -103,6 +120,75 @@ describe("prompt mirror cards", () => {
         "Only you can answer it, in the task's own thread on that machine. Never paste the value in chat.",
       );
     }
+  });
+
+  it("a secret or pairing card answered here holds the task's own card and says where it goes", () => {
+    const asked: MirrorEntry[] = [];
+    // The machine's name is this app's own for the machine the card is bound to, not the label
+    // the parent's server sent (here "Studio" for the entry that says "Build box").
+    const card = (value: MirrorEntry) => {
+      asked.push(value);
+      if (value.kind !== "secret" && value.kind !== "pairing") return null;
+      return { card: <span>card</span>, machine: value.machine === null ? "Home" : "Studio" };
+    };
+    const items = cards(
+      [
+        entry({ kind: "secret", label: "GitHub token", promptId: "s-1" }),
+        entry({
+          kind: "pairing",
+          label: "Pair Build box",
+          promptId: "p-1",
+          machine: { environmentId: "env-b", label: "Build box" },
+        }),
+        entry({ kind: "question", promptId: "q-1", label: null }),
+      ],
+      [],
+      card,
+    );
+    expect(items.map((item) => text(item.description))).toEqual([
+      "Only you can answer it, here or in the task's own thread. It goes from this app straight to Home, never through the agents. Never paste the value in chat.",
+      "Only you can answer it, here or in the task's own thread. It goes from this app straight to Studio, never through the agents. Never paste the value in chat.",
+      "Answer it in the task's own thread on that machine.",
+    ]);
+    expect(items[0]!.children).toEqual(<span>card</span>);
+    expect(items[2]!.children).toBeUndefined();
+    // A question or approval is answered on upstream's own cards; the answer card is not asked.
+    expect(asked.map((value) => value.kind)).toEqual(["secret", "pairing"]);
+  });
+
+  it("a secret card answered there keeps its text and holds no card", () => {
+    const [secret] = cards([entry({ kind: "secret", promptId: "s-1" })], [], () => null);
+    expect(secret!.description).toBe(
+      "Only you can answer it, in the task's own thread on that machine. Never paste the value in chat.",
+    );
+    expect(secret!.children).toBeUndefined();
+  });
+
+  it("the answer card is the task's own card on its machine, only for a connected machine", () => {
+    const connected = ["env-a", "env-b"] as never;
+    const linked = entry({
+      kind: "secret",
+      promptId: "s-1",
+      machine: { environmentId: "env-b", label: "Build box" },
+    });
+    const here = promptMirrorAnswerCard(REF, connected)(linked) as unknown as Record<
+      "card" | "machine",
+      { type: unknown; props: unknown }
+    >;
+    const node = here.card;
+    expect(node.type).toBe(PromptMirrorAnswer);
+    // The banner names the machine the card is bound to, by its id here.
+    expect(here.machine.type).toBe(PromptMirrorMachineName);
+    expect(here.machine.props).toEqual({ environmentId: "env-b" });
+    expect(node.props).toEqual({
+      answer: {
+        threadRef: { environmentId: "env-b", threadId: "thread-child" },
+        kind: "secret",
+        promptId: "s-1",
+      },
+    });
+    expect(promptMirrorAnswerCard(REF, ["env-a"] as never)(linked)).toBeNull();
+    expect(promptMirrorAnswerCard(REF, connected)(entry())).toBeNull();
   });
 
   it("a task whose prompts are not known shows a card with the reason, never nothing", () => {
