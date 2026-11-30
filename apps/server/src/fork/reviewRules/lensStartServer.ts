@@ -228,6 +228,8 @@ export interface LensStartRounds {
 
 /** The pause between two tries of a round message whose receiver waits for a slot. */
 const ROUND_SEND_PAUSE = Duration.seconds(5);
+/** How often a waiting round message reads its pull request's head from GitHub (the shared 5000-an-hour budget). */
+const ROUND_HEAD_READ_GAP = Duration.minutes(1);
 
 /** `rounds` absent: a lens report takes no round step (lens_arm and lens_start as before). */
 export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
@@ -799,10 +801,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   });
 
   /**
-   * One report's view of its pull request for the round step (roundRun.ts): the reads are lens_arm's, as the
-   * reporter; the writers are the parent's open direct children that link the pull request and are no lens child.
-   * Any other thread (one the parent did not start, a lens's own sub-agent, the parent's own parent) is never sent
-   * the fix.
+   * One report's view of its pull request for the round step (roundRun.ts), read as the reporter. The writer is an
+   * open direct child of the parent, no lens child, that linked the pull request before the round's first lens
+   * started (a plain delegate_task lens links it later). Threads the parent did not start are never sent the fix.
    */
   const roundPullOf = (
     world: LensWorld,
@@ -818,6 +819,21 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       args.children.flatMap((child) => (child.childThreadId === null ? [] : [child.childThreadId])),
     );
     const repo = world.repo?.toLowerCase() ?? null;
+    // The round: the parent's lens children of this head, the reporter's; it began when the first of them started.
+    const head = args.children
+      .find((child) => child.childThreadId === args.reporter)
+      ?.prs.find((pull) => pull.number === args.pr)?.head;
+    const roundStarts = args.children
+      .filter(
+        (child) =>
+          child.parentThreadId === args.parent &&
+          child.prs.some((pull) => pull.number === args.pr && pull.head === head),
+      )
+      .map((child) => Date.parse(child.startedAt))
+      .filter((at) => !Number.isNaN(at));
+    const roundStart = roundStarts.length === 0 ? null : Math.min(...roundStarts);
+    const linkedBeforeRound = (linkedAt: string) =>
+      roundStart === null || Date.parse(linkedAt) < roundStart;
     return {
       step: readRoundStep(armWorldOf(world, args.reporter), args.pr),
       writers:
@@ -835,7 +851,8 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
                         (link) =>
                           link.number === args.pr &&
                           link.source !== "stack-dismissed" &&
-                          link.repository.toLowerCase() === repo,
+                          link.repository.toLowerCase() === repo &&
+                          linkedBeforeRound(link.linkedAt),
                       ),
                   )
                   .map((shell) => shell.id),
@@ -1076,7 +1093,10 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           store: yield* RoundSends.make(config.stateDir),
           deliver: rounds.deliver,
           pause: Effect.sleep(ROUND_SEND_PAUSE),
-          // Before each retry: the head as the reporter reads it (it may be settled; its project still reads).
+          headEvery: Math.round(
+            Duration.toMillis(ROUND_HEAD_READ_GAP) / Duration.toMillis(ROUND_SEND_PAUSE),
+          ),
+          // Before a retry: the head as the reporter reads it (it may be settled; its project still reads).
           headOf: (record) =>
             worldFor({
               threadId: ThreadId.make(record.reporter),

@@ -1,8 +1,8 @@
 /**
  * Fork: the review round's sends (roundRun.ts) in `<stateDir>/review-round-sends.json`: one record per step (a fix:
  * per head and finding set), naming the one thread it goes to and whether it went. A record still `pending` after a
- * restart is sent again on start. A missing or unreadable file is none known; the newest 500 are kept. A failed write
- * is only logged: the message ids still keep a receiver from hearing one message twice.
+ * restart is sent again on start. A missing or unreadable file is none known; the newest 500 are kept, and every
+ * pending one. A failed write is only logged: the message ids still keep a receiver from hearing one message twice.
  */
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Effect from "effect/Effect";
@@ -47,6 +47,19 @@ const StoreFile = Schema.Struct({
 const decodeFile = Schema.decodeUnknownOption(Schema.fromJsonString(StoreFile));
 const encodeFile = Schema.encodeEffect(Schema.fromJsonString(StoreFile));
 
+/** The newest {@link MAX_ROUND_SENDS}, but never a `pending` record: its send still runs, or a restart resumes it. */
+function trimmed(sends: ReadonlyArray<RoundSendRecord>): ReadonlyArray<RoundSendRecord> {
+  let over = sends.length - MAX_ROUND_SENDS;
+  if (over <= 0) return sends;
+  return sends.filter((record) => {
+    if (over > 0 && record.state !== "pending") {
+      over--;
+      return false;
+    }
+    return true;
+  });
+}
+
 export interface RoundSendStore {
   /** Every record kept, the newest last. */
   readonly list: Effect.Effect<ReadonlyArray<RoundSendRecord>>;
@@ -77,7 +90,7 @@ export const make = Effect.fn("RoundSends.make")(function* (stateDir: string) {
     lock.withPermits(1)(
       Effect.gen(function* () {
         const sends = [...(yield* read).filter((r) => r.key !== record.key), record];
-        yield* encodeFile({ version: 1, sends: sends.slice(-MAX_ROUND_SENDS) }).pipe(
+        yield* encodeFile({ version: 1, sends: trimmed(sends) }).pipe(
           Effect.flatMap((contents) => writeFileStringAtomically({ filePath, contents })),
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
