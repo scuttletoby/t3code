@@ -36,11 +36,6 @@
       "Issue1387Round3Test",
       "test_issue_1436_cases_name_what_was_read"
     ],
-    "fork-kit/agent-guards/tests/leak-guard.test.py": [
-      "RoundOnePostTest",
-      "RoundTwoPostTest",
-      "RoundTwoPushTest"
-    ],
     "fork-kit/agent-guards/tests/repro-1387-r2.sh": ["repro-1387-r2.sh"],
     "fork-kit/agent-guards/tests/repro_1387_r2.py": ["repro_1387_r2.py"],
     "fork-kit/claude-login/tests/claude-login.test.py": ["RoundTwoTest"],
