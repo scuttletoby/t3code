@@ -947,6 +947,47 @@ nplan beta
 check "nightly: an unknown channel is refused, nothing planned" \
   eval '[[ -z "$(out action)" ]] && has "FORK_FOLLOW_CHANNEL is .beta." "$root/report.md"'
 
+# --- plan: the follow config (.github/fork-follow.json at the series head, fork-follow-config.sh) ---
+# cplan ENV-ARGS...: the plan run under `env ENV-ARGS...` (e.g. -u FORK_FOLLOW_CHANNEL). A plan that
+# rebases moves the work copy and every plan fetches upstream into it, so cases start from new_fork.
+cplan() {
+  rm -f "$root/report.md" "$root/plan.out"
+  (cd "$root/work" && REPORT="$root/report.md" GITHUB_OUTPUT="$root/plan.out" env "$@" bash "$dir/fork-follow.sh") > "$root/out" 2>&1
+}
+follow_config() { fork_commit "fork: follow config" "printf '%s\n' '$1' > .github/fork-follow.json"; }
+# A series on stable v0.1.9 that no nightly marks: the nightly channel rebases it onto the newest
+# nightly, the stable channel releases it on v0.1.9.
+new_fork v0.1.9
+cplan -u FORK_FOLLOW_CHANNEL
+check "config: no file and no variable -> the default channel, nightly (rebase onto the nightly)" \
+  eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.10-nightly.20261112.1000 ]]'
+new_fork v0.1.9
+follow_config '{"version": 1, "channel": "stable"}'
+cplan -u FORK_FOLLOW_CHANNEL
+check "config: the file's channel applies where no variable sets one -> stable, release on v0.1.9" \
+  eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+cplan FORK_FOLLOW_CHANNEL=
+check "config: an empty variable counts as unset -> the file's channel" eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+cplan FORK_FOLLOW_CHANNEL=nightly
+check "config: a set variable wins over the file -> nightly, rebase" \
+  eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.10-nightly.20261112.1000 ]]'
+check "config: the plan says the variable was used, not the file" \
+  has "FORK_FOLLOW_CHANNEL (nightly) is used, not .github/fork-follow.json's channel (stable)." "$root/out"
+new_fork v0.1.9
+cplan -u UPSTREAM FORK_FOLLOW_CHANNEL=stable
+check "config: no UPSTREAM and no file -> refused, naming both ways, nothing planned" \
+  eval '[[ -z "$(out action)" ]] && has "No upstream to follow: set UPSTREAM (owner/name) or name \"upstream\" in .github/fork-follow.json" "$root/report.md"'
+follow_config '{"version": 1, "upstream": "up/t3code", "channel": "stable"}'
+cplan -u UPSTREAM -u FORK_FOLLOW_CHANNEL
+check "config: the file's upstream applies where UPSTREAM is unset -> follows it" \
+  eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+new_fork v0.1.9
+follow_config '{"version": 1, "upstream": "up/t3code", "chanel": "stable"}'
+cplan -u UPSTREAM
+check "config: a file it cannot use stops the plan, names the key, nothing planned or fetched" \
+  eval '[[ -z "$(out action)" ]] && has ".github/fork-follow.json at HEAD cannot be used: has keys it does not know: chanel" "$root/report.md" \
+    && ! git -C "$root/work" rev-parse -q --verify refs/upstream-head > /dev/null'
+
 # The fork was made from upstream main at an untagged commit (n3): no nightly contains it yet.
 new_fork "$(upc main)"
 nplan nightly

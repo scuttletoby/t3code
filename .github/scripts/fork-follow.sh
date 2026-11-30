@@ -8,7 +8,8 @@
 # (it was made from that branch). Its base is then that commit, and the plan rebases it onto the
 # newest nightly, which must contain it; while no nightly does, the plan refuses and waits.
 #
-# Environment: FORK_FOLLOW_CHANNEL, UPSTREAM (owner/name), UPSTREAM_URL (git URL of upstream,
+# Environment: FORK_FOLLOW_CHANNEL, UPSTREAM (owner/name; either may come from .github/fork-follow.json
+# at the series head instead, fork-follow-config.sh), UPSTREAM_URL (git URL of upstream,
 # default GitHub), ORIGIN (git remote or URL of this fork, default origin), RUN_SHA (the commit
 # this run's workflow files come from, default HEAD), REPOSITORY (owner/name of this fork, for the
 # advice in reports), REPORT (file that receives the reason when the run cannot go on).
@@ -44,12 +45,10 @@
 # outside_events) and that the list does not delete stops the plan too, naming it.
 set -Eeuo pipefail
 
-: "${UPSTREAM:?owner/name of the upstream repository}"
 REPORT="${REPORT:-fork-follow-report.md}"
 OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 ORIGIN="${ORIGIN:-origin}"
 REPOSITORY="${REPOSITORY:-${GITHUB_REPOSITORY:-this repository}}"
-upstream_url="${UPSTREAM_URL:-https://github.com/$UPSTREAM.git}"
 reported=""
 
 # quoted TEXT...: the lines of TEXT as they are, for a report GitHub renders (an issue comment): a
@@ -95,6 +94,13 @@ head="$(git rev-parse HEAD)"
 run_sha="${RUN_SHA:-$head}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/fork-channel.sh"
+# The follow config at the series head (fork-follow-config.sh): fills UPSTREAM and the channel where
+# no variable sets them. A file it cannot use stops the plan before anything is fetched.
+. "$here/fork-follow-config.sh"
+fork_follow_config || fail "$fork_follow_config_error"
+printf '%s' "$fork_follow_config_notes" >&2
+[[ -n "${UPSTREAM:-}" ]] || fail "No upstream to follow: set UPSTREAM (owner/name) or name \"upstream\" in $fork_follow_config_path. Nothing was planned."
+upstream_url="${UPSTREAM_URL:-https://github.com/$UPSTREAM.git}"
 fork_channel_init || fail "FORK_FOLLOW_CHANNEL is '$FORK_FOLLOW_CHANNEL'; it must be nightly or stable. Nothing was planned."
 
 # Read-only fetches into refs this run alone uses: upstream's tags and default branch, and this
