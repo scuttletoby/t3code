@@ -41,6 +41,12 @@ const HIGH: ModelSelection = {
   model: "kiro-model",
   options: [{ id: "reasoningEffort", value: "high" }],
 };
+/** A model this catalog lists no effort for, and an instance this machine does not list. */
+const NO_EFFORT_TO_PICK: ModelSelection = { instanceId: KIRO, model: "kiro-no-effort" };
+const UNLISTED: ModelSelection = {
+  instanceId: ProviderInstanceId.make("elsewhere"),
+  model: "kiro-model",
+};
 
 const shell = (
   id: ThreadId,
@@ -87,18 +93,42 @@ const makeWorld = () => {
   const runs: Array<OrchestrationV2Run> = [];
   const items = new Map<TurnItemId, OrchestrationV2TurnItem>();
   const writes: Array<ReadonlyArray<OrchestrationV2DomainEvent>> = [];
+  /** Each read of the thread's turn items, by the run ids it asked for. */
+  const itemReads: Array<ReadonlyArray<RunId | null>> = [];
   const layer = (events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty) =>
     Layer.mergeAll(
       ServerSettingsService.layerTest({ threadRoles: { orchestrators: { [WEB]: ORCH } } }),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         streamDomainEvents: events,
         getThreadShell: (threadId) => Effect.succeed(state.shells.get(threadId) ?? null),
-        getThreadRecords: ((threadId: ThreadId) =>
-          Effect.succeed({
-            thread: {},
-            runs: runs.filter((candidate) => candidate.threadId === threadId),
+        getThreadRecords: ((
+          threadId: ThreadId,
+          fields: ReadonlyArray<string>,
+          filter?: {
+            readonly turnItemRunIds?: ReadonlyArray<RunId | null>;
+            readonly turnItemTypes?: ReadonlyArray<string>;
+          },
+        ) =>
+          Effect.sync(() => {
+            if (!fields.includes("turnItems")) {
+              return {
+                thread: {},
+                runs: runs.filter((candidate) => candidate.threadId === threadId),
+              };
+            }
+            itemReads.push(filter?.turnItemRunIds ?? []);
+            return {
+              thread: {},
+              turnItems: [...items.values()].filter(
+                (item) =>
+                  item.threadId === threadId &&
+                  (filter?.turnItemRunIds?.includes(item.runId) ?? true) &&
+                  (filter?.turnItemTypes?.includes(item.type) ?? true),
+              ),
+            };
           })) as never,
-        getTurnItem: ({ itemId }) => Effect.succeed({ item: items.get(itemId) ?? null }),
+        // One read per run is what the notice no longer does.
+        getTurnItem: () => Effect.die("read the runs' notices in one getThreadRecords"),
       }),
       Layer.mock(EventSink.EventSinkV2)({
         write: ({ events: written }) =>
@@ -131,7 +161,7 @@ const makeWorld = () => {
   };
   const notices = () =>
     writes.flat().flatMap((event) => (event.type === "turn-item.updated" ? [event.payload] : []));
-  return { state, runs, items, writes, layer, start, notices };
+  return { state, runs, items, writes, itemReads, layer, start, notices };
 };
 
 const service = (world: ReturnType<typeof makeWorld>) =>
@@ -175,6 +205,36 @@ describe("OrchestratorEffortNotice.check", () => {
         world.runs[0]!.id,
         world.runs[2]!.id,
       ]);
+    }),
+  );
+
+  it.effect("a turn that cannot name an effort does not end the streak", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const notice = yield* service(world);
+      expect(yield* world.start(notice, ORCH, NO_EFFORT)).toBe("noticed");
+      expect(yield* world.start(notice, ORCH, NO_EFFORT_TO_PICK)).toBe("noProblem");
+      expect(yield* world.start(notice, ORCH, UNLISTED)).toBe("noProblem");
+      // Back on the first model, still unset: told already.
+      expect(yield* world.start(notice, ORCH, NO_EFFORT)).toBe("told");
+      expect(world.notices()).toHaveLength(1);
+    }),
+  );
+
+  it.effect("finds the notice of a long streak in one read", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const notice = yield* service(world);
+      expect(yield* world.start(notice, ORCH, HIGH)).toBe("noProblem");
+      expect(yield* world.start(notice, ORCH, NO_EFFORT)).toBe("noticed");
+      for (let turn = 0; turn < 10; turn++) {
+        expect(yield* world.start(notice, ORCH, NO_EFFORT)).toBe("told");
+      }
+      expect(world.notices()).toHaveLength(1);
+      // The last turn read once, for every run of the streak (not the run that named an effort).
+      expect(world.itemReads.at(-1)).toHaveLength(12 - 1);
+      expect(world.itemReads.at(-1)).not.toContain(world.runs[0]!.id);
+      expect(world.itemReads).toHaveLength(1 + 10);
     }),
   );
 
