@@ -559,7 +559,9 @@ class Lane:
     def rebuilt(self, sha, generation, spec):
         """A job of a head whose journal was lost, from the launcher's units of this check: its attempt 2 unit if
         there is one, else its attempt 1 unit, as it is (running: kept, its lease from now; done: judged, so a
-        failure stays a failure); with neither, the one retry. A lookup that fails stops the rebuild (next tick)."""
+        failure stays a failure); with neither, the one retry. A unit the lane stopped (lease out, superseded) is
+        `gone` by the launcher's contract, so it is never judged: lost, like one that never started. A lookup that
+        fails stops the rebuild (next tick)."""
         for attempt in (2, 1):
             name = unit_name(sha, spec, run_number(generation, attempt))
             got = self.launcher.result(name)
@@ -571,6 +573,8 @@ class Lane:
                 state, why = judge(got, sha, spec, run_number(generation, attempt))
                 self.log(f'{state.upper()} {sha[:12]} {spec.key} attempt {attempt}: {why} (read again)')
                 return {'attempt': attempt, 'state': state, 'name': name, 'seconds': None, 'why': why}
+        self.log(f'LOST {sha[:12]} {spec.key}: no unit of this check left (never started, gone or stopped); '
+                 'retry (attempt 2, read again)')
         return {'attempt': 2, 'why': 'retry: the journal had lost this head'}
 
     # -- starting and finishing ---------------------------------------------------------------------------------
