@@ -972,16 +972,53 @@ def debt(rule, learned, piece, total_mb):
     return max(0, cost - d)
 
 
-def scope_demand(host, folder):
-    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended."""
+EMPTY_MIN_AGE_SECONDS = 2                       # empty_cgroup: a younger empty scope may be about to get its process
+
+
+def empty_cgroup(folder):
+    """True when the kernel says no process is left in a cgroup folder or below it (cgroup.events: populated 0).
+    systemd can keep such a scope active long after its last process ended (systemd 255 does with a tmux pane's
+    tmux-spawn-*.scope: hundreds of them below one agent slice once owed a whole agent each, 67 GB, and refused every
+    start: the fork-kit heavy empty-scopes fix). A missing, unreadable or garbled file is not empty: the scope is
+    still counted (fail closed). systemd makes a scope's folder a moment before it moves the process in, so a folder
+    younger than EMPTY_MIN_AGE_SECONDS (or whose age cannot be read) is not empty either: a job or agent that is just
+    starting still counts."""
+    try:
+        text = _read(folder + '/cgroup.events', 4096)
+    except OSError:
+        return False
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == 'populated':
+            if words[1] != '0':
+                return False
+            try:
+                age = time.time() - os.stat(ROOT + folder).st_mtime
+            except OSError:
+                return False
+            return age >= EMPTY_MIN_AGE_SECONDS
+    return False
+
+
+def scope_demand(host, folder, empty=None):
+    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
+    left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
+    scope is read in read_machine, and a live ticket owes its cost however its scope reads."""
     d = rd.read_piece_demand(host, 'v2', cg(folder))
-    return False if d['gone'] else d['demandMb']
+    if d['gone']:
+        return False
+    if empty_cgroup(folder):
+        if empty is not None:
+            empty.append(folder)
+        return False
+    return d['demandMb']
 
 
-def other_users(rule, host, uid, heavy_rel, owners, base):
+def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
     """The other users' heavy jobs and T3 agent scopes, from their user managers' cgroups (readable by every user):
     (pieces, jobs, agents, blind, notes). A folder that exists but cannot be listed is a note and 'blind'. owners gets
-    {pid: base + the piece's index} for their processes (count_in_reservations)."""
+    {pid: base + the piece's index} for their processes (count_in_reservations); `empty` the scopes with no process
+    left (scope_demand)."""
     pieces, jobs, agents, blind, notes = [], 0, 0, [], []
     try:
         names = sorted(os.listdir(ROOT + USERS))
@@ -1003,7 +1040,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
             blind.append(f'{box} cannot be listed ({e.strerror})')
             continue
         for n in scopes:
-            demand = scope_demand(host, f'{box}/{n}')
+            demand = scope_demand(host, f'{box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{box}/{n}'), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
@@ -1011,7 +1048,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
         found, _box, more = agent_scopes(manager)
         notes += [f'user {m.group(1)}: {n}' for n in more]
         for s in found:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})
@@ -1141,7 +1178,7 @@ def read_machine(rule, where, carry, now):
     full = tier != 'basic'
     heavy_rel = '/' + slice_path(where['slice'])
     heavy_box = manager + heavy_rel
-    pieces, running, waiting, owners, ticketed = [], 0, 0, {}, set()
+    pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
@@ -1171,7 +1208,7 @@ def read_machine(rule, where, carry, now):
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
         for n in plain:
-            demand = scope_demand(host, f'{heavy_box}/{n}')
+            demand = scope_demand(host, f'{heavy_box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
@@ -1182,13 +1219,14 @@ def read_machine(rule, where, carry, now):
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
         for s in scopes:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})   # no kind label: a writer
                 agents += 1
     if full:
-        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces))
+        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
+                                                                  empty)
         notes += more_notes
         pieces += more
         running, agents = running + jobs, agents + other_agents
@@ -1197,6 +1235,9 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
+    if empty:
+        notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
+                     f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
     learned_notes = []
     learned = where['learned'](learned_notes)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
@@ -1355,8 +1396,9 @@ def own(r, cwds):
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
     One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
-    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
-    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneScopeRule
+    checks the two copies agree: the same body, and the same answers; plain heavy loads no kit module, so that copy
+    stays). Only the scope itself: a cgroup below it is
     not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
     if not cgroup or not slice_cg:
         return None

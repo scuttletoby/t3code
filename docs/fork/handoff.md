@@ -44,8 +44,34 @@ the role threads: an older build reads handoff settings with a field it does not
 its next settings save writes the default in their place. Clear `roles` ("Same as above") before
 rolling back.
 
-The new session runs on `modelSelection`, else the thread's current model, as for every thread. The
-model policy (`server.modelPolicy`) checks agents' picks, not this one.
+The new session runs on `modelSelection`, else the thread's current model, as for every thread, on
+the account the order below picks. Then the model policy decides, as below.
+
+## The new session's model
+
+The model policy ([`server.modelPolicy`](model-policy.md)) decides the new session's model, as it
+decides an agent's pick for a new thread (`handoffModel.ts`):
+
+- **Off** (the default): nothing changes.
+- **Inside the rows:** the model and its options are kept as they are.
+- **`enforce`, outside the rows:** an option the policy cannot check (one that picks an agent or a
+  mode, such as OpenCode's `agent`, Kiro's `mode` or `_t3/session-mode`, or one the model list does
+  not describe) is dropped first: when the same model without it is inside, the session stays on
+  that model ("kept <model>, dropped agent: the policy cannot check it"). Otherwise the new session
+  runs on the first row that runs on the same provider instance (its driver, a model the instance
+  lists): a row for the same model first, then the rows in their order. A row with efforts runs at
+  its `defaultEffort`, else its first effort (with ultracode off when the model turns it on by
+  default and the effort is not ultracode); the same model keeps its other checkable options
+  ("kept <model>, effort low -> high"), another model gets only the effort. The handoff message says
+  which model it switched to ("Model policy: ..."), and the log has "handoff: the model policy picks
+  the new session's model". The policy has no default model per role yet, so the rows' order is the
+  choice: put the model long threads should run on first.
+- **`enforce`, no row runs on that instance**, or a policy the settings file holds that cannot be
+  read: the model is kept, and the message and the log say why. A handoff never moves to another
+  provider for the policy; to change that, set `modelSelection` to a model in the rows.
+- **`advise`:** the model is kept; the message says it is outside the rows.
+
+The retry of a failed handoff run sends on that run's model, which the policy already decided.
 
 ## On the account order
 
@@ -89,6 +115,23 @@ default), a handoff runs as before.
 - The move is kept after the send. A file that cannot be read counts as no move, and one that
   cannot be written is logged: at worst the thread moves once more, never stays held on a spent
   account. A kept move older than a week is dropped at the next write.
+
+- **Clean pause (Claude threads).** Before each tool call of a handoff thread (its sub-agents'
+  calls too), T3 asks whether its account is at its limit and the order moves the thread now (the
+  same plan a turn end would make). If so, the call is refused before it starts ("It did not
+  run"), with the account it moves to and the ask to end the turn; every later call of that turn
+  is refused the same way. The turn's end then hands off for the account as above, and the
+  handoff message carries a `Clean pause: Paused before tool X; it did not run.` line naming the
+  calls held, why, and where the thread runs now. A call is held only when the turn's end would
+  hand off (the turn end's own decision, as if the turn ended now): a thread under 20K tokens or
+  with no size reading, or one its turn end would wait on (an active goal, background work, a
+  pending request), runs its calls. With no order, no pacer, room on the thread's account,
+  nowhere to move, or handoff off, every call runs; so does the handoff's own write turn. A held
+  turn that ends with no handoff (stopped, failed, or its end no longer hands off) drops its hold,
+  and the thread's later turns run unchecked until it next hands off. A check that fails or takes
+  over 10 seconds lets the call run, and keeps nothing. The hold is kept in memory: a restart
+  drops only the message's line. Every thread follows the order here
+  (`accountThreadRules`'s pin and pause, and Codex threads, come later).
 
 Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the
 settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of
@@ -378,7 +421,8 @@ The new session's first message has these parts:
    event; older history is in the thread (`t3_thread_read`).
 
 The new session uses `modelSelection` from the setting, else the thread's current model, always
-written out in full. The message says when no effort is set.
+written out in full, as the model policy leaves it ([The new session's
+model](#the-new-sessions-model)). The message says when no effort is set.
 
 ## After the handoff run
 
