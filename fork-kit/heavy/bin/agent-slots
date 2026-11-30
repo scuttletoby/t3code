@@ -2,21 +2,26 @@
 """agent-slots: a Claude Code hook for orchestrator sessions, "agent slots free + ready queue not empty = don't stop
 yet". A thin caller of `heavy facts`: the free slots are what both the process limit and the machine allow.
 
-UserPromptSubmit: adds one line of context: live agent processes, free slots, the first items of the ready queue.
+UserPromptSubmit: adds one line of context: agents running, free slots, the first items of the ready queue.
 Stop: if slots are free and the ready queue has items, blocks the stop once (not again while stop_hook_active).
 Acts only for the session ids in sessions_file; every other session exits at once.
 
 Config (~/.config/agent-slots/config.json, or $AGENT_SLOTS_CONFIG):
   {"sessions_file": "<one session id per line, # comments>", "queue": "<markdown file>", "ready_heading": "## Ready",
-   "max_alive": 10, "process_name": "claude", "kind": "agent-writer", "note": "<extra text for the context line>"}
-free = min(max_alive - live processes, the machine's "fits" for kind). heavy facts that does not answer within 5 s
+   "max_alive": 10, "process_name": "claude", "kind": "agent-writer", "note": "<extra text for the context line>",
+   "t3_server_state": "<the T3 home's userdata/server-runtime.json>"}
+free = min(limit - running, the machine's "fits" for kind). Running and limit are T3's slot gate's own count
+(server.agentSlots, from agent-slots.json beside t3_server_state, read by fork-kit/common/t3_slot_count.py, the one
+reader agent-guards' agent-slots uses too, #849) when t3_server_state is set and that count reads; max_alive is the
+limit when T3 sets none. Else (default "", or a count it cannot trust) live process_name processes and max_alive,
+and the line says why. heavy facts that does not answer within 5 s
 or cannot answer: the machine has no free slot (the line says why). The ready list is the "- " lines under
 ready_heading. Never fails a call because of its own error.
 """
 import json, os, subprocess, sys
 
 DEFAULTS = {'sessions_file': '', 'queue': '', 'ready_heading': '## Ready', 'max_alive': 10, 'process_name': 'claude',
-            'kind': 'agent-writer', 'note': ''}
+            'kind': 'agent-writer', 'note': '', 't3_server_state': ''}
 
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -69,6 +74,29 @@ def alive(c):
     return int((r.stdout or '0').strip() or 0)
 
 
+def server_count(c):
+    """T3's slot gate's count as {'used', 'max'}, or why it is not read (a str)."""
+    try:
+        reader = facts_module().load('t3_slot_count', 'common/t3_slot_count.py')
+    except Exception as e:   # noqa: BLE001 - a copy without the reader counts processes and says why
+        return f'cannot load the kit\'s slot count reader ({type(e).__name__})'
+    return reader.read(os.path.expanduser(str(c['t3_server_state'])))
+
+
+def counted(c):
+    """(text, running, limit): T3's slot gate's count when t3_server_state names it and it reads, else processes."""
+    mx = int(c['max_alive'])
+    why = server_count(c) if c['t3_server_state'] else None
+    if isinstance(why, dict):
+        if why['max'] is None:
+            return f'{why["used"]}/{mx} taken in T3\'s slot gate (no machine limit there; max_alive here)', \
+                why['used'], mx
+        return f'{why["used"]}/{why["max"]} taken in T3\'s slot gate', why['used'], why['max']
+    n = alive(c)
+    text = f'{n}/{mx} {c["process_name"]} processes alive'
+    return (text + (f' (T3\'s slot count not read: {why})' if why else '')), n, mx
+
+
 def machine(kind):
     """(slots the machine has for kind, the words for the line)."""
     try:
@@ -88,12 +116,12 @@ def decide(data, c):
     if not c['sessions_file'] or data.get('session_id') not in sessions:
         return None
     event = data.get('hook_event_name', '')
-    n, mx = alive(c), int(c['max_alive'])
+    text, n, mx = counted(c)
     fits, said = machine(c['kind'])
     free = min(max(0, mx - n), fits)
     ready = ready_items(c)
     head = '; '.join(ready[:3])
-    msg = (f'Agent slots: {n}/{mx} {c["process_name"]} processes alive, {free} free ({said}'
+    msg = (f'Agent slots: {text}, {free} free ({said}'
            + (f'; {c["note"]}' if c['note'] else '') + '). '
            f'Ready queue ({c["queue"]}): {len(ready)} item(s){": " + head if head else ""}.')
     if event == 'UserPromptSubmit':
