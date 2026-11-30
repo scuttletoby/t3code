@@ -31,6 +31,8 @@ export const FORK_DEFAULT_TEXT = {
     pacingAccount.burnFirst ? "use this account first" : "no account first"
   }`,
   accountOrder: textOrEmpty(D.accountOrder.join(", ")),
+  // No entry: every thread follows the order.
+  accountThreadRules: Object.keys(D.accountThreadRules).length === 0 ? "none" : "set",
   waitFor: onOff(D.waitFor.enabled),
   agentSlots: onOff(D.agentSlots.enabled),
   // No account named: every account's limit is 0, no limit.

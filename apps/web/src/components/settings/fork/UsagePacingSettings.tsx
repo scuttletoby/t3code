@@ -1,6 +1,6 @@
 /**
  * Fork: usage pacing (`usagePacingGate`, `usagePacingLowerEffort`, `usagePacing`) and the account
- * order (`accountOrder`). Pacing is server-wide, so a project screen does not show it; the account
+ * order (`accountOrder`) with its per-thread rules (`accountThreadRules`). Pacing is server-wide, so a project screen does not show it; the account
  * order is the one row a project may set for itself ({@link AccountOrderSettings}). Every write is
  * an ordinary settings patch from the person at the screen; agents cannot change it.
  */
@@ -30,6 +30,7 @@ import {
   useScopedSettings,
   useUpdateScopedSettings,
 } from "../useScopedSettings";
+import { AccountThreadRulesRow } from "./AccountThreadRulesRow";
 import { BoundedNumberField, ForkRow, OptionLines, useSelectedProviders } from "./ForkRow";
 import {
   USAGE_PACING_GATE_OPTIONS,
@@ -58,6 +59,7 @@ export function UsagePacingSettings() {
     <SettingsSection id="usage-pacing-section" title="Plan usage pacing">
       <GateRow updateSettings={updateSettings} />
       <AccountOrderRows updateSettings={updateSettings} isProjectScope={false} />
+      <AccountThreadRulesRow />
       <AccountRows updateSettings={updateSettings} />
       <AdvancedSettings targetIds={["usage-pacing-lower-effort"]}>
         <LowerEffortRow updateSettings={updateSettings} />
