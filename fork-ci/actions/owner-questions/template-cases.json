@@ -155,6 +155,56 @@
         "Reply \"not yet\" or \"yes now\"."
       ],
       "missing": ["options", "if no answer", "not checked"]
+    },
+    {
+      "name": "an indented code block under Options is not read",
+      "body": [
+        "Recommendation: a",
+        "Options:",
+        "",
+        "    - a, cost: x",
+        "    - b, cost: y",
+        "",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["options"]
+    },
+    {
+      "name": "a tab-indented code block is not read",
+      "body": "Recommendation: a\nOptions:\n- a, cost: x\n- b, cost: y\nIf no answer: a\nNot checked:\n\n\tz\n",
+      "missing": ["not checked"]
+    },
+    {
+      "name": "a 4-space sub-item and a paragraph indented under its option stay with that option",
+      "body": [
+        "Recommendation: a",
+        "Options:",
+        "1. a",
+        "    - cost: x",
+        "2. b",
+        "",
+        "    Its cost is one PR.",
+        "",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": []
+    },
+    {
+      "name": "a paragraph after the options list gives no option its cost",
+      "body": [
+        "Recommendation: a",
+        "Options:",
+        "- a, cost: x",
+        "- b",
+        "",
+        "Both costs are small.",
+        "",
+        "If no answer: a",
+        "Not checked: z"
+      ],
+      "missing": ["option costs"]
     }
   ]
 }
