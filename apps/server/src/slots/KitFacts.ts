@@ -37,9 +37,20 @@ export interface KitAsk {
   readonly mb: number;
 }
 
+/** Where the kit is, for the work panel's capacity; nothing is run to find it. */
+export type KitLocation =
+  /** `path`: where the server looks; null where it looks for none (not Linux). */
+  | { readonly type: "absent"; readonly path: string | null }
+  | { readonly type: "present"; readonly path: string }
+  /** Found, but never run: a part of its path someone else could change (`reason`). */
+  | { readonly type: "unsafe"; readonly path: string; readonly reason: string };
+
 export class KitFacts extends Context.Service<
   KitFacts,
-  { readonly ask: (input: KitAsk) => Effect.Effect<KitAnswer> }
+  {
+    readonly ask: (input: KitAsk) => Effect.Effect<KitAnswer>;
+    readonly locate: Effect.Effect<KitLocation>;
+  }
 >()("t3/slots/KitFacts") {}
 
 const isMissing = (error: unknown) =>
@@ -182,6 +193,21 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
   }
 });
 
+/** Where the kit at `heavyPath` is, its path judged as an ask judges it; never runs it. */
+export const locateKit = (heavyPath: string, uid: number): Effect.Effect<KitLocation> =>
+  Effect.promise(() => resolveTrusted(heavyPath, uid)).pipe(
+    Effect.map((resolved): KitLocation => {
+      switch (resolved.type) {
+        case "missing":
+          return { type: "absent", path: heavyPath };
+        case "unsafe":
+          return { type: "unsafe", path: heavyPath, reason: resolved.reason };
+        default:
+          return { type: "present", path: heavyPath };
+      }
+    }),
+  );
+
 /** The kit at `heavyPath` (tests give their own); `uid`: the user this server runs as. */
 const layerAt = (heavyPath: string, uid: number) =>
   Layer.effect(
@@ -194,6 +220,7 @@ const layerAt = (heavyPath: string, uid: number) =>
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),
+        locate: Effect.suspend(() => locateKit(heavyPath, uid)),
       });
     }),
   );
@@ -211,6 +238,7 @@ export const layer = Layer.unwrap(
             ask: Effect.fn("KitFacts.absent")(function* () {
               return yield* Effect.succeed({ type: "absent" } satisfies KitAnswer);
             }),
+            locate: Effect.succeed({ type: "absent", path: null } satisfies KitLocation),
           }),
         );
   }),
