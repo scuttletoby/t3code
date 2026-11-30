@@ -25,7 +25,7 @@ export interface FleetMachineLoad {
 }
 
 /** Machine colors, none of them the warning or error tones. */
-export const FLEET_COLORS = [
+const FLEET_COLORS = [
   "bg-sky-500",
   "bg-violet-500",
   "bg-emerald-500",
