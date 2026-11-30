@@ -104,6 +104,8 @@ interface World {
   readonly providers?: ReadonlyArray<ServerProvider>;
   /** Instances the project turned off. */
   readonly off?: ReadonlyArray<ProviderInstanceId>;
+  /** Instances whose project check dies, as the service does when its settings read fails. */
+  readonly checkDies?: ReadonlyArray<ProviderInstanceId>;
 }
 
 interface Launch {
@@ -153,7 +155,9 @@ const launch = (world: World, options: Launch = {}) =>
       }),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         isProviderInstanceEnabledForProject: ({ projectId, instanceId }) =>
-          Effect.succeed(projectId === PROJECT && !(world.off ?? []).includes(instanceId)),
+          (world.checkDies ?? []).includes(instanceId)
+            ? Effect.die(new Error("settings unreadable"))
+            : Effect.succeed(projectId === PROJECT && !(world.off ?? []).includes(instanceId)),
       }),
       Layer.mock(SlotGate.SlotGate)({
         acquire: (input) =>
@@ -336,6 +340,10 @@ describe("t3_thread_launch: the account order (#881)", () => {
       },
     },
     { name: "the settings cannot be read", world: { settings: "unreadable" } },
+    {
+      name: "a project check cannot read the settings",
+      world: { checkDies: [SECOND] },
+    },
     { name: "the launch names its model", world: {}, options: { named: true } },
     { name: "the owner's client (no calling thread)", world: {}, options: { noCaller: true } },
   ] as ReadonlyArray<{ readonly name: string; readonly world: World; readonly options?: Launch }>)(
