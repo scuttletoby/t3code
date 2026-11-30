@@ -1,6 +1,31 @@
 {
   "//": "Upstream files with fork lines, and every line the fork may add to each (indentation and blank lines ignored). Checked by .github/scripts/fork-seam-check.cjs against the base branch's copy of this file; see docs/fork/updates.md. A new line is first announced in its entry (\"announced\": {\"since\": day, \"added\": [lines]}), then added by a later pull request that moves it to \"added\" (docs/fork/updates.md, Adding a seam line).",
   "files": {
+    "packages/shared/src/usageLimits.ts": {
+      "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. Announced: new thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room and the same model, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before.",
+      "added": [
+        "export function paceOfShares(usedPercent: number, elapsed: number): LimitPace {",
+        "/**",
+        " * The account a provider's limits belong to, in the parts the Limits UI keys accounts by: `base`",
+        " * (driver + email, or the credential fingerprint) and the workspace when reported; null when unknown.",
+        " */",
+        "export function providerAccountIdentity(",
+        "provider: ServerProvider,",
+        "): { readonly base: string; readonly workspaceId: string | undefined } | null {",
+        "const report = nativeReport(provider);",
+        "const base = accountKey(report.driver, report.email, report.usageLimits);",
+        "return base === null ? null : { base, workspaceId: report.workspaceId || undefined };",
+        "}"
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { forkAccountOrderSelection } from \"./fork/accountOrderSelection.ts\"; // Fork (account order)",
+          "const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)",
+          "if (forkOrdered !== null) return forkOrdered; // Fork (account order)"
+        ]
+      }
+    },
     "packages/contracts/src/settings.ts": {
       "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the work panel's switch). automaticUpdates stays inline: upstream's pending setting has the same name and place.",
       "added": [
@@ -274,13 +299,13 @@
       ]
     },
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
-      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
+      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): with limitReportOnce on (off by default), planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
       "added": [],
       "announced": {
-        "since": "2026-11-29",
+        "since": "2026-11-30",
         "added": [
-          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once (#881)",
-          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once (#881)",
+          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once",
+          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once",
           "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
           "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
         ]
@@ -581,7 +606,16 @@
         "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
         "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
         "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkAccountRuleMenu from \"./fork/accountRule/threadAccountRuleMenu.logic\"; // Fork (account order)",
+          "| ForkAccountRuleMenu.AccountRuleMenuId // Fork (account order)",
+          "readonly forkAccountRule?: ForkAccountRuleMenu.AccountRuleMenuState | undefined; // Fork (account order)",
+          "...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)"
+        ]
+      }
     },
     "apps/web/src/hooks/useThreadActionMenu.ts": {
       "why": "The thread menu's hook reads the handoff state for \"Hand off now\" when the menu opens (openMenu, before it builds the menu, and only for a thread on the app's own server, so a menu for any other thread still opens at once; the command palette's synchronous readMenu has no handoff entry) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The thread menu's hook fills the Role entry's state (read synchronously) and hands its picks to the fork, which saves one threadRoles pointer (calm sidebar, #878 CAL4; fork/calmSidebar/threadRoleMenu.ts).",
@@ -597,7 +631,15 @@
         "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
         "if (threadRef.environmentId === primaryEnvironmentId)",
         "// Fork (HO5): only the app's own server hands off"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkAccountRule from \"../components/fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
+          "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, action)) return; // Fork (account order)"
+        ]
+      }
     },
     "apps/web/src/components/Sidebar.tsx": {
       "why": "The sidebar builds its own thread menu: it reads the handoff state for \"Hand off now\" before the menu opens (the menu is built in a callback that does not await) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The sidebar builds its own thread menu: it reads the MCP profile entry's state before the menu opens (the profile the server applies needs the server's fork.mcpProfileFacts, so the read waits for them, at most 300 ms, then shows the profile as unknown) and hands the entry's clicks to the fork, which saves that one thread's pick (MCP profile design PR 3, fork issue 875; fork/mcpProfile/threadMcpProfileMenu.ts). The calm sidebar (#878 CAL3, CAL4, CAL7; fork/calmSidebar): one hook call; its list input spread after upstream's `threads:` (empty while calm is off); its top rows (role rows drawn with the list's own row, the Other threads group) spread into the rows after the draft rows, the order the jump keys count in; the role rows passed into the list's own data (the `forkTop` input: leading the ordered rows, their sections, their settled and snoozed keys; fork/calmSidebar/calmSidebarList.ts), so jump keys, shift-click ranges, the bulk-selection menu, swipes, the menu's Un-settle and Wake and the next thread after a settle all hold them; and the menu's Role entry, filled and run like the MCP profile entry's.",
@@ -630,6 +672,9 @@
         "added": [
           "...ForkCalmList.dragKeys(partition, input), // Fork (calm sidebar): role rows drag out",
           "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out",
+          "import * as ForkAccountRule from \"./fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
+          "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)",
           "if (forkCalm.dragsOut(dragState?.activeKey)) return; // Fork (calm sidebar): a role row is drawn above the list, never leaves it"
         ]
       }
@@ -945,6 +990,17 @@
         "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
       ]
     },
+    "apps/mobile/src/App.tsx": {
+      "why": "The assistant's app-icon badge on the phone (#879 item 15 part 2; fork/assistantIconBadge): one import and one entry in the app's service list, beside upstream's own install calls, so it runs once for the app's life and is disposed with the others on a reload. The install reads the badge rule of the assistant card (calmHome.logic.ts) for the thread that holds the assistant role now, and sets the icon count to 1 while that thread has a new reply or waits on you, else 0. It changes the icon only when this device's Assistant chat view switch is on, the server's assistant role points at a thread and notifications may show a badge; otherwise it leaves the icon as upstream sets it, except that it clears a count it set itself.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { installForkAssistantIconBadge } from \"./fork/assistantIconBadge/installForkAssistantIconBadge\"; // Fork (assistant icon badge)",
+          "installForkAssistantIconBadge(appAtomRegistry), // Fork (assistant icon badge): fork/assistantIconBadge"
+        ]
+      }
+    },
     "apps/mobile/src/features/home/HomeScreen.tsx": {
       "why": "The calm view on the phone (#878 CAL5; fork/calmSidebar): one hook call, read after the list's clock, and its list props spread after upstream's own on the home list. While the calm view is off the spread is empty and the list is upstream's. While it is on, the rows are the role rows on top (drawn with the list's own row), the Other threads group, then upstream's rows without the role rows and, while the group is closed, without the folded ones; search turns it off.",
       "added": [
@@ -1020,7 +1076,6 @@
     "packages/shared/package.json": 32,
     "packages/shared/src/cliRelease.test.ts": 38,
     "packages/shared/src/cliRelease.ts": 11,
-    "packages/shared/src/usageLimits.ts": 12,
     "vite.config.ts": 2
   },
   "//forkFiles": "Files upstream does not have that are not named as fork files (a fork, fork-*, forkName or FORK_* folder or file). A pull request's run, which has no upstream commit, takes them for the fork's own. dir/ is everything under it, ** any folders, * any characters but /, !path never. A pattern that matches an upstream file fails the check from upstream.",
