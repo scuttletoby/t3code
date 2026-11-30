@@ -174,6 +174,13 @@ const harness = (state: {
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
   accountThreadRules?: ServerSettingsValue["accountThreadRules"];
+  /** The server's model policy (none: the default, off). */
+  modelPolicy?: ServerSettingsValue["modelPolicy"];
+  /**
+   * The models the registry lists on the thread's instance when `accounts` does not list it (none:
+   * the instance is not listed).
+   */
+  threadModels?: ReadonlyArray<string>;
   /**
    * Each listed account's weekly usage in percent, or `stale`; read at each pace. None: a server
    * without a usage pacer (and no providers listed).
@@ -380,6 +387,7 @@ const harness = (state: {
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
+          modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -399,7 +407,25 @@ const harness = (state: {
       state.gate ?? Layer.empty,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: DateTime.now.pipe(
-          Effect.map((now) => accountProviders(state.accounts, DateTime.toEpochMillis(now))),
+          Effect.map((now) => {
+            const listed = accountProviders(state.accounts, DateTime.toEpochMillis(now));
+            const thread = modelSelection.instanceId;
+            if (state.threadModels === undefined || listed.some((one) => one.instanceId === thread))
+              return listed;
+            const [own] = accountProviders({ [thread]: 0 }, DateTime.toEpochMillis(now));
+            return [
+              ...listed,
+              {
+                ...own!,
+                models: state.threadModels.map((slug) => ({
+                  slug,
+                  name: slug,
+                  isCustom: false,
+                  capabilities: null,
+                })),
+              },
+            ];
+          }),
         ),
       }),
       state.accounts === undefined
@@ -641,6 +667,73 @@ describe("HandoffService", () => {
       expect(messages(sent)[0]?.text).toContain("no effort set (warning)");
     }),
   );
+
+  describe("the model policy (HO6)", () => {
+    const allow = [
+      {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        model: "claude-fable-5-2",
+        efforts: ["high", "max"],
+        defaultEffort: "max",
+      },
+    ] as unknown as NonNullable<ServerSettingsValue["modelPolicy"]>["allow"];
+    const due = {
+      data: projection({ usedTokens: 160_000 }),
+      settings: on,
+      threadModels: [modelSelection.model, "claude-fable-5-2"],
+    };
+
+    it.effect(
+      "enforce: a model outside the rows hands off onto the policy's pick, and says so",
+      () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({
+            ...due,
+            modelPolicy: { mode: "enforce", allow },
+          });
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message, ...rest] = messages(sent);
+          expect(rest).toEqual([]);
+          const picked = {
+            instanceId: modelSelection.instanceId,
+            model: "claude-fable-5-2",
+            options: [{ id: "effort", value: "max" }],
+          };
+          expect(message?.modelSelection).toEqual(picked);
+          expect(message?.text).toContain(
+            `Model: ${modelSelection.instanceId} claude-fable-5-2, effort max.`,
+          );
+          expect(message?.text).toContain(
+            `Model policy: ${modelSelection.model} with no effort is outside the allowed models`,
+          );
+          expect(message?.text).toContain(
+            `so this session runs on claude-fable-5-2 effort max, the first allowed model on ${modelSelection.instanceId}.`,
+          );
+        }),
+    );
+
+    it.effect.each([
+      ["off (the default)", undefined],
+      ["advise", { mode: "advise", allow }],
+    ] as const)("%s: the model stays as it was", ([, modelPolicy]) =>
+      Effect.gen(function* () {
+        const { sent, emit } = yield* harness({
+          ...due,
+          ...(modelPolicy === undefined ? {} : { modelPolicy }),
+        });
+        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        const [message] = messages(sent);
+        expect(message?.modelSelection).toEqual(modelSelection);
+        if (modelPolicy === undefined) expect(message?.text).not.toContain("Model policy:");
+        else
+          expect(message?.text).toContain("the policy only advises, so this session stays on it.");
+      }),
+    );
+  });
 
   describe("the account order", () => {
     const thread = modelSelection.instanceId;

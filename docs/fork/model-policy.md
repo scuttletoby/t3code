@@ -60,8 +60,9 @@ no reply to carry a note. Each pick is logged once as "model policy pick", with 
 `agent command`. A refusal reaches the agent as upstream's `orchestration_error` (not the routes'
 `model_unavailable`), cut at 1000 characters, so past that the rows are shortened to the first
 ones and how many more there are, never the fix at the end. Not read: the owner's client, and work
-the server starts by itself outside an agent's call (a scheduled run on its schedule or webhook, an
-automatic handoff, a provider's own sub-agents).
+the server starts by itself outside an agent's call (a scheduled run on its schedule or webhook, a
+provider's own sub-agents). An automatic handoff is not refused either: the policy picks its new
+session's model instead ([handoff.md](handoff.md#the-new-sessions-model)).
 
 - **`run_scheduled_task_now`:** a task that starts a new thread runs on the task's own model, which
   the owner may have picked, as the calling agent's pick: outside the rows, the run fails with route
