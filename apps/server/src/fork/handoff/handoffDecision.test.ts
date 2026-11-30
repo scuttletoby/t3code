@@ -165,19 +165,11 @@ describe("handoffDecision: before the account runs out (the account order)", () 
 });
 
 describe("handoffAtTurnEnd: the turn end's decision for a turn still running (clean pause)", () => {
-  const running = { ...run, state: "interrupted" } as const;
+  // The facts as at the run's end (`recordsAtRunEnd`): completed, its own activity gone.
   const atEnd = (over: Partial<HandoffFacts> = {}) =>
-    handoffAtTurnEnd(
-      idle({
-        accountDue: true,
-        cacheExpiresAtMs: undefined,
-        lastRun: running,
-        blockers: [{ kind: "run-active" }],
-        ...over,
-      }),
-    );
+    handoffAtTurnEnd(idle({ accountDue: true, cacheExpiresAtMs: undefined, ...over }));
 
-  it("hands off as the turn end would once the run completes; its own activity is no blocker", () => {
+  it("hands off as the turn end would once the run completes", () => {
     expect(atEnd()).toEqual({ kind: "handoff", reason: "account", ...IDS });
   });
 
@@ -185,13 +177,18 @@ describe("handoffAtTurnEnd: the turn end's decision for a turn still running (cl
     expect(atEnd({ usedTokens: 5_000 })).toEqual({ kind: "skip", reason: "too-small" });
     expect(atEnd({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
     expect(atEnd({ accountDue: false })).toMatchObject({ kind: "skip" });
-    expect(atEnd({ lastRun: { ...running, kind: "handoff" } })).toEqual({
+    expect(atEnd({ lastRun: { ...run, kind: "handoff" } })).toEqual({
       kind: "skip",
       reason: "last-run-handoff",
     });
-    expect(atEnd({ blockers: [{ kind: "run-active" }, { kind: "goal-active" }] })).toEqual({
+    expect(atEnd({ blockers: [{ kind: "goal-active" }] })).toEqual({
       kind: "wait",
       blockers: [{ kind: "goal-active" }],
+    });
+    // A queued follow-up is the newer run: its own turn end decides.
+    expect(atEnd({ lastRun: { ...run, id: "run-10" } })).toEqual({
+      kind: "skip",
+      reason: "newer-run",
     });
   });
 });
