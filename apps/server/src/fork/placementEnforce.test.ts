@@ -863,7 +863,9 @@ describe("fork placement enforce (P8)", () => {
           Effect.gen(function* () {
             yield* writePicks({ "call-1": boxId });
             change(world);
-            assert.strictEqual(failure(yield* delegateIn(world))?.code, "orchestration_error");
+            const refused = failure(yield* delegateIn(world));
+            assert.strictEqual(refused?.code, "orchestration_error");
+            assert.include(refused?.message, "or use a new clientRequestId");
             assert.deepStrictEqual(world.sent, []);
             assert.strictEqual(yield* storedPick(), boxId);
           }),
@@ -891,6 +893,54 @@ describe("fork placement enforce (P8)", () => {
           assert.deepStrictEqual(world.sent, [boxId, box2Id]);
           // Nothing ran here, so a retry going to the stored machine starts it once.
           assert.strictEqual(yield* storedPick(), box2Id);
+        }),
+      );
+    });
+
+    it.effect("a pick of here that cannot be stored after an unpushed parent: refused", () => {
+      const world = newWorld();
+      world.outcomes.set(boxId, ["parent_not_pushed", "parent_not_pushed"]);
+      return run(
+        world,
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const folder = path.dirname(yield* picksFile);
+          const fs = yield* FileSystem.FileSystem;
+          // The box's pick is stored, then the folder takes no more writes.
+          world.onSend = () => fs.chmod(folder, 0o555).pipe(Effect.orDie);
+          const result = yield* delegateIn(world).pipe(
+            Effect.ensuring(fs.chmod(folder, 0o755).pipe(Effect.orDie)),
+          );
+          // Not run here while the file names the box: a retry goes there and starts it once.
+          assert.strictEqual(failure(result)?.code, "orchestration_error");
+          assert.strictEqual(yield* storedPick(), boxId);
+          delete world.onSend;
+          assert.strictEqual(failure(yield* delegateIn(world))?.code, "parent_not_pushed");
+          assert.deepStrictEqual(world.sent, [boxId, boxId]);
+        }),
+      );
+    });
+
+    it.effect("a pick of here that cannot be stored, nothing refused: refused", () => {
+      const world = newWorld();
+      world.hereCpu = 0;
+      world.cpu.set(boxId, 0.8);
+      world.cpu.set(box2Id, 0.8);
+      return run(
+        world,
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const folder = path.dirname(yield* picksFile);
+          // Run here unstored, a second try before upstream's receipt exists would rank again.
+          const result = yield* withMode(folder, 0o555, delegateIn(world));
+          assert.strictEqual(failure(result)?.code, "orchestration_error");
+          assert.deepStrictEqual(world.sent, []);
+          assert.strictEqual(yield* storedPick(), undefined);
+          // Nothing started anywhere, so the next try ranks afresh and starts it once.
+          world.hereCpu = 0.9;
+          world.cpu.set(boxId, 0.0);
+          success(yield* delegateIn(world));
+          assert.deepStrictEqual(world.sent, [boxId]);
         }),
       );
     });
