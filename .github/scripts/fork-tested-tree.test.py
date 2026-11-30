@@ -464,7 +464,7 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'tested_by': '',
          'tested_by_url': ''}
 SUITE = ['workflows', 'action_tests', 'kit_tests', 'kit_root_tests', 'lint', 'build', 'test', 'test_web',
-         'test_server', 'rust', 'release_smoke']
+         'test_server']
 
 
 def needs(gates=None, **results):
@@ -674,7 +674,7 @@ class Wiring(unittest.TestCase):
             with self.subTest(job=k, step=x['name']):
                 self.assertIn("(github.event_name == 'push' || github.event_name == 'schedule')", f"({x['if']})")
                 self.assertNotIn('pull_request', x['if'])
-        cargo = step('rust', 'Save Cargo cache')
+        cargo = step('lint', 'Save Cargo cache')
         self.assertIn("steps.cargo.outputs.cache-hit != 'true'", cargo['if'])
         self.assertEqual(cargo['with']['key'], '${{ steps.cargo.outputs.cache-primary-key }}')
         # The keys allow it: a Vitest entry is per commit (the daily run's is main's tip) and pull requests restore by
@@ -685,7 +685,7 @@ class Wiring(unittest.TestCase):
             self.assertEqual(len(save), 1, k)
             self.assertTrue(save[0]['with']['key'].startswith(restore['with']['restore-keys']), k)
             self.assertTrue(save[0]['with']['key'].endswith('-${{ github.sha }}'), k)
-        self.assertIn('rustc${{ steps.rustc.outputs.version }}', step('rust', 'Restore Cargo cache')['with']['key'])
+        self.assertIn('rustc${{ steps.rustc.outputs.version }}', step('lint', 'Restore Cargo cache')['with']['key'])
         # Fork tests daily is a schedule: the run whose github.event_name these saves check.
         d = yaml.safe_load(DAILY.read_text())
         self.assertIn('schedule', d.get('on', d.get(True)))
