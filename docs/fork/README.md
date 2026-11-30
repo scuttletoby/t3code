@@ -896,8 +896,8 @@ record cannot be read is refused rather than started twice. A retry to a linked 
 is no longer unexpired and full-access is refused, never sent elsewhere or run here. Picks older
 than 7 days are dropped at the next write; a file this build cannot decode gives no picks and is
 replaced at the next write. A file that is there but cannot be read is left as it is, and a call
-whose receipts do not answer is refused (nothing sent; retry). When a machine refused in the call
-and the pick of this machine cannot be stored, the call is refused rather than run here. Two tries
+whose receipts do not answer is refused (nothing sent; retry). When the pick of this machine
+cannot be stored, the call is refused rather than run here (nothing has started; retry). Two tries
 of one call at the same time run one after the other.
 
 A worktree child on a linked machine (placement row P7, `apps/server/src/fork/placedWorktree.ts`).

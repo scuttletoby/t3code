@@ -141,17 +141,14 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
       message: `${WHY_STORE_FAILED} (${issue}). Nothing was sent; retry with the same clientRequestId.`,
     });
   /**
-   * Kept here, the pick stored so a retry stays. Unstored, upstream's receipts still hold it,
-   * unless a machine that refused in this call is the stored pick: a retry would go there and
-   * start it a second time, so the call is refused instead.
+   * Kept here, the pick stored so a retry stays. Unstored, the call is refused, since nothing has
+   * started yet: a retry would go to another machine's pick stored earlier in this call, and a
+   * second try before upstream's receipt here exists would rank again and go elsewhere.
    */
   const keepHere = Effect.fn("PlacementEnforce.keepHere")(function* (why: string) {
     if (key !== undefined && picks !== undefined) {
       const stored = yield* picks.set(key, scope.environmentId).pipe(Effect.result);
-      if (Result.isFailure(stored)) {
-        if (refusals.length > 0) return yield* unsent(stored.failure);
-        yield* Effect.logWarning("placement.pick-not-stored", { issue: stored.failure });
-      }
+      if (Result.isFailure(stored)) return yield* unsent(stored.failure);
     }
     return yield* stay(why);
   });
@@ -214,7 +211,7 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
     if (!(yield* hasFullAccessLink(environmentId))) {
       return yield* new OrchestratorMcpFailure({
         code: "orchestration_error",
-        message: `This call was sent to linked machine ${environmentId} before, and that machine no longer has an unexpired full-access link here. Nothing was sent again; link it with full access and retry with the same clientRequestId, or pass target.environmentId yourself.`,
+        message: `This call was sent to linked machine ${environmentId} before, and that machine no longer has an unexpired full-access link here. Nothing was sent again; link it with full access and retry with the same clientRequestId, pass target.environmentId yourself, or use a new clientRequestId.`,
       });
     }
     const placed = yield* placedTarget;
@@ -339,7 +336,7 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
       );
     }
     const sent = yield* sendTo(environmentId, placed.target).pipe(Effect.result);
-    // Nothing was sent: kept here (its own receipts guard a retry), never a refusal.
+    // Nothing was sent: kept here if "here" can be stored, else refused.
     if (Result.isFailure(sent)) return yield* keepHere(`${WHY_STORE_FAILED} (${sent.failure}).`);
     const outcome = sent.success;
     if (Result.isSuccess(outcome)) {
