@@ -158,6 +158,18 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''^apps/server/src/fork/handoff/handoffMessage\.test\.ts$''']
 regexes = ['''^0123456789\x61bcdef0123456789abcdef$''']
+
+# A made-up base64 value in the blindspot kit's tests (#1406): the test checks that a long base64
+# string is found as a secret. generic-api-key reads it as a key. Two heads of that pull request held
+# it without a `gitleaks:allow` comment; a force push replaced them, but GitHub still serves them by
+# id, so the pull request's scan and the daily sweep read them. Only that rule, only that file, only
+# this exact value (its first character as \x61 so this file does not match itself).
+[[allowlists]]
+description = "blindspot tests: a made-up base64 value of old PR heads (#1406)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^fork-kit/blindspot/tests/blindspot\.test\.py$''']
+regexes = ['''^\x61B3\+dE5/gH7\+jK9/mN1\+pQ3/sT5\+vW7xYz$''']
 [[rules]]
 id = "1password-secret-key"
 description = "Uncovered a possible 1Password secret key, potentially compromising access to secrets in vaults."
