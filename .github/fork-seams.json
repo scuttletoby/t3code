@@ -299,13 +299,13 @@
       ]
     },
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
-      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
+      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): with limitReportOnce on (off by default), planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
       "added": [],
       "announced": {
-        "since": "2026-11-29",
+        "since": "2026-11-30",
         "added": [
-          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once (#881)",
-          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once (#881)",
+          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once",
+          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once",
           "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
           "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
         ]
