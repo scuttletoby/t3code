@@ -139,6 +139,7 @@ fork-kit/agent-guards/tests/kitcmds.test.py unittest
 fork-kit/agent-guards/tests/leak-guard.test.py unittest
 fork-kit/agent-guards/tests/lens-packet.test.py unittest
 fork-kit/agent-guards/tests/memory-index.test.py unittest
+fork-kit/agent-guards/tests/overseer.test.py unittest
 fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/rule-guard.test.py unittest

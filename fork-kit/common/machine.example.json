@@ -156,6 +156,25 @@
       ]
     },
     "pollLoop": { "enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5 },
+    "overseerGuard": {
+      "callCapSeconds": 30,
+      "turnBudgetSeconds": 120,
+      "passTools": [
+        "send_to_user",
+        "delegate_task",
+        "t3_queue",
+        "t3_thread_send",
+        "wait_for",
+        "schedule_task",
+        "task_cancel",
+        "AskUserQuestion",
+        "Agent",
+        "Task"
+      ],
+      "editDirs": ["~/.local/state/example-orch"],
+      "refuseCommands": [{ "match": "guest-run\\b", "why": "runs a VM guest script" }],
+      "stateDir": "~/.local/state/overseer-guard"
+    },
     "readSize": { "enabled": true, "maxChars": 20000 },
     "batchNudge": {
       "enabled": true,
