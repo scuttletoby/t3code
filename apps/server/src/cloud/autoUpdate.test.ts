@@ -40,6 +40,7 @@ import {
   hookReason,
   initialAutoUpdateState,
   type LauncherRecord,
+  makeActivityBreakdown,
   makeActivityCounter,
   makeAutoUpdater,
   nextAutoUpdateStep,
@@ -940,22 +941,44 @@ describe("makeActivityCounter", () => {
       }).pipe(Effect.as(() => {})),
   };
 
-  it.effect("adds every thread's work to the running terminal commands", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const count = yield* makeActivityCounter({
-          projections: projections(["thread-a", "thread-b"]) as never,
-          terminals,
-        });
-        expect(yield* count).toEqual({
-          ...noActivity,
-          activeRuns: 1,
-          queuedRuns: 1,
-          pendingRequests: 1,
-          terminalCommands: 1,
-        });
-      }),
-    ),
+  it.effect(
+    "adds every thread's work to the running terminal commands, and lists the busy threads",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const input = {
+            projections: projections(["thread-a", "thread-b", "thread-c"]) as never,
+            terminals,
+          };
+          const total = {
+            ...noActivity,
+            activeRuns: 1,
+            queuedRuns: 1,
+            pendingRequests: 1,
+            terminalCommands: 1,
+          };
+          expect(yield* yield* makeActivityCounter(input)).toEqual(total);
+          expect(yield* yield* makeActivityBreakdown(input)).toEqual({
+            ...total,
+            busyThreads: [
+              {
+                threadId: "thread-a",
+                activeRuns: 1,
+                queuedRuns: 1,
+                pendingRequests: 0,
+                backgroundTasks: 0,
+              },
+              {
+                threadId: "thread-b",
+                activeRuns: 0,
+                queuedRuns: 0,
+                pendingRequests: 1,
+                backgroundTasks: 0,
+              },
+            ],
+          });
+        }),
+      ),
   );
 
   it.effect("counts nothing on a server with no threads and no terminals", () =>

@@ -14,8 +14,9 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import packageJson from "../../package.json" with { type: "json" };
 import {
   type AutoUpdateActivity,
+  type BusyThread,
   activityReason,
-  makeActivityCounter,
+  makeActivityBreakdown,
 } from "../cloud/autoUpdate.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -31,6 +32,15 @@ export const ACTIVITY_PROBE_VERSION = 1;
  */
 export type ActivityProbeServerState = "running" | "stopping";
 
+/**
+ * The counts, and (from this fork build on, same probe version: a field was added, none changed) the
+ * threads that hold them, so a reader can leave out threads that are always on (an orchestrator).
+ * Terminal commands are not split by thread: a reader counts them all.
+ */
+export interface ActivityProbeActivity extends AutoUpdateActivity {
+  readonly busyThreads?: ReadonlyArray<BusyThread>;
+}
+
 export interface ActivityProbeAnswer {
   readonly probeVersion: typeof ACTIVITY_PROBE_VERSION;
   /** True only while running with nothing working. */
@@ -42,14 +52,14 @@ export interface ActivityProbeAnswer {
   readonly pid: number;
   readonly serverVersion: string;
   /** The counts, or null when they were not read (stopping, or thread state unreadable). */
-  readonly activity: AutoUpdateActivity | null;
+  readonly activity: ActivityProbeActivity | null;
 }
 
 export function activityProbeAnswer(input: {
   readonly pid: number;
   readonly serverVersion: string;
   readonly state: ActivityProbeServerState;
-  readonly activity: AutoUpdateActivity | null;
+  readonly activity: ActivityProbeActivity | null;
 }): ActivityProbeAnswer {
   const activity = input.state === "running" ? input.activity : null;
   const reason =
@@ -153,7 +163,7 @@ export const handleActivityProbe = Effect.fn("fork.activityProbe.handle")(functi
   readonly serverVersion: string;
   readonly enabled: Effect.Effect<boolean>;
   readonly state: Effect.Effect<ActivityProbeServerState>;
-  readonly activity: Effect.Effect<AutoUpdateActivity, E>;
+  readonly activity: Effect.Effect<ActivityProbeActivity, E>;
 }) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (!isLocalProbeRequest(request.peerAddress, request.headers)) return notFound();
@@ -187,7 +197,7 @@ export const layerRoute = Layer.unwrap(
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const terminals = yield* TerminalManager.TerminalManager;
     const state = yield* trackServerState;
-    const activity = yield* makeActivityCounter({ projections, terminals });
+    const activity = yield* makeActivityBreakdown({ projections, terminals });
     const enabled = settings.getSettings.pipe(
       Effect.map((current) => current.activityProbe),
       Effect.orElseSucceed(() => false),
