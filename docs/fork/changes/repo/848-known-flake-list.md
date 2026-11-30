@@ -1,0 +1,5 @@
+- Change: `.github/fork-known-flakes.json` lists each known flaky test file with its open fix issue, and a red head counts as readable for the lenses only when every failed test is listed, its issue is open and the pull request does not change it (the list and its rule; lens_start reads it in a later part).
+- Why: A known flaky test should not hold back the lenses or be judged by hand again and again, while merging still needs green and a closed issue means fix first.
+- Setting: none
+- Default: always (the list starts empty)
+- PR: [#1290](https://github.com/scuttletoby/t3code/pull/1290)
