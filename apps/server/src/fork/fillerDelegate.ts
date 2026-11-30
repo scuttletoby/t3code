@@ -538,6 +538,9 @@ export interface MachineMemory {
   readonly labels?: ReadonlyArray<string>;
   readonly sampledAt?: number;
   readonly error?: string;
+  /** Set with `error` when that machine answered but its read carries no memory (an older T3 there): the filler places
+   * it by its count cap, if it keeps one, instead of skipping it. */
+  readonly noMemory?: true;
 }
 
 const MB = 1024 * 1024;
@@ -550,7 +553,8 @@ const count = (value: unknown) =>
 
 /**
  * One machine's memory from its `t3_environment_read` answer: `hostResources` in bytes, else `machine`'s GB (0.1
- * GB steps, an older build). A refusal or an answer without either is an error: the filler skips that machine.
+ * GB steps, an older build). A refusal is an error: the filler skips that machine. An answer without either is an
+ * older T3 there: an error marked `noMemory`, which the filler places by its count cap, if it has one.
  */
 export function memoryOf(environmentId: string, result: McpSchema.CallToolResult): MachineMemory {
   const content = record(result.structuredContent);
@@ -570,7 +574,9 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
       : gb !== undefined
         ? Math.floor(gb * 1000)
         : undefined;
-  if (availableMb === undefined) return { environmentId, error: "no memory in its answer" };
+  if (availableMb === undefined) {
+    return { environmentId, error: "no memory in its answer", noMemory: true };
+  }
   const totalBytes = count(host?.totalMemoryBytes);
   const totalGb = count(machine?.memoryTotalGb);
   const pressure = record(machine?.pressure)?.memory;

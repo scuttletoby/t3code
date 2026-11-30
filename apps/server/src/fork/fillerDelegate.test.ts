@@ -464,7 +464,7 @@ const operate = { authorization: "Bearer operate" };
 describe("a machine's memory from its t3_environment_read answer", () => {
   const answer = (structuredContent: unknown) =>
     ({ content: [], structuredContent }) as unknown as McpSchema.CallToolResult;
-  it("reads bytes first, else an older build's GB, and refuses an answer without either", () => {
+  it("reads bytes first, else an older build's GB, and marks an answer without either as no memory", () => {
     const bytes = { hostResources: { availableMemoryBytes: 2048 * 1024 * 1024 } };
     expect(FillerDelegate.memoryOf("e", answer(bytes))).toEqual({
       environmentId: "e",
@@ -480,6 +480,7 @@ describe("a machine's memory from its t3_environment_read answer", () => {
     expect(FillerDelegate.memoryOf("e", answer({ placement: { labels: [] } }))).toEqual({
       environmentId: "e",
       error: "no memory in its answer",
+      noMemory: true,
     });
     expect(
       FillerDelegate.memoryOf("e", {

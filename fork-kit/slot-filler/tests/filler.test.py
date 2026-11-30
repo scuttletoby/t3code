@@ -136,6 +136,7 @@ class FakeWorld:
         self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]}
         self.gh_calls = []
         self.gh_down = False
+        self.files_down = False   # gh cannot list a pull request's files
         self.capacity = {}      # command tuple -> (rc, out)
         self.ran = []           # every capacity command asked, in order
         self.logs = {}          # job id -> its log text
@@ -162,6 +163,8 @@ class FakeWorld:
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
         if args[0] == 'pr':
+            if self.files_down and 'files' in args:
+                raise RuntimeError('gh: HTTP 502')
             p = self.prs[int(args[2])]
             return {'state': p['state'], 'headRefOid': p['headRefOid'], 'isDraft': p.get('draft', False),
                     'labels': [{'name': x} for x in p.get('labels', [])],
@@ -3402,6 +3405,16 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
 
+    def test_a_fix_red_writer_whose_pr_files_cannot_be_read_needs_workflow_push(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = red()
+        self.w.files_down = True                          # unknown files: it may touch .github/workflows/
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
+            self.assertEqual(json.load(f)['needs'], ['workflowPush'])
+
     def test_the_ready_when_refusal_names_pr_red(self):
         self.item('bad', readyWhen={'type': 'pr-red'})
         self.run_filler()
@@ -3427,6 +3440,15 @@ MUTATIONS = {
     'memory: a start cut off before its record still counts': (
         "isinstance(intent.get('item'), dict) and young(intent.get('at'))):", "False):",
         'Memory.test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine'),
+    'memory: a live start counts until its task ends': (
+        " or (rec.get('taskId') in live and sane(rec.get('startedAt')))", "",
+        'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
+    'memory: an older linked T3 with no memory is placed by its count': (
+        "elif a.get('noMemory') is True:", "elif False:",
+        'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
+    'workflowPush: unknown pull request files need it': (
+        "it needs the scope\n            return True\n", "it needs the scope\n            return False\n",
+        'FixRed.test_a_fix_red_writer_whose_pr_files_cannot_be_read_needs_workflow_push'),
     'memory: PSI full is pressure': (
         "'elevated' if avg.get('some', 0) >= PSI_SOME or avg.get('full', 0) >= PSI_FULL else 'none')",
         "'elevated' if avg.get('some', 0) >= PSI_SOME else 'none')",
@@ -3960,6 +3982,36 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.machine_of('w1'), 'north')     # placed by its count, as before
 
+    def test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count(self):
+        self.w.local_memory['availableMb'] = 2000
+        self.w.api.mem = {'env-north': {'error': 'no memory in its answer', 'noMemory': True}}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])               # no cap there: it waits
+        self.assertTrue(any('north has no memory reading' in l for l in self.log_lines()))
+        self.cfg['machines']['north']['maxAgents'] = 1
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')     # its count decides, as for an older parent server
+
+    def test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends(self):
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        for i in range(4):                                   # 4 writers started 130 s ago, still running
+            self.old_record(f'old{i}', 130, task=f't-old{i}')
+            self.w.api.live.append({'taskId': f't-old{i}', 'status': 'running', 'live': True,
+                                    'environmentId': None})
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # 8000 MB available, 4 x 1536 MB still to come, 1024 MB kept free: no room for a fifth writer
+        new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
+        self.assertEqual(new(), [])
+        self.assertTrue(any('local low on memory (8000 MB available, 6144 MB pending' in l for l in self.log_lines()))
+        for c in self.w.api.live[:2]:                       # two of them end: their cost is free again
+            c.update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(new(), ['w1', 'w2'])                # 8000 - 2 x 1536 - 1536 - 1024 = 2368, then 832
+
     def test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires(self):
         self.w.local_memory['availableMb'] = 3000           # one writer: 3000 - 1536 - 1024 = 440
         self.w.api.mem = {}
@@ -3996,7 +4048,11 @@ class Memory(Base):
         self.assertEqual(len(self.w.api.by_request), 1)
         self.w.now = lambda: NOW + datetime.timedelta(seconds=200)
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['w1', 'w2'])   # settled: the reading alone counts
+        self.assertEqual(self.started_ids(), ['w1'])         # w1's task still runs: its cost still counts
+        for c in self.w.api.live:
+            c['live'], c['status'] = False, 'completed'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])   # its task ended: the reading alone counts
 
     def test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine(self):
         self.w.local_memory['availableMb'] = 3000

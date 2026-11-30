@@ -750,12 +750,12 @@ class Filler:
 
     def touches_workflows(self, n):
         """Whether the pull request changes a file under .github/workflows/: its writer must push from a machine
-        whose token has the workflow scope (GitHub refuses the push otherwise). False when gh cannot say: placed as
-        before."""
+        whose token has the workflow scope (GitHub refuses the push otherwise). True when gh cannot say (fail
+        closed): the item is written once, so a writer placed on a token that cannot push would stay stuck there."""
         try:
             d = self.w.gh(['pr', 'view', str(n), '-R', self.cfg.get('repo') or '', '--json', 'files'])
-        except Exception:  # noqa: BLE001 - an unknown answer is no need: the item is placed as before
-            return False
+        except Exception:  # noqa: BLE001 - unknown files may touch .github/workflows/: it needs the scope
+            return True
         files = d.get('files') if isinstance(d, dict) else None
         return any(isinstance(f, dict) and str(f.get('path') or '').startswith('.github/workflows/')
                    for f in files or [])
@@ -1833,6 +1833,8 @@ class Filler:
             a = got.get(env)
             if not isinstance(a, dict):
                 self.readings[name] = f'{name} gave no memory reading; skipped this pass'
+            elif a.get('noMemory') is True:
+                self.readings[name] = None     # an older T3 there reports no memory: its count decides, if it has one
             elif a.get('error') or whole_mb(a.get('availableMb')) is None:
                 self.readings[name] = f'{name} memory unreadable ({str(a.get("error") or "no availableMb")[:120]}); ' \
                                       'skipped this pass'
@@ -1840,14 +1842,23 @@ class Filler:
                 self.readings[name] = a
 
     def read_pending(self, children):
-        """The starts whose cost still counts on their machine: a start record or an unanswered intent marker at
-        most settleSeconds old (memory.settleSeconds) whose task has not ended. One older than that, or with a start
-        time more than FUTURE_SKEW_S ahead (a wrong clock), counts for nothing: a reservation left by a crash expires,
-        and only the real use in the reading counts."""
+        """The starts whose cost still counts on their machine:
+        - a start record whose task is a live child: its whole cost, until the task ends. A writer's memory comes
+          late (its tests run minutes after it starts) and live memory cannot tell which task uses what, so its early
+          use is counted twice, the safe side;
+        - a start record whose task T3 does not show yet, or an unanswered intent marker, at most settleSeconds old
+          (memory.settleSeconds).
+        One whose task ended, one older than settleSeconds that T3 does not show live, and one with a start time more
+        than FUTURE_SKEW_S ahead (a wrong clock) count for nothing: a reservation left by a crash expires."""
         now = self.w.now().timestamp()
         settle = self.mem_cfg('settleSeconds', SETTLE_S)
         ended = {c.get('taskId') for c in children if not c.get('live', c.get('status') not in SETTLED)}
+        live = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)} - {None}
         out = []
+
+        def sane(at):
+            t = parse_time(at)
+            return t is not None and -FUTURE_SKEW_S <= now - t.timestamp()
 
         def young(at):
             t = parse_time(at)
@@ -1855,7 +1866,7 @@ class Filler:
 
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
             if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
-                    and young(rec.get('startedAt'))):
+                    and (young(rec.get('startedAt')) or (rec.get('taskId') in live and sane(rec.get('startedAt'))))):
                 out.append((rec['machine'], self.cost_mb(rec), rec.get('id')))
         for path in self.markers():
             try:
@@ -1878,12 +1889,12 @@ class Filler:
 
     def mem_room(self, name, it):
         """(MB left there after the item's start, None), (None, why it cannot start there now), or (None, None):
-        no reading there and a count cap, so the count alone decides (an older T3 on that machine)."""
+        no reading there and a count cap, so the count alone decides (an older T3 here, or on that machine)."""
         r = self.reading(name)
         if r is None:
             return None, None if self.capped(name) else (
-                f'{name} has no memory reading (its T3 has no /api/fork/delegate/memory route yet; maxAgents there '
-                'would place by count)')
+                f'{name} has no memory reading (an older T3: no /api/fork/delegate/memory route, or no memory in its '
+                'environment read; maxAgents there would place by count)')
         if isinstance(r, str):
             return None, r
         if r.get('pressure') in ('elevated', 'severe'):

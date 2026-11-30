@@ -78,7 +78,8 @@ without printing it).
   `X-OAuth-Scopes` (`gh api -i /`, kept 6 hours in `<stateDir>/capabilities.json`, asked again after 10 minutes
   when gh did not say), on a linked machine the placement label `github-scope:workflow` its T3 reports (its
   `factsCommand` prints it). A machine without it is skipped ("cannot push workflow files"). The fix-red and
-  autostep writers of a PR that touches `.github/workflows/` get it by themselves.
+  autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one whose PR's files
+  gh cannot list (fail closed: the item is written once).
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_annemette", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -316,7 +317,15 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "usage": { "guardConfig": "~/.config/usage-guard/config.json" },
   "unknownKindCountsAs": "writer",
   "machines": {
-    "main": {},
+    "main": {
+      "capacity": {
+        "writer": { "command": ["t3-capacity", "3072"] },
+        "default": {
+          "command": ["t3-capacity", "1024"],
+          "free": { "availableMb": 1024, "swapfreeMb": 1024 }
+        }
+      }
+    },
     "spare": {
       "environmentId": "<linked environment id>",
       "accounts": { "claudeAgent_second": "claudeAgent", "antigravity": null },
@@ -583,10 +592,12 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
 
 - `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
   (one constant in the code) until the learned per-kind costs (#882 D5) are read.
-- `pending`: the cost of each start of the last `memory.settleSeconds` (default 120) on that machine whose task
-  has not ended (its started record or in-flight marker), so a start counts before its own memory shows in the
-  reading. After that only the real use counts. A record more than 60 s in the future (a wrong clock) counts for
-  nothing, so a crash never leaves a reservation that blocks for good.
+- `pending`: the cost of each start on that machine whose task is still live, until that task ends. A writer's
+  memory comes late (its tests run minutes after it starts) and the reading cannot tell which task uses what, so
+  its early use counts twice, the safe side. A start whose task T3 does not show yet (its started record or
+  in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
+  whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
+  crash never leaves a reservation that blocks for good.
 - `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory (and swap, where the machine
   has swap: free swap must stay at least the floor or half the swap) every start leaves. earlyoom stays the last
   guard.
@@ -596,13 +607,17 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
 The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
 the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose
 reading fails is skipped for that run only, never taken as free or full after it. A linked machine on an older
-T3 without the route has no reading: with `maxAgents` it is placed by its count alone, as before; without, it waits
-(logged once). Capacity rules (`capacity.<kind>`) still run when set, after memory, as one more check.
+T3 has no reading (this T3 has no route, or that machine's environment read carries no memory): with `maxAgents`
+it is placed by its count alone, as before; without, it waits (logged once). Capacity rules (`capacity.<kind>`)
+still run when set, after memory, as the outer guard: the example keeps `t3-capacity` on `main` for that.
 
 A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
 more), so an item written during a run does not wait for the timer.
 
 ## Install
+
+Install this filler before a config without `maxAgents`: an older filler reads a missing `maxAgents` as 0 and
+starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
 
 The units belong to the machine's private config: a user service running
 `/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
