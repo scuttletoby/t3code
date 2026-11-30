@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "project": "owner/game",
+  "date": "2026-11-29",
+  "trigger": "kickoff",
+  "loops": [
+    {
+      "loop": "build",
+      "how": "pnpm build in CI and in a worktree",
+      "rating": "good",
+      "evidence": "CI run of main: build step 2 min, green on the last 10 runs"
+    },
+    {
+      "loop": "test",
+      "how": "unit tests for the rules; no test drives a match",
+      "rating": "slow",
+      "evidence": "unit tests run in 40 s, but the match logic is only checked by playing it by hand"
+    },
+    {
+      "loop": "run",
+      "how": "the dev server starts locally",
+      "rating": "good",
+      "evidence": "pnpm dev serves the game on a local port in 8 s"
+    },
+    {
+      "loop": "see",
+      "how": "the owner sends screenshots",
+      "rating": "manual",
+      "evidence": "three of the last five UI fixes waited a day for a screenshot from the owner"
+    },
+    {
+      "loop": "measure",
+      "rating": "missing",
+      "evidence": "no frame time or memory numbers anywhere; searched the repo, CI and the docs"
+    },
+    {
+      "loop": "reach",
+      "how": "the play-test server's logs, read by hand",
+      "rating": "manual",
+      "evidence": "logs exist on the play-test server; nobody reads them unless asked"
+    }
+  ],
+  "checked": [
+    {
+      "name": "browser MCP",
+      "kind": "mcp",
+      "where": "the T3 browser preview tools",
+      "loops": ["see"],
+      "verdict": "partly",
+      "note": "shows the menus, but the game canvas is one image with no state to read"
+    },
+    {
+      "name": "engine profiler",
+      "kind": "upstream",
+      "where": "the engine's built-in profiler",
+      "loops": ["measure"],
+      "verdict": "partly",
+      "note": "gives frame times interactively only; no headless or CI mode"
+    }
+  ],
+  "proposals": [
+    {
+      "id": "game-bridge",
+      "title": "Game bridge: read the game's state and send input from a test",
+      "kind": "bridge",
+      "loops": ["see", "test"],
+      "considered": ["browser MCP"],
+      "cost": {
+        "size": "medium",
+        "note": "a debug-only endpoint in the game and a small client, about 2 PRs"
+      },
+      "benefit": "agents check a UI or match change themselves instead of waiting for a screenshot",
+      "decision": "owner",
+      "approved": null,
+      "issue": null
+    },
+    {
+      "id": "frame-probe",
+      "title": "Frame-time probe in CI",
+      "kind": "probe",
+      "loops": ["measure"],
+      "considered": ["engine profiler"],
+      "cost": {
+        "size": "small",
+        "note": "one headless run that writes frame times to a JSON file"
+      },
+      "benefit": "a slow frame shows up in the pull request that caused it",
+      "decision": "agent",
+      "approved": null,
+      "issue": null
+    }
+  ]
+}
