@@ -29,7 +29,7 @@ import {
 import { readFindings } from "./findings.ts";
 import { ReviewPlanError, planReview, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { PyTextError } from "./pyText.ts";
-import { judgeRounds, type Rounds } from "./rounds.ts";
+import { judgeRounds, personWay, type Rounds } from "./rounds.ts";
 
 const isPlanError = Schema.is(ReviewPlanError);
 const isPyTextError = Schema.is(PyTextError);
@@ -579,7 +579,7 @@ function readPull(
     return {
       refused:
         `a read of this head would be review round ${rounds.round}, past the cap of ${block.rounds.max} ` +
-        "rounds: no more rounds; a person decides: close the pull request, or write an override comment",
+        `rounds: no more rounds; a person decides: close the pull request, or ${personWay(block, overridePrefix)}`,
     };
   }
   const done: string[] = [];

@@ -56,8 +56,8 @@ export interface Rounds {
   readonly problems: ReadonlyArray<string>;
 }
 
-/** How a person lets a head through, as the reasons say it. */
-function personWay(review: ReviewBlock, prefix = "override for head"): string {
+/** How a person lets a head through, as the reasons say it (also lensStart's refusal past the cap). */
+export function personWay(review: ReviewBlock, prefix = "override for head"): string {
   const who = review.override_authors ?? [];
   if (who.length === 0) {
     // never tells an agent to write an override: it would decide nothing
