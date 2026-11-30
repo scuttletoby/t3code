@@ -12,6 +12,7 @@ import machine_file
 KIT = 'cleaner'
 MACHINE_FILE = None  # tests only: read this file instead of the fixed path
 MACHINE_OWNER = 0    # tests only: the uid that must own it (root)
+HOME = None          # tests only: this home folder instead of the running user's own
 
 # Never deleted, whatever a rule or the section says: the agent tools' homes whole (transcripts, sessions, their
 # databases, settings and logins) and T3's data folders (its databases and logs; `dev` is a development build's).
@@ -423,7 +424,7 @@ def _source(entry, at):
 class Config:
     def __init__(self, section, where=KIT, home=None):
         values = machine_file.fields(section, SPEC, where)
-        self.home = os.path.realpath(home or pwd.getpwuid(os.getuid()).pw_dir)
+        self.home = os.path.realpath(home or HOME or pwd.getpwuid(os.getuid()).pw_dir)
         self.log_lines = values['logLines']
         self.idle_roots = frozenset()       # set once its section is read (_idle): roots() holds them
         self.warn_free_gb = machine_file.fields(values['report'], REPORT_SPEC, f'{where}.report')['warnFreeGB']
