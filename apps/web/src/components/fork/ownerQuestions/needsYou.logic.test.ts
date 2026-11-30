@@ -6,7 +6,13 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { isSignedOut, needsYou, needsYouCountText, type NeedsYouMachine } from "./needsYou.logic";
+import {
+  isSignedOut,
+  needsYou,
+  needsYouCountText,
+  type NeedsYouMachine,
+  waitingEmptyTitle,
+} from "./needsYou.logic";
 
 const laptop = EnvironmentId.make("laptop");
 const server = EnvironmentId.make("server");
@@ -141,5 +147,34 @@ describe("needsYouCountText", () => {
     expect(needsYouCountText(2, 3, 4)).toBe(
       "2 open owner questions across your projects, and 3 sign-ins and 4 steps on your machines.",
     );
+  });
+});
+
+describe("waitingEmptyTitle", () => {
+  const steps = (nothingWaits: boolean, rows = 0) => ({
+    rows: Array.from({ length: rows }, (_, i) => ({
+      id: String(i),
+      title: "Needs you at Desk",
+      step: "Do it",
+      detail: "",
+    })),
+    problem: null,
+    nothingWaits,
+  });
+
+  it("says nothing waits only when no sign-in waits and the steps were read as none", () => {
+    expect(waitingEmptyTitle(0, steps(true))).toBe("Nothing is waiting on you");
+  });
+
+  it("stays neutral while a sign-in or a step waits", () => {
+    expect(waitingEmptyTitle(1, steps(true))).toBe("No owner question is waiting");
+    expect(waitingEmptyTitle(0, steps(false, 1))).toBe("No owner question is waiting");
+  });
+
+  it("stays neutral while the steps load or cannot be read", () => {
+    expect(waitingEmptyTitle(0, { ...steps(false), problem: "cannot be read" })).toBe(
+      "No owner question is waiting",
+    );
+    expect(waitingEmptyTitle(0, steps(false))).toBe("No owner question is waiting");
   });
 });

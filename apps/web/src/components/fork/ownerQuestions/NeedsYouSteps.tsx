@@ -5,25 +5,30 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { MonitorSmartphoneIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 
 import { markNeedsYouStepDone, readNeedsYouSteps } from "./needsYouStepsApi";
 import {
-  type NeedsYouStepsLoad,
+  doneNotSaved,
+  initialNeedsYouStepsState,
+  type NeedsYouStepsState,
   type NeedsYouStepsView,
   needsYouStepsView,
+  stepDoneSaved,
+  stepsReadArrived,
 } from "./needsYouSteps.logic";
 
 /** How often the page reads the steps again while it is open. */
 const READ_EVERY_MS = 30_000;
 
-/** The primary machine's steps as the page shows them, and a Done for one. */
+/** The primary machine's steps as the page shows them, a Done for one, and a read now. */
 export function useNeedsYouSteps(): {
   readonly view: NeedsYouStepsView;
   readonly done: (id: string) => Promise<void>;
+  readonly refresh: () => void;
   readonly pressing: ReadonlySet<string>;
   readonly doneError: string | null;
 } {
@@ -32,27 +37,35 @@ export function useNeedsYouSteps(): {
   const machine =
     environments.find((environment) => environment.environmentId === primaryId)?.label ??
     "this app's machine";
-  const [load, setLoad] = useState<NeedsYouStepsLoad>({ type: "loading" });
-  const [doneHere, setDoneHere] = useState<ReadonlySet<string>>(() => new Set());
+  const [state, setState] = useState<NeedsYouStepsState>(initialNeedsYouStepsState);
   const [pressing, setPressing] = useState<ReadonlySet<string>>(() => new Set());
   const [doneError, setDoneError] = useState<string | null>(null);
+  // Reads and Dones take tickets from one counter (needsYouSteps.logic.ts), so a late read cannot
+  // undo a Done; every read stops when the page closes.
+  const tickets = useRef(0);
+  const reads = useRef<AbortController | null>(null);
+
+  const read = () => {
+    const signal = reads.current?.signal;
+    if (signal === undefined || signal.aborted) return;
+    const ticket = ++tickets.current;
+    void readNeedsYouSteps({ signal }).then((answer) => {
+      if (signal.aborted) return;
+      setState((current) => stepsReadArrived(current, ticket, answer));
+    });
+  };
+  const readNow = useEffectEvent(read);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's open steps when the page opens and every 30 s while it is open
   useEffect(() => {
     if (primaryId === null) return;
     const controller = new AbortController();
-    const read = () => {
-      void readNeedsYouSteps({ signal: controller.signal }).then((answer) => {
-        if (controller.signal.aborted) return;
-        setLoad({ type: "loaded", answer });
-        // A fresh read is the truth: nothing pressed before it needs hiding any more.
-        setDoneHere(new Set());
-      });
-    };
-    read();
-    const timer = window.setInterval(read, READ_EVERY_MS);
+    reads.current = controller;
+    readNow();
+    const timer = window.setInterval(readNow, READ_EVERY_MS);
     return () => {
       controller.abort();
+      reads.current = null;
       window.clearInterval(timer);
     };
   }, [primaryId]);
@@ -67,23 +80,27 @@ export function useNeedsYouSteps(): {
   const done = async (id: string) => {
     setDoneError(null);
     setPressing((current) => new Set(current).add(id));
-    // done, already and unknown all mean the step no longer waits; unreadable shows on the read.
-    const saved = await markNeedsYouStepDone(id).then(
-      () => true,
-      (error: unknown) => {
-        setDoneError(error instanceof Error ? error.message : String(error));
-        return false;
-      },
+    const notSaved = await markNeedsYouStepDone(id).then(doneNotSaved, (error: unknown) =>
+      error instanceof Error ? error.message : String(error),
     );
-    if (saved) setDoneHere((current) => new Set(current).add(id));
+    if (notSaved === null) {
+      const ticket = ++tickets.current;
+      setState((current) => stepDoneSaved(current, id, ticket));
+    } else {
+      setDoneError(notSaved);
+    }
     stopPressing(id);
     // Read again at once: the rows then show what the server holds.
-    const answer = await readNeedsYouSteps();
-    setLoad({ type: "loaded", answer });
-    setDoneHere(new Set());
+    read();
   };
 
-  return { view: needsYouStepsView(load, machine, doneHere), done, pressing, doneError };
+  return {
+    view: needsYouStepsView(state.load, machine, new Set(state.doneHere.keys())),
+    done,
+    refresh: read,
+    pressing,
+    doneError,
+  };
 }
 
 export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof useNeedsYouSteps> }) {

@@ -34,7 +34,7 @@ import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { useEnvironmentProviders, useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
-import { needsYou, needsYouCountText } from "./needsYou.logic";
+import { needsYou, needsYouCountText, waitingEmptyTitle } from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
@@ -153,6 +153,7 @@ export function WaitingOnYouPage() {
   const refresh = () => {
     allList.refresh();
     labelledList.refresh();
+    machineSteps.refresh();
   };
   const retry = () => {
     allList.retry();
@@ -201,9 +202,7 @@ export function WaitingOnYouPage() {
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {onMachines.signedOut.length > 0 || machineSteps.view.rows.length > 0
-              ? "No owner question is waiting"
-              : "Nothing is waiting on you"}
+            {waitingEmptyTitle(onMachines.signedOut.length, machineSteps.view)}
           </EmptyTitle>
           <EmptyDescription>
             No open owner question in any project's repository. {ruleText}

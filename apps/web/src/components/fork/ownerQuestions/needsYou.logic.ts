@@ -7,6 +7,8 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 
+import type { NeedsYouStepsView } from "./needsYouSteps.logic";
+
 export interface NeedsYouMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -102,4 +104,14 @@ export function needsYouCountText(questions: number, signIns: number, steps: num
   ].filter((part): part is string => part !== null);
   if (onMachines.length === 0) return `${questionText} across your projects.`;
   return `${questionText} across your projects, and ${onMachines.join(" and ")} on your machines.`;
+}
+
+/**
+ * The empty state's title when no owner question waits: "Nothing is waiting on you" only when no
+ * sign-in waits and the machine steps were read as none (not while they load or cannot be read).
+ */
+export function waitingEmptyTitle(signIns: number, steps: NeedsYouStepsView): string {
+  return signIns === 0 && steps.nothingWaits
+    ? "Nothing is waiting on you"
+    : "No owner question is waiting";
 }

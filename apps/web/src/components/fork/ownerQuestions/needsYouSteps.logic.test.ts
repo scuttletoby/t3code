@@ -2,7 +2,13 @@
 import { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { needsYouStepsView } from "./needsYouSteps.logic";
+import {
+  doneNotSaved,
+  initialNeedsYouStepsState,
+  needsYouStepsView,
+  stepDoneSaved,
+  stepsReadArrived,
+} from "./needsYouSteps.logic";
 
 const step = (id: string, extra: { why?: string; threadTitle?: string | null } = {}) => ({
   id,
@@ -15,7 +21,11 @@ const step = (id: string, extra: { why?: string; threadTitle?: string | null } =
 
 describe("needsYouStepsView", () => {
   it("shows nothing while loading", () => {
-    expect(needsYouStepsView({ type: "loading" }, "Desk")).toEqual({ rows: [], problem: null });
+    expect(needsYouStepsView({ type: "loading" }, "Desk")).toEqual({
+      rows: [],
+      problem: null,
+      nothingWaits: false,
+    });
   });
 
   it("gives each open step a row naming the machine, with why and the asking thread", () => {
@@ -65,5 +75,62 @@ describe("needsYouStepsView", () => {
         "Desk",
       ).problem,
     ).toBe("The steps that need you at Desk cannot be read: it is not JSON.");
+  });
+});
+
+describe("nothingWaits", () => {
+  it("is true only when the steps were read and none is open", () => {
+    const read = (steps: ReadonlyArray<ReturnType<typeof step>>) =>
+      needsYouStepsView({ type: "loaded", answer: { state: "read", steps } }, "Desk");
+    expect(read([]).nothingWaits).toBe(true);
+    expect(read([step("a")]).nothingWaits).toBe(false);
+    // Loading, a failed read and an unreadable file are not known to be empty.
+    expect(needsYouStepsView({ type: "loading" }, "Desk").nothingWaits).toBe(false);
+    expect(needsYouStepsView({ type: "loaded", answer: null }, "Desk").nothingWaits).toBe(false);
+    expect(
+      needsYouStepsView(
+        { type: "loaded", answer: { state: "unreadable", issue: "it is not JSON" } },
+        "Desk",
+      ).nothingWaits,
+    ).toBe(false);
+  });
+});
+
+describe("doneNotSaved", () => {
+  it("is null when the step no longer waits", () => {
+    expect(doneNotSaved({ state: "done" })).toBeNull();
+    expect(doneNotSaved({ state: "already" })).toBeNull();
+    expect(doneNotSaved({ state: "unknown" })).toBeNull();
+  });
+
+  it("names a Done the server could not write", () => {
+    expect(doneNotSaved({ state: "unreadable" })).toBe(
+      "that machine could not read or write its steps file",
+    );
+  });
+});
+
+describe("stepsReadArrived", () => {
+  const listing = (...ids: string[]) =>
+    ({ state: "read", steps: ids.map((id) => step(id)) }) as const;
+  const shown = (state: ReturnType<typeof stepsReadArrived>) =>
+    needsYouStepsView(state.load, "Desk", new Set(state.doneHere.keys())).rows.map((r) => r.id);
+
+  it("keeps a step pressed Done hidden when a read started before the Done lands late", () => {
+    // Read 1 starts, then Done on "a" is saved (ticket 2), then read 1 lands with "a" still open.
+    let state = stepsReadArrived(initialNeedsYouStepsState, 0, listing("a", "b"));
+    state = stepDoneSaved(state, "a", 2);
+    state = stepsReadArrived(state, 1, listing("a", "b"));
+    expect(shown(state)).toEqual(["b"]);
+    // A read that started after the Done is the truth again.
+    state = stepsReadArrived(state, 3, listing("b"));
+    expect(shown(state)).toEqual(["b"]);
+    expect(state.doneHere.size).toBe(0);
+  });
+
+  it("ignores a read older than the one shown", () => {
+    let state = stepsReadArrived(initialNeedsYouStepsState, 5, listing("b"));
+    state = stepsReadArrived(state, 4, listing("a", "b"));
+    expect(shown(state)).toEqual(["b"]);
   });
 });
