@@ -935,7 +935,7 @@ class RealTmux(unittest.TestCase):
 
     def test_a_pane_stays_in_the_caller_s_cgroup(self):
         """Hundreds of runs of these tests (a flake hunt) must leave no systemd scope behind: the pane is in the
-        test's own cgroup, never a tmux-spawn-*.scope (setUp's environment)."""
+        test's own cgroup (setUp's environment), never a tmux-spawn-*.scope of its own."""
         if not os.path.exists('/proc/self/cgroup'):
             self.skipTest('no cgroups here (not Linux)')
         self.assertEqual(self.run_it('start', 'a')[0], 0)
@@ -945,7 +945,6 @@ class RealTmux(unittest.TestCase):
             pane = f.read()
         with open('/proc/self/cgroup') as f:
             own = f.read()
-        self.assertNotIn('tmux-spawn-', pane)
         self.assertEqual(pane, own)
 
     def test_again_replaces_a_sign_in_and_another_session_never_blocks_a_start(self):

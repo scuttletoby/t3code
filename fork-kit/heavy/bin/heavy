@@ -202,8 +202,8 @@ def own_cgroup():
 
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
-    lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneRule checks they agree; plain heavy
-    loads no kit module, so this copy stays."""
+    lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneScopeRule checks they agree (the
+    same body, and the same answers); plain heavy loads no kit module, so this copy stays."""
     if not cgroup or not slice_cg:
         return None
     parent, _, leaf = cgroup.rpartition('/')
