@@ -16,7 +16,11 @@ import { SettingResetButton, SettingsRow, SettingsSection } from "../settingsLay
 import { useSearchableSetting } from "../settingsSearch";
 import { useUpdateScopedSettings } from "../useScopedSettings";
 import { ForkRow } from "./ForkRow";
-import { removeRolePatch, roleEntryText, roleListEntries } from "./calmSidebarSettings.logic";
+import {
+  removeRolePatch,
+  roleEntryText,
+  roleListEntries,
+} from "@t3tools/client-runtime/state/thread-roles";
 
 export function CalmSidebarSettings() {
   const searchableSetting = useSearchableSetting();
