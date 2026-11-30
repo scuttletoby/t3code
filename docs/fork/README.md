@@ -72,6 +72,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
 | [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 | [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
+| [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
@@ -85,6 +86,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
 | [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
 | [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
+| [`client.assistantChatView`](#clientassistantchatview)                       | `true`                                  | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 
 For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch is pinned, and for `handoff`
 and `placement` only `mode`; their other fields are tuning that does nothing while the switch is off.
@@ -623,8 +625,12 @@ full id); a skill that runs inline and names neither runs on the session's model
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
 plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
 server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
-`enforce` and runs with a note in `advise`. `enforce` refuses with the rows, `advise` runs it with a
-note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
+`enforce` and runs with a note in `advise`. A slash command that expands a skill (`/name` in a turn's
+text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
+(`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
+find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
+Local commands (`/compact`, `/context`) do not expand and are not read, nor is an MCP server's prompt.
+`enforce` refuses with the rows, `advise` runs it with a note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
 pick" with route `Agent` or `Skill`. A check that fails refuses the call; while a policy is on when
 the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
 in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
@@ -1845,6 +1851,30 @@ Switch on: **Settings → Fork**, section Stop finished sub-agents, or in `setti
 `"stopFinishedChildren": { "enabled": true, "graceSeconds": 60 }`. Anything but `"enabled": true`
 reads as off, and a bad `graceSeconds` as 60; a save with a bad value is refused.
 
+### `server.childPullRequestWatch`
+
+A pull request that a delegated child links is watched for its parent, with no `watch_pull_request`
+call. A child cannot watch (upstream refuses a sub-agent's watch), so without this the parent has
+to watch every pull request its children open, or it does not hear when CI ends or the PR merges.
+
+- When: the child's link list changes and it holds a link the child made itself
+  (`link_pull_request`, or a pull request it created). A person's link (`manual`) and stack links
+  are not the child's. Links older than 10 minutes are left alone.
+- How: the parent's watch is upstream's own `watch_pull_request` watch (`PullRequestWatchService`),
+  with the same start read and wake-ups. A pull request that already merged or closed is not
+  watched, as upstream does.
+- The parent's own choice wins: a parent that already has the pull request on its list (watched,
+  unwatched or dismissed) is left as it is.
+- Once per child and pull request. A watch that fails (a host or store error) is tried again at the
+  child's next list change. A parent that is itself a sub-agent cannot watch, so nothing is done.
+- Only `delegate_task` children on this machine. A provider's own subagent shares its parent's
+  turn. A child on a linked machine is not covered yet.
+- The handled list lives in memory. After a restart only links of the last 10 minutes can be acted
+  on again, and the parent's own list still wins.
+
+Switch on in `settings.json`: `"childPullRequestWatch": true` (read at each list change, no
+restart).
+
 ### `server.lanes`
 
 Lanes under a project's orchestrator
@@ -2144,6 +2174,21 @@ and weekly room left (the tightest window of each), from the provider status T3 
 window it does not report, a window whose reset has passed since it was read, and limits read more
 than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
 file without it reads as off.
+
+### `client.assistantChatView`
+
+Draws the assistant's thread as texting on this device
+([#879](https://github.com/scuttletoby/t3code/issues/879), item 17). In the thread that holds the
+assistant role now (`threadRoles.assistant`, the calm sidebar's rule), the assistant's replies and
+the text it sent with `send_to_user` are bubbles on the left with a small face (a circle with two
+eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. Every other
+thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
+`data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
+(`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
+`MessagesTimeline.tsx`). When the role moves to another thread, the look moves with it; a thread
+not loaded yet shows upstream's timeline until its shell arrives. On (the default): it changes
+nothing until a thread holds the assistant role, which needs `server.assistant` (off). A client
+settings file without it reads as on. Settings → Fork → Assistant chat view.
 
 ### A setting the fork removed
 
