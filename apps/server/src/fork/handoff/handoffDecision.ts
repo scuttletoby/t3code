@@ -19,7 +19,7 @@ export const HANDOFF_IDLE_LEAD_MS: Readonly<Record<HandoffSource, number>> = {
  * How far a fresh session must grow past its own start (about 54K) before a size or idle handoff
  * is due again: under this, a handoff's note turn and fresh cache write are not won back.
  */
-export const HANDOFF_MIN_GROWTH_TOKENS = 30_000;
+const HANDOFF_MIN_GROWTH_TOKENS = 30_000;
 
 /** `turn-end`: a run finished. `idle-timer`: the timer set at a turn end fired. `asked`: a person. */
 export type HandoffTrigger = "turn-end" | "idle-timer" | "asked";
