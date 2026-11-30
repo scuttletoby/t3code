@@ -2260,6 +2260,19 @@ object, so the list is exactly upstream's. Two upstream files hold the seam line
 `<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
 count upstream's order.
 
+The phone sets roles in the same place, below the switch: **Thread roles** (one section per connected
+machine that has the setting, with the machine's name when there are several). Each row is a role:
+the assistant, then one orchestrator per project that is not archived (a scratch project gets none),
+then any other pointer (an archived or unknown project), so it can be removed. A row names the
+thread that holds it, or None, and the same mark as the web list when that thread cannot hold it now.
+Tapping a row opens the threads that would hold the role (live, unarchived top-level threads; for an
+orchestrator, of its project), newest first, at most 20, and Remove role when one holds it. A pick is
+one settings save: it gives that role alone to the thread (its old holder loses it), and Remove
+clears that one pointer. Without the right to change the machine's settings the rows only show. The
+phone's thread rows have no Role menu entry, which would need new seam lines. The list rules
+(`roleSlots`, `roleCandidates`, `setRolePatch`, and the web list's `roleListEntries`) live in
+`@t3tools/client-runtime/state/thread-roles`, shared with the web Settings list.
+
 ### `client.ownerQuestionsPage`
 
 On (the default, the owner's decision in [#828](https://github.com/scuttletoby/t3code/issues/828)):
