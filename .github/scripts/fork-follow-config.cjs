@@ -20,11 +20,14 @@ function upstreamProblem(value) {
   if (!OWNER.test(owner)) return "has an owner GitHub would not accept";
   if (!NAME.test(name) || name === "." || name === "..")
     return "has a name GitHub would not accept";
+  // The URL adds ".git" itself; "o/n.git" would fetch o/n.git.git.
+  if (/\.git$/i.test(name)) return 'must name the repository without ".git"';
   return null;
 }
 
 // One branch, written out: the push guard compares it with the Environment's branch rule, so no
-// wildcard, and nothing git check-ref-format refuses.
+// wildcard, nothing git check-ref-format --branch refuses (such as HEAD), and a short branch name,
+// not a full ref (refs/heads/main) or a remote's branch (origin/main).
 function branchProblem(value) {
   if (typeof value !== "string" || value === "") return "must be a branch name";
   if (!/^[A-Za-z0-9._/-]+$/.test(value))
@@ -36,7 +39,31 @@ function branchProblem(value) {
       .some((part) => part === "" || part.startsWith(".") || part.endsWith(".lock")) ||
     value.includes("..") ||
     value.endsWith(".");
-  return bad ? "is not a name git accepts for a branch" : null;
+  if (bad || value === "HEAD") return "is not a name git accepts for a branch";
+  if (value.startsWith("refs/") || value.startsWith("origin/"))
+    return "must be the branch's short name (main, not refs/heads/main or origin/main)";
+  return null;
+}
+
+// The keys of the top-level object, in order and as written (escapes decoded), so a key given
+// twice is seen: JSON.parse keeps the last one silently. Only called on text JSON.parse accepted.
+function topLevelKeys(text) {
+  const keys = [];
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (char === "{" || char === "[") depth += 1;
+    else if (char === "}" || char === "]") depth -= 1;
+    else if (char === '"') {
+      let end = i + 1;
+      while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      let next = end + 1;
+      while (/\s/.test(text[next] ?? "")) next += 1;
+      if (depth === 1 && text[next] === ":") keys.push(JSON.parse(text.slice(i, end + 1)));
+      i = end;
+    }
+  }
+  return keys;
 }
 
 function check(text) {
@@ -49,6 +76,8 @@ function check(text) {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     return { problem: "must be one JSON object" };
   }
+  const twice = topLevelKeys(text).find((key, index, keys) => keys.indexOf(key) !== index);
+  if (twice !== undefined) return { problem: `has a key given twice: ${JSON.stringify(twice)}` };
   const unknown = Object.keys(config).filter((key) => !KEYS.includes(key));
   if (unknown.length > 0) {
     return {
