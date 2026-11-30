@@ -252,6 +252,8 @@ clone **of that GitHub repository** (by the `origin` URL in the folder's own git
 | `reflog cannot tell`           | as above, but its reflog cannot tell: cut short by expiry, or a reset to `HEAD@{n}` or onto a name like the base (`feature/main`)                                      |
 | `reflog cannot tell`           | as `no commits of its own`, but the reflog cannot tell: cut short by expiry, a reset to `HEAD@{n}`, or a reset onto a branch only named like the base (`feature/main`) |
 | `no merged PR`                 | no merged pull request, and none closed without a merge, **from this repository** (not a fork) has its branch                                                          |
+| `not in the default branch`    | `pushedToDefault` on, no pull request has its branch: GitHub's default branch does not hold HEAD, or is not here                                                       |
+| `origin not this repository`   | `pushedToDefault`: an `origin` URL, as written or as git uses it (after `insteadOf`), is not this repository on `github.com`                                           |
 | `commits not in the merged PR` | HEAD is not the head of a merged (or closed: `... closed PR`) pull request of that branch, nor inside one                                                              |
 | `merged under 24 h ago`        | the pull request merged (or closed: `closed under 24 h ago`) less than `mergedHours` ago (24 or more)                                                                  |
 | `branch not listed`            | `branches` is set and the branch matches none of its patterns                                                                                                          |
@@ -266,7 +268,7 @@ clone **of that GitHub repository** (by the `origin` URL in the folder's own git
 | `stash entries`                | clone: `git stash list` is not empty                                                                                                                                   |
 | `commits GitHub does not have` | clone: a commit on any branch, tag or reflog that no ref on GitHub (`git ls-remote`) or listed pull request holds                                                      |
 | `tags GitHub does not have`    | clone: a tag GitHub does not have with the same name and object                                                                                                        |
-| `origin on this machine`       | clone: a URL git really uses for `origin` (after `insteadOf`) is a folder or host on this machine                                                                      |
+| `origin on this machine`       | clone, or `pushedToDefault`: a URL git really uses for `origin` (after `insteadOf`) is a folder or host here                                                           |
 | `git: unpushed commits`, ...   | a submodule repository in its git folder (also after `git submodule deinit`) holds work that is only here                                                              |
 | `another git folder inside`    | a nested clone or submodule                                                                                                                                            |
 | `in use`, `KEEP file`, ...     | every refusal of the list above                                                                                                                                        |
@@ -287,6 +289,23 @@ A full clone still goes only when GitHub has every commit in it, and a closed pu
 GitHub: when its branch was deleted there, the clone's branch lives on GitHub only in `refs/pull/<n>/head`, and the
 clone is removed. The [merged branches](#merged-branches) step
 takes merged pull requests only.
+
+A repository whose work also lands on its default branch by a direct push, with no pull request, sets
+`"pushedToDefault": true` (#855; a project with no pull requests at all never had a worktree cleaned before). Then a
+branch no merged, closed or open pull request has is finished when GitHub's default branch holds its HEAD right now:
+`git ls-remote` is asked, not the clone's `origin/main`, which may be stale, and a commit of it this folder does not
+have keeps the worktree (`not in the default branch`, `git fetch` brings it). `ls-remote` asks the first URL git uses
+for `origin`, after `insteadOf`, while the folder is matched to the repository by the last one as written, so the
+answer counts only when every URL git uses for `origin` is on another machine (else `origin on this machine`) and
+every one names this repository: as written, its GitHub URL; as used, a URL on GitHub's own host `github.com`
+(https, ssh or `git@github.com:`) whose path is exactly its owner/name (else `origin not this repository`). A mirror
+here or on another host, `gist.github.com`, a proxy path, a remote helper (`persistent-https://`) or a fork never
+answers for GitHub. What `core.sshCommand`, `GIT_SSH` or an ssh `Host` alias does with a `github.com` URL is not
+checked (the clone and branch checks do not either): the check stops at the URL git shows. There is no merge time
+to wait for, so `used under 24 h ago` is the wait. Every other check above still holds, `no commits of its own` too,
+when the branch's reflog shows it was only made; a tip that is the head of a pull request not named like the branch
+does not count as work here (with no reflog, or an upstream of its own name, it cannot tell, and a worktree only
+made goes as a used one does: nothing of its own is lost). Off (the default), such a branch is kept as `no merged PR`.
 
 A worktree is removed with `git worktree remove`, never with `--force`: git itself refuses when a file changed
 after the last check. The local branch and its reflog stay in the clone, so a commit that was amended or reset
@@ -827,6 +846,7 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `worktrees.repos[].regenerable`          | none                                      | plain names of ignored build folders, on top of `node_modules`, `__pycache__` and `.pytest_cache`    |
 | `worktrees.repos[].branches`             | all                                       | branch patterns (shell style, case as written; `*` crosses `/`): only these branches are taken       |
 | `worktrees.repos[].mergedBranches`       | false                                     | also deletes merged local branches the patterns name (see Merged branches); needs `branches`         |
+| `worktrees.repos[].pushedToDefault`      | false                                     | a branch no pull request has goes once GitHub's default branch holds it (see above)                  |
 | `worktrees.mergedHours`                  | 24                                        | hours after the merge or close (24 or more)                                                          |
 | `worktrees.usedHours`                    | 24                                        | hours since the worktree or clone was last used (24 or more)                                         |
 | `docker.enabled`                         | false                                     | turns the rule on                                                                                    |
@@ -854,7 +874,8 @@ floor, a root folder that is `/`, the home folder or a folder above it: the comm
 exits 2 and does nothing.
 
 Every key can only pick what a rule looks at, raise a floor, or keep more (`KEY_KINDS` in `config.py`; a test
-fails for a key that is not placed there). Two keys take a refusal away. `layered` (a cold or dedupe folder may be
+fails for a key that is not placed there). Three keys take a refusal away. `pushedToDefault` takes `no merged PR` away,
+only for a branch whose HEAD GitHub's default branch holds right now; every other refusal still holds. `layered` (a cold or dedupe folder may be
 on a filesystem that is not local: an overlay, FUSE or a share) is a yes or no, false by default. `regenerable` takes plain folder names
 only: no `/` and no wildcard, so `["*"]` is refused and can never take the `ignored files` refusal away. A name
 frees an ignored folder of that name (and what is in it), never a file, and never a credential-looking name.
