@@ -385,6 +385,31 @@ describe("one account move per reset window", () => {
     assert.isNull(accountMoveOf(full, result, NOW_MS));
   });
 
+  it("a model setting on another spent account keeps the thread's account while held", () => {
+    const providers = [provider(MAIN, 100), provider(SECOND, 100), provider(THIRD, 100)];
+    const onThird: ModelSelection = { instanceId: THIRD, model: MODEL };
+    const input = { selection: onThird, ...held(earlier) };
+    const result = movedPlan(providers, input);
+    // Held: a handoff sent anyway must not move the thread a second time in the window.
+    assert.deepStrictEqual(result?.selection, onSecond);
+    assert.isUndefined(result?.moved);
+    assert.isFalse(result?.due);
+    assert.strictEqual(
+      result?.note,
+      `claude_third is at its limit (Weekly 100% used), but this thread moved from claude_main to claude_second at ${earlier.at} and moves once per reset window (again after ${earlier.until}), so it stays on claude_second.`,
+    );
+    const full: HandoffAccountInput = {
+      order: [MAIN, SECOND, THIRD],
+      threadInstanceId: SECOND,
+      providers,
+      stateOf: stateOf(providers),
+      blocked: new Set<ProviderInstanceId>(),
+      ...input,
+    };
+    // No new record, so the week cap does not restart.
+    assert.isNull(accountMoveOf(full, result, NOW_MS));
+  });
+
   it("an empty order still changes nothing, held or not", () => {
     const providers = [provider(MAIN, 100), provider(SECOND, 100)];
     assert.isNull(movedPlan(providers, { order: [], ...held(earlier) }));
