@@ -383,7 +383,8 @@ class Command(Case):
         # The example turns every rule on (#491), so each rule's keys are shown working together.
         on = {'worktrees': bool(cfg.repos) and all(r.merged_branches for r in cfg.repos), 'docker': cfg.docker_enabled,
               'tmp': bool(cfg.tmp_patterns), 'agent-scratch': cfg.scratch_enabled,
-              'compress-cold': bool(cfg.cold_folders), 'dedupe': bool(cfg.dedupe_folders)}
+              'compress-cold': bool(cfg.cold_folders), 'dedupe': bool(cfg.dedupe_folders),
+              'idle': bool(cfg.idle_folders)}
         self.assertEqual(set(on), set(self.c.rules.RULES), 'a new rule: add it to the example machine file and here')
         self.assertEqual([rule for rule, yes in on.items() if not yes], [])
 

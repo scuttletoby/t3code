@@ -6,7 +6,7 @@ of the log it counted, so the next report counts only the lines after it; and th
 (`<logFile>.reported.lock`), so that two reports at once do not both count the same deletes.
 
 The classes are config.CLASSES, the one list: a rule's class is the entries that rule looks at (rules.tree_of,
-rules.tmp_match), a must-keep class is its group of must-keep paths. Sizes are blocks on disk, measured without
+rules.tmp_match, idle.folder_of), a must-keep class is its group of must-keep paths. Sizes are blocks on disk, measured without
 following a link and without entering another filesystem or a mount point (a bind mount of the same disk too);
 each folder and each hard-linked file counts once in the whole report (in the first class that reaches it). A class
 that cannot be read in full says "could not read" and the others still print; a worktree that cannot be read is
@@ -18,7 +18,7 @@ again, and two lines in the file then name overlapping "freed" figures. The mark
 """
 import errno, fcntl, fnmatch, json, os, re, socket, stat, tempfile, time
 
-from . import rules
+from . import idle, rules
 from .config import CLASSES
 from .engine import count, log_problem
 from .facts import Unreadable, docker_volume_sizes, read_mounts
@@ -197,6 +197,11 @@ def measure(cfg, sizer, name, source, docker):
                 for entry in _names(folder, sized):
                     if rules.SESSION_NAME.match(entry):
                         sized.add(sizer.size(os.path.join(folder, entry)))
+    elif source == 'rule:idle':
+        for root in sorted(cfg.idle_roots):     # without folders the rule looks at nothing
+            for entry in _names(root, sized):
+                if idle.folder_of(cfg, root, entry) is not None:
+                    sized.add(sizer.size(os.path.join(root, entry)))
     elif source == 'rule:docker':
         if not cfg.docker_enabled:
             sized.note = 'off'              # as in a plan: Docker is not even asked
