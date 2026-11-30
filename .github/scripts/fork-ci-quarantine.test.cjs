@@ -160,7 +160,7 @@ test("excused only when every failed test of the file has a live entry", () => {
     failed,
     { failed: 2, failedNames: ["T.test_a", "T.test_a"] },
     live,
-    { oldEnough: old },
+    { changes: [], oldEnough: old },
   );
   assert.equal(one.excused, true);
   assert.deepEqual(one.entries, [`${QUARANTINE_DIR}/a.json`]);
@@ -200,7 +200,7 @@ test("a time-out, a failure outside the tests or a fixture failure is never excu
   }
 });
 
-test("never when the pull request changes the test or the entry, or the test is under 7 days old", () => {
+test("never when the change is unknown, changes the test or the entry, or the test is under 7 days old", () => {
   const counts = { failed: 1, failedNames: ["T.test_a"] };
   const touched = quarantineVerdict(failed, counts, live, { changes: [PY], oldEnough: old });
   assert.equal(touched.excused, false);
@@ -219,13 +219,18 @@ test("never when the pull request changes the test or the entry, or the test is 
   assert.equal(other.excused, true);
   const asked = [];
   const young = quarantineVerdict(failed, counts, live, {
+    changes: [],
     oldEnough: (file, name) => (asked.push([file, name]), false),
   });
   assert.equal(young.excused, false);
   assert.match(young.why, /not 7 days old .*T\.test_a/);
   assert.deepEqual(asked, [[PY, "T.test_a"]]);
   // The default age check is "no": an unknown age never excuses.
-  assert.equal(quarantineVerdict(failed, counts, live).excused, false);
+  assert.equal(quarantineVerdict(failed, counts, live, { changes: [] }).excused, false);
+  // No readable change (not a pull_request run, or no merge parents) could be adding its own entry: still blocks.
+  const unknown = quarantineVerdict(failed, counts, live, { changes: null, oldEnough: old });
+  assert.equal(unknown.excused, false);
+  assert.match(unknown.why, /cannot tell what this change touches/);
 });
 
 test("failedTestNames reads every run line's names, null when one has none", () => {
@@ -283,6 +288,10 @@ test("the age check reads the test as the base had it 7 days ago, and says no on
     quarantineOldEnough(PY, "T.test_a", NOW, fake({ text: "# def test_a(self): gone\n" })),
     false,
   );
+  // Only a method in the entry's own class counts, not one of the same name in another class.
+  const two = "class Old:\n    def test_a(self):\n        pass\n\nclass T:\n    def test_b(self):\n        pass\n";
+  assert.equal(quarantineOldEnough(PY, "T.test_a", NOW, fake({ text: two })), false);
+  assert.equal(quarantineOldEnough(PY, "Old.test_a", NOW, fake({ text: two })), true);
 });
 
 test("the shim names each failed test, a subtest's by its test, a fixture's as null", () => {
@@ -332,7 +341,7 @@ test("the shim names each failed test, a subtest's by its test, a fixture's as n
 });
 
 // main() in a scratch tree with a fake runTest, recording; returns its records, output and exit code.
-async function mainWith({ ledger = {}, runs, oldEnough = () => true, changes = () => null }) {
+async function mainWith({ ledger = {}, runs, oldEnough = () => true, changes = () => [] }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fork-quarantine-main-"));
   const records = path.join(root, "records-out");
   const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");

@@ -1271,17 +1271,39 @@ function quarantineOldEnough(file, name, nowMs, gitRun = git) {
     const old = gitRun(["rev-list", "-1", "--first-parent", `--before=${before}`, "HEAD"]);
     if (!/^[0-9a-f]{40,64}$/.test(old)) return false;
     const text = gitRun(["show", `${old}:${file}`]);
-    const method = name.split(".").at(-1);
-    return new RegExp(`^\\s*(?:async\\s+)?def\\s+${method}\\s*\\(`, "m").test(text);
+    return definesMethod(text, name);
   } catch {
     return false;
   }
+}
+
+// Whether Python source `text` defines `name`'s method (Class.test_x, maybe with a module prefix) in the body of
+// that class: from its `class` line to the next non-blank line indented no deeper. Anything else is false.
+function definesMethod(text, name) {
+  const parts = name.split(".");
+  if (parts.length < 2) return false;
+  const [cls, method] = parts.slice(-2);
+  if (![cls, method].every((part) => /^\w+$/.test(part))) return false;
+  const lines = text.split("\n");
+  const indent = (line) => line.length - line.trimStart().length;
+  for (let i = 0; i < lines.length; i++) {
+    if (!new RegExp(`^\\s*class\\s+${cls}\\s*[(:]`).test(lines[i])) continue;
+    const top = indent(lines[i]);
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() === "") continue;
+      if (indent(lines[j]) <= top) break;
+      if (new RegExp(`^\\s*(?:async\\s+)?def\\s+${method}\\s*\\(`).test(lines[j])) return true;
+    }
+  }
+  return false;
 }
 
 // The quarantine verdict on one finished test (null: it passed, or no live entry names its file):
 // {excused, why, entries}. Excused only when every failed test of the file has a live entry, the file failed
 // through its tests alone (each failure named, none in a class or module fixture, no time-out), the pull request
 // changes neither the test nor any of those entries, and each of those tests is QUARANTINE_MIN_AGE_DAYS old.
+// `changes` null (not a pull request, or its change cannot be read) still blocks: a run that cannot tell what it
+// changes could be adding its own entry.
 function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () => false } = {}) {
   if (run.status === 0) return null;
   const mine = live.filter((entry) => entry.test === run.file);
@@ -1301,9 +1323,15 @@ function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () =
   });
   if (open.length) return no(`not quarantined: ${open.join(", ")}`);
   const files = used.map((entry) => entry.file);
-  if (Array.isArray(changes) && changes.includes(run.file))
+  if (!Array.isArray(changes))
+    return {
+      excused: false,
+      why: "cannot tell what this change touches (not a pull_request run, or its merge commit cannot be read)",
+      entries: files,
+    };
+  if (changes.includes(run.file))
     return { excused: false, why: "this pull request changes the test", entries: files };
-  const changed = files.filter((file) => Array.isArray(changes) && changes.includes(file));
+  const changed = files.filter((file) => changes.includes(file));
   if (changed.length)
     return {
       excused: false,

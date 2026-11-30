@@ -39,4 +39,10 @@ Only when all of these hold:
 - each of those tests was already in the file 7 days ago on the base (first-parent history), so a
   new test, or a new test in an old file, is never quarantined.
 
-Anything the runner cannot tell (no history, a git error) counts as "still blocks".
+Anything the runner cannot tell (no history, a git error, a run that is not a pull request or whose
+merge commit cannot be read, so the change it makes is unknown) counts as "still blocks".
+
+Only the test file and the entries count as "changed by the pull request". A pull request that breaks
+the script a quarantined test checks (for example `fork-x.py` for `fork-x.test.py`) would get that
+real failure excused while the entry is live, up to 48 h. That is how quarantine works; the part that
+makes the verdict count should decide on purpose whether to keep it.
