@@ -37,6 +37,9 @@ then the first by name), and a piece's debt is split over its processes by their
 reservations (#945). It does not hold back a caller whose working folder is in it. Every line ends: at its until=
 or ttl=, else RESERVE_DEFAULT_DAYS (7) after its file was last written; past its end, or broken, it holds nothing (a
 note says so; t3-capacity prints the "expired" ones on a line of their own). Every person's readable reservations count in the full tier too (#800).
+The machine file's heavy.capacity.reserveDirs (#844) names a folder others can read for a person whose home they
+cannot: it is read for that person in place of their home's, and by that person as their own. Its holds
+(held_cgroups) are cgroups outside the user managers, or a slice in a user's own manager (#949).
 
 Readings are kept 5 seconds in /run/user/<uid>/heavy-facts-v<version>-<hash of the settings>.json, one file per
 version and settings, so callers of one user with other settings (slice, queue, reservations folder) or another
@@ -169,13 +172,14 @@ def slice_path(name):
     return '/'.join('-'.join(parts[:i + 1]) + '.slice' for i in range(len(parts)))
 
 
-def agent_scopes(manager):
+def agent_scopes(manager, errors=None):
     """(T3's agent scope folders, the outermost app-t3code slice folder or None, notes) under the user manager's
     cgroup. Every scope right below an `app-t3code*` slice is an agent, whatever its name (an escaped label, `\x2d`,
     too); a `t3code-*.scope` anywhere else below the manager (T3 run under a slice of another name) counts as one too,
-    with a note, so a scope outside the usual place is never left out (#800)."""
+    with a note, so a scope outside the usual place is never left out (#800). errors (a list): every folder it
+    cannot list is added to it (os.walk skips one without a word)."""
     scopes, box, notes = [], None, []
-    for dirpath, dirs, _files in os.walk(ROOT + manager):
+    for dirpath, dirs, _files in os.walk(ROOT + manager, onerror=None if errors is None else errors.append):
         rel = dirpath[len(ROOT):]
         name = os.path.basename(rel)
         parent = os.path.basename(os.path.dirname(rel))
@@ -468,8 +472,11 @@ def on_autofs(home, mounts):
     return deepest is not None and deepest[1] == 'autofs'
 
 
-def other_reserve_dirs(uid):
-    """For the machine tier (#844): every other person's reserve.d, ([(user name, uid, folder)], blind, notes). The
+def other_reserve_dirs(uid, listed=None):
+    """For the machine tier (#844): every other person's reserve.d, ([(user name, uid, folder)], blind, notes).
+    listed: {user name: folder} of the machine file's heavy.capacity.reserveDirs (#844): that folder is read for that
+    person in place of their home's (a home closed to others then needs no opening), also for a person without a
+    home or session here (uid -1 when the name is not known). The
     people are the /etc/passwd entries in login_range() and every user.slice user in it; a user with a session but no
     home that can be found is 'blind'. Root and system users are not read (their homes are closed to others). A
     person without a session whose home is behind an automount trigger is not read (#951: each read would mount
@@ -503,10 +510,14 @@ def other_reserve_dirs(uid):
             homes[u] = (pw.pw_name, pw.pw_dir)
         except KeyError:
             blind.append(f'user {u} has a session but no home that can be found: its reservations cannot be read')
+    listed = dict(listed or {})
     mounts, note = autofs_points() if sessions is not None else ([], None)
     notes += [note] if note else []
     out, skipped = [], []
     for u, (n, h) in sorted(homes.items()):
+        if n in listed:
+            out.append((n, u, ROOT + listed.pop(n)))
+            continue
         if not os.path.isabs(h) or h == '/':
             continue
         if mounts and u not in sessions and on_autofs(os.path.normpath(h), mounts):
@@ -516,6 +527,14 @@ def other_reserve_dirs(uid):
     if skipped:
         notes.append(f'reservations not read for {len(skipped)} people without a session whose home is not mounted '
                      f'(autofs): {", ".join(skipped[:5])}{" ..." if len(skipped) > 5 else ""}')
+    for n, folder in sorted(listed.items()):        # named in the machine file, not a person read above
+        try:
+            u = pwd.getpwnam(n).pw_uid
+        except KeyError:
+            u = -1
+            notes.append(f'reserveDirs: user {n} is not known here: its reservations hold for everyone')
+        if u != uid:
+            out.append((n, u, ROOT + folder))
     return out, blind, notes
 
 
@@ -683,9 +702,20 @@ def _hold_cgroup(value):
     parts = value.split('/')
     if len(parts) > 16 or any(p in ('.', '..') or not CG_PART_RE.match(p) for p in parts):
         return 'must be a folder below the cgroup root, like "ci.slice/ci-runners.slice"'
-    if parts[0] == 'user.slice':
-        return 'is below user.slice, whose heavy jobs and agents are counted already (it would count them twice)'
+    if parts[0] == 'user.slice' and not user_manager_slice(value):
+        return 'is below user.slice, whose heavy jobs and agents are counted already (it would count them twice); ' \
+            'only a slice of a user manager, like "user.slice/user-1000.slice/user@1000.service/ci-light.slice"'
     return None
+
+
+def user_manager_slice(cgroup):
+    """#949: (uid, the manager's folder below the cgroup root) when cgroup is a slice in a user's systemd manager,
+    user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice (its nested slices too), else None."""
+    parts = cgroup.split('/')
+    m = USER_RE.match(parts[1]) if len(parts) >= 4 and parts[0] == 'user.slice' else None
+    if not m or parts[2] != f'user@{m.group(1)}.service' or not all(p.endswith('.slice') for p in parts[3:]):
+        return None
+    return int(m.group(1)), '/'.join(parts[:3])
 
 
 def _users(value):
@@ -706,6 +736,21 @@ def hold_spec(required):
 
 
 MAX_HOLDS = 8
+MAX_RESERVE_DIRS = 8
+USER_NAME_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z')
+
+
+def _reserve_dir(value):
+    parts = value.split('/')
+    ok = (value.startswith('/') and value != '/' and len(value) <= 512 and not value.endswith('/')
+          and all(p not in ('.', '..') for p in parts[1:]) and '' not in parts[1:])
+    return None if ok else 'must be an absolute folder, like "/var/lib/t3-capacity/owner/reserve.d"'
+
+
+def reserve_dir_spec(required):
+    """One entry of heavy.capacity.reserveDirs (#844): the folder that holds one person's reservations."""
+    return {'user': (str, required, lambda v: None if USER_NAME_RE.match(v) else 'must be a user name'),
+            'dir': (str, required, _reserve_dir)}
 
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
@@ -714,9 +759,10 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': []}
+        return {'holds': [], 'reserveDirs': []}
     section = mf.fields(section, section_spec, f'{where}: heavy')
-    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None)}, f'{where}: heavy.capacity')
+    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None), 'reserveDirs': (list, [], None)},
+                    f'{where}: heavy.capacity')
     if len(cap['holds']) > MAX_HOLDS:
         raise mf.MachineFileError(f'{where}: heavy.capacity.holds: at most {MAX_HOLDS}')
     spec = hold_spec(mf.REQUIRED)
@@ -731,7 +777,15 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
                 raise mf.MachineFileError(f'{where}: heavy.capacity.holds[{i}]: cgroup {h["cgroup"]!r} is in or the '
                                           f'same as {o["cgroup"]!r} of hold {o["label"]!r} (held twice)')
         holds.append(h)
-    return {'holds': holds}
+    if len(cap['reserveDirs']) > MAX_RESERVE_DIRS:
+        raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs: at most {MAX_RESERVE_DIRS}')
+    dirs, spec = [], reserve_dir_spec(mf.REQUIRED)
+    for i, d in enumerate(cap['reserveDirs']):
+        d = mf.fields(d, spec, f'{where}: heavy.capacity.reserveDirs[{i}]')
+        if any(d['user'] == o['user'] for o in dirs):
+            raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
+        dirs.append(d)
+    return {'holds': holds, 'reserveDirs': dirs}
 
 
 DISK_FLOOR_GB = 25     # #982: below this much free disk on the work filesystem t3-capacity says NOT OK
@@ -793,25 +847,91 @@ def user_name():
         return str(os.getuid())
 
 
-def held_cgroups(host, holds, user):
-    """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) that is in use keeps
-    its budget less what it uses, as a reservation, for every user but its own (`users`). ([reservation], notes)"""
+def counted_already(cgroup, heavy_rel):
+    """#949: (why a user manager's slice is a piece of the ledger already (heavy's slice of that user, or T3's
+    agents' slices and scopes: in it, around it or it), else None; the OSError of a folder in it that cannot be
+    listed, else None). Such a hold is not held (it would count twice); one that cannot be listed whole is held
+    (fails closed: what is in the part it cannot see is not known)."""
+    _uid, manager = user_manager_slice(cgroup)
+    folder, box = f'{rd.CGROUP}/{cgroup}', f'{rd.CGROUP}/{manager}{heavy_rel}'
+    if heavy_rel and ((folder + '/').startswith(box + '/') or (box + '/').startswith(folder + '/')):
+        return 'it is, holds or is in heavy\'s slice, whose jobs are counted already: not held', None
+    errors = []
+    scopes, agent_box, _notes = agent_scopes(folder, errors)
+    if errors:
+        return None, errors[0]
+    if scopes or agent_box or any(p.startswith('app-t3code') for p in cgroup.split('/')):
+        return 'it is, holds or is in T3\'s agent slices, whose agents are counted already: not held', None
+    return None, None
+
+
+def cgroup_there(folder):
+    """#949: a cgroup folder (below ROOT) is True (there), False (not there: ENOENT or ENOTDIR, or not a folder) or
+    the OSError of looking at it (EACCES, say: a folder above it closed by its user). os.path.isdir is False on every
+    error, so a closed folder would read as not there (fails open)."""
+    try:
+        st = os.stat(ROOT + folder)
+    except OSError as e:
+        return False if e.errno in (errno.ENOENT, errno.ENOTDIR) else e
+    return stat.S_ISDIR(st.st_mode)
+
+
+def whole_budget(h, why):
+    """A hold that is there but cannot be read: its whole budgetMb, and the note that says why (fails closed)."""
+    return ({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0},
+            f'hold {h["label"]}: {why}: holds its whole budget {h["budgetMb"]} MB')
+
+
+def held_cgroups(host, holds, user, heavy_rel=None):
+    """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) or a slice of a user
+    manager (#949: a "CI light" slice) that is in use keeps its budget less what it uses, as a reservation, for every
+    user but its own (`users`). One that is not there holds nothing; one that is there but cannot be read holds its
+    whole budget, with a note (fails closed, a user manager's slice too). Only ENOENT and ENOTDIR are "not there"
+    (cgroup_there): a folder that cannot be looked at (EACCES on a folder above it, say) is there but unreadable.
+    A user manager's slice that heavy or T3 counts already (counted_already; heavy_rel: heavy's slice below each
+    manager) holds nothing, with a note; one with a folder in it that cannot be listed holds its whole budget.
+    ([reservation], notes)"""
     out, notes = [], []
+
+    def hold_whole(h, why):
+        r, note = whole_budget(h, why)
+        out.append(r)
+        notes.append(note)
     for h in holds:
         if any(fnmatch.fnmatchcase(user, g) for g in h['users']):
             continue                                # the caller's own budget is not held back from it
         folder = f'{rd.CGROUP}/{h["cgroup"]}'
-        if not os.path.isdir(ROOT + folder):
+        there = cgroup_there(folder)
+        if there is False:
             continue                                # not there: nothing runs in it
-        use = rd.read_piece_demand(host, 'v2', cg(folder))
+        if there is not True:
+            hold_whole(h, f'its folder cannot be read ({there.strerror or there})')
+            continue
+        if user_manager_slice(h['cgroup']) is not None:
+            why, err = counted_already(h['cgroup'], heavy_rel)
+            if why:
+                notes.append(f'hold {h["label"]}: {why}')
+                continue
+            if err:
+                hold_whole(h, f'a folder in it cannot be listed ({err.strerror or err})')
+                continue
+            try:
+                use = rd.read_piece_demand(host, 'v2', cg(folder))
+            except OSError as e:
+                hold_whole(h, f'it cannot be read ({e.strerror or e})')
+                continue
+        else:
+            use = rd.read_piece_demand(host, 'v2', cg(folder))
         if use.get('gone'):
-            if not os.path.isdir(ROOT + folder):
+            there = cgroup_there(folder)
+            if there is False:
                 continue                            # ended between the two looks: nothing runs in it
+            if there is not True:
+                hold_whole(h, f'its folder cannot be read ({there.strerror or there})')
+                continue
             # There, but no memory.stat: the memory controller is off for it (its parent's cgroup.subtree_control),
             # so its use and limit cannot be known: it holds its whole budgetMb.
-            notes.append(f'hold {h["label"]}: no memory controller (no memory.stat): holds its whole budget '
-                         f'{h["budgetMb"]} MB')
-            out.append({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0})
+            hold_whole(h, 'no memory controller (no memory.stat)')
             continue
         if use['demandMb'] is None:
             notes.append(f'hold {h["label"]}: its memory.stat cannot be read: holds its whole budget')
@@ -1035,7 +1155,10 @@ def read_machine(rule, where, carry, now):
             # an admitted job whose scope is not there (yet) owes its whole cost: it is never dropped
             demand = rd.read_piece_demand(host, 'v2', cg(heavy_box + '/' + scope)).get('demandMb')
             owners.update(dict.fromkeys(scope_pids(heavy_box + '/' + scope), len(pieces)))
-        pieces.append({'kind': ticket_kind(rule, t['kind']), 'demandMb': demand, 'declaredMb': t.get('mb')})
+        piece = {'kind': ticket_kind(rule, t['kind']), 'demandMb': demand, 'declaredMb': t.get('mb')}
+        if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
+            piece['scope'] = scope              # its caller's own job when it asks from inside it (own_job)
+        pieces.append(piece)
     if mine:
         # a plain heavy (no --kind: no ticket) and a kept scope are jobs too: every scope in this user's heavy slice
         # that no live ticket names is one of the rule's unknownKinds.job, as another user's are (other_users)
@@ -1051,7 +1174,7 @@ def read_machine(rule, where, carry, now):
             demand = scope_demand(host, f'{heavy_box}/{n}')
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
+                pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
                 running += 1
     own_jobs = running
     agents, agent_box = 0, None
@@ -1080,13 +1203,24 @@ def read_machine(rule, where, carry, now):
         return cr.cost_of(rule, ask_kind(rule, kind), learned, None)['mb']
     res, more, _ = reservation_files(where['reserveDir'], now, size=size)
     notes += more
+    listed = {d['user']: d['dir'] for d in where.get('reserveDirs', ())}
+    if where['user'] in listed:
+        # #844: the caller's own folder in the machine file is its too (unless it is the one just read)
+        try:
+            again = os.path.samefile(ROOT + listed[where['user']], where['reserveDir'])
+        except OSError:
+            again = False
+        if not again:
+            more_res, more, _ = reservation_files(ROOT + listed[where['user']], now, size=size)
+            res += more_res
+            notes += more
     if tier != 'basic':
         # #945: a caller with no user manager is often another user (a CI runner, root), whose own reserve.d is not
         # the owner's: read every person's, so it never takes the room they keep. One it cannot read: never free.
         # #800: the full tier reads them too, so one person's reservation holds against every other person's work;
         # there one it cannot read (a home closed to others, as most are by default) is a note, as before #800 it
         # was not read at all: a person who wants it seen makes ~/.config/t3-capacity/reserve.d readable to others.
-        dirs, blind, more = other_reserve_dirs(uid)
+        dirs, blind, more = other_reserve_dirs(uid, listed)
         notes += more
         for more_res, more, cannot in read_homes(dirs, now, size):
             res += more_res
@@ -1100,7 +1234,7 @@ def read_machine(rule, where, carry, now):
     # #923, #945: a piece working in a reservation's folder owes its debt once, not there too, and never in two
     count_in_reservations(res, owners, {i: debt(rule, learned, pieces[i], m['totalMb']) for i in set(owners.values())})
     notes += release_idle(res, now.timestamp())
-    held, more = held_cgroups(host, where['holds'], where['user'])
+    held, more = held_cgroups(host, where['holds'], where['user'], heavy_rel)
     notes += [f'reservation {n}.conf has the name of a machine-file hold: both hold; rename the file'
               for n in sorted({r['name'] for r in res} & {h['label'] for h in where['holds']})]
     res += held
@@ -1218,21 +1352,67 @@ def own(r, cwds):
     return any(under(c, r['prefixes']) for c in cwds if c)
 
 
-def facts_for(readings, group, cwds):
-    """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out)."""
+def heavy_scope_of(cgroup, slice_cg):
+    """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
+    One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
+    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
+    if not cgroup or not slice_cg:
+        return None
+    parent, _, leaf = cgroup.rpartition('/')
+    return leaf if parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope') else None
+
+
+def own_job(slice_name, uid=None):
+    """The scope of this user's heavy job the caller runs in (its cgroup is that scope itself: heavy_scope_of), else
+    None. slice_name: heavy's slice.
+    From /proc/self/cgroup only, as heavy tells a nested run (in_heavy_scope): $HEAVY_SCOPE is not trusted, since a
+    process that left the scope (`systemd-run --scope`) still has it. Unreadable, cgroup v1, a path that is not in
+    plain form, a cgroup below the scope or anywhere else: None."""
+    uid = os.getuid() if uid is None else uid
+    text, _err = _small_text(ROOT + '/proc/self/cgroup')
+    line = next((x[3:].strip() for x in (text or '').splitlines() if x.startswith('0::')), None)    # as heavy's
+    if line is None or rd.cgroup_path(line) != line:
+        return None
+    box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'[len(rd.CGROUP):]
+    scope = heavy_scope_of(line, box)
+    return scope if scope is not None and SCOPE_RE.match(scope) else None
+
+
+def own_piece(readings, group, job):
+    """The caller's own heavy job among the readings' pieces, for an ask of the job group (work it starts from
+    inside its scope is part of that job; a new agent never is), else None. Readings without scopes (an older kit's
+    cache) have none."""
+    if job is None or group != 'job' or not isinstance(readings['facts'].get('pieces'), list):
+        return None
+    return next((p for p in readings['facts']['pieces'] if isinstance(p, dict) and p.get('scope') == job), None)
+
+
+def facts_for(readings, group, cwds, job=None):
+    """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out, and its
+    own heavy job for a job-group ask: own_piece)."""
     res = [{'mb': r['mb'], 'useMb': r['useMb'] + r['owedMb']} for r in readings['reservations'] if not own(r, cwds)]
-    return dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
+    facts = dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
+    if own_piece(readings, group, job) is not None:
+        facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
+    return facts
 
 
-def answer(rule, readings, kind=None, need_mb=None, cwds=()):
-    """(exit code, the free/v1 object) for one caller."""
+def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
+    """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     kind = ask_kind(rule, kind) if kind else (rule['unknownKinds']['job'] if need_mb is None else None)
     group = rule['kinds'][kind]['group'] if kind else 'job'
     ask = {'kind': kind or rule['unknownKinds']['job']}
     if need_mb is not None:
         ask['declaredMb'] = need_mb
-    d = cr.decision(rule, facts_for(readings, group, cwds), ask, learned, carry.get(group), now_ms)
+    d = cr.decision(rule, facts_for(readings, group, cwds, job), ask, learned, carry.get(group), now_ms)
+    mine = own_piece(readings, group, job)
+    if mine is not None:
+        # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
+        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, learned, carry.get(group), now_ms)
+        held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
     basic = readings['tier'] not in ('full', 'machine')
     # with a kind the rule alone decides (its floor too: a declared size is already a floor of the cost); MB alone
     # asks only whether they fit the free budget at level ok
@@ -1244,7 +1424,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=()):
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
-        fits[k] = 0 if basic or busy_cpu and g == 'job' else cr.fill(rule, facts_for(readings, g, cwds),
+        fits[k] = 0 if basic or busy_cpu and g == 'job' else cr.fill(rule, facts_for(readings, g, cwds, job),
                                           [{'kind': k, 'count': rule['ceilings'][g]}], learned, carry.get(g),
                                           now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
@@ -1266,6 +1446,13 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=()):
                              'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
                             for r in readings['reservations']],
            'notes': list(readings['notes'])}
+    if mine is not None:
+        # always said when the piece was left out, so the object says why it reads more free memory (heldMb None: the
+        # rule could not read the machine, so nothing was counted toward the ask either)
+        out['ownJob'] = {'scope': job, 'heldMb': held_mb}
+        held = 'what it still holds is not known' if held_mb is None else \
+            f'it still holds {held_mb} MB, counted toward it'
+        out['notes'].insert(0, f'own heavy job {job}: not counted against this ask ({held})')
     if not free and roomy:
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
     elif not free:
@@ -1532,6 +1719,8 @@ TURN_QUIET_SECONDS = CACHE_SECONDS              # and never on the reading of a 
 PLACE_SECONDS = 90                              # a waiter that asked this recently is there for its turn
 KEEP_SECONDS = 1800                             # a waiter keeps its place this long after its last ask
 MAX_WAITING = 64                                # places in all; one more asker waits as before, without a place
+BOOT_ID = '/proc/sys/kernel/random/boot_id'     # with CLOCK_BOOTTIME: the hold's clock that never steps (lens 1301)
+STEP_MS = 1000                                  # the wall clock stepped (since the hold file was written) by this much
 CALLER_RE = re.compile(r'^[\x21-\x7e]{1,200}\Z')
 
 
@@ -1550,6 +1739,32 @@ def state_folder():
         return given_folder(os.path.dirname(os.path.abspath(os.environ['HEAVY_FACTS_CACHE'])))
     folder, why = cache_folder(f'{RUN_USER}/{os.getuid()}')
     return (folder, None) if folder else (None, why)
+
+
+def is_default_folder(folder):
+    """Whether an open folder is the one state_folder() uses without $HEAVY_FACTS_CACHE (the live hold file's), by its
+    device and inode, so another path to it (a link, $HEAVY_FACTS_CACHE in it) is the same folder."""
+    default, _ = cache_folder(f'{RUN_USER}/{os.getuid()}')
+    if default is None:
+        return False
+    try:
+        a, b = os.fstat(folder.fd), os.fstat(default.fd)
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    finally:
+        default.close()
+
+
+def boot_clock():
+    """(this boot's id, ms on CLOCK_BOOTTIME) or None when either cannot be read. CLOCK_BOOTTIME is one clock for
+    every process of the machine; it never steps (nor stops while the machine sleeps) and starts again at each boot,
+    which the id tells."""
+    try:
+        ms = int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000)
+        with open(BOOT_ID, 'rb') as f:
+            boot = f.read(64).decode('ascii').strip()
+    except (AttributeError, OSError, ValueError):
+        return None
+    return (boot, ms) if CALLER_RE.match(boot) else None
 
 
 def _hold_lock(folder):
@@ -1590,7 +1805,7 @@ def caller_id():
     return who if CALLER_RE.match(who) else 'h:' + hashlib.sha256(who.encode('utf-8', 'replace')).hexdigest()[:32]
 
 
-def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
+def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None, boot=None):
     """#861: hysteresis for a capacity check that flips between OK and NOT OK within seconds, so a "check, then
     start" never starts work just before the answer turns NOT OK again. A NOT OK for a question (kind and MB) holds
     HOLD_SECONDS: within that time the same question answers NOT OK, however the machine reads. The time starts at
@@ -1617,23 +1832,39 @@ def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None):
     HOLD_SECONDS, never for good. One that cannot even be looked at is ignored, with a note. A time in the future (a
     clock that went back) holds and starts again (a place's times and a turn's start again too); one that cannot
     start again (its folder cannot be written) does not hold, with a note, so no hold lasts past HOLD_SECONDS
-    (#981). No folder to keep it in: no hold, with a note (as before #861)."""
-    if now_ms is None:                          # tests: HEAVY_HOLD_NOW_MS fixes the hold's clock (#848: a slow CLI
-        fixed = test_env('HEAVY_HOLD_NOW_MS')   # call on a busy machine let a real-clock hold run out by itself)
-        now_ms = int(fixed) if fixed and fixed.isdigit() else int(time.time() * 1000)
+    (#981); another question's future time starts again now too (lens 1301: it was dropped). No folder to keep it
+    in: no hold, with a note (as before #861).
+
+    The clock: the wall clock (now_ms), and the boot clock beside it (boot: boot_clock()), kept in the file with the
+    wall time of its write. A wall clock that stepped since then (seen: 7.5 s back under load) moves every time in
+    the file by that step, so each keeps its real age: a step back no longer restarts a hold, a step forward no
+    longer ends one early. A file without it (an older kit's, a test's), of another boot or with no boot clock here:
+    the wall clock alone, as before. Given now_ms and no boot: that clock alone (tests)."""
     folder, why = state_folder() if folder is None else given_folder(folder)
     if folder is None:
         return verdict, None, f'no hold of a NOT OK ({why})'
+    clock_note = None
     try:                                        # the folder is opened once: the lock and the file are in the same one
+        if now_ms is None:                      # tests: HEAVY_HOLD_NOW_MS fixes the hold's clock (#848: a slow CLI
+            fixed = test_env('HEAVY_HOLD_NOW_MS')   # call on a busy machine let a real-clock hold run out by itself)
+            if fixed and fixed.isdecimal() and is_default_folder(folder):
+                # lens 1301: never in the live hold file, where a far clock skipped its own hold and dropped every
+                # other caller's NOT OK, place in line and turn; a test's own folder only
+                clock_note = 'HEAVY_HOLD_NOW_MS is ignored for the live hold file: the real clock'
+            elif fixed and fixed.isdecimal():
+                now_ms = int(fixed)
+        if now_ms is None:
+            boot = boot_clock()
+            now_ms = int(time.time() * 1000)
         lock, lock_note = _hold_lock(folder)
         try:
-            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms, lock is not None)
+            verdict, why, note = _hold(question, verdict, now_ms, folder, who, read_ms, lock is not None, boot)
         finally:
             if lock is not None:
                 os.close(lock)
     finally:
         folder.close()
-    return verdict, why, '; '.join(n for n in (lock_note, note) if n) or None
+    return verdict, why, '; '.join(n for n in (clock_note, lock_note, note) if n) or None
 
 
 def _ints(d):
@@ -1657,8 +1888,17 @@ def _hold_state(data):
     return data['busy'], data.get('turns', {}), waiting
 
 
-def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True):
+def _clock(data):
+    """The hold file's boot clock ({boot, wallMs, bootMs}), or None (none, or not one: the wall clock alone)."""
+    c = data.get('clock')
+    ok = isinstance(c, dict) and set(c) == {'boot', 'wallMs', 'bootMs'} and isinstance(c['boot'], str) \
+        and CALLER_RE.match(c['boot']) and type(c['wallMs']) is int and type(c['bootMs']) is int
+    return c if ok else None
+
+
+def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True, boot=None):
     busy, turns, waiting, broken, notes, path = {}, {}, {}, None, [], folder.at(HOLD_FILE)
+    clock = None
     try:
         fd = os.open(HOLD_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=folder.fd)
         try:
@@ -1669,6 +1909,7 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
         finally:
             os.close(fd)
         busy, turns, waiting = _hold_state(data)
+        clock = _clock(data)
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -1680,6 +1921,13 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
         else:
             busy = {question: broken}
     before = {'busy': dict(busy), 'turns': dict(turns), 'waiting': {q: dict(p) for q, p in waiting.items()}}
+    # the wall clock's step since the file was written (on this boot): every time in it moves by the same step
+    step = (now_ms - clock['wallMs']) - (boot[1] - clock['bootMs']) if boot and clock and clock['boot'] == boot[0] \
+        else 0
+    if abs(step) >= STEP_MS:
+        busy = {q: v + step for q, v in busy.items()}
+        turns = {q: v + step for q, v in turns.items()}
+        waiting = {q: {w: [s + step, t + step] for w, (s, t) in p.items()} for q, p in waiting.items()}
     at = busy.get(question)
     future = at is not None and at > now_ms
     held = verdict == 'free' and at is not None and (future or now_ms - at < HOLD_SECONDS * 1000)
@@ -1725,12 +1973,16 @@ def _hold(question, verdict, now_ms, folder, who=None, read_ms=None, locked=True
     if verdict != 'free' or future:             # a NOT OK read (or a future state): start again
         stamp = now_ms if read_ms is None or future else max(min(read_ms, now_ms), now_ms - CACHE_SECONDS * 1000)
         busy[question] = stamp if at is None or future else max(at, stamp)
-    keep = {k: v for k, v in busy.items() if 0 <= now_ms - v < HOLD_SECONDS * 1000}
+    # another question's time in the future (a step back with no boot clock to go by) starts again now, like the
+    # asked one's: dropped, it let that question in at once (lens 1301)
+    keep = {k: min(v, now_ms) for k, v in busy.items() if now_ms - v < HOLD_SECONDS * 1000}
     line = {q: p for q, p in line.items() if p}
     after = {'busy': keep, 'turns': turns, 'waiting': line}
     if after != before or broken is not None or future:     # a future one starts again on disk
         state = {'v': 1, 'busy': keep}
         state.update({k: after[k] for k in ('turns', 'waiting') if after[k]})
+        if boot:
+            state['clock'] = {'boot': boot[0], 'wallMs': now_ms, 'bootMs': boot[1]}
         try:
             write_cache(folder, HOLD_FILE, state)   # whole or not at all; old temporary files go too
         except OSError as e:
@@ -1799,11 +2051,13 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'reserveDir': reserve_dir()}
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
-        where['holds'] = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
-                                           os.getuid() if ROOT else 0)['holds']
+        settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
+                                     os.getuid() if ROOT else 0)
+        where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
         where['user'] = user_name()
         where['key'] = '\n'.join((slice_name, where['queueDir'], where['reserveDir'], where['user'],
-                                  json.dumps(where['holds'], sort_keys=True)))
+                                  json.dumps(where['holds'], sort_keys=True),
+                                  json.dumps(where['reserveDirs'], sort_keys=True)))
         given = os.environ.get('HEAVY_FACTS_CACHE')
         if given:
             name = os.path.basename(given)
@@ -1838,7 +2092,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
         code, out = answer(rule, readings, opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None,
-                           (os.getcwd(),))
+                           (os.getcwd(),), own_job(slice_name))
     except Exception as e:      # a reading this code did not expect: no answer, never "free"
         print(f'heavy: facts: {e.__class__.__name__}: {e}', file=sys.stderr)
         return EXIT_ERROR
@@ -1879,12 +2133,14 @@ def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False):
     return verdict, why, obj
 
 
-def question(kind, mb, own=()):
+def question(kind, mb, own=(), own_job=None):
     """The hold's key for one question: the same kind and MB is the same question for every caller that reads the
     same numbers. own: the reservations the caller works in (they do not hold it back, so it reads more free memory
-    than a caller outside them): a NOT OK read outside them does not hold it."""
+    than a caller outside them): a NOT OK read outside them does not hold it. own_job: the scope of the heavy job
+    it asks from inside (the answer's ownJob), for the same reason."""
     own = sorted({o for o in own if isinstance(o, str)})
-    return f'{kind or ""}:{"" if mb is None else mb}' + (f':own={",".join(own)}' if own else '')
+    return f'{kind or ""}:{"" if mb is None else mb}' + (f':own={",".join(own)}' if own else '') + \
+        (f':job={own_job}' if isinstance(own_job, str) and own_job else '')
 
 
 def read_at(d):
@@ -1904,7 +2160,10 @@ def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS):
     d_ok = isinstance(d, dict)
     own = [r.get('name') for r in (d.get('reservations') if d_ok and isinstance(d.get('reservations'), list) else ())
            if isinstance(r, dict) and r.get('own') is True]
-    verdict, held, note = hold(question(kind, mb, own), verdict, who=caller_id(), read_ms=read_at(d) if d_ok else None)
+    job = d.get('ownJob') if d_ok else None
+    job = job.get('scope') if isinstance(job, dict) else None
+    verdict, held, note = hold(question(kind, mb, own, job), verdict, who=caller_id(),
+                               read_ms=read_at(d) if d_ok else None)
     if note and d is not None and isinstance(d.get('notes'), list):     # another script's object may have none
         d['notes'].append(note)
     return verdict, held or why, d
@@ -1946,17 +2205,16 @@ def ready(hq, slice_name=None):
     return None
 
 
+_LIB = os.path.dirname(os.path.realpath(__file__))
+sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
+if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != _LIB:
+    sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
+
+
 def load(name, rel):
-    """A kit file: in the installed version folder, or next to the kit in the repository (fork-kit/<rel>)."""
-    import importlib.machinery, importlib.util
-    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    for path in (os.path.join(kit, rel), os.path.join(os.path.dirname(kit), rel)):
-        if os.path.isfile(path):
-            loader = importlib.machinery.SourceFileLoader(name, path)
-            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-            loader.exec_module(mod)
-            return mod
-    raise ImportError(f'{rel} not found in {kit} or next to it')
+    """A kit file of this kit (kit_load.load: the installed version folder, or next to the kit in the repository)."""
+    return kit_load.load(name, rel, __file__)
 
 
 cr = load('capacity_rule', 'lib/capacity_rule.py')

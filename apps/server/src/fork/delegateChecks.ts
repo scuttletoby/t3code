@@ -320,7 +320,7 @@ const NO_HOLD: DelegateHold = { started: () => Effect.void, release: Effect.void
  * server runs them; they are optional so no test of the host has to provide them (server.ts
  * refuses to compile without them).
  */
-/** The account order that applies to a project's delegated tasks (`usage/accountOrder.ts`). */
+/** Moved to `usage/accountOrder.ts` (the handoff and launches read it too); kept here for its callers. */
 export const orderThatApplies = AccountOrder.orderThatApplies;
 
 export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {

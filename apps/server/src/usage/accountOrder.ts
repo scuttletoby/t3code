@@ -15,10 +15,10 @@ import type { InstancePace, PaceUnknownReason, WindowPace } from "./UsagePacer.t
 import { sameAccount, type TargetOn } from "./UsagePacingGate.ts";
 
 /**
- * The account order that applies to a project's new work: the project's own when it has one
+ * The account order that applies to a project's work (delegated tasks, a launched thread, a handoff's new session): the project's own when it has one
  * (an empty one too: nothing moves there; null is unset), else the server's. Undefined only when neither names one
  * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
- * any account with room, as before there was an order. Read by the order and the pacing gate.
+ * any account with room, as before there was an order. Read by the order, the pacing gate and the handoff.
  */
 export const orderThatApplies = (
   settings: Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides">,
@@ -87,7 +87,7 @@ export function orderCandidateIds(input: {
 const percent = (value: number) => `${Math.round(value)}%`;
 
 /** "Weekly 100% used", for a note. */
-function describeSpent(windows: ReadonlyArray<WindowPace>): string {
+export function describeSpent(windows: ReadonlyArray<WindowPace>): string {
   return windows
     .map((window) => `${window.label} ${percent(window.usedPercent ?? 0)} used`)
     .join("; ");

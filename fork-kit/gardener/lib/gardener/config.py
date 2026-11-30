@@ -32,7 +32,7 @@ MachineFileError = machine_file.MachineFileError
 
 CHECKS_DIR = os.path.join(_kit, 'checks')
 GENERAL_CHECKS = ('context-budget', 'facts', 'install-drift', 'machine-tools', 'reservations', 'review-tiers',
-                  'workflows-off', 'worktrees')
+                  'units', 'workflows-off', 'worktrees')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 TIME_RE = re.compile(r'^([01][0-9]|2[0-3]):([0-5][0-9])$')
@@ -144,6 +144,7 @@ def project(obj, where):
         'name': (str, REQ, _name),
         'repo': (str, '', _repo),
         'reportRepo': (str, '', _repo),
+        'reportLabels': (list, None, None),
         'root': (str, '', _path_or_empty),
         'pull': (bool, False, None),
         'schedule': (str, '', _time_or_empty),
@@ -155,6 +156,12 @@ def project(obj, where):
     if p['pull'] and not p['root']:
         raise MachineFileError(f'{where}.pull: needs "root" (the git checkout to bring up to date)')
     p['model'] = model(p['model'], f'{where}.model') if p['model'] is not None else None
+    labels = [] if p['reportLabels'] is None else p['reportLabels']
+    if not all(isinstance(x, str) and x.strip() == x and x and len(x) <= 50 and ',' not in x for x in labels) \
+            or len({x.lower() for x in labels}) != len(labels):
+        raise MachineFileError(f'{where}.reportLabels: must be a list of different label names (1-50 characters, '
+                               'no comma, no blanks around)')
+    p['reportLabels'] = labels
     p['checks'] = [check(c, f'{where}.checks[{i}]') for i, c in enumerate(p['checks'])]
     ids = [c['id'] for c in p['checks']]
     twice = sorted({i for i in ids if ids.count(i) > 1})
