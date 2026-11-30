@@ -308,7 +308,7 @@ test("main prints one ::error:: line per problem and returns 1", () => {
   }
 });
 
-test("Test, Test Web, Test Server and Rust restore their build output caches and save them only on a push", () => {
+test("Test, Test Web, Test Server and Lint (its Rust steps) restore their build output caches and save them only on a push", () => {
   const steps = cacheSteps(
     fs.readFileSync(path.join(__dirname, "../workflows/fork-tests.yml"), "utf8"),
   );
@@ -316,7 +316,7 @@ test("Test, Test Web, Test Server and Rust restore their build output caches and
     test: { prefix: "vitest-modules-test-", path: "node_modules/.vitest-cache" },
     test_web: { prefix: "vitest-modules-web-", path: "node_modules/.vitest-cache" },
     test_server: { prefix: "vitest-modules-server-", path: "node_modules/.vitest-cache" },
-    rust: { prefix: "cargo-", path: "native/resource-monitor/target" },
+    lint: { prefix: "cargo-", path: "native/resource-monitor/target" },
   };
   for (const [job, { prefix, path: cachePath }] of Object.entries(want)) {
     const restore = steps.find(
