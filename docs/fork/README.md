@@ -244,9 +244,13 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   An order that names no account of the task's provider (only Claude accounts, a Codex task) is no
   order for that task: the gate moves it as with none. An id the server does not have (an account
   removed from the provider list but left in the order) still counts as the order's, so it never
-  moves a task past the order: a Claude-only order with one removed Claude id holds or lowers every
-  Codex task too. The hold or lower-effort reply names such ids.
+  moves a task past the order: with a Claude-only order with one removed Claude id, a Codex task
+  ahead of its usage pace is held or lowered too (one on pace runs as asked). The hold or
+  lower-effort reply names such ids.
 - An instance the agent named itself is never moved.
+- Settings that cannot be read move nothing, also when a candidate's check for the project's own
+  switches is the read that fails: the task (or launch) starts as asked, and the pacing gate lets
+  it through.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
 - `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
