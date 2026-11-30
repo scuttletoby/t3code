@@ -122,15 +122,19 @@ default), a handoff runs as before.
   run"), with the account it moves to and the ask to end the turn; every later call of that turn
   is refused the same way. The turn's end then hands off for the account as above, and the
   handoff message carries a `Clean pause: Paused before tool X; it did not run.` line naming the
-  calls held, why, and where the thread runs now. A call is held only when the turn's end would
-  hand off (the turn end's own decision, as if the turn ended now): a thread under 20K tokens or
-  with no size reading, or one its turn end would wait on (an active goal, background work, a
-  pending request), runs its calls. With no order, no pacer, room on the thread's account,
+  calls held, why, and where the thread runs now. The hold belongs to the turn under way, not a
+  queued follow-up message. A call is held only when the turn's end would hand off (the turn end's
+  own decision, as if the turn ended now): a thread under 20K tokens or with no size reading, one
+  with a queued follow-up (that follow-up's own turn end decides, and its calls are checked
+  afresh), or one its turn end would wait on (an active goal, background work, a pending
+  request), runs its calls. With no order, no pacer, room on the thread's account,
   nowhere to move, or handoff off, every call runs; so does the handoff's own write turn. A held
   turn that ends with no handoff (stopped, failed, or its end no longer hands off) drops its hold,
-  and the thread's later turns run unchecked until it next hands off. A check that fails or takes
-  over 10 seconds lets the call run, and keeps nothing. The hold is kept in memory: a restart
-  drops only the message's line. Every thread follows the order here
+  and the thread's later turns run unchecked until it next hands off. That mark is in memory
+  too: it lasts until the thread's next sent handoff or a server restart, so a thread that never
+  hands off again (handoff switched off, the order removed) runs its calls unchecked for the life
+  of the process. A check that fails or takes over 10 seconds lets the call run, and keeps
+  nothing. The hold is kept in memory: a restart drops only the message's line. Every thread follows the order here
   (`accountThreadRules`'s pin and pause, and Codex threads, come later).
 
 Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the

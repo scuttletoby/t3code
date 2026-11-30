@@ -135,6 +135,31 @@ export function latestStartedRun(
     );
 }
 
+/**
+ * The run a tool call belongs to: the one under way. A queued follow-up is newer but has not
+ * started; the newest run stands in when none reads as under way yet.
+ */
+export function runUnderWay(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined {
+  return runs.find(isActiveRun) ?? latestStartedRun(runs);
+}
+
+/**
+ * The records as they read once `runId` ends, completed: the turn end's facts for a run still under
+ * way. Only that run's own activity goes; a queued follow-up still counts.
+ */
+export function recordsAtRunEnd<
+  Records extends { readonly runs: ReadonlyArray<OrchestrationV2Run> },
+>(records: Records, runId: string): Records {
+  return {
+    ...records,
+    runs: records.runs.map((run) =>
+      run.id === runId && isActiveRun(run) ? { ...run, status: "completed" as const } : run,
+    ),
+  };
+}
+
 /** What keeps the thread from being quiet (design 4.2). Running T3 children never block. */
 export function handoffBlockers(
   records: Omit<HandoffRecords, "providerTurns">,
