@@ -75,6 +75,19 @@ TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is fro
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
 KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
+# Placement by memory (#882): what one start costs until the learned per-kind costs (#882 D5) are read here. Measured
+# 2026-11-15 and 2026-11-29: a light agent (lens, relay, status) 209-322 MB, a writer about 1.5 GB with its tests.
+# One place for both numbers; config "memory.costMb" may set them, and an item's capacityMb asks more, never less.
+COLD_COST_MB = {'writer': 1536, 'light': 322}
+FLOOR_MB = 1024        # free memory (and swap, where the machine has swap) that every start leaves on its machine
+SETTLE_S = 120         # a start's cost counts as pending this long: then its own memory shows in the reading
+FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
+PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
+RERUNS = 3             # extra passes in one run when queue items arrive while it runs
+CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
+CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
+NEEDS = ('workflowPush',)   # what an item can need of a machine beyond memory: a token that can push workflows
+LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 # Refusals T3 gives before anything is dispatched: nothing started. Any other answer (orchestration_error, a linked
 # machine that stopped answering, a code this does not know) is unclear: the start may have happened there.
 DEFINITE = frozenset((
@@ -351,6 +364,10 @@ def load_config(path):
                 if k in free and (whole_mb(free[k]) is None or free[k] < 0):
                     raise ConfigError(f'config {path}: "{where}.{k}" must be a whole number of MB, 0 or more '
                                       f'(not {json.dumps(free[k])})')
+        for k in ('maxAgents', 'maxWriters', 'memoryFloorMb'):
+            if k in m and (whole_mb(m[k]) is None or m[k] < 0):
+                raise ConfigError(f'config {path}: "machines.{name}.{k}" must be a whole number, 0 or more (or left '
+                                  f'out: {"no count cap, memory decides" if k != "memoryFloorMb" else "memory.floorMb"})')
         kinds = m.get('kinds')
         if kinds is not None and not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
             raise ConfigError(f'config {path}: "machines.{name}.kinds" must list kinds from {", ".join(KINDS)}')
@@ -361,6 +378,17 @@ def load_config(path):
                 raise ConfigError(f'config {path}: "machines.{name}.inlinePreamble" must map kinds (or "default") '
                                   'to files')
             m['inlinePreamble'] = {k: expand(v) for k, v in pre.items()}
+    mem = c.get('memory')
+    if mem is not None:
+        if not isinstance(mem, dict):
+            raise ConfigError(f'config {path}: "memory" must be an object ({{"floorMb", "settleSeconds", "costMb"}})')
+        for k in ('floorMb', 'settleSeconds'):
+            if k in mem and (whole_mb(mem[k]) is None or mem[k] < 0):
+                raise ConfigError(f'config {path}: "memory.{k}" must be a whole number, 0 or more')
+        cost = mem.get('costMb')
+        if cost is not None and not (isinstance(cost, dict) and all(
+                k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
+            raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
@@ -466,6 +494,18 @@ class Api:
         return {l['environmentId']: l.get('status') for l in data['links']
                 if isinstance(l, dict) and isinstance(l.get('environmentId'), str)}
 
+    def memory(self, parent, envs):
+        """Each linked machine's memory now, as its T3 reads it (GET /api/fork/delegate/memory, which asks each one
+        over its link with t3_environment_read): {environmentId: {'availableMb', 'totalMb', 'pressure', 'labels'} or
+        {'error': why}}. Raises ApiError when this T3 has no such route (an older build)."""
+        q = '&'.join(['parentThreadId=' + urllib.request.quote(parent, safe='')]
+                     + ['environmentId=' + urllib.request.quote(e, safe='') for e in envs])
+        status, data = self._call('GET', '/api/fork/delegate/memory?' + q)
+        if status != 200 or not isinstance(data.get('machines'), list):
+            raise ApiError(f'GET /api/fork/delegate/memory: {data.get("code", status)}')
+        return {m['environmentId']: m for m in data['machines']
+                if isinstance(m, dict) and isinstance(m.get('environmentId'), str)}
+
     def notify(self, parent, request_id, text):
         """One message to the parent thread (queued after its turn): {'state': 'sent'} or a refusal."""
         return self._call('POST', '/api/fork/delegate/notify',
@@ -496,6 +536,44 @@ def run_cmd(args):
         return 127, str(e)
 
 
+def read_local_memory(meminfo='/proc/meminfo', psi='/proc/pressure/memory'):
+    """This machine's memory now, read in-process (no subprocess): {'availableMb', 'totalMb', 'swapFreeMb',
+    'swapTotalMb', 'pressure'}. pressure is 'none' | 'elevated' | 'severe' from memory PSI avg10 (some >= PSI_SOME or
+    full >= PSI_FULL is elevated, full >= 10 severe), or None on a kernel without PSI. Raises OSError, KeyError or
+    ValueError when /proc/meminfo cannot be read: the machine is then skipped for this pass."""
+    vals = {}
+    with open(meminfo) as f:
+        for line in f:
+            k, _, rest = line.partition(':')
+            if k in ('MemAvailable', 'MemTotal', 'SwapFree', 'SwapTotal'):
+                vals[k] = int(rest.split()[0]) // 1024
+    r = {'availableMb': vals['MemAvailable'], 'totalMb': vals.get('MemTotal'), 'swapFreeMb': vals.get('SwapFree'),
+         'swapTotalMb': vals.get('SwapTotal'), 'pressure': None}
+    try:
+        with open(psi) as f:
+            avg = {line.split()[0]: float(line.split()[1].split('=')[1]) for line in f if line.strip()}
+        r['pressure'] = ('severe' if avg.get('full', 0) >= 10 else
+                         'elevated' if avg.get('some', 0) >= PSI_SOME or avg.get('full', 0) >= PSI_FULL else 'none')
+    except (OSError, IndexError, ValueError):
+        pass
+    return r
+
+
+def token_scopes(cfg):
+    """The X-OAuth-Scopes of this machine's GitHub token (`gh api -i /`), as a list, or None when gh did not say."""
+    cmd = list(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh']) + ['api', '-i', '/']
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in (r.stdout or '').splitlines():
+        if line.lower().startswith('x-oauth-scopes:'):
+            return [x.strip() for x in line.split(':', 1)[1].split(',') if x.strip()]
+        if not line.strip():
+            break           # end of the headers
+    return None
+
+
 class World:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -504,6 +582,8 @@ class World:
         self.gh = lambda args: gh_json(cfg, args)
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
+        self.memory = read_local_memory
+        self.scopes = lambda: token_scopes(cfg)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -518,6 +598,7 @@ class Filler:
         self.idle_path = os.path.join(self.state, 'idle.json')
         self.live_tasks = set()
         self.other_live = {}      # an old parent's live task ids (after a handover), read once per run
+        self.workflow_answers = {}   # PR -> touches .github/workflows/ (None: gh could not say), this run
         self.waiting_repeats = []  # (backlog file, machines, why): repeats that wait only for their gap or last run
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
@@ -535,6 +616,11 @@ class Filler:
         self.pr_cache = {}
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
+        self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
+        self.full_why = {}      # machine -> why not even a light start fits there this pass
+        self.pending = []       # (machine, MB, item id): starts whose own memory may not show in a reading yet
+        self.recs = None        # the started/ records, read once per pass (count)
+        self.caps_path = os.path.join(self.state, 'capabilities.json')
         # Folders only this machine has: a file under them cannot be read on another machine. System files (/usr,
         # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
         sp = cfg.get('serverOnlyPaths')
@@ -629,6 +715,9 @@ class Filler:
                 return None, (f'"isolation": "worktree" cannot run on {", ".join(no)} (a linked machine runs in its '
                               'project\'s checkout; worktreeIsolation is false there): drop "isolation" or name '
                               'other machines')
+        needs = it.get('needs')
+        if needs is not None and not (isinstance(needs, list) and all(n in NEEDS for n in needs)):
+            return None, f'"needs" must list what the item needs of its machine, from: {", ".join(NEEDS)}'
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
         raw = it.get('capacityMb')
@@ -659,6 +748,60 @@ class Filler:
                                 'labels': None if labels is None else [x.get('name') for x in labels
                                                                        if isinstance(x, dict)]}
         return self.pr_cache[n]
+
+    def touches_workflows(self, n):
+        """Whether the pull request changes a file under .github/workflows/: its writer must push from a machine
+        whose token has the workflow scope (GitHub refuses the push otherwise). None when gh cannot say."""
+        try:
+            d = self.w.gh(['pr', 'view', str(n), '-R', self.cfg.get('repo') or '', '--json', 'files'])
+        except Exception:  # noqa: BLE001 - unknown files: the caller decides (it fails closed)
+            return None
+        files = d.get('files') if isinstance(d, dict) else None
+        return any(isinstance(f, dict) and str(f.get('path') or '').startswith('.github/workflows/')
+                   for f in files or [])
+
+    def mark_workflow_push(self, it, n):
+        """Sets `needs` on an item the filler writes for PR n. When gh cannot list the files it fails closed: the
+        item needs workflowPush, marked `needsUnsure`, and lacks asks gh again before it skips a machine for it."""
+        t = self.touches_workflows(n)
+        if t is not False:
+            it['needs'] = ['workflowPush']
+        if t is None:
+            it['needsUnsure'] = True
+
+    def settle_workflow_push(self, it):
+        """A guessed workflowPush need (needsUnsure): gh is asked again (once per run per PR). When it answers, the
+        item and its queue file keep `needs` only if the PR touches .github/workflows/, and the mark goes."""
+        n = it.get('pr')
+        if not it.get('needsUnsure') or not isinstance(n, int) or isinstance(n, bool):
+            return
+        if n not in self.workflow_answers:
+            self.workflow_answers[n] = self.touches_workflows(n)
+        t = self.workflow_answers[n]
+        if t is None:
+            return
+        for d in [it] + [x for x in [self.queue_item_json(it.get('id'))] if x is not None]:
+            d.pop('needsUnsure', None)
+            if t:
+                d['needs'] = ['workflowPush']
+            else:
+                d['needs'] = [x for x in d.get('needs') or [] if x != 'workflowPush']
+                if not d['needs']:
+                    d.pop('needs')
+            if d is not it:
+                write_json(os.path.join(self.q, d['id'] + '.json'), d)
+        self.log(f'{it.get("id")}: PR #{n} {"touches" if t else "does not touch"} .github/workflows/ (gh read its '
+                 'files again)')
+
+    def queue_item_json(self, iid):
+        """The queue file of item iid as it is on disk, or None (no such file, or not one item object)."""
+        if not isinstance(iid, str) or not ID_RE.match(iid):
+            return None
+        try:
+            d = read_json(os.path.join(self.q, iid + '.json'))
+        except (OSError, ValueError):
+            return None
+        return d if isinstance(d, dict) and d.get('id') == iid else None
 
     def ci_green(self, n):
         p = self.pr(n)
@@ -790,7 +933,7 @@ class Filler:
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
                 'brief': brief, 'priority': lw.get('priority', 0),
                 'readyWhen': {'type': 'pr-green', 'pr': pr, 'head': head}}
-        for k in ('machines', 'account', 'model', 'effort'):
+        for k in ('account', 'model', 'effort'):     # never its machines: a lens goes where memory is (#882)
             if k in lw:
                 item[k] = lw[k]
         write_json(target, item)
@@ -1014,17 +1157,6 @@ class Filler:
                 self.note('fix-red/brief', f'not queueing fix-red writers: the brief template fixRed.brief '
                           f'({template}) is missing (an absolute path is needed)')
                 continue
-            machines = []
-            for _, ms, _, _ in ws:
-                if not isinstance(ms, list) or not ms:
-                    machines = None   # a waiting item that may run anywhere: so may its fix-red writer
-                    break
-                machines += [m for m in ms if m in self.cfg['machines'] and m not in machines]
-            if machines == []:            # every waiting item names machines, none of them in the config
-                named = sorted({str(m) for w in ws for m in w[1]})
-                self.note(key, f'not queueing a fix-red writer for PR #{n}: the items waiting on it name only '
-                          f'machines that are not in the config ({", ".join(named)})')
-                continue
             prios = [x for x in [num(w[2] if w[2] is not None else 0) for w in ws] + lens_prios if x is not None]
             priority = max(num(fr.get('priority')) or 0, max(prios) + 1 if prios else 0)
             labels = ', '.join(w[0] for w in ws)
@@ -1040,8 +1172,8 @@ class Filler:
             item = {'id': iid, 'title': f'Fix the red CI of #{n} ({head[:7]})', 'kind': 'writer', 'pr': n,
                     'brief': brief, 'priority': priority, 'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
                     'fixRed': {'pr': n, 'head': head, 'for': [w[0] for w in ws]}}
-            if machines:
-                item['machines'] = machines
+            # No machine list (#882): the writer goes to the machine with the most memory that can finish it.
+            self.mark_workflow_push(item, n)
             for k in ('account', 'model', 'effort', 'role', 'isolation'):
                 if k in fr:
                     item[k] = fr[k]
@@ -1482,7 +1614,7 @@ class Filler:
                     it = {'id': iid, 'kind': 'lens', 'role': 'review',
                           'title': f'#{n} auto lens {lens} r{step["round"]} {r["tag"]} {h7}',
                           'priority': prio.get('lens', 0), 'readyWhen': {'type': 'none'}, 'autostep': mark}
-                    for k in ('account', 'model', 'effort', 'machines'):
+                    for k in ('account', 'model', 'effort'):     # no machine list: memory places it (#882)
                         if r.get(k) is not None:
                             it[k] = r[k]
                     out.append((it, ('lens', n, head, step, row, lens, r)))
@@ -1499,9 +1631,10 @@ class Filler:
             return None, f'an item id the filler cannot use ({iid[:60]})'
         it = {'id': iid, 'kind': 'writer', 'title': title, 'pr': n,
               'priority': prio.get(t, 0), 'readyWhen': {'type': 'none'}, 'autostep': mark}
-        for k in ('account', 'model', 'effort', 'machines'):
+        for k in ('account', 'model', 'effort'):         # no machine list: memory places it (#882)
             if (a.get('writer') or {}).get(k) is not None:
                 it[k] = a['writer'][k]
+        self.mark_workflow_push(it, n)
         return [(it, ('writer', n, head, step, row))], None
 
     def brief_text(self, a, parts):
@@ -1655,7 +1788,7 @@ class Filler:
 
     def count(self, children):
         """{machine: {'agents': n, 'writers': n}} of live children; unknown machines under None."""
-        recs = self.started_records()
+        recs = self.recs = self.started_records()
         unknown_as = self.cfg.get('unknownKindCountsAs', 'writer')
         counts = {name: {'agents': 0, 'writers': 0} for name in self.cfg['machines']}
         for c in children:
@@ -1670,13 +1803,192 @@ class Filler:
         return counts
 
     def room(self, name, kind, counts):
+        """Why the machine's count cap refuses one more of this kind, or None. A cap is an owner setting only:
+        without maxAgents (and maxWriters) there is none, and memory decides (mem_room)."""
         m = self.cfg['machines'][name]
         c = counts.get(name, {'agents': 0, 'writers': 0})
-        if c['agents'] >= int(m.get('maxAgents', 0)):
-            return f'{name} full ({c["agents"]}/{m.get("maxAgents", 0)} agents)'
-        if kind == 'writer' and c['writers'] >= int(m.get('maxWriters', m.get('maxAgents', 0))):
-            return f'{name} has no writer slot ({c["writers"]}/{m.get("maxWriters")} writers)'
+        if 'maxAgents' in m and c['agents'] >= int(m['maxAgents']):
+            return f'{name} full ({c["agents"]}/{m["maxAgents"]} agents)'
+        max_w = m.get('maxWriters', m.get('maxAgents'))
+        if kind == 'writer' and max_w is not None and c['writers'] >= int(max_w):
+            return f'{name} has no writer slot ({c["writers"]}/{max_w} writers)'
         return None
+
+    # --- memory ----------------------------------------------------------------------------------------------
+    def capped(self, name):
+        """Whether the machine keeps a count cap (maxAgents, an owner setting)."""
+        return 'maxAgents' in self.cfg['machines'][name]
+
+    def mem_cfg(self, k, default):
+        v = (self.cfg.get('memory') or {}).get(k)
+        return default if v is None else int(v)
+
+    def floor_mb(self, name):
+        """The free memory (and swap) a start must leave there: the machine's memoryFloorMb, else memory.floorMb."""
+        m = self.cfg['machines'][name]
+        return int(m['memoryFloorMb']) if 'memoryFloorMb' in m else self.mem_cfg('floorMb', FLOOR_MB)
+
+    def cost_mb(self, it):
+        """What one start of the item costs: its kind's cost (writer, or light for every other kind), or its
+        capacityMb when that is more."""
+        cls = 'writer' if it.get('kind') == 'writer' else 'light'
+        base = int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls])
+        return max(base, whole_mb(it.get('capacityMb')) or 0)
+
+    def reading(self, name):
+        """The machine's memory now: a dict, None (no reading: a T3 there without the memory route), or why it
+        failed (a string: the machine is skipped for this pass, never taken as free or full after it). This machine
+        is read in-process, again after each start here; linked ones in one call to T3, once per pass."""
+        if name in self.readings:
+            return self.readings[name]
+        if not self.cfg['machines'][name].get('environmentId'):
+            try:
+                r = self.w.memory()
+                if not (isinstance(r, dict) and whole_mb(r.get('availableMb')) is not None):
+                    raise ValueError('no MemAvailable')
+            except (OSError, KeyError, ValueError) as e:
+                r = f'{name} memory unreadable ({e}); skipped this pass'
+            self.readings[name] = r
+            return r
+        self.read_linked()
+        return self.readings.get(name, f'{name} memory not read; skipped this pass')
+
+    def read_linked(self):
+        envs = {m['environmentId']: name for name, m in self.cfg['machines'].items()
+                if m.get('environmentId') and name not in self.readings and name not in self.offline}
+        if not envs:
+            return
+        try:
+            got = self.w.api.memory(self.cfg['parentThreadId'], sorted(envs))
+        except ApiError as e:
+            got = None
+            self.note('memory', f'linked machines\' memory unknown ({e}): a machine with maxAgents is placed by its '
+                      'count, any other waits')
+        else:
+            self.notes_seen.add('memory')
+            self.notes.pop('memory', None)
+        for env, name in envs.items():
+            if got is None:
+                self.readings[name] = None
+                continue
+            a = got.get(env)
+            if not isinstance(a, dict):
+                self.readings[name] = f'{name} gave no memory reading; skipped this pass'
+            elif a.get('noMemory') is True:
+                self.readings[name] = None     # an older T3 there reports no memory: its count decides, if it has one
+            elif a.get('error') or whole_mb(a.get('availableMb')) is None:
+                self.readings[name] = f'{name} memory unreadable ({str(a.get("error") or "no availableMb")[:120]}); ' \
+                                      'skipped this pass'
+            else:
+                self.readings[name] = a
+
+    def read_pending(self, children):
+        """The starts whose cost still counts on their machine:
+        - a start record whose task is a live child: its whole cost, until the task ends. A writer's memory comes
+          late (its tests run minutes after it starts) and live memory cannot tell which task uses what, so its early
+          use is counted twice, the safe side;
+        - a start record whose task T3 does not show yet, or an unanswered intent marker, at most settleSeconds old
+          (memory.settleSeconds).
+        One whose task ended, one older than settleSeconds that T3 does not show live, and one with a start time more
+        than FUTURE_SKEW_S ahead (a wrong clock) count for nothing: a reservation left by a crash expires.
+        Live is asked as run_live asks it: a task that runs on under an old parent after a handover counts too. When
+        T3 cannot say for an old parent (an error other than a gone parent), its task counts as live (the safe side)."""
+        now = self.w.now().timestamp()
+        settle = self.mem_cfg('settleSeconds', SETTLE_S)
+        ended = {c.get('taskId') for c in children if not c.get('live', c.get('status') not in SETTLED)}
+        self.live_tasks = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)}
+        out = []
+
+        def live(rec):
+            if not rec.get('taskId'):
+                return False
+            try:
+                return self.run_live(rec)
+            except ApiError:
+                return True
+
+        def sane(at):
+            t = parse_time(at)
+            return t is not None and -FUTURE_SKEW_S <= now - t.timestamp()
+
+        def young(at):
+            t = parse_time(at)
+            return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle
+
+        for rec in (self.recs if self.recs is not None else self.started_records()).values():
+            if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
+                    and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
+                out.append((rec['machine'], self.cost_mb(rec), rec.get('id')))
+        for path in self.markers():
+            try:
+                intent = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if (isinstance(intent, dict) and not intent.get('stopped') and intent.get('machine') in self.cfg['machines']
+                    and isinstance(intent.get('item'), dict) and young(intent.get('at'))):
+                out.append((intent['machine'], self.cost_mb(intent['item']), intent['item'].get('id')))
+        self.pending = out
+
+    def pending_mb(self, name):
+        return sum(mb for m, mb, _ in self.pending if m == name)
+
+    def add_pending(self, name, it):
+        """After a start: its cost counts there now, and this machine is read again before the next start here."""
+        self.pending.append((name, self.cost_mb(it), it.get('id')))
+        if not self.cfg['machines'][name].get('environmentId'):
+            self.readings.pop(name, None)
+
+    def mem_room(self, name, it):
+        """(MB left there after the item's start, None), (None, why it cannot start there now), or (None, None):
+        no reading there and a count cap, so the count alone decides (an older T3 here, or on that machine)."""
+        r = self.reading(name)
+        if r is None:
+            return None, None if self.capped(name) else (
+                f'{name} has no memory reading (an older T3: no /api/fork/delegate/memory route, or no memory in its '
+                'environment read; maxAgents there would place by count)')
+        if isinstance(r, str):
+            return None, r
+        if r.get('pressure') in ('elevated', 'severe'):
+            return None, f'{name} memory pressure {r["pressure"]}'
+        floor, pend, cost = self.floor_mb(name), self.pending_mb(name), self.cost_mb(it)
+        left = int(r['availableMb']) - pend - cost - floor
+        if left < 0:
+            return None, (f'{name} low on memory ({r["availableMb"]} MB available, {pend} MB pending, {cost} MB '
+                          f'needed, {floor} MB kept free)')
+        st, sf = r.get('swapTotalMb'), r.get('swapFreeMb')
+        if whole_mb(st) and whole_mb(sf) is not None and sf < min(floor, st // 2):
+            return None, f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free)'
+        return left, None
+
+    def lacks(self, name, it):
+        """Why the machine cannot finish the item (what it `needs` of the machine), or None. workflowPush: the
+        machine's GitHub token has the workflow scope, measured, not listed by hand: here from `gh api -i /` (kept
+        CAPS_TTL_S), on a linked machine from the label LABEL_WORKFLOW its T3 reports (its placement facts)."""
+        self.settle_workflow_push(it)
+        if 'workflowPush' not in (it.get('needs') or []):
+            return None
+        if self.cfg['machines'][name].get('environmentId'):
+            r = self.reading(name)
+            if isinstance(r, dict) and LABEL_WORKFLOW in (r.get('labels') or []):
+                return None
+            return f'{name} cannot push workflow files (no "{LABEL_WORKFLOW}" in its facts)'
+        caps = {}
+        try:
+            caps = read_json(self.caps_path)
+        except (OSError, ValueError):
+            pass
+        caps = caps if isinstance(caps, dict) else {}
+        c = caps.get(name) if isinstance(caps.get(name), dict) else {}
+        now = self.w.now().timestamp()
+        ttl = CAPS_TTL_S if isinstance(c.get('scopes'), list) else CAPS_RETRY_S    # gh did not say: asked again soon
+        if not (isinstance(c.get('at'), (int, float)) and 0 <= now - c['at'] < ttl):
+            c = {'scopes': self.w.scopes(), 'at': now}
+            write_json(self.caps_path, dict(caps, **{name: c}))
+        if not isinstance(c.get('scopes'), list):
+            return f'{name} token scopes unknown (gh api -i / gave no X-OAuth-Scopes); asked again in a few minutes'
+        if 'workflow' in c['scopes']:
+            return None
+        return f'{name} cannot push workflow files (its GitHub token has no workflow scope)'
 
     def capacity(self, name, kind, mb=None):
         """None when the machine's capacity check for this kind passes, else why not. `mb` (an item's capacityMb)
@@ -2199,6 +2511,21 @@ class Filler:
                 raise ApiError('the parent thread is gone; nothing more starts')
         return bool(paths)
 
+    def queue_marks(self):
+        """Each queue and backlog file as (path, mtime): what this pass read."""
+        out = set()
+        for d in (self.q, self.backlog_dir):
+            for p in self.queue_files(d):
+                try:
+                    out.add((p, os.stat(p).st_mtime_ns))
+                except OSError:
+                    pass
+        return out
+
+    def arrived(self):
+        """Whether a queue or backlog file was written after this pass read them (a new or changed item)."""
+        return bool(self.queue_marks() - getattr(self, 'seen', set()))
+
     def collect_queue(self):
         """The queue's items that may start: [(item, mtime, note key, source path, keep)]."""
         items = []
@@ -2331,16 +2658,16 @@ class Filler:
                 if name not in self.offline and self.takes(name, it['kind']) and not (
                         it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name):
                     wanted.setdefault(name, set()).add(it['kind'])
-            reasons, backed = [], None
-            for name in allowed:
+            reasons, backed, ranked = [], None, []
+            for i, name in enumerate(allowed):
                 if name in self.offline:      # an item names only machines from the config (read_item)
                     reasons.append(f'{name} offline')
                     continue
                 if not self.takes(name, it['kind']):
                     reasons.append(f'{name} takes no {it["kind"]} items')
                     continue
-                if name in full:
-                    reasons.append(f'{name} full')
+                if name in full:      # the same words every pass, so a quiet run writes nothing new
+                    reasons.append(self.full_why.get(name, f'{name} full'))
                     continue
                 if it.get('isolation') == 'worktree' and not self.worktree_ok(name):
                     reasons.append(f'{name} has no worktree isolation')
@@ -2350,7 +2677,27 @@ class Filler:
                     reasons.append(backoff)
                     backed = backed or self.hold_on(it, name, self.last_code(it['id'], name))
                     continue
-                r = self.room(name, it['kind'], counts) or self.capacity(name, it['kind'], it.get('capacityMb'))
+                lack = self.lacks(name, it)
+                if lack:
+                    reasons.append(lack)
+                    continue
+                left, r = None, self.room(name, it['kind'], counts)
+                if not r:
+                    left, r = self.mem_room(name, it)
+                if r:
+                    reasons.append(r)
+                    light = self.room(name, 'other', counts) or self.mem_room(name, {'kind': 'other'})[1]
+                    if light:
+                        full.add(name)       # not even a light start fits there this pass
+                        self.full_why.setdefault(name, light)
+                    continue
+                ranked.append((left, i, name))
+            # The machine with the most memory left after this start first. While one of them is placed by its count
+            # alone (no reading there: an older T3), the item's (or the config's) order, as before.
+            if all(left is not None for left, _, _ in ranked):
+                ranked.sort(key=lambda x: (-x[0], x[1]))
+            for _, _, name in ranked:
+                r = self.capacity(name, it['kind'], it.get('capacityMb'))
                 account = skipped = None
                 if not r:
                     account, skipped = self.pick_account(name, it)
@@ -2358,17 +2705,17 @@ class Filler:
                         r = skipped
                 if r:
                     reasons.append(r)
-                    if self.room(name, 'other', counts):
-                        full.add(name)
                     continue
                 got = self.start(it, name, account, skipped, src, keep)
                 if got == 'started':
                     counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
                     if it['kind'] == 'writer':
                         counts[name]['writers'] += 1
+                    self.add_pending(name, it)
                     break
                 if got == 'unknown':
                     counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                    self.add_pending(name, it)
                     break
                 if got == 'parent_missing':
                     raise ApiError('the parent thread is gone; nothing more starts')
@@ -2414,12 +2761,25 @@ class Filler:
                 float(a.get('everyMinutes') or IDLE_EVERY_S / 60) * 60)
 
     def free(self, name, counts):
+        """(agent starts that fit there now, their most, writer starts that fit, their most). A count cap gives the
+        most; memory (when read) how many more light or writer starts fit, each at its cost. Without a cap the most
+        is what runs plus what fits."""
         m = self.cfg['machines'][name]
         c = counts.get(name, {'agents': 0, 'writers': 0})
-        max_a = int(m.get('maxAgents', 0))
+        light, _ = self.mem_room(name, {'kind': 'other'})
+        writer, _ = self.mem_room(name, {'kind': 'writer'})
+        by_mem = isinstance(self.reading(name), dict)
+        fit_a = 0 if light is None else light // self.cost_mb({'kind': 'other'}) + 1
+        fit_w = 0 if writer is None else writer // self.cost_mb({'kind': 'writer'}) + 1
+        if not self.capped(name):
+            return fit_a, c['agents'] + fit_a, min(fit_w, fit_a), c['writers'] + fit_w
+        max_a = int(m['maxAgents'])
         max_w = int(m.get('maxWriters', max_a))
         free_a = max(0, max_a - c['agents'])
-        return free_a, max_a, max(0, min(max_w - c['writers'], free_a)), max_w
+        free_w = max(0, min(max_w - c['writers'], free_a))
+        if by_mem:
+            free_a, free_w = min(free_a, fit_a), min(free_w, fit_w, fit_a)
+        return free_a, max_a, free_w, max_w
 
     def startable(self, name):
         """None when some account could start there now (usage), else why none can."""
@@ -2477,7 +2837,8 @@ class Filler:
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}
             idle[name] = {'passes': min(passes, int(p.get('passes') or 0) + 1),
                           'since': p.get('since') or iso(now),
-                          'free': f'{free_a}/{max_a} agents ({free_w}/{max_w} writers)'}
+                          'free': (f'{free_a}/{max_a} agents ({free_w}/{max_w} writers)' if self.capped(name) else
+                                   f'room for {free_a} agents ({free_w} writers) by memory')}
         st = {'machines': idle}
         for k in ('lastAlarmAt', 'lastAlarm'):
             if k in old:
@@ -2543,12 +2904,14 @@ class Filler:
         except Exception as e:  # noqa: BLE001 - a bug or a full disk there never stops the filling
             self.note('autostep/error', f'autostep: stopped this sweep: {type(e).__name__}: {str(e)[:200]}')
         counts = self.count(children)
+        self.read_pending(children)
         pinned = self.pinned()
         self.stopped = self.pinned(stopped=True)
         # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
         # has answered it, so a task its first try made is a live child in T3 and is counted there.
         for name in self.pinned(stopped=False).values():
             counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+        self.seen = self.queue_marks()
         queue = self.collect_queue()
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
         backlog, backlog_ids = self.collect_backlog(queued)
@@ -2566,7 +2929,9 @@ class Filler:
 
 
 def run_once(cfg, world=None):
-    """One locked run: 0 done (or another run holds the lock), 1 stopped because T3 did not answer."""
+    """One locked run: 0 done (or another run holds the lock), 1 stopped because T3 did not answer. A queue or
+    backlog item written while it runs (a trigger then finds the lock taken) gets one more pass at once, at most
+    RERUNS more."""
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -2574,17 +2939,21 @@ def run_once(cfg, world=None):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return 0   # another run is going
-        f = Filler(cfg, world or World(cfg))
-        try:
-            f.run()
-        except ApiError as e:
-            f.notes_seen.update(f.notes)   # nothing was looked at: keep every note, log only the stop
-            f.note('api', f'stopped this run: {e}')
+        world = world or World(cfg)
+        for n in range(RERUNS + 1):
+            f = Filler(cfg, world)
+            try:
+                f.run()
+            except ApiError as e:
+                f.notes_seen.update(f.notes)   # nothing was looked at: keep every note, log only the stop
+                f.note('api', f'stopped this run: {e}')
+                f.save_notes()
+                return 1
+            if 'api' in f.notes:
+                f.log('T3 answers again')
             f.save_notes()
-            return 1
-        if 'api' in f.notes:
-            f.log('T3 answers again')
-        f.save_notes()
+            if n == RERUNS or not f.arrived():
+                return 0
         return 0
     finally:
         os.close(fd)
@@ -2600,11 +2969,13 @@ def status(cfg, world=None, out=None):
         children = f.w.api.children(cfg['parentThreadId'])
         settled = children.get('parentSettled') is True
         counts = f.count(children.get('children') or [])
+        f.read_pending(children.get('children') or [])
         try:
             offline = read_json(f.offline_path)
         except (OSError, ValueError):
             offline = {}
         offline = offline if isinstance(offline, dict) else {}
+        f.offline = offline       # an offline machine's memory is not asked
         for name in sorted(set(offline) - set(cfg['machines'])):
             print(f'{name}: offline (last run): {offline[name]}', file=out)
         for name in cfg['machines']:
@@ -2613,8 +2984,16 @@ def status(cfg, world=None, out=None):
                 continue
             free_a, max_a, free_w, max_w = f.free(name, counts)
             c = counts.get(name, {'agents': 0, 'writers': 0})
-            print(f'{name}: {c["agents"]}/{max_a} agents, {c["writers"]}/{max_w} writers live (T3); '
-                  f'{free_a} agent / {free_w} writer slots free', file=out)
+            r = f.reading(name)
+            mem = (f'; memory {r["availableMb"]} MB available, {f.pending_mb(name)} MB pending, '
+                   f'{f.floor_mb(name)} MB kept free, pressure {r.get("pressure") or "unknown"}' if isinstance(r, dict)
+                   else f'; {r}' if r else '; no memory reading (count only)')
+            if f.capped(name):
+                print(f'{name}: {c["agents"]}/{max_a} agents, {c["writers"]}/{max_w} writers live (T3); '
+                      f'{free_a} agent / {free_w} writer slots free{mem}', file=out)
+            else:
+                print(f'{name}: {c["agents"]} agents, {c["writers"]} writers live (T3), no count cap; room for '
+                      f'{free_a} more agents / {free_w} writers by memory{mem}', file=out)
         if counts.get(None, {}).get('agents'):
             print(f'unknown machine: {counts[None]["agents"]} live', file=out)
         if settled:
