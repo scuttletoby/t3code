@@ -5329,6 +5329,22 @@ class Issue1208RunnersTest(Case):
         self.check([r'find . -name ok.sh -exec grep -l x {} + ; bash ok.sh', 'uniq ok.sh; bash run.sh',
                     r'find . -name "*.txt" -exec cp {} /tmp/x \;'], False, d)
 
+    def test_round3_a_shell_text_that_writes_a_name_it_was_handed(self):
+        # a shell -c text on the allow-list may cp/mv the name it is handed into a new file: like find -exec, that
+        # counts as writing any name, so a later script run of the same text refuses (also bash -c, sh -e -c, xargs)
+        self.write('list.txt', 'off.sh\n', 0o644)
+        self.refused_both_ways([
+            """sh -c 'cp "$1" n.sh' _ off.sh; bash n.sh""", """sh -c 'mv "$1" "${1%.sh}.x"' _ off.sh; bash off.x""",
+            """sh -c 'cp "$1" "$1.x"' _ off.sh; bash off.sh.x""", """bash -c 'cp "$1" n.sh' _ off.sh; bash n.sh""",
+            """sh -e -c 'cp "$1" n.sh' _ off.sh; bash n.sh""", """sh -c 'cp "$1" n.sh' _ off.sh; ./n.sh""",
+            """xargs sh -c 'cp "$1" n.sh' _ < list.txt; bash n.sh""",
+            """xargs sh -c 'cp "$0" n.sh' < list.txt; bash n.sh""",
+            """xargs -I{} sh -c 'cp "$1" n.sh' _ {} < list.txt; bash n.sh""",
+            """sh -c 'chmod +x "$1"' _ off.sh; ./off.sh""", 'chmod +x off.sh; ./off.sh'])
+        d = self.clean()
+        self.check(["""sh -c 'mv "$1" "${1%.txt}.md"' _ a.txt""", """sh -c 'wc -l "$1"' _ ok.sh; bash ok.sh""",
+                    """sh -c 'mv "$1" "${1%.txt}.md"' _ a.txt; git status"""], False, d)
+
     def test_round2_a_name_assigned_before_the_command(self):
         # BASH_ENV={} (also ENV, any NAME={}) before the command: the shell reads that file first
         self.refused_both_ways(['ls | xargs -I{} env BASH_ENV={} bash -c true',

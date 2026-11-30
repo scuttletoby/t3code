@@ -5336,9 +5336,10 @@ def written(toks, cmd, env, ran, ctx=None):
     targets = [t for op, w in cmd['redirs'] if op.startswith(('>', '&>')) for r in readings({'words': [w]}, env)
                for t in [''.join(r)]]
     targets += file_writes(toks, h, ctx)[0]
-    # find -exec cp {} n.sh: a name taken from the files it finds (#1208): any script or file the text runs, but no
-    # program found on PATH (a file find writes is not one): `find .. -exec mv {} n.sh \\; ; bash n.sh`
-    found = h is not None and os.path.basename(toks[h]) == 'find' and WILD in targets
+    # find -exec cp {} n.sh, sh -c 'cp "$1" n.sh' _ off.sh: a name taken from the files it finds or is handed
+    # (#1208): any script or file the text runs, but no program found on PATH (a file find writes is not one):
+    # `find .. -exec mv {} n.sh \\; ; bash n.sh`
+    found = h is not None and WILD in targets and (os.path.basename(toks[h]) == 'find' or handed_text_writes(toks))
     targets = [t for t in targets if not (found and t == WILD)]
     names = {os.path.basename(t) for t in targets if os.path.basename(t)}
     # tee ~/.local/bin/* (also ??, *?, $n): a name that is only hidden text can be any file of its folder, so any
@@ -5352,6 +5353,20 @@ def written(toks, cmd, env, ran, ctx=None):
     if how or not found:
         return how
     return 'shell' if ran['shell'] else 'code' if ran['code'] else 'exec' if ran['exec'] - DATA - {'find'} else ''
+
+
+def handed_text_writes(toks):
+    """Whether a shell -c text gets names as its words (words after it, or the names an xargs with no -I puts there)
+    and may write a file: name_text_why says it holds mv/cp (or a git given a name), or the text is off the
+    allow-list. (xargs -I{} bash -c "echo {}" pastes each name into the text, which is read with it.)"""
+    cs = c_script(toks)
+    if cs is None or syntax_only(toks):
+        return False
+    if cs + 1 >= len(toks):
+        at = next((i for i in range(cs) if os.path.basename(toks[i]) == 'xargs'), None)
+        if at is None or xargs_command(toks, at)[1] is not None:
+            return False
+    return name_text_why(toks[cs]) != (None, False)
 
 
 FILE_WRITERS = {'install', 'dd', 'rsync'} | AWKS   # words that write the text of files they name into other files
@@ -5479,10 +5494,12 @@ def file_writes(toks, h, ctx=None):
     """(files the command word writes, files whose text it writes there) as the text shows them: tee FILE, cp/mv/ln,
     install and rsync (cp p.txt ~/.local/bin/ls, cp ls ~/.local/bin/: every word, the sources' names land there
     too), dd of=/if=, sed w FILE and s///w FILE (also in -f files), awk print > "FILE" or > VAR, print | "tee FILE"
-    (also in -f files). A script file the guard cannot read (ctx None: not read) writes WILD, any name. Other
-    writers (a program's -o FILE) are not read."""
+    (also in -f files). A script file the guard cannot read (ctx None: not read), and a shell -c text handed names
+    that may write (handed_text_writes), write WILD, any name. Other writers (a program's -o FILE) are not read."""
     if h is None:
         return [], []
+    if handed_text_writes(toks):   # sh -c 'cp "$1" n.sh' _ off.sh: the name it writes may come from its words
+        return [WILD], []
     word, args = os.path.basename(toks[h]), toks[h + 1:]
     if word == 'tee':
         return [t for t in args if not t.startswith('-')], []
