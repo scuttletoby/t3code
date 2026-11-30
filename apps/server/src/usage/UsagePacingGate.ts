@@ -212,7 +212,7 @@ export type GateOutcome<Target> =
   /** Do not start it now. */
   | { readonly action: "hold"; readonly message: string; readonly notBefore: string | null };
 
-export interface GateInput<Target, R> {
+export interface GateInput<Target, R, E = never> {
   readonly mode: ServerSettings["usagePacingGate"];
   readonly lowerEffort: ServerSettings["usagePacingLowerEffort"];
   readonly nowMs: number;
@@ -243,7 +243,7 @@ export interface GateInput<Target, R> {
    * change nothing (no folder scan): `wouldScan` marks a refusal that `enforce` would check with a
    * scan first, so the advice says what `enforce` would do.
    */
-  readonly targetOn: (instanceId: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, never, R>;
+  readonly targetOn: (instanceId: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, E, R>;
 }
 
 /**
@@ -277,9 +277,9 @@ export function orderForProvider(
  * The gate. `off` reads nothing. `advise` works out what `enforce` would do and only says it: its
  * outcome is always `pass`. Every note and message starts with "Usage pacing".
  */
-export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R>(
-  input: GateInput<Target, R>,
-): Effect.fn.Return<GateOutcome<Target>, never, R> {
+export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R, E = never>(
+  input: GateInput<Target, R, E>,
+): Effect.fn.Return<GateOutcome<Target>, E, R> {
   if (input.mode === "off") return { action: "pass" };
   const advising = input.mode === "advise";
   const lead = advising ? "Usage pacing (advice only, the task runs as asked)" : "Usage pacing";

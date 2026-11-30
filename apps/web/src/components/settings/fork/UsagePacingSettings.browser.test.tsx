@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
     managedPolicy?: ManagedPolicySummary;
   }>,
   update: vi.fn((_patch: unknown, _options?: UpdateOptions) => {}),
+  shells: [] as Array<Record<string, unknown>>,
 }));
 
 function scope() {
@@ -83,6 +84,11 @@ vi.mock(import("../../../state/session"), async (original) => ({
     new Set(environments.map(({ environmentId }) => environmentId))) as never,
 }));
 
+vi.mock(import("../../../state/entities"), async (original) => ({
+  ...(await original()),
+  useThreadShells: (() => state.shells) as never,
+}));
+
 import { ModelPolicySettings } from "./ModelPolicySettings";
 import { UsagePacingSettings } from "./UsagePacingSettings";
 
@@ -107,7 +113,19 @@ function setup(file: object, managedPolicy?: ManagedPolicySummary) {
     },
   ];
   state.update.mockReset();
+  state.shells = [];
 }
+
+const topLevel = { rootThreadId: "t", parentThreadId: null, relationshipToParent: null };
+const threadShell = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+  environmentId: "env-a",
+  id,
+  title,
+  archivedAt: null,
+  lineage: topLevel,
+  updatedAt: "2026-11-29T10:00:00.000Z",
+  ...extra,
+});
 
 describe("UsagePacingSettings", () => {
   it("lists each account by name from an empty settings file, and writes one account's reserve", async () => {
@@ -212,6 +230,62 @@ describe("UsagePacingSettings", () => {
     expect(
       screen.container.querySelector('[aria-label="Usage pacing gate"]')?.closest("[inert]"),
     ).toBeNull();
+  });
+});
+
+describe("Per-thread account rules", () => {
+  it("lists a stored rule by thread title, changes it, and removes it with that thread's key only", async () => {
+    setup({ accountThreadRules: { "t-orch": "pin", "t-gone": "pause" } });
+    state.shells = [threadShell("t-orch", "Orchestrator"), threadShell("t-other", "Other")];
+    await using screen = await render(<UsagePacingSettings />);
+
+    await expect.element(screen.getByText("1 pinned, 1 paused")).toBeVisible();
+    await expect.element(screen.getByText("Unknown thread")).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("combobox", { name: "Account rule for thread Orchestrator" }),
+    );
+    await userEvent.click(page.getByRole("option", { name: "Pause instead of moving" }));
+    expect(state.update.mock.calls[0]![0]).toEqual({ accountThreadRules: { "t-orch": "pause" } });
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Remove the account rule of thread t-gone" }),
+    );
+    expect(state.update.mock.calls[1]![0]).toEqual({ accountThreadRules: { "t-gone": null } });
+  });
+
+  it("adds a rule for a listed thread, never offering a sub-agent or a thread that has one", async () => {
+    setup({ accountThreadRules: { "t-orch": "pin" } });
+    state.shells = [
+      threadShell("t-orch", "Orchestrator"),
+      threadShell("t-other", "Other thread"),
+      threadShell("t-sub", "A sub-agent", {
+        lineage: {
+          rootThreadId: "t-other",
+          parentThreadId: "t-other",
+          relationshipToParent: "subagent",
+        },
+      }),
+    ];
+    await using screen = await render(<UsagePacingSettings />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Add thread" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    await expect.element(screen.getByRole("alert")).toHaveTextContent("Choose a thread first.");
+    expect(state.update).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Thread for a new account rule" }));
+    await expect.element(page.getByRole("option", { name: "Other thread" })).toBeVisible();
+    expect(page.getByRole("option", { name: "A sub-agent" }).elements()).toHaveLength(0);
+    expect(page.getByRole("option", { name: "Orchestrator" }).elements()).toHaveLength(0);
+    await userEvent.click(page.getByRole("option", { name: "Other thread" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    expect(state.update.mock.calls[0]![0]).toEqual({ accountThreadRules: { "t-other": "pin" } });
+  });
+
+  it("says every thread follows the order on an empty settings file", async () => {
+    setup({});
+    await using screen = await render(<UsagePacingSettings />);
+    await expect.element(screen.getByText("Every thread follows the order")).toBeVisible();
   });
 });
 

@@ -193,7 +193,9 @@ class Base(unittest.TestCase):
         with open(self.cfg_path, 'w') as f:
             json.dump({'stateDir': self.state, 'queueDir': self.queue, 'repo': 'o/r',
                        'log': os.path.join(self.tmp, 'filler.log'), 'gh': [sys.executable, '-I', fake],
-                       'catchUp': {'origin': self.repo.origin, 'writer': {'priority': 7, 'machines': ['main']}}},
+                       'catchUp': {'origin': self.repo.origin,     # its writers report to their own thread
+                                   'writer': {'priority': 7, 'machines': ['main'],
+                                              'parentThreadId': 'thread-reviews'}}},
                       f)
         self.mergeable = {1: 'CONFLICTING', 2: 'CONFLICTING'}
         self.extra = []
@@ -288,8 +290,8 @@ class CatchUp(Base):
         self.assertEqual(self.items(), [f'{item_id}.json'])
         with open(os.path.join(self.queue, f'{item_id}.json')) as f:
             item = json.load(f)
-        self.assertEqual((item['id'], item['kind'], item['priority'], item['machines']),
-                         (item_id, 'writer', 7, ['main']))
+        self.assertEqual((item['id'], item['kind'], item['priority'], item['machines'], item['parentThreadId']),
+                         (item_id, 'writer', 7, ['main'], 'thread-reviews'))
         with open(item['brief']) as f:
             brief = f.read()
         self.assertIn('- u.txt\n', brief)
@@ -517,6 +519,22 @@ class CatchUp(Base):
                 self.run_tool()
                 self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
                 self.assertNotIn('1', self.read_state()['prs'])
+
+    def test_follow_up_waiting_for_the_merge_does_not_block(self):
+        # a minors follow-up queued with readyWhen pr-merged of PR 1 names PR 1 everywhere, but it starts only after
+        # PR 1 merges: counting it as "a writer works on it" left a conflicting PR 1 with no rebase, ever
+        self.repo.catch_up()
+        self.put('w-1-minors', {'id': 'w-1-minors', 'kind': 'writer', 'pr': 1, 'title': '#1 minors',
+                                'readyWhen': {'type': 'pr-merged', 'pr': 1}})
+        out = self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+
+    def test_follow_up_waiting_for_another_merge_still_blocks(self):
+        self.repo.catch_up()
+        self.put('w-misc', {'id': 'w-misc', 'kind': 'writer', 'pr': 1, 'readyWhen': {'type': 'pr-merged', 'pr': 7}})
+        self.run_tool()
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
 
     def test_lens_items_and_other_prs_do_not_block(self):
         self.repo.catch_up()

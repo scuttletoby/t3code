@@ -81,7 +81,7 @@ import {
 } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
-import { HANDOFF_FALLBACK_SUFFIX, HANDOFF_LOUD_SUFFIX } from "./handoffFacts.ts";
+import { HANDOFF_FALLBACK_SUFFIX, HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
 
 /** The token of part 2's fence in a handoff's `text` (random per message). */
 const fenceToken = (text: string | undefined) =>
@@ -174,6 +174,13 @@ const harness = (state: {
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
   accountThreadRules?: ServerSettingsValue["accountThreadRules"];
+  /** The server's model policy (none: the default, off). */
+  modelPolicy?: ServerSettingsValue["modelPolicy"];
+  /**
+   * The models the registry lists on the thread's instance when `accounts` does not list it (none:
+   * the instance is not listed).
+   */
+  threadModels?: ReadonlyArray<string>;
   /**
    * Each listed account's weekly usage in percent, or `stale`; read at each pace. None: a server
    * without a usage pacer (and no providers listed).
@@ -380,6 +387,7 @@ const harness = (state: {
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
+          modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -399,7 +407,25 @@ const harness = (state: {
       state.gate ?? Layer.empty,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: DateTime.now.pipe(
-          Effect.map((now) => accountProviders(state.accounts, DateTime.toEpochMillis(now))),
+          Effect.map((now) => {
+            const listed = accountProviders(state.accounts, DateTime.toEpochMillis(now));
+            const thread = modelSelection.instanceId;
+            if (state.threadModels === undefined || listed.some((one) => one.instanceId === thread))
+              return listed;
+            const [own] = accountProviders({ [thread]: 0 }, DateTime.toEpochMillis(now));
+            return [
+              ...listed,
+              {
+                ...own!,
+                models: state.threadModels.map((slug) => ({
+                  slug,
+                  name: slug,
+                  isCustom: false,
+                  capabilities: null,
+                })),
+              },
+            ];
+          }),
         ),
       }),
       state.accounts === undefined
@@ -503,6 +529,9 @@ const harness = (state: {
       ask,
       threadState,
       moves,
+      /** The clean pause's answer for a Claude call of the thread, as its hook asks. */
+      cleanPause: (tool: { readonly id: string; readonly name: string }) =>
+        service.cleanPause(threadId, tool).pipe(Effect.withTracer(tracer)),
     };
   });
 
@@ -639,6 +668,73 @@ describe("HandoffService", () => {
     }),
   );
 
+  describe("the model policy (HO6)", () => {
+    const allow = [
+      {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        model: "claude-fable-5-2",
+        efforts: ["high", "max"],
+        defaultEffort: "max",
+      },
+    ] as unknown as NonNullable<ServerSettingsValue["modelPolicy"]>["allow"];
+    const due = {
+      data: projection({ usedTokens: 160_000 }),
+      settings: on,
+      threadModels: [modelSelection.model, "claude-fable-5-2"],
+    };
+
+    it.effect(
+      "enforce: a model outside the rows hands off onto the policy's pick, and says so",
+      () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({
+            ...due,
+            modelPolicy: { mode: "enforce", allow },
+          });
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message, ...rest] = messages(sent);
+          expect(rest).toEqual([]);
+          const picked = {
+            instanceId: modelSelection.instanceId,
+            model: "claude-fable-5-2",
+            options: [{ id: "effort", value: "max" }],
+          };
+          expect(message?.modelSelection).toEqual(picked);
+          expect(message?.text).toContain(
+            `Model: ${modelSelection.instanceId} claude-fable-5-2, effort max.`,
+          );
+          expect(message?.text).toContain(
+            `Model policy: ${modelSelection.model} with no effort is outside the allowed models`,
+          );
+          expect(message?.text).toContain(
+            `so this session runs on claude-fable-5-2 effort max, the first allowed model on ${modelSelection.instanceId}.`,
+          );
+        }),
+    );
+
+    it.effect.each([
+      ["off (the default)", undefined],
+      ["advise", { mode: "advise", allow }],
+    ] as const)("%s: the model stays as it was", ([, modelPolicy]) =>
+      Effect.gen(function* () {
+        const { sent, emit } = yield* harness({
+          ...due,
+          ...(modelPolicy === undefined ? {} : { modelPolicy }),
+        });
+        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        const [message] = messages(sent);
+        expect(message?.modelSelection).toEqual(modelSelection);
+        if (modelPolicy === undefined) expect(message?.text).not.toContain("Model policy:");
+        else
+          expect(message?.text).toContain("the policy only advises, so this session stays on it.");
+      }),
+    );
+  });
+
   describe("the account order", () => {
     const thread = modelSelection.instanceId;
     const spentThread = {
@@ -673,6 +769,172 @@ describe("HandoffService", () => {
           expect(writes(sent)).toHaveLength(1);
         }),
     );
+
+    describe("the clean pause", () => {
+      const bash = { id: "toolu_1", name: "Bash" };
+      const read = { id: "toolu_2", name: "Read" };
+
+      it.effect(
+        "holds a spent thread's calls before they run, and its turn end's handoff says so",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit, cleanPause } = yield* harness({ ...spentThread });
+            const first = yield* cleanPause(bash);
+            expect(first.kind === "hold" ? first.refusal : first.kind).toBe(
+              `T3 held this tool call before it started (clean pause): ${thread} is at its limit (Weekly 100% used), so the thread moves to ${otherInstanceId}, which has room. It did not run. The thread moves to ${otherInstanceId} and goes on there; run the call again there if it is still needed. ${HandoffService.CLEAN_PAUSE_END_TURN}`,
+            );
+            // The turn stays held: a later call, and the same call asked again.
+            expect((yield* cleanPause(read)).kind).toBe("hold");
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+            yield* emit(runUpdated(run()), "readThread", 1);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            const [message, ...rest] = messages(sent);
+            expect(rest).toEqual([]);
+            expect(message?.modelSelection).toMatchObject({ instanceId: otherInstanceId });
+            expect(message?.text).toContain(
+              `Clean pause: Paused before tool Bash; it did not run. Nor did the call after it in that turn (Read). Why: ${thread} is at its limit (Weekly 100% used), so the thread moves to ${otherInstanceId}, which has room. The thread now runs on ${otherInstanceId}.`,
+            );
+          }),
+      );
+
+      /** The account-order thread as `data` is, with `over` merged into its provider thread. */
+      const withProviderThread = (over: Record<string, unknown>) => ({
+        ...spentThread.data,
+        providerThreads: spentThread.data.providerThreads.map((one) => ({ ...one, ...over })),
+      });
+      const noSize = {
+        ...spentThread.data,
+        providerTurns: spentThread.data.providerTurns.map(
+          ({ tokenUsage: _tokenUsage, ...turn }) => turn,
+        ),
+      };
+
+      // Every held turn's end hands off: a held turn that never did refused every later turn.
+      it.effect.each([
+        { name: "a thread at 60K", data: spentThread.data, held: true },
+        {
+          name: "a thread under the handoff's smallest size",
+          data: projection({ usedTokens: 5_000 }),
+          held: false,
+        },
+        { name: "a thread with no size reading", data: noSize, held: false },
+      ])("$name: held only when its turn end hands off", ({ data, held }) =>
+        Effect.gen(function* () {
+          const { sent, emit, cleanPause } = yield* harness({ ...spentThread, data });
+          expect((yield* cleanPause(bash)).kind).toBe(held ? "hold" : "run");
+          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(messages(sent)).toHaveLength(held ? 1 : 0);
+        }),
+      );
+
+      it.effect(
+        "a held turn whose end does not hand off: the hold goes, and later turns run unread",
+        () =>
+          Effect.gen(function* () {
+            const state: Parameters<typeof harness>[0] = {
+              ...spentThread,
+              accounts: { ...spentThread.accounts },
+            };
+            const { sent, emit, cleanPause, reads } = yield* harness(state);
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+            // The account has room again by the turn end: below the size, nothing is sent.
+            state.accounts![thread] = 10;
+            yield* emit(runUpdated(run()), "handOffWhenDue", 1);
+            expect(messages(sent)).toEqual([]);
+            // Spent again, and the next turn under way: it runs, and its calls read nothing.
+            state.accounts![thread] = 100;
+            state.data = {
+              ...state.data,
+              runs: [
+                ...state.data.runs,
+                run({ id: RunId.make("run-2"), ordinal: 2, status: "running", completedAt: null }),
+              ],
+            };
+            const before = reads.count;
+            expect(yield* cleanPause(read)).toEqual({ kind: "run" });
+            expect(reads.count).toBe(before);
+          }),
+      );
+
+      it.effect(
+        "a held turn that was stopped: the next turn's call drops the hold once, then reads nothing",
+        () =>
+          Effect.gen(function* () {
+            const state: Parameters<typeof harness>[0] = { ...spentThread };
+            const { cleanPause, reads } = yield* harness(state);
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+            state.data = {
+              ...state.data,
+              runs: [
+                run({ status: "interrupted" }),
+                run({ id: RunId.make("run-2"), ordinal: 2, status: "running", completedAt: null }),
+              ],
+            };
+            state.accountOrder = [];
+            expect(yield* cleanPause(read)).toEqual({ kind: "run" });
+            const before = reads.count;
+            expect(yield* cleanPause(read)).toEqual({ kind: "run" });
+            expect(reads.count).toBe(before);
+          }),
+      );
+
+      it.effect("handoff off for the thread: a call reads no runs, the order set or not", () =>
+        Effect.gen(function* () {
+          const { cleanPause, reads } = yield* harness({ ...spentThread, settings: {} });
+          const before = reads.count;
+          expect(yield* cleanPause(bash)).toEqual({ kind: "run" });
+          expect(reads.count).toBe(before);
+        }),
+      );
+
+      it.effect.each([
+        { name: "the thread's account has room", patch: { accounts: { [thread]: 10 } } },
+        {
+          name: "the thread is under the handoff's smallest size",
+          patch: { data: projection({ usedTokens: 5_000 }) },
+        },
+        { name: "the thread has no size reading", patch: { data: noSize } },
+        // Its turn end waits on the goal while goal turns keep starting: none is held.
+        {
+          name: "the thread has an active goal",
+          patch: { data: withProviderThread({ goal: { status: "active" } }) },
+        },
+        { name: "no account order", patch: { accountOrder: [] } },
+        { name: "handoff is off for the thread", patch: { settings: {} } },
+        {
+          name: "the order's other account is spent too",
+          patch: { accounts: { [thread]: 100, [otherInstanceId]: 100 } },
+        },
+      ])("$name: the call runs", ({ patch }) =>
+        Effect.gen(function* () {
+          const { cleanPause } = yield* harness({ ...spentThread, ...patch } as typeof spentThread);
+          expect(yield* cleanPause(bash)).toEqual({ kind: "run" });
+        }),
+      );
+
+      it.effect("the handoff's own write turn runs its calls on the spent account", () =>
+        Effect.gen(function* () {
+          const { cleanPause } = yield* harness({
+            ...spentThread,
+            data: {
+              ...spentThread.data,
+              runs: [
+                ...spentThread.data.runs,
+                run({
+                  id: RunId.make("run-write"),
+                  ordinal: 2,
+                  userMessageId: MessageId.make(handoffWriteIds(threadId, runId).messageId),
+                }),
+              ],
+            },
+          });
+          expect(yield* cleanPause(bash)).toEqual({ kind: "run" });
+        }),
+      );
+    });
 
     const isoAt = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
     /** The thread came to its account from another one an hour ago, by the order. */
