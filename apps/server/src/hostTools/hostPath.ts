@@ -26,6 +26,11 @@
 //   - `~` is never expanded: `~/.ssh` with a base is a folder literally named `~`. The caller expands it first.
 // - `parts` are `compareKey`'s names after the root; the last `missing` of them do not exist yet (a name for stat or
 //   search). Their parent exists and is real; a missing name is kept as typed, never guessed.
+// - What the walk does past a name depends on what exists there (a folder entered and left with `..`, a link followed,
+//   a file where a folder was needed, a link loop), so the result carries the keys of every name the walk entered, in
+//   walk order: `entered` on success, `decideFirst` on a refusal. The caller decides them before it gives any answer,
+//   and gives the first policy refusal instead. The walk up to the first name a policy refuses does not depend on what
+//   exists inside it, so neither does the answer.
 // - Every call reads the file system again; nothing is cached, so a link changed between two calls is followed anew.
 // - The reader (1.4) must, because `decide` is pure and cannot re-check:
 //   - open `real` with no link followed at any part (Linux openat2 RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS, macOS
@@ -71,8 +76,30 @@ export type ResolvedPath =
       readonly secretKey: string;
       readonly parts: ReadonlyArray<string>;
       readonly missing: number;
+      /**
+       * The keys of every name the walk entered, in walk order: also folders entered and left again with `..`, and
+       * each link followed, by the link's own name. `onFinalPath`: the name is `real` or one of its folders. A caller
+       * decides them all before it gives any answer (see `decideFirst`).
+       */
+      readonly entered: ReadonlyArray<HostPathKeys & { readonly onFinalPath: boolean }>;
     }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      /**
+       * The keys a caller must `decide` before it gives `reason`, and give the first refusal instead (the reason and
+       * the walk may tell what exists below a secret): every name the walk entered, in walk order (also names left
+       * with `..` and links followed, by their own name; the name it stopped at last), then the typed path with `..`
+       * applied to what was walked. Empty when the walk never started.
+       */
+      readonly decideFirst: ReadonlyArray<HostPathKeys>;
+    };
+
+/** The two keys of a path (`compareKey` and `secretKey`, see above). */
+export interface HostPathKeys {
+  readonly compareKey: string;
+  readonly secretKey: string;
+}
 
 const MAX_LINKS = 40;
 const MAX_STEPS = 4096;
@@ -241,7 +268,25 @@ function checkInput(input: string, platform: HostPlatform): void {
     refuse(`the path is longer than ${maxLength(platform)} characters`);
 }
 
-async function walk(start: Parsed, options: ResolveOptions) {
+/** Where a walk is: what was walked (real) and what is left (as typed or read from links). */
+interface Trail {
+  root: string;
+  done: ReadonlyArray<string>;
+  rest: ReadonlyArray<string>;
+}
+
+/** One name the walk entered (looked at), as the root and the names down to it. */
+interface Entered {
+  readonly root: string;
+  names: ReadonlyArray<string>;
+}
+
+interface WalkState {
+  at?: Trail;
+  readonly entered: Entered[];
+}
+
+async function walk(start: Parsed, options: ResolveOptions, trail: WalkState) {
   const { platform, fs } = options;
   const sep = platform === "win32" ? "\\" : "/";
   let root = start.root;
@@ -265,8 +310,12 @@ async function walk(start: Parsed, options: ResolveOptions) {
     ) {
       done.push("private");
     }
+    trail.at = { root, done: [...done], rest: [name, ...todo] };
     if (done.length < 4) refuseSpecial([...done, name], platform);
     const here = at([...done, name]);
+    // Recorded before it is looked at: what the walk does from here on may depend on what exists there.
+    const entered: Entered = { root, names: [...done, name] };
+    trail.entered.push(entered);
     const kind = await fs.kind(here);
     if (kind === "missing") {
       if (todo.includes("..")) refuse(`".." after a name that does not exist (${name}) is refused`);
@@ -296,6 +345,8 @@ async function walk(start: Parsed, options: ResolveOptions) {
         refuse(`the short name ${name} cannot be expanded to its long name`);
       }
       done.push(long!);
+      // The entry is the same one under its long name (as the final path names it).
+      entered.names = [...done];
     } else {
       done.push(name);
     }
@@ -308,12 +359,50 @@ const compareKeyOf = (root: string, names: ReadonlyArray<string>, options: Resol
   return { parts, key: (options.platform === "win32" ? `${root[0]}:/` : "/") + parts.join("/") };
 };
 
+const secretKeyOf = (root: string, names: ReadonlyArray<string>, platform: HostPlatform) =>
+  (platform === "win32" ? `${root[0]!.toLowerCase()}:/` : "/") + names.map(secretFold).join("/");
+
+const keysOf = (
+  root: string,
+  names: ReadonlyArray<string>,
+  options: ResolveOptions,
+): HostPathKeys => {
+  const formed = options.platform === "darwin" ? macFirmlinks(names) : names;
+  return {
+    compareKey: compareKeyOf(root, formed, options).key,
+    secretKey: secretKeyOf(root, formed, options.platform),
+  };
+};
+
+const enteredKeys = (state: WalkState, options: ResolveOptions) =>
+  state.entered.map((e) => keysOf(e.root, e.names, options));
+
+/** `decideFirst` of a refused walk (see `ResolvedPath`). */
+function decideFirstOf(state: WalkState, options: ResolveOptions): HostPathKeys[] {
+  const trail = state.at;
+  if (trail === undefined) return [];
+  const typed: string[] = [];
+  for (const name of [...trail.done, ...trail.rest]) {
+    if (name === "..") typed.pop();
+    else typed.push(name);
+  }
+  return [...enteredKeys(state, options), keysOf(trail.root, typed, options)];
+}
+
+/** Whether `inner` is `outer` or below it, on both keys (keys from one walk). */
+const isAtOrBelow = (inner: HostPathKeys, outer: HostPathKeys) =>
+  (["compareKey", "secretKey"] as const).every((k) => {
+    const o = outer[k];
+    return inner[k] === o || inner[k].startsWith(o.endsWith("/") ? o : `${o}/`);
+  });
+
 /** Resolves a path a host tool was given to its real target, or refuses it with a plain reason. Never caches. */
 export async function resolveHostPath(
   input: string,
   options: ResolveOptions,
 ): Promise<ResolvedPath> {
   const { platform, fs } = options;
+  const trail: WalkState = { entered: [] };
   try {
     checkInput(input, platform);
     let path = input;
@@ -323,9 +412,10 @@ export async function resolveHostPath(
       if (!isAbsolute(options.base!, platform)) refuse("the base folder must be an absolute path");
       path = `${options.base}${platform === "win32" ? "\\" : "/"}${input}`;
     }
-    const walked = await walk(parse(path, platform, true), options);
+    const walked = await walk(parse(path, platform, true), options, trail);
     const sep = platform === "win32" ? "\\" : "/";
     const done = platform === "darwin" ? macFirmlinks(walked.done) : walked.done;
+    trail.at = { root: walked.root, done, rest: walked.missing };
     // The OS is the authority for the part that exists: its answer must give the same key, or the path is refused.
     const existing = walked.root + done.join(sep);
     const os = await fs.realPath(existing);
@@ -347,15 +437,29 @@ export async function resolveHostPath(
     if (real.length > maxLength(platform))
       refuse(`the real path is longer than ${maxLength(platform)} characters`);
     const { parts, key } = compareKeyOf(walked.root, names, options);
-    const secretRoot = platform === "win32" ? `${walked.root[0]!.toLowerCase()}:/` : "/";
-    const secretKey = secretRoot + names.map(secretFold).join("/");
-    return { ok: true, real, compareKey: key, secretKey, parts, missing: walked.missing.length };
+    const secretKey = secretKeyOf(walked.root, names, platform);
+    const final = { compareKey: key, secretKey };
+    const entered = enteredKeys(trail, options).map((e) => ({
+      ...e,
+      onFinalPath: isAtOrBelow(final, e),
+    }));
+    return {
+      ok: true,
+      real,
+      compareKey: key,
+      secretKey,
+      parts,
+      missing: walked.missing.length,
+      entered,
+    };
   } catch (error) {
-    if (isRefused(error)) return { ok: false, reason: error.reason };
+    const decideFirst = decideFirstOf(trail, options);
+    if (isRefused(error)) return { ok: false, reason: error.reason, decideFirst };
     const code = (error as { code?: unknown })?.code;
     return {
       ok: false,
       reason: `the path could not be read${typeof code === "string" ? ` (${code})` : ""}`,
+      decideFirst,
     };
   }
 }
