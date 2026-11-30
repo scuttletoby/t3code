@@ -17,6 +17,7 @@ import {
 } from "./lensArmRerun.ts";
 import {
   drivenByAnotherAgent,
+  readRoundStep,
   requiredCheckNames,
   runLensArm,
   type AutoMergeAnswer,
@@ -355,6 +356,55 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
   };
   return { fake: f, world };
 }
+
+describe("the round step from lens_arm's reads (review rounds part 2)", () => {
+  const runOf = (id: number, conclusion: string): HeadCheckRun => ({
+    id,
+    status: "completed",
+    conclusion,
+    app: "github-actions",
+    suite: null,
+    workflowRun: null,
+    job: null,
+    url: null,
+    startedAt: null,
+  });
+
+  it.effect("a clean head with no head check named: CI unknown, the step is arm, no run read", () =>
+    Effect.gen(function* () {
+      const { fake: f, world } = fake({
+        posts: [lens("code", A)],
+        config: configOf({ head_check: "" }),
+      });
+      const step = yield* readRoundStep(world, 7);
+      assert.deepStrictEqual(step, { kind: "arm", pr: 7, head: A, round: 1, ci: "unknown" });
+      assert.notInclude(f.reads, "checkRuns");
+    }),
+  );
+
+  it.effect("a clean head: the head check's newest run judges it, red or green", () =>
+    Effect.gen(function* () {
+      const red = fake({ posts: [lens("code", A)] });
+      red.fake.runs.set(A, [runOf(5, "failure"), runOf(3, "success")]);
+      assert.deepStrictEqual(yield* readRoundStep(red.world, 7), {
+        kind: "ci",
+        pr: 7,
+        head: A,
+        round: 1,
+        ci: "red",
+      });
+      const green = fake({ posts: [lens("code", A)] });
+      green.fake.runs.set(A, [runOf(3, "failure"), runOf(5, "success")]);
+      assert.deepStrictEqual(yield* readRoundStep(green.world, 7), {
+        kind: "arm",
+        pr: 7,
+        head: A,
+        round: 1,
+        ci: "green",
+      });
+    }),
+  );
+});
 
 describe("lens_arm's run (review rules T5 part 2)", () => {
   it.effect("a head every lens read cleanly: armed once, pinned to it, nothing posted", () =>
