@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../../test/render";
+import { render, type Screen } from "../../../../test/render";
 
 type Settings = ServerSettings;
 type UpdateOptions = { readonly onFailed?: () => void; readonly onSaved?: () => void };
@@ -128,6 +128,27 @@ import { McpProfileSettings } from "./McpProfileSettings";
 
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 
+/**
+ * Opens the Advanced fold and waits until it has finished growing. Clicked while it grows, a control
+ * under it is first scrolled into the clipped panel by Playwright, the growing panel moves it between
+ * press and release, and the click is lost (CI: "Add thread" opened no form, the fill timed out).
+ */
+async function openAdvanced(screen: Screen) {
+  const trigger = screen.getByRole("button", { name: "Advanced" });
+  await userEvent.click(trigger);
+  await expect
+    .poll(() => {
+      const panel = document.getElementById(trigger.element().getAttribute("aria-controls") ?? "");
+      return (
+        panel !== null &&
+        panel.hasAttribute("data-open") &&
+        panel.clientHeight > 0 &&
+        panel.clientHeight >= panel.scrollHeight
+      );
+    })
+    .toBe(true);
+}
+
 function setup(file: object) {
   state.settings = decodeServerSettings(file);
   state.environments = [{ environmentId: "env-a", providers: [] }];
@@ -234,7 +255,7 @@ describe("McpProfileSettings", () => {
       mcpThreadProfiles: { "thread-2": "t3-only" },
     });
     await using screen = await render(<McpProfileSettings isProjectScope={false} />);
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await openAdvanced(screen);
     await userEvent.click(screen.getByRole("button", { name: "Add thread" }));
     const id = screen.getByRole("textbox", { name: "Thread id for an MCP profile pick" });
     await userEvent.fill(id, "thread-1");
@@ -265,7 +286,7 @@ describe("McpProfileSettings", () => {
   it("writes nothing on cancel, also after a profile was chosen", async () => {
     setup({});
     await using screen = await render(<McpProfileSettings isProjectScope={false} />);
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await openAdvanced(screen);
     await userEvent.click(screen.getByRole("button", { name: "Add thread" }));
     await userEvent.fill(
       screen.getByRole("textbox", { name: "Thread id for an MCP profile pick" }),
@@ -379,7 +400,7 @@ describe("McpProfileSettings", () => {
     await expect
       .element(screen.getByText("Under Advanced: 1 thread pick is blank and ignored."))
       .toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await openAdvanced(screen);
     await expect
       .element(screen.getByText(/Its pick in settings.json is blank, so it is ignored/))
       .toBeVisible();
