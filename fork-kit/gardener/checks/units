@@ -14,19 +14,26 @@ the local report names each unit, and the fix says how to read its log.
 
 Options:
   units      unit names to check (for example "example-cleaner.service": name the service a timer starts, not the
-             timer); default: every failed unit of the scopes
+             timer; a name without its suffix is a service, and an alias is the unit it names, as systemctl reads
+             them); default: every failed unit of the scopes
+  transient  false: without `units`, transient units that systemd-run started (run-u<N>.*) are left out: a
+             failed one stays failed until someone runs reset-failed, so it would come back every day; true
+             counts them too
   scopes     ["user"]: whose service manager is asked: "user" (systemctl --user) and "system"
   ignore     unit name patterns (shell style) never reported, for example ["snap-*"]
   systemctl  "/usr/bin/systemctl": an absolute path
+  timeoutSeconds  60 (1 to 600): how long systemctl may take to answer
 
-A service manager that cannot answer (no user bus, say) fails the check: one gardener.check-failed finding, never
-"nothing failed"."""
-import fnmatch, os, subprocess, sys
+A service manager that cannot answer (no user bus, say, or one that hangs) fails the check: one
+gardener.check-failed finding, never "nothing failed"."""
+import fnmatch, os, shlex, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
-PROPS = ('Id', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 'StateChangeTimestamp')
+PROPS = ('Id', 'Names', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 'StateChangeTimestamp')
 SCOPES = ('user', 'system')
+TRANSIENT = 'run-u[0-9]*.*'   # systemd-run's own unit names
+q = shlex.quote
 
 ctx = read_context()
 opt = ctx['options']
@@ -48,25 +55,41 @@ ignore = names('ignore', [])
 tool = opt.get('systemctl', '/usr/bin/systemctl')
 if not (isinstance(tool, str) and os.path.isabs(tool)):
     sys.exit('systemctl must be an absolute path')
+transient = opt.get('transient', False)
+if not isinstance(transient, bool):
+    sys.exit('transient must be true or false')
+timeout = opt.get('timeoutSeconds', 60)
+if not (isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 600):
+    sys.exit('timeoutSeconds must be a whole number from 1 to 600')
 
 
 def systemctl(scope, *args):
-    r = subprocess.run([tool, f'--{scope}', '--no-pager', *args], capture_output=True, text=True, timeout=60,
-                       stdin=subprocess.DEVNULL)
+    try:
+        r = subprocess.run([tool, f'--{scope}', '--no-pager', *args], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        sys.exit(f'systemctl --{scope} {args[0]} did not answer within {timeout} s')
     if r.returncode != 0:
         sys.exit(f'systemctl --{scope} {args[0]} exited with {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}')
     return r.stdout
 
 
 def show(scope, wanted):
-    """{unit: {property: value}} of each unit, as systemctl show tells it (blocks in the order asked)."""
+    """{name: {property: value}} of each unit, as systemctl show tells it, under its Id and each of its Names."""
     out = systemctl(scope, 'show', '--property=' + ','.join(PROPS), '--', *wanted)
     got = {}
     for block in out.strip().split('\n\n'):
         p = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
-        if p.get('Id'):
-            got[p['Id']] = p
+        for name in [p.get('Id', '')] + p.get('Names', '').split():
+            if name:
+                got.setdefault(name, p)
     return got
+
+
+def lookup(got, unit):
+    """The unit a listed name is, as systemctl reads it: the name itself, an alias, or a service without its
+    suffix ("dbus" is dbus.service)."""
+    return got.get(unit) or got.get(unit + '.service')
 
 
 for scope in scopes:
@@ -75,15 +98,17 @@ for scope in scopes:
                                                         '--no-legend').splitlines() if line.strip()]
     else:
         wanted = list(units)
+    if units is None and not transient:
+        wanted = [u for u in wanted if not fnmatch.fnmatchcase(u, TRANSIENT)]
     wanted = [u for u in wanted if not any(fnmatch.fnmatchcase(u, g) for g in ignore)]
     if not wanted:
         continue
     got = show(scope, wanted)
     for unit in wanted:
-        p = got.get(unit)
+        p = lookup(got, unit)
         if p is None:
             sys.exit(f'systemctl --{scope} show said nothing of {unit}')
-        log = f'journalctl --{scope} -u {unit} -n 20'
+        log = f'journalctl --{scope} -u {q(p.get("Id") or unit)} -n 20'
         if p.get('LoadState') == 'not-found':
             emit('units.missing', 'warn', f'{unit} ({scope}) is not a unit this service manager knows', '',
                  f'fix the name in the units option, or drop it once the unit is gone (systemctl --{scope} list-units)')
@@ -93,4 +118,4 @@ for scope in scopes:
             emit('units.failed', 'error', f'{unit} ({scope}) failed: {p.get("Result") or "unknown result"}, exit '
                  f'status {p.get("ExecMainStatus") or "unknown"}, since {since}', '',
                  f'read why ({log}) and fix the cause; the next good run clears this (or systemctl --{scope} '
-                 f'reset-failed {unit})')
+                 f'reset-failed {q(p.get("Id") or unit)})')
