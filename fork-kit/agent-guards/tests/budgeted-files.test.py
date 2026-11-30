@@ -191,6 +191,17 @@ class Generate(Base):
         self.files[0]['parts'].append(waiting)
         self.configure()
         self.run_lib(budgeted.generate, ['orch'])
+        # the same with the part's source down on that first run: the copy is still kept before a later good run
+        os.environ['BUDGETED_FILES_NOW'] = str(T0 + 1800)
+        os.unlink(os.path.join(self.state, 'orch.json'))
+        noted = self.text(self.state_file).replace('- (none)', '- an owner note on waiting')
+        self.put(self.state_file, noted)
+        self.gh_answer('pr', [], code=1)
+        self.run_lib(budgeted.generate, ['orch'])
+        self.gh_answer('pr', [])
+        self.run_lib(budgeted.generate, ['orch'])
+        self.assertNotIn('owner note on waiting', self.text(self.state_file))
+        self.assertEqual(self.text(os.path.join(self.state, 'hand-edits', 'orch-20270115T083000.md')), noted)
         # broken marker lines: left as they are, exit 1
         broken = self.text(self.state_file).replace(budgeted.end_line('running') + '\n', '')
         self.put(self.state_file, broken)
@@ -393,6 +404,9 @@ class Guard(Base):
              'is 618 bytes, over its cap of 400. Run `budgeted-files roll notes`'),
             ('the generator wrote the file during the call', 'Monitor',
              lambda: budgeted.generate(log=lambda _x: None), None, 'passed', ''),
+            ('a deleted file put back from a backup', 'Bash',
+             lambda: self.put(self.state_file, edited.replace('by hand', 'from a backup')),
+             lambda: os.unlink(self.state_file), 'passed', ''),
         ]
         for n, (label, tool, during, before, want, reason) in enumerate(cases):
             with self.subTest(label):

@@ -12,7 +12,9 @@ generated. Part of fork-kit/agent-guards; the files are the machine file's "agen
   <stateDir>/calls/<session>.<call>.json (taken by PostToolUse; one a cut-off call left goes after a day).
 - PostToolUse (Write/Edit/MultiEdit/Bash/Monitor): for each listed file THIS call changed (its signature differs
   from the record), blocks with the reason if a generated part is not what the generator wrote, or the file is over
-  its cap. Another session's change, or the generator's, is never blamed on this one.
+  its cap, for a part this call changed (one the file had before it). A change made before the call, or after it, is
+  never blamed on it; one another session (or the generator, on a file over its cap) makes while this call runs is.
+  A change made after a call returns (a background command) or by a call that failed is reported by `check` only.
 - SessionStart: starts `budgeted-files generate --if-older <minIntervalSeconds>` in the background, so a session
   reads parts at most that old (the timer keeps them fresh too); it adds nothing to the context.
 
@@ -96,9 +98,19 @@ def record(b, c, data):
     cf = call_file(c, data) if files else None
     if not cf:
         return
-    sigs = {f['name']: list(b.signature(b.resolve(f['path'])) or []) for f in files}
+    sigs = {}
+    for f in files:
+        path = b.resolve(f['path'])
+        sig = b.signature(path)
+        sigs[f['name']] = {'sig': list(sig or [])}
+        if sig and f['kind'] == 'generated':   # the parts as they are before the call: only a part this call
+            try:                               # changed is blamed on it (a file put back from a backup is not)
+                parts = b.parts_of(b.read(path)[0])[0] or {}
+            except OSError:
+                parts = {}
+            sigs[f['name']]['parts'] = {p: b.digest(body) for p, body in parts.items()}
     try:
-        b.write(cf, json.dumps(sigs) + '\n', mode=0o600)
+        b.write(cf, json.dumps(sigs) + '\n', mode=0o600, sync=False)   # lives for one call: no fsync
         old = time.time() - CALL_DAYS * 86400
         for e in os.scandir(os.path.dirname(cf)):
             if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < old:
@@ -173,7 +185,8 @@ def post(b, c, data):
             continue
         path = b.resolve(f['path'])
         sig = b.signature(path)
-        if sig is None or list(sig) == before[f['name']]:
+        was = before[f['name']] if isinstance(before[f['name']], dict) else {}
+        if sig is None or list(sig) == was.get('sig'):
             continue
         try:
             text = b.read(path)[0]
@@ -188,8 +201,9 @@ def post(b, c, data):
                             'generator leaves the file alone until they are put back.')
             else:
                 configured = {p['name'] for p in f['parts']}
-                hand = {p for p, body in parts.items() if p in configured and p in last
-                        and b.digest(body) not in (last[p], prev.get(p))}
+                had = was.get('parts') or {}
+                hand = {p for p, body in parts.items() if p in configured and p in had
+                        and b.digest(body) not in (had[p], last.get(p), prev.get(p))}
                 if hand:
                     msgs.append(generated_msg(f, hand))
         if b.size(text) > f['maxBytes']:

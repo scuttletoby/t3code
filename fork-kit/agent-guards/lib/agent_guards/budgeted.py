@@ -161,7 +161,7 @@ def signature(path):
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
-def write(path, text, expect=False, mode=None):
+def write(path, text, expect=False, mode=None, sync=True):
     """Whole or not at all: a temporary file in the same folder, fsync, rename. With `expect` (a signature, or None
     for "not there"), only when the file is still as it was read; False when it changed meanwhile."""
     folder = os.path.dirname(path) or '.'
@@ -171,7 +171,8 @@ def write(path, text, expect=False, mode=None):
         with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogateescape') as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            if sync:
+                os.fsync(f.fileno())
         try:
             old = os.stat(path).st_mode & 0o7777
         except OSError:
@@ -452,7 +453,8 @@ def generate_one(entry, state_dir, t, log):
             # text in a part that this generator did not write (edited by hand, or put between marker lines with
             # no state yet), or a part the config dropped: the file is kept as it was, once per run
             hand = [p for p in configured if p in old and old[p].strip() and old[p] != bodies[p]
-                    and not isinstance(rendered[p], SourceError) and digest(old[p]) not in (last.get(p), prev.get(p))]
+                    and digest(old[p]) not in (last.get(p), prev.get(p))]   # a failed source too: its stale text
+                                                                           # is saved as the generator's from now on
             lost = [p for p in dropped if old[p].strip()]
             if (hand or lost) and copied is None:
                 copied = os.path.join(state_dir, 'hand-edits',
