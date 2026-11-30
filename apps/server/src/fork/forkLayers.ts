@@ -33,12 +33,14 @@ import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
+import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
@@ -65,7 +67,7 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff service (beside upstream's idle compaction worker), run records, result
  * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
- * `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
+ * `factsCommand` runs, shared runs read, fleet usage round and orchestrator effort notice.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -77,10 +79,13 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
-  // The lane store tells run records which lane a run worked for (issue 1156; off by default).
-  RunRecorder.layer.pipe(Layer.provide(LaneStore.layer)),
+  // The lane store tells run records which lane a run worked for, and serves the lane tools
+  // (issue 1156; off by default). One store, so one lock, for both.
+  RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
+  // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
+  OutsideInputMarks.layer,
   ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
@@ -89,6 +94,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   FleetUsage.layer,
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
+  // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
+  OrchestratorEffortNotice.layer,
 );
 
 /**

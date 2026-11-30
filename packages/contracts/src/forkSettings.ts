@@ -11,7 +11,13 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedString } from "./baseSchemas.ts";
 import { HandoffSettingsFromSettingsFile, HandoffSettingsPatch } from "./handoff.ts";
-import { HostToolsSettingsFromSettingsFile, HostToolsSettingsPatch } from "./forkHostTools.ts";
+import {
+  HOST_TOOLS_OUTSIDE_INPUT_MAX,
+  HostToolsOutsideInputFromSettingsFile,
+  HostToolsOutsideInputPatch,
+  HostToolsSettingsFromSettingsFile,
+  HostToolsSettingsPatch,
+} from "./forkHostTools.ts";
 import {
   MCP_CARRIED_PROFILES_APPLY,
   MCP_PROFILE_ALL,
@@ -51,6 +57,11 @@ import {
 } from "./stopFinishedChildren.ts";
 import { LanesSettingsFromSettingsFile, LanesSettingsPatch } from "./forkLanes.ts";
 import {
+  ACCOUNT_THREAD_RULES_MAX,
+  AccountThreadRulesFromSettingsFile,
+  AccountThreadRulesPatch,
+} from "./forkAccountThreadRules.ts";
+import {
   AccountOrder,
   AccountOrderFromSettingsFile,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
@@ -69,6 +80,7 @@ import {
 } from "./waitFor.ts";
 
 export * from "./assistant.ts";
+export * from "./forkAccountThreadRules.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
@@ -110,6 +122,8 @@ export const ForkServerSettingsFields = {
   ),
   /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
+  accountThreadRules: AccountThreadRulesFromSettingsFile,
   /** Waits (`wait_for`); off by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
@@ -174,6 +188,11 @@ export const ForkServerSettingsFields = {
    * project. A bad value reads as every computer off and no project, kept as written.
    */
   hostTools: HostToolsSettingsFromSettingsFile,
+  /**
+   * Host tools (issue 885): threads marked outside input, which get the read tools at most, as do
+   * the threads they start; none. A value written another way reads so that no thread loses its mark.
+   */
+  hostToolsOutsideInput: HostToolsOutsideInputFromSettingsFile,
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -190,6 +209,8 @@ export const ForkServerSettingsPatchFields = {
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
+  /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
+  accountThreadRules: Schema.optionalKey(AccountThreadRulesPatch),
   waitFor: Schema.optionalKey(WaitForSettingsPatch),
   /** Strict: a save refuses a bad check (reading the file drops it with a warning). */
   waitChecks: Schema.optionalKey(WaitChecks),
@@ -231,6 +252,8 @@ export const ForkServerSettingsPatchFields = {
   lanes: Schema.optionalKey(LanesSettingsPatch),
   /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
   hostTools: Schema.optionalKey(HostToolsSettingsPatch),
+  /** Strict ids; `true` marks a thread, `null` removes its mark. */
+  hostToolsOutsideInput: Schema.optionalKey(HostToolsOutsideInputPatch),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -255,6 +278,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingLowerEffort: "replace",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
+  // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
+  accountThreadRules: { replaceEntries: { maxEntries: ACCOUNT_THREAD_RULES_MAX } },
   waitFor: "merge-fields",
   // A check left out of the patch is removed.
   waitChecks: "replace",
@@ -293,6 +318,9 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
   // sees the value that is saved; two saves at once, the last one wins.
   hostTools: "replace",
+  // One mark per entry, so two saves for different threads keep both: a stale whole-value save
+  // could otherwise remove a mark, which gives its thread the write tools back.
+  hostToolsOutsideInput: { replaceEntries: { maxEntries: HOST_TOOLS_OUTSIDE_INPUT_MAX } },
 };
 
 /**

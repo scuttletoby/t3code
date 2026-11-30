@@ -91,6 +91,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "accountThreadRules",
+    default: {},
+    off: true,
+    reason: "No thread has its own rule; with no account order nothing moves anyway.",
+    decidedIn: "#881",
+  },
+  {
+    scope: "server",
     key: "waitFor",
     default: { enabled: false },
     fields: true,
@@ -280,6 +288,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     default: { computers: {}, projects: [] },
     off: true,
     reason: "No project may use host tools, so no agent reaches a linked computer through them.",
+    decidedIn: "#885",
+  },
+  {
+    scope: "server",
+    key: "hostToolsOutsideInput",
+    default: {},
+    off: true,
+    reason: "No thread is marked outside input; host tools are still off for every project.",
     decidedIn: "#885",
   },
   {

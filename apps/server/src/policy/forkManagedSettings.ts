@@ -7,9 +7,11 @@ import type { ForkServerSettingKey } from "@t3tools/contracts";
 
 const WHOLE_ONLY = [
   "accountOrder",
+  "accountThreadRules",
   "assistant",
   "handoff",
   "hostTools",
+  "hostToolsOutsideInput",
   "lanes",
   "mcpCarriedProfiles",
   "mcpProfile",
