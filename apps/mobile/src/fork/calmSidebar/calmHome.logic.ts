@@ -17,11 +17,31 @@ import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 
 import {
+  threadHasUnseenCompletion,
   threadListV2ListItemsAreEqual,
   type ThreadListV2ListItem,
   type ThreadListV2ThreadListItem,
 } from "../../features/threads/threadListV2";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+
+/**
+ * The assistant's role row drawn as a card: upstream's row inside, the assistant's face and name
+ * above it, and a badge when the assistant has something for the person.
+ */
+export interface AssistantCard {
+  readonly badge: AssistantCardBadge | null;
+}
+
+export type AssistantCardBadge = "Waiting on you" | "New reply";
+
+/**
+ * Waiting on you: an approval, a question or a guest message (the calm view's waiting rule). New
+ * reply: the latest run finished after the person last opened the thread (upstream's unread rule).
+ */
+export function assistantCardBadge(thread: EnvironmentThreadShell): AssistantCardBadge | null {
+  if (isWaitingOnPerson(thread)) return "Waiting on you";
+  return threadHasUnseenCompletion(thread) ? "New reply" : null;
+}
 
 /** The "Other threads" heading, drawn under the last role row. */
 export interface CalmHomeGroup {
@@ -39,6 +59,9 @@ export type CalmHomeLayout =
       /** The last role row, which also draws the group heading; null when nothing folds. */
       readonly groupItem: ThreadListV2ListItem | null;
       readonly group: CalmHomeGroup | null;
+      /** The assistant's role row, drawn as a card; null when the card is off or none is listed. */
+      readonly cardItem: ThreadListV2ListItem | null;
+      readonly card: AssistantCard | null;
       /**
        * A calm row's key to upstream's row key at the same index. Upstream wakes the swipe rows
        * by index in its own list (onLoad and on every list change), so a calm row counts as awake
@@ -116,6 +139,8 @@ export function calmHomeLayout(input: {
   readonly now: string;
   /** The project scope's title, if one is picked. */
   readonly scopeTitle: string | null;
+  /** This device's assistant chat view switch: draw the assistant's role row as a card. */
+  readonly assistantCard: boolean;
 }): CalmHomeLayout {
   if (!input.enabled || input.searching) return OFF;
   const threadRows: ThreadListV2ThreadListItem[] = [];
@@ -165,6 +190,18 @@ export function calmHomeLayout(input: {
     moved,
   );
   const data = withTrailingDividers([...roleRows, ...rest], groupKey);
+  const assistantRow = input.assistantCard
+    ? partition.roleRows.find((role) => role.role === "assistant")
+    : undefined;
+  const cardKey =
+    assistantRow === undefined ? null : (rowByThread.get(assistantRow.thread)?.key ?? null);
+  const cardIndex = cardKey === null ? -1 : data.findIndex((item) => item.key === cardKey);
+  const cardSource = data[cardIndex];
+  // A fresh object, as the group row is: the row type and equality key off the object.
+  const cardItem = cardSource === undefined ? null : { ...cardSource };
+  if (cardItem !== null) data[cardIndex] = cardItem;
+  const card: AssistantCard | null =
+    cardItem?.type === "v2-thread" ? { badge: assistantCardBadge(cardItem.item.thread) } : null;
   const groupItem = groupKey === null ? null : (data[roleRows.length - 1] ?? null);
   const waitingCount = folded.filter((row) => isWaitingOnPerson(row.item.thread)).length;
   const group: CalmHomeGroup | null =
@@ -183,7 +220,15 @@ export function calmHomeLayout(input: {
     const upstream = input.items[index];
     if (upstream !== undefined && upstream.key !== row.key) aliases.set(row.key, upstream.key);
   });
-  return { kind: "calm", data, groupItem, group, aliases };
+  return {
+    kind: "calm",
+    data,
+    groupItem,
+    group,
+    cardItem: card === null ? null : cardItem,
+    card,
+    aliases,
+  };
 }
 
 /** A calm row is awake when upstream's activation holds its key, or the upstream row at its index. */
@@ -233,6 +278,7 @@ export function calmRolesAtom(
 }
 
 const GROUP_BY_ITEM = new WeakMap<ThreadListV2ListItem, CalmHomeGroup>();
+const CARD_BY_ITEM = new WeakMap<ThreadListV2ListItem, AssistantCard>();
 
 function sameGroup(a: CalmHomeGroup | undefined, b: CalmHomeGroup | undefined): boolean {
   if (a === b) return true;
@@ -240,11 +286,26 @@ function sameGroup(a: CalmHomeGroup | undefined, b: CalmHomeGroup | undefined): 
   return a.label === b.label && a.waiting === b.waiting && a.expanded === b.expanded;
 }
 
-/** Upstream's row equality, plus the group heading the last role row draws. */
+function sameCard(a: AssistantCard | undefined, b: AssistantCard | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.badge === b.badge;
+}
+
+/** Upstream's row equality, plus the group heading the last role row draws and the card. */
 export function calmHomeItemsAreEqual(a: ThreadListV2ListItem, b: ThreadListV2ListItem): boolean {
   return (
-    threadListV2ListItemsAreEqual(a, b) && sameGroup(GROUP_BY_ITEM.get(a), GROUP_BY_ITEM.get(b))
+    threadListV2ListItemsAreEqual(a, b) &&
+    sameGroup(GROUP_BY_ITEM.get(a), GROUP_BY_ITEM.get(b)) &&
+    sameCard(CARD_BY_ITEM.get(a), CARD_BY_ITEM.get(b))
   );
+}
+
+function calmItemType(item: ThreadListV2ListItem): string {
+  const grouped = GROUP_BY_ITEM.has(item);
+  if (CARD_BY_ITEM.has(item)) {
+    return grouped ? "fork-calm-assistant-card-group-row" : "fork-calm-assistant-card";
+  }
+  return grouped ? "fork-calm-group-row" : item.type;
 }
 
 export interface CalmHomeListProps<Info extends { readonly item: ThreadListV2ListItem }> {
@@ -260,15 +321,17 @@ export interface CalmHomeListProps<Info extends { readonly item: ThreadListV2Lis
  */
 export function calmHomeListProps<Info extends { readonly item: ThreadListV2ListItem }>(
   layout: CalmHomeLayout,
-  render: (info: Info, group: CalmHomeGroup | null) => ReactNode,
+  render: (info: Info, group: CalmHomeGroup | null, card: AssistantCard | null) => ReactNode,
 ): CalmHomeListProps<Info> {
   if (layout.kind === "off") return {};
-  const { groupItem, group } = layout;
+  const { groupItem, group, cardItem, card } = layout;
   if (groupItem !== null && group !== null) GROUP_BY_ITEM.set(groupItem, group);
+  if (cardItem !== null && card !== null) CARD_BY_ITEM.set(cardItem, card);
   return {
     data: layout.data,
-    renderItem: (info) => render(info, info.item === groupItem ? group : null),
-    getItemType: (item) => (GROUP_BY_ITEM.has(item) ? "fork-calm-group-row" : item.type),
+    renderItem: (info) =>
+      render(info, info.item === groupItem ? group : null, info.item === cardItem ? card : null),
+    getItemType: calmItemType,
     itemsAreEqual: calmHomeItemsAreEqual,
   };
 }
