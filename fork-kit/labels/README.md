@@ -1,7 +1,7 @@
 # labels: one general label set, project labels on top
 
 Every repository that adopts the fork kit gets the same small **general** set of issue labels (kind, size, priority,
-status and the merge conveyor's two), written once in [general.json](general.json). A project adds its own labels and
+status and the merge conveyor's three), written once in [general.json](general.json). A project adds its own labels and
 says which groups an issue must have in the `labels` section of its `.t3code/issues.json`, the file the
 [owner-questions](../../fork-ci/actions/owner-questions/README.md) action already reads. Like the review kit it installs
 nothing: run it from a checkout of the fork.
@@ -37,10 +37,13 @@ The names and colours are SkyRPG's, so a project that already uses them needs no
 | `size`   | `size:small` (about an hour), `size:medium` (contained), `size:big` (multi-part, usually sub-issues) | at most one  |
 | `prio`   | `prio:high`, `prio:medium`, `prio:low`                                                               | at most one  |
 | `status` | `status:needs-owner-decision`, `status:blocked`, `status:in-progress`, `status:needs-labels`         | set by tools |
-| (none)   | `fork:merge-ready`, `fork:merge-blocked` (pull requests, the merge conveyor)                         |              |
+| (none)   | `fork:merge-ready`, `fork:merge-blocked`, `fork:merge-first` (pull requests, the merge conveyor)     |              |
 
 Tools check some of these by name, so the names stay: `status:needs-owner-decision` is the owner-question rule's
 default label, `fork:merge-*` the conveyor's. "Ready" is no label: an open issue with no `status:*` label.
+`fork:merge-first` goes on a `fork:merge-ready` pull request that should land before the others (for example the fix of
+a flaky test that keeps turning trains red): once it is green the conveyor tests and merges it alone first, then
+builds its usual trains.
 
 A group counts every label on the issue whose name starts with one of its prefixes, also one the config does not list
 (a project's `plugin:<id>` labels from its own registry), without regard to case.
