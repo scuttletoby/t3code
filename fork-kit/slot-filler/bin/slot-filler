@@ -598,6 +598,7 @@ class Filler:
         self.idle_path = os.path.join(self.state, 'idle.json')
         self.live_tasks = set()
         self.other_live = {}      # an old parent's live task ids (after a handover), read once per run
+        self.workflow_answers = {}   # PR -> touches .github/workflows/ (None: gh could not say), this run
         self.waiting_repeats = []  # (backlog file, machines, why): repeats that wait only for their gap or last run
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
@@ -750,15 +751,57 @@ class Filler:
 
     def touches_workflows(self, n):
         """Whether the pull request changes a file under .github/workflows/: its writer must push from a machine
-        whose token has the workflow scope (GitHub refuses the push otherwise). True when gh cannot say (fail
-        closed): the item is written once, so a writer placed on a token that cannot push would stay stuck there."""
+        whose token has the workflow scope (GitHub refuses the push otherwise). None when gh cannot say."""
         try:
             d = self.w.gh(['pr', 'view', str(n), '-R', self.cfg.get('repo') or '', '--json', 'files'])
-        except Exception:  # noqa: BLE001 - unknown files may touch .github/workflows/: it needs the scope
-            return True
+        except Exception:  # noqa: BLE001 - unknown files: the caller decides (it fails closed)
+            return None
         files = d.get('files') if isinstance(d, dict) else None
         return any(isinstance(f, dict) and str(f.get('path') or '').startswith('.github/workflows/')
                    for f in files or [])
+
+    def mark_workflow_push(self, it, n):
+        """Sets `needs` on an item the filler writes for PR n. When gh cannot list the files it fails closed: the
+        item needs workflowPush, marked `needsUnsure`, and lacks asks gh again before it skips a machine for it."""
+        t = self.touches_workflows(n)
+        if t is not False:
+            it['needs'] = ['workflowPush']
+        if t is None:
+            it['needsUnsure'] = True
+
+    def settle_workflow_push(self, it):
+        """A guessed workflowPush need (needsUnsure): gh is asked again (once per run per PR). When it answers, the
+        item and its queue file keep `needs` only if the PR touches .github/workflows/, and the mark goes."""
+        n = it.get('pr')
+        if not it.get('needsUnsure') or not isinstance(n, int) or isinstance(n, bool):
+            return
+        if n not in self.workflow_answers:
+            self.workflow_answers[n] = self.touches_workflows(n)
+        t = self.workflow_answers[n]
+        if t is None:
+            return
+        for d in [it] + [x for x in [self.queue_item_json(it.get('id'))] if x is not None]:
+            d.pop('needsUnsure', None)
+            if t:
+                d['needs'] = ['workflowPush']
+            else:
+                d['needs'] = [x for x in d.get('needs') or [] if x != 'workflowPush']
+                if not d['needs']:
+                    d.pop('needs')
+            if d is not it:
+                write_json(os.path.join(self.q, d['id'] + '.json'), d)
+        self.log(f'{it.get("id")}: PR #{n} {"touches" if t else "does not touch"} .github/workflows/ (gh read its '
+                 'files again)')
+
+    def queue_item_json(self, iid):
+        """The queue file of item iid as it is on disk, or None (no such file, or not one item object)."""
+        if not isinstance(iid, str) or not ID_RE.match(iid):
+            return None
+        try:
+            d = read_json(os.path.join(self.q, iid + '.json'))
+        except (OSError, ValueError):
+            return None
+        return d if isinstance(d, dict) and d.get('id') == iid else None
 
     def ci_green(self, n):
         p = self.pr(n)
@@ -1130,8 +1173,7 @@ class Filler:
                     'brief': brief, 'priority': priority, 'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
                     'fixRed': {'pr': n, 'head': head, 'for': [w[0] for w in ws]}}
             # No machine list (#882): the writer goes to the machine with the most memory that can finish it.
-            if self.touches_workflows(n):
-                item['needs'] = ['workflowPush']
+            self.mark_workflow_push(item, n)
             for k in ('account', 'model', 'effort', 'role', 'isolation'):
                 if k in fr:
                     item[k] = fr[k]
@@ -1592,8 +1634,7 @@ class Filler:
         for k in ('account', 'model', 'effort'):         # no machine list: memory places it (#882)
             if (a.get('writer') or {}).get(k) is not None:
                 it[k] = a['writer'][k]
-        if self.touches_workflows(n):
-            it['needs'] = ['workflowPush']
+        self.mark_workflow_push(it, n)
         return [(it, ('writer', n, head, step, row))], None
 
     def brief_text(self, a, parts):
@@ -1849,12 +1890,22 @@ class Filler:
         - a start record whose task T3 does not show yet, or an unanswered intent marker, at most settleSeconds old
           (memory.settleSeconds).
         One whose task ended, one older than settleSeconds that T3 does not show live, and one with a start time more
-        than FUTURE_SKEW_S ahead (a wrong clock) count for nothing: a reservation left by a crash expires."""
+        than FUTURE_SKEW_S ahead (a wrong clock) count for nothing: a reservation left by a crash expires.
+        Live is asked as run_live asks it: a task that runs on under an old parent after a handover counts too. When
+        T3 cannot say for an old parent (an error other than a gone parent), its task counts as live (the safe side)."""
         now = self.w.now().timestamp()
         settle = self.mem_cfg('settleSeconds', SETTLE_S)
         ended = {c.get('taskId') for c in children if not c.get('live', c.get('status') not in SETTLED)}
-        live = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)} - {None}
+        self.live_tasks = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)}
         out = []
+
+        def live(rec):
+            if not rec.get('taskId'):
+                return False
+            try:
+                return self.run_live(rec)
+            except ApiError:
+                return True
 
         def sane(at):
             t = parse_time(at)
@@ -1866,7 +1917,7 @@ class Filler:
 
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
             if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
-                    and (young(rec.get('startedAt')) or (rec.get('taskId') in live and sane(rec.get('startedAt'))))):
+                    and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
                 out.append((rec['machine'], self.cost_mb(rec), rec.get('id')))
         for path in self.markers():
             try:
@@ -1913,6 +1964,7 @@ class Filler:
         """Why the machine cannot finish the item (what it `needs` of the machine), or None. workflowPush: the
         machine's GitHub token has the workflow scope, measured, not listed by hand: here from `gh api -i /` (kept
         CAPS_TTL_S), on a linked machine from the label LABEL_WORKFLOW its T3 reports (its placement facts)."""
+        self.settle_workflow_push(it)
         if 'workflowPush' not in (it.get('needs') or []):
             return None
         if self.cfg['machines'][name].get('environmentId'):

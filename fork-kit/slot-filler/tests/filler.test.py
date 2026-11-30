@@ -3415,6 +3415,42 @@ class FixRed(Base):
         with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
             self.assertEqual(json.load(f)['needs'], ['workflowPush'])
 
+    def test_a_guessed_workflow_push_need_is_asked_again_and_dropped_once_gh_reads_the_files(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = red()
+        self.w.files_down = True                          # gh fails while the item is written: a guess
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        path = os.path.join(self.q, 'fix-red-7-a1b2c3d.json')
+        with open(path) as f:
+            self.assertTrue(json.load(f)['needsUnsure'])
+        self.run_filler()                                 # gh still fails: the guess stands
+        self.assertEqual(self.started_ids(), [])
+        self.w.files_down = False                         # gh reads the files now: no workflow change
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+        rec = self.started('fix-red-7-a1b2c3d')
+        self.assertNotIn('needs', rec)
+        self.assertNotIn('needsUnsure', rec)
+
+    def test_a_guessed_workflow_push_need_that_gh_confirms_is_kept_for_good(self):
+        os.remove(os.path.join(self.q, 'l7.json'))
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
+        self.w.prs[7] = dict(red(), files=['.github/workflows/ci.yml'])
+        self.w.files_down = True
+        self.run_filler()
+        self.w.files_down = False
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        with open(os.path.join(self.q, 'fix-red-7-a1b2c3d.json')) as f:
+            d = json.load(f)
+        self.assertEqual(d['needs'], ['workflowPush'])
+        self.assertNotIn('needsUnsure', d)                # gh said so: not asked again
+        asked = sum('files' in a for a in self.w.gh_calls)
+        self.run_filler()
+        self.assertEqual(sum('files' in a for a in self.w.gh_calls), asked)
+
     def test_the_ready_when_refusal_names_pr_red(self):
         self.item('bad', readyWhen={'type': 'pr-red'})
         self.run_filler()
@@ -3441,14 +3477,24 @@ MUTATIONS = {
         "isinstance(intent.get('item'), dict) and young(intent.get('at'))):", "False):",
         'Memory.test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine'),
     'memory: a live start counts until its task ends': (
-        " or (rec.get('taskId') in live and sane(rec.get('startedAt')))", "",
+        " or (sane(rec.get('startedAt')) and live(rec))", "",
         'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
+    'memory: a live start under the old parent counts too': (
+        "                return self.run_live(rec)\n", "                return rec.get('taskId') in self.live_tasks\n",
+        'Memory.test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover'),
     'memory: an older linked T3 with no memory is placed by its count': (
         "elif a.get('noMemory') is True:", "elif False:",
         'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
     'workflowPush: unknown pull request files need it': (
-        "it needs the scope\n            return True\n", "it needs the scope\n            return False\n",
+        "        if t is not False:\n            it['needs'] = ['workflowPush']\n",
+        "        if t:\n            it['needs'] = ['workflowPush']\n",
         'FixRed.test_a_fix_red_writer_whose_pr_files_cannot_be_read_needs_workflow_push'),
+    'workflowPush: a guessed need is asked again': (
+        "        self.settle_workflow_push(it)\n", "",
+        'FixRed.test_a_guessed_workflow_push_need_is_asked_again_and_dropped_once_gh_reads_the_files'),
+    'workflowPush: a confirmed guess is no longer asked': (
+        "            d.pop('needsUnsure', None)\n", "",
+        'FixRed.test_a_guessed_workflow_push_need_that_gh_confirms_is_kept_for_good'),
     'memory: PSI full is pressure': (
         "'elevated' if avg.get('some', 0) >= PSI_SOME or avg.get('full', 0) >= PSI_FULL else 'none')",
         "'elevated' if avg.get('some', 0) >= PSI_SOME else 'none')",
@@ -3471,7 +3517,7 @@ MUTATIONS = {
         "ttl = CAPS_TTL_S if isinstance(c.get('scopes'), list) else CAPS_RETRY_S", "ttl = 0",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
     'workflowPush: a fix-red writer for a workflow change needs it': (
-        "                item['needs'] = ['workflowPush']\n", "                pass\n",
+        "            self.mark_workflow_push(item, n)\n", "",
         'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
     'a refused machine keeps its words every pass': (
         "                        self.full_why.setdefault(name, light)\n", "                        pass\n",
@@ -4011,6 +4057,32 @@ class Memory(Base):
             c.update(status='completed', live=False)
         self.run_filler()
         self.assertEqual(new(), ['w1', 'w2'])                # 8000 - 2 x 1536 - 1536 - 1024 = 2368, then 832
+
+    def test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover(self):
+        self.w.api.mem = {}
+        self.cfg['machines']['north']['offline'] = True
+        old = []
+        for i in range(4):                                   # 4 writers started 130 s ago under the old parent
+            self.old_record(f'old{i}', 130, task=f't-old{i}')
+            rec = os.path.join(self.q, 'started', f'old{i}.json')
+            with open(rec) as f:
+                d = json.load(f)
+            d['parentThreadId'] = 'old-parent'
+            with open(rec, 'w') as f:
+                json.dump(d, f)
+            old.append({'taskId': f't-old{i}', 'status': 'running', 'live': True, 'environmentId': None})
+        self.w.api.others = {'old-parent': old}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # the same as under the current parent: 8000 MB, 4 x 1536 MB still to come, 1024 MB kept free
+        new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
+        self.assertEqual(new(), [])
+        self.assertTrue(any('local low on memory (8000 MB available, 6144 MB pending' in l for l in self.log_lines()))
+        for c in old[:2]:                                    # two of them end: their cost is free again
+            c.update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(new(), ['w1', 'w2'])
 
     def test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires(self):
         self.w.local_memory['availableMb'] = 3000           # one writer: 3000 - 1536 - 1024 = 440

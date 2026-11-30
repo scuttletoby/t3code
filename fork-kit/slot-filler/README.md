@@ -79,7 +79,8 @@ without printing it).
   when gh did not say), on a linked machine the placement label `github-scope:workflow` its T3 reports (its
   `factsCommand` prints it). A machine without it is skipped ("cannot push workflow files"). The fix-red and
   autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one whose PR's files
-  gh cannot list (fail closed: the item is written once).
+  gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine is skipped for
+  it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a workflow change.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_annemette", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -592,9 +593,11 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
 
 - `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
   (one constant in the code) until the learned per-kind costs (#882 D5) are read.
-- `pending`: the cost of each start on that machine whose task is still live, until that task ends. A writer's
-  memory comes late (its tests run minutes after it starts) and the reading cannot tell which task uses what, so
-  its early use counts twice, the safe side. A start whose task T3 does not show yet (its started record or
+- `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
+  runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
+  starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
+  own use is in the reading too. So after the first fill (about `(available - floor) / cost` writers), refills run
+  at about half that rate until counted tasks end: slow, not a stall. A start whose task T3 does not show yet (its started record or
   in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
   whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
   crash never leaves a reservation that blocks for good.
