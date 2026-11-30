@@ -244,9 +244,13 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   An order that names no account of the task's provider (only Claude accounts, a Codex task) is no
   order for that task: the gate moves it as with none. An id the server does not have (an account
   removed from the provider list but left in the order) still counts as the order's, so it never
-  moves a task past the order: a Claude-only order with one removed Claude id holds or lowers every
-  Codex task too. The hold or lower-effort reply names such ids.
+  moves a task past the order: with a Claude-only order with one removed Claude id, a Codex task
+  ahead of its usage pace is held or lowered too (one on pace runs as asked). The hold or
+  lower-effort reply names such ids.
 - An instance the agent named itself is never moved.
+- Settings that cannot be read move nothing, also when a candidate's check for the project's own
+  switches is the read that fails: the task (or launch) starts as asked, and the pacing gate lets
+  it through.
 - A project may have its own order, which replaces this one for its tasks
   ([`projectOverride.accountOrder`](#projectoverrideaccountorder)).
 - `delegate_task` on this server and the thread handoff ([handoff.md](handoff.md#on-the-account-order))
@@ -2532,6 +2536,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [tooling-tests.md](tooling-tests.md): the one place for tooling test rules (upstream's
+  baseline, is a test worth keeping, a few core tests per tool, where tests live).
 - [owner-questions.md](owner-questions.md): what an owner question says (recommendation first,
   options with their cost, if no answer, not checked), its check, and the decision brief.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.

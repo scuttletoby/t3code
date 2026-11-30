@@ -202,8 +202,8 @@ def own_cgroup():
 
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
-    lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneRule checks they agree; plain heavy
-    loads no kit module, so this copy stays."""
+    lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneScopeRule checks they agree (the
+    same body, and the same answers); plain heavy loads no kit module, so this copy stays."""
     if not cgroup or not slice_cg:
         return None
     parent, _, leaf = cgroup.rpartition('/')
@@ -1158,15 +1158,14 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         if pids is None and not cg:
             unchecked(f'{signal.Signals(got).name}: ', unit)
         text = describe(pids) if pids else ''       # names now: the processes are gone after the stop
+        if sampler is not None:         # stop now: the peak of the last look before the scope stop, so a heavy killed
+            sampler.record_soon()       # during the stop still leaves it (no status yet; a stopped run only raises)
         left = stop_scope(systemctl, unit, cg, grace) if cg else []
         try:
             os.kill(child.pid, signal.SIGKILL)      # whatever happened to the scope, never leave the command behind
         except OSError:
             pass
         _, status = os.waitpid(child.pid, 0)
-        if sampler is not None:         # stop now: after the scope stop, and only a short try for the queue lock
-            sampler.status = status
-            sampler.record_soon()
         name = signal.Signals(got).name
         if text:
             say(f'{name}: stopped {text}')
