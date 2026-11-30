@@ -141,7 +141,8 @@ def records(commit, part, shard, of, run_no, **over):
 
 
 class FakeLauncher:
-    """The launcher's lane verbs; like the real one, lane-start refuses a NAME that exists."""
+    """The launcher's lane verbs; like the real one, lane-start refuses a NAME that exists (a stopped one too), and
+    lane-result answers `gone` for a unit it stopped."""
 
     def __init__(self):
         self.units = {}             # name -> {'sha', 'part', 'shard', 'of', 'run', 'result'}
@@ -166,6 +167,8 @@ class FakeLauncher:
 
     def stop(self, name):
         self.stopped.append(name)
+        if name in self.units and self.units[name]['result']['state'] == 'running':
+            self.units[name]['result'] = {'state': 'gone'}      # the contract: a stopped unit has no result
 
     def pass_all(self, **over):
         for u in self.units.values():
@@ -784,6 +787,59 @@ class State(Case):
         self.gh.limited = {'graphql'}
         self.tick()
         self.assertEqual(self.gh.calls[-1], 'graphql')     # the verdicts went first; nothing after the limit
+
+    def test_E_lease_out_then_journal_lost_before_the_retry_starts_gets_the_retry(self):
+        self.tick()
+        self.launcher.refuse = True                       # no free runner user
+        self.tick(minutes=40)                             # leases out: attempt 1 stopped, attempt 2 refused
+        self.assertIn(self.unit(PR1, 'kit-1', 1), self.launcher.stopped)
+        self.assertNotIn(self.unit(PR1, 'kit-1', 2), self.launcher.started)
+        self.launcher.refuse = False
+        self.state = empty()                              # journal lost
+        self.tick()                                       # rebuilt from the in_progress check
+        self.assertEqual(self.conclusion(PR1), 'in_progress')
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.started)     # the one retry, as with the journal
+        self.launcher.pass_all()
+        self.tick()
+        self.assertEqual((self.conclusion(MAIN), self.conclusion(PR1)), ('success', 'success'))
+        self.assertFalse(any(line.startswith('FAILED') for line in self.lines))
+        self.assertEqual(len(self.launcher.started), len(set(self.launcher.started)))
+
+    def test_F_cancel_let_go_then_reopened_at_the_same_commit_is_not_judged_on_its_stopped_units(self):
+        self.tick()
+        self.gh.prs = []                                  # closed: its jobs are stopped
+        self.gh.fail.add('update_check')
+        for _ in range(lane.CANCEL_TRIES):
+            self.tick()
+        self.assertNotIn(PR1, self.state['heads'])        # let go, its check still in progress
+        self.assertIn(self.unit(PR1, 'kit-1', 1), self.launcher.stopped)
+        self.gh.fail.clear()
+        self.gh.prs = [pr(1, PR1, 'one')]                 # reopened at the same commit
+        self.tick()
+        self.assertEqual(len(self.gh.checks_of(PR1)), 1)  # the same check, rebuilt
+        self.assertEqual(self.conclusion(PR1), 'in_progress')
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.started)
+        self.launcher.pass_all()
+        self.tick()
+        self.assertEqual(self.conclusion(PR1), 'success')
+        self.assertFalse(any(line.startswith(f'FAILED {PR1[:12]}') for line in self.lines))
+        self.assertEqual(len(self.launcher.started), len(set(self.launcher.started)))
+
+    def test_a_stopped_retry_then_a_lost_journal_falls_back_to_actions(self):
+        self.tick()
+        self.tick(minutes=40)                             # attempt 1 out: stopped, attempt 2 started
+        self.launcher.pass_all()
+        self.launcher.finish(self.unit(PR1, 'kit-1', 2), {'state': 'running'})      # only PR1's kit:1 hangs
+        self.gh.fail.add('update_check')
+        self.tick(minutes=40)                             # attempt 2 out too: stopped; the verdict is refused
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.stopped)
+        self.gh.fail.clear()
+        self.state = empty()                              # journal lost
+        for _ in range(lane.START_TRIES + 1):
+            self.tick()
+        self.assertEqual(self.conclusion(PR1), 'neutral')  # never failure, never success; Actions counts
+        self.assertIn(self.unit(PR1, 'kit-1', 2), self.launcher.refused)
+        self.assertEqual(len(self.launcher.started), len(set(self.launcher.started)))
 
     def test_broken_or_old_journal_files_are_read_as_empty(self):
         with tempfile.TemporaryDirectory() as d:
