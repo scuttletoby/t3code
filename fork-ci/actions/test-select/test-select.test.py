@@ -324,6 +324,16 @@ class NamedPaths(Repo):
         self.assertEqual(graph.imported(pf, 0, 'pkg', 'P', 0), {'conf/b.ini'})
         self.assertEqual(graph.imported(pf, 0, 'json', 'X', 0), {TS.UNKNOWN})   # not a repository module
 
+    def test_a_partial_trace_keeps_what_it_found(self):   # Graph(partial=True): for a trace check, never a choice
+        self.base({'tools/mod.py': 'X = 1\n', 'conf/a.ini': '',
+                   'tests/test_partial.py': py("import mod\nopen(os.path.join(ROOT, 'conf', 'a.ini'))\n")})
+        files = set(self.git('ls-files').splitlines())
+        with self.assertRaises(TS.AllTests):
+            TS.Graph(TS.Repo(self.d, files), []).inputs('tests/test_partial.py')
+        got, _, _, marks = TS.Graph(TS.Repo(self.d, files), [], partial=True).inputs('tests/test_partial.py')
+        self.assertIn('conf/a.ini', got)
+        self.assertTrue(any('import mod: a module of that name is in the repository' in m for m in marks), marks)
+
     def test_a_listed_folder_takes_in_everything_under_it(self):
         self.one("CASES = os.path.join(HERE, 'cases')\nfor n in os.listdir(CASES): pass\n",
                  {'tests/cases/a.json': ''}, 'tests/cases/new.json')

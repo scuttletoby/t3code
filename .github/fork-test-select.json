@@ -24,6 +24,8 @@
     ".github/scripts/fork-gate-trust-docs.test.py",
     ".github/scripts/fork-head-gate-workflow.test.py",
     ".github/scripts/fork-follow.test.sh",
+    ".github/scripts/fork-follow-config.test.cjs",
+    ".github/scripts/fork-follow-config.test.sh",
     ".github/scripts/fork-interaction-limit.test.sh",
     ".github/scripts/fork-owned-paths.test.py",
     ".github/scripts/fork-owned-reads.test.py",
@@ -172,6 +174,7 @@
     "fork-kit/schedule-kick/tests/late.test.py",
     "fork-kit/slot-filler/tests/catch-up.test.py",
     "fork-kit/slot-filler/tests/filler.test.py",
+    "fork-kit/toolfit/tests/toolfit.test.py",
     "fork-kit/update-policy/tests/baseline.test.py",
     "fork-kit/update-policy/tests/exposure.test.py",
     "fork-kit/update-policy/tests/idle.test.py",
@@ -379,18 +382,8 @@
     },
     {
       "test": "fork-ci/actions/git-clean/**",
-      "reads": [
-        ".github/fork-fleet.md",
-        "fork-ci/actions/docs-scope/**",
-        "fork-ci/actions/git-clean/**",
-        "fork-ci/actions/handoff-put/**",
-        "fork-ci/actions/head-check/**",
-        "fork-ci/actions/job-changed/**",
-        "fork-ci/actions/pr-queue/**",
-        "fork-ci/actions/test-select/**",
-        "fork-ci/actions/weakened-tests/**"
-      ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "reads": [".github/fork-fleet.md", "fork-ci/actions/**"],
+      "why": "every action of fork-ci/actions: git_clean.test.py walks each action.yml and the scripts beside it (a new action that runs git is caught too); and the fleet doc it names (bounded by what the action_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/gradle-cache/**",
@@ -438,11 +431,12 @@
       "test": "fork-ci/actions/owner-questions/**",
       "reads": [
         ".t3code/issues.json",
+        "docs/fork/owner-questions.md",
         "fork-ci/actions/owner-questions/**",
         "packages/contracts/src/desktopBootstrap.ts",
         "packages/contracts/src/modelPolicy.ts"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out); owner_questions.test.py checks the template docs/fork/owner-questions.md"
     },
     {
       "test": "fork-ci/actions/pinned/**",
@@ -641,8 +635,8 @@
     },
     {
       "test": "fork-kit/cleaner/**",
-      "reads": ["fork-kit/cleaner/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+      "reads": ["fork-kit/README.md", "fork-kit/cleaner/**"],
+      "why": "its own folder, and the kit list (daily.test.py: the README's cleaner row names every rule) (bounded by what the kit_tests job checks out)"
     },
     {
       "test": "fork-kit/common/**",
@@ -1010,6 +1004,11 @@
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     },
     {
+      "test": "fork-kit/toolfit/**",
+      "reads": ["fork-kit/toolfit/**"],
+      "why": "the kit itself: toolfit.py, its README, SKILL.md and report.example.json"
+    },
+    {
       "test": "fork-kit/update-policy/**",
       "reads": [
         "apps/server/src/auth/EnvironmentAuth.ts",
@@ -1044,6 +1043,11 @@
         "fork-kit/update-policy/**"
       ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/*/tests/install.test.py",
+      "reads": ["fork-ci/actions/pr-queue/**", "fork-kit/*/sbin/*-install"],
+      "why": "the install tests: install_fixture.py copies fork-ci/actions/pr-queue (the gardener gate) beside the kit, and fork-kit/common/bootstrap.sh, which they run, names every kit's installer"
     },
     {
       "test": ".github/scripts/fork-ci-tests.test.cjs",
@@ -1159,6 +1163,11 @@
       "test": ".github/scripts/fork-follow.test.sh",
       "reads": [".github/**", "docs/fork/**"],
       "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-follow-config.test.*",
+      "reads": [".github/**"],
+      "why": "the follow config script beside it and the gh stub (fork-test-gh.sh); its temporary repositories are made in the test"
     },
     {
       "test": ".github/scripts/fork-interaction-limit.test.sh",

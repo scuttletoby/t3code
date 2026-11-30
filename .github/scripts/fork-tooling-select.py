@@ -29,12 +29,19 @@ fork-ci-result (the records check), so a mistake here turns the run red, never g
 `--check` (the workflows job), exit 1 when one fails:
   - the map's tests are exactly the tooling tests fork-ci-tests.cjs runs, and the map has no gap (every test has an
     inputs entry, every read names a file);
-  - the trace check: the selector's own trace (test_select.Graph, as its traced mode reads a test's code) of each test
-    it can follow to the end finds no file, folder or glob that the test's reads, always_all or FIXTURES (a path the
-    test only names, for a temporary folder) do not cover; a FIXTURES entry the trace no longer finds fails too;
-  - the checkouts of NARROW_JOBS can be read and are sparse; and a test run in a job that checks out the whole tree
-    reads `**` or is in WHOLE_TREE (its reads are not bounded by a checkout, so the rule above cannot stand in for
-    a miss).
+  - the trace check: the selector's own trace (test_select.Graph, as its traced mode reads a test's code) of every
+    test finds no file, folder or glob that the test's reads, always_all or FIXTURES (a path the test only names, for
+    a temporary folder) do not cover. A test with marks (an input the trace cannot place) is traced as far as it goes
+    and what it found is held to the map all the same. A traced path that no job running the test checks out is
+    not a read (in CI the test cannot see it). A test the trace cannot follow at all reads `**`, or UNTRACED
+    names it with the files that stand in for it (why, in words) and their trace is held to its reads instead. A test
+    whose trace runs through files that name most of the tree is in TRACE_EXEMPT, with the reason. A FIXTURES,
+    UNTRACED or TRACE_EXEMPT entry that no longer does anything fails too;
+  - the checkouts of NARROW_JOBS can be read and are sparse (a blank line inside a sparse list does not end it:
+    actions/checkout keeps every pattern); and a test run in a job that checks out the whole tree reads `**` or is in
+    WHOLE_TREE (its reads are not bounded by a checkout, so the rule above cannot stand in for a miss);
+  - the jobs of fork-tests.yml that call fork-ci-tests.cjs are exactly NARROW_JOBS and WIDE_JOBS (a new or renamed
+    job that runs tooling tests cannot slip past the `**`-only rule).
 
 Test: fork-tooling-select.test.py.
 """
@@ -60,8 +67,15 @@ SECRET_RUNNER = '.github/workflows/fork-secret-scan.yml'
 TEST_LIKE = re.compile(r'^(?:\.github/scripts/fork-[^/]*|fork-ci/.*|fork-kit/.*)\.test\.\w+$')
 GATES = ('action_tests', 'kit_tests', 'kit_root_tests', 'secret_tests')
 # The jobs of fork-tests.yml that run only tooling tests from a sparse checkout (their union bounds what such a test
-# can read in CI). lint checks out the whole tree; its one tooling test reads `**`.
+# can read in CI).
 NARROW_JOBS = ('workflows', 'action_tests', 'kit_tests', 'kit_root_tests')
+# The other jobs that run tooling tests (call fork-ci-tests.cjs), each with why the bound above need not hold for it.
+# --check fails when the jobs that call the runner are not exactly these and NARROW_JOBS: a new or renamed job that
+# runs tooling tests must be put in one of the two.
+WIDE_JOBS = {
+    'lint': 'it checks out the whole tree; its one tooling test reads `**` (the whole-tree check below holds that)',
+}
+RUNNER_CALL = re.compile(r'\bnode\s+(?:\S*/)?fork-ci-tests\.cjs\b')
 # Tests run where the whole tree is checked out, whose reads are not `**` (fork-ci-tests.txt `run by` lines): why each
 # is safe without the checkout bound.
 WHOLE_TREE = {
@@ -72,6 +86,9 @@ WHOLE_TREE = {
 # `glob:<glob>`. Each is a path the test only names, for a file it writes in a temporary folder (not a read of this
 # repository: no checkout of its job has it, or the test makes it itself).
 FIXTURES = (
+    ('fork-kit/agent-guards/tests/actions-disable.test.py', 'scripts/', 'a path in the shell commands it judges'),
+    ('fork-kit/agent-guards/tests/fast.test.py', 'scripts/', 'a path in the shell commands it judges'),
+    ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', 'pnpm-lock.yaml', 'a hashFiles() expression of its fixture'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', '.repos/', 'a sparse-checkout line of its fixture'),
     ('.github/scripts/fork-setup-copy-check.test.cjs', 'package.json', 'a file of its temporary workspace'),
@@ -89,6 +106,47 @@ FIXTURES = (
     ('fork-kit/heavy/tests/install.test.py', 'README.md', 'a README its files name; its job does not check out the '
                                                            'top-level one'),
 )
+
+# Tests the trace cannot follow at all, even as a partial trace (test_select.AllTests): {test glob: (stand-in glob,
+# why)}. The trace check traces each tracked file of the stand-in glob instead (what the test reaches by a name the
+# trace cannot work out) and holds what those files read to the test's reads, FIXTURES keyed by the stand-in file. A
+# test the trace cannot follow fails the check unless its reads are `**` or a glob here matches it; a glob that
+# matches no such test fails too. Globs, not test names: the trace follows every path this file names, so a test name
+# here would pull that test (and what stops its trace) into the trace of every test that reaches this script.
+UNTRACED = {
+    'fork-kit/gh-apps/tests/*.test.py': (
+        'fork-kit/gh-apps/lib/ghapps/*.py',
+        'tests/kit_driver.py imports `ghapps.<name>` by a name the test passes (importlib): every module it can '
+        'import is in the kit\'s lib/ghapps'),
+}
+# Files whose text names most of the tree, each with why: a trace that reaches one finds hundreds of paths a test
+# never reads (from it, the trace walks every test file it names, and on through what those name).
+TRACE_HUBS = {
+    '.github/scripts/fork-ci-tests.cjs': 'the tooling-test runner: it names every tooling test and its own tests\' '
+                                         'fixtures, so a trace through it walks the whole fork tooling and on into '
+                                         'the app files their scripts import',
+}
+# Tests whose (partial) trace is not held to their reads: {test: the hub of TRACE_HUBS its trace reaches}. Their reads
+# are the map's word alone (each reads `.github/**` or wider, bounded by its job's checkout). The check fails for an
+# entry whose test's trace no longer reaches the hub, or finds no read its reads miss: drop it then, and the test is
+# held to the map again.
+TRACE_EXEMPT = {
+    t: '.github/scripts/fork-ci-tests.cjs' for t in (
+        '.github/scripts/fork-ci-plan.test.py',
+        '.github/scripts/fork-follow-config.test.cjs',
+        '.github/scripts/fork-follow-config.test.sh',
+        '.github/scripts/fork-follow.test.sh',
+        '.github/scripts/fork-interaction-limit.test.sh',
+        '.github/scripts/fork-release-workflow.test.py',
+        '.github/scripts/fork-release.test.sh',
+        '.github/scripts/fork-run-alert.test.sh',
+        '.github/scripts/fork-secret-scan.test.sh',
+        '.github/scripts/fork-temp-files.test.sh',
+        '.github/scripts/fork-tooling-select.test.py',
+        '.github/scripts/fork-workflow-triggers.test.cjs',
+        'fork-kit/agent-guards/tests/kitcmds.test.py',
+    )
+}
 
 
 class All(Exception):
@@ -173,7 +231,9 @@ def checkouts(root):
         if m:
             pats, ind = [], len(m.group(1))
             for nxt in lines[i + 1:]:
-                if not nxt.strip() or len(nxt) - len(nxt.lstrip()) <= ind:
+                if not nxt.strip():
+                    continue   # a `|` block keeps the lines after a blank one, and actions/checkout uses them all
+                if len(nxt) - len(nxt.lstrip()) <= ind:
                     break
                 p = nxt.strip()
                 neg = p.startswith('!')
@@ -190,6 +250,25 @@ def checkouts(root):
             raise ValueError(f'{OWN_RUNNER} has no job {name} with a checkout')
         # A checkout step without its own sparse list checks out the whole tree.
         out[name] = [] if j['checkouts'] > len(j['lists']) else [p for pats in j['lists'] for p in pats]
+    return out
+
+
+def runner_jobs(root):
+    """The jobs of fork-tests.yml with a (non-comment) line that runs fork-ci-tests.cjs: the jobs that run tooling
+    tests."""
+    with open(os.path.join(root, OWN_RUNNER), encoding='utf-8') as f:
+        lines = f.read().split('\n')
+    out, job, in_jobs = set(), None, False
+    for line in lines:
+        if re.match(r'^\S', line):
+            in_jobs, job = line.rstrip() == 'jobs:', None
+            continue
+        m = re.match(r'^  ([A-Za-z0-9_-]+):\s*$', line)
+        if m:
+            job = m.group(1) if in_jobs else None
+            continue
+        if job and not line.lstrip().startswith('#') and RUNNER_CALL.search(line):
+            out.add(job)
     return out
 
 
@@ -277,37 +356,87 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
         return None, f'the tooling selection failed ({type(e).__name__}: {e})'
 
 
+def job_checkouts(t, runs, outs):
+    """The sparse checkouts of the fork-tests.yml jobs that run test t, or None when one of them (or a job elsewhere,
+    for a `run by` test) may have the whole tree."""
+    if t in runs and not (runs[t] == OWN_RUNNER and t.startswith(KIT_PART)):
+        return None   # (a kit test run by fork-tests.yml runs in kit_root_tests, as the whole-tree check below has it)
+    jobs = (('kit_tests', 'kit_root_tests') if t.startswith(KIT_PART) else ('action_tests',)
+            if t.startswith(ACTION_PART) else ('workflows',))
+    pats = [outs.get(j) for j in jobs]
+    return None if any(not p for p in pats) else pats
+
+
 def trace_gaps(root):
-    """The trace check (see the docstring): one line per traced read the map lacks, per stale FIXTURES entry, and per
-    test of a whole-tree job that neither reads `**` nor is in WHOLE_TREE."""
+    """The trace check (see the docstring): one line per traced read the map lacks, per test the trace cannot follow
+    without a `**` read or an UNTRACED entry, per stale FIXTURES, UNTRACED or TRACE_EXEMPT entry, and per test of a
+    whole-tree job that neither reads `**` nor is in WHOLE_TREE. A test with marks (inputs the trace cannot place) is
+    checked too: a mark means the trace may have missed a read, not that what it found is wrong."""
     ts = load_ts(root)
     tests, always, roots, _, inputs, follow, _ = ts.load_config(root, CONFIG)
     tracked = ts.tracked_files(root)
     every = ts.universe(tests, tracked)
     declared = ts.declared_of(inputs, every, CONFIG)
-    graph = ts.Graph(ts.Repo(root, tracked, ()), roots, {}, ts.follow_of(follow, tracked, CONFIG))
+    graph = ts.Graph(ts.Repo(root, tracked, ()), roots, {}, ts.follow_of(follow, tracked, CONFIG), partial=True)
     always_rx = [ts.docs_scope.glob_re(g) for g, _ in always]
     fixtures = {(t, p) for t, p, _ in FIXTURES}
-    lines, used = [], set()
+    lines, used, exempt_gaps, used_untraced = [], set(), set(), set()
+    runs = run_by(root)
+    try:
+        outs = checkouts(root)
+    except (OSError, ValueError):
+        outs = {}   # check() reports it; every traced read counts then
     for t in every:
         reads = declared.get(t, ((), ''))[0]
+        there = job_checkouts(t, runs, outs)
         rxs = [ts.docs_scope.glob_re(g) for g in reads] + always_rx
+        untraced = [k for k in UNTRACED if ts.docs_scope.glob_re(k).match(t)]
         try:
-            files, dirs, globs, marks = graph.inputs(t)
-        except ts.AllTests:
-            continue   # the trace cannot follow it to the end: the reads are the map's word alone
-        if marks:
-            continue
-        seen = ([(f, f) for f in files if f != t] + [(d + '/', d + '/x') for d in dirs]
-                + [('glob:' + g, g.replace('*', 'x')) for g in globs if g not in reads and not g.startswith('**/')])
-        for name, probe in sorted(seen):
-            if (t, name) in fixtures:
-                used.add((t, name))
-            elif not any(r.match(probe) for r in rxs):
-                lines.append(f'{t}: the trace reads {name}, which its reads in {CONFIG} do not cover (add it, or to '
-                             f'FIXTURES in fork-tooling-select.py when the test only names it)')
+            units = [(t, graph.inputs(t))]
+            hub = TRACE_EXEMPT.get(t)
+            if hub is not None and hub not in units[0][1][0]:
+                lines.append(f'TRACE_EXEMPT {t}: its trace no longer reaches {hub} (drop the entry)')
+        except ts.AllTests as e:
+            if '**' in reads:
+                continue   # it reads everything: nothing to miss
+            if not untraced:
+                lines.append(f'{t}: the trace cannot follow it ({e}); its reads in {CONFIG} must be `**`, or UNTRACED '
+                             f'in fork-tooling-select.py must match it, with the files that stand in for it')
+                continue
+            used_untraced.update(untraced)
+            stand_in = UNTRACED[untraced[0]][0]
+            rx = ts.docs_scope.glob_re(stand_in)
+            files = [f for f in sorted(tracked) if rx.match(f)]
+            if not files:
+                lines.append(f'UNTRACED {untraced[0]}: its stand-in glob {stand_in} names no file')
+            units = []
+            for f in files:
+                try:
+                    units.append((f, graph.inputs(f)))
+                except ts.AllTests as e2:
+                    lines.append(f'{t}: UNTRACED stand-in {f} cannot be traced either ({e2})')
+        for key, (files, dirs, globs, _) in units:
+            seen = ([(f, f) for f in files if f != key] + [(d + '/', d + '/x') for d in dirs]
+                    + [('glob:' + g, g.replace('*', 'x')) for g in globs if g not in reads and not g.startswith('**/')])
+            for name, probe in sorted(seen):
+                if (key, name) in fixtures:
+                    used.add((key, name))
+                elif there is not None and not any(checked_out(c, probe) for c in there):
+                    continue   # no job that runs it checks the path out: in CI the test cannot read it
+                elif not any(r.match(probe) for r in rxs):
+                    if t in TRACE_EXEMPT:
+                        exempt_gaps.add(t)
+                        continue
+                    via = '' if key == t else f' (through its UNTRACED stand-in {key})'
+                    lines.append(f'{t}: the trace reads {name}{via}, which its reads in {CONFIG} do not cover (add '
+                                 f'it, or to FIXTURES in fork-tooling-select.py when the test only names it)')
     lines += [f'FIXTURES ({t}, {p}): the trace no longer finds it (drop the entry)' for t, p in sorted(fixtures - used)]
-    runs = run_by(root)
+    lines += [f'UNTRACED {k}: matches no test the trace cannot follow (drop the entry)'
+              for k in sorted(set(UNTRACED) - used_untraced)]
+    lines += [f'TRACE_EXEMPT {t}: its trace finds no read its reads miss (drop the entry)'
+              for t in sorted(set(TRACE_EXEMPT) - exempt_gaps)]
+    lines += [f'TRACE_EXEMPT {t}: {h} is not in TRACE_HUBS' for t, h in sorted(TRACE_EXEMPT.items())
+              if h not in TRACE_HUBS]
     for t in every:
         narrow = t not in runs or (runs[t] == OWN_RUNNER and t.startswith(KIT_PART))
         if not narrow and '**' not in declared.get(t, ((), ''))[0] and t not in WHOLE_TREE:
@@ -315,7 +444,7 @@ def trace_gaps(root):
                          f'does not name it')
     lines += [f'WHOLE_TREE {t}: not a test of the map run in a whole-tree job (drop the entry)'
               for t in sorted(WHOLE_TREE) if t not in every or t not in runs]
-    return lines
+    return list(dict.fromkeys(lines))
 
 
 def check(root):
@@ -335,6 +464,16 @@ def check(root):
     except (OSError, ValueError) as e:
         return False, lines + [f'the sparse checkouts of {OWN_RUNNER} cannot be read: {e}']
     gaps = trace_gaps(root) + [f'{j}: checks out the whole tree; NARROW_JOBS names only sparse ones' for j in whole]
+    try:
+        calls = runner_jobs(root)
+    except OSError as e:
+        calls = set()
+        gaps.append(f'cannot read {OWN_RUNNER}: {e}')
+    listed = set(NARROW_JOBS) | set(WIDE_JOBS)
+    gaps += [f'{j}: runs tooling tests (calls fork-ci-tests.cjs), but neither NARROW_JOBS nor WIDE_JOBS names it'
+             for j in sorted(calls - listed)]
+    gaps += [f'{j}: in NARROW_JOBS or WIDE_JOBS, but no line of it in {OWN_RUNNER} calls fork-ci-tests.cjs'
+             for j in sorted(listed - calls)]
     return not gaps, lines + (gaps or ['trace check: every traced read is in the map'])
 
 

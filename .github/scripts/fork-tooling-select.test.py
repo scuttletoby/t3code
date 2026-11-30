@@ -40,6 +40,7 @@ WORKFLOW = """on:
 jobs:
   workflows:
     steps:
+      - run: node .github/scripts/fork-ci-tests.cjs '!fork-kit/' '!fork-ci/'
       - name: Checkout
         uses: actions/checkout@v6
         with:
@@ -50,6 +51,7 @@ jobs:
           sparse-checkout-cone-mode: false
   action_tests:
     steps:
+      - run: node .github/scripts/fork-ci-tests.cjs fork-ci/ .github/scripts/fork-fleet-walls
       - uses: actions/checkout@v6
         with:
           sparse-checkout: |
@@ -57,12 +59,15 @@ jobs:
             /fork-ci/
   kit_tests:
     steps:
+      - run: node .github/scripts/fork-ci-tests.cjs fork-kit/
       - uses: actions/checkout@v6
         with:
           sparse-checkout: |
             /fork-kit/
   kit_root_tests:
     steps:
+      - run: |
+          node .github/scripts/fork-ci-tests.cjs --run fork-kit/beta/tests/root.test.py
       - uses: actions/checkout@v6
         with:
           sparse-checkout: |
@@ -71,6 +76,8 @@ jobs:
   lint:
     steps:
       - uses: actions/checkout@v6
+      # node .github/scripts/fork-ci-tests.cjs in a comment runs nothing
+      - run: node .github/scripts/fork-ci-tests.cjs --run .github/scripts/fork-other.test.py
 """
 
 
@@ -334,6 +341,23 @@ class Sparse(unittest.TestCase):
             self.assertEqual(fts.checked_out(narrow, path), want, path)
         self.assertTrue(fts.checked_out([], 'any/path'), 'no list: the whole tree')
 
+    def test_a_blank_line_in_a_sparse_list(self):
+        # A `|` block keeps the lines after a blank one, and actions/checkout uses every pattern: so does the parser
+        # (it stopped at the blank line, so the `**`-only rule failed open for the paths after it; #1401 round 2).
+        fts = load_script()
+        root = tempfile.mkdtemp(prefix='sparse_blank_')
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, '.github/workflows'))
+        text = WORKFLOW.replace('            /fork-kit/\n', '            /fork-kit/\n\n            /scripts/\n')
+        self.assertEqual(text.count('\n\n            /scripts/\n'), 2)
+        with open(os.path.join(root, '.github/workflows/fork-tests.yml'), 'w') as f:
+            f.write(text)
+        got = fts.checkouts(root)
+        for job in ('kit_tests', 'kit_root_tests'):
+            self.assertTrue(fts.checked_out(got[job], 'scripts/new-tool.sh'), job)
+        self.assertTrue(fts.checked_out(got['kit_root_tests'], 'packages/shared/src/capacity/x.ts'))
+        self.assertFalse(fts.checked_out(got['action_tests'], 'scripts/new-tool.sh'))
+
 
 class MapCheck(Fixture):
     """--check: the map's tests are exactly the runner's tooling tests, the map has no gap, and the trace check."""
@@ -345,13 +369,16 @@ class MapCheck(Fixture):
             self.original = f.read()
         self.lists()
 
-    def lists(self, fixtures=(), whole_tree=None):
-        """The copy's FIXTURES and WHOLE_TREE (the real ones name the real tests)."""
+    def lists(self, fixtures=(), whole_tree=None, untraced=None, exempt=None):
+        """The copy's FIXTURES, WHOLE_TREE, UNTRACED and TRACE_EXEMPT (the real ones name the real tests)."""
         whole_tree = {'.github/scripts/fork-secret-scan.test.sh': 'fixture'} if whole_tree is None else whole_tree
         text, n = re.subn(r'(?ms)^FIXTURES = \(\n.*?^\)\n', lambda _: f'FIXTURES = {tuple(fixtures)!r}\n',
                           self.original)
         text, m = re.subn(r'(?ms)^WHOLE_TREE = \{\n.*?^\}\n', lambda _: f'WHOLE_TREE = {whole_tree!r}\n', text)
-        self.assertEqual((n, m), (1, 1), 'FIXTURES and WHOLE_TREE are where the copy expects them')
+        text, u = re.subn(r'(?ms)^UNTRACED = \{(?:\}|\n.*?^\})\n', lambda _: f'UNTRACED = {untraced or {}!r}\n', text)
+        text, e = re.subn(r'(?ms)^TRACE_EXEMPT = \{(?:\}|\n.*?^\})\n', lambda _: f'TRACE_EXEMPT = {exempt or {}!r}\n',
+                          text)
+        self.assertEqual((n, m, u, e), (1, 1, 1, 1), 'the lists are where the copy expects them')
         with open(self.script, 'w') as f:
             f.write(text)
 
@@ -423,6 +450,139 @@ class MapCheck(Fixture):
         self.assertEqual(rc, 1, text)
         self.assertIn('FIXTURES (fork-kit/alpha/tests/a.test.py, fork-kit/beta/lib/b.py): the trace no longer finds '
                       'it', text)
+
+    # A test with marks (an input the trace cannot place) was skipped before #1401 round 2: what its trace did find
+    # was never held to the map (fork-kit/README.md, read by the cleaner's daily.test.py, slipped past so).
+    MARKED = "import os, sys\nCOUNT = 'fork-kit/beta/lib/b.py'\nfor n in os.listdir(sys.argv[1]): pass\n"
+
+    def test_a_marked_test_is_traced_too(self):
+        self.write('fork-kit/alpha/tests/a.test.py', self.MARKED)
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('fork-kit/alpha/tests/a.test.py: the trace reads fork-kit/beta/lib/b.py, which its reads in '
+                      '.github/fork-test-select.json do not cover', text)
+        tests = {**TESTS, 'fork-kit/alpha/tests/a.test.py': ['fork-kit/alpha/**', 'fork-kit/beta/lib/b.py']}
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+
+    def test_a_folder_a_marked_test_lists(self):
+        # git_clean.test.py walks every fork-ci/actions folder: its trace says so, and its reads must hold it.
+        self.write('fork-kit/alpha/tests/a.test.py',
+                   "import os, sys\nfor n in os.listdir(os.path.join(os.path.dirname(os.path.dirname(\n"
+                   "        os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), 'fork-kit', 'beta')): pass\n"
+                   "for n in os.listdir(sys.argv[1]): pass\n")
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('fork-kit/alpha/tests/a.test.py: the trace reads fork-kit/beta/, which its reads', text)
+        self.lists([('fork-kit/alpha/tests/a.test.py', 'fork-kit/beta/', 'a folder of its temporary repository')])
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+
+    def test_a_path_its_jobs_do_not_check_out(self):
+        # The kit jobs check out /fork-kit/ (and kit_root_tests a capacity folder): a path neither has cannot be read
+        # by a kit test in CI, so it is no gap. The same path traced from a test of a job that has it is one.
+        self.write('fork-kit/alpha/tests/a.test.py', self.MARKED.replace('fork-kit/beta/lib/b.py', 'docs/other.md'))
+        other = '.github/scripts/fork-other.test.py'   # the workflows job: /.github/ and /fork-ci/
+        self.write(other, "DOC = 'docs/other.md'\nIN = 'fork-ci/actions/gamma/g.py'\n")
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertNotIn('fork-kit/alpha/tests/a.test.py: the trace reads', text)
+        self.assertIn(f'{other}: the trace reads fork-ci/actions/gamma/g.py', text)
+        self.assertNotIn(f'{other}: the trace reads docs/other.md', text)
+        self.write('.github/workflows/fork-tests.yml',
+                   WORKFLOW.replace('            /fork-ci/\n            !/.repos/',
+                                    '            /fork-ci/\n            /docs/\n            !/.repos/'))
+        self.track()
+        rc, text = self.check()
+        self.assertIn(f'{other}: the trace reads docs/other.md', text)
+
+    def test_a_test_the_trace_cannot_follow(self):
+        # Red first: a test the trace cannot follow (a module imported by a name it cannot work out) was skipped.
+        self.write('fork-kit/alpha/tests/a.test.py', "import importlib, sys\nimportlib.import_module(sys.argv[1])\n")
+        self.write('fork-kit/alpha/lib/b_reader.py', "COUNT = 'fork-kit/beta/lib/b.py'\n")
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('fork-kit/alpha/tests/a.test.py: the trace cannot follow it (', text)
+        self.assertIn('its reads in .github/fork-test-select.json must be `**`, or UNTRACED', text)
+        # UNTRACED names the files that stand in for it: what they read is held to its reads.
+        self.lists(untraced={'fork-kit/alpha/tests/*.test.py': ('fork-kit/alpha/lib/*.py', 'fixture')})
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('fork-kit/alpha/tests/a.test.py: the trace reads fork-kit/beta/lib/b.py (through its UNTRACED '
+                      'stand-in fork-kit/alpha/lib/b_reader.py)', text)
+        tests = {**TESTS, 'fork-kit/alpha/tests/a.test.py': ['fork-kit/alpha/**', 'fork-kit/beta/lib/b.py']}
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+        # A stand-in glob that names no file, and an entry that matches only tests the trace follows: stale.
+        self.lists(untraced={'fork-kit/alpha/tests/*.test.py': ('fork-kit/alpha/none/*.py', 'fixture'),
+                             'fork-kit/beta/tests/*.test.py': ('fork-kit/beta/lib/*.py', 'fixture')})
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('UNTRACED fork-kit/alpha/tests/*.test.py: its stand-in glob fork-kit/alpha/none/*.py names no '
+                      'file', text)
+        self.assertIn('UNTRACED fork-kit/beta/tests/*.test.py: matches no test the trace cannot follow (drop the '
+                      'entry)', text)
+        # Or it reads `**`: nothing to miss.
+        self.lists()
+        tests = {**TESTS, 'fork-kit/alpha/tests/a.test.py': ['**']}
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+
+    def test_an_exempt_test_and_a_stale_exemption(self):
+        # A test whose trace reaches a hub (a file naming most of the tree) is exempt, while its trace reaches it.
+        hub = '.github/scripts/fork-ci-tests.cjs'
+        self.write('fork-kit/alpha/tests/a.test.py', self.MARKED + f"RUNNER = '{hub}'\n")
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.lists(exempt={'fork-kit/alpha/tests/a.test.py': hub})
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+        # It no longer reaches the hub: the reason is gone, so is the exemption.
+        self.write('fork-kit/alpha/tests/a.test.py', self.MARKED)
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f'TRACE_EXEMPT fork-kit/alpha/tests/a.test.py: its trace no longer reaches {hub}', text)
+        # Its trace finds nothing its reads miss: stale.
+        self.lists(exempt={'fork-kit/beta/tests/b.test.py': hub})
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('TRACE_EXEMPT fork-kit/beta/tests/b.test.py: its trace finds no read its reads miss', text)
+        self.lists(exempt={'fork-kit/alpha/tests/a.test.py': 'fork-kit/alpha/lib/x.py'})
+        rc, text = self.check()
+        self.assertIn('TRACE_EXEMPT fork-kit/alpha/tests/a.test.py: fork-kit/alpha/lib/x.py is not in TRACE_HUBS', text)
+
+    def test_a_job_that_runs_tooling_tests_is_named(self):
+        # Red first: NARROW_JOBS was a hand list nothing tied to the jobs that run tooling tests (#1401 round 2).
+        self.runner(sorted(TESTS))
+        self.write('.github/workflows/fork-tests.yml', WORKFLOW + (
+            '  docs_tests:\n    steps:\n      - uses: actions/checkout@v6\n'
+            '      - run: |\n          node .github/scripts/fork-ci-tests.cjs docs/\n'))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('docs_tests: runs tooling tests (calls fork-ci-tests.cjs), but neither NARROW_JOBS nor '
+                      'WIDE_JOBS names it', text)
+        # A listed job that no longer runs the runner (renamed, or its step moved): stale.
+        self.write('.github/workflows/fork-tests.yml',
+                   WORKFLOW.replace('      - run: node .github/scripts/fork-ci-tests.cjs --run .github/scripts/'
+                                    'fork-other.test.py\n', ''))
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('lint: in NARROW_JOBS or WIDE_JOBS, but no line of it in .github/workflows/fork-tests.yml calls '
+                      'fork-ci-tests.cjs', text)
 
     def test_a_whole_tree_test_without_whole_tree_reads(self):
         self.runner(sorted(TESTS))
@@ -541,6 +701,33 @@ class RealMap(unittest.TestCase):
         self.assertIn(test, chosen)
         mutated = self.pick(self.drop('fork-kit/agent-guards/**', read=changed[0]), changed)
         self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
+
+    def test_the_kit_readme_picks_the_cleaner_daily_test(self):
+        # #1401 round 2: daily.test.py reads fork-kit/README.md (the cleaner row names every rule).
+        changed = ['fork-kit/README.md']
+        test = 'fork-kit/cleaner/tests/daily.test.py'
+        chosen = self.pick(self.cfg, changed)
+        self.assertIsNotNone(chosen)
+        self.assertIn(test, chosen)
+        mutated = self.pick(self.drop('fork-kit/cleaner/**', read=changed[0]), changed)
+        self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
+
+    def test_an_action_file_picks_the_git_clean_test(self):
+        # #1401 round 2: git_clean.test.py walks every fork-ci/actions/*/action.yml (handoff-get's was not mapped).
+        changed = ['fork-ci/actions/handoff-get/action.yml']
+        test = 'fork-ci/actions/git-clean/git_clean.test.py'
+        chosen = self.pick(self.cfg, changed)
+        self.assertIsNotNone(chosen)
+        self.assertIn(test, chosen)
+        mutated = self.pick(self.drop('fork-ci/actions/git-clean/**', read='fork-ci/actions/**'), changed)
+        self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
+
+    def test_the_jobs_that_run_tooling_tests_are_named(self):
+        fts = load_script()
+        self.assertEqual(fts.runner_jobs(str(ROOT)), set(fts.NARROW_JOBS) | set(fts.WIDE_JOBS))
+        record = re.search(r"RECORD_JOBS: '(\{.*\})'", (ROOT / '.github/workflows/fork-tests.yml').read_text())
+        self.assertIsNotNone(record)
+        self.assertEqual(set(json.loads(record.group(1))), set(fts.NARROW_JOBS) | set(fts.WIDE_JOBS))
 
     def test_only_the_whole_tree_tests_read_it(self):
         fts = load_script()

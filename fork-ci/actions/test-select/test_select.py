@@ -1078,8 +1078,11 @@ def concat(a, b):
 # ---------------------------------------------------------------- inputs of a test file
 
 class Graph:
-    def __init__(self, repo, import_roots=(), declared=None, follow=()):
+    def __init__(self, repo, import_roots=(), declared=None, follow=(), partial=False):
         self.repo = repo
+        # partial: an import it cannot place is one more mark (the trace so far is kept), not AllTests; for a check
+        # that measures what a trace finds against what a config declares, never for choosing tests.
+        self.partial = partial
         self.declared = declared or {}   # {test file: (globs it reads, why)}: the config's inputs
         self.follow = set(follow)   # the config's follow_calls: modules whose functions count only when reached
         self.import_roots = [os.path.join(repo.root, r) for r in import_roots]
@@ -1455,8 +1458,11 @@ class Graph:
                             todo.append(test)   # (done: only the follow_calls pass runs again)
         globs.update(declared)
         if unfound:
-            raise AllTests(f'{unfound[0]}: a module of that name is in the repository, but not where this import '
-                           f'looks (sys.path entries it can work out, the file\'s folder)')
+            why = (f'{unfound[0]}: a module of that name is in the repository, but not where this import looks '
+                   f'(sys.path entries it can work out, the file\'s folder)')
+            if not self.partial:
+                raise AllTests(why)
+            always.add(why)
         # A tracked symlink counts as its target, and a target as the links that reach it.
         for f in sorted(files | dirs):
             if f in self.repo.target:
