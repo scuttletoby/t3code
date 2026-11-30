@@ -452,7 +452,8 @@ jobs:
       # (claudeModelOptions.ts, the adapters) and Kiro's agent id (acpSupport.ts): the effort id of each
       # built-in driver, in fork-kit/model-guard/tests/guard.test.py; modelPolicy.ts: the server's model
       # policy reads the same effort ids, same test; modelPolicyRoutesMarker.ts: the routes marker's name and
-      # routes, same test); packages/shared/src/capacity/: the capacity rule's one
+      # routes, same test; agentSlotsCountFile.ts: the slot count file's name and interval, in
+      # fork-kit/agent-guards/tests/agent-slots.test.py); packages/shared/src/capacity/: the capacity rule's one
       # source, which the heavy kit's evaluator and its tests read and heavy-install copies
       # (fork-kit/heavy/tests/capacity_rule.test.py, facts.test.py, install.test.py), and free/v1's shared cases
       # (free-fixtures.json: fork-kit/common/tests/free_contract.test.py); keep the lists in step.
@@ -486,6 +487,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
@@ -667,6 +669,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
@@ -773,6 +776,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts

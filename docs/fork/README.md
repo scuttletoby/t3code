@@ -72,6 +72,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
 | [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 | [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
+| [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
@@ -85,6 +86,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
 | [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
 | [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
+| [`client.assistantChatView`](#clientassistantchatview)                       | `true`                                  | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 
 For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch is pinned, and for `handoff`
 and `placement` only `mode`; their other fields are tuning that does nothing while the switch is off.
@@ -617,8 +619,12 @@ full id); a skill that runs inline and names neither runs on the session's model
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
 plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
 server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
-`enforce` and runs with a note in `advise`. `enforce` refuses with the rows, `advise` runs it with a
-note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
+`enforce` and runs with a note in `advise`. A slash command that expands a skill (`/name` in a turn's
+text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
+(`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
+find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
+Local commands (`/compact`, `/context`) do not expand and are not read, nor is an MCP server's prompt.
+`enforce` refuses with the rows, `advise` runs it with a note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
 pick" with route `Agent` or `Skill`. A check that fails refuses the call; while a policy is on when
 the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
 in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
@@ -857,9 +863,14 @@ A retry with the same `clientRequestId` gets the first call's commit before anyt
 so a commit the parent made since, or a remote that cannot be read now, never refuses it. The
 commit is recorded per key (the caller's session, the parent thread, the key) in
 `placed-worktree-pins.json` in the state folder, before the launch is sent, and the first one
-stands; pins older than 7 days are dropped at the next write, and a file this build cannot read
-gives no pins (the retry is checked again, as a new call) and is replaced at the next write. The
-machine there replays the thread it started for that key and makes no second worktree.
+stands. A pin older than 7 days is not used (that retry is checked again, as a new call) and is
+dropped at the next write, and a file this build cannot read gives no pins (the retry is checked
+again too) and is replaced at the next write. The machine there replays the thread it started for
+that key and makes no second worktree. The pin is read before `mode`: with placement turned off
+since the first call, a retry with that key still sends the first launch, so the machine there
+replays the task it started (and starts it, if the first launch never got there); only new keys
+see `off`. A launch refused there keeps its pin as well, so its refusal says that a retry with
+that key sends the same commit again, and that a new `clientRequestId` checks a newer one.
 
 The machine there fetches that commit from its own checkout's primary remote first when it lacks
 it, never from a URL the sender names. It does so only for a launch a linked machine sends (the
@@ -1132,6 +1143,14 @@ readers are free, until it ends or the server restarts. Delegations go through t
 time, so with a stuck store queued callers wait about 5 s each in turn (the third one about 15 s)
 and are then refused.
 
+Programs on this machine read the same count from `agent-slots.json` beside the home's
+`server-runtime.json` (`apps/server/src/fork/agentSlotsCountFile.ts`): `{"version": 1, "pid",
+"writtenAt", "slots": {"used", "max"}}`, the machine line of `wait_list`, written at start and every
+20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
+machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
+fork-kit/agent-guards' `agent-slots` hook reads it when its `t3ServerState` names the home, instead
+of counting processes.
+
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is
 refused.
@@ -1189,7 +1208,9 @@ never run) leaves the gate's own rule to decide, with one warning in the log unt
 again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
 never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
 5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
-`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures. The work panel's
+**Per machine** list shows whether the gate finds and asks the kit and its last answer
+(`client.workPanelEnabled`).
 
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
@@ -1725,7 +1746,25 @@ note, and the new assistant's earlier messages read as the assistant's. Both not
 user", so no message gains the user's trust. Storing the note with each message would need a new
 field in upstream's message record, so the fork leaves it.
 
-Only the person can change it; agents cannot (the settings tool refuses it as person-only). A save
+Only the person can change it; agents cannot (the settings tool refuses it as person-only), with
+one exception the owner chose ([#140](https://github.com/scuttletoby/t3code/issues/140)):
+
+**Passing the orchestrator role on (`role_pass {threadId}`).** A project's orchestrator can pass its
+own role to another top-level thread of its project without a click, for example to the thread
+that replaces it. The T3 tool is in the `orchestration` group of MCP profiles. Only the thread the
+pointer names may call it, and only while the calm sidebar would read that pointer as its role (the
+thread is not archived, a sub-agent, a delegated task, or work a linked machine paired below full
+access started: fenced link work never changes settings). The new thread must be a top-level, not
+archived thread of the same project, not the assistant and not fenced link work. Afterwards the
+caller holds no role. The save changes only that project's entry, and it is compare-and-set: inside
+the settings writer's lock it is refused, with nothing written, unless the settings still name the
+caller, neither thread is now the assistant, and both threads, read again, can still hold the role.
+So a person who moved the role, picked the assistant or archived either thread a moment earlier
+keeps their change. A repeat after a pass answers `already`.
+The assistant role cannot be passed: it also sets the assistant's tool limits, which a pass would
+lift from the old thread. Code: `apps/server/src/fork/threadRolePass.ts`.
+
+A save
 that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
 thread (not a sub-agent, a side chat or a task delegated from a linked machine) and, for an
 orchestrator, belongs to the project its entry names. Where the server cannot read threads, such a
@@ -1805,6 +1844,30 @@ process as any resumed thread does.
 Switch on: **Settings → Fork**, section Stop finished sub-agents, or in `settings.json`:
 `"stopFinishedChildren": { "enabled": true, "graceSeconds": 60 }`. Anything but `"enabled": true`
 reads as off, and a bad `graceSeconds` as 60; a save with a bad value is refused.
+
+### `server.childPullRequestWatch`
+
+A pull request that a delegated child links is watched for its parent, with no `watch_pull_request`
+call. A child cannot watch (upstream refuses a sub-agent's watch), so without this the parent has
+to watch every pull request its children open, or it does not hear when CI ends or the PR merges.
+
+- When: the child's link list changes and it holds a link the child made itself
+  (`link_pull_request`, or a pull request it created). A person's link (`manual`) and stack links
+  are not the child's. Links older than 10 minutes are left alone.
+- How: the parent's watch is upstream's own `watch_pull_request` watch (`PullRequestWatchService`),
+  with the same start read and wake-ups. A pull request that already merged or closed is not
+  watched, as upstream does.
+- The parent's own choice wins: a parent that already has the pull request on its list (watched,
+  unwatched or dismissed) is left as it is.
+- Once per child and pull request. A watch that fails (a host or store error) is tried again at the
+  child's next list change. A parent that is itself a sub-agent cannot watch, so nothing is done.
+- Only `delegate_task` children on this machine. A provider's own subagent shares its parent's
+  turn. A child on a linked machine is not covered yet.
+- The handled list lives in memory. After a restart only links of the last 10 minutes can be acted
+  on again, and the parent's own list still wins.
+
+Switch on in `settings.json`: `"childPullRequestWatch": true` (read at each list change, no
+restart).
 
 ### `server.lanes`
 
@@ -2094,13 +2157,32 @@ the device knows is asked with the same `fork.workPanel` read, without a thread 
 a separate read, so neither waits on the other). A machine that is not connected, does not answer
 (also after an earlier answer), answers more than three minutes late, or runs a version without the
 capacity read is grey and unknown, with why. Agents above a lowered limit read against the gate's
-own limit. CI runners: busy is the running runs of this thread's repositories (the queue lines),
+own limit. **Per machine** also gives the host kit's line (#882 D8, see `server.agentSlots`): not
+installed, never run (a path others could change, with why), installed but not asked (agent slots
+not in `"enforce"`), or asked, with its last answer since the server started (free, busy with the
+kit's reason, or no answer with why), aged by the server's clock. A machine that looks for no kit
+(not Linux), or an older server, has no line. Finding the kit runs nothing. CI runners: busy is the running runs of this thread's repositories (the queue lines),
 and free is always unknown, since GitHub does not report the hosted runners' cap and the fleet
 starts a runner per job (#13). Under it, each provider account (by its label, no e-mail): session
 and weekly room left (the tightest window of each), from the provider status T3 already reads. A
 window it does not report, a window whose reset has passed since it was read, and limits read more
 than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
 file without it reads as off.
+
+### `client.assistantChatView`
+
+Draws the assistant's thread as texting on this device
+([#879](https://github.com/scuttletoby/t3code/issues/879), item 17). In the thread that holds the
+assistant role now (`threadRoles.assistant`, the calm sidebar's rule), the assistant's replies and
+the text it sent with `send_to_user` are bubbles on the left with a small face (a circle with two
+eyes, CSS only, no animation); your own messages keep upstream's bubbles on the right. Every other
+thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
+`data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
+(`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
+`MessagesTimeline.tsx`). When the role moves to another thread, the look moves with it; a thread
+not loaded yet shows upstream's timeline until its shell arrives. On (the default): it changes
+nothing until a thread holds the assistant role, which needs `server.assistant` (off). A client
+settings file without it reads as on. Settings → Fork → Assistant chat view.
 
 ### A setting the fork removed
 
