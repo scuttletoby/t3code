@@ -291,11 +291,19 @@ def signal_all(pids, pgid, sig):
         pass
 
 
+def still_running():
+    """The live processes below this one, then every ended child collected: in that order, so a look that finds none
+    leaves none waiting as our zombie either. The other order misses one that ends between the two (a loaded runner):
+    the look shows only its zombie, and the lock is let go with it uncollected (init gets it)."""
+    left = descendants(os.getpid())
+    reap()
+    return left
+
+
 def end_the_rest(pgid, hurry):
     """After the command ended: what it left running (its process group, orphans re-parented here) gets SIGTERM, then
     SIGKILL after GRACE_S (or at once when hurry() says a second signal came), and is waited for."""
-    reap()
-    left = descendants(os.getpid())
+    left = still_running()
     if not left:
         return
     log(f'the command ended, {len(left)} process(es) it started still run (pids {" ".join(map(str, left[:10]))}): '
@@ -304,8 +312,7 @@ def end_the_rest(pgid, hurry):
     killed = False
     end = time.monotonic() + GRACE_S
     while True:
-        reap()
-        left = descendants(os.getpid())
+        left = still_running()
         if not left:
             return
         if not killed and (time.monotonic() >= end or hurry()):
