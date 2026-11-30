@@ -53,6 +53,7 @@ import {
   makeClaudeAgentModelPolicyHook,
 } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
+import { cleanPauseHook } from "./cleanPauseGate.ts";
 import {
   assistantThreadMarksUnreadable,
   makeAssistantThreadMarks,
@@ -939,6 +940,21 @@ const withAgentModelPolicy = (
 });
 
 /**
+ * A plan with the account order's clean pause last among its PreToolUse hooks (cleanPauseGate.ts):
+ * every tool call of the thread, its sub-agents' too, asks before it starts.
+ */
+const withCleanPause = (plan: ClaudeMcpProfilePlan, threadId: ThreadId): ClaudeMcpProfilePlan => ({
+  ...plan,
+  options: {
+    ...plan.options,
+    hooks: {
+      ...plan.options.hooks,
+      PreToolUse: [...(plan.options.hooks?.PreToolUse ?? []), cleanPauseHook(threadId)],
+    },
+  },
+});
+
+/**
  * The plan key each thread's Claude process last opened with. Its T3 tool groups are part of the
  * key, so a later plan with the same key has the same set as that process. Memory only, bounded
  * like the sets: a thread dropped here just waits for its next process to fix its set.
@@ -1024,10 +1040,13 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
       fixT3ToolSet(thread.id, set, turn);
     }
     // The hooks go in before the options are made lazy, so adding them reads nothing early.
-    const hooked = withBackgroundAgentGuidance(
-      withAgentModelPolicy(plan, yield* agentPolicy),
-      thread,
-      overrides,
+    const hooked = withCleanPause(
+      withBackgroundAgentGuidance(
+        withAgentModelPolicy(plan, yield* agentPolicy),
+        thread,
+        overrides,
+      ),
+      thread.id,
     );
     return fixedWhenOpened(hooked, thread.id, set, turn);
   });
