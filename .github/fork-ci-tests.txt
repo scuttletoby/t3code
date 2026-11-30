@@ -50,6 +50,7 @@
 .github/scripts/fork-ci-pressure.test.py unittest
 .github/scripts/fork-ci-rerun.test.py unittest
 .github/scripts/fork-ci-tested-main.test.py unittest
+.github/scripts/fork-tested-tree.test.py unittest
 .github/scripts/fork-android.test.py unittest
 .github/scripts/fork-contracts.test.py ~91s ok lines
 .github/scripts/fork-fleet-desk-agent.test.py ~23s unittest
@@ -63,6 +64,8 @@
 .github/scripts/fork-fleet-walls-wsl2.test.py ~40s unittest
 .github/scripts/fork-gate-trust-docs.test.py ok lines
 .github/scripts/fork-head-gate-workflow.test.py ok lines
+.github/scripts/fork-follow-config.test.cjs
+.github/scripts/fork-follow-config.test.sh
 .github/scripts/fork-follow.test.sh ~41s
 .github/scripts/fork-interaction-limit.test.sh
 .github/scripts/fork-owned-paths.test.py ok lines
@@ -150,6 +153,7 @@ fork-kit/cleaner/tests/daily.test.py ~19s unittest
 fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
 fork-kit/cleaner/tests/engine.test.py unittest
 fork-kit/cleaner/tests/guard.test.py ~12s unittest
+fork-kit/cleaner/tests/idle.test.py unittest
 fork-kit/cleaner/tests/install.test.py ~11s unittest
 fork-kit/cleaner/tests/report.test.py unittest
 fork-kit/cleaner/tests/scratch.test.py unittest
@@ -162,6 +166,7 @@ fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
 fork-kit/gardener/tests/checks.test.py ~31s unittest
+fork-kit/gardener/tests/ci_cost.test.py unittest
 fork-kit/gardener/tests/install.test.py unittest
 fork-kit/gardener/tests/report.test.py unittest
 fork-kit/gardener/tests/run.test.py ~30s unittest
@@ -185,7 +190,7 @@ fork-kit/gh-apps/tests/wrapper.test.py unittest
 # Real users and sudo on the throw-away runner, as root (it refuses anywhere else).
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
 fork-kit/heavy/tests/capacity_rule.test.py ~5s unittest
-fork-kit/heavy/tests/facts.test.py ~62s unittest
+fork-kit/heavy/tests/facts.test.py ~64s unittest
 fork-kit/heavy/tests/install.test.py ~14s unittest
 fork-kit/heavy/tests/measure.test.py ~10s unittest
 fork-kit/heavy/tests/queue.test.py ~18s unittest
@@ -201,6 +206,7 @@ fork-kit/pc-agents/tests/linux.test.py ~60s unittest
 fork-kit/pc-agents/tests/setup.test.py ~153s unittest
 fork-kit/pc-agents/tests/update.test.py ~66s unittest
 fork-kit/placement-facts/tests/scripts.test.py unittest
+fork-kit/toolfit/tests/toolfit.test.py unittest
 fork-kit/review/tests/comments.test.py unittest
 fork-kit/review/tests/eval.test.py unittest
 fork-kit/review/tests/merge.test.py ~60s unittest
