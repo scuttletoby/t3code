@@ -15,6 +15,7 @@ HOOK = 'agent-slots'
 QUEUE = '# Queue\n\n## Ready\n- first item\n- second item\n\n## Later\n- not ready\n'
 SERVER_SOURCE = os.path.join(os.path.dirname(os.path.dirname(fx.KIT)), 'apps', 'server', 'src', 'fork',
                              'agentSlotsCountFile.ts')
+READER = os.path.join(os.path.dirname(fx.KIT), 'common', 't3_slot_count.py')
 
 
 def server_constants():
@@ -202,10 +203,37 @@ class Slots(unittest.TestCase):
         name, interval = server_constants()
         self.assertEqual(name, 'agent-slots.json')
         self.assertGreaterEqual(90, 3 * interval)
-        with open(os.path.join(fx.KIT, 'bin', HOOK)) as f:
-            hook = f.read()
-        self.assertIn(f"COUNT_FILE = '{name}'", hook)
-        self.assertIn('STALE_SECONDS = 90', hook)
+        with open(READER) as f:
+            reader = f.read()
+        self.assertIn(f"COUNT_FILE = '{name}'", reader)
+        self.assertIn('STALE_SECONDS = 90', reader)
+
+    def test_both_kits_hooks_read_the_count_through_the_one_reader(self):
+        # #849: agent-guards' and heavy's agent-slots hooks each kept their own count; now one reader decides for
+        # both, and each kit's install copies it, so an installed hook finds it too
+        kits = os.path.dirname(fx.KIT)
+        for kit, install in (('agent-guards', 'agent-guards-install'), ('heavy', 'heavy-install')):
+            with self.subTest(kit):
+                with open(os.path.join(kits, kit, 'bin', HOOK)) as f:
+                    hook = f.read()
+                self.assertIn("'t3_slot_count'", hook)
+                for own in ('COUNT_FILE', 'STALE_SECONDS', "'writtenAt'", 'O_NOFOLLOW', 'fromisoformat'):
+                    self.assertFalse(own in hook, f'{kit} keeps its own copy of the reader ({own})')
+                with open(os.path.join(kits, kit, 'sbin', install)) as f:
+                    self.assertIn("'common/t3_slot_count.py'", f.read())
+
+    def test_a_copy_without_the_reader_counts_processes_and_says_why(self):
+        copy = os.path.join(self.tmp, 'kit')                        # no common/t3_slot_count.py in it or next to it
+        for part in ('bin', 'lib'):
+            shutil.copytree(os.path.join(fx.KIT, part), os.path.join(copy, part))
+        os.makedirs(os.path.join(copy, 'common'))
+        shutil.copy(os.path.join(os.path.dirname(fx.KIT), 'common', 'machine_file.py'), os.path.join(copy, 'common'))
+        self.t3({'used': 1, 'max': 6})
+        r = fx.run_hook(HOOK, {'hook_event_name': 'UserPromptSubmit', 'session_id': 'orch-1'}, self.machine,
+                        env=self.env, hook=os.path.join(copy, 'bin', HOOK))
+        self.assertEqual((r.returncode, fx.answer(r)), (0, 'context'), r.stderr)
+        self.assertIn("3/10 claude processes alive (T3's slot count not read: cannot load the kit's slot count "
+                      'reader (ImportError))', json.loads(r.stdout)['hookSpecificOutput']['additionalContext'])
 
     def test_a_missing_pgrep_or_odd_input_never_breaks_a_call(self):
         os.unlink(os.path.join(self.bin, 'pgrep'))

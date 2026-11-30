@@ -12,20 +12,18 @@ General (any project, any Claude config dir). Project facts come from the machin
   queue          a markdown file; its ready list is the "- " lines under readyHeading (default "## Ready")
   t3ServerState  the T3 home's userdata/server-runtime.json (default ""): the count is then T3's slot gate's own
                  (server.agentSlots), from agent-slots.json beside it, which the server writes every 20 s
-                 (apps/server/src/fork/agentSlotsCountFile.ts). It counts only for the pid in server-runtime.json
-                 and while under 90 s old; else the hook counts processes and says why
+                 (apps/server/src/fork/agentSlotsCountFile.ts), read by fork-kit/common/t3_slot_count.py (the
+                 reader heavy's agent-slots uses too). It counts only for the pid in server-runtime.json and while
+                 under 90 s old; else the hook counts processes and says why
   maxAlive       agent processes at most (default 10), and the limit when T3 sets none for the machine;
                  processName the process counted without T3's count (default "claude")
   note           extra text for the context line, e.g. a build-agent limit (default "")
 Never fails a call because of its own error. A broken machine file section: the defaults (so it does nothing) and
 one line on stderr. Tests: fork-kit/agent-guards/tests/agent-slots.test.py
 """
-import datetime, json, os, stat, subprocess, sys
+import json, os, subprocess, sys
 
 NAME = 'agent-slots'
-COUNT_FILE = 'agent-slots.json'     # beside server-runtime.json (agentSlotsCountFile.ts AGENT_SLOTS_COUNT_FILE)
-STALE_SECONDS = 90                  # the server writes it every 20 s
-MAX_BYTES = 65536
 
 
 def _settings():
@@ -65,58 +63,28 @@ def alive(c):
     return int((r.stdout or '0').strip() or 0)
 
 
-def _read_json(path):
-    """A small plain file's JSON: no link, no waiting on a pipe; raises OSError or ValueError."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError('not a plain file')
-        data = os.read(fd, MAX_BYTES + 1)
-    finally:
-        os.close(fd)
-    if len(data) > MAX_BYTES:
-        raise ValueError('too big')
-    return json.loads(data)
-
-
-def _count(v):
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+def _slot_count():
+    """fork-kit/common/t3_slot_count.py, the one reader both kits' agent-slots hooks use (#849): in the installed
+    copy's common folder, or next to the kit in the repository. Raises when it is missing."""
+    import importlib.util
+    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    for folder in (os.path.join(kit, 'common'), os.path.join(os.path.dirname(kit), 'common')):
+        path = os.path.join(folder, 't3_slot_count.py')
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location('t3_slot_count', path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise ImportError('common/t3_slot_count.py not found')
 
 
 def server_count(c, now=None):
     """T3's slot gate's count as {'used', 'max'} (max None: no machine limit), or why it is not read (a str)."""
-    runtime = c['t3ServerState']
     try:
-        pid = _read_json(runtime).get('pid')
-    except FileNotFoundError:
-        return 'T3 is not running (no server-runtime.json)'
-    except (OSError, ValueError, AttributeError):
-        return f'cannot read {runtime}'
-    path = os.path.join(os.path.dirname(runtime), COUNT_FILE)
-    try:
-        data = _read_json(path)
-    except FileNotFoundError:
-        return f'T3 wrote no {COUNT_FILE} (a build without it?)'
-    except (OSError, ValueError):
-        return f'cannot read {path}'
-    if not isinstance(data, dict) or data.get('version') != 1:
-        return f'{COUNT_FILE} is not a version this hook reads'
-    if not _count(pid) or data.get('pid') != pid:
-        return f'{COUNT_FILE} is from another T3 process'
-    try:
-        written = datetime.datetime.fromisoformat(str(data.get('writtenAt')).replace('Z', '+00:00'))
-        age = ((now or datetime.datetime.now(datetime.timezone.utc)) - written).total_seconds()
-    except (TypeError, ValueError):
-        return f'{COUNT_FILE} has no time it was written'
-    if not -30 <= age <= STALE_SECONDS:
-        return f'{COUNT_FILE} is stale ({round(age)} s old)'
-    slots = data.get('slots')
-    if slots is None:
-        return 'T3\'s agent slots are off, or it could not count them'
-    if not isinstance(slots, dict) or not _count(slots.get('used')) \
-            or not (slots.get('max') is None or (_count(slots['max']) and slots['max'] > 0)):
-        return f'{COUNT_FILE} holds no count this hook reads'
-    return {'used': slots['used'], 'max': slots['max']}
+        reader = _slot_count()
+    except Exception as e:   # noqa: BLE001 - a copy without the reader counts processes and says why
+        return f'cannot load the kit\'s slot count reader ({type(e).__name__})'
+    return reader.read(c['t3ServerState'], now)
 
 
 def counted(c):
