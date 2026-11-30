@@ -2532,6 +2532,8 @@ switch.
   by script before a delegated agent starts.
 - [model-policy.md](model-policy.md): which part checks each route an agent picks a model on, a
   check an agent cannot turn off, and the way back.
+- [tooling-tests.md](tooling-tests.md): the one place for tooling test rules (upstream's
+  baseline, is a test worth keeping, a few core tests per tool, where tests live).
 - [owner-questions.md](owner-questions.md): what an owner question says (recommendation first,
   options with their cost, if no answer, not checked), its check, and the decision brief.
 - [`.github/fork-fleet.md`](../../.github/fork-fleet.md): the fleet runners and `CI_RUNNERS`.

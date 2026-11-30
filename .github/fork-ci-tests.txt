@@ -85,6 +85,7 @@
 .github/scripts/fork-temp-files.test.sh
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
 .github/scripts/fork-setup-copy-check.test.cjs
+.github/scripts/fork-test-names-check.test.cjs
 .github/scripts/fork-test-seconds.test.cjs
 .github/scripts/fork-test-shards.test.cjs
 .github/scripts/fork-tests-drift.test.cjs
