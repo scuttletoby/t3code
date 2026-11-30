@@ -33,13 +33,15 @@ Every kit follows the same pattern:
 | [review](review/README.md)                   | A review skill for the merge gate: lenses picked by changed paths, the state question, a comment format checked against the gate's parser, a model eval; no installer, used from a checkout                                                     |
 | [schedule-kick](schedule-kick/README.md)     | `schedule-kick`: start scheduled GitHub workflows on time by `workflow_dispatch` when no run exists for the slot; timer every 5 minutes (Linux, systemd)                                                                                        |
 | [slot-filler](slot-filler/README.md)         | `slot-filler`: start queued agent tasks (writers, lenses rendered when CI goes green) into free slots per machine, within caps, capacity (per kind or per item) and usage meters; timer every minute (Linux, systemd)                           |
+| [toolfit](toolfit/README.md)                 | The tool-fit report: a skill that rates each feedback loop agents have (build, test, run, see, measure, reach) with evidence and proposes tools for the gaps; `toolfit check` for its format; no installer                                      |
 | [update-policy](update-policy/README.md)     | Restart only when idle at the quiet hour (dev, personal), alert only (live); daily baseline and exposure (KEV, EPSS) checks that report only drift and what needs action (Linux, Debian/Ubuntu, systemd)                                        |
 
 [common](common/README.md) is code the kits share, copied into each kit's version folder: the loader of the one
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
 bootstrap of the agent-guards, claude-login, cleaner, gardener, golive, schedule-kick and update-policy kits.
 
-[review](review/README.md), [labels](labels/README.md), [placement-facts](placement-facts/README.md) and
-[claude-settings](claude-settings/README.md) have no installer: review is a skill, docs and tools an agent uses from a
-checkout of the fork, beside the merge gate whose parser it imports; placement-facts holds example scripts a person
-copies and edits; claude-settings is one command run from a checkout.
+[review](review/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
+[placement-facts](placement-facts/README.md) and [claude-settings](claude-settings/README.md) have no installer: review
+is a skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports;
+toolfit is a skill and the checker of the report it writes, also used from a checkout; placement-facts holds example
+scripts a person copies and edits; claude-settings is one command run from a checkout.
