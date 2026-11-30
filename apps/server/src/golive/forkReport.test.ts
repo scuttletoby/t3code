@@ -1179,6 +1179,8 @@ describe("__fork-report settings", () => {
     accountThreadRules:
       "rules per thread; only narrows accountOrder (counted): a pinned or paused thread is not moved",
     hostTools: "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
+    hostToolsOutsideInput:
+      "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
     roleQuestionsWait: "role questions: settings only so far; no provider reads it yet (#808)",
   };
 

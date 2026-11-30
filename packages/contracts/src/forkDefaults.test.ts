@@ -99,6 +99,7 @@ describe("settings saved by an older build", () => {
         "server.childPullRequestWatch",
         "server.lanes",
         "server.hostTools",
+        "server.hostToolsOutsideInput",
         "server.roleQuestionsWait",
         "projectOverride.waitChecks",
         "projectOverride.mcpProfile",

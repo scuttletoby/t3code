@@ -292,6 +292,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "hostToolsOutsideInput",
+    default: {},
+    off: true,
+    reason: "No thread is marked outside input; host tools are still off for every project.",
+    decidedIn: "#885",
+  },
+  {
+    scope: "server",
     key: "roleQuestionsWait",
     default: true,
     off: true,

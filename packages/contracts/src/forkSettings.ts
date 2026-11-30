@@ -11,7 +11,13 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedString } from "./baseSchemas.ts";
 import { HandoffSettingsFromSettingsFile, HandoffSettingsPatch } from "./handoff.ts";
-import { HostToolsSettingsFromSettingsFile, HostToolsSettingsPatch } from "./forkHostTools.ts";
+import {
+  HOST_TOOLS_OUTSIDE_INPUT_MAX,
+  HostToolsOutsideInputFromSettingsFile,
+  HostToolsOutsideInputPatch,
+  HostToolsSettingsFromSettingsFile,
+  HostToolsSettingsPatch,
+} from "./forkHostTools.ts";
 import {
   MCP_CARRIED_PROFILES_APPLY,
   MCP_PROFILE_ALL,
@@ -195,6 +201,11 @@ export const ForkServerSettingsFields = {
    */
   hostTools: HostToolsSettingsFromSettingsFile,
   /**
+   * Host tools (issue 885): threads marked outside input, which get the read tools at most, as do
+   * the threads they start; none. A value written another way reads so that no thread loses its mark.
+   */
+  hostToolsOutsideInput: HostToolsOutsideInputFromSettingsFile,
+  /**
    * A role thread's question call waits for the owner, as upstream's does (issue 808). `false` keeps
    * it as an open owner question and the call returns "not answered yet" at once.
    */
@@ -258,6 +269,8 @@ export const ForkServerSettingsPatchFields = {
   lanes: Schema.optionalKey(LanesSettingsPatch),
   /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
   hostTools: Schema.optionalKey(HostToolsSettingsPatch),
+  /** Strict ids; `true` marks a thread, `null` removes its mark. */
+  hostToolsOutsideInput: Schema.optionalKey(HostToolsOutsideInputPatch),
   roleQuestionsWait: Schema.optionalKey(Schema.Boolean),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
@@ -323,6 +336,9 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
   // sees the value that is saved; two saves at once, the last one wins.
   hostTools: "replace",
+  // One mark per entry, so two saves for different threads keep both: a stale whole-value save
+  // could otherwise remove a mark, which gives its thread the write tools back.
+  hostToolsOutsideInput: { replaceEntries: { maxEntries: HOST_TOOLS_OUTSIDE_INPUT_MAX } },
   roleQuestionsWait: "replace",
 };
 
