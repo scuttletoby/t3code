@@ -264,9 +264,12 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   is the new one). The move counts for "once per reset window" as a handoff's does, so a thread
   moved in this window waits for its reset instead. It takes an agent slot like upstream's resume;
   refused, it asks again next minute. A handoff thread is the handoff's
-  ([handoff.md](handoff.md#on-the-account-order)); with no order, no account with room or a failed
-  send, upstream's resume runs at the reset as before. A thread pinned to its account is not
-  covered yet.
+  ([handoff.md](handoff.md#on-the-account-order)). Upstream's resume at the reset runs as before
+  for a thread pinned or paused to its account
+  ([`server.accountThreadRules`](#serveraccountthreadrules)), a delegated thread (only upstream's
+  resume keeps its result going to the parent's task), a run that owes a structured result, and
+  with no order, no account with room, a failed send, or a message the person sent since the stop.
+  The account that counts as spent is the one the stopped run ran on.
 - `delegate_task` on this server, the usage-limit resume and the thread handoff
   ([handoff.md](handoff.md#on-the-account-order)) read an order.
 - An agent's `t3_thread_launch` (from a thread on this server) that names no model follows the
@@ -303,7 +306,9 @@ on its account as `pin` does. The rule is about the order only: a handoff's own 
 still names the new session's account.
 
 The rule is read by the moves that take an existing thread off its account: the thread handoff
-([handoff.md](handoff.md#on-the-account-order)). New work (`delegate_task` children and the threads
+([handoff.md](handoff.md#on-the-account-order)) and the usage-limit resume on the next account
+([`server.accountOrder`](#serveraccountorder)), which leaves a pinned or paused thread to upstream's
+resume at the reset. New work (`delegate_task` children and the threads
 an agent creates) starts on a new thread, so a parent's rule does not reach it.
 
 Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null` in a save removes

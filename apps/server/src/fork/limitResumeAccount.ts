@@ -1,13 +1,17 @@
 /**
  * Fork (issue 881): a thread stopped at its account's limit, its upstream resume armed, resumes
- * now on the first account in the order with room that lists its model, not at the reset. A
- * handoff thread is the handoff's; no order or no room leaves upstream's resume. Docs: README.md.
+ * now on the first account in the order with room that lists its model, not at the reset. Left to
+ * upstream: handoff, pinned, paused and delegated threads, no order or no room. Docs: README.md.
  */
 import {
+  accountThreadRuleOf,
   CommandId,
+  isDelegatedAppThread,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Command,
+  type OrchestrationV2Run,
   type ProviderInstanceId,
   type RunId,
   type ServerProvider,
@@ -51,7 +55,7 @@ const LOOK_AHEAD_MS = 8 * 24 * 60 * 60_000;
 export interface LimitMoveInput {
   /** The order that applies to the thread's project (`orderThatApplies`); empty or absent: none. */
   readonly order: ReadonlyArray<ProviderInstanceId> | undefined;
-  /** What the thread ran on when its run stopped at the limit. */
+  /** What the stopped run ran on (its own account, not the thread's pick since). */
   readonly selection: ModelSelection;
   /** When that limit resets (the failure's `resetAt`, which upstream's resume waits for). */
   readonly resetAt: string;
@@ -157,6 +161,28 @@ export function earlyResumeDue(
   return { runId: thread.latestRunId, resetAt: thread.usageLimitResetAt };
 }
 
+/**
+ * Why upstream's resume keeps this thread, or null. Only upstream's `usageLimitContinuationOfRunId`
+ * (refused before the reset) links a delegated run to the parent's task and carries `outputSchema`.
+ */
+function keptOnUpstream(
+  current: Pick<ServerSettingsValue, "accountThreadRules">,
+  thread: Pick<OrchestrationV2AppThread, "id" | "lineage" | "delegatedFrom" | "providerInstanceId">,
+  run: Pick<OrchestrationV2Run, "providerInstanceId" | "outputSchema">,
+): string | null {
+  const rule = accountThreadRuleOf(current.accountThreadRules, thread.id);
+  if (rule === "pin") return "the thread is pinned to its account (accountThreadRules)";
+  if (rule === "pause")
+    return "the thread's rule is pause (accountThreadRules), which never moves it";
+  if (isDelegatedAppThread(thread))
+    return "a delegated thread resumes on its account, so its result still reaches its parent's task";
+  if (run.outputSchema !== undefined)
+    return "the stopped run owes a structured result, which only upstream's resume carries";
+  if (thread.providerInstanceId !== run.providerInstanceId)
+    return `the thread runs on ${thread.providerInstanceId} now, not ${run.providerInstanceId}, where its run stopped`;
+  return null;
+}
+
 /** The resume on the new account; one id per stopped run and reset, so a repeat stores nothing. */
 export function limitMoveCommand(
   threadId: ThreadId,
@@ -196,9 +222,10 @@ export const make = Effect.gen(function* () {
   const moves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   let lastCheckMs = Number.NEGATIVE_INFINITY;
-  // The last cause logged per thread, and the resumes whose send failed (left to upstream).
+  // The last cause logged per thread, and each thread's resume whose send failed (left to
+  // upstream). Both drop a thread once upstream no longer lists it as an armed resume.
   const told = new Map<ThreadId, string>();
-  const failed = new Set<string>();
+  const failed = new Map<ThreadId, CommandId>();
   const tellOnce = (threadId: ThreadId, why: string) =>
     told.get(threadId) === why
       ? Effect.void
@@ -211,6 +238,16 @@ export const make = Effect.gen(function* () {
           ),
         );
 
+  // The stopped run with its thread, while it is still the thread's newest run (a send since, run
+  // or queued, has a higher ordinal) and still failed.
+  const stoppedRun = (threadId: ThreadId, runId: RunId) =>
+    projections.getThreadRecords(threadId, ["runs"], { latestRunLimit: 1 }).pipe(
+      Effect.map(({ thread, runs }) => {
+        const run = runs.at(-1);
+        return run?.id === runId && run.status === "failed" ? { thread, run } : null;
+      }),
+    );
+
   const checkThread = Effect.fn("LimitResumeAccount.checkThread")(function* (
     current: ServerSettingsValue,
     candidate: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -219,13 +256,18 @@ export const make = Effect.gen(function* () {
     if (Option.isNone(pacer)) return;
     const due = earlyResumeDue(candidate, nowMs);
     if (due === null) return;
-    const thread = yield* projections.getThread(candidate.id);
+    const stopped = yield* stoppedRun(candidate.id, due.runId);
+    if (stopped === null) return;
+    const { thread, run } = stopped;
+    const kept = keptOnUpstream(current, thread, run);
+    if (kept !== null) return yield* tellOnce(thread.id, kept);
     const handoff = yield* threadHandoff(current, thread);
     // The handoff service moves a handoff thread that stopped at the limit (docs/fork/handoff.md).
     if (handoff.mode === "handoff" && handoff.blocked === null) return;
     const order = AccountOrder.orderThatApplies(current, thread.projectId);
     if (order === undefined || order.length === 0) return;
-    const selection = thread.modelSelection;
+    // The run that stopped, on the account that stopped it (a pick made since is not spent).
+    const selection: ModelSelection = { ...run.modelSelection, instanceId: run.providerInstanceId };
     const states = new Map(
       yield* Effect.forEach(order, (id) =>
         pacer.value.paceOf(id).pipe(
@@ -257,7 +299,7 @@ export const make = Effect.gen(function* () {
     if (plan === null) return;
     if (plan.type === "stay") return yield* tellOnce(thread.id, plan.why);
     const command = limitMoveCommand(thread.id, due, plan);
-    if (failed.has(command.commandId)) return;
+    if (failed.get(thread.id) === command.commandId) return;
     const slot = yield* admitSend(gate, {
       callerThreadId: thread.id,
       threadId: thread.id,
@@ -266,10 +308,12 @@ export const make = Effect.gen(function* () {
       place: { key: command.commandId },
     });
     if (slot.type === "refuse") return yield* tellOnce(thread.id, reasonHere(slot.refusal));
+    // Read again last: a message the person sent since the first read already started a run.
+    if ((yield* stoppedRun(thread.id, due.runId)) === null) return;
     const sent = yield* threads.dispatch(command).pipe(
       Effect.as(true),
       Effect.catchCause((cause) =>
-        Effect.sync(() => failed.add(command.commandId)).pipe(
+        Effect.sync(() => failed.set(thread.id, command.commandId)).pipe(
           Effect.andThen(
             Effect.logWarning(
               "usage-limit resume on the next account failed; it waits for the reset",
@@ -317,6 +361,9 @@ export const make = Effect.gen(function* () {
         autoResume: false,
         snooze: false,
       });
+      const listed = new Set(candidates.map((candidate) => candidate.id));
+      for (const threadId of told.keys()) if (!listed.has(threadId)) told.delete(threadId);
+      for (const threadId of failed.keys()) if (!listed.has(threadId)) failed.delete(threadId);
       for (const candidate of candidates) {
         yield* checkThread(current, candidate, nowMs).pipe(
           Effect.catchCause((cause) =>

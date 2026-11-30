@@ -1,8 +1,7 @@
 /**
- * Fork (issue 881): a thread stopped at its account's limit with its resume armed resumes now on
- * the next account in the order with room. Paces come from the real `paceInstance`. The state
- * cases: no order (old and empty settings) sends nothing; a sweep read again sends the same id
- * once; a move kept for the window holds the thread; a failed send is left to upstream's resume.
+ * Fork (issue 881): the usage-limit resume on the next account in the order. Paces come from the
+ * real `paceInstance`; the sweep runs over mocked services (no order, repeats, held moves, failed
+ * sends, pinned / paused / delegated threads, a run started since the read).
  */
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -11,6 +10,7 @@ import {
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
+  type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -265,15 +265,22 @@ describe("limitMoveCommand", () => {
 interface World {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly settings?: Partial<ServerSettingsValue>;
-  readonly candidates?: ReadonlyArray<Candidate>;
+  readonly candidates?: ReadonlyArray<Candidate> | ((sweep: number) => ReadonlyArray<Candidate>);
   readonly failSend?: boolean;
   readonly lastMove?: AccountMove | null;
+  /** The thread as read (over a top-level thread on MAIN). */
+  readonly thread?: Partial<OrchestrationV2AppThread>;
+  /** The stopped run as read (over RUN, failed, on MAIN). */
+  readonly run?: Partial<OrchestrationV2Run>;
+  /** From this read of the thread's runs on (0-based), a newer run is the thread's latest. */
+  readonly newerRunFromRead?: number;
 }
 
 const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
   const sent: Array<OrchestrationV2Command> = [];
   const kept: Array<AccountMove> = [];
   let attempts = 0;
+  let runReads = 0;
   const reads: Array<{
     readonly nowMs: number;
     readonly autoResume: boolean;
@@ -288,14 +295,41 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
             autoResume: options.autoResume,
             snooze: options.snooze,
           });
-          return world.candidates ?? [armed()];
+          const candidates = world.candidates ?? [armed()];
+          return typeof candidates === "function" ? candidates(reads.length - 1) : candidates;
         }),
-      getThread: (threadId) =>
-        Effect.succeed({
-          id: threadId,
-          projectId: PROJECT,
-          modelSelection: onMain,
-        } as unknown as OrchestrationV2AppThread),
+      getThreadRecords: (threadId, fields, filter) =>
+        Effect.sync(() => {
+          assert.deepStrictEqual([fields, filter], [["runs"], { latestRunLimit: 1 }]);
+          const read = runReads++;
+          const stopped = {
+            id: RUN,
+            status: "failed",
+            providerInstanceId: MAIN,
+            modelSelection: onMain,
+            ...world.run,
+          } as unknown as OrchestrationV2Run;
+          const newer = {
+            ...stopped,
+            id: RunId.make("run-2"),
+            status: "queued",
+          } as unknown as OrchestrationV2Run;
+          return {
+            thread: {
+              id: threadId,
+              projectId: PROJECT,
+              providerInstanceId: MAIN,
+              modelSelection: onMain,
+              lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+              ...world.thread,
+            } as unknown as OrchestrationV2AppThread,
+            runs: [
+              world.newerRunFromRead !== undefined && read >= world.newerRunFromRead
+                ? newer
+                : stopped,
+            ],
+          } as never;
+        }),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       dispatch: (command) =>
@@ -469,6 +503,107 @@ describe("the sweep", () => {
       assert.strictEqual(attempts, 1);
       assert.strictEqual(sent.length, 0);
       assert.deepStrictEqual(kept, []);
+    }),
+  );
+
+  it.effect("a thread pinned or paused to its account is not moved", () =>
+    Effect.gen(function* () {
+      for (const rule of ["pin", "pause"] as const) {
+        const { sent, kept } = yield* runSweeps(
+          { providers: spentMain, settings: { accountThreadRules: { [THREAD]: rule } } },
+          1,
+        );
+        assert.strictEqual(sent.length, 0, rule);
+        assert.deepStrictEqual(kept, [], rule);
+      }
+      const follows = yield* runSweeps(
+        { providers: spentMain, settings: { accountThreadRules: { [THREAD]: "follow" } } },
+        1,
+      );
+      assert.strictEqual(follows.sent.length, 1);
+    }),
+  );
+
+  it.effect(
+    "a delegated thread, or a run that owes a structured result, keeps upstream's resume",
+    () =>
+      Effect.gen(function* () {
+        const subagent = yield* runSweeps(
+          {
+            providers: spentMain,
+            thread: {
+              lineage: {
+                rootThreadId: ThreadId.make("parent"),
+                parentThreadId: ThreadId.make("parent"),
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+          1,
+        );
+        assert.strictEqual(subagent.sent.length, 0);
+        const remote = yield* runSweeps(
+          {
+            providers: spentMain,
+            thread: { delegatedFrom: {} } as unknown as Partial<OrchestrationV2AppThread>,
+          },
+          1,
+        );
+        assert.strictEqual(remote.sent.length, 0);
+        const schema = yield* runSweeps(
+          { providers: spentMain, run: { outputSchema: { type: "object" } } },
+          1,
+        );
+        assert.strictEqual(schema.sent.length, 0);
+      }),
+  );
+
+  it.effect("the account that stopped the run is the spent one, not the thread's pick since", () =>
+    Effect.gen(function* () {
+      // The run stopped on SECOND; the composer now shows MAIN, which has room.
+      const { sent, kept } = yield* runSweeps(
+        {
+          providers: [provider(MAIN, 10), provider(SECOND, 100)],
+          thread: { providerInstanceId: SECOND, modelSelection: onMain },
+          run: {
+            providerInstanceId: SECOND,
+            modelSelection: { instanceId: SECOND, model: MODEL },
+          },
+        },
+        1,
+      );
+      assert.strictEqual(sent.length, 1);
+      const command = sent[0]!;
+      if (command.type !== "message.dispatch") return assert.fail("expected a send");
+      assert.deepStrictEqual(command.modelSelection, { instanceId: MAIN, model: MODEL });
+      assert.include(command.text, `${SECOND} reached its usage limit`);
+      assert.deepStrictEqual(kept, [{ from: SECOND, to: MAIN, at: at(0), until: RESET_AT }]);
+    }),
+  );
+
+  it.effect("a run the person started since the read is not followed by a second one", () =>
+    Effect.gen(function* () {
+      // The first read sees the stopped run; the read just before the send sees a newer one.
+      const late = yield* runSweeps({ providers: spentMain, newerRunFromRead: 1 }, 1);
+      assert.strictEqual(late.attempts, 0);
+      assert.deepStrictEqual(late.kept, []);
+      const early = yield* runSweeps({ providers: spentMain, newerRunFromRead: 0 }, 1);
+      assert.strictEqual(early.attempts, 0);
+    }),
+  );
+
+  it.effect("a thread no longer armed is forgotten: armed again, its resume is tried again", () =>
+    Effect.gen(function* () {
+      const { attempts } = yield* runSweeps(
+        {
+          providers: spentMain,
+          failSend: true,
+          candidates: (sweep) => (sweep === 1 ? [] : [armed()]),
+        },
+        3,
+        MINUTE,
+      );
+      assert.strictEqual(attempts, 2);
     }),
   );
 });
