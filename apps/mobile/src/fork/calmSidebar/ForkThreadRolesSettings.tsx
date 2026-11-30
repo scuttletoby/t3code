@@ -39,10 +39,9 @@ export function ForkThreadRolesSettings() {
         const rows = roleSettingsRows({
           roles: environment.serverConfig?.settings.threadRoles,
           threads: shells.filter((thread) => thread.environmentId === environmentId),
-          // A scratch project gets no orchestrator; its threads may still be the assistant.
-          projects: projects.filter(
-            (project) => project.environmentId === environmentId && project.isScratch !== true,
-          ),
+          // A scratch project gets no orchestrator (roleSlots lists its pointer as a leftover, by
+          // its title); its threads may still be the assistant.
+          projects: projects.filter((project) => project.environmentId === environmentId),
         });
         const canWrite = writable.has(environmentId);
         return (
