@@ -97,6 +97,7 @@ describe("settings saved by an older build", () => {
         "server.assistant",
         "server.stopFinishedChildren",
         "server.childPullRequestWatch",
+        "server.limitReportOnce",
         "server.lanes",
         "server.hostTools",
         "projectOverride.waitChecks",
@@ -167,6 +168,7 @@ describe("settings saved by an older build", () => {
       assistant: { enabled: true },
       stopFinishedChildren: { enabled: true },
       childPullRequestWatch: true,
+      limitReportOnce: true,
       accountOrder: ["claude_second", "claude_main"],
     };
     const settings = decodeServerFile(saved);

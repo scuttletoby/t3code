@@ -110,6 +110,8 @@ export interface ForkReport {
       readonly stopFinishedChildren: "on" | "off";
       /** Watching a pull request a delegated child links, for its parent. */
       readonly childPullRequestWatch: "on" | "off";
+      /** Reporting a delegated task's usage-limit stop to its parent once per account and window. */
+      readonly limitReportOnce: "on" | "off";
     };
     readonly featuresOn: ReadonlyArray<string>;
     /**
@@ -552,6 +554,7 @@ function readSettings(
     activityProbe: onOff("activityProbe"),
     stopFinishedChildren: onOff("stopFinishedChildren"),
     childPullRequestWatch: onOff("childPullRequestWatch"),
+    limitReportOnce: onOff("limitReportOnce"),
   } as const;
   return {
     settings: {

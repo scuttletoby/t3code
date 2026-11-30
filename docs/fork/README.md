@@ -73,6 +73,7 @@ no section below. "Off" means the default leaves the machine as upstream's would
 | [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 | [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
 | [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
+| [`server.limitReportOnce`](#serverlimitreportonce)                           | `false`                                 | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
 | [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
 | [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
 | [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
@@ -1868,6 +1869,30 @@ to watch every pull request its children open, or it does not hear when CI ends 
 
 Switch on in `settings.json`: `"childPullRequestWatch": true` (read at each list change, no
 restart).
+
+### `server.limitReportOnce`
+
+A delegated task that stops on a usage limit wakes its parent once per account and reset window,
+not once per task. Without it, every task of a parent that runs out on the same account wakes the
+parent with the same "out of usage" news.
+
+- The first task of a parent that stops on a usage limit of an account wakes the parent as upstream
+  does. The parent's record for that account is kept until the account's reset time (with no
+  usable reset time: for 60 minutes after the stop).
+- A later task of the same parent that stops on the same account before then is marked delivered
+  and does not wake the parent. Its result is still there: `task_status` and a blocking `wait`
+  list it as before. A blocking `wait` that is still waiting gets it as upstream gives it.
+- The account is the login, not the instance: two instances signed in to one account share one
+  report. An instance whose login is not known counts as its own account.
+- A later reset time (say the weekly window ran out after the 5-hour one), another account, another
+  parent, or an ended window wakes the parent again. A task that stops for any other reason is
+  delivered as upstream delivers it.
+- The records are kept in `limit-reports.json` in the server's state folder. A record counts only
+  once the reported task's delivery is stored, so a delivery that failed or a restart before it
+  never keeps the next stop quiet. A file that cannot be read, or a write that fails, reports the
+  stop as upstream would.
+
+Switch on in `settings.json`: `"limitReportOnce": true` (read at each stop, no restart).
 
 ### `server.lanes`
 

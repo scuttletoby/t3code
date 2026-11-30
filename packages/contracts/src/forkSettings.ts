@@ -167,6 +167,8 @@ export const ForkServerSettingsFields = {
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
   /** A pull request a delegated child links is watched for its parent (issue 851); off. */
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** A delegated task's usage-limit stop is reported to its parent once per account and window (issue 881); off. */
+  limitReportOnce: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
   /**
@@ -227,6 +229,7 @@ export const ForkServerSettingsPatchFields = {
   /** Strict: a save refuses a bad value or an unknown field. */
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
+  limitReportOnce: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
   /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
@@ -288,6 +291,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
   childPullRequestWatch: "replace",
+  limitReportOnce: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
   // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
