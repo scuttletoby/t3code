@@ -1,21 +1,28 @@
 /**
- * Fork (prompt mirror): what a parent thread's open delegated tasks wait on, as read-only banners
- * (`GET /api/fork/prompt-mirror`), joined into both ChatView banner lists. Read on each thread
- * change and polled, since a child's prompt need not change the parent's shell. Primary only.
- * A question or approval upstream already shows answerable in this parent is left to it.
+ * Fork (prompt mirror): a parent's open delegated tasks' prompts as banners in both ChatView lists,
+ * read on each thread change and polled (a child's prompt need not change the parent's shell).
+ * Prompts upstream already shows answerable here are left to it; a secret or link card of a task on
+ * a connected machine holds the task's own card. Primary only.
  */
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
-import type { MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
-import { useEffect, useState } from "react";
+import { createElement, useEffect, useState } from "react";
 
 import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entities";
 import { useConnectedEnvironmentIds } from "../../../state/environments";
 import { environmentThreadDetails } from "../../../state/threads";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
+import { PromptMirrorAnswer, PromptMirrorMachineName } from "./PromptMirrorAnswer";
+import { answerHere } from "./promptMirrorAnswer.logic";
 import type { PromptMirrorRead } from "./promptMirrorApi";
-import { entriesNotShownHere, isNotKnown, promptMirrorItems } from "./promptMirrorItems";
+import {
+  entriesNotShownHere,
+  isNotKnown,
+  type PromptMirrorAnswerCard,
+  promptMirrorItems,
+} from "./promptMirrorItems";
 
 /**
  * While cards of open prompts show: they go once their prompt is answered, which the parent's shell
@@ -67,6 +74,23 @@ const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("fork-prompt-mirror-run-stop:empty"),
 );
+
+/** The task's own card, for a card answered from this app (the parent's machine or a connected one). */
+export function promptMirrorAnswerCard(
+  parent: ScopedThreadRef,
+  connected: ReadonlyArray<EnvironmentId>,
+): PromptMirrorAnswerCard {
+  return (entry) => {
+    const answer = answerHere(entry, parent, connected);
+    if (answer === null) return null;
+    return {
+      card: createElement(PromptMirrorAnswer, { answer }),
+      machine: createElement(PromptMirrorMachineName, {
+        environmentId: answer.threadRef.environmentId,
+      }),
+    };
+  };
+}
 
 export function useForkPromptMirrorItems(
   threadRef: ScopedThreadRef | null,
@@ -122,14 +146,17 @@ export function useForkPromptMirrorItems(
     };
   }, [key, environmentId, threadId, changed]);
 
+  if (environmentId === null || threadId === null) return NONE;
   const connectedSet = new Set(connected);
-  const kept =
-    environmentId === null
-      ? entries
-      : entriesNotShownHere(entries, environmentId, {
-          children: shownHere,
-          connected: connectedSet,
-          childQuestionsHidden,
-        });
-  return kept.length === 0 ? NONE : promptMirrorItems(kept, connectedSet);
+  const kept = entriesNotShownHere(entries, environmentId, {
+    children: shownHere,
+    connected: connectedSet,
+    childQuestionsHidden,
+  });
+  if (kept.length === 0) return NONE;
+  return promptMirrorItems(
+    kept,
+    connectedSet,
+    promptMirrorAnswerCard({ environmentId, threadId }, connected),
+  );
 }
