@@ -126,6 +126,12 @@ Each step is done by another agent than the author.
    - An override covers lens reads; it clears a blocker or major, and waives a required approach lens, only when its
      author is in the review block's `override_authors` (empty by default). An orchestrator's override never replaces
      the approach lens.
+   - **A vouch is only a vouch.** The orchestrator's override vouches for a read and nothing more: it never clears a
+     finding and never passes the round cap. While agents post as the owner's login, the gate cannot tell such a vouch
+     from a person's decision, so a project lists no login in `override_authors` until its agents post under their own
+     GitHub App identity: a listed login's override clears every lens report older than it, blockers too. Until then a
+     blocker or major is cleared only by a new lens round on a fixed head, or the owner decides (merges by hand or
+     closes the pull request); the gate's held line says so and never asks an agent for an override.
    - A note between rounds that is no lens report starts with `not a lens:` (COMMENTS.md).
    - **No round past the limit.** A fix after the last lens round (`lens_rounds` used up) that is not nit-only, for
      example a minor of the last round fixed in code with `minors: same-round`, gets no new lens round: the
