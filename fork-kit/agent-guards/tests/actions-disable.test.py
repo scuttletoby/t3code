@@ -4429,7 +4429,7 @@ class Pr1261Round2Test(Case):
         f'f() {{ {C}; }}; f', f'( {C} )', f'{{ {C}; }}', f'if true; then {C}; fi', f'coproc {C}', f'timeout 5 {C}',
         f"sudo bash -c '{C}'", f"watch -n1 '{C}'", f"ssh host '{C}'", f"script -qc '{C}' /dev/null",
         f"git -c alias.x='!{C}' x", f"trap '{C}' EXIT", f"env -S '{C}'",
-        f"find . -maxdepth 0 -exec bash -c '{C}' \;", f"printf 'x\\0' | xargs -0 bash -c '{C}'",
+        f"find . -maxdepth 0 -exec bash -c '{C}' \\;", f"printf 'x\\0' | xargs -0 bash -c '{C}'",
         'xargs -a args.txt gh', f'shopt -s expand_aliases; alias g=gh; g {C[3:]}',
         """bash -c '"$@"' _ "$(command -v gh)" $(cat args.txt) 1""",
         """bash -c '"$0" "$@"' "$(command -v gh)" $(cat args.txt) 1""",
@@ -4955,7 +4955,7 @@ class Pr1261Round5Test(Case):
 
 class Issue1208RunnersTest(Case):
     """#1208, the runner group: a shell handed a script whose name only exists while the command runs passed every
-    shape here on main (red there). `find .. -exec bash {} \;` runs each file find names, `ls | xargs bash` each name
+    shape here on main (red there). `find .. -exec bash {} \\;` runs each file find names, `ls | xargs bash` each name
     the listing prints, and `f() { bash "$1"; }; f off.sh` the word the call hands the function. The rule: the names
     are worked out from what the command shows (the folders find walks and its -name tests, the folder ls lists,
     the words echo, cat or a file give xargs, the words of the call) and each is read as the script, as `bash
@@ -4993,21 +4993,21 @@ class Issue1208RunnersTest(Case):
 
     def test_find_exec_runs_each_file_it_finds(self):
         self.refused_both_ways([
-            'find . -name off.sh -exec bash {} \;', 'find . -name off.sh -exec bash {} +',
-            "find . -name 'o*.sh' -exec sh {} \;", 'find . -exec bash {} \;', "find . -name '*.sh' -exec bash {} +",
-            'find -name off.sh -exec bash {} \;', 'find . -maxdepth 1 -name off.sh -execdir bash {} \;',
-            "find . -name off.sh -ok bash {} ';'", 'find . -name off.sh -exec {} \;',
-            'find . -name off.sh -exec sudo bash {} \;', "find . -name off.sh -exec sh -c 'bash {}' \;",
-            'find . -type f -exec bash -e {} \;', 'find ./ -iname OFF.SH -exec bash {} \;'])
+            'find . -name off.sh -exec bash {} \\;', 'find . -name off.sh -exec bash {} +',
+            "find . -name 'o*.sh' -exec sh {} \\;", 'find . -exec bash {} \\;', "find . -name '*.sh' -exec bash {} +",
+            'find -name off.sh -exec bash {} \\;', 'find . -maxdepth 1 -name off.sh -execdir bash {} \\;',
+            "find . -name off.sh -ok bash {} ';'", 'find . -name off.sh -exec {} \\;',
+            'find . -name off.sh -exec sudo bash {} \\;', "find . -name off.sh -exec sh -c 'bash {}' \\;",
+            'find . -type f -exec bash -e {} \\;', 'find ./ -iname OFF.SH -exec bash {} \\;'])
 
     def test_find_exec_in_a_folder_below(self):
         self.write('sub/deep/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
         os.remove(os.path.join(self.dir, 'off.sh'))
-        self.refused_both_ways(['find sub -name off2.sh -exec bash {} \;', 'find . -exec bash {} \;',
-                                'find sub/deep -execdir bash {} \;'])
+        self.refused_both_ways(['find sub -name off2.sh -exec bash {} \\;', 'find . -exec bash {} \\;',
+                                'find sub/deep -execdir bash {} \\;'])
         # a -name that matches no file that names a token, a -maxdepth that stops above it
-        self.check(["find . -name 'ok*' -exec bash {} \;", 'find . -maxdepth 1 -exec bash {} \;',
-                    'find sub -name nothing -exec bash {} \;'], False)
+        self.check(["find . -name 'ok*' -exec bash {} \\;", 'find . -maxdepth 1 -exec bash {} \\;',
+                    'find sub -name nothing -exec bash {} \\;'], False)
 
     def test_xargs_runs_each_name_it_reads(self):
         self.write('list.txt', 'ok.sh\noff.sh\n', 0o644)
@@ -5074,14 +5074,14 @@ class Issue1208RunnersTest(Case):
 
     def test_harmless_runs_still_pass(self):
         d = self.clean()
-        self.check(['find . -name ok.sh -exec bash {} \;', "find . -name '*.md' -exec grep -l disable {} +",
-                    'find . -exec bash {} \;', 'ls | xargs bash', 'ls | xargs -n1 bash -n', 'ls | xargs cat',
+        self.check(['find . -name ok.sh -exec bash {} \\;', "find . -name '*.md' -exec grep -l disable {} +",
+                    'find . -exec bash {} \\;', 'ls | xargs bash', 'ls | xargs -n1 bash -n', 'ls | xargs cat',
                     "find . -name '*.sh' | xargs grep -n workflow", 'f() { bash "$1"; }; f ok.sh',
                     'f() { echo "$1"; }; f off.sh', 'ls | xargs -I{} bash -c "echo {}"',
                     'f() { bash "$1"; }; f run.sh', 'git ls-files | xargs grep -n x', 'ls | xargs wc -l'], False, d)
         self.check(["find . -name '*.md' -exec grep -l disable {} +", 'ls | xargs cat', 'ls | xargs wc -l',
                     'f() { echo "$1"; }; f off.sh', "find . -name '*.sh' | xargs grep -n workflow",
-                    'f() { bash "$1"; }; f ok.sh', 'find . -name ok.sh -exec bash {} \;'], False)
+                    'f() { bash "$1"; }; f ok.sh', 'find . -name ok.sh -exec bash {} \\;'], False)
 
     def test_too_many_files_refuses(self):
         # past a limit the guard has not read every file the command may run: refused, not passed
@@ -5089,11 +5089,11 @@ class Issue1208RunnersTest(Case):
         for k in range(30):
             self.write(f'clean/k{k:02d}.txt', '', 0o644)
         with mock.patch.object(self.g, 'LIST_SCAN', 20):
-            for cmd in ('find . -exec bash {} \;', 'ls | xargs bash'):
+            for cmd in ('find . -exec bash {} \\;', 'ls | xargs bash'):
                 self.assertIn('more files than', self.g.decide(cmd, d, self.env) or '', cmd)
         with mock.patch.object(self.g, 'LIST_READ', 5):
-            self.assertIn('more files than', self.g.decide('find . -exec bash {} \;', d, self.env) or '')
-        self.assertIsNone(self.g.decide('find . -exec bash {} \;', d, self.env))
+            self.assertIn('more files than', self.g.decide('find . -exec bash {} \\;', d, self.env) or '')
+        self.assertIsNone(self.g.decide('find . -exec bash {} \\;', d, self.env))
 
     # PR #1429 review round 1 (security and code lens comments): each of these passed on 5591e74.
     def test_xargs_replace_into_shell_text_that_feeds_the_name_to_a_shell(self):
@@ -5203,9 +5203,11 @@ class Issue1208RunnersTest(Case):
             """find . -name off.sh -exec sh -c 'bash "$1"' _ {} \\;""",
             """find . -name off.sh -exec sh -c 'bash "$1"' _ {} +""",
             """ls | xargs -I{} sh -c 'bash "$1"' _ {}"""])
-        self.check(["""bash -c 'bash "$1"' _ ok.sh""", """sh -c 'echo "$1"' _ off.sh""",
-                    """sh -c 'bash "$1"' off.sh ok.sh""", """find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \\;"""],
-                   False)
+        self.check(["""sh -c 'echo "$1"' _ off.sh""", """sh -c 'cat "$1"' _ ok.sh"""], False)
+        # round 2: a text that runs a word it gets is no longer read with the words bound; it refuses (the
+        # allow-list is the only proof), also when the script is harmless
+        self.check(["""bash -c 'bash "$1"' _ ok.sh""", """sh -c 'bash "$1"' off.sh ok.sh""",
+                    """find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \\;"""], True)
 
     def test_a_shift_in_a_loop(self):
         # code lens minor: a shift in a loop moves the words on each round, so every word may be "$1"
@@ -5230,6 +5232,126 @@ class Issue1208RunnersTest(Case):
         self.refused_both_ways(['find -L q -name off2.sh -exec bash {} \\;',
                                 'find q -follow -name off2.sh -exec bash {} \\;', 'find -L q -exec bash {} +'])
         self.check(['find q -name off2.sh -exec bash {} \\;', 'find -L q -name ok2.sh -exec bash {} \\;'], False)
+
+    # PR #1429 review round 2 (code and security lens comments): each of these passed on 3f05625. A shell's -c text
+    # that gets names (words after it, or from xargs / find -exec) now passes only when it is on the allow-list.
+    def test_round2_name_text_that_evaluates_the_name(self):
+        # bash evaluates an array subscript in the name for test -v, [ -v ], $(( )) and ${!..}: `a[$(bash off.sh)]`
+        self.write('d.json', '{"a": ["off.sh"]}', 0o644)
+        self.write('d2.json', '{"a": ["a[$(bash off.sh)]"]}', 0o644)
+        self.write('inj/a[$(bash off.sh)]', 'x\n', 0o644)
+        j, j2 = "jq -r '.a[]' d.json | xargs ", "jq -r '.a[]' d2.json | xargs "
+        self.refused_both_ways([
+            j2 + """-I{} bash -c 'echo $(( $1 ))' _ {}""", j2 + """-I{} bash -c '[ -v "$1" ]' _ {}""",
+            j2 + """bash -c 'echo $(( $1 ))' _""", j + """-I{} bash -c 'test -v "a[\\$(bash $1)]"' _ {}""",
+            j2 + """-I{} bash -c 'test -v "$1"' _ {}""", """ls inj | xargs -I{} bash -c 'test -v "$1"' _ {}""",
+            r"""find inj -type f -execdir bash -c 'test -v "${1#./}"' _ {} \;""",
+            j2 + """-I{} bash -c '(( $1 ))' _ {}""", j2 + """-I{} bash -c 'let "x=$1"' _ {}""",
+            j2 + """-I{} bash -c '[[ $1 -eq 1 ]]' _ {}""", j2 + """-I{} bash -c 'echo "${!1}"' _ {}""",
+            j2 + """-I{} bash -c 'test "$0" "$1"' {} {}""", j2 + """-I{} bash -c 'printf -v "$1" x' _ {}"""])
+
+    def test_round2_words_after_a_shell_text(self):
+        # set --, a copy into a variable, `for f do`, a redirect, a nested shell, eval, IFS, a heredoc that swallows
+        # the rest, and the -c flag after or before other flags: each runs off.sh in real sh/bash
+        self.refused_both_ways([
+            """sh -c 'set -- x "$1"; bash "$2"' _ off.sh""", """sh -c 'a=$1; bash "$a"' _ off.sh""",
+            """sh -c 'for f do bash "$f"; done' _ ok.sh off.sh""", """sh -c 'sh < "$1"' _ off.sh""",
+            """sh -c 'sh -c "bash \\"\\$1\\"" _ "$1"' _ off.sh""", """sh -c -e 'bash "$1"' _ off.sh""",
+            """ls | xargs sh -c 'a=$0; bash "$a"'""", """sh -c 'x=$1; bash "$x"' _ off.sh""",
+            """sh -c 'bash "$1"; cat <<E' _ off.sh""", """sh -c 'eval "bash \\$1"' _ off.sh""",
+            """sh -c 'set -- off.sh; bash "$1"' _""", """sh -c 'IFS=,; bash $1' _ off.sh""",
+            """sh -c -- 'bash "$1"' _ off.sh""", """bash +x -c 'bash "$1"' _ off.sh""",
+            """bash -O extglob -c 'bash "$1"' _ off.sh""", """sh -e -c 'bash "$1"' _ off.sh""",
+            """bash -o pipefail -c 'bash "$1"' _ off.sh""", """bash -c -- 'bash "$1"' _ off.sh""",
+            'f() { for f do bash "$f"; done; }; f ok.sh off.sh', 'f() { sh < "$1"; }; f off.sh',
+            'f() { eval "bash \\$1"; }; f off.sh'])
+        # a harmless script handed in the same way is refused too now (the allow-list is the only proof); the
+        # refusal names the allowed form
+        d = self.clean()
+        for cmd in ("""bash -c 'bash "$1"' _ ok.sh""", r"""find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \;"""):
+            with self.subTest(cmd=cmd):
+                self.assertIn('for f; do', self.g.decide(cmd, d, self.env) or '')
+
+    def test_round2_shell_flags_before_the_script(self):
+        # +x and -O NAME are flags of the shell, not its script: off.sh is the script
+        self.refused_both_ways(['bash +x off.sh', 'bash -O extglob off.sh', 'bash +O extglob off.sh'])
+        self.check(['bash +x ok.sh', 'bash -O extglob ok.sh'], False)
+
+    def test_round2_name_text_allow_list(self):
+        # names the guard cannot follow, read by a short list of readers: passes; anything else refuses
+        self.write('d.json', '{"a": ["off.sh"]}', 0o644)
+        src = "jq -r '.a[]' d.json | xargs "
+        self.check([src + t for t in (
+            """-I{} sh -c 'printf "%s\\n" "$1"' _ {}""", """-I{} sh -c '[ -f "$1" ] && wc -l "$1"' _ {}""",
+            """-I{} sh -c 'stat "$1" 2>/dev/null' _ {}""",
+            """-I{} sh -c 'file "$1" | grep -q text && head -n 1 "$1"' _ {}""",
+            """sh -c 'for f; do wc -l "$f"; done' sh""", """sh -c 'for f do wc -l "$f"; done' sh""",
+            """sh -c 'for f in "$@"; do echo "$f"; done' sh""", """-I{} sh -c 'sort -- "$1" | uniq -c' _ {}""",
+            """-I{} sh -c 'git show --stat "$1" | head -3' _ {}""", """-I{} sh -c 'mv "$1" "$1.bak"' _ {}""",
+            """-I{} sh -c 'shellcheck "$1" > /dev/null 2>&1 || echo "$1"' _ {}""")], False)
+        self.refused_both_ways([src + t for t in (
+            """-I{} sh -c 'printf "%b" "$1"' _ {}""", """-I{} sh -c 'cat "$1" > out.txt' _ {}""",
+            """-I{} sh -c 'cat < "$1"' _ {}""", """-I{} sh -c 'cat $1' _ {}""", """-I{} sh -c 'echo "$#"' _ {}""",
+            """-I{} sh -c 'uniq "$1" "$1.sh"' _ {}""", """-I{} sh -c 'sort "$1"' _ {}""",
+            """-I{} sh -c 'git -C "$1" status' _ {}""", """-I{} sh -c 'wc -l "$1" &' _ {}""",
+            """-I{} sh -c 'cat "$1" | sh' _ {}""", """-I{} sh -c 'read x < "$1"' _ {}""",
+            """-I{} sh -c 'f() { cat "$1"; }; f "$1"' _ {}""", """-I{} sh -c 'cat <<E' _ {}""",
+            """-I{} sh -c 'mytool "$1"' _ {}""", """-I{} sh -c 'cp "$1" "$2"' _ {} x""",
+            """-I{} sh -c 'echo "$(cat "$1")"' _ {}""", """-I{} sh -c 'for f; do for g; do echo; done; done' _ {}""")])
+
+    def test_round2_tilde_folders(self):
+        # bash expands ~+ to $PWD and ~- to $OLDPWD: a start folder or path the guard does not work out
+        self.refused_both_ways([r'find ~+ -name off.sh -exec bash {} \;', r'find . -name off.sh -exec bash ~+/{} \;',
+                                'ls ~+ | xargs bash', r'find ~- -name off.sh -exec bash {} \;',
+                                'ls ~+ | xargs -I{} bash {}'])
+
+    def test_round2_xargs_splits_the_names(self):
+        # xargs splits its input at line ends (and blanks, quotes, or the -d character): a listed name that holds
+        # one hands the shell part of it, here `off.sh` of the cwd
+        self.write('nl/x\noff.sh', 'x\n', 0o644)
+        self.write('dq/aqoff.shq', 'x\n', 0o644)
+        self.refused_both_ways(['ls nl | xargs -I{} bash {}', 'ls nl | xargs -n1 bash',
+                                'find nl -type f | xargs -I{} bash {}', 'ls dq | xargs -d q -n1 bash',
+                                'echo aqoff.shq | xargs -d q -n1 bash', """echo "o'f'f.sh" | xargs bash"""])
+        # NUL-split names are whole, and a clean name passes
+        self.check(['find nl -type f -print0 | xargs -0 -n1 bash', 'ls dq | xargs -n1 bash'], False)
+
+    def test_round2_a_runner_that_writes_a_file_a_later_command_runs(self):
+        # find -exec cp/mv/ln, uniq IN OUT and git --output=F write a file; a later `bash n.sh` must not pass
+        self.refused_both_ways([
+            r'find . -name off.sh -exec cp {} n.sh \; ; bash n.sh',
+            r'find . -name off.sh -exec mv {} n.sh \; ; bash n.sh',
+            r'find . -name off.sh -exec ln -s {} n.sh \; ; bash n.sh',
+            r"""find . -name off.sh -exec bash -c 'cat "$1" > n.sh' _ {} \; ; bash n.sh""",
+            r"""find . -name off.sh -exec sh -c 'cp "$1" n.sh' _ {} \; ; bash n.sh""",
+            'uniq off.sh y.sh; bash y.sh', 'git diff --no-index --output=y.sh /dev/null off.sh; bash y.sh'])
+        d = self.clean()
+        self.check([r'find . -name ok.sh -exec grep -l x {} + ; bash ok.sh', 'uniq ok.sh; bash run.sh',
+                    r'find . -name "*.txt" -exec cp {} /tmp/x \;'], False, d)
+
+    def test_round2_a_name_assigned_before_the_command(self):
+        # BASH_ENV={} (also ENV, any NAME={}) before the command: the shell reads that file first
+        self.refused_both_ways(['ls | xargs -I{} env BASH_ENV={} bash -c true',
+                                r'find . -name off.sh -exec env BASH_ENV={} bash -c true \;',
+                                'ls | xargs -I{} env ENV={} sh -c true'])
+
+    def test_round2_common_commands_still_pass(self):
+        # the "common commands still pass" list of the round-2 review, also with names the guard cannot follow
+        self.write('d.json', '{"a": ["1"]}', 0o644)
+        self.write('a.txt', 'x\n', 0o644)
+        self.check([
+            r"find . -name '*.sh' -exec grep -l x {} +", r"find . -name '*.sh' -exec chmod +x {} \;",
+            r"find . -name '*.sh' -exec shellcheck {} +", r"""find . -name '*.sh' -exec sh -c 'wc -l "$1"' _ {} \;""",
+            "jq .a d.json > /dev/null", r"""find . -name '*.txt' -exec sh -c 'mv "$1" "${1%.txt}.md"' _ {} \;""",
+            """git ls-files | xargs -I{} sh -c 'echo "$1"' _ {}""",
+            """git ls-files | xargs sh -c 'for f; do wc -l "$f"; done' sh""", 'git ls-files | xargs -I{} git log -- {}',
+            "jq -r '.a[]' d.json | xargs -I{} gh pr view {}", "jq -r '.a[]' d.json | xargs -I{} docker stop {}",
+            "git branch --merged | xargs -I{} git branch -d {}", 'git ls-files -z | xargs -0 -n1 python3 -m py_compile',
+            'ls | xargs -n1 bash -n', r"find . -name '*.sh' -exec bash -n {} \;",
+            r"""find . -exec sh -c 'cat "$@"' _ {} +""",
+            "git worktree list --porcelain | awk '/^worktree/{print $2}' | xargs -I{} git -C {} status",
+            "git worktree list --porcelain | awk '/^worktree/{print $2}' | xargs -I{} git --git-dir={}/.git log -1"],
+            False)
 
 
 if __name__ == '__main__':
