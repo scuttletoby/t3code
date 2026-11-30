@@ -800,7 +800,8 @@ class Config(Case):
         self.assertEqual(set(cf.KEY_KINDS), keys)
         self.assertLessEqual(set(cf.KEY_KINDS.values()), {'own file', 'floor', 'keeps more', 'picks', 'loosens', 'compare only',
                                                           'report only'})
-        self.assertEqual([k for k, v in cf.KEY_KINDS.items() if v == 'loosens'], ['repos.regenerable', 'folders.layered'])
+        self.assertEqual([k for k, v in cf.KEY_KINDS.items() if v == 'loosens'],
+                         ['repos.regenerable', 'repos.pushedToDefault', 'folders.layered'])
 
     def test_the_launcher_runs(self):
         exe = os.path.join(fx.KIT, 'bin', 'fork-cleaner')
