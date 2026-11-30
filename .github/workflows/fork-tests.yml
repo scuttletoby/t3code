@@ -993,6 +993,7 @@ jobs:
           fi
 
       - name: Setup Vite+
+        id: deps
         uses: ./.github/actions/fork-setup-ci-deps
 
       # Here, not in `workflows`: it greps app code, so it needs the whole tree (#254). Lint runs on every
@@ -1037,6 +1038,81 @@ jobs:
 
       - name: Check
         run: vp check
+
+      # Rust and Release Smoke, once jobs of their own (#1090): each took about 40-60 s, most of it runner start and
+      # setup, so a full run started two runners for about a minute of checks. Each keeps its gate (`changes`' rust and
+      # release_smoke outputs; none at all runs them), its steps run in order, and they still run after another Lint
+      # step failed (`!cancelled()`), as their own jobs did. Upstream's ci.yml keeps both as jobs: a drift of its
+      # `rust` or `release_smoke` job (fork-tests-upstream.json) is ported into these steps.
+      - name: Setup Rust
+        id: rust_toolchain
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      # Fork only: cargo's downloaded crates and the crates' build output, read only for the same
+      # rustc and lockfiles and saved once for them, by a push to main. Cargo still rebuilds the
+      # crates themselves (the fresh checkout's sources are newer than every cached build) and
+      # runs every test.
+      - name: Resolve rustc version
+        id: rustc
+        if: ${{ !cancelled() && steps.rust_toolchain.outcome == 'success' }}
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo cache
+        id: cargo
+        if: ${{ !cancelled() && steps.rustc.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc${{ steps.rustc.outputs.version }}-${{ hashFiles('native/*/Cargo.lock') }}
+
+      - name: Check Rust formatting
+        id: rust_fmt
+        if: ${{ !cancelled() && steps.rustc.outcome == 'success' }}
+        run: |
+          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+            cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
+          done
+
+      - name: Test Rust crates
+        id: rust_test
+        if: ${{ !cancelled() && steps.rust_fmt.outcome == 'success' }}
+        run: |
+          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+            cargo test --locked --manifest-path "native/$crate/Cargo.toml"
+          done
+
+      # A push to main or Fork tests daily (a schedule, on main) saves on a miss. The key holds the runner's rustc
+      # and has no restore keys on purpose (a target dir built by another rustc is rebuilt anyway and only grows the
+      # entry), so after a runner-image rustc update the daily run saves the new key within a day, even when no
+      # push runs these steps. No `!cancelled()` here, unlike the steps above: a cache is saved only when every Lint
+      # step before it passed (fork-ci-cache-keys.cjs), so a red Lint saves nothing.
+      - name: Save Cargo cache
+        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      # Needs the dependencies Lint installed above (`deps`).
+      - name: Exercise release-only workflow steps
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && needs.changes.outputs.release_smoke != 'false' }}
+        run: node scripts/release-smoke.ts
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1698,96 +1774,6 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py end || echo "::warning::fork-ci-pressure: end stopped (exit $?), no numbers"'
 
-  rust:
-    name: Rust
-    needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.rust != 'false' && !needs.changes.outputs.tested_by) }}
-    # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
-    runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['rust'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['rust'][0], fromJSON(needs.changes.outputs.runners || '{}')['rust'][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
-      # Memory pressure from here on, for the one automatic re-run of an infrastructure failure
-      # (fork-ci-rerun.yml reads the note the end step leaves; fork-ci-pressure.py never fails the job,
-      # and one that hangs on a stalled machine is stopped after the `changes` job's probe_seconds with a warning:
-      # the tests still run).
-      - name: Note memory pressure at the start
-        timeout-minutes: 1
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          components: rustfmt
-
-      # Fork only: cargo's downloaded crates and the crates' build output, read only for the same
-      # rustc and lockfiles and saved once for them, by a push to main. Cargo still rebuilds the
-      # crates themselves (the fresh checkout's sources are newer than every cached build) and
-      # runs every test.
-      - name: Resolve rustc version
-        id: rustc
-        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Cargo cache
-        id: cargo
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            native/resource-monitor/target
-            native/kde-snap-shot/target
-            native/hyprland-snap-shot/target
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc${{ steps.rustc.outputs.version }}-${{ hashFiles('native/*/Cargo.lock') }}
-
-      - name: Check Rust formatting
-        run: |
-          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
-          done
-
-      - name: Test Rust crates
-        run: |
-          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            cargo test --locked --manifest-path "native/$crate/Cargo.toml"
-          done
-
-      # A push to main or Fork tests daily (a schedule, on main) saves on a miss. The key holds the runner's rustc
-      # and has no restore keys on purpose (a target dir built by another rustc is rebuilt anyway and only grows the
-      # entry), so after a runner-image rustc update the daily run saves the new key within a day, even when no
-      # push runs this job.
-      - name: Save Cargo cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            native/resource-monitor/target
-            native/kde-snap-shot/target
-            native/hyprland-snap-shot/target
-          key: ${{ steps.cargo.outputs.cache-primary-key }}
-
-      # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
-      - name: Note memory pressure at the end
-        timeout-minutes: 1
-        if: ${{ always() && hashFiles('.github/scripts/fork-ci-pressure.py') != '' }}
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py end || echo "::warning::fork-ci-pressure: end stopped (exit $?), no numbers"'
-
   # Upstream runs this on macOS 26. GitHub-hosted macOS minutes are free on a
   # public repository; it runs only for native mobile sources or a workflow change.
   mobile_native_static_analysis:
@@ -1821,49 +1807,6 @@ jobs:
       - name: Lint mobile native sources
         run: vp run lint:mobile
 
-  release_smoke:
-    name: Release Smoke
-    needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.release_smoke != 'false' && !needs.changes.outputs.tested_by) }}
-    # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
-    runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['release_smoke'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['release_smoke'][0], fromJSON(needs.changes.outputs.runners || '{}')['release_smoke'][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
-      # Memory pressure from here on, for the one automatic re-run of an infrastructure failure
-      # (fork-ci-rerun.yml reads the note the end step leaves; fork-ci-pressure.py never fails the job,
-      # and one that hangs on a stalled machine is stopped after the `changes` job's probe_seconds with a warning:
-      # the tests still run).
-      - name: Note memory pressure at the start
-        timeout-minutes: 1
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
-
-      - name: Setup Vite+
-        uses: ./.github/actions/fork-setup-ci-deps
-        with:
-          # Lint saves the pnpm store and node_modules; the others only restore them.
-          save-pnpm-store: false
-
-      - name: Exercise release-only workflow steps
-        run: node scripts/release-smoke.ts
-
-      # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
-      - name: Note memory pressure at the end
-        timeout-minutes: 1
-        if: ${{ always() && hashFiles('.github/scripts/fork-ci-pressure.py') != '' }}
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py end || echo "::warning::fork-ci-pressure: end stopped (exit $?), no numbers"'
-
   # The one check a ruleset requires. Fails when any job fails or is cancelled,
   # or is skipped without a reason: `changes` said its gates were not needed,
   # or (secret scan) it is a release run. The summary lists every job, the
@@ -1890,9 +1833,7 @@ jobs:
         test,
         test_web,
         test_server,
-        rust,
         mobile_native_static_analysis,
-        release_smoke,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1916,11 +1857,9 @@ jobs:
             test: "the change affects no package this job tests",
             test_web: "the change affects nothing @t3tools/web depends on",
             test_server: "the change affects nothing t3 (apps/server) depends on",
-            rust: "the change touches none of the native Rust crates",
             mobile_native_static_analysis: (if $release == "true"
               then "release run: upstream release.yml has no macOS lint"
               else "no native mobile source, Brewfile or CI workflow changed" end),
-            release_smoke: "the change does not affect scripts/",
             secrets: "release run: the commit was scanned on its way to main",
             outside_pr: "not a pull request from another fork",
             fleet_watch: "no job of this run went to the fleet",
