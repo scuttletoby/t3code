@@ -157,7 +157,7 @@
     },
     "budgetedFiles": {
       "stateDir": "~/.local/state/budgeted-files",
-      "minIntervalSeconds": 60,
+      "minIntervalSeconds": 120,
       "files": [
         {
           "name": "orch-state",
@@ -173,7 +173,7 @@
                 {
                   "type": "dir",
                   "path": "~/slot-filler/queue/started",
-                  "line": "- {id}: {title} ({machine}, {_age})",
+                  "line": "- {id}: {title} ({machine})",
                   "sort": "id",
                   "freshFile": "~/slot-filler/state/last-run",
                   "staleAfterMinutes": 10

@@ -31,7 +31,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...]},
-    "budgetedFiles":  {"stateDir": "~/.local/state/budgeted-files", "minIntervalSeconds": 60,
+    "budgetedFiles":  {"stateDir": "~/.local/state/budgeted-files", "minIntervalSeconds": 120,
                        "files": [{"name": "orch-state", "kind": "generated", "path": "~/orch/STATE.md",
                                   "maxBytes": 15000, "parts": [...]}, ...]}
   }
@@ -342,7 +342,7 @@ SPEC = {
     },
     'budgetedFiles': {
         'stateDir': (str, '~/.local/state/budgeted-files', _path),
-        'minIntervalSeconds': (int, 60, _positive),
+        'minIntervalSeconds': (int, 120, _positive),
         'files': (list, [], None),
     },
     'batchNudge': {

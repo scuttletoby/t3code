@@ -57,7 +57,7 @@ class Base(unittest.TestCase):
                      'line': '- PR #{number} {title}: {checks}'}]}]},
             {'name': 'queue', 'kind': 'generated', 'path': os.path.join(self.tmp, 'QUEUE.md'), 'maxBytes': 2000,
              'parts': [{'name': 'ready', 'sources': [
-                 {'type': 'issues', 'repo': 'o/r', 'label': 'ready', 'line': '- #{number} {title} [{labels}]'}]}]},
+                 {'type': 'issues', 'repo': 'o/r', 'label': 'ready', 'line': '{title}'}]}]},
             {'name': 'notes', 'kind': 'capped-notes', 'path': self.notes, 'maxBytes': 400, 'keepBytes': 250},
             {'name': 'memory-index', 'kind': 'memory-index'}]
         self.configure()
@@ -107,7 +107,8 @@ class Generate(Base):
             {'name': 'other', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]},
             {'number': 13, 'title': 'Red one', 'statusCheckRollup': [{'name': 'CI', 'conclusion': 'FAILURE'}]},
             {'number': 14, 'title': 'Running', 'statusCheckRollup': [{'name': 'CI', 'status': 'IN_PROGRESS'}]}])
-        self.gh_answer('issue', [{'number': 3, 'title': 'An issue', 'labels': [{'name': 'ready'}, {'name': 'p1'}]}])
+        self.gh_answer('issue', [{'number': 3, 'title': 'An issue'},     # a title cannot write a marker line
+                                 {'number': 4, 'title': budgeted.end_line('ready')}])
         code, log = self.run_lib(budgeted.generate)
         self.assertEqual(code, 0, log)
         text = self.text(self.state_file)
@@ -120,7 +121,7 @@ class Generate(Base):
                          'left out: half.json\n- high waits for #8\n- low waits for #7\n- PR #12 Green one: green\n'
                          '- PR #13 Red one: red\n- PR #14 Running: pending\n')
         self.assertEqual(budgeted.parts_of(self.text(os.path.join(self.tmp, 'QUEUE.md')))[0],
-                         {'ready': '- #3 An issue [ready, p1]\n'})
+                         {'ready': 'An issue\n&lt;!-- budgeted-files:ready end -->\n'})
         before = os.stat(self.state_file).st_mtime_ns
         code, log = self.run_lib(budgeted.generate)
         self.assertEqual((code, log), (0, 'orch: unchanged\nqueue: unchanged'))
@@ -169,16 +170,34 @@ class Generate(Base):
         edited = self.text(self.state_file).replace('- w-2: two (pc)', '- w-2: edited by hand')
         self.put(self.state_file, edited)
         code, log = self.run_lib(budgeted.generate)
-        self.assertIn('were edited by hand', log)
+        self.assertIn('part(s) running hold text the generator did not write', log)
         self.assertIn('- w-2: two (pc)', self.text(self.state_file))
         copies = os.listdir(os.path.join(self.state, 'hand-edits'))
         self.assertEqual(self.text(os.path.join(self.state, 'hand-edits', copies[0])), edited)
+        # text between marker lines with no state (a wiped stateDir), and a part the config dropped: the file as it
+        # was is kept, the dropped part removed
+        os.environ['BUDGETED_FILES_NOW'] = str(T0 + 1200)
+        for name in ('orch.json', 'queue.json'):
+            os.unlink(os.path.join(self.state, name))
+        noted = self.text(self.state_file).replace('- w-2: two (pc)', '- an owner note')
+        self.put(self.state_file, noted)
+        waiting = self.files[0]['parts'].pop()
+        self.configure()
+        code, log = self.run_lib(budgeted.generate, ['orch'])
+        self.assertIn('part(s) waiting are no longer in the config; removed', log)
+        self.assertEqual(sorted(budgeted.parts_of(self.text(self.state_file))[0]), ['running'])
+        self.assertEqual(len(os.listdir(os.path.join(self.state, 'hand-edits'))), 2)
+        self.assertIn('- an owner note', self.text(os.path.join(self.state, 'hand-edits', 'orch-20270115T082000.md')))
+        self.files[0]['parts'].append(waiting)
+        self.configure()
+        self.run_lib(budgeted.generate, ['orch'])
         # broken marker lines: left as they are, exit 1
         broken = self.text(self.state_file).replace(budgeted.end_line('running') + '\n', '')
         self.put(self.state_file, broken)
         code, log = self.run_lib(budgeted.generate, ['orch'])
         self.assertEqual(code, 1)
         self.assertIn("part 'running' has no end line before part 'waiting' begins", log)
+        self.assertIn('line ', log)
         self.assertEqual(self.text(self.state_file), broken)
         # another run holds the file's lock: this one skips it (the other writes the same text)
         os.unlink(self.state_file)
@@ -231,19 +250,43 @@ class Roll(Base):
         # a roll that stopped after the archive was written (the notes file still has them): not archived twice
         self.files[2]['newest'] = 'last'
         self.configure()
+        shutil.rmtree(os.path.join(self.tmp, 'archive'), True)
         self.put(self.notes, self.notes_text(8))
+        real_write = budgeted.write
+
+        def stop_at_notes(path, *a, **k):
+            if path == os.path.realpath(self.notes):
+                raise KeyboardInterrupt('stopped')
+            return real_write(path, *a, **k)
+        with mock.patch.object(budgeted, 'write', stop_at_notes), self.assertRaises(KeyboardInterrupt):
+            budgeted.roll('notes', log=lambda _x: None)
         self.assertEqual(self.run_lib(budgeted.roll, 'notes')[0], 0)
-        self.put(self.notes, self.notes_text(8))
-        os.environ['BUDGETED_FILES_NOW'] = str(T0 + 86400)       # the next day: a new dated file
-        self.assertEqual(self.run_lib(budgeted.roll, 'notes')[0], 0)
-        self.assertFalse(os.path.exists(arch.replace('01-15', '01-16')))
         self.assertEqual(self.text(arch).count('## Note'), 5)
+        # the same notes again (a note that repeats archived ones), the next day: archived again, never dropped
+        self.put(self.notes, self.notes_text(8))
+        os.environ['BUDGETED_FILES_NOW'] = str(T0 + 86400)
+        self.assertEqual(self.run_lib(budgeted.roll, 'notes')[0], 0)
+        self.assertEqual(self.text(arch.replace('01-15', '01-16')).count('## Note'), 5)
         # one note alone over the cap: nothing to move, exit 1; a name that is not a capped-notes file: exit 1
         self.put(self.notes, '## Huge\n' + 'x' * 500 + '\n')
         code, log = self.run_lib(budgeted.roll, 'notes')
         self.assertEqual(code, 1)
         self.assertIn('one note alone is over the cap', log)
         self.assertEqual(self.run_lib(budgeted.roll, 'orch')[0], 1)
+
+    def test_a_budgeted_file_that_is_a_link_stays_a_link(self):
+        records = os.path.join(self.tmp, 'records')
+        os.makedirs(records)
+        for name, run in (('QUEUE.md', lambda: budgeted.generate(['queue'], log=lambda _x: None)),
+                          ('DECISIONS.md', lambda: budgeted.roll('notes', log=lambda _x: None))):
+            with self.subTest(name):
+                real, link = os.path.join(records, name), os.path.join(self.tmp, name)
+                self.put(real, self.notes_text(8))
+                os.symlink(real, link)
+                self.assertEqual(run(), 0)
+                self.assertEqual(os.readlink(link), real)
+                self.assertNotEqual(self.text(real), self.notes_text(8))   # the target is the file kept
+        self.assertTrue(os.path.isdir(os.path.join(records, 'archive')))      # beside the target
 
     def test_check_names_what_is_wrong(self):
         idx = os.path.join(self.home, '.claude', 'projects', 'p', 'memory', 'MEMORY.md')
@@ -324,26 +367,47 @@ class Guard(Base):
         self.assertEqual(self.hook(dict(pre, tool_name='Write'), file_path=self.notes, content='## a\nx\n')[0],
                          'passed')
         self.assertEqual(self.text(self.state_file), state)
+        # a part the config dropped may be removed; a file put back from a backup may be written
+        end = budgeted.end_line('waiting') + '\n'
+        waiting = state[state.index(budgeted.begin_line('waiting')):state.index(end) + len(end)]
+        self.files[0]['parts'].pop()
+        self.configure()
+        self.assertEqual(self.hook(dict(pre, tool_name='Edit'), file_path=self.state_file, old_string=waiting,
+                                   new_string='')[0], 'passed')
+        os.unlink(self.state_file)
+        self.assertEqual(self.hook(dict(pre, tool_name='Write'), file_path=self.state_file, content=state)[0],
+                         'passed')
 
-    def test_after_a_shell_command_a_broken_budget_blocks_once(self):
-        post = {'hook_event_name': 'PostToolUse', 'tool_name': 'Bash'}
-        self.put(self.notes, '## old\n' + 'x' * 600 + '\n', age=7200)          # over since before the session
+    def test_after_a_call_a_broken_budget_blocks_only_that_call(self):
+        self.put(self.notes, '## old\n' + 'x' * 600 + '\n')          # over before the calls
         edited = self.text(self.state_file).replace('- w-1: one (pc)', '- w-1: by hand')
         cases = [
-            ('a file over its cap since before the session', lambda: None, 'passed', ''),
-            ('a generated part edited through the shell',
-             lambda: self.put(self.state_file, edited), 'blocked', 'part(s) running are written by'),
-            ('the same change again: seen', lambda: None, 'passed', ''),
-            ('notes grown over the cap', lambda: self.put(self.notes, '## new\n' + 'y' * 600 + '\n'), 'blocked',
-             'is 608 bytes, over its cap of 400. Run `budgeted-files roll notes`'),
-            ('the generator wrote the file', lambda: budgeted.generate(log=lambda _x: None), 'passed', ''),
+            # (label, tool, change during the call, change before it (another session), want, reason)
+            ('a file over its cap that this call did not change', 'Bash', None, None, 'passed', ''),
+            ('a generated part edited through the shell', 'Bash', lambda: self.put(self.state_file, edited), None,
+             'blocked', 'This call changed a budgeted file: ' + self.state_file + ': part(s) running are written by'),
+            ('another session changed it before this call', 'Bash', None,
+             lambda: self.put(self.notes, '## new\n' + 'y' * 600 + '\n'), 'passed', ''),
+            ('notes grown over the cap by an Edit the Pre check missed', 'Edit',
+             lambda: self.put(self.notes, '## new\n' + 'z' * 610 + '\n'), None, 'blocked',
+             'is 618 bytes, over its cap of 400. Run `budgeted-files roll notes`'),
+            ('the generator wrote the file during the call', 'Monitor',
+             lambda: budgeted.generate(log=lambda _x: None), None, 'passed', ''),
         ]
-        for label, change, want, reason in cases:
+        for n, (label, tool, during, before, want, reason) in enumerate(cases):
             with self.subTest(label):
-                change()
-                got, why = self.hook(post, command='true')
+                if before:
+                    before()
+                call = {'tool_name': tool, 'tool_use_id': f'toolu_{n}'}
+                ti = {'command': 'true'} if tool != 'Edit' else {'file_path': os.path.join(self.tmp, 'other.md'),
+                                                                   'old_string': 'a', 'new_string': 'b'}
+                self.assertEqual(self.hook(dict(call, hook_event_name='PreToolUse'), **ti)[0], 'passed')
+                if during:
+                    during()
+                got, why = self.hook(dict(call, hook_event_name='PostToolUse'), **ti)
                 self.assertEqual(got, want, why)
                 self.assertIn(reason, why)
+        self.assertEqual(os.listdir(os.path.join(self.state, 'calls')), [])    # each record is taken after its call
 
     def test_session_start_runs_the_generator_in_the_background(self):
         os.unlink(self.state_file)

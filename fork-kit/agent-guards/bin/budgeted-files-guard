@@ -4,12 +4,15 @@ generated. Part of fork-kit/agent-guards; the files are the machine file's "agen
 "budgetedFiles".
 
 - PreToolUse (Write/Edit/MultiEdit on a listed file): works out the new text and refuses the call when it changes a
-  generated part (it names the part's sources: change those instead), breaks the part's marker lines, or would put
-  the file over its cap without making it smaller (a capped-notes file: run `budgeted-files roll NAME` first). A
-  write to a rolled-notes archive is refused: archives are never edited or deleted.
-- PostToolUse (Bash/Monitor): one stat per listed file; when one changed since this session last looked, blocks with
-  the reason if a generated part no longer is what the generator wrote, or the file is over its cap. A file changed
-  before the session started is left alone. State: <stateDir>/sessions/<session>.json, written whole.
+  part the config lists and the file has (it names the part's sources: change those instead), breaks the marker
+  lines, or would put the file over its cap without making it smaller (a capped-notes file: run
+  `budgeted-files roll NAME` first). A write to a rolled-notes archive is refused: archives are never edited or
+  deleted. A part the config no longer lists may be removed, and a file put back from a backup may be written.
+  For every call it lets through (Bash and Monitor too) it records the listed files' signatures:
+  <stateDir>/calls/<session>.<call>.json (taken by PostToolUse; one a cut-off call left goes after a day).
+- PostToolUse (Write/Edit/MultiEdit/Bash/Monitor): for each listed file THIS call changed (its signature differs
+  from the record), blocks with the reason if a generated part is not what the generator wrote, or the file is over
+  its cap. Another session's change, or the generator's, is never blamed on this one.
 - SessionStart: starts `budgeted-files generate --if-older <minIntervalSeconds>` in the background, so a session
   reads parts at most that old (the timer keeps them fresh too); it adds nothing to the context.
 
@@ -36,7 +39,7 @@ def target(b, files, path, cwd):
     for f in files:
         if f['kind'] == 'memory-index':
             continue
-        if os.path.realpath(b.config.expand(f['path'])) == rp:
+        if b.resolve(f['path']) == rp:
             return f, 'file'
         if f['kind'] == 'capped-notes' and fnmatch.fnmatchcase(rp, os.path.join(
                 os.path.realpath(b.archive_dir(f)), os.path.basename(b.archive_glob(f)))):
@@ -74,11 +77,48 @@ def new_text(tool, ti, old):
     return new
 
 
+WRITE_TOOLS = ('Write', 'Edit', 'MultiEdit')
+WATCHED = WRITE_TOOLS + ('Bash', 'Monitor')
+CALL_DAYS = 1      # a call record a PostToolUse never took (the call was cut off) goes after this long
+
+
+def call_file(c, data):
+    """The record of one tool call (its files' signatures before it), or None without a session or call id."""
+    sid = ''.join(ch for ch in str(data.get('session_id') or '') if ch.isalnum() or ch == '-')[:64]
+    tid = ''.join(ch for ch in str(data.get('tool_use_id') or '') if ch.isalnum() or ch in '-_')[:80]
+    return os.path.join(c['stateDir'], 'calls', f'{sid}.{tid}.json') if sid and tid else None
+
+
+def record(b, c, data):
+    """Before a call: the signature of every listed file, so the check after it sees what this call changed and
+    never blames this session for another session's change or the generator's run."""
+    files = [f for f in c['files'] if f['kind'] != 'memory-index']
+    cf = call_file(c, data) if files else None
+    if not cf:
+        return
+    sigs = {f['name']: list(b.signature(b.resolve(f['path'])) or []) for f in files}
+    try:
+        b.write(cf, json.dumps(sigs) + '\n', mode=0o600)
+        old = time.time() - CALL_DAYS * 86400
+        for e in os.scandir(os.path.dirname(cf)):
+            if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < old:
+                os.unlink(e.path)
+    except OSError:
+        pass
+
+
 def pre(b, c, data):
     tool, ti = data.get('tool_name'), data.get('tool_input') or {}
-    if tool not in ('Write', 'Edit', 'MultiEdit'):
+    if tool not in WATCHED:
         return None
-    hit = target(b, c['files'], ti.get('file_path') or '', data.get('cwd'))
+    out = check_write(b, c, tool, ti, data.get('cwd')) if tool in WRITE_TOOLS else None
+    if out is None:
+        record(b, c, data)
+    return out
+
+
+def check_write(b, c, tool, ti, cwd):
+    hit = target(b, c['files'], ti.get('file_path') or '', cwd)
     if not hit:
         return None
     f, what = hit
@@ -86,12 +126,12 @@ def pre(b, c, data):
         return deny(f'{ti.get("file_path")} is an archive of notes rolled out of {f["path"]}: it is never edited or '
                     f'deleted. Write new notes in {f["path"]}.')
     try:
-        old = b.read(b.config.expand(f['path']))[0]
+        old = b.read(b.resolve(f['path']))[0]
     except OSError:
         return None
     new = new_text(tool, ti, old)
     if new is None:
-        return None
+        return None   # the tool refuses it, or applies it another way: the check after the call sees it
     if f['kind'] == 'generated':
         before, broken_before = b.parts_of(old)
         after, broken = b.parts_of(new)
@@ -99,7 +139,11 @@ def pre(b, c, data):
             return deny(f'{f["path"]}: this edit breaks the marker lines of its generated parts ({broken}). Leave '
                         'the lines `<!-- budgeted-files:... -->` and the text between them as they are.')
         if before is not None and after is not None:
-            changed = {p for p in set(before) | set(after) if before.get(p) != after.get(p)}
+            # only a part the config lists now, and only one the file has now: a part the config dropped may go,
+            # and a file put back from a backup (its parts not there now) is written as it is (the next run of
+            # the generator writes its parts again)
+            configured = {p['name'] for p in f['parts']}
+            changed = {p for p in configured & set(before) if before.get(p) != after.get(p)}
             if changed:
                 return deny(generated_msg(f, changed))
     n = b.size(new)
@@ -108,69 +152,49 @@ def pre(b, c, data):
     return None
 
 
-def session_start(data):
-    try:
-        with open(data.get('transcript_path') or '') as fh:
-            for _ in range(20):
-                line = fh.readline()
-                if not line:
-                    break
-                if '"timestamp"' in line:
-                    ts = json.loads(line).get('timestamp') or ''
-                    return time.mktime(time.strptime(ts[:19], '%Y-%m-%dT%H:%M:%S')) - time.timezone
-    except (OSError, ValueError):
-        pass
-    return time.time()
-
-
 def post(b, c, data):
-    if data.get('tool_name') not in ('Bash', 'Monitor'):
+    """After a call: for each listed file this call changed (its signature differs from the record made before
+    it), block with the reason when a generated part is not what the generator wrote or the file is over its
+    cap. No record (no call id, or the PreToolUse entry missing): nothing, rather than blame the wrong session."""
+    if data.get('tool_name') not in WATCHED:
         return None
-    files = [f for f in c['files'] if f['kind'] != 'memory-index']
-    if not files:
+    cf = call_file(c, data)
+    if not cf:
         return None
-    sid = ''.join(ch for ch in (data.get('session_id') or 'none') if ch.isalnum() or ch == '-')[:64]
-    sf = os.path.join(c['stateDir'], 'sessions', sid + '.json')
     try:
-        with open(sf) as fh:
-            seen = json.load(fh)
-        seen = seen if isinstance(seen, dict) else {}
+        with open(cf) as fh:
+            before = json.load(fh)
+        os.unlink(cf)
     except (OSError, ValueError):
-        seen = {}
-    msgs, changed, start = [], False, None
-    for f in files:
-        path = b.config.expand(f['path'])
-        sig = b.signature(path)
-        if sig is None or seen.get(path) == list(sig):
+        return None
+    msgs = []
+    for f in c['files']:
+        if f['kind'] == 'memory-index' or f['name'] not in before:
             continue
-        first, changed = path not in seen, True
-        seen[path] = list(sig)
-        if first:
-            start = session_start(data) if start is None else start
-            if sig[0] / 1e9 < start:
-                continue
+        path = b.resolve(f['path'])
+        sig = b.signature(path)
+        if sig is None or list(sig) == before[f['name']]:
+            continue
         try:
             text = b.read(path)[0]
         except OSError:
             continue
         if f['kind'] == 'generated':
-            last = b.load_state(c['stateDir'], f['name']).get('parts') or {}
+            st = b.load_state(c['stateDir'], f['name'])
+            last, prev = st.get('parts') or {}, st.get('prevParts') or {}
             parts, broken = b.parts_of(text)
             if broken:
                 msgs.append(f'{f["path"]}: the marker lines of its generated parts are broken ({broken}); the '
                             'generator leaves the file alone until they are put back.')
             else:
-                hand = {p for p, body in parts.items() if p in last and b.digest(body) != last[p]}
+                configured = {p['name'] for p in f['parts']}
+                hand = {p for p, body in parts.items() if p in configured and p in last
+                        and b.digest(body) not in (last[p], prev.get(p))}
                 if hand:
                     msgs.append(generated_msg(f, hand))
         if b.size(text) > f['maxBytes']:
             msgs.append(over_msg(f, b.size(text)).replace(' would be ', ' is '))
-    if changed:
-        try:
-            b.write(sf, json.dumps(seen) + '\n', mode=0o600)
-        except OSError:
-            pass
-    return {'decision': 'block', 'reason': ' '.join(msgs)} if msgs else None
+    return {'decision': 'block', 'reason': 'This call changed a budgeted file: ' + ' '.join(msgs)} if msgs else None
 
 
 TEST_RUN = '''import runpy, sys

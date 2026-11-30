@@ -64,7 +64,7 @@ WHAT_IS_LOST = {
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
     ('PreToolUse', 'Write|Edit|MultiEdit', [('memory-index-guard', 5)]),
-    ('PreToolUse', 'Write|Edit|MultiEdit', [('budgeted-files-guard', 5)]),
+    ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('budgeted-files-guard', 5)]),
     ('PreToolUse', 'Bash|Monitor', [('actions-disable-guard', 10)]),
     ('PreToolUse', 'Bash|Monitor', [('capacity-pipe-guard', 10)]),
     ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
@@ -74,7 +74,7 @@ ENTRIES = (
     ('PreToolUse', 'Bash|Monitor', [('rule-guard', 10)]),
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
-    ('PostToolUse', 'Bash|Monitor', [('budgeted-files-guard', 5)]),
+    ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('budgeted-files-guard', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),
     ('Stop', None, [('agent-slots', 5), ('bg-guard', 5)]),
     ('SessionStart', None, [('facts-hook', 5), ('budgeted-files-guard', 5)]),

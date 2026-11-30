@@ -30,6 +30,7 @@ SINCE_RE = re.compile(r' since (\d{4}-\d\d-\d\d \d\d:\d\d) UTC')
 FIELD_RE = re.compile(r'\{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)\}')
 MAX_LINE = 200
 GH_TIMEOUT = 30
+GH_CACHE = None        # {gh argv: answer} while generate() runs
 GOOD = {'SUCCESS', 'NEUTRAL', 'SKIPPED'}
 BAD = {'FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
 
@@ -39,16 +40,31 @@ class SourceError(Exception):
 
 
 def settings():
-    """(budgetedFiles settings with stateDir expanded and duplicate names left out, problem or None)."""
+    """(budgetedFiles settings with stateDir expanded, problem or None). A row whose name, or whose file (after
+    links), an earlier row already has is left out and named."""
     c, problem = config.load('budgetedFiles')
     c['stateDir'] = config.expand(c['stateDir'])
-    seen, files = set(), []
+    names, paths, files, dups = set(), set(), [], []
     for f in c['files']:
-        if f['name'] not in seen:
-            seen.add(f['name'])
-            files.append(f)
+        real = resolve(f['path']) if f.get('path') else None
+        if f['name'] in names or (real and real in paths):
+            dups.append(f['name'])
+            continue
+        names.add(f['name'])
+        paths.add(real)
+        files.append(f)
     c['files'] = files
+    if dups:
+        dup = (f'{config.KIT}.budgetedFiles.files: {", ".join(dups)}: the same name or file as an earlier row '
+               '(that entry is left out)')
+        problem = f'{problem}; {dup}' if problem else dup
     return c, problem
+
+
+def resolve(path):
+    """The file a configured path stands for, links followed: the generator, roll and the hook all read, write
+    and compare this path, so a budgeted file that is a link stays a link and its target is the file kept."""
+    return os.path.realpath(config.expand(path))
 
 
 def now():
@@ -80,20 +96,20 @@ def end_line(name):
 
 def parse(text):
     """([('text', str) | ('part', name, body)], problem or None): the file cut at its marker lines."""
-    out, cur, name, body, seen = [], [], None, [], set()
-    for line in text.splitlines(keepends=True):
+    out, cur, name, body, seen, start = [], [], None, [], set(), 0
+    for no, line in enumerate(text.splitlines(keepends=True), 1):
         s = line.rstrip('\r\n')
         b, e = BEGIN_RE.match(s), END_RE.match(s)
         if b:
             if name is not None:
-                return None, f'part {name!r} has no end line before part {b[1]!r} begins'
+                return None, f'line {no}: part {name!r} has no end line before part {b[1]!r} begins'
             if b[1] in seen:
-                return None, f'part {b[1]!r} is there twice'
+                return None, f'line {no}: part {b[1]!r} is there twice'
             out.append(('text', ''.join(cur)))
-            cur, name, body = [], b[1], []
+            cur, name, body, start = [], b[1], [], no
         elif e:
             if name != e[1]:
-                return None, f'an end line of part {e[1]!r} without its begin line'
+                return None, f'line {no}: an end line of part {e[1]!r} without its begin line'
             out.append(('part', name, ''.join(body)))
             seen.add(name)
             name = None
@@ -102,7 +118,7 @@ def parse(text):
         else:
             body.append(line)
     if name is not None:
-        return None, f'part {name!r} has no end line'
+        return None, f'part {name!r} (line {start}) has no end line'
     out.append(('text', ''.join(cur)))
     return out, None
 
@@ -269,19 +285,27 @@ def items_of(src, t):
                    else ('issue', 'number,title,url,labels,assignees'))
     argv = ['gh', sub, 'list', '-R', src['repo'], '--state', 'open', '--label', src['label'], '--json', fields,
             '--limit', str(src.get('limit', 100))]
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise SourceError(f'{describe(src)}: {type(e).__name__}') from None
-    if r.returncode:
-        raise SourceError(f'{describe(src)}: gh exit {r.returncode}')
-    try:
-        data = json.loads(r.stdout)
-    except ValueError:
-        raise SourceError(f'{describe(src)}: gh gave no JSON') from None
-    if not isinstance(data, list):
-        raise SourceError(f'{describe(src)}: gh gave no list')
-    items = [d for d in data if isinstance(d, dict)]
+    key = tuple(argv)
+    if GH_CACHE is not None and key in GH_CACHE:
+        data = GH_CACHE[key]
+    else:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            data = SourceError(f'{describe(src)}: {type(e).__name__}')
+        else:
+            try:
+                data = (json.loads(r.stdout) if not r.returncode
+                        else SourceError(f'{describe(src)}: gh exit {r.returncode}'))
+            except ValueError:
+                data = SourceError(f'{describe(src)}: gh gave no JSON')
+        if not isinstance(data, (list, SourceError)):
+            data = SourceError(f'{describe(src)}: gh gave no list')
+        if GH_CACHE is not None:
+            GH_CACHE[key] = data
+    if isinstance(data, SourceError):
+        raise data
+    items = [dict(d) for d in data if isinstance(d, dict)]
     for d in items:
         if src['type'] == 'prs':
             d['checks'] = checks(d.get('statusCheckRollup'), src.get('check', ''))
@@ -301,6 +325,11 @@ def value(item, path):
     if isinstance(v, dict):
         return json.dumps(v, sort_keys=True)
     return str(v)
+
+
+def inert(text):
+    """Text a source gave, made unable to form a marker line (or any HTML comment) in the file."""
+    return text.replace('<!--', '&lt;!--')
 
 
 def line(template, item):
@@ -349,7 +378,7 @@ def body(part, lines, notes, limit):
     out += shown or ['- (none)']
     if len(lines) > len(shown):
         out.append(f'- +{len(lines) - len(shown)} more (budgeted-files lists them all with `generate --print`)')
-    return ''.join(x + '\n' for x in out)
+    return ''.join(inert(x) + '\n' for x in out)
 
 
 def stale_body(part, old, error, t):
@@ -362,7 +391,7 @@ def stale_body(part, old, error, t):
             since = since or (m[1] if m else None)
         else:
             keep.append(x)
-    mark = f'{STALE}{error}; this part is its last good text, since {since or stamp(t)} UTC\n'
+    mark = inert(f'{STALE}{error}; this part is its last good text, since {since or stamp(t)} UTC\n')
     if not keep:
         return (part['heading'] + '\n' if part.get('heading') else '') + mark + '- (no data yet)\n'
     at = 1 if part.get('heading') and keep[0].rstrip('\n') == part['heading'] else 0
@@ -371,7 +400,7 @@ def stale_body(part, old, error, t):
 
 def generate_one(entry, state_dir, t, log):
     """'written', 'unchanged', 'busy' or 'error: ...' for one generated file."""
-    path = config.expand(entry['path'])
+    path = resolve(entry['path'])
     with Lock(state_dir, entry['name']) as lock:
         if not lock.held:
             return 'busy'
@@ -381,6 +410,10 @@ def generate_one(entry, state_dir, t, log):
                 rendered[part['name']] = part_lines(part, t)
             except SourceError as e:
                 rendered[part['name']] = e
+        st = load_state(state_dir, entry['name'])
+        last, prev = st.get('parts') or {}, st.get('prevParts') or {}
+        configured = [p['name'] for p in entry['parts']]
+        copied = None
         for _try in range(3):
             try:
                 text, sig = read(path)
@@ -389,11 +422,10 @@ def generate_one(entry, state_dir, t, log):
             segs, problem = parse(text)
             if problem:
                 return f'error: {problem}: the file is left as it is; put its marker lines back by hand'
-            st = load_state(state_dir, entry['name'])
-            last = st.get('parts') or {}
             old = {s[1]: s[2] for s in segs if s[0] == 'part'}
-            hand = sorted(p for p, b in old.items() if p in last and digest(b) != last[p])
-            limits = {p['name']: p.get('maxLines', 30) for p in entry['parts']}
+            dropped = sorted(p for p in old if p not in configured)   # no longer in the config: removed
+            segs = [s for s in segs if not (s[0] == 'part' and s[1] in dropped)]
+            limits = {p: next(x for x in entry['parts'] if x['name'] == p).get('maxLines', 30) for p in configured}
 
             def build():
                 bodies = {}
@@ -401,7 +433,7 @@ def generate_one(entry, state_dir, t, log):
                     r = rendered[part['name']]
                     bodies[part['name']] = (stale_body(part, old.get(part['name']), str(r), t)
                                             if isinstance(r, SourceError) else body(part, *r, limits[part['name']]))
-                new = [(s[0], s[1], bodies[s[1]]) if s[0] == 'part' and s[1] in bodies else s for s in segs]
+                new = [(s[0], s[1], bodies[s[1]]) if s[0] == 'part' else s for s in segs]
                 for part in entry['parts']:
                     if part['name'] not in old:
                         tail = new[-1][1]
@@ -417,21 +449,32 @@ def generate_one(entry, state_dir, t, log):
                 p = max(cut, key=lambda n: min(limits[n], len(rendered[n][0])))
                 limits[p] = min(limits[p], len(rendered[p][0])) - 1
                 new_text, bodies = build()
-            if hand:
-                copy = os.path.join(state_dir, 'hand-edits',
-                                    f'{entry["name"]}-{time.strftime("%Y%m%dT%H%M%S", time.gmtime(t))}.md')
-                write(copy, text, mode=0o600)
-                log(f'{entry["name"]}: part(s) {", ".join(hand)} were edited by hand; written again from the '
-                    f'sources (the edited file is kept at {copy})')
+            # text in a part that this generator did not write (edited by hand, or put between marker lines with
+            # no state yet), or a part the config dropped: the file is kept as it was, once per run
+            hand = [p for p in configured if p in old and old[p].strip() and old[p] != bodies[p]
+                    and not isinstance(rendered[p], SourceError) and digest(old[p]) not in (last.get(p), prev.get(p))]
+            lost = [p for p in dropped if old[p].strip()]
+            if (hand or lost) and copied is None:
+                copied = os.path.join(state_dir, 'hand-edits',
+                                      f'{entry["name"]}-{time.strftime("%Y%m%dT%H%M%S", time.gmtime(t))}.md')
+                write(copied, text, mode=0o600)
+                if hand:
+                    log(f'{entry["name"]}: part(s) {", ".join(hand)} hold text the generator did not write; written '
+                        f'again from the sources (the file as it was is kept at {copied})')
+                if lost:
+                    log(f'{entry["name"]}: part(s) {", ".join(lost)} are no longer in the config; removed (the file '
+                        f'as it was is kept at {copied})')
+            # the new digests are saved before the file is replaced, with the ones of the text there now beside
+            # them, so a check between the two never takes the generator's own text for a hand edit
             st.update(parts={p: digest(b) for p, b in bodies.items()},
+                      prevParts={p: digest(b) for p, b in old.items() if p in configured},
                       stale=sorted(p for p, r in rendered.items() if isinstance(r, SourceError)))
             if not any(isinstance(r, SourceError) for r in rendered.values()):
                 st['lastGood'] = stamp(t)
+            save_state(state_dir, entry['name'], st)
             if new_text == text:
-                save_state(state_dir, entry['name'], st)
                 return 'unchanged'
             if write(path, new_text, expect=sig):
-                save_state(state_dir, entry['name'], st)
                 over = size(new_text) > entry['maxBytes']
                 return 'written' + (f' (over its cap: {size(new_text)} > {entry["maxBytes"]} bytes; cut its '
                                     'hand-written text)' if over else '')
@@ -447,7 +490,7 @@ def generate(names=(), if_older=None, log=print):
     mark = os.path.join(c['stateDir'], 'last-run')
     if if_older is not None:
         sig = signature(mark)
-        if sig and t - sig[0] / 1e9 < if_older:
+        if sig and 0 <= t - sig[0] / 1e9 < if_older:   # a mark in the future (a clock jump) counts as old
             return 0
     os.makedirs(c['stateDir'], exist_ok=True)
     with open(mark, 'a'):
@@ -458,13 +501,18 @@ def generate(names=(), if_older=None, log=print):
     for n in sorted(unknown):
         log(f'{n}: not a generated file of budgetedFiles')
         bad += 1
-    for f in files:
-        try:
-            r = generate_one(f, c['stateDir'], t, log)
-        except OSError as e:
-            r = f'error: {e.strerror or e}'
-        log(f'{f["name"]}: {r}')
-        bad += r.startswith('error')
+    global GH_CACHE
+    GH_CACHE = {}          # one gh call per repo, label and kind in a run, whichever files and parts use it
+    try:
+        for f in files:
+            try:
+                r = generate_one(f, c['stateDir'], t, log)
+            except OSError as e:
+                r = f'error: {e.strerror or e}'
+            log(f'{f["name"]}: {r}')
+            bad += r.startswith('error')
+    finally:
+        GH_CACHE = None
     return 1 if bad else 0
 
 
@@ -501,30 +549,37 @@ def split_notes(text, start):
 
 
 def archive_dir(entry):
-    return config.expand(entry['archiveDir']) if entry.get('archiveDir') else \
-        os.path.join(os.path.dirname(config.expand(entry['path'])), 'archive')
+    return os.path.realpath(config.expand(entry['archiveDir'])) if entry.get('archiveDir') else \
+        os.path.join(os.path.dirname(resolve(entry['path'])), 'archive')
 
 
 def archive_glob(entry):
-    stem, ext = os.path.splitext(os.path.basename(config.expand(entry['path'])))
+    stem, ext = os.path.splitext(os.path.basename(resolve(entry['path'])))
     return os.path.join(archive_dir(entry), f'{stem}.archive-*{ext}')
 
 
 def roll(name, log=print):
     """Moves the oldest notes of a capped-notes file to its dated archive, keeping the newest under keepBytes.
-    0: under the cap after it; 1: still over (one note alone is bigger), or an error."""
+    0: under the cap after it; 1: still over (one note alone is bigger), or an error.
+
+    A roll is written down (state "pending") before the archive is written and cleared after the notes file is: a
+    roll that stopped between the two, run again on the same notes file, does not append its notes again. Notes are
+    never compared by text, so a note that repeats an archived one is archived again, never dropped. Rolls that write
+    one archive (two files of one stem and folder) take the archive's lock too."""
     c, _ = settings()
     entry = next((f for f in c['files'] if f['name'] == name and f['kind'] == 'capped-notes'), None)
     if entry is None:
         log(f'{name}: not a capped-notes file of budgetedFiles')
         return 1
-    path, t = config.expand(entry['path']), now()
+    path, t = resolve(entry['path']), now()
     keep_to = entry.get('keepBytes') or entry['maxBytes'] * 3 // 4
     last = entry.get('newest', 'last') == 'last'
-    with Lock(c['stateDir'], name, wait=10) as lock:
-        if not lock.held:
+    with Lock(c['stateDir'], name, wait=10) as lock, \
+            Lock(c['stateDir'], 'archive-' + digest(archive_glob(entry))[:16], wait=10) as alock:
+        if not (lock.held and alock.held):
             log(f'{name}: another run holds its lock; try again')
             return 1
+        st = load_state(c['stateDir'], name)
         for _try in range(3):
             text, sig = read(path)
             head, notes = split_notes(text, entry.get('noteStart', '^## '))
@@ -541,28 +596,39 @@ def roll(name, log=print):
                 log(f'{name}: nothing to roll ({size(text)} of {entry["maxBytes"]} bytes)' +
                     ('; one note alone is over the cap: split or cut it' if over else ''))
                 return 1 if over else 0
-            stem, ext = os.path.splitext(os.path.basename(path))
-            arch = os.path.join(archive_dir(entry), f'{stem}.archive-{time.strftime("%Y-%m-%d", time.gmtime(t))}{ext}')
-            have = ''
-            for a in sorted(glob.glob(archive_glob(entry))):
-                with open(a, encoding='utf-8', errors='surrogateescape') as f:
-                    have += f.read()
-            add = [n for n in move if n not in have]        # a roll that stopped half-way moved these already
-            if add:
-                cur = read(arch)[0] or (f'# Archive of {os.path.basename(path)}: notes rolled out of it (never '
-                                        'loaded by agents; never deleted)\n\n')
-                write(arch, cur + ('' if cur.endswith('\n') else '\n') + ''.join(add), mode=0o444)
+            pend = st.get('pending') or {}
+            if pend.get('notesBefore') == digest(text) and isinstance(pend.get('archive'), str) \
+                    and filesize(pend['archive']) > pend.get('archiveBefore', 0):
+                arch = pend['archive']      # this roll's archive write happened before it stopped: not again
+            else:
+                stem, ext = os.path.splitext(os.path.basename(path))
+                arch = os.path.join(archive_dir(entry),
+                                    f'{stem}.archive-{time.strftime("%Y-%m-%d", time.gmtime(t))}{ext}')
+                cur = read(arch)[0]
+                st['pending'] = {'archive': arch, 'archiveBefore': filesize(arch), 'notesBefore': digest(text)}
+                st['archives'] = sorted(set(st.get('archives', [])) | {arch})
+                save_state(c['stateDir'], name, st)
+                cur = cur or (f'# Archive of {os.path.basename(path)}: notes rolled out of it (never loaded by '
+                              'agents; never deleted)\n\n')
+                write(arch, cur + ('' if cur.endswith('\n') else '\n') + ''.join(move), mode=0o444)
             kept = ''.join(keep if last else keep[::-1])
             if kept and not kept.endswith('\n'):
                 kept += '\n'
             if write(path, head + kept, expect=sig):
-                st = load_state(c['stateDir'], name)
-                st['archives'] = sorted(set(st.get('archives', [])) | {arch})
+                st.pop('pending', None)
                 save_state(c['stateDir'], name, st)
                 log(f'{name}: {len(move)} note(s) moved to {arch}; {size(head + kept)} of {entry["maxBytes"]} bytes')
                 return 0
+            st.pop('pending', None)  # changed meanwhile: its notes are in the archive; at worst they go there twice
         log(f'{name}: the file kept changing while it was rolled; try again')
         return 1
+
+
+def filesize(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
 
 
 # --- check ---------------------------------------------------------------------------------------------------------
@@ -588,7 +654,7 @@ def check(log=print):
                 log(f'{f["name"]}: {p}: {n} of {mem} characters (memory-index-guard keeps its cap)'
                     + (' OVER' if n > mem else ''))
             continue
-        path = config.expand(f['path'])
+        path = resolve(f['path'])
         try:
             text, sig = read(path)
         except OSError as e:
