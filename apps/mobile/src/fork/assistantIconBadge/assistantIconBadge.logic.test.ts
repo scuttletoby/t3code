@@ -1,4 +1,5 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentCatalogState } from "@t3tools/client-runtime/state/connections";
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
 import {
   EnvironmentId,
@@ -52,12 +53,57 @@ function roles(assistant: string | null): ResolvedThreadRoles {
   };
 }
 
+/** What has loaded: by default the server list and each listed server's settings and threads. */
+interface Loaded {
+  readonly catalogReady?: boolean;
+  /** Settings per server; a server missing here has settings naming its resolved assistant. */
+  readonly settings?: ReadonlyMap<
+    EnvironmentId,
+    { readonly threadRoles: { readonly assistant: string | null } } | null
+  >;
+}
+
 function countOf(
   shells: ReadonlyArray<EnvironmentThreadShell>,
   byEnvironment: ReadonlyArray<readonly [EnvironmentId, ResolvedThreadRoles]>,
+  loaded: Loaded = {},
 ) {
   const shellsAtom = Atom.make(shells);
+  const environments = new Set([
+    ...byEnvironment.map(([environmentId]) => environmentId),
+    ...(loaded.settings?.keys() ?? []),
+  ]);
+  const resolved = new Map(byEnvironment);
   const count = createAssistantIconCountAtom({
+    catalogValueAtom: Atom.make({
+      isReady: loaded.catalogReady ?? true,
+      entries: new Map(
+        [...environments].map((environmentId) => [
+          environmentId,
+          { enabled: true } as unknown as EnvironmentCatalogState["entries"] extends ReadonlyMap<
+            EnvironmentId,
+            infer Entry
+          >
+            ? Entry
+            : never,
+        ]),
+      ),
+    }),
+    settingsValueAtom: (environmentId) =>
+      Atom.make(
+        loaded.settings?.has(environmentId) === true
+          ? (loaded.settings.get(environmentId) ?? null)
+          : { threadRoles: { assistant: resolved.get(environmentId)?.assistant ?? null } },
+      ),
+    environmentThreadIndexAtom: (environmentId) =>
+      Atom.make(
+        (get) =>
+          new Map(
+            get(shellsAtom)
+              .filter((shell) => shell.environmentId === environmentId)
+              .map((shell) => [shell.id, shell] as const),
+          ),
+      ),
     threadShellAtom: (ref: ScopedThreadRef) =>
       Atom.make(
         (get) =>
@@ -65,19 +111,38 @@ function countOf(
             (shell) => shell.environmentId === ref.environmentId && shell.id === ref.threadId,
           ) ?? null,
       ),
-    rolesAtom: Atom.make<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>>(new Map(byEnvironment)),
+    rolesAtom: Atom.make<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>>(resolved),
   });
   return AtomRegistry.make().get(count);
 }
 
 describe("the assistant's icon count", () => {
+  it("is not known yet while the server list, a server's settings or its threads load", () => {
+    const waiting = thread("a", { hasPendingApprovals: true });
+    expect(countOf([], [], { catalogReady: false })).toBeUndefined();
+    expect(countOf([], [], { settings: new Map([[environmentId, null]]) })).toBeUndefined();
+    const pointerOnly = new Map([[environmentId, { threadRoles: { assistant: "a" } }]]);
+    expect(countOf([], [], { settings: pointerOnly })).toBeUndefined();
+    expect(countOf([thread("other")], [], { settings: pointerOnly })).toBeNull();
+    expect(countOf([waiting], [[environmentId, roles("a")]], { catalogReady: false })).toBe(1);
+  });
+
+  it("is 1 when one server's assistant has a badge while another server still loads", () => {
+    const waiting = thread("a", { hasPendingApprovals: true });
+    const loading = new Map([[otherEnvironmentId, null]]);
+    expect(countOf([waiting], [[environmentId, roles("a")]], { settings: loading })).toBe(1);
+    expect(
+      countOf([thread("a")], [[environmentId, roles("a")]], { settings: loading }),
+    ).toBeUndefined();
+  });
+
   it("is null while no server has an assistant role", () => {
     expect(countOf([thread("a")], [])).toBeNull();
     expect(countOf([thread("a")], [[environmentId, roles(null)]])).toBeNull();
   });
 
   it("is null while the role points at a thread that cannot hold it", () => {
-    expect(countOf([], [[environmentId, roles("gone")]])).toBeNull();
+    expect(countOf([thread("other")], [[environmentId, roles("gone")]])).toBeNull();
     const archived = thread("a", { ...newReply, archivedAt: completedAt });
     expect(countOf([archived], [[environmentId, roles("a")]])).toBeNull();
   });
@@ -172,6 +237,24 @@ describe("the icon badge writer", () => {
     await badge.idle();
     expect(state.writes).toEqual([1, 0]);
     expect(state.marker).toBe(false);
+  });
+
+  it("changes nothing while the count is not known yet, not even a count it set", async () => {
+    const { state, backend } = fakeBackend({ marker: true });
+    const badge = createAssistantIconBadge(backend);
+    badge.update(undefined);
+    await badge.idle();
+    badge.refresh();
+    await badge.idle();
+    expect(state.writes).toEqual([]);
+    expect(state.marker).toBe(true);
+    badge.update(1);
+    badge.update(undefined);
+    await badge.idle();
+    expect(state.writes).toEqual([]);
+    badge.update(null);
+    await badge.idle();
+    expect(state.writes).toEqual([0]);
   });
 
   it("never writes 0 over a count it did not set", async () => {

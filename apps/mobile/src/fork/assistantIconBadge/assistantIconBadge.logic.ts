@@ -4,20 +4,36 @@
  * in; installForkAssistantIconBadge.ts wires the phone's own. Docs: docs/fork/README.md.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  type EnvironmentCatalogState,
+  enabledEnvironmentIds,
+} from "@t3tools/client-runtime/state/connections";
 import { type ResolvedThreadRoles, threadRole } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { assistantCardBadge } from "../calmSidebar/calmHome.logic";
 
-/** The count the icon should show, or null: no thread holds the assistant role, so leave it. */
-export type AssistantIconCount = 0 | 1 | null;
+/**
+ * The count the icon should show; null: no thread holds the assistant role, so leave it; undefined:
+ * not known yet (the server list, a server's settings or its threads have not loaded), so change
+ * nothing, not even a count this code set (a cold start must not clear a count that is still right).
+ */
+export type AssistantIconCount = 0 | 1 | null | undefined;
 
 /**
- * Over every connected server's assistant: null while none points at a thread that can hold the
- * role (missing, archived or a child thread counts as none), else 1 when any has the card's badge.
+ * Over every connected server's assistant: 1 when any has the card's badge. Else not known yet
+ * while any enabled server's roles have not loaded; else null while none points at a thread that
+ * can hold the role (missing, archived or a child thread counts as none), else 0.
  */
 export function createAssistantIconCountAtom(input: {
+  readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
+  readonly settingsValueAtom: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<{ readonly threadRoles?: { readonly assistant?: string | null } } | null>;
+  readonly environmentThreadIndexAtom: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<ReadonlyMap<unknown, unknown>>;
   readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
   readonly rolesAtom: Atom.Atom<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>>;
 }): Atom.Atom<AssistantIconCount> {
@@ -29,6 +45,18 @@ export function createAssistantIconCountAtom(input: {
       if (thread === null || threadRole(thread, roles) !== "assistant") continue;
       if (assistantCardBadge(thread) !== null) return 1;
       count = 0;
+    }
+    const catalog = get(input.catalogValueAtom);
+    if (!catalog.isReady) return undefined;
+    for (const environmentId of enabledEnvironmentIds(catalog)) {
+      const settings = get(input.settingsValueAtom(environmentId));
+      if (settings === null) return undefined;
+      // A pointer read before the server's threads: the role cannot be resolved yet. (A server
+      // with a pointer and no threads at all stays not known; it then leaves the icon alone.)
+      const pointer = settings.threadRoles?.assistant;
+      if (pointer != null && get(input.environmentThreadIndexAtom(environmentId)).size === 0) {
+        return undefined;
+      }
     }
     return count;
   });
@@ -63,7 +91,10 @@ export interface AssistantIconBadgeBackend {
 }
 
 export interface AssistantIconBadge {
-  /** The count wanted now, or null to leave the icon alone (a count it set is still cleared). */
+  /**
+   * The count wanted now; null to leave the icon alone (a count it set is still cleared);
+   * undefined (not known yet) is skipped.
+   */
   readonly update: (wanted: AssistantIconCount) => void;
   /** Applies the last wanted count again: the person may have changed notification settings. */
   readonly refresh: () => void;
@@ -150,7 +181,7 @@ export function createAssistantIconBadge(backend: AssistantIconBadgeBackend): As
 
   return {
     update: (next) => {
-      if (next === wanted) return;
+      if (next === undefined || next === wanted) return;
       wanted = next;
       schedule();
     },

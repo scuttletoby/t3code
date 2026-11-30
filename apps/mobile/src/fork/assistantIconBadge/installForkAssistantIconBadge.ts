@@ -9,6 +9,8 @@ import * as Notifications from "expo-notifications";
 import Storage from "expo-sqlite/kv-store";
 import { AppState, Platform } from "react-native";
 
+import { environmentCatalog } from "../../connection/catalog";
+import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
 import { assistantLookDeviceStore } from "../assistantLook/assistantLookDeviceStore";
 import { forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
@@ -20,6 +22,9 @@ import {
 } from "./assistantIconBadge.logic";
 
 const assistantIconCountAtom = createAssistantIconCountAtom({
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  settingsValueAtom: serverEnvironment.settingsValueAtom,
+  environmentThreadIndexAtom: environmentThreadShells.environmentThreadIndexAtom,
   threadShellAtom: environmentThreadShells.threadShellAtom,
   rolesAtom: forkThreadRolesAtom,
 });

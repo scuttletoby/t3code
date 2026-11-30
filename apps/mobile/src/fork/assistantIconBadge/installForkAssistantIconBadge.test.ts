@@ -11,6 +11,13 @@ const mocks = await vi.hoisted(async () => {
   return {
     shells: Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]),
     roles: Atom.make<ReadonlyMap<EnvironmentId, ResolvedThreadRoles>>(new Map()),
+    catalog: Atom.make<{
+      readonly isReady: boolean;
+      readonly entries: ReadonlyMap<EnvironmentId, { readonly enabled: boolean }>;
+    }>({ isReady: false, entries: new Map() }),
+    settings: Atom.make<{ readonly threadRoles?: { readonly assistant: string | null } } | null>(
+      null,
+    ),
     kv: new Map<string, string>(),
     writes: [] as number[],
     appState: [] as Array<(state: string) => void>,
@@ -48,6 +55,15 @@ vi.mock("../../state/threads", async () => {
   const { Atom } = await import("effect/reactivity");
   return {
     environmentThreadShells: {
+      environmentThreadIndexAtom: (environmentId: EnvironmentId) =>
+        Atom.make(
+          (get) =>
+            new Map(
+              get(mocks.shells)
+                .filter((shell) => shell.environmentId === environmentId)
+                .map((shell) => [shell.id, shell] as const),
+            ),
+        ),
       threadShellAtom: (ref: ScopedThreadRef) =>
         Atom.make(
           (get) =>
@@ -60,6 +76,14 @@ vi.mock("../../state/threads", async () => {
 });
 
 vi.mock("../calmSidebar/threadRolesAtom", () => ({ forkThreadRolesAtom: mocks.roles }));
+
+vi.mock("../../connection/catalog", () => ({
+  environmentCatalog: { catalogValueAtom: mocks.catalog },
+}));
+
+vi.mock("../../state/server", () => ({
+  serverEnvironment: { settingsValueAtom: () => mocks.settings },
+}));
 
 const { assistantLookDeviceStore } = await import("../assistantLook/assistantLookDeviceStore");
 const { ASSISTANT_CHAT_VIEW_KEY } = await import("../assistantLook/assistantLook.logic");
@@ -75,6 +99,19 @@ const assistant = makeThreadShellFixture({
   title: "assistant",
 });
 const withRole = new Map([[environmentId, { assistant: assistantId, orchestrators: new Map() }]]);
+const loadedCatalog = { isReady: true, entries: new Map([[environmentId, { enabled: true }]]) };
+
+/** A registry whose server list and settings have loaded, as after the first connect. */
+function loadedRegistry(shells: ReadonlyArray<EnvironmentThreadShell>, roles = withRole) {
+  const registry = AtomRegistry.make();
+  registry.set(mocks.catalog, loadedCatalog);
+  registry.set(mocks.settings, {
+    threadRoles: { assistant: roles.size === 0 ? null : assistantId },
+  });
+  registry.set(mocks.shells, shells);
+  registry.set(mocks.roles, roles);
+  return registry;
+}
 
 describe("the assistant icon badge service", () => {
   beforeEach(() => {
@@ -84,9 +121,7 @@ describe("the assistant icon badge service", () => {
   });
 
   it("sets nothing while no thread holds the assistant role", async () => {
-    const registry = AtomRegistry.make();
-    registry.set(mocks.shells, [{ ...assistant, hasPendingApprovals: true }]);
-    registry.set(mocks.roles, new Map());
+    const registry = loadedRegistry([{ ...assistant, hasPendingApprovals: true }], new Map());
     const service = startForkAssistantIconBadge(registry);
     await service.idle();
     expect(mocks.writes).toEqual([]);
@@ -94,9 +129,7 @@ describe("the assistant icon badge service", () => {
   });
 
   it("follows the assistant: 1 while it waits on you, cleared when it stops", async () => {
-    const registry = AtomRegistry.make();
-    registry.set(mocks.shells, [assistant]);
-    registry.set(mocks.roles, withRole);
+    const registry = loadedRegistry([assistant]);
     const service = startForkAssistantIconBadge(registry);
     await service.idle();
     expect(mocks.writes).toEqual([]);
@@ -110,9 +143,7 @@ describe("the assistant icon badge service", () => {
   });
 
   it("clears its count when the switch is turned off while it shows, and sets nothing while off", async () => {
-    const registry = AtomRegistry.make();
-    registry.set(mocks.shells, [{ ...assistant, hasPendingApprovals: true }]);
-    registry.set(mocks.roles, withRole);
+    const registry = loadedRegistry([{ ...assistant, hasPendingApprovals: true }]);
     const service = startForkAssistantIconBadge(registry);
     await service.idle();
     expect(mocks.writes).toEqual([1]);
@@ -127,9 +158,7 @@ describe("the assistant icon badge service", () => {
   });
 
   it("stops on dispose, and the next install picks up the count the last one set", async () => {
-    const registry = AtomRegistry.make();
-    registry.set(mocks.shells, [{ ...assistant, hasPendingApprovals: true }]);
-    registry.set(mocks.roles, withRole);
+    const registry = loadedRegistry([{ ...assistant, hasPendingApprovals: true }]);
     const service = startForkAssistantIconBadge(registry);
     await service.idle();
     expect(mocks.writes).toEqual([1]);
@@ -146,5 +175,39 @@ describe("the assistant icon badge service", () => {
     expect(mocks.writes).toEqual([1, 0]);
     expect(mocks.kv.get(ASSISTANT_ICON_BADGE_SET_KEY)).toBe("false");
     again.dispose();
+  });
+
+  it("on a cold start, keeps a count the last run set until the roles have loaded", async () => {
+    mocks.kv.set(ASSISTANT_ICON_BADGE_SET_KEY, "true");
+    const registry = AtomRegistry.make();
+    const service = startForkAssistantIconBadge(registry);
+    await service.idle();
+    expect(mocks.writes).toEqual([]);
+    registry.set(mocks.catalog, loadedCatalog);
+    await service.idle();
+    expect(mocks.writes).toEqual([]);
+    registry.set(mocks.settings, { threadRoles: { assistant: assistantId } });
+    await service.idle();
+    expect(mocks.writes).toEqual([]);
+    // In the app the roles derive from these settings and threads; the mock sets them first.
+    registry.set(mocks.roles, withRole);
+    registry.set(mocks.shells, [{ ...assistant, hasPendingApprovals: true }]);
+    await service.idle();
+    expect(mocks.writes).toEqual([]);
+    expect(mocks.kv.get(ASSISTANT_ICON_BADGE_SET_KEY)).toBe("true");
+    service.dispose();
+  });
+
+  it("on a cold start, clears the count the last run set once the roles load with none", async () => {
+    mocks.kv.set(ASSISTANT_ICON_BADGE_SET_KEY, "true");
+    const registry = AtomRegistry.make();
+    const service = startForkAssistantIconBadge(registry);
+    await service.idle();
+    registry.set(mocks.catalog, loadedCatalog);
+    registry.set(mocks.settings, { threadRoles: { assistant: null } });
+    await service.idle();
+    expect(mocks.writes).toEqual([0]);
+    expect(mocks.kv.get(ASSISTANT_ICON_BADGE_SET_KEY)).toBe("false");
+    service.dispose();
   });
 });

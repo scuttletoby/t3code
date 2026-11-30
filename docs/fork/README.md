@@ -2172,8 +2172,13 @@ the front. Otherwise it leaves the icon alone, except that it clears a count it 
 the switch off, the role going away or badges being turned off clears it. It never writes 0 over a
 count it did not set (upstream's mobile code sets none today). Whether the icon shows a count it set
 is kept in the fork's key-value store, so after a reload or a restart it still clears that count
-and does not set it twice. One import and one entry in upstream's app services in `App.tsx` hold
-the seam lines.
+and does not set it twice. Until the server list, each enabled server's settings and (for a server
+that names an assistant) its threads have loaded, the count is not known and it changes nothing,
+so a cold start, or a server that cannot be reached with nothing cached, keeps the count as it was;
+once they load and no thread holds the role, it clears a count it set. On Android many launchers
+ignore the app's own count or draw one from the posted notifications, and dismissing those can drop
+the badge while this code still counts it as set; it is set again only when the count changes. One
+import and one entry in upstream's app services in `App.tsx` hold the seam lines.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
