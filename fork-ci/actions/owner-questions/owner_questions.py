@@ -7,6 +7,8 @@ it, when someone who may decide wrote it (the repository's owner, a member or a 
 last asked. This is a
 copy of packages/contracts/src/forkOwnerQuestions.ts (T3's pages and tools); rule-cases.json holds the cases both
 copies run.
+Each waiting question is also checked against the owner-question template (docs/fork/owner-questions.md;
+template-cases.json holds its cases): the step reports the parts a question lacks and never fails or writes for it.
 The project's config file (default `.t3code/issues.json`, optional) may name the repositories (`repositories`) and
 rename the rule (`ownerQuestions`). GitHub only, through `gh api` with GH_TOKEN. Python standard library only.
 Usage: README.md next to this file.
@@ -29,6 +31,17 @@ RATE_LIMITED = re.compile(r'rate limit', re.IGNORECASE)
 DECISION_DATE = re.compile(r'^ [0-9]{4}-[0-9]{2}-[0-9]{2}')   # ASCII digits, as the page's \d
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 MODES = ('list', 'label')
+TEMPLATE_MODES = ('report', 'off')
+# The owner-question template's parts, in the order a report names the missing ones (docs/fork/owner-questions.md).
+TEMPLATE_PARTS = ('recommendation', 'recommendation first', 'options', 'option costs', 'if no answer', 'not checked')
+# A part starts at a line that is its label and a colon (bold and a heading allowed: `**Options:**`, `## If no answer:
+# x`), or a heading that is only the label (`## Options`). The web page reads the Recommendation line the same way.
+_PART = re.compile(r'^ {0,3}(?P<head>#{1,6}[ \t]+)?(?:\*\*|__)?(?P<name>Recommendation|Options|If no answer|Not checked)'
+                   r'(?:\*\*|__)?[ \t]*(?P<colon>:)?(?:\*\*|__)?[ \t]*(?P<rest>.*)$', re.IGNORECASE)
+_HEADING = re.compile(r'^ {0,3}#{1,6}(?:[ \t]|$)')
+_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+_ITEM = re.compile(r'^( *)(?:[-*+]|[0-9]{1,3}[.)])[ \t]+\S')
+_COST = re.compile(r'\bcosts?\b', re.IGNORECASE)
 # Who may decide: GitHub's author_association of the repository's owner, its organisation's members and its
 # collaborators. Anyone else can comment on a public repository; their "Owner decision:" answers nothing.
 DECIDERS = ('OWNER', 'MEMBER', 'COLLABORATOR')
@@ -184,11 +197,69 @@ def _answered(gh, repo, number, labelled, rule, token_user):
     return is_answered(True, comments, label_events, rule)
 
 
+def _template_sections(body):
+    """{part: [its lines]} and the order the parts first appear in. Text in a code block is not read; a heading that
+    is no part ends the part before it."""
+    sections, order, current, fence = {}, [], None, None
+    for line in (body or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        f = _FENCE.match(line)
+        if fence is not None:
+            if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence):
+                fence = None
+            continue
+        if f:
+            fence, current = f.group(1), None
+            continue
+        m = _PART.match(line)
+        if m and (m.group('colon') or (m.group('head') and not m.group('rest').strip())):
+            current = m.group('name').lower()
+            if current not in sections:
+                sections[current], order = [], order + [current]
+            sections[current].append(m.group('rest').rstrip('*_ \t'))
+            continue
+        if _HEADING.match(line):
+            current = None
+        elif current:
+            sections[current].append(line)
+    return sections, order
+
+
+def _options(lines):
+    """The options of an Options part: its list items at the first item's depth, each with the lines below it."""
+    items, depth = [], None
+    for line in lines[1:]:   # the label's own line is no item
+        m = _ITEM.match(line)
+        if m and (depth is None or len(m.group(1)) <= depth):
+            depth = len(m.group(1)) if depth is None else depth
+            items.append(line)
+        elif items and line.strip():
+            items[-1] += '\n' + line
+    return items
+
+
+def template_gaps(body):
+    """The owner-question template's parts this body lacks, in TEMPLATE_PARTS order ([] when it follows it): a
+    Recommendation before the Options, at least two options as a list each naming its cost, what happens If no
+    answer, and what was Not checked."""
+    sections, order = _template_sections(body)
+    has = lambda name: name in sections and any(line.strip() for line in sections[name])   # noqa: E731
+    gaps = [] if has('recommendation') else ['recommendation']
+    if 'recommendation' in sections and 'options' in sections and order.index('options') < order.index('recommendation'):
+        gaps.append('recommendation first')
+    options = _options(sections.get('options', []))
+    if len(options) < 2:
+        gaps.append('options')
+    elif not all(_COST.search(o) for o in options):
+        gaps.append('option costs')
+    gaps += [name for name in ('if no answer', 'not checked') if not has(name)]
+    return gaps
+
+
 def scan(gh, repo, rule, token_user=None):
     """Every open owner question of the repository (all pages, pull requests left out), with whether it is answered."""
     issues = _api_lines(
         gh, f'repos/{repo}/issues?state=open&per_page=100',
-        '.[] | select(.pull_request | not) | {number, title, url: .html_url, comments,'
+        '.[] | select(.pull_request | not) | {number, title, url: .html_url, comments, body,'
         ' labels: [.labels[].name]} | @json')
     found = []
     for issue in issues:
@@ -198,7 +269,7 @@ def scan(gh, repo, rule, token_user=None):
         answered = issue['comments'] > 0 and _answered(gh, repo, issue['number'], labelled, rule,
                                                        token_user or TokenUser(gh))
         found.append({'repo': repo, 'number': issue['number'], 'title': issue['title'], 'url': issue['url'],
-                      'labelled': labelled, 'answered': answered})
+                      'labelled': labelled, 'answered': answered, 'body': issue.get('body')})
     return found
 
 
@@ -226,11 +297,18 @@ def escape(text):
     return str(text).replace('%', '%25').replace('\r', ' ').replace('\n', ' ').replace('|', '\\|')
 
 
-def summary(waiting, changes, rule, mode):
+def summary(waiting, changes, rule, mode, gaps=None):
+    """`gaps` ({(repo, number): missing parts}) adds the Template column; None (template off) leaves it out."""
     lines = [f'### Owner questions waiting: {len(waiting)}', '']
-    if waiting:
+    if waiting and gaps is None:
         lines += ['| Issue | Title |', '| --- | --- |']
         lines += [f'| [{q["repo"]}#{q["number"]}]({q["url"]}) | {escape(q["title"])} |' for q in waiting]
+    elif waiting:
+        lines += ['| Issue | Title | Template |', '| --- | --- | --- |']
+        for q in waiting:
+            missing = gaps[(q['repo'], q['number'])]
+            lines.append(f'| [{q["repo"]}#{q["number"]}]({q["url"]}) | {escape(q["title"])} | '
+                         + ('lacks: ' + ', '.join(missing) if missing else 'ok') + ' |')
     else:
         lines.append('None.')
     if mode == 'label':
@@ -251,6 +329,8 @@ def cli(argv=None, env=None, gh=None, out=print):
     p.add_argument('--config', default='.t3code/issues.json')
     p.add_argument('--repo', required=True, help='this repository, owner/name (used when the config names none)')
     p.add_argument('--mode', choices=MODES, default='list')
+    p.add_argument('--template', choices=TEMPLATE_MODES, default='report',
+                   help='report: name the template parts each waiting question lacks; off: do not check')
     a = p.parse_args(argv)
     try:
         repos, rule = load_config(a.config, a.repo)
@@ -266,15 +346,22 @@ def cli(argv=None, env=None, gh=None, out=print):
     except (ConfigError, RuntimeError) as e:
         out(f'::error::owner-questions: {escape(e)}')
         return 1
+    # Only the part names (fixed words) and the issue's number leave the body: its text reaches no log or output.
+    gaps = None if a.template == 'off' else {(q['repo'], q['number']): template_gaps(q['body']) for q in waiting}
+    incomplete = [{'repo': q['repo'], 'number': q['number'], 'missing': gaps[(q['repo'], q['number'])]}
+                  for q in waiting if gaps and gaps[(q['repo'], q['number'])]]
     for q in waiting:
         out(f'waiting: {q["repo"]}#{q["number"]} {escape(q["title"])}')
+    for q in incomplete:
+        out(f'template: {q["repo"]}#{q["number"]} lacks {", ".join(q["missing"])}')
     for q, what in changes:
         out(f'{what}: {q["repo"]}#{q["number"]}')
-    append(env.get('GITHUB_STEP_SUMMARY'), summary(waiting, changes, rule, a.mode))
+    append(env.get('GITHUB_STEP_SUMMARY'), summary(waiting, changes, rule, a.mode, gaps))
     keep = ('repo', 'number', 'title', 'url', 'labelled')
+    compact = lambda value: json.dumps(value, separators=(',', ':'))   # noqa: E731
     append(env.get('GITHUB_OUTPUT'),
            f'count={len(waiting)}\nchanged={len(changes)}\n'
-           f'questions={json.dumps([{k: q[k] for k in keep} for q in waiting], separators=(",", ":"))}\n')
+           f'questions={compact([{k: q[k] for k in keep} for q in waiting])}\nincomplete={compact(incomplete)}\n')
     return 0
 
 
