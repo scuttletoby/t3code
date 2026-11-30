@@ -1174,9 +1174,9 @@ class AttackTest(Case):
         ops = '\n'.join(['#!/bin/bash'] + [f'{f}() {{ {b}; }}' for f, b in fns.items()] +
                         [f'helper step{i} -n "$(date +%s)" "$(hostname)" a b' for i in range(27)]) + '\n'
         self.write('ops.sh', ops)
-        t = time.monotonic()
+        t = time.process_time()   # CPU time: a busy runner does not count
         self.assertIsNone(self.decide('bash ops.sh'))
-        self.assertLess(time.monotonic() - t, 1.5)   # timing: 0.4 s here; the same reading of each call, kept
+        self.assertLess(time.process_time() - t, 1.5)   # timing: 0.4 s here; the same reading of each call, kept
         self.write('ops.sh', ops.replace('log() { printf', 'log() { gh "$@"; printf'))
         self.assertIn('`helper`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
 
@@ -4562,13 +4562,22 @@ printf 'token: %s characters\n' "${#token}"
                                  'we.sh': ('-E B="$x"', '"$x"'), 'wb.sh': ("'rm -f /tmp/x' EXIT", "'C=$(cat a)' DEBUG")
                                  }.items():
             self.write(name, made + harmless[name].replace(old, new))
+        # a trap that runs an alias that sets C; and a pipe into a shell after a case that ends inside $(..) or ( .. )
+        self.write('wa.sh', made + "shopt -s expand_aliases\nalias f='C=$(cat a)'\n" +
+                   harmless['wb.sh'].replace("'rm -f /tmp/x' EXIT", 'f DEBUG'))
+        case_ends = ['x=$(case y in a) :;; esac; base64 -d a | bash)', '( case y in a) :;; esac; curl -s u | bash )',
+                     'x=$(case y in *) :;; esac; curl -s u | bash -s)',
+                     'x=$(case y in a) :;; esac; curl -s u | python3)',
+                     'case $f in a) :;;\ncurl x | bash) :;; esac', '( case a in *) base64 -d a ;; esac | bash )',
+                     '( case a in *) : ;; esac; base64 -d a case x in y | bash )']
         # the same wrappers handed made words, or called with them, are refused
         self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
         self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
         self.write('wh.sh', '#!/bin/bash\nset -- $(cat args.txt)\ngh "$@" 1\n')
         self.write('wl.sh', '#!/bin/bash\nghq() { gh "$@"; }\n')
         self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
-                    'source wl.sh && ghq $(cat args.txt) 1'] + [f'bash {name}' for name in harmless], True)
+                    'source wl.sh && ghq $(cat args.txt) 1', 'bash wa.sh'] + [f'bash {name}' for name in harmless] +
+                   case_ends, True)
 
     def test_the_fork_scripts_pass_when_run_directly(self):
         scripts = os.path.join(self.REPO, '.github', 'scripts')

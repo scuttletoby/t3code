@@ -491,6 +491,7 @@ class Lex:
         self.shells = []   # the ( .. ) groups alone: a subshell, where a `cd` ends with the group (#1208)
         self.closed = False   # a ( .. ) group ended just now: a | or > after it is the group's (#1208)
         self.subscript = 0   # NAME[ .. ]= before the command word: blanks and operators before here are the word's
+        self.cases = []   # each open `case`: [its group depth, 'head' (words before `in`) | 'pat' | 'body', words]
         if run:
             self.run()
 
@@ -556,6 +557,7 @@ class Lex:
                 self.test = True   # ( ) < > && || inside [[ .. ]] are the test's, not the shell's
             elif w == [('L', ']]', False)]:
                 self.test = False
+            self.case_word(w)
             self.cur['words'].append(w)
         elif op in ('<<', '<<-'):   # the word is the heredoc's end marker; quoted = its body is not expanded
             mark = ''.join(p[1] if p[0] == 'L' or p[1].startswith('$') else '$' + p[1] for p in w)
@@ -587,27 +589,30 @@ class Lex:
             self.cmds.append(self.cur)
         self.cur = self.new()
 
-    def case_pattern(self):
-        """A `case` pattern's alternatives (`.|..|""|*/*)`): its `|` is no pipe, so the words before it are pattern
-        words too. Only where bash reads a pattern list: one-word stages, no redirect, right after `case WORD in` (in
-        the first stage, `case $f in .|..)`, or the command before) or after `;;`; else read as it is (#1094)."""
-        def ends(c, n):
-            w = [word_text(x) for x in c['words'][-n:]]
-            return len(w) == n and w[0] == 'case' and w[2] == 'in'
-        self.end_word()
-        if len(self.cur['words']) != 1:
-            return
-        k, first = len(self.cmds), False
-        while k and not first and self.cmds[k - 1].get('pipe') and not self.cmds[k - 1].get('pat') and \
-                not self.cmds[k - 1]['redirs'] and (len(self.cmds[k - 1]['words']) == 1 or ends(self.cmds[k - 1], 4)):
-            k -= 1
-            first = len(self.cmds[k]['words']) > 1
-        before = self.cmds[k - 1] if k else None
-        if k == len(self.cmds) or not first and not (before and not before.get('pipe') and (
-                ends(before, 3) or before.get('item_end'))):
-            return
-        for c in self.cmds[k:]:
-            c['pat'], c['pipe'] = True, False
+    def case_word(self, w):
+        """Follow `case WORD in .. esac` as bash's parser does (#1094): `case` and `esac` count where a command starts,
+        `in` as the word after WORD. Between `in` (or `;;`) and a pattern's `)` the text is a pattern list."""
+        x = w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None
+        top = self.cases[-1] if self.cases and self.cases[-1][0] == self.depth else None
+        if top and top[1] == 'head':
+            top[2] += 1
+            if top[2] == 2:
+                if x == 'in':
+                    top[1], top[2] = 'pat', 0
+                else:
+                    self.cases.pop()   # `case a b`: no case bash reads
+        elif x == 'esac' and top and top[1] != 'head' and self.compound_start():
+            self.cases.pop()
+        elif top and top[1] == 'pat':
+            top[2] += 1
+            if top[2] > 1:
+                self.cases.pop()   # two words in one alternative: no pattern bash reads; read as commands
+        elif x == 'case' and self.compound_start():
+            self.cases.append([self.depth, 'head', 0])
+
+    def in_pattern(self):
+        """Whether the text here is a case pattern list (after `in` or `;;`, before the pattern's `)`)."""
+        return bool(self.cases) and self.cases[-1][0] == self.depth and self.cases[-1][1] == 'pat'
 
     def run(self):
         t, n, i = self.t, self.n, 0
@@ -679,6 +684,9 @@ class Lex:
                 else:
                     self.end_cmd()
                     i += 2 if nxt == '&' else 1
+            elif c == '|' and self.in_pattern() and (self.end_word() or self.in_pattern()):
+                self.cases[-1][2] = 0   # .|..|*/*): the next alternative of the pattern (a 2nd word: a pipe, below)
+                i += 1
             elif c == '|':
                 if nxt != '|':
                     self.cur['pipe'] = True   # its output is the next command's input
@@ -686,8 +694,8 @@ class Lex:
                 i += 2 if nxt in ('|', '&') else 1
             elif c == ';':
                 self.end_cmd()
-                if nxt in (';', '&') and self.cmds:
-                    self.cmds[-1]['item_end'] = True   # `;;`, `;&`: a case pattern list may follow (case_pattern)
+                if nxt in (';', '&') and self.cases and self.cases[-1][0] == self.depth and self.cases[-1][1] == 'body':
+                    self.cases[-1][1:] = ['pat', 0]   # `;;`, `;&`, `;;&`: the next pattern list or `esac`
                 i += 1
                 while t[i:i + 1] in (';', '&') and t[i:i + 1]:
                     i += 1
@@ -704,6 +712,8 @@ class Lex:
                 self.lit(t[i:j + 1])
                 self.subs += self.pattern_subs(t[i + 1:j])
                 i = j + 1
+            elif c == '(' and self.in_pattern() and self.word is None:   # (a|b) foo ;;: the pattern's own (
+                i += 1
             elif c == '(':
                 w = self.word
                 if w and len(w) == 1 and w[0][0] == 'L' and not w[0][2] and re.fullmatch(r'[A-Za-z_]\w*\+?=', w[0][1]):
@@ -714,21 +724,30 @@ class Lex:
                     self.word = None
                     i = j + 1
                 else:
+                    self.end_word()
+                    name = word_text(self.cur['words'][0]) if len(self.cur['words']) == 1 else None
+                    if name and re.match(r'\(\s*\)', t[i:]):
+                        self.cur['defines'] = name   # NAME() ..: a function this text defines (fixed_names)
                     self.end_cmd()
                     self.depth += 1
                     self.groups.append(next(GROUP_IDS))
                     self.shells.append(self.groups[-1])
                     i += 1
             else:   # ')': the end of a ( .. ) group, or of a `case` pattern
-                if self.depth:
+                if self.in_pattern():   # the pattern's ), not the group's: the item's commands follow
+                    self.cur['pat'] = True
+                    self.end_cmd()
+                    self.cases[-1][1] = 'body'
+                elif self.depth:
                     self.end_cmd()   # the group's last command, still inside it
+                    while self.cases and self.cases[-1][0] >= self.depth:
+                        self.cases.pop()   # a case left open in the group ends with it
                     self.depth -= 1
                     self.groups.pop() if self.groups else None
                     self.shells.pop() if self.shells else None
                     self.closed = True
                 else:
                     self.cur['pat'] = True
-                    self.case_pattern()
                     self.end_cmd()
                 i += 1
         self.end_cmd()
@@ -1060,7 +1079,7 @@ def variables(cmds, taint):
     data (read, +=, arrays, an element a[k]=v, unset) are left out, so they read as hidden. open: other code may
     set any name (eval, source, trap, declare -n), so every name is also tried as hidden. standalone: names set for
     the commands that follow (`X=y`, `export X=y`), not only for one command (`X=y cmd`)."""
-    vals, given, open_world, standalone, opens = {}, taint, False, set(), []
+    vals, given, open_world, standalone, opens, defined = {}, taint, False, set(), [], set()
     taint = set()   # the names this loop finds set from data (given: the parser's)
     for c in cmds:
         ws = c['words']
@@ -1090,9 +1109,14 @@ def variables(cmds, taint):
                 (setter and any(x and re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', x) for x in texts)):
             open_world = True
             opens.append(texts)
+        if c.get('defines') or texts[:1] == ['function']:
+            defined.add(c.get('defines') or texts[1])   # f() { ..; }, function f { ..; }: its body is in cmds too
+        if head([HID if x is None else x for x in texts])[0] is not None and \
+                texts[head([HID if x is None else x for x in texts])[0]] == 'alias':
+            opens.append(['alias'])   # an alias may stand for any command a trap or eval text names (fixed_names)
     other, taint = set(vals) | taint, taint | set(given)
     return {'vals': {n: v for n, v in vals.items() if n not in taint}, 'open': open_world,
-            'fixed': fixed_names(vals, taint, standalone, opens) if open_world else set(),
+            'fixed': fixed_names(vals, taint, standalone, opens, defined) if open_world else set(),
             'set': set(vals) | taint, 'standalone': standalone,
             'arrays': {} if open_world else option_pairs(cmds, other)}
 
@@ -1101,17 +1125,29 @@ SETS_ANY = re.compile(r'=|\b(?:read|mapfile|readarray|printf|getopts|let|unset|d
                       r'eval|source)\b|(?:^|[\s;&|])\.\s')   # text that may set a name it does not write out
 
 
-def fixed_names(vals, taint, standalone, opens):
+TRAP_SAFE = {'rm', 'rmdir', 'kill', 'pkill', 'sleep', 'echo', 'true', 'false', ':', 'exit', 'return', 'wait', 'logger',
+             'tput', 'stty', 'umount', 'mv', 'cp', 'cat', 'touch', 'sync', 'jobs', 'disown', '-'}   # set no variable
+
+
+def fixed_names(vals, taint, standalone, opens, defined):
     '''In a text with eval, source or trap (open: any name may be set there), the names that still have one known
     value: set once, on their own (`CONST='..'`, `readonly CONST='..'`), to written-out text, when every such command
-    is trap or eval of written-out text that names them nowhere and sets nothing (`trap 'rm -f "$tmp"' EXIT`; not
-    `trap 'read -r "$n"' DEBUG`, SETS_ANY). bash -c "$CONST" then reads CONST's text as its script (#1094). A source,
-    `declare -n` or a hidden eval or trap text: none.'''
+    is trap or eval of written-out text that names them nowhere, sets nothing (`trap 'rm -f "$tmp"' EXIT`; not
+    `trap 'read -r "$n"' DEBUG`, SETS_ANY) and runs only TRAP_SAFE programs or functions the text defines (their
+    bodies are read with it). bash -c "$CONST" then reads CONST's text as its script (#1094). A source, `declare -n`,
+    any alias, a hidden eval or trap text, or one that runs another command (an alias, a function from outside): none.'''
     shown = []
     for texts in opens:
         h, _ = head([HID if x is None else x for x in texts])
         if h is None or texts[h] not in ('trap', 'eval') or None in texts or SETS_ANY.search(' '.join(texts[h + 1:])):
             return set()
+        args = texts[h + 1:]
+        code = args[1:2] if texts[h] == 'trap' and args[:1] == ['--'] else args[:1] if texts[h] == 'trap' else args
+        for cmd in Lex(' '.join(code)).cmds:
+            words = [word_text(w) for w in cmd['words']]
+            k = head([HID if x is None else x for x in words])[0]
+            if None in words or k is not None and words[k] not in TRAP_SAFE | defined:
+                return set()
         shown.append(' '.join(texts))
     return {n for n, v in vals.items() if n not in taint and n in standalone and len(v) == 1 and not v[0][0] and
             all(k == 'L' for k, _, _ in v[0][1]) and not any(re.search(r'\b%s\b' % n, t) for t in shown)}
@@ -5968,7 +6004,7 @@ class Fed:
         """'shell' or 'code' when what command k hands down its pipe is run, else ''."""
         if not self.runs[k][0].get('pipe'):
             return ''
-        span = [j for j in fed_span(self.runs, k) if not self.runs[j][0].get('pat')]   # a `case` pattern runs nothing
+        span = fed_span(self.runs, k)
         mine = [j for j in span if self.feeder[j] == k]
         kinds = {stdin_sink(t) for j in mine for t in self.runs[j][1] if t}
         if any(read_like(t) for j in mine for t in self.runs[j][1] if t) and \
