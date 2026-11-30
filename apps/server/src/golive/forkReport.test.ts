@@ -1181,6 +1181,7 @@ describe("__fork-report settings", () => {
     hostTools: "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
     hostToolsOutsideInput:
       "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
+    roleQuestionsWait: "role questions: settings only so far; no provider reads it yet (#808)",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {
