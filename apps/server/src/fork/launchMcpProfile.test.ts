@@ -145,6 +145,8 @@ const harness = (
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      // No project turns an instance off here (the account order asks).
+      isProviderInstanceEnabledForProject: () => Effect.succeed(true),
       getThreadShell: (threadId) => {
         if (threadId === CALLER) return Effect.succeed(callerShell());
         const launch = launched.find((candidate) => candidate.threadId === threadId);
@@ -232,6 +234,7 @@ const harness = (
     readonly modelSelection?: Record<string, unknown> | null;
     /** The parent there, as a linked machine's `delegate_task` child names it. */
     readonly delegatedFrom?: Record<string, unknown>;
+    readonly runtimeMode?: string;
   }) =>
     Effect.gen(function* () {
       const toolkit = yield* ProjectToolkit.pipe(
@@ -256,6 +259,7 @@ const harness = (
               }),
           ...(input.environmentId === undefined ? {} : { environmentId: input.environmentId }),
           ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+          ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -1275,3 +1279,125 @@ it.effect(
       });
     }),
 );
+
+// The account order through upstream's real handler. The seat gets the launch's resolved
+// project and the runtime mode it starts at (`forkLaunch`), and the thread starts where it moved.
+describe("t3_thread_launch: the account order (#881)", () => {
+  const SECOND = ProviderInstanceId.make("claudeAgent-second");
+  const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+  const iso = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(nowMs + offsetMs));
+  const account = (
+    instanceId: ProviderInstanceId,
+    usedPercent: number,
+    supportedRuntimeModes?: ServerProvider["supportedRuntimeModes"],
+  ): ServerProvider => ({
+    instanceId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    auth: { status: "authenticated", email: `${instanceId}@example.com` },
+    checkedAt: iso(-60_000),
+    models: [{ slug: "claude-opus", name: "Opus", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    ...(supportedRuntimeModes === undefined ? {} : { supportedRuntimeModes }),
+    usageLimits: {
+      checkedAt: iso(-60_000),
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent,
+          resetsAt: iso(3.5 * 24 * 3_600_000),
+          windowDurationMins: 7 * 24 * 60,
+        },
+      ],
+    },
+  });
+  const ONE_SLOT = { agentSlots: { enabled: true, maxPerMachine: 1 } };
+  const run = (
+    settings: Record<string, unknown>,
+    providers: ReadonlyArray<ServerProvider>,
+    input: Parameters<ReturnType<typeof harness>["launch"]>[0] = { modelSelection: null },
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const slots = slotWorld();
+      const { launched, launch } = harness(settings as Settings, {
+        providers,
+        slots,
+        pacer: Layer.mock(UsagePacer.UsagePacer)({
+          paceOf: (id) =>
+            Effect.succeed(
+              UsagePacer.paceInstance({
+                instanceId: id,
+                provider: providers.find((entry) => entry.instanceId === id),
+                history: [],
+                pacing: UsagePacer.DEFAULT_PACING,
+                nowMs,
+                staleAfterMs: 30 * 60_000,
+              }),
+            ),
+        }),
+      });
+      const chunks = yield* launch(input);
+      return { failure: refusal(chunks), launched, slots };
+    });
+
+  it.effect("a launch that names no model, on a spent account, starts on the next one", () =>
+    Effect.gen(function* () {
+      const { failure, launched, slots } = yield* run(
+        { ...ONE_SLOT, accountOrder: [INSTANCE, SECOND] },
+        [account(INSTANCE, 100), account(SECOND, 10)],
+      );
+      expect(failure).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.modelSelection).toEqual({ instanceId: SECOND, model: "claude-opus" });
+      // The slot gate counted the start.
+      expect(slots.reads).toBe(1);
+    }),
+  );
+
+  it.effect("the project the launch resolved to is the one whose order applies", () =>
+    Effect.gen(function* () {
+      const { launched } = yield* run(
+        {
+          accountOrder: [],
+          projectSettingsOverrides: { [PROJECT]: { accountOrder: [INSTANCE, SECOND] } },
+        },
+        [account(INSTANCE, 100), account(SECOND, 10)],
+      );
+      expect(launched[0]?.modelSelection.instanceId).toBe(SECOND);
+    }),
+  );
+
+  it.effect("the account must offer the mode the thread starts at", () =>
+    Effect.gen(function* () {
+      const providers = [account(INSTANCE, 100), account(SECOND, 10, ["approval-required"])];
+      const settings = { accountOrder: [INSTANCE, SECOND] };
+      // The caller runs full-access, so the launch inherits it: the second account cannot run it.
+      const inherited = yield* run(settings, providers);
+      expect(inherited.launched[0]?.modelSelection.instanceId).toBe(INSTANCE);
+      const asked = yield* run(settings, providers, {
+        modelSelection: null,
+        runtimeMode: "approval-required",
+      });
+      expect(asked.launched[0]?.modelSelection.instanceId).toBe(SECOND);
+      expect(asked.launched[0]?.runtimeMode).toBe("approval-required");
+    }),
+  );
+
+  it.effect("a launch that names its model stays on it", () =>
+    Effect.gen(function* () {
+      const { launched } = yield* run(
+        { accountOrder: [INSTANCE, SECOND] },
+        [account(INSTANCE, 100), account(SECOND, 10)],
+        { modelSelection: { instanceId: INSTANCE, model: "claude-opus" } },
+      );
+      expect(launched[0]?.modelSelection.instanceId).toBe(INSTANCE);
+    }),
+  );
+});
