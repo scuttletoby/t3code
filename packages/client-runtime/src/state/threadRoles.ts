@@ -357,17 +357,27 @@ export interface RoleSlot {
   readonly role: RoleListEntry["role"];
   readonly projectId: string | null;
   readonly entry: RoleListEntry | null;
+  /**
+   * `false`: a leftover pointer the list does not offer (a scratch, archived or unknown project);
+   * it can only be removed.
+   */
+  readonly listed: boolean;
 }
 
 /**
- * The roles one server's list offers: the assistant, then each project that is not archived (in
- * the given order), then each other pointer (an archived or unknown project), so it can be removed.
+ * The roles one server's list offers: the assistant, then each project that is neither archived nor
+ * scratch (a scratch project gets no orchestrator), in the given order, then each other pointer (a
+ * scratch, archived or unknown project) as a leftover, so it can be removed.
  * Empty while the server's settings are not loaded or predate roles.
  */
 export function roleSlots(
   roles: ThreadRoles | null | undefined,
   threads: ReadonlyArray<RoleListThread>,
-  projects: ReadonlyArray<{ readonly id: string; readonly archivedAt?: string | null }>,
+  projects: ReadonlyArray<{
+    readonly id: string;
+    readonly archivedAt?: string | null;
+    readonly isScratch?: boolean;
+  }>,
 ): ReadonlyArray<RoleSlot> {
   if (roles == null) return [];
   const entries = new Map(roleListEntries(roles, threads).map((entry) => [entry.key, entry]));
@@ -375,12 +385,12 @@ export function roleSlots(
     const key = roleKey(role, projectId);
     const entry = entries.get(key) ?? null;
     entries.delete(key);
-    return { key, role, projectId, entry };
+    return { key, role, projectId, entry, listed: true };
   };
   const listed = [
     slot("assistant", null),
     ...projects
-      .filter((project) => project.archivedAt == null)
+      .filter((project) => project.archivedAt == null && project.isScratch !== true)
       .map((project) => slot("orchestrator", project.id)),
   ];
   return [
@@ -390,6 +400,7 @@ export function roleSlots(
       role: entry.role,
       projectId: entry.projectId,
       entry,
+      listed: false,
     })),
   ];
 }
@@ -397,13 +408,14 @@ export function roleSlots(
 /**
  * The threads a slot offers, newest first, at most `limit`: each thread that would hold the role
  * (a live, unarchived top-level thread; for an orchestrator, of its project), without the one that
- * holds it now.
+ * holds it now. A leftover slot offers none.
  */
 export function roleCandidates(
   slot: RoleSlot,
   threads: ReadonlyArray<RoleListThread>,
   limit = 20,
 ): ReadonlyArray<RoleListThread> {
+  if (!slot.listed) return [];
   // `filter` makes a copy, so `sort` leaves the caller's list alone (the phone's Hermes has no `toSorted`).
   return threads
     .filter(
