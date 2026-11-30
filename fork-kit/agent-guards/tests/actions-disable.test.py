@@ -5476,5 +5476,170 @@ class Issue1387Round3Test(Case):
         self.assertIsNone(self.decide('cp a.sh app && ./app'))   # a copier's source: a compiled binary runs as before
 
 
+class Pr1404FollowUpTest(Case):
+    """#1208, after #1404 and #1387: the shapes both round-2 lens comments on #1404 found passing (every one passed
+    on main f7ac5806a3 too), each a shape the guard's header says it refuses. Each test lists the repros (red on
+    that main) and the everyday spellings next to them that must still pass; each mutant takes one fix out and its
+    repros pass again."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\necho ok\n')
+        self.write('x.rev', self.DIS[::-1] + '\n', 0o644)
+        self.write('d.json', '{"a": ["x", "y"]}\n', 0o644)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def mutant(self, cmds, target, name, value):
+        """Every cmd passes with `target.name` swapped for value (the fix taken out)."""
+        with mock.patch.object(target, name, value):
+            for cmd in cmds:
+                with self.subTest(mutant=name, cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), f'{name} mutant')
+
+    HEREDOCS = ['cat <<EOF | bash\n\\$(rev x.rev)\nEOF', 'cat <<EOF | sh -s\nx=\\$(rev x.rev); \\$x\nEOF',
+                'cat <<EOF > y.sh\n\\`rev x.rev\\`\nEOF\nsh y.sh', 'cat <<EOF | bash\n\\`rev x.rev\\`\nEOF',
+                'bash <<EOF\n\\$(rev x.rev)\nEOF', 'f=$(mktemp); cat > "$f" <<EOF\n\\$(rev x.rev)\nEOF\nbash "$f"']
+
+    def test_an_unquoted_heredoc_is_read_as_the_shell_hands_it_on(self):
+        # code lens major 1: \$(..) and \`..\` in an unquoted body are live $(..) and `..` in the text handed on
+        self.check(self.HEREDOCS, True)
+        self.check(['cat <<EOF | bash\necho $HOME\nEOF', 'cat <<EOF | bash\necho \\$HOME\nEOF',
+                    "cat <<'EOF' | bash\necho \\$(rev x.rev)\nEOF", 'cat <<EOF | bash\necho a \\\nb\nEOF',
+                    'cat <<EOF | bash\necho $(date)\nEOF', "cat <<'EOF' > y.sh\necho hi\nEOF\n./y.sh"], False)
+        self.mutant(self.HEREDOCS, self.g, 'doc_unescape', lambda text, subs_only=False: text)
+
+    EVALS = ['rev x.rev | eval "$(cat)"', 'rev x.rev | bash -c \'eval "$(cat)"\'',
+             'rev x.rev | sh -c \'eval "$(cat)"\'', "rev x.rev | bash -c 'source <(cat)'", 'rev x.rev | . <(cat)']
+
+    def test_eval_and_source_of_text_made_at_run_time_read_stdin(self):
+        # code lens major 2, security lens major 4: eval/source of a $(..) or <(..) in a command a pipe feeds
+        self.check(self.EVALS, True)
+        self.check(['cat ok.sh | eval "$(cat)"', 'cat ok.sh | bash -c \'eval "$(cat)"\'', 'echo x | eval echo'],
+                   False)
+        g, real = self.g, self.g.stdin_sink
+
+        def old_sink(toks, depth=0):   # main: eval and source of a hidden word are no sink
+            core = g.core_toks(toks)
+            h, via = g.head(core)
+            if h is not None and g.hidden(core[h]) and g.c_script(core) is None and via & {'eval', 'shell'}:
+                return ''
+            return real(toks, depth)
+        self.mutant(self.EVALS, g, 'stdin_sink', old_sink)
+
+    ENV_I = ['rev x.rev | env -i bash', 'rev x.rev > y.sh; env -i bash y.sh', 'env -i bash off.sh',
+             'env -i -u HOME bash off.sh', 'env -0 -v bash off.sh']
+
+    def test_env_switches_take_no_word(self):
+        # security lens majors 3 and 4: `env -i` read -i as a flag that takes `bash`
+        self.check(self.ENV_I, True)
+        self.check(['env -i bash ok.sh', 'env -u HOME bash ok.sh', 'env -C /tmp ls', 'echo hi | env -i cat'], False)
+        self.g._HEADS.clear()
+        with mock.patch.object(self.g, 'ENV_VALUE', self.g.ARG_FLAGS):
+            for cmd in self.ENV_I[:2]:   # the other three are refused on main too, by the file's own reading
+                with self.subTest(mutant='ENV_VALUE', cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), 'ENV_VALUE mutant')
+        self.g._HEADS.clear()
+
+    NESTED = ["rev x.rev > y.sh; sh -c 'sh y.sh'", "rev x.rev > y.sh; bash -c 'source y.sh'",
+              'rev x.rev > y.sh; bash -c ./y.sh', "rev x.rev > y.sh; eval 'bash y.sh'",
+              'rev x.rev > y.sh; eval bash y.sh', "rev x.rev > y.sh; sh -c 'cat y.sh | sh'",
+              "rev x.rev > y.sh; sh -c 'sh < y.sh'", """rev x.rev > y.sh; sh -c "bash -c 'bash y.sh'\""""]
+
+    def test_a_written_file_run_inside_shell_text(self):
+        # security lens major 3: the same-command write rule looked at top-level commands only
+        self.check(self.NESTED, True)
+        self.check(["echo 'echo hi' > y.sh; sh -c 'sh y.sh'", "jq . d.json > y.json; sh -c 'cat y.json | wc -l'",
+                    "rev x.rev > y.txt; sh -c 'cat y.txt | wc -l'"], False)
+        g = self.g
+
+        def top_only(fed, toks, depth):   # main: the text of sh -c / eval is not looked into
+            h, via = g.head(toks)
+            if h is None or g.hidden(toks[h]) or g.syntax_only(toks):
+                return []
+            if 'eval' in via or g.c_script(toks) is not None:
+                return []
+            return [('shell' if 'shell' in via else 'exec', toks[h])]
+        self.mutant(self.NESTED, g.Fed, 'toks_runs', top_only)
+
+    XARGS = ['rev x.rev | xargs -0 sh -c', 'rev x.rev | xargs -I{} sh -c {}', 'rev x.rev | xargs -I{} bash -c {}',
+             'rev x.rev | xargs -I % sh -c %', 'rev x.rev | xargs --replace sh -c {}']
+
+    def test_xargs_whose_script_is_its_input(self):
+        # code lens major 3, security lens major 4: xargs puts what it reads where the -c script goes
+        self.check(self.XARGS, True)
+        self.check(['jq -r .a d.json | xargs -I{} sh -c \'echo "$1"\' _ {}', 'ls | xargs -n1 sh -c \'echo "$0"\'',
+                    "ls | xargs -I{} bash -c 'echo {}'", 'cat ok.sh | xargs -0 sh -c', 'ls | xargs -n1 echo'], False)
+        self.mutant(self.XARGS, self.g, 'xargs_input_script', lambda toks, h: False)
+
+    def test_symlinks_are_followed_both_ways(self):
+        # code lens major 4, security lens major 3: a symlink an earlier call left (z.sh -> y.sh)
+        os.symlink('y.sh', os.path.join(self.dir, 'z.sh'))
+        cmds = ['rev x.rev > y.sh; bash z.sh', 'rev x.rev > z.sh; bash y.sh', 'rev x.rev > z.sh; cat y.sh | bash']
+        self.check(cmds, True)
+        self.check(["echo 'echo hi' > z.sh; bash y.sh", 'rev x.rev > z.txt; bash y.sh'], False)
+        self.mutant(cmds, self.g, 'real_path', self.g.resolve_path)
+
+    def test_a_folder_a_copier_moves(self):
+        # security lens major 3: mkdir e; .. > e/y.sh; mv e f; bash f/y.sh (and a folder an earlier call left)
+        self.write('ev/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ev/ok.sh', '#!/bin/sh\necho ok\n')
+        cmds = ['mkdir e; rev x.rev > e/y.sh; mv e f; bash f/y.sh', 'mkdir e; rev x.rev > e/y.sh; cp -r e f; ./f/y.sh',
+                'mv ev dx; bash dx/off.sh', 'cp -r ev dx; bash dx/off.sh', 'mkdir dx; cp -r ev dx/; bash dx/ev/off.sh',
+                'ln -s ev dx; bash dx/off.sh']
+        self.check(cmds, True)
+        self.check(['mv ev dx; bash dx/ok.sh', 'cp -r ev dx; bash dx/ok.sh',
+                    "mkdir e; echo 'echo hi' > e/y.sh; mv e f; bash f/y.sh"], False)
+        self.mutant(cmds, self.g.Fed, 'below', lambda fed, j: [])
+
+    def test_a_script_that_is_no_regular_file(self):
+        # security lens major 1: a symlink to /dev/stdin or a named pipe read as an empty file
+        os.symlink('/dev/stdin', os.path.join(self.dir, 's'))
+        os.mkfifo(os.path.join(self.dir, 'p'))
+        cmds = ['rev x.rev | bash s', 'rev x.rev | source s', 'bash p', '. ./p', 'cat ok.sh | sh s']
+        self.check(cmds + ['ln -sf /dev/stdin q && rev x.rev | cat q | bash', 'ln -s p q; bash q',
+                           'rev x.rev | cat s | bash', 'cat p | bash', 'bash < p', 'cp p y.sh; bash y.sh'], True)
+        self.check(['bash /dev/null', 'cat ok.sh | bash /dev/stdin', 'ln -s ok.sh q; bash q',
+                    'cp /dev/null y.sh; bash y.sh', 'echo hi | cp /dev/stdin y.txt'], False)
+        self.mutant(cmds, self.g, 'stream_script_reason', lambda tok, ctx: None)
+        self.mutant(['ln -sf /dev/stdin q && rev x.rev | cat q | bash'], self.g.Fed, 'stream_source',
+                    lambda fed, word, name: None)
+
+    def test_shell_O_takes_a_word(self):
+        # security lens major 2: refused on main already (#1387 reads a shell's flags by its own rules); kept here
+        self.check(['rev x.rev | bash -O extglob', 'rev x.rev | bash -O extglob -s', 'bash -O extglob off.sh',
+                    'bash +O extglob off.sh', 'rev x.rev > y.sh; bash -O extglob y.sh'], True)
+        self.check(['bash -O extglob ok.sh', 'bash -o errexit ok.sh', 'cat ok.sh | bash -O extglob'], False)
+
+    def test_a_copy_next_to_inline_python_is_no_flow(self):
+        # over-refusal on main: `cp -p F F.bak && python3 - <<'EOF'` where F names a ruleset. python's whole program
+        # is in the text, and the copy gives it no text it could not open already; any other flow still counts
+        self.write('rs.json', '{"url": "repos/o/r/rulesets/7"}\n', 0o644)
+        ok = ["cp -p rs.json rs.json.bak && python3 - <<'EOF'\nimport json\nprint(json.load(open('rs.json')))\nEOF",
+              "cp rs.json rs.bak && python3 -c 'print(1)'", "mv rs.json old.json; python3 - <<'EOF'\nprint(1)\nEOF"]
+        self.check(ok, False)
+        self.check(["cp rs.json x.py && python3 -c 'import x'", 'cp rs.json rs.bak && python3 x.py',
+                    "cat rs.json > b.json && python3 -c 'print(1)'", 'cp rs.json rs.bak; python3 - < q.py',
+                    "cp rs.json rs.bak && python3 - <<EOF\nprint('$HOME')\nEOF", "cp rs.json rs.bak && node -e '1'",
+                    "echo 'repos/o/r/rulesets/7' > f.txt; python3 -c 'print(1)'"], True)
+        with mock.patch.object(self.g, 'inline_program', lambda *a: False):
+            for cmd in ok:
+                with self.subTest(mutant='inline_program', cmd=cmd):
+                    self.assertIsNotNone(self.decide(cmd), 'inline_program mutant')
+
+    def test_a_syntax_check_of_several_files_passes(self):
+        # reported over-refusal: `bash -n a.sh b.sh` passes on main as here (not reproduced); pinned
+        self.write('a.sh', 'echo a\n')
+        self.write('b.sh', 'echo b\n')
+        self.check(['bash -n a.sh b.sh', 'bash -n a.sh off.sh', 'sh -n ok.sh a.sh', 'bash -n *.sh',
+                    'for f in *.sh; do bash -n "$f"; done'], False)
+
+
 if __name__ == '__main__':
     unittest.main()
