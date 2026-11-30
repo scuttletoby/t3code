@@ -160,7 +160,6 @@ import {
   type ShellApplicationEvent,
 } from "./orchestration-v2/ShellStream.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
-import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts"; // Fork (accountThreadRulesPrune)
 import {
   coalesceLiveUpdatedEvents,
   coalesceThreadLiveStream,
@@ -2882,11 +2881,7 @@ export const layerWsRpc = (
                   Effect.provide(deviceHostContext),
                 )
               : undefined;
-            // Fork: a save of accountThreadRules drops the rules of deleted threads.
-            const nextPatch = yield* AccountThreadRulesPrune.withGoneThreadRulesDropped({
-              ...patch,
-              ...(deviceHosts ? { deviceHosts } : {}),
-            });
+            const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(nextPatch)
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
@@ -3860,7 +3855,6 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
-    const projectionStore = yield* ProjectionStoreV2.ProjectionStoreV2; // Fork (accountThreadRulesPrune)
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3940,9 +3934,8 @@ export const layer = Layer.unwrap(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
+              Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-              // Fork: settings saves read which threads exist (accountThreadRulesPrune.ts).
-              Layer.provide(Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, projectionStore)),
               // Installs outlive the connection that started them and lock across clients.
               Layer.provide(
                 Layer.succeed(
