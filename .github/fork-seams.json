@@ -696,7 +696,8 @@
           "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out",
           "import * as ForkAccountRule from \"./fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
           "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
-          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)"
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)",
+          "if (forkCalm.dragsOut(dragState?.activeKey)) return; // Fork (calm sidebar): a role row is drawn above the list, never leaves it"
         ]
       }
     },
