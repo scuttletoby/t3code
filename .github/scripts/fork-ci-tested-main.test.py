@@ -185,10 +185,12 @@ class Wiring(unittest.TestCase):
         self.assertNotIn('if', post, 'the notice step must run only when every step before it passed')
         self.assertIn('changes', jobs()['fork_ci_result']['needs'])
 
-    def test_the_notice_is_fork_ci_results_last_step(self):
-        # A step after it that fails (a missing test record, say) would leave a red result carrying the notice.
+    def test_the_notice_comes_after_every_check_of_fork_ci_result(self):
+        # A step after it that fails (a missing test record, say) would leave a red result carrying the notice. Only
+        # the tested-tree mark (#1390, fork-tested-tree.test.py) follows it: two steps that cannot fail.
         steps = jobs()['fork_ci_result']['steps']
-        self.assertEqual(steps[-1].get('name'), 'Tested main')
+        self.assertEqual([s.get('name') for s in steps[-3:]],
+                         ['Tested main', 'Full suite', "Tested tree ${{ steps.suite.outputs.mark || 'none' }}"])
         self.assertEqual([s.get('name') for s in steps].count('Tested main'), 1)
 
 
