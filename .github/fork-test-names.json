@@ -39,7 +39,6 @@
     "fork-kit/agent-guards/tests/repro-1387-r2.sh": ["repro-1387-r2.sh"],
     "fork-kit/agent-guards/tests/repro_1387_r2.py": ["repro_1387_r2.py"],
     "fork-kit/claude-login/tests/claude-login.test.py": ["RoundTwoTest"],
-    "fork-kit/golive/tests/switch.test.py": ["Round2"],
     "fork-kit/slot-filler/tests/catch-up.test.py": [
       "test_pr_43_shape_fork_point_older_than_every_tag"
     ]
