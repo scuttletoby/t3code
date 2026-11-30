@@ -91,6 +91,12 @@ export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   lens_arm: { toolkit: "waits", group: "orchestration" },
   // Fork (calm sidebar CAL6): an orchestrator hands its role on, so it goes with the orchestrator's tools.
   role_pass: { toolkit: "waits", group: "orchestration" },
+  // Fork (lanes, issue 1156): switching lanes and claiming items is its own grant, not waiting.
+  lane_start: { toolkit: "waits", group: "lanes" },
+  lane_stop: { toolkit: "waits", group: "lanes" },
+  lane_board: { toolkit: "waits", group: "lanes" },
+  lane_claim: { toolkit: "waits", group: "lanes" },
+  lane_release: { toolkit: "waits", group: "lanes" },
 };
 
 /**
