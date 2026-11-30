@@ -612,7 +612,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
   note, and the reason says "machine-wide numbers"). Its limits:
   - It reads only each person's default `~/.config/t3-capacity/reserve.d`, not a `T3_CAPACITY_RESERVE_DIR` they
-    set for themselves.
+    set for themselves, unless the machine file names their folder (`heavy.capacity.reserveDirs`, #844: then that
+    folder in place of the home's, which is how a home closed to others is read).
   - It reads the people of `/etc/passwd` with a UID from `UID_MIN` to `UID_MAX`, and anyone with a `user.slice`
     session. Not read: root and system users (below `UID_MIN`), people known only through NSS (LDAP, sssd) who have
     no session now, homes that are `/` or not absolute, and, for a person with no session now, a home behind an
@@ -673,7 +674,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   cannot. Every person's reservations count in the full tier too (as in the machine
   tier, above), so one person's reservation holds against another person's work; in the full tier one that cannot
   be read (a home closed to others, as most are by default) is a note, not "never free": make
-  `~/.config/t3-capacity/reserve.d` and the folders above it readable to others for it to be seen.
+  `~/.config/t3-capacity/reserve.d` and the folders above it readable to others for it to be seen, or the owner
+  names an open folder for them in `heavy.capacity.reserveDirs` (below).
 - **Holds (machine file):** a cgroup outside the user managers, such as a CI runners' slice, is not in the ledger.
   `heavy.capacity.holds` names such cgroups; one that uses more than `inUseFromMb` (anon + shmem + swap) keeps its
   budget (its `memory.max`, or `budgetMb` when it has none) less the RAM it uses (anon + shmem: `memory.max` limits
@@ -830,7 +832,8 @@ for one and not for the other. A machine with the kit from before the swap trend
   there), so they read the same reservations.
 - **Machine file** missing, or without `heavy` or `capacity`: no holds. Broken (not JSON, an unknown key, a wrong
   value, a `user.slice` cgroup that is not a user manager's slice, a label twice, a cgroup in or the same as another
-  hold's, more than 8 holds, writable by others): `heavy facts` gives no answer, so
+  hold's, more than 8 holds, a `reserveDirs` folder that is not absolute, a user there twice, more than 8 of them,
+  writable by others): `heavy facts` gives no answer, so
   `t3-capacity` says `NOT OK` naming the key. A changed file is read again at once (the cache key holds it).
 
 ### Settings: the machine file's `heavy.disk`
@@ -855,7 +858,11 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 ```json
 "heavy": {
   "capacity": {
-    "holds": [{ "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] }]
+    "holds": [
+      { "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] },
+      { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice" }
+    ],
+    "reserveDirs": [{ "user": "owner", "dir": "/var/lib/t3-capacity/owner/reserve.d" }]
   }
 }
 ```
@@ -893,6 +900,18 @@ safe, but those callers stop starting work until they are updated).
 
 At most 8 holds, none in another's cgroup (it would hold the same room twice). The sweep and the queue accept the
 `capacity` key and leave it to `heavy facts`.
+
+**`reserveDirs` (#844, #800 item 2):** a person's reservations in a folder others can read, for hosts whose homes
+are closed to others (mode 750 or 700, Ubuntu's default). For that person (`user`, a name) the folder `dir`
+(absolute) is read in place of their home's `~/.config/t3-capacity/reserve.d`, by every caller and in every tier but
+basic: a CI runner's user without a user manager then keeps the room the owner reserved and stays in the machine
+tier instead of "never free". The owner's tools write their reservation files there (`T3_CAPACITY_RESERVE_DIR` set
+to it, or both); the owner's own calls read it as their own (a caller working inside a reserved folder is not held
+back), once when it is also their `T3_CAPACITY_RESERVE_DIR`. Make the folder and the ones above it readable to
+others, and writable only by the owner: a file in it holds as that person's, whoever wrote it (only ever more
+room held). Not there: nothing held. There but not readable: never free in the machine tier, as a closed home was.
+A user name not in the password database: its folder holds for every caller, with a note. At most 8, one per
+user.
 
 ## Settings
 
@@ -1036,6 +1055,9 @@ picked, so a fresh install needs no sizes:
   refuses and names the file; remove it, or run with `--no-sweep-timer`.
 - **Rollback past `heavy.capacity`:** remove the `capacity` key from the machine file's `heavy` section first; a
   release from before it refuses the whole section (as below).
+- **Rollback past `reserveDirs` (#844):** remove the `reserveDirs` key first: an older `heavy facts` refuses an
+  unknown key, and then gives no answer (`t3-capacity` NOT OK naming the key). The reservation files in a `reserveDirs` folder are then not read by
+  older releases.
 - **Rollback past the memory queue:** remove the `queue` key from the machine file's `heavy` section first. A
   release from before the queue does not know it: its sweep refuses the whole machine file and says which key. That
   release cannot be changed from here, so the order is the guard: key out, then the older release.
