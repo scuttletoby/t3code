@@ -127,14 +127,48 @@ export function planRoleQuestion(input: RoleQuestionInput): RoleQuestionPlan {
   return { type: "keep", record, reply: roleQuestionReply(record) };
 }
 
+/**
+ * An answer as text, as upstream's `claudeSdkUserInputAnswers` makes it: a list keeps its text
+ * items, any other value goes through `String` (null and undefined are no answer). Blank is null.
+ */
 const answerText = (answer: unknown): string | null => {
-  const values = Array.isArray(answer) ? answer : [answer];
-  const texts = values
-    .filter((value): value is string => typeof value === "string")
-    .map((value) => value.trim())
-    .filter((value) => value.length > 0);
-  return texts.length === 0 ? null : texts.join(", ");
+  const texts = Array.isArray(answer)
+    ? answer.filter((value): value is string => typeof value === "string")
+    : [typeof answer === "string" ? answer : String(answer ?? "")];
+  const kept = texts.map((value) => value.trim()).filter((value) => value.length > 0);
+  return kept.length === 0 ? null : kept.join(", ");
 };
+
+/** The message an answered record's thread gets: each question, then its answer. */
+function answeredMessage(record: OpenOwnerQuestion, answers: ProviderUserInputAnswers): string {
+  return [
+    `The owner answered the question you asked at ${record.askedAt} (${record.id}):`,
+    ...record.questions.map(
+      (question) => `- ${question.question} ${answerText(answers[question.id]) ?? "(no answer)"}`,
+    ),
+  ].join("\n");
+}
+
+/**
+ * What the agent reads as the question call's result, for the record the store holds: open says
+ * "not answered yet"; a replay of a call already answered gets the answer, and one withdrawn says
+ * so, so a replay never reopens the question.
+ */
+export function ownerQuestionReply(record: OwnerQuestionRecord): string {
+  switch (record.status) {
+    case "open":
+      return roleQuestionReply(record);
+    case "answered":
+      return answeredMessage(record, record.answers);
+    case "withdrawn":
+      return [
+        record.reason === "dismissed"
+          ? `The owner dismissed this question (${record.id}) without an answer.`
+          : `This question (${record.id}) was withdrawn: its thread is gone.`,
+        "Do not ask it again. Decide without it, or end your turn.",
+      ].join(" ");
+  }
+}
 
 export type OwnerQuestionAnswerRefusal =
   /** Answered already: the first answer stands, and its message went once. */
@@ -170,15 +204,10 @@ export function answerOwnerQuestion(
   if (Object.keys(answers).some((id) => !known.has(id))) {
     return { type: "refused", reason: "unknown_question" };
   }
-  const lines = record.questions.map((question) => ({
-    question,
-    text: answerText(answers[question.id]),
-  }));
-  if (lines.every((line) => line.text === null)) return { type: "refused", reason: "empty" };
-  const message = [
-    `The owner answered the question you asked at ${record.askedAt} (${record.id}):`,
-    ...lines.map(({ question, text }) => `- ${question.question} ${text ?? "(no answer)"}`),
-  ].join("\n");
+  if (record.questions.every((question) => answerText(answers[question.id]) === null)) {
+    return { type: "refused", reason: "empty" };
+  }
+  const message = answeredMessage(record, answers);
   const { id, threadId, role, toolCallId, questions, askedAt } = record;
   return {
     type: "answered",
