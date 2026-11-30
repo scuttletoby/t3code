@@ -9,7 +9,7 @@
   "bot_logins": [],
   "lens_author_associations": ["OWNER"],
   "override": { "prefix": "override for head", "author_association": "OWNER" },
-  "ready_command": "gh pr merge {pr} --auto --squash",
+  "ready_command": "python3 -I fork-kit/review/lib/review_kit.py merge --settings .github/fork-review-kit.json --repo scuttletoby/t3code --pr {pr}",
   "push_command": "git push",
   "lens_format_doc": "fork-ci/actions/pr-queue/README.md, section Lens comments",
   "head_check": "head_check",
@@ -27,15 +27,17 @@
           ".github/*.yml",
           ".github/*.yaml",
           ".github/fork-actions-policies.json",
+          ".github/fork-ci-plan.json",
           ".github/fork-ci-release*.json",
           ".github/fork-ci-rerun.json",
           ".github/fork-fleet.json",
+          ".github/fork-known-flakes.json",
+          ".github/fork-merge-skip.json",
           ".github/fork-owned-paths.txt",
           ".github/fork-pr-queue.json",
           ".github/fork-removed-workflows.txt",
           ".github/fork-review-kit.json",
           ".github/fork-secret-sweep-gone-tips.txt",
-          ".github/fork-seams.json",
           ".github/fork-server-test-seconds.json",
           ".github/fork-test-seconds.json",
           ".github/fork-tests-upstream.json",
@@ -47,6 +49,12 @@
           "fork-kit/review/**"
         ],
         "lenses": ["merge-path", "state"]
+      },
+      {
+        "name": "answer-rules",
+        "weight": "critical",
+        "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
+        "lenses": ["code", "merge-path", "state"]
       },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],

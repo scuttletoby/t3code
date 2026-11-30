@@ -17,6 +17,7 @@ import {
   type ModelSelection,
   isProviderDriverKind,
 } from "@t3tools/contracts";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
 
 const decodePatch = Schema.decodeUnknownExit(ModelPolicyPatch);
@@ -408,4 +409,55 @@ export function personModelPickMarks(
       },
     ];
   });
+}
+
+/**
+ * The first Claude Code that takes a hook's `onFailure: "block"`. While a policy is on (Advise too),
+ * the server's model policy hook sets it (`claudeAgentModelPolicy.ts`), and an older Claude Code
+ * refuses to open every new query.
+ */
+export const MODEL_POLICY_CLAUDE_MIN_VERSION = "2.1.295";
+
+/** The provider fields the old Claude Code note reads. */
+export interface ModelPolicyVersionProvider {
+  readonly driver: string;
+  readonly instanceId: string;
+  readonly displayName?: string | undefined;
+  readonly environmentId?: string | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly installed?: boolean | undefined;
+  readonly version?: string | null | undefined;
+}
+
+/** A Claude instance whose Claude Code cannot run while the policy is on. */
+export interface OldClaudeUnderModelPolicy {
+  readonly key: string;
+  readonly name: string;
+  readonly version: string;
+}
+
+/**
+ * Each enabled, installed Claude instance on the selected machines whose Claude Code (the version
+ * its provider check read with `claude --version`) is older than 2.1.295, while the policy is on.
+ * Nothing when the policy is off, and nothing for a version that is unknown or not a version.
+ */
+export function oldClaudeUnderModelPolicy(
+  policy: ModelPolicy,
+  providers: ReadonlyArray<ModelPolicyVersionProvider>,
+): ReadonlyArray<OldClaudeUnderModelPolicy> {
+  if (modelPolicyStance(policy).mode === "off") return [];
+  const seen = new Set<string>();
+  const old: Array<OldClaudeUnderModelPolicy> = [];
+  for (const provider of providers) {
+    if (provider.driver !== "claudeAgent") continue;
+    if (provider.enabled === false || provider.installed === false) continue;
+    const version = provider.version ?? null;
+    if (version === null || parseSemver(version) === null) continue;
+    if (compareSemverVersions(version, MODEL_POLICY_CLAUDE_MIN_VERSION) >= 0) continue;
+    const key = JSON.stringify([provider.environmentId ?? null, provider.instanceId]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    old.push({ key, name: provider.displayName ?? provider.instanceId, version });
+  }
+  return old;
 }

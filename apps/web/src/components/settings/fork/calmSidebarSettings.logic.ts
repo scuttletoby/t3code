@@ -1,27 +1,26 @@
 /**
  * Fork (calm sidebar): the Settings list of `threadRoles`, one line per pointer, each marked when
- * its thread cannot hold the role now (the reader's rule: client-runtime's threadRoles.ts). A marked
- * pointer still counts as no role; Remove clears it alone.
+ * its thread cannot hold the role now (the one rule, contracts threadRoles.ts, which the calm sidebar
+ * and the assistant's `t3_thread_roles` read too). A marked pointer still counts as no role; Remove
+ * clears it alone.
  */
 import {
-  isListedThreadLineage,
   type ServerSettingsPatch,
+  type ThreadRoleProblem,
   type ThreadRoles,
+  type ThreadRoleSubject,
+  threadRoleProblem,
+  threadRoleTitle,
 } from "@t3tools/contracts";
 
 /** What the list reads of a thread (a client thread shell fits). */
-export interface RoleListThread {
+export interface RoleListThread extends ThreadRoleSubject {
   readonly id: string;
-  readonly projectId: string;
   readonly title: string;
-  readonly lineage: Parameters<typeof isListedThreadLineage>[0];
-  readonly delegatedFrom?: unknown;
-  readonly archivedAt: string | null;
-  readonly deletedAt?: string | null;
 }
 
 /** Why a pointer gives no role now; `null`: it does. */
-export type RoleProblem = "missing" | "deleted" | "archived" | "child" | "moved" | null;
+export type RoleProblem = ThreadRoleProblem | null;
 
 export interface RoleListEntry {
   readonly key: string;
@@ -29,18 +28,9 @@ export interface RoleListEntry {
   /** The project an orchestrator pointer is for. */
   readonly projectId: string | null;
   readonly threadId: string;
-  /** The thread's title, or `null` while this client does not have the thread. */
+  /** The thread's title; `null` while this client does not have the thread, or it was deleted. */
   readonly title: string | null;
   readonly problem: RoleProblem;
-}
-
-function problemOf(thread: RoleListThread | undefined, projectId: string | null): RoleProblem {
-  if (thread === undefined) return "missing";
-  if (thread.deletedAt != null) return "deleted";
-  if (!isListedThreadLineage(thread.lineage) || thread.delegatedFrom != null) return "child";
-  if (projectId !== null && thread.projectId !== projectId) return "moved";
-  if (thread.archivedAt != null) return "archived";
-  return null;
 }
 
 /** The pointers of one server's roles, the assistant first, orchestrators in the file's order. */
@@ -61,8 +51,8 @@ export function roleListEntries(
       role,
       projectId,
       threadId,
-      title: thread?.title ?? null,
-      problem: problemOf(thread, projectId),
+      title: threadRoleTitle(thread),
+      problem: threadRoleProblem(thread, projectId),
     };
   };
   return [
