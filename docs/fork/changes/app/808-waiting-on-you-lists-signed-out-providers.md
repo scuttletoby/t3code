@@ -1,4 +1,4 @@
-- Change: Waiting on you also lists, under **Needs you on a machine**, each enabled and installed provider that a connected machine reports as signed out (machine, provider, the step to sign in, a **Provider settings** button that opens that machine's provider), read from the provider statuses the app already holds; a machine not connected now is named as not read.
+- Change: Waiting on you also lists, under **Needs you on a machine**, each enabled and installed provider that a connected machine reports as signed out (machine, provider, the step to sign in, a **Provider settings** button that opens that machine's provider), read from the provider statuses the app already holds; a machine not connected now is named as not read, and one the owner turned off is left out. When issues are unavailable, the first line gives only the sign-ins. On reconnect, the last cached provider statuses can show briefly until the machine's fresh ones arrive.
 - Why: A signed-out provider on any machine waits on the owner; it showed only on that machine's own settings or a thread's banner (#808 row 7, part 1).
 - Setting: `client.ownerQuestionsPage`
 - Default: on (owner decision)
