@@ -484,11 +484,13 @@ class Measurer:
 
     def record(self, wait=None):
         if self.inner is not None:
+            self.inner.status = self.status     # the queue's sampler learns a step only from a run that exited 0
             self.inner.record(wait)
         self._append('exited')
 
     def record_soon(self):
         if self.inner is not None:
+            self.inner.status = self.status
             self.inner.record_soon()
         self._append('stopped')
 

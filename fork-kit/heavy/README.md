@@ -26,7 +26,7 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | `heavy sweep --json`         | looks only: what a sweep would stop or report, as JSON                                       |
 | `heavy leftovers`            | looks only: each leftover older than a limit, with its owner and age (below)                 |
 | `heavy docker-label`         | the owner label for a container a test starts (below)                                        |
-| `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`: below)         |
+| `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--step`)      |
 | `heavy queue [--json]`       | what the memory queue runs and holds, and the figures behind it                              |
 | `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                             |
 | `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                        |
@@ -132,6 +132,17 @@ its scope as a job).
   reservation can be below a real peak; the slice's `memory.high`/`memory.max` still catch a real overrun. A start
   value above the budget stays as set. Kinds and start values are project facts: they live in the project's config,
   which passes them as `--kind`/`--mb`.
+- **One kind, many steps:** a kind that many small commands share (every light CI step under one `ci-light`
+  kind with `--mb 1536`) would make each of them wait for room for its largest one. So each job also has a
+  **step**: `--step KEY` (letters, digits, `_ . : -`, at most 80), else its command line (the program's name and a
+  hash of its arguments, for example `node-3f2a9c01b4e7`). A step keeps its own last 20 peaks in `peaks.json`, next
+  to its kind's (the same sampled `used`; every run still goes into the kind's history too). Once one of a step's
+  last 20 runs exited 0 by itself, that step reserves its own highest peak x 1.15, rounded up to 128 MB, **below
+  the start value too**, with the same 4x and budget caps; a new step, or one with only failed or stopped runs
+  (they may have ended before their real peak), gets the kind's reservation as its first-run default. Failed and
+  stopped runs still raise a step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of
+  room, where the shared 1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first).
+  Give `--step` when a command line changes from run to run (a temporary path in it), else every run is a new step.
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
   last sample, not at the moment it was killed. That is why the reservation keeps a margin and never drops under
   the start value: set the start value from a real peak, not a typical run.
@@ -229,7 +240,11 @@ refuses it.
   when it is not the user's own). A missing wait log or peak history starts empty.
 - **Old or garbled state:** a live ticket that cannot be read (garbled, or another version's) counts as admitted at
   3072 MB, with a note in `heavy queue`. A broken `peaks.json` starts a new history; one written by a newer heavy is
-  neither used nor changed. Links and other files in the folder are not followed.
+  neither used nor changed. Links and other files in the folder are not followed. A `peaks.json` without steps (an
+  older heavy's, which also drops them when it writes the file) or with a garbled step: those steps get their
+  kind's value again until they run once more, the safe side (never less than before steps were learned).
+- **A step stops half-way:** a run heavy stopped, or one that failed, only ever raises its step; only a run that
+  exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak.
 - **Two callers at the same instant:** taking a place and every admission happen under one `flock` on the queue's
   `lock` file, so two callers always get two places, in order.
 - **heavy itself is killed** (`kill -9`) after its job was admitted: the command inherits the ticket's lock, so the

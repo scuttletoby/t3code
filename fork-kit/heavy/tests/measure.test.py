@@ -628,6 +628,17 @@ class Recording(Base):
         m2.record_soon()
         self.assertEqual(inner2.calls, ['record_soon'])
 
+    def test_the_queue_gets_the_commands_exit_status(self):
+        # heavy sets the status on the outer sampler; the queue's own one learns a step only from a run that exited 0
+        for how in ('record', 'record_soon'):
+            with self.subTest(how=how):
+                inner = FakeInner()
+                inner.status = None
+                m = self.measurer(inner)
+                m.status = 1 << 8
+                getattr(m, how)()
+                self.assertEqual(inner.status, 1 << 8)
+
     def test_heavy_takes_measure_alone_or_with_kind(self):
         heavy = load('heavy_bin', HEAVY)
         self.assertEqual(heavy.job_options(['--measure', 'node-tests', 'npm', 'test']),
