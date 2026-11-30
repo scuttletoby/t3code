@@ -60,30 +60,172 @@ class Case(unittest.TestCase):
 
 
 class PostTest(Case):
-    def test_a_post_that_holds_a_pattern_is_refused(self):
-        """Is the pattern found wherever the text of a post is: the command, a heredoc, a named file, any case?"""
-        self.write('pr.md', f'Thanks to {FAKE_NAME} for the box.\n')
+    def setUp(self):
+        super().setUp()
+        self.write('body.md', f'Thanks to {FAKE_NAME}.\n')
         self.write('clean.md', 'Nothing personal here.\n')
+
+    def test_a_post_that_holds_a_pattern_is_refused(self):
+        """Is the pattern found wherever the text of a post is: the command, a heredoc, a named file, any case,
+        url-encoded?"""
         self.write('msg.txt', f'Fix the build on {FAKE_HOST}\n')
         self.refused(f"gh issue comment 1 -R o/r --body 'hi {FAKE_NAME}'",
                      f"gh pr create --title x --body 'runs on {FAKE_HOST.upper()}'",
                      f"cat <<'E' | gh issue create -R o/r -F -\nby {FAKE_NAME.lower()}\nE",
-                     'gh pr create --body-file pr.md', 'gh pr edit 3 --body-file=pr.md',
-                     'gh api repos/o/r/issues -F body=@pr.md', 'gh issue create --title t -F - < pr.md',
+                     'gh pr create --body-file body.md', 'gh pr edit 3 --body-file=body.md',
+                     'gh api repos/o/r/issues -F body=@body.md', 'gh issue create --title t -F - < body.md',
                      'git commit -F msg.txt', f"git commit -qm 'by {FAKE_NAME}'", f"git tag -m '{FAKE_HOST}' v1",
                      f"timeout 30 gh api repos/o/r/issues -f body='{FAKE_NAME}'",
-                     f"curl -d '{FAKE_NAME}' https://api.github.com/repos/o/r/issues")
+                     f"curl -d '{FAKE_NAME}' https://api.github.com/repos/o/r/issues",
+                     "gh api repos/o/r/issues -f body='Alex%20Example'",
+                     "curl -d 'body=Alex%20Example' https://api.github.com/repos/o/r/issues")
         self.passes("gh pr create --title x --body 'nothing personal'", 'gh pr create --body-file clean.md',
                     'git commit -F clean.md', "git commit -m 'fix the build'")
 
+    def test_a_post_is_read_wherever_the_shell_runs_it(self):
+        """Is a post read behind a wrapper and its options (env, sudo, timeout, nice, xargs, stdbuf, a shell's -c,
+        eval), after a shell keyword, inside a substitution, and when ssh, find -exec or wsl runs it?"""
+        body = f"--body '{FAKE_NAME}'"
+        self.refused(f'env -u GH_TOKEN gh pr comment 1 {body}', f'sudo -u bob gh pr comment 1 {body}',
+                     f'env -u GH_TOKEN -u GITHUB_TOKEN GH_REPO=o/r gh pr comment 1 {body}',
+                     f'env -i -C /tmp gh pr comment 1 {body}', f'sudo -E -u bob -- gh pr comment 1 {body}',
+                     f'timeout -k 5 30 gh pr comment 1 {body}', f'timeout --signal=KILL 2m gh pr comment 1 {body}',
+                     f'nice -n 5 gh pr comment 1 {body}', f'nice -5 gh pr comment 1 {body}',
+                     f'echo 1 | xargs -I X gh pr comment X {body}', f'stdbuf -o L gh pr comment 1 {body}',
+                     f'/usr/bin/env -u GH_TOKEN /usr/bin/gh pr comment 1 {body}',
+                     f'env -u GH_TOKEN git commit -m "by {FAKE_NAME}"', f'sudo -u bob git -C . tag -m "{FAKE_HOST}" v1',
+                     f'''bash -c "gh pr comment 1 --body '{FAKE_NAME}'"''',
+                     f'''sh -ec "gh pr comment 1 --body '{FAKE_NAME}'"''',
+                     f'''eval "gh pr comment 1 --body '{FAKE_NAME}'"''',
+                     f"env -S 'gh pr comment 1' --body '{FAKE_NAME}'",
+                     f"if gh pr comment 1 {body}; then echo ok; fi",
+                     'if ! gh pr comment 1 --body-file body.md; then echo failed; fi',
+                     'until gh pr comment 1 --body-file body.md; do sleep 1; done',
+                     'while ! gh pr comment 1 -F body.md; do sleep 1; done',
+                     'for f in 1 2; do gh pr comment $f --body-file body.md; done',
+                     '{ gh pr comment 1 -F body.md; }',
+                     f'echo "$(gh pr comment 1 {body})"', f"url=`gh pr create --title t {body}`",
+                     'url="$(gh pr create --title t --body-file body.md)"',
+                     f'ssh otherbox gh pr comment 1 {body}', f'ssh -p 22 -o BatchMode=yes otherbox gh pr comment 1 {body}',
+                     f'find . -maxdepth 0 -exec gh pr comment 1 {body} \\;', f'wsl.exe -e gh pr comment 1 {body}',
+                     f'wsl -- gh pr comment 1 {body}')
+        self.passes('env -u GH_TOKEN gh pr comment 1 --body ok', 'sudo -u bob gh pr view 1',
+                    'if gh pr comment 1 --body-file clean.md; then echo ok; fi', 'echo "$(gh pr view 1)"',
+                    'url="$(gh pr create --title t --body-file clean.md)"', 'if ! ls; then echo none; fi',
+                    'ssh otherbox ls -la', 'find . -name "*.md" -exec grep -l x {} +', 'wsl.exe -e ls')
+
+    def test_a_body_file_is_read_however_it_is_named(self):
+        """Is a body or message file read on a continued line, in `$(cat f)` or backquotes, piped in, after a
+        `<<<` or `$((1<<2))` that starts no heredoc, and in the folder of `git -C` or `cd`; and is only its text
+        read, not its path?"""
+        self.refused('gh pr create --title t \\\n  --body-file body.md', 'gh pr comment 1 --body "$(cat body.md)"',
+                     'gh pr comment 1 --body "`cat body.md`"', 'cat body.md | gh pr comment 1 --body-file -',
+                     'cat body.md | tee /dev/null | gh pr comment 1 -F -',
+                     'env -u GH_TOKEN gh pr create -t t \\\n  -F body.md',
+                     'grep x <<< hello\ngh pr comment 1 --body-file body.md',
+                     'echo $((1<<2))\ngh pr comment 1 --body-file body.md',
+                     "echo '<<E'\ngh pr comment 1 --body-file body.md",
+                     f"gh pr comment 1 -F - <<'E'\nby {FAKE_NAME}\nE\nls")
+        self.passes('gh pr create --title t \\\n  --body-file clean.md', 'cat clean.md | gh pr comment 1 --body-file -',
+                    'gh pr comment 1 --body "$(cat clean.md)"')
+        self.write('sub/msg.txt', f'Fix it on {FAKE_HOST}\n')
+        self.write('msg.txt', 'clean\n')
+        self.refused('git -C sub commit -F msg.txt', 'cd sub && git commit -F msg.txt')
+        self.passes('git commit -F msg.txt')
+        folder = os.path.join(self.dir, f'{FAKE_PLACE}-x')
+        self.write(f'{FAKE_PLACE}-x/clean.md', 'Nothing personal here.\n')
+        self.write(f'{FAKE_PLACE}-x/body.md', f'by {FAKE_NAME}\n')
+        self.passes('gh pr comment 1 --body-file clean.md', 'git commit -F clean.md', cwd=folder)
+        self.passes(f'gh pr comment 1 --body-file {folder}/clean.md')
+        self.refused('gh pr comment 1 --body-file body.md', cwd=folder)
+
+    def test_a_body_file_the_guard_cannot_read_first_is_refused(self):
+        """Is a post refused when its body file cannot be read first: a folder or name from a variable, after
+        `popd`, missing, or written by the same command; and read when the same command writes it from text the
+        guard sees?"""
+        self.write('sub/body.md', f'by {FAKE_NAME}\n')
+        self.refused('pushd sub && gh pr comment 1 --body-file body.md')   # pushd DIR is known: read there
+        self.refused('Q=sub; cd "$Q" && gh pr comment 1 --body-file body.md',
+                     'pushd sub >/dev/null; popd; gh pr comment 1 -F body.md',
+                     'gh pr comment 1 --body-file "$Q/body.md"', 'gh pr comment 1 --body-file ~/$Q.md',
+                     'for f in body.md; do gh pr comment 1 --body-file $f; done',
+                     'cp body.md new.md && gh pr comment 1 --body-file new.md',
+                     'cp body.md clean.md && gh pr comment 1 --body-file clean.md',
+                     'curl -s -o clean.md https://example.org/x && gh pr comment 1 -F clean.md',
+                     "sed -i 's/x/y/' clean.md; gh pr comment 1 -F clean.md",
+                     'gh pr comment 1 --body-file missing.md', 'git commit -F missing.txt',
+                     'gh api repos/o/r/issues -F body=@missing.md', says='cannot read')
+        self.refused('Q=sub; cd "$Q" && git push', says='is not known')
+        self.passes("cat > n.md <<'EOF'\nok\nEOF\ngh pr comment 1 --body-file n.md",
+                    'echo ok > n.md && gh pr comment 1 -F n.md', 'printf "ok\\n" | tee n.md | gh pr comment 1 -F -',
+                    'cp body.md new.md && gh pr comment 1 --body-file clean.md')
+        self.refused(f"cat > n.md <<'EOF'\n{FAKE_NAME}\nEOF\ngh pr comment 1 --body-file n.md",
+                     'echo ok >> body.md && gh pr comment 1 -F body.md')
+
     def test_text_that_is_not_posted_passes(self):
-        """Does the guard leave alone commands that post nothing, words that only contain a pattern, and folders?"""
+        """Does the guard leave alone what is not posted: commands that post nothing (read-only gh, output
+        redirects, `tee` targets), words that only contain a pattern, comments, the folder words of `cd`, `git -C`,
+        `--git-dir`/`--work-tree` and `git add` paths; while the same text in a post is still read?"""
         os.makedirs(os.path.join(self.dir, FAKE_NAME))
+        place = f'/srv/{FAKE_PLACE}'
+        self.write('out.txt', f'{FAKE_NAME}\n')
+        self.write(f'{FAKE_PLACE}/msg', 'fix\n')
+        self.write(f'{FAKE_PLACE}/bad', f'by {FAKE_NAME}\n')
         self.passes(f'echo {FAKE_NAME}', f"grep -r '{FAKE_HOST}' .", f'cat > note.md <<E\n{FAKE_NAME}\nE',
                     'gh pr create --body "Alexander Examples"',          # a longer word is another word
                     f'git status  # {FAKE_NAME}',                        # a comment
                     f"cd '{FAKE_NAME}' && gh pr view 1", f"git -C '{FAKE_NAME}' commit -m 'fix'",
-                    f"curl -d '{FAKE_NAME}' https://example.org/x")      # not GitHub
+                    f"curl -d '{FAKE_NAME}' https://example.org/x",      # not GitHub
+                    f"gh pr view 3 --json body | grep -c '{FAKE_NAME}'", f"grep -rn '{FAKE_NAME}' ~/notes; gh pr list",
+                    'gh run view 1 --log > out.txt', f'gh pr view 1 --json body > {place}/b.json',
+                    'gh pr diff 1 > out.txt', f'gh api repos/o/r/pulls/1 > {place}/p.json',
+                    f'gh api -X GET repos/o/r/issues -f q={FAKE_PLACE}', 'gh pr checks 1 --watch',
+                    f'env -u GH_TOKEN gh search issues "{FAKE_NAME}"', 'gh run download 1 -D out',
+                    f'gh pr comment 1 --body ok > {place}/log.txt',
+                    f'cd {place}/work && gh pr comment 1 --body ok', f"git -C {place}/r commit -m 'fix'",
+                    f'gh pr comment 1 --body ok 2>&1 | tee {place}/c.log',
+                    f'gh pr comment 1 --body ok | tee -a {place}/c.log >/dev/null',
+                    f'git add {place}/x/f && git commit -m fix', f'git --git-dir={place}/r/.git commit -m fix',
+                    f'git --git-dir {place}/r/.git commit -m fix', f'git --work-tree={place}/r commit -m fix',
+                    f'git commit -m "$(cat {FAKE_PLACE}/msg)"')
+        self.refused(f'gh api -X PATCH repos/o/r/issues/1 -f title=x -f body="{FAKE_NAME}"',
+                     'gh api repos/o/r/issues --input body.md', f"gh issue comment 1 -b '{FAKE_NAME}' | grep x",
+                     f"cd {place}/work && gh pr comment 1 --body 'log: {place}/work/out.log'",
+                     f"git -C {place}/r commit -m 'see {place}/r/notes'",
+                     f'git commit -m "$(cat {FAKE_PLACE}/bad)"',
+                     f"gh pr comment 1 --body 'log: {place}/c.log' | tee {place}/c.log")
+
+    def test_only_listed_repos_are_checked_when_there_is_a_list(self):
+        """With leakGuard.repos, are only posts to those repos checked, by -R, GH_REPO, the API path or an item's
+        URL (a post whose repo is not known is checked), and does a URL inside the text name no target?"""
+        self.g.SETTINGS['repos'] = ['o/public', 'pub-org/*']
+        body = f"--body '{FAKE_NAME}'"
+        self.refused(f'gh pr comment 1 -R o/public {body}', f'gh pr comment 1 --repo pub-org/x {body}',
+                     f'GH_REPO=o/public gh pr comment 1 {body}', f'gh api repos/o/public/issues -f body={FAKE_PLACE}',
+                     f'gh pr comment 1 {body}',   # no remote here: not known, checked
+                     'gh gist create body.md')
+        self.passes(f'gh pr comment 1 -R o/private {body}', f'gh api repos/o/private/issues -f body={FAKE_PLACE}',
+                    f'gh pr comment 1 -R https://github.com/o/private {body}')
+        priv = os.path.join(self.dir, 'priv')
+        for args in (['init', '-q', priv], ['-C', priv, 'remote', 'add', 'origin', 'git@github.com:o/private.git']):
+            subprocess.run(['git', *args], env=self.env, check=True, capture_output=True)
+        self.refused(f'gh pr comment https://github.com/o/public/pull/1 {body}',
+                     f'gh issue comment https://github.com/o/public/issues/2 -b "{FAKE_NAME}"',
+                     f'gh pr review github.com/o/public/pull/3 --approve {body}', cwd=priv)
+        self.passes(f'gh pr comment 1 {body}', f'gh pr comment https://github.com/o/private/pull/1 {body}',
+                    f"gh pr comment 1 --body 'see https://github.com/o/public/pull/1, {FAKE_NAME}'", cwd=priv)
+
+    def test_the_check_cases_use_a_repo_the_guard_checks(self):
+        """Does each `agent-guards check` leak case get the answer check expects under a leakGuard.repos list?"""
+        from unittest import mock
+        from agent_guards import check
+        settings = {'patternsFile': self.pfile, 'repos': ['example/pub-[ab]*', 'o/r']}
+        with mock.patch.object(check.config, 'load', return_value=(settings, None)):
+            cases = check.leak_cases(lambda c: c)
+        self.g.SETTINGS['repos'] = settings['repos']
+        self.assertEqual(len(cases), 2)
+        for _, _, label, cmd, want, _ in cases:
+            self.assertEqual('refused' if self.decide(cmd) else 'passed', want, label)
 
     def test_no_pattern_file_passes_and_a_broken_one_refuses_posts_only(self):
         """Without a file nothing is checked; with a file that cannot be used whole, is every post refused while
@@ -121,6 +263,9 @@ class Repo(Case):
 
 
 class PushTest(Repo):
+    def branch(self, name):
+        self.git('checkout', '-q', '-b', name, 'main')
+
     def test_a_clean_push_passes(self):
         """Does a push of commits that hold no pattern run, from the repo, through `cd` and through `-C`?"""
         self.commit('b.txt', 'second\n', 'second')
@@ -128,7 +273,8 @@ class PushTest(Repo):
         self.passes('cd repo && git push', f'git -C {self.repo} push -q origin main')
 
     def test_a_push_of_a_commit_that_holds_a_pattern_is_refused(self):
-        """Is each part of an outgoing commit read: its message, author email, an added line, a file path?"""
+        """Is each part of an outgoing commit read: its message, author email, an added line, a file path? Does the
+        refusal say to fetch first (stale tracking refs make the guard read commits the remote has)?"""
         for name, args in {'message': ('m.txt', 'ok\n', f'thanks {FAKE_NAME}', {}),
                            'author': ('n.txt', 'ok\n', 'ok', {'GIT_AUTHOR_EMAIL': 'fake-user@example.org'}),
                            'added line': ('o.txt', f'host {FAKE_HOST}\n', 'ok', {}),
@@ -137,278 +283,13 @@ class PushTest(Repo):
                 self.git('reset', '-q', '--hard', 'origin/main')
                 self.commit(args[0], args[1], args[2], **args[3])
                 self.refused('git push origin main', 'git push', cwd=self.repo, says='matches line')
+                if name != 'file path':   # a path refusal names no commit text to fetch
+                    self.assertIn('git fetch', self.decide('git push', cwd=self.repo))
                 self.refused(f'git -C {self.repo} push', 'cd repo; git push --force-with-lease')
 
-    def test_what_is_on_the_remote_already_and_removed_lines_are_not_read(self):
-        """Is only what the push sends read: not an old commit already pushed, not a line it removes?"""
-        self.commit('p.txt', f'{FAKE_NAME}\n', 'old')
-        self.git('push', '-q', 'origin', 'main')
-        self.commit('p.txt', 'gone\n', 'take it out')
-        self.passes('git push origin main', cwd=self.repo)
-
-    def test_a_push_it_cannot_read_is_refused(self):
-        """Is a push refused when its commits cannot be read (no repo there) or are too big to read in time?"""
-        os.makedirs(os.path.join(self.dir, 'plain'))
-        self.refused('git push', cwd=os.path.join(self.dir, 'plain'), says='could not be read')
-        self.g.SETTINGS['maxPushBytes'] = 10
-        self.commit('q.txt', 'x' * 100 + '\n', 'big')
-        self.refused('git push', cwd=self.repo, says='push fewer at once')
-
-    def test_a_detached_head_or_sha_push_reads_what_it_sends(self):
-        """Major: `git push origin HEAD:refs/heads/x` from a detached HEAD, or by sha, sent a commit no branch or tag
-        holds, so it was not read."""
-        self.git('checkout', '-q', '--detach')
-        self.commit('d.txt', f'{FAKE_NAME}\n', 'detached')
-        sha = self.git('rev-parse', 'HEAD').strip()
-        self.refused('git push origin HEAD:refs/heads/x', f'git push origin {sha}:refs/heads/y',
-                     f'git push origin +{sha[:10]}:x', cwd=self.repo)
-
-    def test_a_clean_push_is_not_refused_over_other_local_refs(self):
-        """Major: every local branch and tag that no remote holds was read, so a clean push was refused (and slow)
-        over another branch, another worktree's branch or an old tag-only commit."""
-        self.git('checkout', '-q', '-b', 'other')
-        self.commit('e.txt', f'{FAKE_HOST}\n', 'other work')
-        self.git('tag', 'old-tag')
-        self.git('checkout', '-q', 'main')
-        self.commit('f.txt', 'clean\n', 'clean')
-        self.passes('git push origin main', 'git push origin HEAD', 'git push', 'git push origin main:main',
-                    cwd=self.repo)
-        self.refused('git push origin other', 'git push origin old-tag', 'git push --all origin',
-                     'git push origin --tags', 'git push origin main other', cwd=self.repo)
-
-    def test_a_push_to_another_remote_reads_what_that_remote_lacks(self):
-        """Major: a commit on origin's tracking refs was taken as pushed, also by a push to another remote."""
-        other = os.path.join(self.dir, 'other.git')
-        self.git('init', '-q', '--bare', other, cwd=self.dir)
-        self.git('remote', 'add', 'pub', other)
-        self.commit('g.txt', 'ok\n', f'by {FAKE_NAME}')
-        self.git('push', '-q', 'origin', 'main')
-        self.passes('git push origin main', cwd=self.repo)
-        self.refused('git push pub main', f'git push {other} main', 'git push pub', cwd=self.repo)
-
-    def test_an_annotated_tag_push_reads_the_tag(self):
-        """What a tag push sends: the tag's message and tagger, not only the commits."""
-        self.git('tag', '-a', 'v2', '-m', f'release by {FAKE_NAME}')
-        self.git('tag', '-a', 'v3', '-m', 'clean')
-        self.refused('git push origin v2', 'git push origin tag v2', 'git push origin --tags',
-                     'git push --follow-tags', cwd=self.repo)
-        self.passes('git push origin v3', 'git push origin main', 'git push origin :old', cwd=self.repo)
-
-    def test_pushes_to_unlisted_repos_pass_when_there_is_a_list(self):
-        """Major (state lens): a push to a private repo was refused. With leakGuard.repos it is checked only when it
-        goes to a listed GitHub repo; a remote that is no GitHub repo is no listed one."""
-        self.commit('h.txt', f'{FAKE_NAME}\n', 'notes')
-        self.g.SETTINGS['repos'] = ['o/public']
-        self.passes('git push origin main', cwd=self.repo)
-        self.git('remote', 'add', 'gpub', 'https://github.com/o/public.git')
-        self.git('remote', 'add', 'gpriv', 'git@github.com:o/private.git')
-        self.refused('git push gpub main', 'git push https://github.com/O/public main', cwd=self.repo)
-        self.passes('git push gpriv main', cwd=self.repo)
-
-
-class RoundOnePostTest(Case):
-    """The repros of review round 1 of #1118 (lenses code and state); each one got the wrong answer at 852df457."""
-
-    def setUp(self):
-        super().setUp()
-        self.write('body.md', f'Thanks to {FAKE_NAME}.\n')
-        self.write('clean.md', 'Nothing personal here.\n')
-
-    def test_a_post_behind_a_wrapper_with_options_is_read(self):
-        """Blocker: `env -u NAME gh` (the fleet's way to run gh) and `sudo -u USER gh` took NAME or USER as the
-        command, so nothing was checked."""
-        body = f"--body 'hi {FAKE_NAME}'"
-        self.refused(f'env -u GH_TOKEN gh pr comment 1 {body}', f'sudo -u bob gh pr comment 1 {body}',
-                     f'env -u GH_TOKEN -u GITHUB_TOKEN GH_REPO=o/r gh pr comment 1 {body}',
-                     f'env -i -C /tmp gh pr comment 1 {body}', f'sudo -E -u bob -- gh pr comment 1 {body}',
-                     f'timeout -k 5 30 gh pr comment 1 {body}', f'timeout --signal=KILL 2m gh pr comment 1 {body}',
-                     f'nice -n 5 gh pr comment 1 {body}', f'nice -5 gh pr comment 1 {body}',
-                     f'echo 1 | xargs -I X gh pr comment X {body}', f'stdbuf -o L gh pr comment 1 {body}',
-                     f'/usr/bin/env -u GH_TOKEN /usr/bin/gh pr comment 1 {body}',
-                     f'env -u GH_TOKEN git commit -m "by {FAKE_NAME}"', f'sudo -u bob git -C . tag -m "{FAKE_HOST}" v1',
-                     f'''bash -c "gh pr comment 1 --body '{FAKE_NAME}'"''',
-                     f'''sh -ec "gh pr comment 1 --body '{FAKE_NAME}'"''',
-                     f'''eval "gh pr comment 1 --body '{FAKE_NAME}'"''',
-                     f"env -S 'gh pr comment 1' --body '{FAKE_NAME}'")
-        self.passes('env -u GH_TOKEN gh pr comment 1 --body ok', 'sudo -u bob gh pr view 1')
-
-    def test_a_body_file_named_in_other_ways_is_read(self):
-        """Major: a body file on a backslash-continued line, in `$(cat f)`, and piped in (`cat f | gh ... -`)."""
-        self.refused('gh pr create --title t \\\n  --body-file body.md', 'gh pr comment 1 --body "$(cat body.md)"',
-                     'gh pr comment 1 --body "`cat body.md`"', 'cat body.md | gh pr comment 1 --body-file -',
-                     'cat body.md | tee /dev/null | gh pr comment 1 -F -',
-                     'env -u GH_TOKEN gh pr create -t t \\\n  -F body.md')
-        self.passes('gh pr create --title t \\\n  --body-file clean.md', 'cat clean.md | gh pr comment 1 --body-file -',
-                    'gh pr comment 1 --body "$(cat clean.md)"')
-
-    def test_only_the_folder_word_of_cd_and_git_C_is_left_out(self):
-        """Major: the folder of `cd DIR` / `git -C DIR` was taken out of the whole text, so the same private path in
-        the body passed."""
-        place = f'/srv/{FAKE_PLACE}'
-        self.refused(f"cd {place}/work && gh pr comment 1 --body 'log: {place}/work/out.log'",
-                     f"git -C {place}/r commit -m 'see {place}/r/notes'")
-        self.passes(f'cd {place}/work && gh pr comment 1 --body ok', f"git -C {place}/r commit -m 'fix'")
-
-    def test_commands_that_post_nothing_pass(self):
-        """Major: read-only gh, the other parts of a command, `>` targets and output under a private path were read
-        as a post."""
-        self.write('out.txt', f'{FAKE_NAME}\n')
-        self.passes(f"gh pr view 3 --json body | grep -c '{FAKE_NAME}'", f"grep -rn '{FAKE_NAME}' ~/notes; gh pr list",
-                    'gh run view 1 --log > out.txt', f'gh pr view 1 --json body > /srv/{FAKE_PLACE}/b.json',
-                    'gh pr diff 1 > out.txt', f'gh api repos/o/r/pulls/1 > /srv/{FAKE_PLACE}/p.json',
-                    f'gh api -X GET repos/o/r/issues -f q={FAKE_PLACE}', 'gh pr checks 1 --watch',
-                    f'env -u GH_TOKEN gh search issues "{FAKE_NAME}"', 'gh run download 1 -D out',
-                    f'gh pr comment 1 --body ok > /srv/{FAKE_PLACE}/log.txt')
-        self.refused(f'gh api -X PATCH repos/o/r/issues/1 -f title=x -f body="{FAKE_NAME}"',
-                     'gh api repos/o/r/issues --input body.md', f"gh issue comment 1 -b '{FAKE_NAME}' | grep x")
-
-    def test_a_clean_file_in_a_folder_whose_path_matches_passes(self):
-        """Major: the body file's path was matched as well as its text, so a clean body in a private folder was
-        refused, naming a file that holds nothing."""
-        folder = os.path.join(self.dir, f'{FAKE_PLACE}-x')
-        self.write(f'{FAKE_PLACE}-x/clean.md', 'Nothing personal here.\n')
-        self.write(f'{FAKE_PLACE}-x/body.md', f'by {FAKE_NAME}\n')
-        self.passes('gh pr comment 1 --body-file clean.md', 'git commit -F clean.md', cwd=folder)
-        self.passes(f'gh pr comment 1 --body-file {folder}/clean.md')
-        self.refused('gh pr comment 1 --body-file body.md', cwd=folder)
-
-    def test_a_here_string_or_arithmetic_starts_no_heredoc(self):
-        """Minor: `<<<` and `$((1<<2))` were read as a heredoc start, so every line after them was taken as text."""
-        self.refused('grep x <<< hello\ngh pr comment 1 --body-file body.md',
-                     'echo $((1<<2))\ngh pr comment 1 --body-file body.md',
-                     "echo '<<E'\ngh pr comment 1 --body-file body.md")
-        self.refused(f"gh pr comment 1 -F - <<'E'\nby {FAKE_NAME}\nE\nls")
-
-    def test_git_C_commit_F_reads_the_file_in_that_folder(self):
-        """Minor: `git -C DIR commit -F msg` read msg in the cwd, not in DIR."""
-        self.write('sub/msg.txt', f'Fix it on {FAKE_HOST}\n')
-        self.write('msg.txt', 'clean\n')
-        self.refused('git -C sub commit -F msg.txt', 'cd sub && git commit -F msg.txt')
-        self.passes('git commit -F msg.txt')
-
-    def test_url_encoded_text_is_read(self):
-        """Minor: `%20`-encoded text passed (split strings stay out of reach: LEAK.md names them)."""
-        self.refused("gh api repos/o/r/issues -f body='Alex%20Example'",
-                     "curl -d 'body=Alex%20Example' https://api.github.com/repos/o/r/issues")
-
-    def test_only_listed_repos_are_checked_when_there_is_a_list(self):
-        """Major (state lens): posts to a private repo, which may hold personal details by design, were refused.
-        With leakGuard.repos, only those repos are checked; a post whose repo is not known is checked."""
-        self.g.SETTINGS['repos'] = ['o/public', 'pub-org/*']
-        body = f"--body '{FAKE_NAME}'"
-        self.refused(f'gh pr comment 1 -R o/public {body}', f'gh pr comment 1 --repo pub-org/x {body}',
-                     f'GH_REPO=o/public gh pr comment 1 {body}', f'gh api repos/o/public/issues -f body={FAKE_PLACE}',
-                     f'gh pr comment 1 {body}',   # no remote here: not known, checked
-                     'gh gist create body.md')
-        self.passes(f'gh pr comment 1 -R o/private {body}', f'gh api repos/o/private/issues -f body={FAKE_PLACE}',
-                    f'gh pr comment 1 -R https://github.com/o/private {body}')
-
-
-class RoundTwoPostTest(Case):
-    """The repros of review round 2 of #1118 (lenses code and state); each one got the wrong answer at 01ef595a."""
-
-    def setUp(self):
-        super().setUp()
-        self.write('body.md', f'Thanks to {FAKE_NAME}.\n')
-        self.write('clean.md', 'Nothing personal here.\n')
-
-    def test_a_post_after_a_shell_keyword_or_inside_a_substitution_is_read(self):
-        """Major (code): `if`, `!`, `do`, `while` and `until` were taken as the command word, and a post inside a
-        quoted `"$(...)"` or backquotes was read for file names only."""
-        self.refused(f"if gh pr comment 1 --body '{FAKE_NAME}'; then echo ok; fi",
-                     'if ! gh pr comment 1 --body-file body.md; then echo failed; fi',
-                     'until gh pr comment 1 --body-file body.md; do sleep 1; done',
-                     'while ! gh pr comment 1 -F body.md; do sleep 1; done',
-                     'for f in 1 2; do gh pr comment $f --body-file body.md; done',
-                     '{ gh pr comment 1 -F body.md; }',
-                     f"echo \"$(gh pr comment 1 --body '{FAKE_NAME}')\"",
-                     f"url=`gh pr create --title t --body '{FAKE_NAME}'`",
-                     'url="$(gh pr create --title t --body-file body.md)"')
-        self.refused('for f in body.md; do gh pr comment 1 --body-file $f; done', says='cannot read')
-        self.passes('if gh pr comment 1 --body-file clean.md; then echo ok; fi', 'echo "$(gh pr view 1)"',
-                    'url="$(gh pr create --title t --body-file clean.md)"', 'if ! ls; then echo none; fi')
-
-    def test_a_post_naming_its_item_by_url_goes_to_that_repo(self):
-        """Major (code): with leakGuard.repos, `gh pr comment URL` from a checkout of a private repo was checked
-        against the checkout's remotes, not the URL's repo. A URL inside the text names no target."""
-        priv = os.path.join(self.dir, 'priv')
-        for args in (['init', '-q', priv], ['-C', priv, 'remote', 'add', 'origin', 'git@github.com:o/private.git']):
-            subprocess.run(['git', *args], env=self.env, check=True, capture_output=True)
-        self.g.SETTINGS['repos'] = ['o/pub']
-        body = f"--body '{FAKE_NAME}'"
-        self.refused(f'gh pr comment https://github.com/o/pub/pull/1 {body}',
-                     f'gh issue comment https://github.com/o/pub/issues/2 -b "{FAKE_NAME}"',
-                     f'gh pr review github.com/o/pub/pull/3 --approve {body}', cwd=priv)
-        self.passes(f'gh pr comment 1 {body}', f'gh pr comment https://github.com/o/private/pull/1 {body}',
-                    f"gh pr comment 1 --body 'see https://github.com/o/pub/pull/1, {FAKE_NAME}'", cwd=priv)
-
-    def test_a_body_file_the_guard_cannot_read_first_is_refused(self):
-        """Major (state): a body file in a folder named by a variable, after `popd`, named by a variable, or
-        written by the same command (a copy over a clean file was read in its old form) passed unread."""
-        self.write('sub/body.md', f'by {FAKE_NAME}\n')
-        self.refused('pushd sub && gh pr comment 1 --body-file body.md')   # pushd DIR is known: read there
-        self.refused('Q=sub; cd "$Q" && gh pr comment 1 --body-file body.md',
-                     'pushd sub >/dev/null; popd; gh pr comment 1 -F body.md',
-                     'gh pr comment 1 --body-file "$Q/body.md"', 'gh pr comment 1 --body-file ~/$Q.md',
-                     'cp body.md new.md && gh pr comment 1 --body-file new.md',
-                     'cp body.md clean.md && gh pr comment 1 --body-file clean.md',
-                     'curl -s -o clean.md https://example.org/x && gh pr comment 1 -F clean.md',
-                     "sed -i 's/x/y/' clean.md; gh pr comment 1 -F clean.md",
-                     'gh pr comment 1 --body-file missing.md', 'git commit -F missing.txt',
-                     'gh api repos/o/r/issues -F body=@missing.md', says='cannot read')
-        self.refused('Q=sub; cd "$Q" && git push', says='is not known')
-        self.passes("cat > n.md <<'EOF'\nok\nEOF\ngh pr comment 1 --body-file n.md",
-                    'echo ok > n.md && gh pr comment 1 -F n.md', 'printf "ok\\n" | tee n.md | gh pr comment 1 -F -',
-                    'cp body.md new.md && gh pr comment 1 --body-file clean.md')
-        self.refused(f"cat > n.md <<'EOF'\n{FAKE_NAME}\nEOF\ngh pr comment 1 --body-file n.md",
-                     'echo ok >> body.md && gh pr comment 1 -F body.md')
-
-    def test_text_the_guard_reads_anyway_or_that_posts_nothing_is_left_out(self):
-        """Minor (state): `tee` targets, `git add` paths, `--git-dir=`/`--work-tree=` values and the file words
-        inside `$(...)` that name a private path refused a post that held nothing."""
-        place = f'/srv/{FAKE_PLACE}'
-        self.write(f'{FAKE_PLACE}/msg', 'fix\n')
-        self.write(f'{FAKE_PLACE}/bad', f'by {FAKE_NAME}\n')
-        self.passes(f'gh pr comment 1 --body ok 2>&1 | tee {place}/c.log',
-                    f'gh pr comment 1 --body ok | tee -a {place}/c.log >/dev/null',
-                    f'git add {place}/x/f && git commit -m fix', f'git --git-dir={place}/r/.git commit -m fix',
-                    f'git --git-dir {place}/r/.git commit -m fix', f'git --work-tree={place}/r commit -m fix',
-                    f'git commit -m "$(cat {FAKE_PLACE}/msg)"')
-        self.refused(f'git commit -m "$(cat {FAKE_PLACE}/bad)"',
-                     f"gh pr comment 1 --body 'log: {place}/c.log' | tee {place}/c.log")
-
-    def test_a_post_run_by_ssh_find_or_wsl_is_read(self):
-        """Minor (code): `ssh HOST gh ...`, `find ... -exec gh ...` and `wsl.exe -e gh ...` were not read."""
-        body = f"--body '{FAKE_NAME}'"
-        self.refused(f'ssh otherbox gh pr comment 1 {body}',
-                     f'ssh -p 22 -o BatchMode=yes otherbox gh pr comment 1 {body}',
-                     f'find . -maxdepth 0 -exec gh pr comment 1 {body} \\;', f'wsl.exe -e gh pr comment 1 {body}',
-                     f'wsl -- gh pr comment 1 {body}')
-        self.passes('ssh otherbox ls -la', 'find . -name "*.md" -exec grep -l x {} +', 'wsl.exe -e ls')
-
-    def test_the_check_cases_use_a_repo_the_guard_checks(self):
-        """Minor (state): `agent-guards check` posted its refused case to `-R example/example`, which leakGuard.repos
-        leaves out, so the case passed and check said FAIL."""
-        from unittest import mock
-        from agent_guards import check
-        settings = {'patternsFile': self.pfile, 'repos': ['example/pub-[ab]*', 'o/r']}
-        with mock.patch.object(check.config, 'load', return_value=(settings, None)):
-            cases = check.leak_cases(lambda c: c)
-        self.g.SETTINGS['repos'] = settings['repos']
-        self.assertEqual(len(cases), 2)
-        for _, _, label, cmd, want, _ in cases:
-            self.assertEqual('refused' if self.decide(cmd) else 'passed', want, label)
-
-
-class RoundTwoPushTest(Repo):
-    """The push repros of review round 2 of #1118; each one got the wrong answer at 01ef595a."""
-
-    def branch(self, name):
-        self.git('checkout', '-q', '-b', name, 'main')
-
     def test_file_paths_and_what_a_merge_adds_are_read(self):
-        """Major (state): `git log -p` shows no path for a binary file, an empty file or a pure rename, and no diff
-        for a merge, so a file named after a machine, or a conflict fix that adds a name, was pushed unread."""
+        """Is a file path read where `git log -p` shows none (a binary file, an empty file, a pure rename), and is
+        what a merge adds read, while a clean merge or binary file passes?"""
         self.branch('bin')
         with open(os.path.join(self.repo, f'{FAKE_PLACE}.png'), 'wb') as f:
             f.write(b'\x89PNG\r\n\x1a\n\x00\x00\x00')
@@ -441,10 +322,45 @@ class RoundTwoPushTest(Repo):
         self.passes('git push origin m1', 'git push origin pic',
                     f'git push origin main 2>&1 | tee /srv/{FAKE_PLACE}/p.log', cwd=self.repo)
 
+    def test_what_is_on_the_remote_already_and_removed_lines_are_not_read(self):
+        """Is only what the push sends read: not an old commit already pushed, not a line it removes?"""
+        self.commit('p.txt', f'{FAKE_NAME}\n', 'old')
+        self.git('push', '-q', 'origin', 'main')
+        self.commit('p.txt', 'gone\n', 'take it out')
+        self.passes('git push origin main', cwd=self.repo)
+
+    def test_a_push_it_cannot_read_is_refused(self):
+        """Is a push refused when its commits cannot be read (no repo there) or are too big to read in time?"""
+        os.makedirs(os.path.join(self.dir, 'plain'))
+        self.refused('git push', cwd=os.path.join(self.dir, 'plain'), says='could not be read')
+        self.g.SETTINGS['maxPushBytes'] = 10
+        self.commit('q.txt', 'x' * 100 + '\n', 'big')
+        self.refused('git push', cwd=self.repo, says='push fewer at once')
+
+    def test_a_detached_head_or_sha_push_reads_what_it_sends(self):
+        """Is a commit sent from a detached HEAD or by sha read, though no branch or tag holds it?"""
+        self.git('checkout', '-q', '--detach')
+        self.commit('d.txt', f'{FAKE_NAME}\n', 'detached')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        self.refused('git push origin HEAD:refs/heads/x', f'git push origin {sha}:refs/heads/y',
+                     f'git push origin +{sha[:10]}:x', cwd=self.repo)
+
+    def test_a_clean_push_is_not_refused_over_other_local_refs(self):
+        """Does a clean push pass though another branch or a tag no remote holds has a pattern, and is a push that
+        sends them refused?"""
+        self.git('checkout', '-q', '-b', 'other')
+        self.commit('e.txt', f'{FAKE_HOST}\n', 'other work')
+        self.git('tag', 'old-tag')
+        self.git('checkout', '-q', 'main')
+        self.commit('f.txt', 'clean\n', 'clean')
+        self.passes('git push origin main', 'git push origin HEAD', 'git push', 'git push origin main:main',
+                    cwd=self.repo)
+        self.refused('git push origin other', 'git push origin old-tag', 'git push --all origin',
+                     'git push origin --tags', 'git push origin main other', cwd=self.repo)
+
     def test_config_that_widens_a_plain_push_is_read(self):
-        """Minor (code, state): `push.followTags`, `remote.NAME.mirror` and `push.default=matching` made a plain
-        `git push` send tags or other branches unread. `--follow-tags` read every local tag, also ones it does not
-        send; now only those on what it pushes."""
+        """Does a plain push read what config widens it to (`push.default=matching`, `remote.NAME.mirror`,
+        `push.followTags`), and `--follow-tags` only the tags on what it pushes?"""
         self.branch('side')
         self.commit('s.txt', 'clean\n', 'side')
         self.git('push', '-q', 'origin', 'side')
@@ -464,13 +380,34 @@ class RoundTwoPushTest(Repo):
         self.refused('git push origin main', cwd=self.repo)
         self.passes('git push --no-follow-tags origin main', cwd=self.repo)
 
-    def test_a_commit_refusal_says_to_fetch_first(self):
-        """Minor (state): stale or missing remote-tracking refs make the guard read commits the remote has; the
-        refusal says to fetch first."""
+    def test_a_push_to_another_remote_reads_what_that_remote_lacks(self):
+        """Is a commit read against the remote the push goes to, not origin's tracking refs?"""
+        other = os.path.join(self.dir, 'other.git')
+        self.git('init', '-q', '--bare', other, cwd=self.dir)
+        self.git('remote', 'add', 'pub', other)
+        self.commit('g.txt', 'ok\n', f'by {FAKE_NAME}')
+        self.git('push', '-q', 'origin', 'main')
+        self.passes('git push origin main', cwd=self.repo)
+        self.refused('git push pub main', f'git push {other} main', 'git push pub', cwd=self.repo)
+
+    def test_an_annotated_tag_push_reads_the_tag(self):
+        """What a tag push sends: the tag's message and tagger, not only the commits."""
+        self.git('tag', '-a', 'v2', '-m', f'release by {FAKE_NAME}')
+        self.git('tag', '-a', 'v3', '-m', 'clean')
+        self.refused('git push origin v2', 'git push origin tag v2', 'git push origin --tags',
+                     'git push --follow-tags', cwd=self.repo)
+        self.passes('git push origin v3', 'git push origin main', 'git push origin :old', cwd=self.repo)
+
+    def test_pushes_to_unlisted_repos_pass_when_there_is_a_list(self):
+        """With leakGuard.repos, is a push checked only when it goes to a listed GitHub repo (a remote that is no
+        GitHub repo is no listed one)?"""
         self.commit('h.txt', f'{FAKE_NAME}\n', 'notes')
-        why = self.decide('git push origin main', cwd=self.repo)
-        self.assertIn('git fetch', why or '')
-        self.assertQuiet(why)
+        self.g.SETTINGS['repos'] = ['o/public']
+        self.passes('git push origin main', cwd=self.repo)
+        self.git('remote', 'add', 'gpub', 'https://github.com/o/public.git')
+        self.git('remote', 'add', 'gpriv', 'git@github.com:o/private.git')
+        self.refused('git push gpub main', 'git push https://github.com/O/public main', cwd=self.repo)
+        self.passes('git push gpriv main', cwd=self.repo)
 
 
 class PostToolTest(Case):
