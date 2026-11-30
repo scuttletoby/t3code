@@ -487,7 +487,9 @@ checkout:
 
 - **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
-  (`stateDir/notes.json`).
+  (`stateDir/notes.json`). The T3 fork's side panel (fleet activity) reads that file, keyed `item/<name>.json`
+  and `backlog/<name>.json` with lines `waiting <id>: <why>`, and the queue files, to show why queued work waits:
+  keep those keys and that line form.
 - **Stops half-way:** each queue item gets one request id, kept in `stateDir/requests/<id>.json` and reused on
   every run until the item started or left the queue. Before asking T3 it writes `stateDir/inflight/<id>.json`
   with that id (written whole or not at all: a stop inside the write leaves only `<id>.json.tmp-<pid>`, which no

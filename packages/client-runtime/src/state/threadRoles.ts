@@ -22,8 +22,11 @@ import { Atom } from "effect/reactivity";
 
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 
-/** A thread's role. `child`: a sub-agent, side chat or delegated task, shown inside its parent. */
-export type ThreadRole = "assistant" | "orchestrator" | "child" | "plain";
+/**
+ * A thread's role. `child`: a sub-agent, side chat or delegated task, shown inside its parent.
+ * `subOrchestrator` (fork issue 1533): works under its project's orchestrator, which lists it.
+ */
+export type ThreadRole = "assistant" | "orchestrator" | "subOrchestrator" | "child" | "plain";
 
 /** What the role rule reads of a thread: a live shell (dates) or a list row (text) both fit. */
 export interface ThreadRoleCandidate {
@@ -40,11 +43,17 @@ export interface ResolvedThreadRoles {
   readonly assistant: ThreadId | null;
   /** Project id to its orchestrator thread. */
   readonly orchestrators: ReadonlyMap<ProjectId, ThreadId>;
+  /**
+   * A sub-orchestrator thread to the orchestrator thread (of its own project) it works under.
+   * Absent: none.
+   */
+  readonly subOrchestrators?: ReadonlyMap<ThreadId, ThreadId>;
 }
 
 export const NO_THREAD_ROLES: ResolvedThreadRoles = Object.freeze({
   assistant: null,
   orchestrators: new Map<ProjectId, ThreadId>(),
+  subOrchestrators: new Map<ThreadId, ThreadId>(),
 });
 
 const NO_ROLES_BY_ENVIRONMENT: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map();
@@ -96,9 +105,24 @@ export function resolveThreadRoles(
       }
     }
   }
+  // A sub-orchestrator: a thread able to hold a role in the project its orchestrator (a resolved
+  // one) leads, and neither the assistant nor an orchestrator itself.
+  const subOrchestrators = new Map<ThreadId, ThreadId>();
+  if (isRecord(raw.subOrchestrators)) {
+    const leaders = new Map([...orchestrators].map(([projectId, id]) => [id, projectId] as const));
+    for (const [threadId, parentId] of Object.entries(raw.subOrchestrators)) {
+      if (!isIdText(threadId) || !isIdText(parentId)) continue;
+      const projectId = leaders.get(parentId as ThreadId);
+      if (projectId === undefined || leaders.has(threadId as ThreadId)) continue;
+      if (threadId === assistant) continue;
+      if (canHoldRole(threads.get(threadId as ThreadId), projectId)) {
+        subOrchestrators.set(threadId as ThreadId, parentId as ThreadId);
+      }
+    }
+  }
   return assistant === null && orchestrators.size === 0
     ? NO_THREAD_ROLES
-    : { assistant, orchestrators };
+    : { assistant, orchestrators, subOrchestrators };
 }
 
 /**
@@ -114,6 +138,10 @@ export function threadRole(
   if (roles === undefined || !canHoldRole(thread, null)) return "plain";
   if (roles.assistant === thread.id) return "assistant";
   if (roles.orchestrators.get(thread.projectId) === thread.id) return "orchestrator";
+  const leader = roles.subOrchestrators?.get(thread.id);
+  if (leader !== undefined && roles.orchestrators.get(thread.projectId) === leader) {
+    return "subOrchestrator";
+  }
   return "plain";
 }
 
@@ -144,10 +172,9 @@ export interface CalmRoleRow<T> {
 }
 
 /**
- * `off`: the list as given (calm off, or no threads). `no-roles`: no row holds a role; the list as
- * given plus a hint, never all folded. `calm`: role rows on top (assistants, then orchestrators, in list order), every
- * other thread in `otherThreads` in list order. A view counts its own waiting threads with
- * `isWaitingOnPerson`, over the rows it folds.
+ * `off`: the list as given. `no-roles`: the list plus a hint, never all folded. `calm`: role rows
+ * on top (assistants, then orchestrators), sub-orchestrators apart (never listed), every other
+ * thread in `otherThreads`, each in list order. A view counts waiting threads itself.
  */
 export type CalmPartition<T> =
   | { readonly kind: "off"; readonly threads: ReadonlyArray<T> }
@@ -156,6 +183,7 @@ export type CalmPartition<T> =
       readonly kind: "calm";
       readonly roleRows: ReadonlyArray<CalmRoleRow<T>>;
       readonly otherThreads: ReadonlyArray<T>;
+      readonly subOrchestrators: ReadonlyArray<T>;
     };
 
 /**
@@ -174,14 +202,21 @@ export function calmPartition<
   const assistants: Array<CalmRoleRow<T>> = [];
   const orchestrators: Array<CalmRoleRow<T>> = [];
   const otherThreads: Array<T> = [];
+  const subOrchestrators: Array<T> = [];
   for (const thread of threads) {
     const role = threadRole(thread, rolesByEnvironment.get(thread.environmentId));
     if (role === "assistant") assistants.push({ thread, role });
     else if (role === "orchestrator") orchestrators.push({ thread, role });
+    else if (role === "subOrchestrator") subOrchestrators.push(thread);
     else otherThreads.push(thread);
   }
   if (assistants.length === 0 && orchestrators.length === 0) return { kind: "no-roles", threads };
-  return { kind: "calm", roleRows: [...assistants, ...orchestrators], otherThreads };
+  return {
+    kind: "calm",
+    roleRows: [...assistants, ...orchestrators],
+    otherThreads,
+    subOrchestrators,
+  };
 }
 
 function sameRoles(a: ResolvedThreadRoles, b: ResolvedThreadRoles): boolean {
@@ -189,6 +224,12 @@ function sameRoles(a: ResolvedThreadRoles, b: ResolvedThreadRoles): boolean {
   if (a.assistant !== b.assistant || a.orchestrators.size !== b.orchestrators.size) return false;
   for (const [projectId, threadId] of a.orchestrators) {
     if (b.orchestrators.get(projectId) !== threadId) return false;
+  }
+  const aSubs = a.subOrchestrators ?? NO_THREAD_ROLES.subOrchestrators!;
+  const bSubs = b.subOrchestrators ?? NO_THREAD_ROLES.subOrchestrators!;
+  if (aSubs.size !== bSubs.size) return false;
+  for (const [threadId, parentId] of aSubs) {
+    if (bSubs.get(threadId) !== parentId) return false;
   }
   return true;
 }

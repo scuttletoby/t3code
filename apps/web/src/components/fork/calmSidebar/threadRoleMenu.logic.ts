@@ -1,8 +1,7 @@
 /**
- * Fork (calm sidebar): the thread menu's "Role" entry. A person makes a thread the assistant or its
- * project's orchestrator, replaces the thread that holds it, or removes the thread's role. Each
- * pick saves one `threadRoles` patch (person-only; the server checks the thread again and refuses
- * one that cannot hold the role). Docs: docs/fork/README.md, `server.threadRoles`.
+ * Fork (calm sidebar): the thread menu's "Role" entry: make a thread the assistant, its project's
+ * orchestrator or a sub-orchestrator under it, replace a holder, or remove the role. Each pick
+ * saves one person-only `threadRoles` patch, checked again by the server. Docs: docs/fork/README.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
@@ -15,12 +14,14 @@ import {
 export const THREAD_ROLE_MENU = "fork-role";
 export const MAKE_ORCHESTRATOR = "fork-role:orchestrator";
 export const MAKE_ASSISTANT = "fork-role:assistant";
+export const MAKE_SUB_ORCHESTRATOR = "fork-role:sub-orchestrator";
 export const REMOVE_ROLE = "fork-role:remove";
 
 export type ThreadRoleMenuId =
   | typeof THREAD_ROLE_MENU
   | typeof MAKE_ORCHESTRATOR
   | typeof MAKE_ASSISTANT
+  | typeof MAKE_SUB_ORCHESTRATOR
   | typeof REMOVE_ROLE;
 
 /** What the menu shows for one thread; `undefined` (no entry) where no role can be set. */
@@ -35,6 +36,10 @@ export interface ThreadRoleMenuState {
   readonly orchestratorHolder: string | null;
   /** The title of the other thread that is the assistant now, if one is. */
   readonly assistantHolder: string | null;
+  /** A sub-orchestrator pointer names this thread (under any orchestrator, also a stale one). */
+  readonly hasSubOrchestratorEntry: boolean;
+  /** This thread is a sub-orchestrator under its project's orchestrator now. */
+  readonly isSubOrchestrator: boolean;
 }
 
 /** A thread as the role entry reads it. */
@@ -67,6 +72,7 @@ export function threadRoleMenuState(input: {
   const orchestrators: Readonly<Record<string, string>> = roles.orchestrators ?? {};
   const projectHolder = orchestrators[thread.projectId] ?? null;
   const assistant = roles.assistant ?? null;
+  const subParent = roles.subOrchestrators?.[thread.id] ?? null;
   return {
     isAssistant: assistant === thread.id,
     isOrchestrator: projectHolder === thread.id,
@@ -79,6 +85,9 @@ export function threadRoleMenuState(input: {
         : holderTitle(input.titleOf(projectHolder)),
     assistantHolder:
       assistant === null || assistant === thread.id ? null : holderTitle(input.titleOf(assistant)),
+    hasSubOrchestratorEntry: subParent !== null,
+    isSubOrchestrator:
+      subParent !== null && subParent === projectHolder && projectHolder !== thread.id,
   };
 }
 
@@ -109,7 +118,28 @@ export function threadRoleMenuItems(
           ...(state.assistantHolder === null ? {} : { detail: `now ${state.assistantHolder}` }),
         },
   ];
-  if (state.isAssistant || state.isOrchestrator || state.holdsOtherProjectRole) {
+  // A sub-orchestrator works under the project's orchestrator, so the pick needs another thread
+  // to hold that role.
+  if (state.isSubOrchestrator) {
+    children.push({
+      id: MAKE_SUB_ORCHESTRATOR,
+      label: "Sub-orchestrator",
+      checked: true,
+      disabled: true,
+    });
+  } else if (!state.isOrchestrator && state.orchestratorHolder !== null) {
+    children.push({
+      id: MAKE_SUB_ORCHESTRATOR,
+      label: "Make sub-orchestrator",
+      detail: `under ${state.orchestratorHolder}`,
+    });
+  }
+  if (
+    state.isAssistant ||
+    state.isOrchestrator ||
+    state.holdsOtherProjectRole ||
+    state.hasSubOrchestratorEntry
+  ) {
     children.push({
       id: REMOVE_ROLE,
       label: "Remove role",
@@ -125,22 +155,33 @@ export function isThreadRoleMenuId(id: string): id is ThreadRoleMenuId {
 }
 
 /**
- * The settings patch of one pick. Make: the thread takes the role (the old holder loses it, as one
- * pointer holds one thread). Remove: every pointer that names the thread is cleared, the
- * assistant and each project's entry on its own, so a concurrent change to another project stays.
+ * One pick's patch. Make takes the role from its holder (orchestrator or assistant also clears the
+ * thread's sub-orchestrator entry, which they rule out). Remove clears each pointer to the thread
+ * on its own key, so a concurrent change to another entry stays.
  */
 export function threadRolePatch(
   pick: ThreadRoleMenuId,
   thread: Pick<RoleMenuThread, "id" | "projectId">,
   roles: ThreadRoles,
 ): ServerSettingsPatch | null {
+  const clearsSub =
+    roles.subOrchestrators?.[thread.id] === undefined
+      ? {}
+      : { subOrchestrators: { [thread.id]: null } };
   switch (pick) {
     case MAKE_ORCHESTRATOR:
       return {
-        threadRoles: { orchestrators: { [thread.projectId]: thread.id } },
+        threadRoles: { orchestrators: { [thread.projectId]: thread.id }, ...clearsSub },
       } as ServerSettingsPatch;
     case MAKE_ASSISTANT:
-      return { threadRoles: { assistant: thread.id } } as ServerSettingsPatch;
+      return { threadRoles: { assistant: thread.id, ...clearsSub } } as ServerSettingsPatch;
+    case MAKE_SUB_ORCHESTRATOR: {
+      const lead = roles.orchestrators?.[thread.projectId];
+      if (lead === undefined || lead === thread.id) return null;
+      return {
+        threadRoles: { subOrchestrators: { [thread.id]: lead } },
+      } as ServerSettingsPatch;
+    }
     case REMOVE_ROLE: {
       const cleared = Object.fromEntries(
         Object.entries(roles.orchestrators ?? {}).flatMap(([projectId, threadId]) =>
@@ -148,11 +189,17 @@ export function threadRolePatch(
         ),
       );
       const clearsAssistant = roles.assistant === thread.id;
-      if (!clearsAssistant && Object.keys(cleared).length === 0) return null;
+      if (
+        !clearsAssistant &&
+        Object.keys(cleared).length === 0 &&
+        !("subOrchestrators" in clearsSub)
+      )
+        return null;
       return {
         threadRoles: {
           ...(clearsAssistant ? { assistant: null } : {}),
           ...(Object.keys(cleared).length === 0 ? {} : { orchestrators: cleared }),
+          ...clearsSub,
         },
       } as ServerSettingsPatch;
     }

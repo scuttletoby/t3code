@@ -35,10 +35,14 @@ const id = (value: string) => value as ThreadId;
 const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
+  subOrchestrators?: Record<string, string>,
 ): { readonly threadRoles: ThreadRoles } => ({
   threadRoles: {
     assistant: assistant === null ? null : id(assistant),
     orchestrators: orchestrators as ThreadRoles["orchestrators"],
+    ...(subOrchestrators === undefined
+      ? {}
+      : { subOrchestrators: subOrchestrators as NonNullable<ThreadRoles["subOrchestrators"]> }),
   },
 });
 const NONE = roles(null);
@@ -54,6 +58,7 @@ const top = (projectId: string): ThreadRoleTarget => ({
 /** Threads by id; a missing id is a thread that does not exist or is deleted. */
 const THREADS: Record<string, ThreadRoleTarget> = {
   "thread-top": top("project-1"),
+  "thread-top-2": top("project-1"),
   "thread-other-project": top("project-2"),
   "thread-subagent": { ...top("project-1"), listed: false },
   "thread-delegated": { ...top("project-1"), delegated: true },
@@ -92,7 +97,37 @@ describe("threadRoles save check", () => {
       assert.isUndefined(yield* problemOf(NONE, roles("thread-top")));
       assert.isUndefined(yield* problemOf(NONE, roles(null, { "project-1": "thread-top" })));
       assert.isUndefined(yield* problemOf(NONE, roles("thread-other-project")));
+      // A sub-orchestrator: a top-level thread of its orchestrator's project.
+      const orch = { "project-1": "thread-top" };
+      assert.isUndefined(
+        yield* problemOf(NONE, roles(null, orch, { "thread-top-2": "thread-top" })),
+      );
     }),
+  );
+
+  it.effect(
+    "refuses a sub-orchestrator under no orchestrator, of another project, or itself one",
+    () =>
+      Effect.gen(function* () {
+        const orch = { "project-1": "thread-top" };
+        assert.match(
+          (yield* problemOf(NONE, roles(null, {}, { "thread-top-2": "thread-top" }))) ?? "",
+          /threadRoles\.subOrchestrators\["thread-top-2"\] names thread thread-top as its orchestrator, which is no project's orchestrator/u,
+        );
+        assert.match(
+          (yield* problemOf(NONE, roles(null, orch, { "thread-other-project": "thread-top" }))) ??
+            "",
+          /which belongs to project project-2: a sub-orchestrator must be a thread of its orchestrator's project/u,
+        );
+        assert.match(
+          (yield* problemOf(NONE, roles(null, orch, { "thread-top": "thread-top" }))) ?? "",
+          /is a project orchestrator itself/u,
+        );
+        assert.match(
+          (yield* problemOf(NONE, roles(null, orch, { "thread-subagent": "thread-top" }))) ?? "",
+          /which is a sub-agent or side chat/u,
+        );
+      }),
   );
 
   it.effect("refuses a thread that does not exist or is deleted", () =>
