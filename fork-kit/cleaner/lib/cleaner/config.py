@@ -12,6 +12,7 @@ import machine_file
 KIT = 'cleaner'
 MACHINE_FILE = None  # tests only: read this file instead of the fixed path
 MACHINE_OWNER = 0    # tests only: the uid that must own it (root)
+HOME = None          # tests only: this home folder instead of the running user's own
 
 # Never deleted, whatever a rule or the section says: the agent tools' homes whole (transcripts, sessions, their
 # databases, settings and logins) and T3's data folders (its databases and logs; `dev` is a development build's).
@@ -216,6 +217,7 @@ REPO_SPEC = {
     'branches': (list, (), _globs),                     # branch name patterns a worktree must be on; none: any
     'mergedBranches': (bool, False, None),              # also delete merged local branches `branches` names (#519)
     'pushedToDefault': (bool, False, None),             # no PR needed once the default branch holds it (#855)
+    'clones': (list, (), _paths),                       # more full clones of it, outside root: only their merged branches go
 }
 DOCKER_SPEC = {
     'enabled': (bool, False, None),
@@ -309,7 +311,7 @@ KEY_KINDS = {
     'tmp': 'picks', 'worktrees.repos': 'picks', 'worktrees.mergedHours': 'floor', 'repos.root': 'picks',
     'repos.github': 'picks', 'repos.regenerable': 'loosens', 'docker.enabled': 'picks', 'docker.days': 'floor',
     'tmp.root': 'picks', 'tmp.patterns': 'picks', 'worktrees.usedHours': 'floor', 'repos.branches': 'picks',
-    'repos.mergedBranches': 'picks',
+    'repos.mergedBranches': 'picks', 'repos.clones': 'picks',
     # pushedToDefault takes `no merged PR` away, only for a branch whose HEAD GitHub's default branch holds right now
     # (#855); every other refusal, `used under N h ago` among them, still holds.
     'repos.pushedToDefault': 'loosens',
@@ -374,9 +376,11 @@ def must_keep_match(patterns, path):
 
 
 class Repo:
-    def __init__(self, root, github, regenerable, branches=(), merged_branches=False, pushed_to_default=False):
+    def __init__(self, root, github, regenerable, branches=(), merged_branches=False, pushed_to_default=False,
+                 clones=()):
         self.root, self.github, self.regenerable, self.branches = root, github, regenerable, branches
         self.merged_branches, self.pushed_to_default = merged_branches, pushed_to_default
+        self.clones = clones    # full clones outside root whose merged branches go; the clones themselves never do
 
 
 class ColdFolder:
@@ -423,7 +427,7 @@ def _source(entry, at):
 class Config:
     def __init__(self, section, where=KIT, home=None):
         values = machine_file.fields(section, SPEC, where)
-        self.home = os.path.realpath(home or pwd.getpwuid(os.getuid()).pw_dir)
+        self.home = os.path.realpath(home or HOME or pwd.getpwuid(os.getuid()).pw_dir)
         self.log_lines = values['logLines']
         self.idle_roots = frozenset()       # set once its section is read (_idle): roots() holds them
         self.warn_free_gb = machine_file.fields(values['report'], REPORT_SPEC, f'{where}.report')['warnFreeGB']
@@ -493,9 +497,23 @@ class Config:
             if repo['mergedBranches'] and not repo['branches']:
                 raise machine_file.MachineFileError(f'{at}.mergedBranches: needs branches: only a branch a pattern '
                                                     'names is ever deleted')
-            self.repos.append(Repo(self._root(repo['root'], f'{at}.root'), repo['github'],
-                                   REGENERABLE + tuple(repo['regenerable']), tuple(repo['branches']),
-                                   repo['mergedBranches'], repo['pushedToDefault']))
+            root = self._root(repo['root'], f'{at}.root')
+            clones = []
+            for text in repo['clones']:
+                if not repo['mergedBranches']:
+                    raise machine_file.MachineFileError(f'{at}.clones: needs mergedBranches: only the merged branches '
+                                                        'of these clones are ever deleted')
+                clone = self._expand(text)
+                if _holds(clone, self.home):
+                    raise machine_file.MachineFileError(f'{at}.clones: {text} is the home folder or holds it')
+                if os.path.dirname(clone) == root:
+                    raise machine_file.MachineFileError(f'{at}.clones: {text} is directly in root, where every clone '
+                                                        'is looked at already')
+                if clone not in clones:
+                    clones.append(clone)
+            self.repos.append(Repo(root, repo['github'], REGENERABLE + tuple(repo['regenerable']),
+                                   tuple(repo['branches']), repo['mergedBranches'], repo['pushedToDefault'],
+                                   tuple(clones)))
 
         daily = machine_file.fields(values['daily'], DAILY_SPEC, f'{where}.daily')
         self.daily_mode, self.old_timers, self.daily_keep_days = daily['mode'], tuple(daily['oldTimers']), daily['keepDays']
