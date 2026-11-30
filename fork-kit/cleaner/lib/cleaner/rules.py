@@ -1,4 +1,4 @@
-"""The four rules: `worktrees`, `docker`, `tmp` and `agent-scratch`. A rule only names what it wants gone and why; whether a path
+"""The rules: `worktrees`, `docker`, `tmp` and `agent-scratch` here, `compress-cold`, `dedupe` and `idle` in their own modules. A rule only names what it wants gone and why; whether a path
 may go at all is the guard's answer (guard.py), and every rule asks it.
 
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
@@ -8,7 +8,7 @@ import calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 
-from . import compress, dedupe, guard
+from . import compress, dedupe, guard, idle
 from .config import matches, must_keep_match
 from .facts import (DELETED, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
                     lonely, merged_seconds, origin_url, orphaned_worktree, present, reflog, remote_refs, remote_urls,
@@ -1463,7 +1463,7 @@ def delete_branch(item):
 # The rules, by the name each one writes on what it plans: the one list of them. The disk report (report.py) needs
 # a class for each (config.CLASSES), and report.test.py fails for a rule here that has none.
 RULES = {'worktrees': plan_worktrees, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
-         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe}
+         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle}
 # Kinds whose step never leaves a path half gone (compress.py: the original or its checked copy is always there;
 # dedupe.py: every name holds a whole file, one rename replaces a duplicate by its link, and a part is one more name
 # of a file; a branch: one git step on a ref, and its clone stays), so the journal of deletes in progress does not
@@ -1495,6 +1495,8 @@ def recheck(cfg, facts, item):
         return compress.recheck(cfg, facts, item)
     if item.kind in ('dedupe', 'link-part'):
         return dedupe.recheck(cfg, facts, item)
+    if item.rule == idle.RULE:
+        return idle.recheck(cfg, facts, item)
     if item.kind == 'session':
         if not cfg.session_parent(os.path.dirname(item.path)):
             return Refusal('not a candidate', 'not a session folder of the agent-scratch root of the machine file')
