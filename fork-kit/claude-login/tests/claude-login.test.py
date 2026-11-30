@@ -889,6 +889,10 @@ class RealTmux(unittest.TestCase):
         write(os.path.join(self.tmp, 'c.json'), json.dumps({'version': 1, 'claude': claude, 'accounts': [
             {'name': 'a', 'configDir': ''}, {'name': 'b', 'configDir': '~/.b'},
             {'name': 'a-2', 'configDir': '~/.a2'}]}))
+        # no DBUS_SESSION_BUS_ADDRESS and an XDG_RUNTIME_DIR without a bus: a tmux built with systemd support
+        # cannot reach the user manager, so it never puts a pane in a tmux-spawn-*.scope of its own. Such scopes
+        # land below the caller's agent slice, and systemd 255 keeps some active after the pane ends: heavy facts
+        # then counted each as an agent (test_a_pane_stays_in_the_caller_s_cgroup)
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'TMUX_TMPDIR': self.tmp, 'XDG_RUNTIME_DIR': run,
                     'TERM': 'xterm', 'CLAUDE_LOGIN_CONFIG': os.path.join(self.tmp, 'c.json')}
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -928,6 +932,21 @@ class RealTmux(unittest.TestCase):
         if code != want:
             self.fail(self.why('claude-login ' + ' '.join(args), code, out))
         return out
+
+    def test_a_pane_stays_in_the_caller_s_cgroup(self):
+        """Hundreds of runs of these tests (a flake hunt) must leave no systemd scope behind: the pane is in the
+        test's own cgroup, never a tmux-spawn-*.scope (setUp's environment)."""
+        if not os.path.exists('/proc/self/cgroup'):
+            self.skipTest('no cgroups here (not Linux)')
+        self.assertEqual(self.run_it('start', 'a')[0], 0)
+        pid = self.tmux('display-message', '-p', '-t', '=claude-login-a:', '#{pane_pid}').stdout.strip()
+        self.assertTrue(pid.isdigit(), pid)
+        with open(f'/proc/{pid}/cgroup') as f:
+            pane = f.read()
+        with open('/proc/self/cgroup') as f:
+            own = f.read()
+        self.assertNotIn('tmux-spawn-', pane)
+        self.assertEqual(pane, own)
 
     def test_again_replaces_a_sign_in_and_another_session_never_blocks_a_start(self):
         self.step(0, 'start', 'a')
