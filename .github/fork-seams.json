@@ -1,6 +1,31 @@
 {
   "//": "Upstream files with fork lines, and every line the fork may add to each (indentation and blank lines ignored). Checked by .github/scripts/fork-seam-check.cjs against the base branch's copy of this file; see docs/fork/updates.md. A new line is first announced in its entry (\"announced\": {\"since\": day, \"added\": [lines]}), then added by a later pull request that moves it to \"added\" (docs/fork/updates.md, Adding a seam line).",
   "files": {
+    "packages/shared/src/usageLimits.ts": {
+      "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. Announced: new thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room and the same model, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before.",
+      "added": [
+        "export function paceOfShares(usedPercent: number, elapsed: number): LimitPace {",
+        "/**",
+        " * The account a provider's limits belong to, in the parts the Limits UI keys accounts by: `base`",
+        " * (driver + email, or the credential fingerprint) and the workspace when reported; null when unknown.",
+        " */",
+        "export function providerAccountIdentity(",
+        "provider: ServerProvider,",
+        "): { readonly base: string; readonly workspaceId: string | undefined } | null {",
+        "const report = nativeReport(provider);",
+        "const base = accountKey(report.driver, report.email, report.usageLimits);",
+        "return base === null ? null : { base, workspaceId: report.workspaceId || undefined };",
+        "}"
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { forkAccountOrderSelection } from \"./fork/accountOrderSelection.ts\"; // Fork (account order)",
+          "const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)",
+          "if (forkOrdered !== null) return forkOrdered; // Fork (account order)"
+        ]
+      }
+    },
     "packages/contracts/src/settings.ts": {
       "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the work panel's switch). automaticUpdates stays inline: upstream's pending setting has the same name and place.",
       "added": [
@@ -1019,7 +1044,6 @@
     "packages/shared/package.json": 32,
     "packages/shared/src/cliRelease.test.ts": 38,
     "packages/shared/src/cliRelease.ts": 11,
-    "packages/shared/src/usageLimits.ts": 12,
     "vite.config.ts": 2
   },
   "//forkFiles": "Files upstream does not have that are not named as fork files (a fork, fork-*, forkName or FORK_* folder or file). A pull request's run, which has no upstream commit, takes them for the fork's own. dir/ is everything under it, ** any folders, * any characters but /, !path never. A pattern that matches an upstream file fails the check from upstream.",
