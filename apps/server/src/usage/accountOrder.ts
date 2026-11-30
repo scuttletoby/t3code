@@ -10,6 +10,7 @@ import type {
   ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import type { InstancePace, PaceUnknownReason, WindowPace } from "./UsagePacer.ts";
 import { sameAccount, type TargetOn } from "./UsagePacingGate.ts";
@@ -105,6 +106,25 @@ export function describeSkipped(candidate: OrderCandidate): string {
   }
 }
 
+/**
+ * A candidate's check could not read the settings it needs (the project's own instance switches:
+ * that read dies in `ThreadManagementService`). A route stops its move on it: the work runs as
+ * asked, as when the first settings read fails.
+ */
+export class SettingsUnreadable extends Schema.TaggedError<SettingsUnreadable>()(
+  "SettingsUnreadable",
+  {},
+) {}
+
+/**
+ * Whether the project may use `instanceId`; fails with {@link SettingsUnreadable} when the settings
+ * cannot be read now, rather than dying in the route.
+ */
+export const projectAllows = (
+  isEnabled: Effect.Effect<boolean>,
+): Effect.Effect<boolean, SettingsUnreadable> =>
+  isEnabled.pipe(Effect.catchDefect(() => Effect.fail(new SettingsUnreadable())));
+
 /** What the order did with work on a spent account: moved it (`target`), or why it stays. */
 export interface OrderMove<Target> {
   /** The work on the first account with room that can run it; absent: it stays as asked. */
@@ -118,14 +138,14 @@ export interface OrderMove<Target> {
  * it. Undefined when there is nothing to say: `from` is not spent, not listed, or the order has
  * no candidate for it.
  */
-export const moveByOrder = Effect.fnUntraced(function* <Target, R>(input: {
+export const moveByOrder = Effect.fnUntraced(function* <Target, E, R>(input: {
   readonly order: ReadonlyArray<ProviderInstanceId>;
   readonly from: ProviderInstanceId;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly paceOf: (id: ProviderInstanceId) => Effect.Effect<InstancePace | undefined, never, R>;
-  readonly targetOn: (id: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, never, R>;
+  readonly targetOn: (id: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, E, R>;
   readonly work: string;
-}): Effect.fn.Return<OrderMove<Target> | undefined, never, R> {
+}): Effect.fn.Return<OrderMove<Target> | undefined, E, R> {
   const { from, work } = input;
   const current = input.providers.find((provider) => provider.instanceId === from);
   if (current === undefined) return undefined;
