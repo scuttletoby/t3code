@@ -3,17 +3,18 @@
  * so rules of gone threads do not fill the cap. Archived threads keep theirs. Wired in ws.ts by one
  * layer line ({@link layerPruningSettings}), so no other upstream file changes.
  */
-import type { ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
+import type { ServerSettings, ServerSettingsError, ServerSettingsPatch } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerSettingsFile from "../serverSettings.ts";
 
 /** Which of `threadIds` this server still has: archived threads count, deleted ones do not. */
 export type LiveThreads = (
   threadIds: ReadonlyArray<string>,
-) => Effect.Effect<ReadonlySet<string>, unknown>;
+) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError>;
 
 /** {@link LiveThreads} read from the projection's thread table. */
 export const liveThreadsFromSql =
@@ -34,7 +35,7 @@ export const liveThreadsFromSql =
 export const withGoneThreadRulesDropped = Effect.fn("accountThreadRulesPrune.withGoneDropped")(
   function* <Patch extends Pick<ServerSettingsPatch, "accountThreadRules">>(
     patch: Patch,
-    currentSettings: Effect.Effect<Pick<ServerSettings, "accountThreadRules">, unknown>,
+    currentSettings: Effect.Effect<Pick<ServerSettings, "accountThreadRules">, ServerSettingsError>,
     liveThreads: LiveThreads,
   ) {
     const saved = patch.accountThreadRules;
@@ -74,13 +75,15 @@ export const layerPruningSettings = Layer.effect(
       withGoneThreadRulesDropped(patch, settings.getSettings, liveThreads);
     return ServerSettingsFile.ServerSettingsService.of({
       ...settings,
-      updateSettings: (patch) => prune(patch).pipe(Effect.flatMap(settings.updateSettings)),
-      updateProviderInstance: (mutation, patch) =>
-        patch === undefined
-          ? settings.updateProviderInstance(mutation)
-          : prune(patch).pipe(
-              Effect.flatMap((pruned) => settings.updateProviderInstance(mutation, pruned)),
-            ),
+      updateSettings: Effect.fn("accountThreadRulesPrune.updateSettings")(function* (patch) {
+        return yield* settings.updateSettings(yield* prune(patch));
+      }),
+      updateProviderInstance: Effect.fn("accountThreadRulesPrune.updateProviderInstance")(
+        function* (mutation, patch) {
+          if (patch === undefined) return yield* settings.updateProviderInstance(mutation);
+          return yield* settings.updateProviderInstance(mutation, yield* prune(patch));
+        },
+      ),
     });
   }),
 );

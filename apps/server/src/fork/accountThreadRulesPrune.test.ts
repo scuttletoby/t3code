@@ -5,6 +5,7 @@ import { forkSettingsWriteProblem } from "@t3tools/shared/forkSettingsPatch";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -23,7 +24,9 @@ const lookup =
   (ids: ReadonlyArray<string>) => {
     asked.push(ids);
     return fail
-      ? Effect.fail(new Error("db down"))
+      ? Effect.fail(
+          new SqlError.SqlError({ reason: new SqlError.LockTimeoutError({ cause: null }) }),
+        )
       : Effect.succeed(new Set(ids.filter((id) => live.includes(id))));
   };
 
