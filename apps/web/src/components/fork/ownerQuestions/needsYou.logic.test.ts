@@ -1,0 +1,130 @@
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import { isSignedOut, needsYou, needsYouCountText, type NeedsYouMachine } from "./needsYou.logic";
+
+const laptop = EnvironmentId.make("laptop");
+const server = EnvironmentId.make("server");
+
+const provider = (overrides: Partial<ServerProvider> = {}): ServerProvider => ({
+  instanceId: ProviderInstanceId.make("codex"),
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "error",
+  auth: { status: "unauthenticated" },
+  checkedAt: "2026-11-29T00:00:00.000Z",
+  models: [],
+  slashCommands: [],
+  skills: [],
+  ...overrides,
+});
+
+const machine = (
+  environmentId: EnvironmentId,
+  label: string,
+  connected = true,
+): NeedsYouMachine => ({ environmentId, label, connected });
+
+describe("isSignedOut", () => {
+  it("is a signed-out provider that is enabled and installed", () => {
+    expect(isSignedOut(provider())).toBe(true);
+  });
+
+  it("leaves out a provider the owner turned off, one not installed, and a signed-in one", () => {
+    expect(isSignedOut(provider({ enabled: false }))).toBe(false);
+    expect(isSignedOut(provider({ status: "disabled" }))).toBe(false);
+    expect(isSignedOut(provider({ installed: false }))).toBe(false);
+    expect(isSignedOut(provider({ auth: { status: "authenticated" }, status: "ready" }))).toBe(
+      false,
+    );
+    expect(isSignedOut(provider({ auth: { status: "unknown" }, status: "warning" }))).toBe(false);
+  });
+});
+
+describe("needsYou", () => {
+  it("lists each connected machine's signed-out providers, by machine then provider", () => {
+    const providers = new Map([
+      [
+        server,
+        [
+          provider({
+            instanceId: ProviderInstanceId.make("claude"),
+            driver: ProviderDriverKind.make("claudeAgent"),
+            message: "  Run claude auth login.  ",
+          }),
+          provider({ auth: { status: "authenticated" }, status: "ready" }),
+        ],
+      ],
+      [
+        laptop,
+        [
+          provider({
+            displayName: "Work Codex",
+            setup: { canAuthenticate: true, canInstall: false },
+          }),
+        ],
+      ],
+    ]);
+    const view = needsYou([machine(server, "Server"), machine(laptop, "Laptop")], (id) =>
+      providers.get(id),
+    );
+    expect(view).toEqual({
+      signedOut: [
+        {
+          environmentId: laptop,
+          machineLabel: "Laptop",
+          instanceId: ProviderInstanceId.make("codex"),
+          providerName: "Work Codex",
+          step: "Sign in to it from its provider settings on Laptop.",
+          detail: null,
+        },
+        {
+          environmentId: server,
+          machineLabel: "Server",
+          instanceId: ProviderInstanceId.make("claude"),
+          providerName: "Claude Agent",
+          step: "Sign in with its CLI on Server, then refresh it in its provider settings.",
+          detail: "Run claude auth login.",
+        },
+      ],
+      unread: [],
+    });
+  });
+
+  it("names a machine that is not connected as not read and lists none of its stale statuses", () => {
+    const view = needsYou([machine(server, "Server", false), machine(laptop, "Laptop")], (id) =>
+      id === server ? [provider()] : [],
+    );
+    expect(view).toEqual({ signedOut: [], unread: ["Server"] });
+  });
+
+  it("lists nothing for a connected machine whose statuses have not arrived yet", () => {
+    expect(needsYou([machine(laptop, "Laptop")], () => undefined)).toEqual({
+      signedOut: [],
+      unread: [],
+    });
+  });
+});
+
+describe("needsYouCountText", () => {
+  it("keeps the owner-question line when no sign-in waits", () => {
+    expect(needsYouCountText(1, 0)).toBe("1 open owner question across your projects.");
+    expect(needsYouCountText(0, 0)).toBe("0 open owner questions across your projects.");
+  });
+
+  it("adds the sign-ins that wait on the owner's machines", () => {
+    expect(needsYouCountText(0, 1)).toBe(
+      "0 open owner questions across your projects, and 1 sign-in on your machines.",
+    );
+    expect(needsYouCountText(2, 3)).toBe(
+      "2 open owner questions across your projects, and 3 sign-ins on your machines.",
+    );
+  });
+});
