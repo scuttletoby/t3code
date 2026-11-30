@@ -28,9 +28,11 @@ anything else that could change the call: step keys other than `name`, `env` and
 
 `ci-lane tick`, one at a time (a lock in the state folder):
 
-1. **Collect.** For each running job, the launcher's `lane-result`: `done` is judged (below); `gone` (the machine
-   died, the unit was removed, or it was stopped) is **lost**; still running past its lease (`leaseMinutes`, 40 by
-   default) is stopped and lost. A launcher that cannot answer leaves the job to its lease.
+1. **Collect.** For each running job, the launcher's `lane-result`: `done` is judged (below); `error` (its setup
+   failed: no checkout, a tool missing, so no test ran) and `gone` (the machine died, the unit was removed, or it was
+   stopped) are **lost**, as is an answer that names another whole commit than the head (the unit name holds only its
+   first 12 hex); still running past its lease (`leaseMinutes`, 40 by default) is stopped and lost. A launcher that
+   cannot answer leaves the job to its lease.
 2. **Heads.** One GraphQL call: the default branch's tip and the 100 open pull requests updated last, with each
    pull request's author. Only trusted heads count (see "Who may run code here" below).
 3. **Superseded.** A head that is no longer a head (a new push to its branch, a closed PR, a new tip) has its running
@@ -93,18 +95,31 @@ the upstream sync tag prefix):
 - **Stopped half-way:** the journal is written (to a temporary file, then renamed) after each plan, each start,
   each early failure, each verdict and at the end of the tick.
   - Stopped before the check was posted: the head is planned again next tick; nothing ran.
-  - Stopped after a start but before its save: the next tick starts the same name, the launcher refuses it (a name
-    that exists), and after three refusals the job goes to its one retry under a new name.
+  - Stopped after a start but before its save: the next tick's start of that name is refused (the unit is there);
+    `lane-result` shows it running, done or `error` for this very commit, so the lane adopts it (its lease from
+    then) and never starts it twice.
+    A refused start with no unit of that name counts as a try; after three the job goes to its one retry under a
+    new name.
+  - Stopped after `lane-result` read a done job but before the journal: the launcher kept that answer, so the
+    next tick gets the same one, not `gone`.
   - The journal lost while jobs ran: the next tick finds our `in_progress` check and asks the launcher for each
-    job's units of that check: an attempt 2 unit, else an attempt 1 unit. Running: kept. Done: judged (so a failure
-    stays a failure). Neither (`gone`: never started, removed, or stopped by the lane): the one retry. A unit the
-    lane stopped (its lease out, its head superseded) is `gone`, never `done` (see the launcher's side), so a rebuild
-    never judges a stopped unit as a failure, or as a pass. A retry whose own unit was started and stopped is
-    refused by name three times and falls back to Actions (`neutral`), as with the journal. A posted early failure
-    is a completed check: kept, nothing runs again.
+    job's units of that check: an attempt 2 unit, else an attempt 1 unit (one of another commit is none). Running:
+    kept. Done: judged (so a failure stays a failure). `error`: lost (attempt 1: the retry; attempt 2: Actions).
+    Neither (`gone`: never started, removed, or stopped by the lane): the one retry. A unit the lane stopped (its
+    lease out, its head superseded) is `gone`, never `done` (see the launcher's side), so a rebuild never judges a
+    stopped unit as a failure, or as a pass. A retry whose own unit was started and stopped is refused by name three
+    times and falls back to Actions (`neutral`), as with the journal. A posted early failure is a completed check:
+    kept, nothing runs again.
+    A unit no `lane-result` reads again (an older attempt's, a cancelled check's) ends at its `RuntimeMaxSec`, and
+    the launcher lets go of it an hour after it ended (at once if its answer is kept), so it does not hold its runner
+    user for good. Each `lane-start` does that first, as prune does, so it happens even on a host whose pools are
+    stopped and never prune.
   - A verdict that GitHub refused is posted again next tick. A cancel GitHub refused stays `cancelling` and is tried
     again each tick; if the head is a head again it is cancelled, then planned again as a new generation; after 5
     refusals it is an `ALERT` and let go.
+- **Installer:** safe to run again (same release: nothing changes) and to stop at any step (the next run ends it);
+  the timer units are only written once the release they run is the one in use, never enabled by it, and a unit
+  file this kit did not write is refused and kept.
 - **Existing or old state on GitHub:** a completed check of ours that is not `cancelled` means the head is finished:
   nothing runs again. A `cancelled` one (a closed and reopened PR, a branch pushed back to an older commit) gets a
   new check, up to 3 per commit.
@@ -148,7 +163,7 @@ note): the rows the T3 work panel (#1136) shows.
   "checkName": "fork-ci-own",
   "appId": 123456,
   "auth": { "ghAs": "/usr/local/bin/gh-as" },
-  "launch": ["/usr/bin/sudo", "-n", "/usr/local/sbin/fork-fleet-launch"],
+  "launch": ["/usr/bin/sudo", "-n", "/opt/fork-fleet/fork-fleet-launch.sh"],
   "maxJobs": 2,
   "leaseMinutes": 40,
   "explained": {}
@@ -171,29 +186,88 @@ ones for parity) and `lock`. Exit codes: 0 fine, 1 a pass with errors (each logg
 
 ## The launcher's side
 
-The lane calls three verbs of the fleet launcher, as root through `sudo -n`:
+The lane calls three verbs of the fleet launcher (`.github/scripts/fork-fleet-launch.sh`, installed by the desk kit
+as `/opt/fork-fleet/fork-fleet-launch.sh`), as root through `sudo -n`:
 
 - `lane-start NAME`, stdin exactly `FORK_LANE_SHA=<40 hex>`, `FORK_LANE_PART=<part>`, `FORK_LANE_SHARD=<i>/<n>`,
-  `FORK_LANE_ATTEMPT=<run, 1 to 6>`: starts the job in the same walls as a runner job (its own runner user,
-  network namespace, sandbox and limits), with an anonymous checkout of that commit, and returns once it started.
-  Inside, the job reads the plan at its checkout and runs that part's call with `FORK_CI_TEST_SHARD`, and
-  `FORK_CI_TEST_RECORDS` with `GITHUB_RUN_ID=lane` (the records need one), `GITHUB_JOB=lane-<part>` and
-  `GITHUB_RUN_ATTEMPT=<run>`. A NAME whose unit exists (running or done) is **refused** (exit non-zero, nothing
-  started or replaced); the lane counts that as a refused start.
-- `lane-result NAME`: one JSON line, `{"state": "running"}`, `{"state": "gone"}`, or
-  `{"state": "done", "exit": N, "records": {...}}` (the exit status as systemd saw it, from outside the job).
+  `FORK_LANE_ATTEMPT=<run, 1 to 6>`, and NAME exactly `lane-<sha:12>-<part>-<i>-<run>`: starts the job in the same
+  walls as a runner job, through the same one `systemd-run` (a free runner user of its own, its network namespace,
+  sandbox and limits, `RuntimeMaxSec`), and returns once it started. No runner and no template: an empty copy, and
+  the lane job (the launcher's `LANE_JOB`, written root's into the unit's own root, so nothing a runner user can
+  write decides what runs) makes an anonymous checkout of that commit from the launcher's `LANE_REPO` (launch.conf:
+  the lane names a commit, never where it comes from), reads the plan at that checkout and runs that part's call
+  with `FORK_CI_TEST_SHARD`, and `FORK_CI_TEST_RECORDS` in the copy with `GITHUB_RUN_ID=lane` (the records need
+  one), `GITHUB_JOB=lane-<part>` and `GITHUB_RUN_ATTEMPT=<run>`. It exits 100 only when that call exited 0, 101 when
+  it never ran it (`git`, `python3` or `node` missing, the fetch or checkout failed, no such lane part or no
+  `fork-ci-tests.cjs` at that commit), anything else 1 to 99, so the unit always ends `failed` and systemd keeps it
+  (`CollectMode=inactive`), with its exit, and ends whatever the job left running. The whole commit is kept beside
+  the job, root's, for `lane-result`. A NAME that exists (its unit loaded, its copy, or the answer `lane-result`
+  kept) is **refused** (exit non-zero, nothing started or replaced); the lane counts that as a refused start, or
+  adopts the unit when `lane-result` shows it there (Stopped half-way, above). A start that fails after it made the
+  copy removes it again. First, under the launcher's lock, it does prune's work for lane units (below).
+- `lane-result NAME`: one JSON line, `{"state": "running", "sha": S}`, `{"state": "gone"}`,
+  `{"state": "error", "sha": S, "why": "setup"}` (exit 101: no test ran), or
+  `{"state": "done", "sha": S, "exit": N, "records": {...} or null}`. S is the whole commit `lane-start` checked;
+  the lane takes an answer as its job's only when S is that job's head. N is the exit as systemd saw it, from
+  outside the job: 0 only for the job's pass code with no timeout, OOM kill or signal; 128 + the signal for a
+  killed job. The exit is read before root kills what is left of the job and the answer is kept before the unit is
+  let go, so nothing depends on how systemd shows a unit after that. The records are read by root only once nothing
+  of the job is left, and only from one plain `.json` file of the runner user's own in the copy's `out` folder (no
+  link, no second name, dotfiles counted), at most 8 MiB, that parses as an object; else `null` (judged `failed`).
+  Root reads them through file descriptors (each folder and the file opened without following a link, the file
+  without blocking, and checked on the open file itself), so a runner user who swaps a file for a link or a FIFO
+  meanwhile gets `null`, never root's file and never a hang. The answer is kept root's (`RUN_DIR/NAME.result`,
+  written whole to a new file and renamed into place) before the unit is let go (`reset-failed`), so a lane that
+  stopped before writing its journal gets the same answer again, not `gone`; prune removes it a day later.
   A unit that `stop NAME` ended answers `{"state": "gone"}`, never `done` (systemd would show it as exit 143): a
   stopped job has no result, and after a lost journal the lane must read it as lost (its one retry), not as a
-  failure. Its NAME still exists for `lane-start` (refused).
-- `stop NAME` (the launcher's existing verb).
+  failure. Its NAME is still refused by `lane-start`: `stop` keeps that `gone` as its answer (unless `lane-result`
+  kept one already), for the same day.
+- `stop NAME` (the launcher's existing verb): for a lane job, also lets go of a unit that had ended, and keeps its
+  answer `gone` (above). A NAME that begins `lane-` must be a whole lane job name, and no runner's NAME may begin
+  `lane-`, so the lane's `stop lane-*` can stop no runner.
 
-These verbs are not in the launcher yet (see below); until they are, the lane is not installed.
+A lane job holds its runner user from its start until `lane-result` read it (or `stop`). The dispatcher's pools and
+the lane draw from the same `RUNNER_USERS`, so give the host at least the pools' slots plus `maxJobs` of them. The
+host's `/usr` (the jobs' view) needs `git`, `python3` and a Node the fork's scripts run with: a lane job sets up
+nothing itself, and one whose tools are missing is `error` (lost, so Actions counts for that part), which the
+parity report shows.
+
+## Install
+
+As root, with the bootstrap (`fork-kit/common/bootstrap.sh`): `--kit ci-lane --repo OWNER/REPO --sha RELEASE_SHA
+[--timer | --no-timer]`, or `ci-lane-install install --source KIT_FOLDER --sha RELEASE_SHA [--timer | --no-timer]`.
+It copies the kit into `/usr/local/libexec/ci-lane/versions/<sha>/`, links `/usr/local/bin/ci-lane`, and with
+`--timer` writes the user units `ci-lane.service` and `ci-lane.timer` (a tick every 2 minutes) in
+`/etc/systemd/user/`. Written is not enabled: nothing runs until the service user enables the timer itself. Safe to
+run again and to stop at any step; `uninstall` removes it all (the users disable the timer first).
+`--no-timer` and `uninstall` remove the unit files, but a user manager that loaded the timer already keeps it
+running until it is told: as that user, `systemctl --user disable --now ci-lane.timer` (the installer prints it),
+or `systemctl --user daemon-reload` once the files are gone. Until then it ticks on: after `--no-timer` the kit is
+still installed and each tick runs (set `mode: "off"` first to stop it doing anything); after `uninstall` each tick
+fails to start and runs nothing.
+
+The owner's steps, in this order:
+
+1. The CI App (Checks write; Actions, Contents and Pull requests read; this repository only), its key in the gh-apps
+   kit, and `gh-as` allowed for the service user.
+2. On the fleet host: the launcher release with these verbs (the walls pin moves with it),
+   `LANE_REPO=https://github.com/OWNER/REPO` in `/etc/fork-fleet/launch.conf`, and enough `RUNNER_USERS` (above).
+3. A service user with no other rights, and a sudoers rule for it that allows exactly these three (no `SETENV`,
+   no other verb, so the lane can start, read and stop lane jobs only):
+   `ci-lane ALL=(root) NOPASSWD: /opt/fork-fleet/fork-fleet-launch.sh lane-start lane-*,
+   /opt/fork-fleet/fork-fleet-launch.sh lane-result lane-*, /opt/fork-fleet/fork-fleet-launch.sh stop lane-*`
+   (one line; `ci-lane` the service user). The launcher checks the whole NAME of each itself.
+4. The kit with `--timer`, that user's `~/.config/ci-lane/config.json` (Config, above), `loginctl enable-linger`
+   for it, then as it: `systemctl --user daemon-reload && systemctl --user enable --now ci-lane.timer`.
+
+To stop the lane: `mode: "off"` in the config (the next tick does nothing), or disable the timer. Jobs that run keep
+their lease; a done one keeps its runner user until a tick reads it, or by hand
+`sudo /opt/fork-fleet/fork-fleet-launch.sh stop NAME`.
 
 ## Not here yet
 
-- The launcher verbs above, with their walls proof (a root-run script with its own review), and the installer and
-  timer units for this kit.
-- Creating the CI App and its installation, on a gh-apps host of its own (owner step).
+- Creating the CI App and its installation, the sudoers rule, and enabling the timer (owner steps, above).
 - Phase 2b check: `workflows` includes `.github/scripts/fork-fleet-refresh.test.py`, which needs a systemd user
   manager (`systemd-run --user`); it must run, not skip, inside the fleet sandbox before that part counts.
 - The T3 work panel side of the rows (#1136).
@@ -201,5 +275,8 @@ These verbs are not in the launcher yet (see below); until they are, the lane is
 ## Tests
 
 `python3 -I -B fork-kit/ci-lane/tests/<name>.test.py`: `lane` (the tick on a fake GitHub and launcher, the trust
-rule, the verdict rules with a RedCheck, the state question, the host check), `parity`, `parts` (the plan reader, the gh-as client, the launcher
-contract), and `.github/scripts/fork-ci-plan.test.py` (the plan against the workflow).
+rule, the verdict rules with a RedCheck, the state question, the host check), `parity`, `parts` (the plan reader,
+the gh-as client, the launcher contract, against the launcher's own text), `install` (the installer and its units,
+with a RedCheck), and `.github/scripts/fork-ci-plan.test.py` (the plan against the workflow). The launcher's verbs:
+the `Launcher` class of `.github/scripts/fork-fleet.test.py` (`lane` tests, on a fake systemd) and its `LaneJob`
+class (the job itself).

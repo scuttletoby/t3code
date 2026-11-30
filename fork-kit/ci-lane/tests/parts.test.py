@@ -138,6 +138,19 @@ class Launcher(unittest.TestCase):
         self.assertEqual(kw['input'], f'FORK_LANE_SHA={"a" * 40}\nFORK_LANE_PART=kit\nFORK_LANE_SHARD=2/3\n'
                                       'FORK_LANE_ATTEMPT=1\n')
 
+    def test_result_takes_the_launchers_answers_and_needs_their_commit(self):
+        sha = 'a' * 40
+        for out in (f'{{"state": "running", "sha": "{sha}"}}', '{"state": "gone"}',
+                    f'{{"state": "error", "sha": "{sha}", "why": "setup"}}',
+                    f'{{"state": "done", "sha": "{sha}", "exit": 0, "records": null}}'):
+            with self.subTest(out=out):
+                self.assertEqual(lane.Launcher(['/l'], run=Recorder(out=out)).result('n'), json.loads(out))
+        for out, why in (('{"state": "running"}', 'no commit'), ('{"state": "done", "exit": 0}', 'no commit'),
+                         (f'{{"state": "error", "sha": 1}}', 'no commit'), ('{"state": "lost"}', 'no state'),
+                         (f'{{"state": "done", "sha": "{sha}"}}', 'without an exit')):
+            with self.subTest(out=out), self.assertRaisesRegex(lane.LaunchError, why):
+                lane.Launcher(['/l'], run=Recorder(out=out)).result('n')
+
     def test_the_unit_name_fits_the_launchers_rule(self):
         import re
         name = lane.unit_name('a' * 40, plans.Job('a' * 24, 10, 10, 'x {shard}', 's', ['x/']),
@@ -147,10 +160,40 @@ class Launcher(unittest.TestCase):
         runs = [lane.run_number(g, a) for g in range(1, lane.GENERATIONS + 1) for a in (1, 2)]
         self.assertEqual(runs, list(range(1, 7)))         # no two runs of a commit share a name
 
+    def test_the_launcher_has_the_lane_verbs_and_takes_what_this_lane_sends(self):
+        """The launcher's side (.github/scripts/fork-fleet-launch.sh): its lane-start and lane-result verbs, its part
+        rule the plan's, and every name and stdin line this lane makes one it accepts. A launcher without them (the
+        base of #1157 phase 2b) fails here."""
+        import re
+        with open(os.path.join(KIT, '..', '..', '.github', 'scripts', 'fork-fleet-launch.sh'), encoding='utf-8') as f:
+            text = f.read()
+        case = text[text.index('case "${1-}:$#" in'):]
+        self.assertRegex(case, r'\n  lane-start:2\) launch_job "\$2" lane ;;\n')
+        self.assertRegex(case, r'\n  lane-result:2\) lane_result "\$2" ;;\n')
+
+        def shell(name):
+            return re.compile(re.search(rf"^{name}='\^(.*)\$'$", text, re.M).group(1))
+        part, name_rule = shell('LANE_PART'), shell('LANE_NAME')
+        self.assertEqual(part.pattern, plans.PART_NAME.pattern)
+        runs = [lane.run_number(g, a) for g in range(1, lane.GENERATIONS + 1) for a in (1, 2)]
+        attempt_rule = re.compile(re.search(r'FORK_LANE_SHARD\).*\n *\*\) \[\[ \$value =~ (\^.*\$) \]\] ;;',
+                                            text).group(1))
+        for job in (plans.Job('a' * 24, 10, 10, 'x {shard}', 's', ['x/']), self.JOB):
+            for run in runs:                              # every run of a commit: a name and an attempt it takes
+                with self.subTest(job=job.part, run=run):
+                    self.assertRegex(lane.unit_name('0123456789abcdef' * 2 + '01234567', job, run), name_rule)
+                    self.assertRegex(str(run), attempt_rule)
+        run = Recorder()
+        lane.Launcher(['/l'], run=run).start('n', 'a' * 40, self.JOB, 2)
+        keys = re.search(r'\[\[ \$line =~ \^\((FORK_LANE_[A-Z_|]+)\)=\(\.\*\)\$ \]\]', text).group(1).split('|')
+        self.assertEqual([line.split('=')[0] for line in run.calls[0][1]['input'].splitlines()], keys)
+
     def test_result_answers(self):
-        ok = lane.Launcher(['/l'], run=Recorder(out='{"state": "done", "exit": 0, "records": {}}'))
+        sha = '"sha": "' + 'a' * 40 + '"'
+        ok = lane.Launcher(['/l'], run=Recorder(out='{"state": "done", ' + sha + ', "exit": 0, "records": {}}'))
         self.assertEqual(ok.result('n')['exit'], 0)
-        for out in ('', 'x', '{"state": "maybe"}', '{"state": "done"}', '{"state": "done", "exit": "0"}'):
+        for out in ('', 'x', '{"state": "maybe"}', '{"state": "done", ' + sha + '}',
+                    '{"state": "done", ' + sha + ', "exit": "0"}'):
             with self.subTest(out=out), self.assertRaises(lane.LaunchError):
                 lane.Launcher(['/l'], run=Recorder(out=out)).result('n')
         with self.assertRaises(lane.LaunchError):
