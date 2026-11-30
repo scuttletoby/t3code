@@ -988,8 +988,12 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           pr: 7,
           body,
         });
-      /** A thread that links #7: a top-level one, or a sub-agent of `parent`. */
-      const linked = (id: string, parent: string | null = null) => ({
+      /** A thread that links #7 (before the round's lens started, by default): top-level, or a sub-agent of `parent`. */
+      const linked = (
+        id: string,
+        parent: string | null = null,
+        linkedAt = "2026-11-22T11:00:00Z",
+      ) => ({
         id,
         lineage: {
           parentThreadId: parent,
@@ -1003,6 +1007,7 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
             number: 7,
             url: "https://github.com/owner/repo/pull/7",
             source: "agent",
+            linkedAt,
           },
         ],
       });
@@ -1064,6 +1069,34 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
             );
             assert.include(sent[0]?.text, "the cache never expires");
             assert.match(sent[0]?.messageId ?? "", /^review-round-fix:7:a{40}:thread-writer$/u);
+          }),
+      );
+
+      it.effect(
+        "a lens started with plain delegate_task links it after the round began: never the writer",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            // The writer has settled (not open); the other lens linked #7 after the round's lens started.
+            shells.set(
+              "thread-plain-lens",
+              linked("thread-plain-lens", THREAD, "2026-11-22T11:59:45Z"),
+            );
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              [THREAD],
+            );
+            assert.include(sent[0]?.text, "no open thread you started links this pull request");
           }),
       );
 

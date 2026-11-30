@@ -1,7 +1,7 @@
 /**
  * Fork: review rounds part 2: after a lens report, the round step (roundStep.ts) goes out once, as one record
  * (roundSends.ts) with one receiver. A pull request's steps take turns only for a read and one try, never a pause;
- * each retry reads the head again and drops a send whose head moved. `resume` sends what a restart left pending.
+ * a waiting send reads the head again about once a minute (and before a relay) and drops itself when the head moved. `resume` sends what a restart left pending.
  */
 import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -32,8 +32,13 @@ export interface RoundRunnerWorld {
   readonly deliver: (message: WaitMessage) => Effect.Effect<WaitDeliveryResult>;
   /** The pause before a `retry` or `waitsForSlot` send is tried again. */
   readonly pause: Effect.Effect<void>;
-  /** The record's pull request head now (null: GitHub gave none), read as its reporter before each retry. */
+  /**
+   * The record's pull request head now (null: GitHub gave none), read as its reporter: before a resumed record's
+   * first try and before a relay, else every `headEvery` tries (one GitHub call a minute, not one per pause).
+   */
   readonly headOf: (record: RoundSendRecord) => Effect.Effect<string | null, LensReadError>;
+  /** How many tries go between two head reads of one waiting send (the slot check itself is local, every try). */
+  readonly headEvery: number;
 }
 
 export interface RoundSend {
@@ -169,9 +174,12 @@ export function makeRoundRunner(world: RoundRunnerWorld) {
       const lock = lockOf(start.projectId, start.pr);
       let record = start;
       let tries = 0;
-      let check = checkFirst;
+      // Tries since the head was last read; `headEvery` forces a read before the next try.
+      let sinceRead = checkFirst ? world.headEvery : 0;
       while (true) {
         const current = record;
+        const check = sinceRead >= world.headEvery;
+        if (check) sinceRead = 0;
         const result = yield* lock.withPermits(1)(
           Effect.gen(function* () {
             if (check && current.head !== null) {
@@ -190,7 +198,7 @@ export function makeRoundRunner(world: RoundRunnerWorld) {
             return yield* world.deliver(messageOf(current));
           }),
         );
-        check = true;
+        sinceRead++;
         tries++;
         if (result.type === "moved") {
           sent.push({ to: ThreadId.make(record.to), role: record.role, result: "moved" });
@@ -217,6 +225,7 @@ export function makeRoundRunner(world: RoundRunnerWorld) {
           record = relayOf(record, record.fix, why);
           yield* save(record);
           tries = 0;
+          sinceRead = world.headEvery;
           continue;
         }
         return yield* save({ ...record, state: "failed" });
