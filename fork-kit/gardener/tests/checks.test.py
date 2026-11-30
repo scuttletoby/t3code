@@ -1380,6 +1380,9 @@ if os.environ.get('FAKE_SYSTEMCTL_FAIL'):
 if os.environ.get('FAKE_SYSTEMCTL_HANG'):
     import time
     time.sleep(30)
+if os.environ.get('FAKE_SYSTEMCTL_SLEEP'):
+    import time
+    time.sleep(float(os.environ['FAKE_SYSTEMCTL_SLEEP']))
 scope = 'user' if '--user' in args else 'system'
 units = json.load(open(os.environ['FAKE_UNITS'])).get(scope, {})
 
@@ -1494,10 +1497,12 @@ class Units(Check):
 
     def test_transient_run_units_are_left_out_unless_asked_for(self):
         """A failed systemd-run unit stays failed until reset-failed: it would come back every day."""
-        self.given(user={'run-u123.service': FAILED, 'a.service': FAILED, 'run-up.service': FAILED})
-        self.assertEqual(sorted(f['text'].split()[0] for f in self.check()), ['a.service', 'run-up.service'])
+        self.given(user={'run-u123.service': FAILED, 'a.service': FAILED, 'run-up.service': FAILED,
+                         'run-u9backup.service': FAILED, 'run-r0a1b2c.service': FAILED})
+        counted = ['a.service', 'run-r0a1b2c.service', 'run-u9backup.service', 'run-up.service']
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check()), counted)
         self.assertEqual(sorted(f['text'].split()[0] for f in self.check(transient=True)),
-                         ['a.service', 'run-u123.service', 'run-up.service'])
+                         sorted(counted + ['run-u123.service']))
         self.assertEqual(self.ids(self.check(units=['run-u123.service'])), ['units.failed'])
 
     def test_a_hung_service_manager_is_a_one_line_failure_not_a_traceback(self):
@@ -1505,7 +1510,18 @@ class Units(Check):
         self.env = dict(self.env, FAKE_SYSTEMCTL_HANG='1')
         self.check(code=1, timeoutSeconds=1)
         self.assertNotIn('Traceback', self.last_stderr)
-        self.assertEqual(self.last_stderr.strip(), 'systemctl --user list-units did not answer within 1 s')
+        self.assertEqual(self.last_stderr.strip(),
+                         'systemctl --user list-units did not answer within the 1 s of timeoutSeconds')
+
+    def test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run(self):
+        """Four calls of 0.8 s each are each under 2 s, but not together: the check stops itself, with its own
+        one-line message, before the runner's generic timeout would."""
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_SLEEP='0.8')
+        self.check(code=1, scopes=['user', 'system'], timeoutSeconds=2)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertRegex(self.last_stderr.strip(),
+                         r'^systemctl --system (list-units|show) did not answer within the 2 s of timeoutSeconds$')
 
     def test_bad_options_fail_the_check(self):
         self.given()
@@ -1552,6 +1568,13 @@ MUTATIONS = {
     'units: transient run units are left out by default': (
         'checks/units', "    if units is None and not transient:", "    if False:",
         'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: only run-u<digits>.<suffix> is a transient run unit': (
+        'checks/units', "TRANSIENT = re.compile(r'run-u[0-9]+\\.[a-z]+')", "TRANSIENT = re.compile(r'run-u[0-9].*')",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: timeoutSeconds is one deadline for the whole run': (
+        'checks/units', "deadline = time.monotonic() + timeout   #",
+        "deadline = time.monotonic() + 4 * timeout   #",
+        'Units.test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run'),
     'units: a manager that cannot answer fails the check': (
         'checks/units', "    if r.returncode != 0:", "    if False:",
         'Units.test_a_manager_that_cannot_answer_fails_the_check_never_all_fine'),
