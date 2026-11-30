@@ -299,6 +299,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#885",
   },
   {
+    scope: "server",
+    key: "roleQuestionsWait",
+    default: true,
+    off: true,
+    reason:
+      "A question from the assistant or an orchestrator thread holds its turn until the owner answers, as upstream's does.",
+    decidedIn: "#808",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,

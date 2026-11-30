@@ -101,6 +101,31 @@ describe("ownerQuestionsPage", () => {
   });
 });
 
+// Does a role thread's question wait (upstream) for a file that never named the setting, or named it
+// badly, and does a save refuse a bad value (fork issue 808)?
+describe("roleQuestionsWait", () => {
+  const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+  const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+
+  it("waits for a file that never named it, and keeps a saved false", () => {
+    expect(decodeServer({}).roleQuestionsWait).toBe(true);
+    expect(decodeServer({ roleQuestionsWait: false }).roleQuestionsWait).toBe(false);
+  });
+
+  it("reads anything but false as waiting, without failing the rest of the file", () => {
+    for (const value of ["no", null, 0, "false", {}]) {
+      const settings = decodeServer({ roleQuestionsWait: value, activityProbe: true });
+      expect(settings.roleQuestionsWait).toBe(true);
+      expect(settings.activityProbe).toBe(true);
+    }
+  });
+
+  it("is a field a save may name, strictly", () => {
+    expect(decodeServerPatch({ roleQuestionsWait: false })).toEqual({ roleQuestionsWait: false });
+    expect(() => decodeServerPatch({ roleQuestionsWait: "no" })).toThrow();
+  });
+});
+
 describe("fork settings seam", () => {
   it("every client fork setting has its patch field, so a device can save it", () => {
     expect(Object.keys(ForkClientSettingsPatchFields).toSorted()).toEqual(
