@@ -13,6 +13,19 @@ nothing.
 
 ## After ci/v14
 
+### git-clean: `heal`, a job-started hook mode that keeps a clean reused checkout (#1460)
+
+`git_clean.py heal` is for a long-lived runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`). It checks the
+workspace as the action does, then empties it only when the reused checkout holds what the next `actions/checkout`
+would not reset: a key `check` refuses, sparse or partial-clone state, a file in `.git/hooks` other than git's
+`*.sample` files, `.git/modules`, files off the checkout paths, or a wipe that stopped half-way. A clean `.git` stays,
+so jobs do not fetch everything again. The action (`prepare`) is unchanged, except that a wipe now keeps a
+`.git-clean-wiping` file in the workspace until everything else is removed (gone when it succeeds).
+
+**Upgrade:** nothing for the action. To use the hook, install a pinned copy as
+[git-clean's README](actions/git-clean/README.md#as-a-job-started-hook-heal) says, and drop the `git-clean` step from
+the jobs of those runners.
+
 ### owner-questions: the owner-question template check (#868)
 
 Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the

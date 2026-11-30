@@ -68,7 +68,8 @@ class Base(unittest.TestCase):
 
     def run_cli(self, *argv, env=None):
         """(exit code, stdout+stderr) of git_clean.py as the action runs it."""
-        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'git_clean.py'), *argv], cwd=self.ws,
+        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'git_clean.py'), *argv],
+                           cwd=self.ws if os.path.isdir(self.ws) else self.d,   # a hook may run before it exists
                            text=True, capture_output=True, env=env or self.env(), timeout=120)   # a loop fails, not hangs
         return r.returncode, r.stdout + r.stderr
 
@@ -962,6 +963,213 @@ class Wipe(Base):
                 code, out = self.run_cli('check', '--path', p, env=self.env('github-hosted'))
                 self.assertEqual(code, 2, out)
                 self.assertIn('inside the workspace', out)
+
+
+class Heal(Base):
+    """heal, a long-lived runner's job-started hook: a clean reused .git stays (no re-fetch per job); anything the next
+    actions/checkout would not reset empties the workspace as prepare does."""
+
+    def heal(self, *paths, env=None):
+        return self.run_cli('heal', *[a for p in paths for a in ('--path', p)], env=env)
+
+    def fresh(self):
+        self.rm(self.ws)
+        os.makedirs(self.ws)
+        repo = self.checkout()
+        git(repo, 'sparse-checkout', 'disable')   # what checkout itself leaves (git 2.43: config.worktree, all false)
+        git(repo, 'config', '--local', '--unset', 'extensions.worktreeConfig')
+        return repo
+
+    def assert_kept(self, out, repo):
+        self.assertIn('is clean: kept', out)
+        self.assertTrue(os.path.isfile(os.path.join(repo, 'a.txt')), out)
+        self.assertEqual(git(repo, 'log', '--format=%s'), 'a')
+
+    def assert_wiped(self, code, out, why):
+        self.assertEqual(code, 0, out)
+        self.assertIn('emptied the workspace', out)
+        self.assertIn(why, out)
+        self.assertEqual(os.listdir(self.ws), [])
+        self.assertEqual(sorted(os.listdir(self.outside)), ['keep'])   # no planted command ran, nothing outside went
+
+    def test_a_clean_reused_checkout_is_kept(self):
+        repo = self.fresh()
+        objects = os.stat(os.path.join(repo, '.git', 'objects')).st_ino
+        for _ in range(3):   # runs again: job after job on the same runner
+            code, out = self.heal()
+            self.assertEqual(code, 0, out)
+            self.assert_kept(out, repo)
+        self.assertNotIn('emptied', out)
+        self.assertEqual(os.stat(os.path.join(repo, '.git', 'objects')).st_ino, objects)   # the same .git: no re-fetch
+        self.assertFalse(os.path.lexists(os.path.join(self.ws, G.WIPING)))
+
+    def test_checkouts_own_sparse_and_filter_inputs_are_wiped_by_the_next_job(self):
+        """check allows them (checkout writes them), but the next checkout does not undo them."""
+        for why, step in (
+                ('core.sparsecheckout', lambda r: git(r, 'sparse-checkout', 'set', '--no-cone', 'a.txt')),
+                ('core.sparsecheckout', lambda r: self.plant(r, ('core.sparseCheckout', 'true'))),
+                ('extensions.partialclone', lambda r: self.plant(r, ('extensions.partialClone', 'origin'))),
+                ('remote.origin.promisor', lambda r: self.plant(r, ('remote.origin.promisor', 'true'))),
+                ('remote.origin.partialclonefilter',
+                 lambda r: self.plant(r, ('remote.origin.partialCloneFilter', 'blob:none')))):
+            with self.subTest(why=why):
+                repo = self.fresh()
+                step(repo)
+                self.assertEqual(G.problems(repo, self.env()), [])   # what check alone lets through
+                self.assert_wiped(*self.heal(), why)
+
+    def test_false_sparse_and_promisor_values_are_kept(self):
+        repo = self.fresh()
+        self.plant(repo, ('core.sparseCheckout', 'false'), ('remote.origin.promisor', 'no'))
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assert_kept(out, repo)
+
+    def test_what_check_refuses_is_wiped_and_never_runs(self):
+        repo = self.fresh()
+        self.plant(repo, ('core.fsmonitor', self.touch_cmd()))
+        self.assert_wiped(*self.heal(), 'core.fsmonitor')
+
+    def test_a_hook_is_wiped_but_samples_are_kept(self):
+        for name, make in (
+                ('post-checkout', lambda p: open(p, 'w').close()),
+                ('pre-commit.d', os.mkdir),
+                ('x.sample', lambda p: os.symlink(os.path.join(self.outside, 'keep'), p))):
+            with self.subTest(name=name):
+                repo = self.fresh()
+                hooks = os.path.join(repo, '.git', 'hooks')
+                self.assertTrue(any(n.endswith('.sample') for n in os.listdir(hooks)))   # git init's own: kept
+                make(os.path.join(hooks, name))
+                self.assert_wiped(*self.heal(), f'holds {name}')
+
+    def test_a_planted_hook_would_run_during_the_next_checkout(self):   # the plant is no dud
+        repo = self.fresh()
+        hook = os.path.join(repo, '.git', 'hooks', 'post-checkout')
+        with open(hook, 'w') as f:
+            f.write(f'#!/bin/sh\necho planted > {self.marker}\n')
+        os.chmod(hook, 0o755)
+        git(repo, 'checkout', '-q', '--detach')
+        self.assertTrue(os.path.exists(self.marker))
+        os.remove(self.marker)
+        self.assert_wiped(*self.heal(), 'post-checkout')
+
+    def test_hooks_that_is_no_folder_modules_and_a_dot_git_file_are_wiped(self):
+        for why, make in (
+                ('hooks is not a folder', lambda r: (shutil.rmtree(os.path.join(r, '.git', 'hooks')),
+                                                     os.symlink(self.outside, os.path.join(r, '.git', 'hooks')))),
+                ('holds modules', lambda r: os.makedirs(os.path.join(r, '.git', 'modules', 'sub'))),
+                ('is not a folder', lambda r: (shutil.rmtree(os.path.join(r, '.git')),
+                                               open(os.path.join(r, '.git'), 'w').write('gitdir: /elsewhere\n'))),
+                ('holds commondir', lambda r: open(os.path.join(r, '.git', 'commondir'), 'w').close())):
+            with self.subTest(why=why):
+                make(self.fresh())
+                self.assert_wiped(*self.heal(), why)
+
+    def test_a_wipe_that_stopped_half_way_is_finished(self):
+        repo = self.fresh()
+        with open(os.path.join(repo, '.git', 'hooks', 'post-checkout'), 'w') as f:
+            f.write('x')
+        real, calls = os.unlink, []
+
+        def flaky(p, *a, **kw):
+            calls.append(p)
+            if len(calls) == 2:
+                raise PermissionError(13, 'denied', p)
+            return real(p, *a, **kw)
+
+        with unittest.mock.patch.object(G.os, 'unlink', flaky), unittest.mock.patch.object(G, 'say'):
+            self.assertEqual(G.heal(self.env(), ['.']), G.REFUSED)   # the hook fails: no checkout on a half wipe
+        self.assertTrue(os.path.isfile(os.path.join(self.ws, G.WIPING)))
+        self.assert_wiped(*self.heal(), 'an earlier wipe stopped half-way')
+
+    def test_the_marker_alone_is_enough(self):   # what is left may look like a clean .git (its hooks already gone)
+        self.fresh()
+        open(os.path.join(self.ws, G.WIPING), 'w').close()
+        self.assert_wiped(*self.heal(), 'stopped half-way')
+
+    def test_a_planted_marker_of_another_kind_is_wiped_too(self):   # a folder or FIFO under the name: no hang, no block
+        for make in (os.mkdir, os.mkfifo):
+            with self.subTest(make=make.__name__):
+                self.fresh()
+                make(os.path.join(self.ws, G.WIPING))
+                self.assert_wiped(*self.heal(), 'stopped half-way')
+
+    def test_an_empty_or_new_workspace(self):
+        self.rm(self.ws)
+        os.makedirs(self.ws)
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertIn('is clean: kept', out)
+        self.assertEqual(os.listdir(self.ws), [])
+        os.rmdir(self.ws)   # no workspace yet: the checkout makes it
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertIn('nothing to heal', out)
+        self.assertFalse(os.path.lexists(self.ws))
+
+    def test_a_new_workspace_below_a_symlink_is_refused(self):
+        os.rmdir(self.ws)
+        shutil.rmtree(self.runner)
+        elsewhere = os.path.join(self.outside, 'proj')
+        os.makedirs(elsewhere)
+        os.symlink(elsewhere, self.runner)
+        code, out = self.heal()
+        self.assertEqual(code, 2, out)
+        self.assertIn('refused to heal the workspace', out)
+
+    def test_files_but_no_dot_git_and_strays_off_the_checkout_paths_are_wiped(self):
+        self.rm(self.ws)
+        os.makedirs(self.ws)
+        self.tree_file('left/over')
+        self.assert_wiped(*self.heal(), 'but no .git')
+        repo = self.checkout('src/app')
+        code, out = self.heal('src/app')
+        self.assertEqual(code, 0, out)
+        self.assert_kept(out, repo)
+        self.tree_file('src/other/.git/config')   # a .git the hook was not told about: never left for a checkout
+        self.assert_wiped(*self.heal('src/app'), 'is on no checkout path')
+        repo = self.checkout('real')
+        os.symlink('real', os.path.join(self.ws, 'app'))   # a checkout path that is a symlink (to a clean .git)
+        self.assert_wiped(*self.heal('app', 'real'), 'or is a symlink')
+
+    def tree_file(self, rel):
+        os.makedirs(os.path.dirname(os.path.join(self.ws, rel)), exist_ok=True)
+        open(os.path.join(self.ws, rel), 'w').close()
+
+    def test_fail_closed_as_prepare(self):
+        repo = self.fresh()
+        open(os.path.join(repo, '.git', 'hooks', 'post-checkout'), 'w').close()
+        for env, why in ((self.env(GITHUB_WORKSPACE=self.outside), 'is not inside RUNNER_WORKSPACE'),
+                         (self.env(GITHUB_WORKSPACE='rel'), 'is not an absolute path')):
+            with self.subTest(why=why):
+                code, out = self.heal(env=env)
+                self.assertEqual(code, 2, out)
+                self.assertIn('refused to heal the workspace', out)
+                self.assertIn(why, out)
+                self.assertTrue(os.path.isfile(os.path.join(repo, '.git', 'hooks', 'post-checkout')))
+        code, out = self.heal('../outside')
+        self.assertEqual(code, 2, out)
+        self.assertIn('must be inside the workspace', out)
+        self.assertTrue(os.path.isfile(os.path.join(repo, 'a.txt')))
+        mounted = self.ws + '/m'
+        with unittest.mock.patch.object(G, 'mounts_inside', return_value=[mounted]), \
+                unittest.mock.patch.object(G, 'say') as said:
+            self.assertEqual(G.heal(self.env(), ['.']), G.REFUSED)
+        self.assertIn('is mounted inside the workspace', said.call_args.args[0])
+        self.assertTrue(os.path.isfile(os.path.join(repo, 'a.txt')))
+
+    def test_github_hosted_removes_nothing(self):
+        repo = self.fresh()
+        open(os.path.join(repo, '.git', 'hooks', 'post-checkout'), 'w').close()
+        code, out = self.heal(env=self.env('github-hosted'))
+        self.assertEqual(code, 0, out)
+        self.assertIn('nothing to heal', out)
+        self.assertTrue(os.path.isfile(os.path.join(repo, 'a.txt')))
+
+    def test_prepare_leaves_no_marker(self):
+        self.fresh()
+        self.assertEqual(self.run_cli('prepare')[0], 0)
+        self.assertEqual(os.listdir(self.ws), [])
 
 
 class FixedGitConfig(Base):

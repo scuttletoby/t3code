@@ -4,6 +4,7 @@ is refused before fork-ci's own git calls (README.md).
 
     git_clean.py prepare [--path DIR]...          first step of a job, before actions/checkout
     git_clean.py check --path DIR [--require]     before git reads a checkout (the actions that read one run this)
+    git_clean.py heal [--path DIR]...             a runner's job-started hook: wipe only a dirty reused checkout
 
 An earlier job on the same runner may have run pull request code in the workspace, and that code can write
 `.git/config` keys that actions/checkout does not reset: `core.fsmonitor` (a command git runs during checkout's own git
@@ -23,6 +24,14 @@ of the files that change history or objects (UNTRUSTED_FILES; `shallow` only as 
 every key of its config (and config.worktree) must be one actions/checkout writes, with a value of the kind it
 writes (ALLOWED). The include it writes for its token is allowed only to a git-credentials file in RUNNER_TEMP that
 holds nothing but the token header. Anything else is refused by name: nothing is repaired in place.
+
+heal: for a long-lived runner's job-started hook (ACTIONS_RUNNER_HOOK_JOB_STARTED), so a clean reused `.git` stays and
+the job's checkout fetches only what is new. The workspace is checked as for prepare (refused the same way), then
+emptied as prepare does only when it holds what the next actions/checkout would not reset (dirt): what `check`
+refuses, sparse or partial-clone state (SPARSE), a file in `.git/hooks` other than git's `*.sample` files, a
+`.git/modules` (a submodule's own repository, which nothing checks), a checkout path that holds files but no `.git`,
+an entry of the workspace on no checkout path, or WIPING (a wipe that stopped half-way). Then `check` runs on each
+path.
 
 Exit 0: done; 2: refused (the step fails, so the job's checkout and git calls never run).
 """
@@ -83,6 +92,15 @@ ALLOWED = tuple((re.compile(k), v if v == CREDENTIALS else re.compile(v)) for k,
     (r'user\.(name|email)', r'[^\x00-\x1f\x7f]*'),
 ))
 HEADER_ONLY = ((re.compile(HEADER[0]), re.compile(HEADER[1])),)
+# (key, a false value is fine): sparse and partial-clone state `check` allows (actions/checkout writes it for its
+# sparse-checkout and filter inputs) but the next checkout does not undo (a non-cone core.sparseCheckout=true outlives
+# its `git sparse-checkout disable`). heal wipes a checkout that holds any of it.
+SPARSE = ((re.compile(r'core\.sparsecheckout'), True), (re.compile(r'extensions\.partialclone'), False),
+          (re.compile(r'remote\..+\.promisor'), True), (re.compile(r'remote\..+\.partialclonefilter'), False))
+FALSE = re.compile(r'(?i:false|no|off|0|)')
+# The file a wipe keeps in the workspace until everything else is removed: one that stopped half-way (a delete that
+# failed) leaves it, so heal finishes the wipe even where what is left looks like a clean .git.
+WIPING = '.git-clean-wiping'
 REFUSED = 2
 
 
@@ -311,8 +329,9 @@ def make_writable(name, mode, fd):
         os.close(p)
 
 
-def empty(fd, top):
-    """Remove everything below the folder open as `fd` (`top` is its path, for messages; `fd` is closed), depth first
+def empty(fd, top, keep=()):
+    """Remove everything below the folder open as `fd` (`top` is its path, for messages; `fd` is closed) but the names
+    `keep` directly in it, depth first
     with one folder open at a time and by name relative to it (no recursion, no path longer than a name: any depth
     works). Each folder is listed once. A symlink is removed as a link, never followed; a folder is made writable
     before it is entered (a read-only one too), never through a symlink. A folder on another device than `top` (a file
@@ -327,7 +346,7 @@ def empty(fd, top):
 
     def clear():
         """Remove the folder's files and symlinks; ([(name, lstat)] of its folders, how many entries it held)."""
-        folders, names = [], sorted(os.listdir(fd))
+        folders, names = [], sorted(n for n in os.listdir(fd) if down or n not in keep)
         for name in names:
             try:
                 st = os.lstat(name, dir_fd=fd)
@@ -401,9 +420,23 @@ def wipe(env):
                     f'({e.strerror or e}): it changed after it was checked')
         return f'refused to empty the workspace: {where} cannot be opened ({e.strerror or e})'
     try:
-        count = empty(fd, real)
+        again = os.dup(fd)
+    except OSError as e:
+        os.close(fd)
+        return f'refused to empty the workspace: {real} cannot be opened ({e.strerror or e})'
+    try:
+        try:   # O_NONBLOCK: a FIFO planted under that name fails here instead of hanging; it is then wiped as any entry
+            os.close(os.open(WIPING, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd))
+            keep = (WIPING,)
+        except OSError:
+            keep = ()
+        count = empty(fd, real, keep)
+        if keep:
+            os.unlink(WIPING, dir_fd=again)
     except OSError as e:
         return f'could not remove {getattr(e, "filename", None) or real} ({e.strerror or e}): the workspace is half empty'
+    finally:
+        os.close(again)
     say(f'git-clean: emptied the workspace {real} ({count} entries)')
     return None
 
@@ -418,6 +451,131 @@ def inside(env, path):
     if os.path.commonpath([os.path.realpath(full), base]) != base:
         return None, f'path {path} must be inside the workspace {ws}'
     return full, None
+
+
+def dirt(repo, env):
+    """[why] the reused checkout at `repo` holds something the next actions/checkout would not reset; [] when it can
+    stay (a clean .git, or nothing there)."""
+    dot = os.path.join(repo, '.git')
+    if os.path.islink(repo) or (os.path.lexists(repo) and not os.path.isdir(repo)):
+        return [f'{repo} is not a folder (or is a symlink)']
+    if not os.path.lexists(dot):
+        try:
+            held = os.listdir(repo) if os.path.isdir(repo) else []
+        except OSError as e:
+            return [f'{repo} cannot be listed ({e.strerror or e})']
+        return [f'{repo} holds {len(held)} entries but no .git'] if held else []
+    found = problems(repo, env)
+    if found:
+        return found
+    for name in ('config', 'config.worktree'):
+        path = os.path.join(dot, name)
+        if os.path.lexists(path):
+            for key, value in entries(path, env):   # readable: problems() read it already
+                if any(k.fullmatch(key) and not (truthy and FALSE.fullmatch(value.strip())) for k, truthy in SPARSE):
+                    found.append(f'{path} holds {key} = {value[:80]!r} (sparse or partial-clone state the next '
+                                 f'checkout does not undo)')
+    hooks = os.path.join(dot, 'hooks')
+    if os.path.islink(hooks) or (os.path.lexists(hooks) and not os.path.isdir(hooks)):
+        found.append(f'{hooks} is not a folder')
+    elif os.path.isdir(hooks):
+        try:
+            for name in sorted(os.listdir(hooks)):
+                if not (name.endswith('.sample') and stat.S_ISREG(os.lstat(os.path.join(hooks, name)).st_mode)):
+                    found.append(f'{hooks} holds {name}, which is not one of git\'s *.sample files (a hook runs '
+                                 f'during the next checkout)')
+        except OSError as e:
+            found.append(f'{hooks} cannot be listed ({e.strerror or e})')
+    if os.path.lexists(os.path.join(dot, 'modules')):
+        found.append(f'{dot} holds modules (a submodule\'s own repository, which git-clean does not check)')
+    return found
+
+
+def strays(ws, rels):
+    """[why] for each entry of the workspace `ws` that is on none of the checkout paths `rels` (relative, normalised):
+    a folder above a checkout path holds only the ways to them. [] when one of them is the workspace itself."""
+    if '.' in rels:
+        return []
+    want = {tuple(r.split(os.sep)) for r in rels}
+    found, todo = [], [()]
+    while todo:
+        here = todo.pop()
+        folder = os.path.join(ws, *here)
+        try:
+            names = sorted(os.listdir(folder))
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            found.append(f'{folder} cannot be listed ({e.strerror or e})')
+            continue
+        for name in names:
+            at = (*here, name)
+            path = os.path.join(ws, *at)
+            if at in want:
+                continue
+            if any(w[:len(at)] == at for w in want) and os.path.isdir(path) and not os.path.islink(path):
+                todo.append(at)
+            else:
+                found.append(f'{path} is on no checkout path (--path)')
+    return found
+
+
+def no_workspace_yet(env):
+    """None when GITHUB_WORKSPACE does not exist yet and no symlink leads to where it will be (each name from the
+    runner's work folder down that exists is a folder, not a symlink), else why it is refused."""
+    runner = os.path.normpath(env.get('RUNNER_WORKSPACE') or '')
+    ws = os.path.normpath(env['GITHUB_WORKSPACE'])
+    if not os.path.isabs(runner) or runner == '/' or os.path.commonpath([ws, runner]) != runner or ws == runner:
+        return f'GITHUB_WORKSPACE {ws} is not inside RUNNER_WORKSPACE {runner}'
+    path = os.path.dirname(runner)
+    for part in [None, os.path.basename(runner), *os.path.relpath(ws, runner).split(os.sep)]:
+        path = path if part is None else os.path.join(path, part)
+        if not os.path.lexists(path):
+            return None
+        if os.path.islink(path) or not os.path.isdir(path):
+            return f'{path} is not a folder (or is a symlink)'
+    return None
+
+
+def heal(env, paths):
+    """The job-started hook: keep a clean reused checkout, empty the workspace (as prepare) when it holds dirt."""
+    if (env.get('RUNNER_ENVIRONMENT') or '') == 'github-hosted':
+        say('git-clean: a GitHub-hosted runner starts on a fresh disk: nothing to heal')
+        return check(env, paths)
+    ws = env.get('GITHUB_WORKSPACE') or ''
+    if os.path.isabs(ws) and not os.path.lexists(ws):
+        why = no_workspace_yet(env)
+        if why:
+            say(f'::error::git-clean: refused to heal the workspace: {why}')
+            return REFUSED
+        say(f'git-clean: no workspace {ws} yet: nothing to heal')
+        return 0
+    real, why = workspace(env)
+    if why:
+        say(f'::error::git-clean: refused to heal the workspace: {why}')
+        return REFUSED
+    found, rels = [], []
+    if os.path.lexists(os.path.join(real, WIPING)):
+        found.append(f'{real} holds {WIPING}: an earlier wipe stopped half-way')
+    for p in paths:
+        repo, why = inside(env, p)
+        if why:
+            return check(env, [p])   # refused, with check's own message
+        rels.append(os.path.relpath(repo, os.path.normpath(ws)))
+        found += dirt(repo, env)
+    found += strays(real, rels)
+    if not found:
+        say(f'git-clean: the reused checkout in {real} is clean: kept (the checkout fetches only what is new)')
+        return check(env, paths)
+    for w in found[:20]:
+        say(f'git-clean: {w}')
+    if len(found) > 20:
+        say(f'git-clean: and {len(found) - 20} more')
+    why = wipe(env)
+    if why:
+        say(f'::error::git-clean: {why}')
+        return REFUSED
+    return check(env, paths)
 
 
 def check(env, paths, require=False):
@@ -438,11 +596,15 @@ def main(argv=None, env=None):
     sub = p.add_subparsers(dest='cmd', required=True)
     pre = sub.add_parser('prepare', help='empty a self-hosted workspace, then check')
     pre.add_argument('--path', action='append', default=None, help='a checkout path to check (default .)')
+    heal_ = sub.add_parser('heal', help="a runner's job-started hook: empty the workspace only when it is dirty")
+    heal_.add_argument('--path', action='append', default=None, help="a checkout path of the runner's jobs (default .)")
     chk = sub.add_parser('check', help='refuse a git config actions/checkout does not write')
     chk.add_argument('--path', action='append', required=True)
     chk.add_argument('--require', action='store_true', help='a missing .git is refused too')
     a = p.parse_args(argv)
     paths = [x for line in (a.path or ['.']) for x in line.splitlines() if x.strip()] or ['.']
+    if a.cmd == 'heal':
+        return heal(env, paths)
     if a.cmd == 'prepare':
         why = wipe(env)
         if why:
