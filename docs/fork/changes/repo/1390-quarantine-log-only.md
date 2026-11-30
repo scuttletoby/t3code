@@ -1,0 +1,5 @@
+- Change: the fork script test runner reads a quarantine ledger (`.github/fork-quarantine/`, one file per flaky test, at most 48 h) and reports which failures it would excuse; log only, every failure still fails.
+- Why: flaky tests were 9 of the 10 red main runs and cost about 8 pull request reruns a day (#1390 tier 3); log only first, to see what quarantine would excuse before it may block less.
+- Setting: none.
+- Default: always (log only).
+- PR: [#1390](https://github.com/scuttletoby/t3code/issues/1390)
