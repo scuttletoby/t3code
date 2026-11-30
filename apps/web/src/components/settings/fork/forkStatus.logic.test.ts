@@ -21,6 +21,7 @@ describe("forkFeatureStatuses", () => {
       "Account order: Off",
       "Limit on running agents: Off",
       "Stop finished sub-agents: Off",
+      "Watch sub-agents' pull requests (settings file only): Off",
       "Agent waits: Off",
       "Armed pull request sweep: Off",
       "Models agents may use: Off",
@@ -45,6 +46,7 @@ describe("forkFeatureStatuses", () => {
         activityProbe: true,
         stopFinishedChildren: { enabled: true },
         armedSweep: { mode: "dry" },
+        childPullRequestWatch: true,
         handoff: { mode: "compact", threads: { "thread-1": "handoff", "thread-2": "compact" } },
       }),
     );
@@ -53,6 +55,7 @@ describe("forkFeatureStatuses", () => {
       "Account order: On",
       "Limit on running agents: On",
       "Stop finished sub-agents: On",
+      "Watch sub-agents' pull requests (settings file only): On",
       "Agent waits: On",
       "Armed pull request sweep: On: dry (lists, wakes no thread)",
       "Models agents may use: On: enforce",
