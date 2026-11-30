@@ -14,7 +14,14 @@ const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 const access = (hostTools: unknown, environmentId: string, projectId: string | undefined) =>
-  hostToolsAccess(decodeServer({ hostTools }).hostTools, { environmentId, projectId, now: NOW });
+  hostToolsAccess(decodeServer({ hostTools }).hostTools, {
+    environmentId,
+    projectId,
+    now: NOW,
+    tool: "read",
+    lineage: { threads: ["thread-1"], complete: true },
+    outsideInput: {},
+  });
 
 describe("hostTools settings", () => {
   it("reads an old file as no computer off and no project allowed", () => {
@@ -199,7 +206,14 @@ describe("hostToolsAccess", () => {
     }).hostTools;
     for (const now of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
       for (const environmentId of ["env-pc", "env-laptop"]) {
-        expect(hostToolsAccess(settings, { environmentId, projectId: "p", now })).toMatchObject({
+        const input = { environmentId, projectId: "p", now, tool: "read" as const };
+        expect(
+          hostToolsAccess(settings, {
+            ...input,
+            lineage: { threads: [], complete: true },
+            outsideInput: {},
+          }),
+        ).toMatchObject({
           ok: false,
           kind: "time",
         });

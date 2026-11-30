@@ -53,6 +53,7 @@ import {
   makeClaudeAgentModelPolicyHook,
 } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
+import { cleanPauseHook } from "./cleanPauseGate.ts";
 import {
   assistantThreadMarksUnreadable,
   makeAssistantThreadMarks,
@@ -835,6 +836,13 @@ const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread)
 const makeLineageReads = makeLineageReadsWith();
 
 /**
+ * The store's read of a parent thread, as the profile reads use it (`undefined`: no store and no
+ * settings service, upstream's adapter tests); `override` is a test's store.
+ */
+export const makeLineageFindThread = (override?: FindThread) =>
+  Effect.map(makeLineageReadsWith(override), ({ findThread }) => findThread);
+
+/**
  * One settings read, or a refusal, then threads' resolved profiles (or refusals) from it: two
  * threads compared against one file. Settings as {@link makeMcpProfileSettings} reads them; without
  * the settings service (tests), the default settings' (`all`, cut to a profile another machine
@@ -939,6 +947,21 @@ const withAgentModelPolicy = (
 });
 
 /**
+ * A plan with the account order's clean pause last among its PreToolUse hooks (cleanPauseGate.ts):
+ * every tool call of the thread, its sub-agents' too, asks before it starts.
+ */
+const withCleanPause = (plan: ClaudeMcpProfilePlan, threadId: ThreadId): ClaudeMcpProfilePlan => ({
+  ...plan,
+  options: {
+    ...plan.options,
+    hooks: {
+      ...plan.options.hooks,
+      PreToolUse: [...(plan.options.hooks?.PreToolUse ?? []), cleanPauseHook(threadId)],
+    },
+  },
+});
+
+/**
  * The plan key each thread's Claude process last opened with. Its T3 tool groups are part of the
  * key, so a later plan with the same key has the same set as that process. Memory only, bounded
  * like the sets: a thread dropped here just waits for its next process to fix its set.
@@ -1024,10 +1047,13 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
       fixT3ToolSet(thread.id, set, turn);
     }
     // The hooks go in before the options are made lazy, so adding them reads nothing early.
-    const hooked = withBackgroundAgentGuidance(
-      withAgentModelPolicy(plan, yield* agentPolicy),
-      thread,
-      overrides,
+    const hooked = withCleanPause(
+      withBackgroundAgentGuidance(
+        withAgentModelPolicy(plan, yield* agentPolicy),
+        thread,
+        overrides,
+      ),
+      thread.id,
     );
     return fixedWhenOpened(hooked, thread.id, set, turn);
   });
