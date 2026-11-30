@@ -1856,7 +1856,8 @@ moves, the look moves with it. A change (the switch flipped, or the role moved o
 thread) shows when the thread is opened again: rows already drawn keep the look they had, and while
 you scroll an open thread new rows can show the new look beside old ones. Two upstream files hold the seam lines (pinned in
 `.github/fork-seams.json`): eight in `ThreadFeed.tsx` and `<ForkAssistantLookSection />` on the
-Appearance page.
+Appearance page. The same switch also draws the assistant's row on the home list's calm view as a
+card with a badge (item 15; see `client.calmSidebarEnabled`).
 
 ### `server.stopFinishedChildren`
 
@@ -2139,7 +2140,8 @@ settings file, so the switch is kept per device in the fork's own key-value stor
 `true` is on: a phone that never set it, a value that could not be read or any other value reads as
 off, and the group as closed. With it on, the home list shows:
 
-- the role threads first (assistant, then orchestrators), drawn with the list's own row;
+- the role threads first (assistant, then orchestrators), drawn with the list's own row (the
+  assistant's inside a card, below);
 - **Other threads (N)** (or "Other threads in _project_ (N)" while a project is picked), with "W
   waiting" as on the web. Tapping it opens or folds the group; it starts closed;
 - upstream's rows without the role threads and, while the group is closed, without the folded ones.
@@ -2147,6 +2149,16 @@ off, and the group as closed. With it on, the home list shows:
   upstream draws them, with upstream's own "Show more" footer. The thread open in the side column is
   never folded. A role thread listed in an open shelf moves to the top and leaves that shelf's count
   (a shelf left with none loses its header), as the web puts role rows on top.
+
+While **Settings → Appearance → Assistant chat view** is on (the assistant's texting look switch,
+on by default), the assistant's row is drawn as a card ([#879](https://github.com/scuttletoby/t3code/issues/879)
+item 15, `AssistantCard.tsx`): the assistant's small face and "Assistant" above upstream's own row,
+which stays inside the card, so tap, swipe and the row menu work as on any row. The card carries a
+badge when the assistant has something for you: **Waiting on you** for an approval, a question or a
+guest message (the calm view's waiting rule), else **New reply** when its latest run finished after
+you last opened the thread (upstream's unread rule; a run you stopped does not count). Opening the
+thread clears it. Orchestrator rows stay plain rows. With the switch off, the assistant's row is a
+plain row too.
 
 A search, or no thread holding a role, gives upstream's list. Off, the hook's list props are an empty
 object, so the list is exactly upstream's. Two upstream files hold the seam lines (pinned in
