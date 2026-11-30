@@ -651,6 +651,20 @@ class Command(Case):
             with open(out) as f:
                 self.assertEqual(f.read(), lines[-1] + '\n')
 
+    def test_the_command_measures_the_tests_own_home_and_not_the_runners(self):
+        # under the warning level the report walks the whole home folder: on a runner with less free disk than the
+        # default 60 GB this test measured the runner's real home for many minutes
+        self.big(self.path('home', 'work', 'a.bin'), 1)
+        path = self.path('machine.json')
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'cleaner': {**self.section, 'report': {'warnFreeGB': 10 ** 9}}}, f)
+        lines = []
+        with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
+                mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
+            self.assertEqual(self.c.config.load().home, self.home)
+            self.assertEqual(self.c.engine.main(['report', '--no-mark'], say=lines.append), 0, lines)
+        self.assertTrue(lines[-1].endswith(f'largest folders in {self.home}: work 1.0 MB'), lines)
+
 
 MUTATIONS = {
     'low disk: another disk is not walked': ('report', ' or st.st_dev != home_dev', '', LowDisk,
