@@ -576,7 +576,10 @@ agent scopes (every scope right below an
 `app-t3code*.slice` of the user manager, whatever its name, an escaped label too; a `t3code-*.scope` elsewhere
 below the manager counts as well, with a note; no kind label yet, so each counts as a writer), and the same two
 of every other user, read from their user managers' cgroups (so a CI runner under its own user sees this user's
-work, and the other way round). Learned job costs come from the queue's `peaks.json`; a job owes its kind's cost, or
+work, and the other way round). A listed scope with no process left (`cgroup.events` says `populated 0`; systemd
+can keep such a scope active, as it did with hundreds of tmux panes' `tmux-spawn-*.scope` below one agent slice)
+counts nothing, with one note giving the number; a missing or unreadable `cgroup.events` still counts it, and a live
+ticket owes its cost however its scope reads. Learned job costs come from the queue's `peaks.json`; a job owes its kind's cost, or
 heavy's own reservation for it (its `--mb` or learned peak) when that is more (the rule counts a piece's declared
 size as a floor of its cost). The object adds `fits` (how many more of each kind would start, one
 after another, up to the group's ceiling), the memory budget, the queue and notes.
