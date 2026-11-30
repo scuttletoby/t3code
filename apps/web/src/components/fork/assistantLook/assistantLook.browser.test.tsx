@@ -6,8 +6,11 @@ import { useAtomSet } from "@effect/atom-react";
 import {
   EnvironmentId,
   MessageId,
+  NodeId,
   PlanId,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -215,6 +218,18 @@ const ENTRIES: ReadonlyArray<Entry> = [
     preview: feedbackPreview("The menu did not load"),
     feedbackStatus: "sent",
   }),
+  // A lifecycle row (a subagent): not a card the assistant shows, so it keeps upstream's look.
+  request("subagent", {
+    type: "subagent",
+    title: "Check the opening hours",
+    subagentId: NodeId.make("subagent-hours"),
+    origin: "app_owned",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    childThreadId: null,
+    prompt: "",
+    result: null,
+  }),
 ];
 
 let setRoles: ((value: ReturnType<typeof roles>) => void) | null = null;
@@ -319,8 +334,14 @@ const OPEN_CARDS = [
   "Link the laptop so I can read the menu",
   "The booking page timed out",
 ] as const;
-// The settled lines show the item's label and its outcome, not the reason.
-const SETTLED_LINES = ["Old token · Saved", "Linked Desk machine", "T3 team · Sent"] as const;
+// The settled lines show the item's label and its outcome, not the reason. The subagent row is
+// here too: if the card selector is ever widened to all `data-v2-item-type` rows, it turns red.
+const SETTLED_LINES = [
+  "Old token · Saved",
+  "Linked Desk machine",
+  "T3 team · Sent",
+  "Check the opening hours",
+] as const;
 
 /** Where a face starts on screen: its box's left edge plus the pseudo-element's `left`. */
 function faceLeft(element: HTMLElement): number {
