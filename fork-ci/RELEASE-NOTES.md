@@ -13,6 +13,22 @@ nothing.
 
 ## After ci/v14
 
+### git-clean: `heal`, a job-started hook mode that keeps a checkout only after a trusted job (#1460)
+
+`git_clean.py heal` is for a long-lived runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`). It checks the
+workspace as the action does. It keeps the reused checkout only when the host's record says the job that last ran on
+the runner was a `push` or `schedule` run (or a dispatch of a listed workflow) of a trusted ref of the same
+repository, which used this workspace and finished. `git_clean.py record`, run by the hooks as a separate user, writes
+that record. It asks the GitHub API for those facts and for the id of the job on this runner, which it trusts once
+only. The job-started hook records a job only when heal passed. Any other job, no record, or dirt (sparse or partial-clone state, a hook, `.git/modules`, a
+wipe that stopped half-way) empties the workspace. So jobs after trusted runs do not fetch everything again. The
+action (`prepare`) is unchanged, except that a wipe now writes `.<workspace>.git-clean-wiping` next to the workspace
+until everything else is removed (where that folder cannot be written, the wipe goes on without it).
+
+**Upgrade:** nothing for the action. To use the hook, set it up as
+[git-clean's README](actions/git-clean/README.md#as-a-job-started-hook-heal) says, and drop the `git-clean` step from
+the jobs of those runners.
+
 ### pr-queue: `priority_labels`, a merge priority by label (#862)
 
 New optional config key `priority_labels`: an ordered list of label names. Among armed pull requests that are behind,
