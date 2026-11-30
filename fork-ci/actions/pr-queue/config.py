@@ -41,6 +41,7 @@ class Config:
     review: object = None         # review_config.ReviewRules, or None without the key (head_check judges by it)
     notify_command: tuple = ()    # argv the queue runs once per new notice (pr_queue.Queue.notify); () = none
     notify_timeout_seconds: int = 30
+    priority_labels: tuple = ()   # label names, earliest first: their PRs are updated first (README.md, "Priority")
 
     def ready(self, n):
         """The command that re-arms PR n after a lens read, as the project writes it."""
@@ -74,6 +75,12 @@ def _notify_command(v):
     would be found in the job's workspace, which the next checkout empties."""
     return (isinstance(v, list) and v != [] and all(isinstance(a, str) and '\0' not in a for a in v)
             and _text(v[0]) and (v[0].startswith('/') or '/' not in v[0]))
+
+
+def _priority_labels(v):
+    """Distinct label names as GitHub compares them (ignoring case), each at most GitHub's 50 characters."""
+    return (isinstance(v, list) and all(_text(x) and len(x) <= 50 for x in v)
+            and len({x.casefold() for x in v}) == len(v))
 
 
 def _review(v):
@@ -115,6 +122,9 @@ KEYS = {
                        'name on PATH or an absolute path; the queue appends repo, PR, head, kind, reason and link '
                        '(README.md, "Notify")'),
     'notify_timeout_seconds': (False, _int(1, 300), 'whole seconds, 1-300: how long notify_command may run'),
+    'priority_labels': (False, _priority_labels,
+                        'a list of distinct label names (ignoring case, at most 50 characters each), earliest first: '
+                        'an armed PR carrying an earlier one is updated first (README.md, "Priority")'),
 }
 
 
@@ -161,6 +171,8 @@ def parse(text, where='config'):
         raw['review'] = review_config.parse_review(raw['review'], 'review')
     if 'notify_command' in raw:
         raw['notify_command'] = tuple(raw['notify_command'])
+    if 'priority_labels' in raw:
+        raw['priority_labels'] = tuple(raw['priority_labels'])
     return Config(required_checks=frozenset(raw.pop('required_checks')), bot_logins=tuple(raw.pop('bot_logins')),
                   lens_author_associations=tuple(raw.pop('lens_author_associations')),
                   override_prefix=override['prefix'], override_association=override['author_association'], **raw)
