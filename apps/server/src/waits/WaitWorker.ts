@@ -89,11 +89,13 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const due = DueHint.make();
     const checkPlaceOf = yield* makeCheckPlaceOf();
-    const lensStart = yield* LensStartServer.makeLensStartServer();
+    // The wake-ups it sends take a slot like any start (the same gate as below).
+    const delivery = yield* WaitDelivery.make(Option.some(yield* SlotGate.SlotGate));
+    // A lens report's round step sends its messages through the same delivery (fork/reviewRules/roundRun.ts).
+    const lensStart = yield* LensStartServer.makeLensStartServer({ deliver: delivery.deliver });
     const waits = yield* WaitService.make({
       filePath: path.join(config.stateDir, WAIT_STORE_FILE),
-      // The wake-ups it sends take a slot like any start (the same gate as below).
-      delivery: yield* WaitDelivery.make(Option.some(yield* SlotGate.SlotGate)),
+      delivery,
       judges: {
         check: yield* makeCheckJudge({ placeOf: checkPlaceOf }),
         unit: yield* makeUnitJudge(),
