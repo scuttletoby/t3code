@@ -72,6 +72,9 @@ default), a handoff runs as before.
   and nothing hands off for the account.
 - The handoff message says in one line, `Account order: ...`, where the new session runs and
   why, naming each account it passed over.
+- A thread the person pinned (or set to `pause`) in
+  [`server.accountThreadRules`](README.md#serveraccountthreadrules) is never moved by the order and
+  never handed off for its account; the `Account order:` line says so when an account is spent.
 - A run that already failed at the limit is not handed off (as every failed run); the thread waits
   for a person or a later part of
   [#877](https://github.com/scuttletoby/t3code/issues/877).
