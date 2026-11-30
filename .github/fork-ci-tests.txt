@@ -162,7 +162,7 @@ fork-kit/cleaner/tests/worktrees.test.py ~45s unittest
 fork-kit/common/tests/alert.test.py unittest
 fork-kit/common/tests/branch_work.test.py unittest
 fork-kit/common/tests/free_contract.test.py ~6s unittest
-fork-kit/common/tests/kit_install.test.py ~95s unittest
+fork-kit/common/tests/kit_install.test.py ~36s unittest
 fork-kit/common/tests/machine_file.test.py unittest
 fork-kit/desk/tests/install.test.py ~103s unittest
 fork-kit/desk/tests/windows.test.py ~65s unittest
@@ -178,7 +178,7 @@ fork-kit/golive/tests/check.test.py unittest
 fork-kit/golive/tests/contract.test.py unittest
 fork-kit/golive/tests/copy.test.py ~36s unittest
 fork-kit/golive/tests/gap.test.py ~84s unittest
-fork-kit/golive/tests/install.test.py ~168s unittest
+fork-kit/golive/tests/install.test.py ~50s unittest
 fork-kit/golive/tests/journal.test.py unittest
 fork-kit/golive/tests/rehearse.test.py ~56s unittest
 fork-kit/golive/tests/switch.test.py ~109s unittest
