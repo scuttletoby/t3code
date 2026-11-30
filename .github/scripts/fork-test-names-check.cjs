@@ -178,8 +178,7 @@ function judge(changed, baseAllow, headAllow, baseRoots = [], headRoots = []) {
   return reasons;
 }
 
-function changedTestFiles(base, head, roots) {
-  const mergeBase = git(["merge-base", base, head]).trim();
+function changedTestFiles(mergeBase, head, roots) {
   const out = git(["diff", "--name-status", "-z", "--no-renames", mergeBase, head, "--"]);
   const fields = out.split("\0").filter(Boolean);
   const changed = [];
@@ -229,25 +228,25 @@ function main(argv) {
     return 2;
   }
   const baseConfig = readConfig(configPath, base);
-  const headConfig = readConfig(configPath, head);
   if (!baseConfig) {
     console.log(`Test names: the base has no ${configPath}; nothing to check.`);
     return 0;
   }
+  // The branch's own change is judged against where it left main: a list main shrank since (a cleanup merged)
+  // is no growth of this branch's. A branch from before the config is held to main's list.
+  const mergeBase = git(["merge-base", base, head]).trim();
+  const fromConfig = readConfig(configPath, mergeBase);
+  const headConfig = readConfig(configPath, head) ?? (fromConfig ? undefined : baseConfig);
+  const before = fromConfig ?? baseConfig;
   if (!headConfig) {
     console.error(
       `Test names: this branch deletes ${configPath}; keep it (its allow list may only shrink).`,
     );
     return 1;
   }
-  const changed = changedTestFiles(base, head, baseConfig.roots);
-  const reasons = judge(
-    changed,
-    baseConfig.allow,
-    headConfig.allow,
-    baseConfig.roots,
-    headConfig.roots,
-  );
+  // Main's tip decides which files count.
+  const changed = changedTestFiles(mergeBase, head, baseConfig.roots);
+  const reasons = judge(changed, before.allow, headConfig.allow, before.roots, headConfig.roots);
   if (reasons.length === 0) {
     console.log(
       `Test names: no new PR- or round-named tests (${changed.length} changed test files).`,

@@ -153,18 +153,29 @@ test("main: reads only the branch's changed test files under the base's roots", 
     const base = commit();
     assert.equal(check(noConfig, base).code, 0, "a base without the config checks nothing");
 
+    // A branch behind main, which changed no test: main's cleanup since removed an entry the branch still has.
+    const line = run("rev-parse", "--abbrev-ref", "HEAD").trim();
+    run("checkout", "-q", "-b", "behind");
+    write("notes.txt", "x\n");
+    const behind = commit();
+    run("checkout", "-q", line);
+    write("kit/tests/old.test.py", "class LockTest:\n");
+    write(".github/fork-test-names.json", JSON.stringify({ roots: ["kit/"], allow: {} }));
+    const cleaned = commit();
+    assert.equal(check(cleaned, behind).code, 0, "a branch behind a cleanup on main");
+
     // Outside the roots, and an allowed file the branch leaves alone: not read.
     write("other/tests/y.test.py", "class Pr3Test:\n");
     write("kit/tests/new.test.py", "class LockTest:\n");
-    assert.equal(check(base, commit()).code, 0);
+    assert.equal(check(cleaned, commit()).code, 0);
 
     write("kit/tests/repro_9.py", "x = 1\n");
-    const refused = check(base, commit());
+    const refused = check(cleaned, commit());
     assert.equal(refused.code, 1);
     assert.match(refused.err, /kit\/tests\/repro_9\.py: "repro_9\.py" names a PR, issue or round/);
 
     fs.rmSync(path.join(dir, ".github/fork-test-names.json"));
-    assert.equal(check(base, commit()).code, 1, "a branch that deletes the config");
+    assert.equal(check(cleaned, commit()).code, 1, "a branch that deletes the config");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
