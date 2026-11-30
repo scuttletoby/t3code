@@ -735,9 +735,17 @@ class PushedToDefault(Case):
         code, lines = self.run_cleaner(self.pushed_cfg())
         self.assertTrue(os.path.isdir(tree), lines)
 
+    def fork(self, repo):
+        """github.com/<repo> as a fork of this repository: a bare copy, so it shares main's history. (A fresh
+        `origin(repo)` seeds its own first commit, the same commit only when both seeds land in the same second.)"""
+        fork = self.path('gh', repo + '.git')
+        os.makedirs(os.path.dirname(fork), exist_ok=True)
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), fork)
+        return fork
+
     def test_a_fork_as_the_first_origin_url_keeps_it(self):
         """Two origin URLs, both on GitHub: `ls-remote` asks the first, a fork whose main holds HEAD."""
-        fork = self.origin('someone/widget')
+        fork = self.fork('someone/widget')
         clone, tree = self.ahead_elsewhere(fork)
         self.git(clone, 'config', '--replace-all', 'remote.origin.url', 'https://github.com/someone/widget.git')
         self.git(clone, 'config', '--add', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
