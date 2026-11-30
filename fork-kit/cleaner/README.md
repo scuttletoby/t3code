@@ -8,7 +8,7 @@ is in the code and cannot be switched off.
 It lives in `fork-kit` because it runs on a machine (not in CI and not inside T3), reads its facts from the
 machine file like every kit, and ships with the kits in `ci-release`. `fork-ci` holds only what CI itself runs.
 
-The core, its rules (four that delete, `compress-cold` and `dedupe` that delete no content), an [installer](#install) and one [daily timer](#the-daily-timer). While the tools it is
+The core, its rules (five that delete, `compress-cold` and `dedupe` that delete no content), an [installer](#install) and one [daily timer](#the-daily-timer). While the tools it is
 to replace still delete on a host, the timer runs in compare mode: it plans, reports and compares what it would
 delete with what they would, and deletes nothing.
 
@@ -18,6 +18,7 @@ delete with what they would, and deletes nothing.
 | facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker |
 | guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice              |
 | rules        | `lib/cleaner/rules.py`                  | `worktrees`, `docker`, `tmp`, `agent-scratch`: what and why   |
+| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in      |
 | compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy   |
 | dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link    |
 | `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                        |
@@ -233,7 +234,7 @@ off this list.
   itself (a folder without read permission) cannot be read in full, what was asked about stays, the line says
   `could not read`, and the command ends with exit code 1.
 
-## The four rules
+## The five rules
 
 ### `worktrees`
 
@@ -406,6 +407,49 @@ The `worktrees` and `agent-scratch` rules still keep an orphaned worktree.
 Never taken, whatever the patterns say: hidden entries, `claude-*`, `tmux-*`, `ssh-*`, `systemd-private-*`,
 `snap-private-tmp`, `snap.*` and `lost+found`. Agent scratch folders have a rule of their own:
 [`agent-scratch`](#agent-scratch).
+
+### `idle`
+
+The direct entries of named folders when nothing in them changed for some days: the test servers a project leaves
+beside its code, a CI runner's diagnostic logs, an updater's backups. Off with no `idle.folders`. Each folder entry
+of the machine file says:
+
+- `root`: the folders (`*` and `?` within one path part; no `[`, `]` or `\`). Each match must be a folder, not
+  the home folder or above it, not in or holding a must-keep path, not holding another rule's root, not in the
+  agent-scratch root, and not in or above the root of another entry (two entries may name the same root);
+- `names`: which entries it looks at (default all; a hidden entry never);
+- `holds`: a file name the entry must be a folder holding, `depth` folders down at most (default 3; never through a
+  link). `["server.properties"]` takes a test server and never the plugin's own source folder beside it;
+- `days`: days nothing in the entry changed (7 or more): the newest content or inode time of the entry and of
+  everything in it, as for `tmp`;
+- `keepNewest`: how many of the entries it takes, the newest by when each was made, always stay (default 0). The
+  ranking uses the birth time of the entry itself (statx `btime`, read with `stat -c %W`), not the times of its
+  files or its folder or inode times: `cp -a`, `rsync -a` and `tar x` keep the source's file times, and copies of
+  unchanged data have the same ones, but a copy is born when it is made; a rename, `chmod`, `chown`, a move out and
+  back or a delete that stopped part-way never changes that time. Where the birth time of one of the entries
+  cannot be read (a file system or kernel that keeps none: `stat` says 0), the rule cannot tell which are the
+  newest and keeps every entry of that folder entry as `could not read`. An entry born at the same time as the last
+  one that stays stays too. A folder with no file in it ranks below those with files. An entry that could not be
+  read ranks last and is never taken, so it never pushes another out of the newest. An entry a delete started on
+  and did not end (the journal of deletes in progress, written before each delete, so it holds across a crash and
+  a restart) takes no place among the newest: the engine keeps it as half deleted, and one that holds such a path
+  is kept as `half deleted` too.
+
+The first entry whose root and names take an entry is the one that counts. Every refusal of the guard holds for each
+entry (`KEEP`, credential names such as `forwarding.secret`, in use by a process or a systemd unit). A `KEEP` file in the root
+or in a folder above it keeps all of it, as for compress-cold.
+
+A root may be inside a git work tree (a project's test servers sit in its clone): an entry there goes only when, for
+that work tree and every other one above it, `git ls-files` names no file in it and `git status
+--untracked-files=all` shows nothing in it: no file is tracked, changed or not ignored. Anything else keeps it as
+`git folder`. An entry that is or holds a git clone, a worktree or a bare repository is never taken (`git folder`):
+clones are the worktrees rule's, which asks git itself and keeps the ignored files a clone cannot make again (its
+worlds, its local settings).
+
+The plan says `would delete <path> (<size>, idle: not changed for N days (<root entry>: D days; its K newest
+stay))`. Just before the delete that entry is read again, not the rest of its folder: its name, what it holds and
+its times, the journal, the folders above, git and the guard, and the newest that stay at the plan must still be
+there as they were (same inode, not half deleted); otherwise it waits for the next plan.
 
 ### `agent-scratch`
 
@@ -816,6 +860,17 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
       "root": "/tmp",
       "patterns": { "example-build-*": 7, "example-crash-*": 1 }
     },
+    "idle": {
+      "folders": [
+        {
+          "root": "~/example-project/plugins/*/run",
+          "holds": ["server.properties"],
+          "depth": 5,
+          "days": 14
+        },
+        { "root": "~/example-updater/backups", "names": ["copy-*"], "days": 7, "keepNewest": 2 }
+      ]
+    },
     "agentScratch": {
       "enabled": true,
       "days": 3,
@@ -853,6 +908,12 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                        |
 | `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                      |
 | `tmp.patterns`                           | none                                      | name pattern to days without a change (1 or more)                                                    |
+| `idle.folders[].root`                    | required                                  | the folders whose direct entries it looks at (`*` and `?` within one part)                           |
+| `idle.folders[].names`                   | all                                       | entry name patterns it looks at (a hidden entry never)                                               |
+| `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                             |
+| `idle.folders[].depth`                   | 3                                         | folders down `holds` looks (1: directly in the entry; 1 to 8)                                        |
+| `idle.folders[].days`                    | required                                  | days nothing in the entry changed (7 or more)                                                        |
+| `idle.folders[].keepNewest`              | 0                                         | the newest entries it takes that always stay, by when each was made (see above)                      |
 | `agentScratch.enabled`                   | false                                     | turns the rule on                                                                                    |
 | `agentScratch.root`                      | `/tmp/claude-{uid}`                       | the folder of the project folders; `{uid}` is the user's id; one user's own folder (see above)       |
 | `agentScratch.transcripts`               | `["~/.claude*/projects/*"]`               | the folders of the sessions' transcripts (patterns; at least one; one matching nothing keeps all)    |
