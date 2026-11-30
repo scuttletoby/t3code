@@ -60,6 +60,8 @@ interface Scene {
   heads: Map<number, string>;
   messages: Array<WaitMessage>;
   pauses: number;
+  /** The head reads from GitHub. */
+  headReads: number;
   /** When set, every pause signals `paused` and waits for `release`. */
   gate: { paused: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | null;
 }
@@ -74,6 +76,7 @@ const sceneOf = (start: ReadonlyArray<RoundSendRecord> = []) => {
     ]),
     messages: [],
     pauses: 0,
+    headReads: 0,
     gate: null,
   };
   const world: RoundRunnerWorld = {
@@ -90,7 +93,13 @@ const sceneOf = (start: ReadonlyArray<RoundSendRecord> = []) => {
       yield* Deferred.succeed(gate.paused, undefined);
       yield* Deferred.await(gate.release);
     }),
-    headOf: (record) => Effect.sync(() => scene.heads.get(record.pr) ?? null),
+    headOf: (record) =>
+      Effect.sync(() => {
+        scene.headReads++;
+        return scene.heads.get(record.pr) ?? null;
+      }),
+    // Every retry reads the head here; the read-count test sets the server's one read a minute.
+    headEvery: 1,
   };
   return { scene, records, world };
 };
@@ -242,6 +251,29 @@ describe("review rounds after a lens report (part 2)", () => {
       assert.strictEqual(new Set(scene.messages.map((message) => message.commandId)).size, 1);
       assert.deepStrictEqual(outcome.sent, [{ to: WRITER, role: "writer", result: "delivered" }]);
     }),
+  );
+
+  it.effect(
+    "a send waiting for a slot reads the head once a minute, and tries the slot every pause",
+    () =>
+      Effect.gen(function* () {
+        const { scene, world } = sceneOf();
+        scene.answers.set(
+          WRITER,
+          Array.from({ length: 30 }, (): WaitDeliveryResult => ({
+            type: "waitsForSlot",
+            detail: "full",
+          })),
+        );
+        // The server's pace: 5 s pauses, one head read a minute.
+        const runner = makeRoundRunner({ ...world, headEvery: 12 });
+        const outcome = yield* runner.afterReport(reportOf(7, pullOf(FIX)));
+        assert.deepStrictEqual(outcome.sent, [{ to: WRITER, role: "writer", result: "delivered" }]);
+        assert.strictEqual(scene.messages.length, 31);
+        assert.strictEqual(scene.pauses, 30);
+        // The step read the head before try 1; tries 13 and 25 read it again, the other 28 do not.
+        assert.strictEqual(scene.headReads, 2);
+      }),
   );
 
   it.effect("a writer whose slot never frees: after its tries, the parent relays it", () =>
@@ -516,6 +548,22 @@ describe("review rounds: sends left half-way by a restart", () => {
     state: "pending",
     ...over,
   });
+
+  it.effect(
+    "at one head read a minute, a resumed send and a relay still read the head before their first try",
+    () =>
+      Effect.gen(function* () {
+        const { scene, world } = sceneOf([pending()]);
+        scene.answers.set(WRITER, [{ type: "gone", parentThreadId: null }]);
+        const runner = makeRoundRunner({ ...world, headEvery: 12 });
+        yield* runner.resume;
+        assert.deepStrictEqual(
+          scene.messages.map((message) => message.threadId),
+          [WRITER, PARENT],
+        );
+        assert.strictEqual(scene.headReads, 2);
+      }),
+  );
 
   it.effect(
     "a pending send is sent on start, with no further report; one sent or dropped is not",
