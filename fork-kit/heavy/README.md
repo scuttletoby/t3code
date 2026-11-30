@@ -585,6 +585,23 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
+- **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
+  server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
+  still has) is a scope heavy made in this user's heavy slice, the scope itself: the same test heavy uses for a
+  nested run (one rule in two copies, checked to agree), so heavy's own start check is never given a job's room. A
+  cgroup below the scope gets nothing (a `heavy` started there is not nested and runs its own check). For an ask of
+  the job group (MB alone, or a `job-*` kind: work it starts there is part of that job) its own job is neither a
+  live piece nor owed, so what the job still holds (its cost less its use) counts toward the ask: a job admitted
+  with 2048 MB that asks for 3072 needs about 1024 MB more, not 5120. An MB-alone ask up to what it still holds is
+  free while that room is still there, and one past it needs only the difference. A `job-*` kind asks the rule, its
+  job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
+  free budget (never past the severe line), as one from outside may while no job runs. The object adds `ownJob`
+  (`scope`, `heldMb`; `heldMb` null when the machine could not be read) and a note; t3-capacity's 20 s hold keys it
+  on that scope. Not for an agent kind (a new agent never runs in the job's scope), not for a scope the readings do
+  not count (ended, another tool's cgroup), not from readings of an older kit (no scopes in its cache: as before).
+  Two processes in one scope each see the same held room, as two callers outside see the same free room: the check
+  is not a booking. A job that starts two servers starts them one after another (each asks once its first one is
+  running), or asks once for the sum.
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
 - **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
   through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
@@ -595,7 +612,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
   note, and the reason says "machine-wide numbers"). Its limits:
   - It reads only each person's default `~/.config/t3-capacity/reserve.d`, not a `T3_CAPACITY_RESERVE_DIR` they
-    set for themselves.
+    set for themselves, unless the machine file names their folder (`heavy.capacity.reserveDirs`, #844: then that
+    folder in place of the home's, which is how a home closed to others is read).
   - It reads the people of `/etc/passwd` with a UID from `UID_MIN` to `UID_MAX`, and anyone with a `user.slice`
     session. Not read: root and system users (below `UID_MIN`), people known only through NSS (LDAP, sssd) who have
     no session now, homes that are `/` or not absolute, and, for a person with no session now, a home behind an
@@ -656,14 +674,26 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   cannot. Every person's reservations count in the full tier too (as in the machine
   tier, above), so one person's reservation holds against another person's work; in the full tier one that cannot
   be read (a home closed to others, as most are by default) is a note, not "never free": make
-  `~/.config/t3-capacity/reserve.d` and the folders above it readable to others for it to be seen.
+  `~/.config/t3-capacity/reserve.d` and the folders above it readable to others for it to be seen, or the owner
+  names an open folder for them in `heavy.capacity.reserveDirs` (below).
 - **Holds (machine file):** a cgroup outside the user managers, such as a CI runners' slice, is not in the ledger.
   `heavy.capacity.holds` names such cgroups; one that uses more than `inUseFromMb` (anon + shmem + swap) keeps its
   budget (its `memory.max`, or `budgetMb` when it has none) less the RAM it uses (anon + shmem: `memory.max` limits
   RAM only, so swap is left out), as a reservation named by its `label`, for every user except its own (`users`).
-  Not there: nothing runs in it. There without a memory controller (no `memory.stat`): its whole `budgetMb` is held,
+  Not there (its folder does not exist: `ENOENT` or `ENOTDIR`): nothing runs in it. Its folder cannot be looked at
+  (any other error, such as `EACCES` on a folder above it): there but unreadable, its whole `budgetMb` is held, with
+  a note. There without a memory controller (no `memory.stat`): its whole `budgetMb` is held,
   with a note. Its use cannot be read: the whole budget is held, with a note. A reservation file named like a hold
   (`<label>.conf`) gives a note; both hold.
+- **Holds of a user manager's slice (#949):** a hold may also name a slice in a user's own systemd manager,
+  `user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice` (a "CI light" slice for small tooling steps; nested
+  slices such as `.../ci.slice/ci-light.slice` too), with the same `inUseFromMb` / `budgetMb` rule: while it is
+  busy every other caller keeps room for what it can still grow to. Not there (or its user manager is not; only
+  `ENOENT` or `ENOTDIR`): idle. There but unreadable (a folder above it or in it that cannot be entered or listed,
+  as its user can `chmod` the folders below its manager; no memory controller; a `memory.stat` that cannot be read; a
+  read error): it fails closed and holds its whole budget, with a note, as an unreadable hold outside `user.slice`
+  does. One that is, holds or is in heavy's slice or T3's agent slices (`app.slice`, `app-t3code*`, a
+  `t3code-*.scope`) holds nothing, with a note: those are counted in the ledger already.
 - **Cache:** `/run/user/<uid>/heavy-facts-v<version>-<hash>.json`, one file per kit version and settings (slice,
   queue, reservations folder, user, holds), so two callers of one user with other settings, or an old and a new
   kit, never share one and each one's hold-down steps down on its own (or one file, `$HEAVY_FACTS_CACHE`), 0600,
@@ -801,7 +831,8 @@ for one and not for the other. A machine with the kit from before the swap trend
   UTF-8 text holds nothing and is a note. Two `t3-capacity` runs at once only read reserve.d (nothing writes
   there), so they read the same reservations.
 - **Machine file** missing, or without `heavy` or `capacity`: no holds. Broken (not JSON, an unknown key, a wrong
-  value, a `user.slice` cgroup, a label twice, a cgroup in or the same as another hold's, more than 8 holds,
+  value, a `user.slice` cgroup that is not a user manager's slice, a label twice, a cgroup in or the same as another
+  hold's, more than 8 holds, a `reserveDirs` folder that is not absolute, a user there twice, more than 8 of them,
   writable by others): `heavy facts` gives no answer, so
   `t3-capacity` says `NOT OK` naming the key. A changed file is read again at once (the cache key holds it).
 
@@ -827,7 +858,11 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 ```json
 "heavy": {
   "capacity": {
-    "holds": [{ "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] }]
+    "holds": [
+      { "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] },
+      { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice" }
+    ],
+    "reserveDirs": [{ "user": "owner", "dir": "/var/lib/t3-capacity/owner/reserve.d" }]
   }
 }
 ```
@@ -835,13 +870,48 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 | Key in a hold | Default  | What                                                                             |
 | ------------- | -------- | -------------------------------------------------------------------------------- |
 | `label`       | required | the name in `reservations:` (lower-case letters, digits, `_ . -`; at most 40)    |
-| `cgroup`      | required | its folder below the cgroup root; never below `user.slice` (counted already)     |
+| `cgroup`      | required | its folder below the cgroup root; below `user.slice` only a user manager's slice |
 | `inUseFromMb` | 1024     | held only while it uses more than this                                           |
 | `budgetMb`    | 6144     | its budget when its `memory.max` is `max`, cannot be read or is not there        |
 | `users`       | `[]`     | user name patterns (`fnmatch`) whose own budget it is: never held back from them |
 
+A slice in a user's systemd manager (#949), here a "CI light" slice of user 1000 that its own steps may use:
+
+```json
+"holds": [
+  {
+    "label": "ci-light",
+    "cgroup": "user.slice/user-1000.slice/user@1000.service/ci-light.slice",
+    "inUseFromMb": 64,
+    "budgetMb": 2048
+  }
+]
+```
+
+Give the slice a `MemoryMax=` (its `memory.max` is the budget; `budgetMb` only when it has none) and a small
+`inUseFromMb`, so a light step counts as busy as soon as it runs. Never heavy's slice or T3's agent slices, and
+never a slice that holds heavy's slice (heavy's slice `ci-heavy.slice` is inside `ci.slice`, so a hold of `ci.slice`
+holds nothing): those are counted already, and such a hold holds nothing, not even the other work in it, with a
+note. Pick a slice beside heavy's slice instead.
+
+A user manager's hold needs every kit copy on the machine at this version or later: an older copy refuses any
+`user.slice` hold, so its `heavy facts` gives no answer and its `t3-capacity` says `NOT OK` (fails closed, so it is
+safe, but those callers stop starting work until they are updated).
+
 At most 8 holds, none in another's cgroup (it would hold the same room twice). The sweep and the queue accept the
 `capacity` key and leave it to `heavy facts`.
+
+**`reserveDirs` (#844, #800 item 2):** a person's reservations in a folder others can read, for hosts whose homes
+are closed to others (mode 750 or 700, Ubuntu's default). For that person (`user`, a name) the folder `dir`
+(absolute) is read in place of their home's `~/.config/t3-capacity/reserve.d`, by every caller and in every tier but
+basic: a CI runner's user without a user manager then keeps the room the owner reserved and stays in the machine
+tier instead of "never free". The owner's tools write their reservation files there (`T3_CAPACITY_RESERVE_DIR` set
+to it, or both); the owner's own calls read it as their own (a caller working inside a reserved folder is not held
+back), once when it is also their `T3_CAPACITY_RESERVE_DIR`. Make the folder and the ones above it readable to
+others, and writable only by the owner: a file in it holds as that person's, whoever wrote it (only ever more
+room held). Not there: nothing held. There but not readable: never free in the machine tier, as a closed home was.
+A user name not in the password database: its folder holds for every caller, with a note. At most 8, one per
+user.
 
 ## Settings
 
@@ -985,6 +1055,9 @@ picked, so a fresh install needs no sizes:
   refuses and names the file; remove it, or run with `--no-sweep-timer`.
 - **Rollback past `heavy.capacity`:** remove the `capacity` key from the machine file's `heavy` section first; a
   release from before it refuses the whole section (as below).
+- **Rollback past `reserveDirs` (#844):** remove the `reserveDirs` key first: an older `heavy facts` refuses an
+  unknown key, and then gives no answer (`t3-capacity` NOT OK naming the key). The reservation files in a `reserveDirs` folder are then not read by
+  older releases.
 - **Rollback past the memory queue:** remove the `queue` key from the machine file's `heavy` section first. A
   release from before the queue does not know it: its sweep refuses the whole machine file and says which key. That
   release cannot be changed from here, so the order is the guard: key out, then the older release.
