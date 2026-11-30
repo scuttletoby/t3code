@@ -12,10 +12,17 @@ fork-ci-result has a passed `Tested tree <this tree> full suite` step and that r
 secret scan of the push still runs). A tree, not a commit: a merge train's commit and the squash merges that land it
 differ, but the last one carries the same files.
 
-A re-run of the push run never skips: re-running is how to test a skipped tree again by hand.
+A push that changes a cache input never skips: only a push to main whose jobs run saves the node_modules, Vitest, task
+and Cargo caches, so a skip there would leave no entry for the new key and every pull request would start cold. The
+inputs are the files those keys hash (CACHE_INPUT), compared with main before the push (`before`). What is outside
+the repository (the runner image's rustc or OS release) is not seen: the next push that runs saves those.
+
+"Re-run all jobs" of the push run never skips: re-running is how to test a skipped tree again by hand. "Re-run failed
+jobs" keeps the first attempt's `changes` job and its answer, so the test jobs skip again.
 
 Fail closed: anything unclear (no such run among the newest green ones, not a full suite, not green, other workflow
-files, a macOS lint this push needs and that run did not have, an API or git error) writes nothing, and the push runs
+files, a macOS lint this push needs and that run did not have, a changed cache input or no known commit before the
+push, an API or git error) writes nothing, and the push runs
 every job. It never fails its step: a skip it cannot prove is just a full run. Each answer is one summary line.
 
 Test: fork-tested-tree.test.py.
@@ -31,6 +38,13 @@ MAX_AGE_SECONDS = 24 * 3600
 MAX_JOB_READS = 6                                   # job lists read per push: the shared 1,000/h token budget
 API_TIMEOUT, GIT_TIMEOUT = 20, 30
 EVENTS = ('workflow_dispatch', 'push', 'pull_request')   # this order: merge trains and release-mode runs first
+# What the cache keys of fork-tests.yml and fork-setup-ci-deps hash (node-modules-key.cjs: the lockfile, every
+# package.json, pnpm-workspace.yaml (Vite+ version), .npmrc, pnpmfiles, patch files, the action and its key script;
+# Cargo.lock), plus the file holding the key strings. Broad on purpose: a needless full run costs minutes, a missed
+# input a cold cache for every pull request. Test: every hashed file matches (fork-tested-tree.test.py).
+CACHE_INPUT = re.compile(r'(^|/)(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|\.pnpmfile\.[cm]?js'
+                         r'|Cargo\.lock)$|^patches/|\.(patch|diff)$'
+                         r'|^\.github/actions/|^\.github/workflows/fork-tests\.yml$')
 
 
 def summary(line):
@@ -95,11 +109,20 @@ def find(env, api, rev_parse=git, now=time.time):
     if not SHA.fullmatch(sha):
         return None, f'the pushed commit is {sha!r}, not a full SHA'
     if env.get('RUN_ATTEMPT', '1') != '1':
-        return None, 'this is a re-run, and a re-run tests again'
+        return None, 'this is a re-run of all jobs, and that tests again'
+    before = env.get('BEFORE', '')
+    if not SHA.fullmatch(before) or before == '0' * 40:
+        return None, f'the commit before this push is {before!r}, so whether it changes a cache input is unknown'
     tree = rev_parse('rev-parse', '--verify', f'{sha}^{{tree}}')
     own = rev_parse('rev-parse', '--verify', f'{sha}:.github/workflows')
     if not SHA.fullmatch(tree) or not SHA.fullmatch(own):
         return None, f'the tree of {sha} is unknown'
+    # `before` was fetched (trees only) by the detector; --no-renames needs no file contents.
+    inputs = [p for p in rev_parse('diff', '--name-only', '--no-renames', before, sha).splitlines()
+              if CACHE_INPUT.search(p)]
+    if inputs:
+        return None, (f'this push changes a cache input ({", ".join(inputs[:3])}{", …" if len(inputs) > 3 else ""}), '
+                      'and only a push that runs saves the caches for it')
     macos_needed = env.get('MACOS') != 'false'
     runs = api.get(f'actions/workflows/{os.path.basename(WORKFLOW)}/runs?'
                    + urllib.parse.urlencode({'status': 'success', 'per_page': 100, 'exclude_pull_requests': 'true'}))
@@ -128,10 +151,11 @@ def find(env, api, rev_parse=git, now=time.time):
         if macos_needed and not m[2]:
             seen.append(f'{run["id"]}: same tree, but this push needs the macOS lint and that run had none')
             continue
-        # A pull_request run ran the workflow files of the merge commit it tested (this very tree); any other run ran
-        # those of its own commit (a dispatch: the branch it was sent on), which must be this push's.
+        # A dispatch ran the workflow files of its own commit (the branch it was sent on), which must be this push's.
+        # A pull_request run ran those of its merge commit, and a branch can edit them to name a `Tested tree` step for
+        # any tree: its head must carry this push's workflow files too (an honest PR that did not change them does).
         head = run.get('head_sha', '')
-        if run['event'] != 'pull_request' and (not SHA.fullmatch(head) or workflows_tree(api, head) != own):
+        if not SHA.fullmatch(head) or workflows_tree(api, head) != own:
             seen.append(f'{run["id"]}: same tree, but it ran other workflow files (from {head[:12]})')
             continue
         return run, f'tree {tree} was tested in full and green'
@@ -149,7 +173,8 @@ def find_main(env, api, **kw):
         output(tested_by=run['id'], tested_by_url=url)
         line = (f'Skipped the test jobs: {why} by [run {run["id"]}]({url}) ({run["event"]}, attempt '
                 f'{run.get("run_attempt", 1)}, commit `{run.get("head_sha", "")[:12]}`), so `{sha[:12]}` is not '
-                'tested again. Fork tests daily runs the full suite on main once a day.')
+                'tested again. Fork tests daily runs the full suite on main once a day. "Re-run all jobs" of this '
+                'run tests it again; "Re-run failed jobs" keeps this answer and skips again.')
         print(f'::notice title=tree already tested::{line}')
     else:
         line = f'Runs every job: {why}.'

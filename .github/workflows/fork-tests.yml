@@ -349,7 +349,9 @@ jobs:
       # run, a pull request run that ran every job) skips every other job (#1390 tier 2): same files, same workflow
       # files, same suite. The summary names that run. Fail closed: anything unclear (no such run among the newest
       # green ones, not a full suite, another version of the workflow files, a macOS lint this push needs and that run
-      # did not have, a re-run of this run, an API or git error) runs every job, and this step never fails.
+      # did not have, "Re-run all jobs" of this run, an API or git error) runs every job, and this step never fails.
+      # A push that changes a cache input (a file a cache key hashes, against `before`, which `detect` fetched) runs
+      # every job too: only a push that runs saves the caches. "Re-run failed jobs" keeps this step's answer.
       # Release runs, dispatches and pull requests never skip; Fork tests daily (fork-tests-daily.yml) runs the full
       # suite on main once a day, so flakes and drift still show. Test: fork-tested-tree.test.py.
       - name: Tree already tested
@@ -358,6 +360,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           MACOS: ${{ steps.fork.outputs.mobile_native }}
@@ -1930,7 +1933,7 @@ jobs:
             by=$(echo "$RESULTS" | jq -r '.changes.outputs.tested_by // ""')
             if [[ -n "$by" ]]; then
               echo
-              echo "Tree already tested: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.tested_by_url // ""')) tested this push's tree green in full, so its test jobs were skipped (the Changes job's summary says why; a re-run of this run tests again)."
+              echo "Tree already tested: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.tested_by_url // ""')) tested this push's tree green in full, so its test jobs were skipped (the Changes job's summary says why; \"Re-run all jobs\" of this run tests again, \"Re-run failed jobs\" skips again)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           # An outside pull request fails here whatever the other jobs did.

@@ -116,12 +116,13 @@ class Find(unittest.TestCase):
         self.dir = pathlib.Path(tmp.name)
         (self.dir / 'repo').mkdir()
         self.repo = Repo(self.dir / 'repo')
+        self.before = git(self.repo.path, 'rev-parse', 'HEAD')   # main before the push
         self.push = self.repo.commit('b', 'pushed')
         self.tree = self.repo.tree(self.push)
 
     def find(self, fake, **env):
-        full = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'RUN_ID': '99', 'RUN_ATTEMPT': '1', 'MACOS': 'false',
-                **env}
+        full = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'BEFORE': self.before, 'RUN_ID': '99', 'RUN_ATTEMPT': '1',
+                'MACOS': 'false', **env}
         return ftt.find(full, fake, rev_parse=self.repo.rev_parse, now=lambda: NOW)
 
     def train(self, rid=10, **kw):
@@ -202,12 +203,47 @@ class Find(unittest.TestCase):
         self.assertIsNone(found)
         self.assertIn('other workflow files', why)
 
-    def test_a_pull_request_run_ran_the_workflow_files_of_the_tree_it_tested(self):
+    def test_a_pull_request_run_counts_only_with_this_push_s_workflow_files_at_its_head(self):
+        # A pull request runs the workflow files of its merge commit, and a branch can edit them to name a `Tested
+        # tree` step for any tree. So its head must carry this push's workflow files too (#1399 state lens); an honest
+        # pull request that did not change them has them.
         r = run(10, event='pull_request', head='6' * 40)
-        fake = Fake([r], {10: [result_job(self.tree)]})
-        found, why = self.find(fake)
+        jobs = {10: [result_job(self.tree)]}
+        found, why = self.find(Fake([r], jobs))   # its head has other workflow files
+        self.assertIsNone(found)
+        self.assertIn('other workflow files', why)
+        found, why = self.find(Fake([r], jobs, {'6' * 40: self.repo.workflows(self.push)}))
         self.assertEqual(found['id'], 10, why)
-        self.assertFalse([c for c in fake.calls if c.startswith('contents/')])
+
+    def test_a_push_that_changes_a_cache_input_runs_everything(self):
+        # Only a push to main that runs its jobs saves the node_modules, Vitest, task and Cargo caches. A push that
+        # changes what a cache key hashes (lockfile, manifests, patches, toolchain versions, the keys themselves) must
+        # run, or no run saves the new entry and every pull request installs from scratch (#1399 state lens).
+        for path in ('pnpm-lock.yaml', 'package.json', 'apps/web/package.json', 'pnpm-workspace.yaml', '.npmrc',
+                     '.pnpmfile.cjs', 'patches/x@1.0.0.patch', 'native/resource-monitor/Cargo.lock',
+                     '.github/actions/fork-setup-ci-deps/node-modules-key.cjs', '.github/workflows/fork-tests.yml'):
+            with self.subTest(path=path):
+                git(self.repo.path, 'checkout', '-q', '--detach', self.push)
+                (self.repo.path / path).parent.mkdir(parents=True, exist_ok=True)
+                pushed = self.repo.commit(path, 'changed')
+                r = run(10, head=pushed)
+                fake = Fake([r], {10: [result_job(self.repo.tree(pushed))]}, {pushed: self.repo.workflows(pushed)})
+                found, why = self.find(fake, SHA=pushed)
+                self.assertIsNone(found)
+                self.assertIn(f'changes a cache input ({path}', why)
+                self.assertEqual(fake.calls, [])   # decided before any API call
+                # The same change one push later (main already has it) skips again.
+                self.assertEqual(self.find(fake, SHA=pushed, BEFORE=pushed)[0]['id'], 10)
+
+    def test_a_push_with_no_known_commit_before_it_runs_everything(self):
+        r, jobs, wfs = self.train()
+        for before in ('', '0' * 40, 'main', '8' * 40):
+            with self.subTest(before=before):
+                try:
+                    found, why = self.find(Fake([r], jobs, wfs), BEFORE=before)
+                except subprocess.CalledProcessError:
+                    found = None   # an unknown commit: find_main turns this into a full run
+                self.assertIsNone(found)
 
     def test_a_push_that_needs_the_macos_lint_needs_a_run_that_had_it(self):
         r, _, wfs = self.train()
@@ -309,14 +345,15 @@ class FindMain(unittest.TestCase):
         self.dir = pathlib.Path(tmp.name)
         (self.dir / 'repo').mkdir()
         self.repo = Repo(self.dir / 'repo')
+        self.before = git(self.repo.path, 'rev-parse', 'HEAD')
         self.push = self.repo.commit('b', 'pushed')
         self.out, self.sum = self.dir / 'out', self.dir / 'sum'
         self.out.write_text('')
         self.sum.write_text('')
 
     def main(self, fake):
-        env = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'RUN_ID': '99', 'RUN_ATTEMPT': '1', 'MACOS': 'false',
-               'GITHUB_OUTPUT': str(self.out), 'GITHUB_STEP_SUMMARY': str(self.sum)}
+        env = {'GITHUB_REPOSITORY': REPO, 'SHA': self.push, 'BEFORE': self.before, 'RUN_ID': '99', 'RUN_ATTEMPT': '1',
+               'MACOS': 'false', 'GITHUB_OUTPUT': str(self.out), 'GITHUB_STEP_SUMMARY': str(self.sum)}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         try:
@@ -478,6 +515,41 @@ class Wiring(unittest.TestCase):
         self.assertIn('/.github/scripts/fork-tested-tree.py', step('changes', 'Checkout')['with']['sparse-checkout'])
         self.assertEqual(self.jobs['changes']['permissions'].get('actions'), 'read')
         self.assertEqual(self.jobs['changes']['outputs']['tested_by'], '${{ steps.already.outputs.tested_by }}')
+        self.assertEqual(s['env']['BEFORE'], '${{ github.event.before }}')
+        # The lookup diffs against `before`, which the detector fetched first (trees only).
+        steps = [x.get('id') for x in self.jobs['changes']['steps']]
+        self.assertLess(steps.index('detect'), steps.index('already'))
+        self.assertIn('git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$base"',
+                      (ROOT / '.github/actions/ci-changes/action.yml').read_text())
+
+    def test_every_file_a_cache_key_hashes_is_a_cache_input(self):
+        # One source: the files the cache keys of fork-tests.yml and fork-setup-ci-deps hash, and the files
+        # node-modules-key.cjs hashes, are each a path the lookup treats as a cache input (a push that changes one
+        # never skips). node_modules/... paths come from the lockfile; the key strings live in the files themselves.
+        texts = [WORKFLOW.read_text(), (ROOT / '.github/actions/fork-setup-ci-deps/action.yml').read_text()]
+        hashed = set()
+        for text in texts:
+            for line in text.splitlines():
+                if re.match(r'\s*(key|restore-keys):', line) or line.strip().startswith(('pnpm-', 'vp-', 'vitest-')):
+                    for args in re.findall(r"hashFiles\(([^)]*)\)", line):
+                        hashed |= set(re.findall(r"'([^']+)'", args))
+        self.assertIn('pnpm-lock.yaml', hashed)
+        self.assertIn('native/*/Cargo.lock', hashed)
+        key_js = (ROOT / '.github/actions/fork-setup-ci-deps/node-modules-key.cjs').read_text()
+        for name in ('INPUTS', 'OWN_FILES'):
+            block = re.search(rf'^const {name} = \[(.*?)\];', key_js, re.M | re.S)[1]
+            files = re.findall(r'"([^"]+)"', block)
+            self.assertTrue(files, name)
+            hashed |= {f if name == 'INPUTS' else f'.github/actions/fork-setup-ci-deps/{f}' for f in files}
+        hashed |= {'apps/web/package.json', 'patches/x.patch',   # workspace manifests and patch files (the key script)
+                   '.github/workflows/fork-tests.yml'}            # the key strings and the Vitest/Cargo key versions
+        for path in sorted(hashed):
+            if path.startswith('node_modules/'):
+                continue
+            with self.subTest(path=path):
+                self.assertTrue(ftt.CACHE_INPUT.search(path.replace('*', 'x')), path)
+        for path in ('apps/web/src/x.ts', 'docs/a.md', '.github/scripts/fork-tested-tree.py', 'README.md'):
+            self.assertFalse(ftt.CACHE_INPUT.search(path), path)
 
     def test_every_test_job_skips_on_a_tested_tree_and_the_rest_do_not(self):
         clause = "!needs.changes.outputs.tested_by)"   # the last term of the job's one condition group
