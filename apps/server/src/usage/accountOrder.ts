@@ -1,8 +1,7 @@
 /**
- * Fork: account failover by the owner's order (`accountOrder` setting). When the account a
- * delegated task would run on is spent, the task goes to the first account in the order that has
- * room. Pure: the paces come from the `UsagePacer`, so "spent" and "has room" are read by the
- * pacer's own rules (its stale bound, its reset check, the owner's reserve).
+ * Fork: account failover by the owner's order (`accountOrder`): work on a spent account goes to the
+ * first account in the order with room, read by the `UsagePacer`'s own rules. {@link moveByOrder}
+ * is the one rule for every route that follows it; each route says only what a candidate can run.
  */
 import type {
   ProjectId,
@@ -10,12 +9,13 @@ import type {
   ServerProvider,
   ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 
 import type { InstancePace, PaceUnknownReason, WindowPace } from "./UsagePacer.ts";
-import { sameAccount } from "./UsagePacingGate.ts";
+import { sameAccount, type TargetOn } from "./UsagePacingGate.ts";
 
 /**
- * The account order that applies to a project's work (delegated tasks, a handoff's new session): the project's own when it has one
+ * The account order that applies to a project's work (delegated tasks, a launched thread, a handoff's new session): the project's own when it has one
  * (an empty one too: nothing moves there; null is unset), else the server's. Undefined only when neither names one
  * (the server's empty default): then the order moves nothing and the pacing gate may move a task to
  * any account with room, as before there was an order. Read by the order, the pacing gate and the handoff.
@@ -104,3 +104,56 @@ export function describeSkipped(candidate: OrderCandidate): string {
       return `${candidate.instanceId} has room`;
   }
 }
+
+/** What the order did with work on a spent account: moved it (`target`), or why it stays. */
+export interface OrderMove<Target> {
+  /** The work on the first account with room that can run it; absent: it stays as asked. */
+  readonly target?: Target;
+  readonly note: string;
+}
+
+/**
+ * The order's rule for work on `from` (`work` names it in the note: "this task"). Only a spent
+ * `from` moves; unknown usage takes no work; the first `open` candidate `targetOn` accepts takes
+ * it. Undefined when there is nothing to say: `from` is not spent, not listed, or the order has
+ * no candidate for it.
+ */
+export const moveByOrder = Effect.fnUntraced(function* <Target, R>(input: {
+  readonly order: ReadonlyArray<ProviderInstanceId>;
+  readonly from: ProviderInstanceId;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly paceOf: (id: ProviderInstanceId) => Effect.Effect<InstancePace | undefined, never, R>;
+  readonly targetOn: (id: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, never, R>;
+  readonly work: string;
+}): Effect.fn.Return<OrderMove<Target> | undefined, never, R> {
+  const { from, work } = input;
+  const current = input.providers.find((provider) => provider.instanceId === from);
+  if (current === undefined) return undefined;
+  const fromState = accountStateOf(yield* input.paceOf(from));
+  if (fromState.kind !== "spent") return undefined;
+  const ids = orderCandidateIds({ order: input.order, current, providers: input.providers });
+  if (ids.length === 0) return undefined;
+  const paces = yield* Effect.forEach(ids, input.paceOf);
+  const full = `${from} is at its limit (${describeSpent(fromState.windows)})`;
+  const skipped: Array<string> = [];
+  for (const [index, instanceId] of ids.entries()) {
+    const candidate: OrderCandidate = { instanceId, state: accountStateOf(paces[index]) };
+    if (candidate.state.kind !== "open") {
+      skipped.push(describeSkipped(candidate));
+      continue;
+    }
+    const on = yield* input.targetOn(instanceId);
+    if ("cannot" in on) {
+      skipped.push(`${instanceId} has room, but ${on.cannot}`);
+      continue;
+    }
+    const passed = skipped.length === 0 ? "" : ` (passed over: ${skipped.join("; ")})`;
+    return {
+      target: on.target,
+      note: `Account order: ${full}, so ${work} runs on ${instanceId}, the first account in the order with room${passed}.`,
+    };
+  }
+  return {
+    note: `Account order: ${full} and no account in the order can take ${work} (${skipped.join("; ")}), so it runs on ${from} as asked.`,
+  };
+});

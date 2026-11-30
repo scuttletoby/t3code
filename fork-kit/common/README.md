@@ -111,6 +111,14 @@ user.
 
 The "is this machine free?" contract, its one reader and example scripts: [FREE.md](FREE.md).
 
+## T3's agent count
+
+[t3_slot_count.py](t3_slot_count.py) is the one reader of T3's own count of running agents (`server.agentSlots`,
+from the `agent-slots.json` the server writes beside `server-runtime.json`). `read(runtime_path)` returns
+`{'used', 'max'}` (`max` None: no machine limit) or why it is not read (a string): only for the pid in
+`server-runtime.json`, under 90 s old, never through a link or a pipe, at most 64 KiB, and it never raises. Both
+`agent-slots` hooks (fork-kit/agent-guards and fork-kit/heavy) call it, so they cannot disagree (#849).
+
 ## Loader
 
 ```python
