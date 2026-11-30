@@ -773,7 +773,10 @@ Two thin callers come with it:
   here) the wall clock alone counts, and any question's time in the future starts again now.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
-  its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
+  its kind. With `t3_server_state` (the T3 home's `userdata/server-runtime.json`) in its config, the running agents
+  and the limit are T3's slot gate's own count (`server.agentSlots`), read by `fork-kit/common/t3_slot_count.py`
+  (the reader agent-guards' hook uses too, #849); a stale or unreadable count falls back to the process count and
+  the line says why. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
   (`bin/heavy`, `bin/t3-capacity`, `bin/agent-slots`) with it before the copy is switched in.
 
 A `heavy facts` that does not answer within 5 s (it is killed), fails or prints something else is never free for
