@@ -31,6 +31,7 @@ import {
   threadId,
 } from "./handoff.testkit.ts";
 import {
+  HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
   HANDOFF_RETRY_SUFFIX,
@@ -327,11 +328,22 @@ describe("the thread shell of a completed quiet handoff run", () => {
             assert.equal(latestRunId, handoffRunId);
             return [...new Set(Object.values(read))];
           }).pipe(Effect.provide(storeLayer));
-        // Started where the fallback follows its failure (`:fallback`): quiet when it fails, and
-        // when it completes (the suffix is not part of the source run's id).
+        // Started where the fallback follows its failure (`:fallback` or `:account:fallback`):
+        // quiet when it fails, and when it completes (neither suffix is part of the source run's id).
         const fallback = MessageId.make(`${write}${HANDOFF_FALLBACK_SUFFIX}`);
         assert.deepStrictEqual(yield* marks(writeWorld(fallback, "failed")), [true]);
         assert.deepStrictEqual(yield* marks(writeWorld(fallback, "completed")), [true]);
+        const accountFallback = MessageId.make(
+          `${write}${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_FALLBACK_SUFFIX}`,
+        );
+        assert.deepStrictEqual(yield* marks(writeWorld(accountFallback, "failed")), [true]);
+        assert.deepStrictEqual(yield* marks(writeWorld(accountFallback, "completed")), [true]);
+        assert.deepStrictEqual(
+          yield* marks(
+            writeWorld(MessageId.make(`${accountFallback}${HANDOFF_LOUD_SUFFIX}`), "failed"),
+          ),
+          [false],
+        );
         // At the idle trigger nothing follows a failed write turn, so its failure alerts; a
         // completed one stays quiet as before.
         assert.deepStrictEqual(yield* marks(writeWorld(write, "failed")), [false]);
