@@ -11,6 +11,7 @@ import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import type * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as HeadlessUsageRefresher from "../usage/HeadlessUsageRefresher.ts";
@@ -170,6 +171,16 @@ export const startRemoteDelegation = Effect.gen(function* () {
     return yield* Effect.logInfo("Remote delegated task follower held (--hold-work)");
   }
   yield* remote.start();
+});
+
+/** Leave pending and departing thread moves for the next boot without `--hold-work`. */
+export const startThreadHandoff = Effect.fnUntraced(function* (
+  handoff: ThreadHandoff.ThreadHandoff["Service"],
+) {
+  if ((yield* WorkAdmission.WorkAdmission).heldFromBoot) {
+    return yield* Effect.logInfo("Thread handoff worker held (--hold-work)");
+  }
+  yield* handoff.start_();
 });
 
 /**

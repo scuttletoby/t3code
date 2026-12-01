@@ -152,6 +152,7 @@ const makeHeldRefreshDriver = (
     // A checkpoint restore runs in another service: only the fork's tracking lets it stop the refresh.
     const restoreAndCheck = Effect.gen(function* () {
       const checkpoints = (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints;
+      yield* fs.writeFileString(path.join(worktreePath, "README.md"), "# changed\n");
       const restored = yield* checkpoints.restoreCheckpoint({
         cwd: worktreePath,
         checkpointRef: CheckpointRef.make("refs/t3/checkpoints/missing"),
@@ -159,6 +160,11 @@ const makeHeldRefreshDriver = (
       });
       assert.isTrue(restored);
       assert.isTrue(yield* Deferred.isDone(copyRefreshStopped));
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(worktreePath, "README.md")),
+        "# test\n",
+      );
+      assert.strictEqual(yield* git(worktreePath, ["status", "--porcelain"]), "");
     });
     return { create, removeAndCheck, restoreAndCheck, gitDir, copyRefreshRunning };
   });
@@ -256,86 +262,15 @@ it.layer(layerTest)("fork: worktree index refreshes", (it) => {
     }),
   );
 
-  // regression: a rewind right after its task folder was recreated failed with "Git's index is
-  // locked" when the restore met the refresh swapping its copy in through index.lock.
   it.effect("stops a new worktree's background index refresh before restoring a checkpoint", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const cwd = yield* makeRepo;
-      const worktreePath = path.join(yield* makeTmpDir("t3-fork-index-refreshes-wt-"), "rewound");
-      const gitDir = path.join(cwd, ".git", "worktrees", "rewound");
-      const indexPath = path.join(gitDir, "index");
-      // As above, the first refresh ends inside the checkout's second.
-      const checkoutSecond = 1_000_000_000;
-      yield* TestClock.setTime(checkoutSecond * 1000 + 500);
-      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const spawner = ChildProcessSpawner.make((command) =>
-        Effect.gen(function* () {
-          if (!ChildProcess.isStandardCommand(command)) return yield* delegate.spawn(command);
-          const args = command.args.map(String);
-          if (args.join(" ") === "rev-parse --git-path index") {
-            const handle = yield* delegate.spawn(command);
-            return ChildProcessSpawner.makeHandle({
-              ...handle,
-              exitCode: handle.exitCode.pipe(
-                Effect.tap(() => fs.utimes(indexPath, checkoutSecond, checkoutSecond)),
-                Effect.orDie,
-              ),
-            });
-          }
-          if (
-            args[0] === "update-index" &&
-            args.includes("--force-write-index") &&
-            command.options.env?.GIT_INDEX_FILE === undefined
-          )
-            return makeSuccessfulHandle();
-          return yield* delegate.spawn(command);
-        }),
-      );
-      // The swap holds index.lock until something stops the refresh; it then completes.
-      const lockHeld = yield* Deferred.make<void>();
-      const heldSwap: FileSystem.FileSystem = {
-        ...fs,
-        link: (from, to) =>
-          to !== `${indexPath}.lock`
-            ? fs.link(from, to)
-            : fs.link(from, to).pipe(
-                Effect.andThen(Deferred.succeed(lockHeld, undefined)),
-                Effect.andThen(Effect.interruptible(Effect.never)),
-                Effect.onInterrupt(() => fs.rename(to, indexPath).pipe(Effect.orDie)),
-              ),
-      };
-      const driver = yield* makeGitVcsDriverCore().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, heldSwap),
-        Effect.provide(layerServerConfig),
-      );
-      yield* driver.createWorktree({
-        cwd,
-        path: worktreePath,
-        refName: "main",
-        newRefName: "feature/rewound",
-      });
+      const held = yield* makeHeldRefreshDriver(cwd, "rewound");
+      yield* held.create;
       yield* TestClock.adjust("1 second");
-      yield* Deferred.await(lockHeld);
-      assert.isTrue(yield* fs.exists(`${indexPath}.lock`));
-      yield* fs.writeFileString(path.join(worktreePath, "README.md"), "# changed\n");
+      yield* Deferred.await(held.copyRefreshRunning);
 
-      const checkpoints = (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints;
-      const restored = yield* checkpoints.restoreCheckpoint({
-        cwd: worktreePath,
-        checkpointRef: CheckpointRef.make("refs/t3/checkpoints/missing"),
-        fallbackToHead: true,
-      });
-
-      assert.isTrue(restored);
-      assert.isFalse(yield* fs.exists(`${indexPath}.lock`));
-      assert.strictEqual(
-        yield* fs.readFileString(path.join(worktreePath, "README.md")),
-        "# test\n",
-      );
-      assert.strictEqual(yield* git(worktreePath, ["status", "--porcelain"]), "");
+      yield* held.restoreAndCheck;
     }),
   );
 });
