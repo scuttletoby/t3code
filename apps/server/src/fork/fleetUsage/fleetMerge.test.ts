@@ -224,6 +224,42 @@ describe("mergeFleet", () => {
       ],
     });
     expect(answer.accounts[0]).toMatchObject({ state: "known", ageMs: MINUTE });
+
+    // An unparseable peer timestamp stays unknown-age and never beats a valid reading as age 0.
+    const badTimestamp = "not-a-timestamp" as ForkUsageReading["checkedAt"];
+    const mixed = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("here", { here: true }),
+        machine("b", {
+          snapshot: snapshot([
+            reading({
+              checkedAt: badTimestamp,
+              windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 95 }],
+            }),
+          ]),
+        }),
+      ],
+    });
+    expect(mixed.accounts[0]).toMatchObject({
+      state: "known",
+      readFrom: { environmentId: "here" },
+      ageMs: MINUTE,
+      windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 40 }],
+    });
+
+    const onlyBad = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("b", {
+          snapshot: snapshot([reading({ checkedAt: badTimestamp })]),
+        }),
+      ],
+    });
+    expect(onlyBad.accounts[0]).toMatchObject({ state: "unknown", windows: [] });
+    expect(onlyBad.accounts[0]?.ageMs).toBeUndefined();
   });
 
   it("gives the provider's reason when it reports no limits for an account", () => {

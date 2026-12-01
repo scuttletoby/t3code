@@ -299,15 +299,16 @@ interface DirectRef {
   readonly workspaceId: string | undefined;
   readonly resolvedIdentity: string | null;
   readonly baseHash: string | null;
-  readonly exactKey: string;
+  readonly exactKey: string | null;
+  readonly localFleetKey: string;
   readonly usable: boolean;
   readonly ageMs: number | null;
+  readonly windows: ServerProviderUsageLimits["windows"];
 }
 
 interface GroupDecision {
   readonly hasUsableDirect: boolean;
-  readonly fleetWins: boolean;
-  readonly bestFleet: FreshFleetAccount | null;
+  readonly winningWindows: ServerProviderUsageLimits["windows"] | null;
 }
 
 /**
@@ -368,12 +369,11 @@ export function mergeFleetPresentations(
         usageLimits: provider.usageLimits,
       });
       const baseHash = base === null ? null : hashShared(base);
-      const exactKey =
-        resolvedIdentity !== null
-          ? hashShared(resolvedIdentity)
-          : baseHash !== null
-            ? `${environmentId}:${baseHash}`
-            : `${environmentId}:${hashLocal(provider.instanceId)}`;
+      const exactKey = resolvedIdentity !== null ? hashShared(resolvedIdentity) : null;
+      const localFleetKey =
+        baseHash !== null
+          ? `${environmentId}:${baseHash}`
+          : `${environmentId}:${hashLocal(provider.instanceId)}`;
       directRefs.push({
         kind: "native",
         environmentId,
@@ -386,8 +386,10 @@ export function mergeFleetPresentations(
         resolvedIdentity,
         baseHash,
         exactKey,
+        localFleetKey,
         usable: hasUsableWindows(provider.usageLimits),
         ageMs: directAgeMs(environmentId, provider.usageLimits.checkedAt),
+        windows: provider.usageLimits.windows,
       });
     }
   }
@@ -399,12 +401,11 @@ export function mergeFleetPresentations(
         const workspaceId = account.workspaceId || undefined;
         const resolvedIdentity = resolveKey(account);
         const baseHash = base === null ? null : hashShared(base);
-        const exactKey =
-          resolvedIdentity !== null
-            ? hashShared(resolvedIdentity)
-            : baseHash !== null
-              ? `${environmentId}:${baseHash}`
-              : `${environmentId}:${hashLocal(`${source.id}:${account.id}`)}`;
+        const exactKey = resolvedIdentity !== null ? hashShared(resolvedIdentity) : null;
+        const localFleetKey =
+          baseHash !== null
+            ? `${environmentId}:${baseHash}`
+            : `${environmentId}:${hashLocal(`${source.id}:${account.id}`)}`;
         directRefs.push({
           kind: "hub",
           environmentId,
@@ -419,39 +420,72 @@ export function mergeFleetPresentations(
           resolvedIdentity,
           baseHash,
           exactKey,
+          localFleetKey,
           usable: hasUsableWindows(account.usageLimits),
           ageMs: directAgeMs(environmentId, account.usageLimits.checkedAt),
+          windows: account.usageLimits.windows,
         });
       }
     }
   }
 
-  // Proven account matching only: exact key first, then compatible workspace match by shared base
-  // hash (never guessing across different logins or conflicting workspaces).
+  // Proven account matching only: exact proven identity first, then compatible workspace match by
+  // shared base hash (never guessing across different logins, anonymous slots, or ambiguous workspaces).
   const matchedFleetKeys = new Set<string>();
   const directMatchByRefKey = new Map<string, ForkFleetUsageAccount>();
   const refByRefKey = new Map(directRefs.map((ref) => [ref.refKey, ref]));
 
+  const suppressLocalFleetEcho = (ref: DirectRef) => {
+    const local = fleetByKey.get(ref.localFleetKey);
+    if (
+      local &&
+      local.driver === ref.driver &&
+      local.machines.every((machine) => machine.environmentId === ref.environmentId)
+    ) {
+      matchedFleetKeys.add(local.key);
+    }
+  };
+
   for (const ref of directRefs) {
-    const exact = fleetByKey.get(ref.exactKey);
-    if (exact && exact.driver === ref.driver) {
-      directMatchByRefKey.set(ref.refKey, exact);
-      matchedFleetKeys.add(exact.key);
+    if (ref.resolvedIdentity === null) {
+      // Unproven (anonymous slot or ambiguous workspace): never overlay cached fleet windows onto
+      // this direct row, and suppress this directly connected host's own local-only cached entry
+      // from spawning a duplicate synthetic bar in Pass 3.
+      suppressLocalFleetEcho(ref);
       continue;
     }
-    if (ref.base === null || ref.baseHash === null || ref.resolvedIdentity === null) continue;
+    const fleetWorkspacesForBase =
+      ref.baseHash === null
+        ? []
+        : answer.accounts.filter(
+            (account) =>
+              account.driver === ref.driver &&
+              account.base === ref.baseHash &&
+              account.key !== ref.baseHash,
+          );
+    const ambiguousBareBase =
+      ref.workspaceId === undefined &&
+      ref.resolvedIdentity === ref.base &&
+      fleetWorkspacesForBase.length > 1;
+    if (ambiguousBareBase) {
+      suppressLocalFleetEcho(ref);
+      continue;
+    }
+    if (ref.exactKey !== null) {
+      const exact = fleetByKey.get(ref.exactKey);
+      if (exact && exact.driver === ref.driver) {
+        directMatchByRefKey.set(ref.refKey, exact);
+        matchedFleetKeys.add(exact.key);
+        continue;
+      }
+    }
+    if (ref.base === null || ref.baseHash === null) continue;
     const directWorkspaceCount = workspaces.get(ref.base)?.size ?? 0;
 
     // Direct has a single workspace for this login; fleet reported the same login without one.
     if (directWorkspaceCount === 1 && ref.resolvedIdentity !== ref.base) {
       const baseOnly = fleetByKey.get(ref.baseHash);
-      const hasConflictingFleetWorkspace = answer.accounts.some(
-        (account) =>
-          account.driver === ref.driver &&
-          account.base === ref.baseHash &&
-          account.key !== ref.baseHash,
-      );
-      if (baseOnly && baseOnly.driver === ref.driver && !hasConflictingFleetWorkspace) {
+      if (baseOnly && baseOnly.driver === ref.driver && fleetWorkspacesForBase.length === 0) {
         directMatchByRefKey.set(ref.refKey, baseOnly);
         matchedFleetKeys.add(baseOnly.key);
       }
@@ -483,11 +517,15 @@ export function mergeFleetPresentations(
   const noteByRowKey = new Map<string, string>();
 
   for (const [rowKey, refs] of refsByRowKey) {
-    let bestDirect: { label: string; ageMs: number | null } | null = null;
+    let bestDirect: {
+      label: string;
+      ageMs: number | null;
+      windows: ServerProviderUsageLimits["windows"];
+    } | null = null;
     for (const ref of refs) {
       if (!ref.usable) continue;
       if (bestDirect === null || isMoreRecentAge(ref.ageMs, bestDirect.ageMs)) {
-        bestDirect = { label: ref.envLabel, ageMs: ref.ageMs };
+        bestDirect = { label: ref.envLabel, ageMs: ref.ageMs, windows: ref.windows };
       }
     }
     let bestFleet: FreshFleetAccount | null = null;
@@ -502,7 +540,13 @@ export function mergeFleetPresentations(
     const fleetWins =
       bestFleet !== null &&
       (bestDirect === null || isMoreRecentAge(bestFleet.ageMs, bestDirect.ageMs));
-    decisionByRowKey.set(rowKey, { hasUsableDirect, fleetWins, bestFleet });
+    const winningWindows =
+      fleetWins && bestFleet !== null
+        ? bestFleet.windows
+        : bestDirect !== null
+          ? bestDirect.windows
+          : null;
+    decisionByRowKey.set(rowKey, { hasUsableDirect, winningWindows });
 
     if (fleetWins && bestFleet !== null) {
       noteByRowKey.set(rowKey, formatReadingNote(bestFleet.readFrom.label, bestFleet.ageMs));
@@ -548,25 +592,27 @@ export function mergeFleetPresentations(
       let nextProvider = provider;
 
       if (
-        decision?.fleetWins &&
-        decision.bestFleet !== null &&
+        decision !== undefined &&
+        decision.winningWindows !== null &&
         (ref.usable || !decision.hasUsableDirect)
       ) {
         if (ref.usable) {
-          nextProvider = {
-            ...provider,
-            usageLimits: {
-              ...provider.usageLimits,
-              windows: decision.bestFleet.windows,
-            },
-          };
+          if (provider.usageLimits.windows !== decision.winningWindows) {
+            nextProvider = {
+              ...provider,
+              usageLimits: {
+                ...provider.usageLimits,
+                windows: decision.winningWindows,
+              },
+            };
+          }
         } else {
           const { unavailable: _u, needsUsageAccess: _n, ...restLimits } = provider.usageLimits;
           nextProvider = {
             ...provider,
             usageLimits: {
               ...restLimits,
-              windows: decision.bestFleet.windows,
+              windows: decision.winningWindows,
             },
           };
         }
@@ -633,27 +679,30 @@ export function mergeFleetPresentations(
         if (!ref) return account;
         const decision = decisionByRowKey.get(ref.rowKey);
         if (
-          decision?.fleetWins &&
-          decision.bestFleet !== null &&
+          decision !== undefined &&
+          decision.winningWindows !== null &&
           (ref.usable || !decision.hasUsableDirect)
         ) {
           if (ref.usable) {
+            if (account.usageLimits.windows !== decision.winningWindows) {
+              return {
+                ...account,
+                usageLimits: {
+                  ...account.usageLimits,
+                  windows: decision.winningWindows,
+                },
+              };
+            }
+          } else {
+            const { unavailable: _u, needsUsageAccess: _n, ...restLimits } = account.usageLimits;
             return {
               ...account,
               usageLimits: {
-                ...account.usageLimits,
-                windows: decision.bestFleet.windows,
+                ...restLimits,
+                windows: decision.winningWindows,
               },
             };
           }
-          const { unavailable: _u, needsUsageAccess: _n, ...restLimits } = account.usageLimits;
-          return {
-            ...account,
-            usageLimits: {
-              ...restLimits,
-              windows: decision.bestFleet.windows,
-            },
-          };
         }
         return account;
       }),
@@ -774,9 +823,14 @@ export function mergeFleetPresentations(
     for (const machine of account.machines) machinesWithAccount.add(machine.environmentId);
   }
   for (const [environmentId, presentation] of presentations) {
+    const hasHubAccount = (presentation.serverConfig?.usageLimitSources ?? []).some(
+      (source) =>
+        source.accounts.length > 0 ||
+        (source.kind === "http" && (source.quotaAccounts?.length ?? 0) > 0),
+    );
     if (
       providersWithLimits(presentation.serverConfig?.providers ?? []).length > 0 ||
-      (presentation.serverConfig?.usageLimitSources?.length ?? 0) > 0
+      hasHubAccount
     ) {
       machinesWithAccount.add(environmentId);
     }

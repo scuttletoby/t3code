@@ -72,24 +72,32 @@ const ageOf = (
   reading: ForkUsageReading,
   last: NonNullable<MachineRound["last"]>,
   answeredAt: number,
-) => {
+): number | null => {
   const checkedAt = Date.parse(reading.checkedAt);
-  const atRead = Number.isFinite(checkedAt) ? Math.max(0, last.snapshot.readAt - checkedAt) : 0;
+  if (!Number.isFinite(checkedAt)) return null;
+  const atRead = Math.max(0, last.snapshot.readAt - checkedAt);
   return atRead + Math.max(0, answeredAt - last.receivedAt);
+};
+
+const compareAge = (a: number | null, b: number | null): number => {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a - b;
 };
 
 interface Seen {
   readonly machine: ForkFleetMachineRef;
   readonly reading: ForkUsageReading;
   readonly shared: boolean;
-  readonly ageMs: number;
+  readonly ageMs: number | null;
   /** The machine answered this round with this reading. */
   readonly current: boolean;
   readonly silentReason: string | null;
 }
 
 const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccount => {
-  const byAge = seen.toSorted((a, b) => a.ageMs - b.ageMs);
+  const byAge = seen.toSorted((a, b) => compareAge(a.ageMs, b.ageMs));
   const named = byAge.find((entry) => entry.current) ?? byAge[0]!;
   const sharedBase = seen.find((entry) => entry.shared && entry.reading.base !== undefined)?.reading
     .base;
@@ -105,8 +113,11 @@ const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccoun
     machines,
   };
   const fresh = byAge.find(
-    (entry) =>
-      entry.current && entry.reading.unavailable === undefined && entry.ageMs <= STALE_AFTER_MS,
+    (entry): entry is Seen & { readonly ageMs: number } =>
+      entry.current &&
+      entry.reading.unavailable === undefined &&
+      entry.ageMs !== null &&
+      entry.ageMs <= STALE_AFTER_MS,
   );
   if (fresh !== undefined) {
     return {
@@ -118,14 +129,19 @@ const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccoun
     };
   }
   const unavailable = byAge.find((entry) => entry.current && entry.reading.unavailable);
-  const stale = byAge.find((entry) => entry.current);
+  const stale = byAge.find(
+    (entry): entry is Seen & { readonly ageMs: number } => entry.current && entry.ageMs !== null,
+  );
+  const unknownAge = byAge.find((entry) => entry.current && entry.ageMs === null);
   const silent = byAge.find((entry) => !entry.current);
   const reason =
     unavailable !== undefined
       ? `${unavailable.machine.label}: ${unavailable.reading.unavailable}`
       : stale !== undefined
         ? `Last read ${minutes(stale.ageMs)} ago on ${stale.machine.label}, too old to show.`
-        : `${silent!.machine.label} did not answer: ${silent!.silentReason ?? REASON_NEVER_ANSWERED}`;
+        : unknownAge !== undefined
+          ? `${unknownAge.machine.label} reported an unreadable reading timestamp.`
+          : `${silent!.machine.label} did not answer: ${silent!.silentReason ?? REASON_NEVER_ANSWERED}`;
   return { ...base, state: "unknown", reason, windows: [] };
 };
 

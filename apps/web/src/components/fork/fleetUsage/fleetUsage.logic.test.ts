@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  UsageLimitSourceId,
   type ForkFleetUsageAnswer,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -26,6 +27,9 @@ const HOUR = 60 * MINUTE;
 
 const hashShared = (identity: string) =>
   bytesToHex(sha256(new TextEncoder().encode(`t3-fleet-usage\n${identity}`))).slice(0, 32);
+
+const hashLocal = (localId: string) =>
+  bytesToHex(sha256(new TextEncoder().encode(`t3-fleet-usage-local\n${localId}`))).slice(0, 32);
 
 const makeProvider = (over: Partial<ServerProvider> = {}): ServerProvider => ({
   instanceId: ProviderInstanceId.make("claude"),
@@ -243,22 +247,75 @@ describe("mergeFleetPresentations", () => {
     const cases = [
       {
         label: "login switch on same host",
-        direct: makeProvider({
-          auth: { status: "authenticated", email: "new@example.com", label: "Max" },
-        }),
+        direct: [
+          makeProvider({
+            auth: { status: "authenticated", email: "new@example.com", label: "Max" },
+          }),
+        ],
         fleetKey: hashShared("claudeAgent:old@example.com"),
+        machines: [desk, laptop],
+        readFrom: laptop,
+        expectTotalAccounts: 2,
       },
       {
         label: "different workspace on same email",
-        direct: makeProvider({
-          auth: {
-            status: "authenticated",
-            email: "person@example.com",
-            workspaceId: "ws-new",
-            label: "Max",
-          },
-        }),
+        direct: [
+          makeProvider({
+            auth: {
+              status: "authenticated",
+              email: "person@example.com",
+              workspaceId: "ws-new",
+              label: "Max",
+            },
+          }),
+        ],
         fleetKey: hashShared("claudeAgent:person@example.com:ws-old"),
+        machines: [desk, laptop],
+        readFrom: laptop,
+        expectTotalAccounts: 2,
+      },
+      {
+        label: "anonymous slot without email or fingerprint",
+        direct: [
+          makeProvider({
+            auth: { status: "authenticated", label: "Max" },
+          }),
+        ],
+        fleetKey: `${deskId}:${hashLocal("claude")}`,
+        machines: [desk],
+        readFrom: desk,
+        expectTotalAccounts: 1,
+      },
+      {
+        label: "ambiguous workspace without workspaceId",
+        direct: [
+          makeProvider({
+            instanceId: ProviderInstanceId.make("claude-ws1"),
+            auth: {
+              status: "authenticated",
+              email: "person@example.com",
+              workspaceId: "ws-1",
+              label: "Max",
+            },
+          }),
+          makeProvider({
+            instanceId: ProviderInstanceId.make("claude-ws2"),
+            auth: {
+              status: "authenticated",
+              email: "person@example.com",
+              workspaceId: "ws-2",
+              label: "Max",
+            },
+          }),
+          makeProvider({
+            instanceId: ProviderInstanceId.make("claude"),
+            auth: { status: "authenticated", email: "person@example.com", label: "Max" },
+          }),
+        ],
+        fleetKey: `${deskId}:${hashShared("claudeAgent:person@example.com")}`,
+        machines: [desk],
+        readFrom: desk,
+        expectTotalAccounts: 3,
       },
     ];
 
@@ -268,21 +325,21 @@ describe("mergeFleetPresentations", () => {
           {
             ...baseAccount,
             key: row.fleetKey,
-            machines: [desk, laptop],
-            readFrom: laptop,
+            machines: row.machines,
+            readFrom: row.readFrom,
             ageMs: MINUTE,
             windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 12 }],
           },
         ],
       });
       const { presentations } = mergeFleetPresentations(
-        directPresentations([row.direct]),
+        directPresentations(row.direct),
         fleet,
         NOW,
       );
-      const directAccount = collectLimitAccounts(presentations).find(
-        (a) => a.key === `${deskId}:claude`,
-      );
+      const accounts = collectLimitAccounts(presentations);
+      expect(accounts, row.label).toHaveLength(row.expectTotalAccounts);
+      const directAccount = accounts.find((a) => a.key === `${deskId}:claude`);
       expect(directAccount?.limits.windows[0]?.usedPercent, row.label).toBe(70);
     }
 
@@ -406,6 +463,72 @@ describe("mergeFleetPresentations", () => {
     const firstRead = receiveFleetUsage(null, answer(), NOW);
     const reread = receiveFleetUsage(firstRead, answer(), NOW + 4 * MINUTE);
     expect(reread.receivedAt).toBe(NOW);
+
+    // Two direct hosts with clock skew: older host (3 min old) has an 8-minute clock lead, newer
+    // host (1 min old) has no skew, and fleet is 5 min old. Bar windows and note must both reflect
+    // the newer direct host while preserving original direct timestamps for credit/redemption.
+    const secondId = EnvironmentId.make("second");
+    const olderSkewedHost = makeProvider({
+      instanceId: ProviderInstanceId.make("claude-older"),
+      checkedAt: new Date(NOW + 8 * MINUTE - 3 * MINUTE).toISOString(),
+      usageLimits: {
+        checkedAt: new Date(NOW + 8 * MINUTE - 3 * MINUTE).toISOString(),
+        windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 80 }],
+        resetCredits: { availableCount: 1, nextCreditId: "credit-older" },
+      },
+    });
+    const newerHost = makeProvider({
+      instanceId: ProviderInstanceId.make("claude-newer"),
+      checkedAt: new Date(NOW - MINUTE).toISOString(),
+      usageLimits: {
+        checkedAt: new Date(NOW - MINUTE).toISOString(),
+        windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 22 }],
+        resetCredits: { availableCount: 0 },
+      },
+    });
+    const twoSkewedDirects: LimitPresentations = new Map([
+      [
+        deskId,
+        { entry: { target: { label: "Desk" } }, serverConfig: { providers: [olderSkewedHost] } },
+      ],
+      [
+        secondId,
+        { entry: { target: { label: "Second" } }, serverConfig: { providers: [newerHost] } },
+      ],
+    ]);
+    const fiveMinFleet = received({
+      answeredAt: NOW + 8 * MINUTE,
+      accounts: [
+        {
+          ...baseAccount,
+          key: hashShared(identity),
+          machines: [
+            { environmentId: deskId, label: "Desk" },
+            { environmentId: secondId, label: "Second" },
+            laptop,
+          ],
+          readFrom: laptop,
+          ageMs: 5 * MINUTE,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 50 }],
+        },
+      ],
+    });
+    const skewedDirectMerge = mergeFleetPresentations(twoSkewedDirects, fiveMinFleet, NOW, {
+      selectedEnvironmentIds: null,
+      hiddenDrivers: new Set(),
+      serverNow: (envId, clientNow) => (envId === deskId ? clientNow + 8 * MINUTE : clientNow),
+    });
+    const [skewedDirectWinner] = collectLimitAccounts(skewedDirectMerge.presentations);
+    expect(skewedDirectWinner?.limits.windows[0]?.usedPercent).toBe(22);
+    expect(skewedDirectMerge.notes.get(skewedDirectWinner!.key)).toBe("on Second, 1 min ago");
+    expect(skewedDirectWinner?.limits.resetCredits).toEqual({
+      availableCount: 1,
+      nextCreditId: "credit-older",
+    });
+    expect(skewedDirectWinner?.redeem).toEqual({
+      environmentId: deskId,
+      input: { instanceId: "claude-older" },
+    });
   });
 
   it("keeps original direct timestamps for reset-credit and redemption selection when fleet windows win", () => {
@@ -499,7 +622,34 @@ describe("mergeFleetPresentations", () => {
 
     // Desk is already earlier in presentations than Laptop (readFrom), so upstream pools Codex
     // under Desk's synthetic provider key; the reading note must attach to that final key.
-    const { presentations, notes } = mergeFleetPresentations(directPresentations(), fleet, NOW);
+    // Old box is also directly connected with an empty hub source: its version reason must still
+    // surface instead of being hidden behind the empty hub notice.
+    const directWithEmptyHubOnOldBox: LimitPresentations = new Map([
+      ...directPresentations(),
+      [
+        oldBoxId,
+        {
+          entry: { target: { label: "Old box" } },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: [
+              {
+                id: UsageLimitSourceId.make("empty-hub"),
+                kind: "cliproxy",
+                label: "Local Hub",
+                checkedAt: new Date(NOW).toISOString(),
+                accounts: [],
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+    const { presentations, notes } = mergeFleetPresentations(
+      directWithEmptyHubOnOldBox,
+      fleet,
+      NOW,
+    );
     const codex = collectLimitAccounts(presentations).find((a) => a.driver === "codex");
     expect(codex).toBeDefined();
     expect(notes.get(codex!.key)).toBe("on Laptop, 4 min ago");
