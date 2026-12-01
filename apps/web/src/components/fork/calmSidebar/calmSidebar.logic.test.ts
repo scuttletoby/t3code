@@ -5,7 +5,13 @@ import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-r
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { calmGroupText, calmHiddenKeys, calmSidebarView, calmThreadKey } from "./calmSidebar.logic";
+import {
+  calmGroupText,
+  calmHiddenKeys,
+  calmSidebarView,
+  calmThreadKey,
+  includeKeptAssistants,
+} from "./calmSidebar.logic";
 
 const local = EnvironmentId.make("local");
 const game = ProjectId.make("project-game");
@@ -109,6 +115,30 @@ describe("calm sidebar view", () => {
       ["game-lead", "orchestrator"],
     ]);
     expect(calm.folded.map((thread) => thread.id)).toEqual(["worker", "waiting"]);
+    // With assistant.enabled off (pointer preserved), calm on folds the assistant as a plain thread.
+    const assistantOff = view({ assistantOn: new Set() });
+    if (assistantOff.kind !== "calm") throw new Error("expected the calm view");
+    expect(assistantOff.roleRows.map((row) => [row.thread.id, row.role])).toEqual([
+      ["game-lead", "orchestrator"],
+    ]);
+    expect(assistantOff.folded.map((thread) => thread.id)).toEqual([
+      "worker",
+      "waiting",
+      "assistant",
+    ]);
+    // Under a project scope that excludes the assistant's project, calm-on still keeps it on top.
+    const scoped = includeKeptAssistants(
+      [gameLead, worker],
+      LIST,
+      roles("assistant", { [game]: "game-lead" }),
+      new Set([local]),
+    );
+    expect(scoped.map((thread) => thread.id)).toEqual(["assistant", "game-lead", "worker"]);
+    expect(
+      includeKeptAssistants([gameLead, worker], LIST, roles("assistant"), new Set()).map(
+        (thread) => thread.id,
+      ),
+    ).toEqual(["game-lead", "worker"]);
   });
 
   it("the waiting count counts the folded threads that wait on the person, not the shelves'", () => {

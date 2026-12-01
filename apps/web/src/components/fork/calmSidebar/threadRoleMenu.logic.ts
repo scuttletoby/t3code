@@ -45,12 +45,13 @@ const holderTitle = (title: string | null | undefined): string => title ?? "a th
 /**
  * The role entry's state, or `undefined` for no entry: the client may not change settings, the
  * server's settings are not loaded (or predate roles), the thread is a sub-agent, side chat,
- * delegated task or deleted (the server refuses a role for those), or it is the assistant (by the
- * pointer, also while it is archived), which T3 keeps.
+ * delegated task or deleted (the server refuses a role for those), or it is the active assistant
+ * (`assistantEnabled` on and named by `roles.assistant`, also while archived), which T3 keeps.
  */
 export function threadRoleMenuState(input: {
   readonly thread: RoleMenuThread | null;
   readonly roles: ThreadRoles | null | undefined;
+  readonly assistantEnabled?: boolean;
   readonly canWriteSettings: boolean;
   readonly titleOf: (threadId: string) => string | null;
 }): ThreadRoleMenuState | undefined {
@@ -58,7 +59,9 @@ export function threadRoleMenuState(input: {
   if (!input.canWriteSettings || thread === null || roles == null) return undefined;
   if (!isListedThreadLineage(thread.lineage) || thread.delegatedFrom != null) return undefined;
   if (thread.deletedAt != null) return undefined;
-  if (roles.assistant != null && roles.assistant === thread.id) return undefined;
+  if (input.assistantEnabled === true && roles.assistant != null && roles.assistant === thread.id) {
+    return undefined;
+  }
   const orchestrators: Readonly<Record<string, string>> = roles.orchestrators ?? {};
   const projectHolder = orchestrators[thread.projectId] ?? null;
   return {

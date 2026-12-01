@@ -45,14 +45,20 @@ export const AssistantKeeperSave = Context.Reference<boolean>("t3/fork/assistant
  * Why a save must be refused, or `undefined`: while `next` has the assistant on, a save that moves
  * or clears `threadRoles.assistant` is the keeper's alone. A save that keeps the pointer, or one
  * that switches the assistant off, passes; the pointer and its thread then stay as they are.
+ * A keeper save is refused if the assistant was switched off before the save ran.
  */
 export const assistantPointerSaveProblem = Effect.fn("AssistantKeep.pointerSaveProblem")(function* (
-  current: Pick<ServerSettings, "threadRoles">,
+  current: Pick<ServerSettings, "threadRoles" | "assistant">,
   next: Pick<ServerSettings, "threadRoles" | "assistant">,
 ) {
+  if (yield* AssistantKeeperSave) {
+    if (!current.assistant.enabled || !next.assistant.enabled) {
+      return "assistant was switched off before the keeper saved its pointer.";
+    }
+    return undefined;
+  }
   if (!next.assistant.enabled) return undefined;
   if (next.threadRoles.assistant === current.threadRoles.assistant) return undefined;
-  if (yield* AssistantKeeperSave) return undefined;
   return "threadRoles.assistant is kept by T3 while the assistant is on (assistant.enabled): it makes the assistant's thread itself and it cannot be moved or removed. Switch the assistant off to change it.";
 });
 
@@ -61,6 +67,7 @@ const KEPT_COMMANDS: Partial<Record<OrchestrationV2ServerCommand["type"], string
   "thread.archive": "archived",
   "thread.delete": "deleted",
   "thread.settle": "settled",
+  "thread.auto-settle": "settled",
 };
 
 /**
@@ -207,12 +214,17 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
     if (modelSelection === null) return { _tag: "NoModel" } as AssistantKeeperOutcome;
     // The safe order: the pick, the thread, then the role. A stop after any step leaves at most
     // an "Assistant" thread on the narrow profile, which the next run adopts.
+    const hadPick = Object.hasOwn(current.mcpThreadProfiles, threadId);
     yield* pick(threadId);
     const created = yield* ports.create(threadId, yield* ports.scratchProject, modelSelection);
     if (created === "used") {
       // Made meanwhile by another process on the same database: that one. Else deleted: the next.
       const again = yield* ports.thread(threadId);
       if (again !== null && usable(again)) return yield* keep(threadId, again, true);
+      if (!hadPick && picked.has(threadId)) {
+        yield* ports.save({ mcpThreadProfiles: { [threadId]: null } }, false);
+        picked.delete(threadId);
+      }
       continue;
     }
     yield* ports.save({ threadRoles: { assistant: threadId } }, true);

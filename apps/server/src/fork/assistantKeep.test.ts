@@ -1,4 +1,6 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CommandId,
   type OrchestrationV2ServerCommand,
   ProjectId,
   ProviderDriverKind,
@@ -12,9 +14,14 @@ import {
 } from "@t3tools/contracts";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { assert, describe, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import type * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import type { ServerSettingsService } from "../serverSettings.ts";
 import {
   AssistantKeeperError,
   AssistantKeeperSave,
@@ -24,6 +31,7 @@ import {
   assistantPointerSaveProblem,
   ensureAssistant,
 } from "./assistantKeep.ts";
+import { skipAutoSettleOfKeptAssistant } from "./assistantKeeper.ts";
 
 const decodeSettings = Schema.decodeUnknownSync(ServerSettings);
 const SCRATCH = ProjectId.make("project-scratch");
@@ -66,7 +74,13 @@ function fakeServer(input: {
         if (patch.threadRoles !== undefined && input.pointerFails === true) {
           return yield* new AssistantKeeperError({ step: "save", detail: "stopped" });
         }
-        state.steps.push(patch.threadRoles === undefined ? "pick" : "point");
+        state.steps.push(
+          patch.threadRoles !== undefined
+            ? "point"
+            : Object.values(patch.mcpThreadProfiles ?? {}).includes(null as never)
+              ? "unpick"
+              : "pick",
+        );
         state.settings = next;
       }),
     // As the server reads it: a deleted thread reads as none, but its id stays used.
@@ -187,6 +201,7 @@ describe("assistant keeper", () => {
             "pick",
             "scratch",
             "used t3-assistant",
+            "unpick",
             "pick",
             "scratch",
             "create t3-assistant-2",
@@ -217,6 +232,10 @@ describe("assistant keeper", () => {
         assert.strictEqual(text, entry.outcome, entry.name);
         assert.deepStrictEqual(entry.server.state.steps, entry.steps, entry.name);
       }
+      // Skipping a deleted fixed id cleans up its temporary pick so no stale entry remains.
+      assert.deepStrictEqual(cases[4]!.server.state.settings.mcpThreadProfiles, {
+        "t3-assistant-2": "assistant",
+      });
     }),
   );
 
@@ -250,6 +269,8 @@ describe("assistant keeper", () => {
       assert.include(String(yield* problem(on, moved(on, "b"))), "kept by T3");
       assert.include(String(yield* problem(on, moved(on, null))), "kept by T3");
       assert.isUndefined(yield* problem(on, moved(on, "b"), true));
+      // Mid-run toggle race: if the person switched assistant off before the keeper saved, refuse.
+      assert.include(String(yield* problem(off, moved(off, "b"), true)), "switched off");
       assert.isUndefined(yield* problem(off, moved(off, "b")));
       // Switching it off keeps the pointer; any other save leaves it alone.
       const switchedOff = applyServerSettingsPatch(on, { assistant: { enabled: false } });
@@ -271,6 +292,7 @@ describe("the kept assistant's thread", () => {
       [command("thread.archive"), on, "archived"],
       [command("thread.delete"), on, "deleted"],
       [command("thread.settle"), on, "settled"],
+      [command("thread.auto-settle"), on, "settled"],
       [command("thread.metadata.update", { title: "New" }), on, "renamed"],
       [command("thread.metadata.update", { regenerateTitle: true }), on, "renamed"],
       // Other changes, other threads, or the assistant off: as upstream.
@@ -278,8 +300,10 @@ describe("the kept assistant's thread", () => {
       [command("thread.unarchive"), on, null],
       [command("thread.pin"), on, null],
       [command("thread.archive", {}, "b"), on, null],
+      [command("thread.auto-settle", {}, "b"), on, null],
       [command("thread.archive"), off, null],
       [command("thread.delete"), off, null],
+      [command("thread.auto-settle"), off, null],
     ];
     for (const [cmd, settings, refused] of rows) {
       const problem = assistantCommandProblem(cmd, settings);
@@ -321,4 +345,61 @@ describe("the kept assistant's thread", () => {
     } as Partial<ServerProvider>);
     assert.isNull(assistantModelSelection([off, gone]));
   });
+
+  it.effect(
+    "automatic settlement worker skips thread.auto-settle on the kept assistant, never other threads",
+    () =>
+      Effect.gen(function* () {
+        const sent: Array<string> = [];
+        let settings = decodeSettings({
+          assistant: { enabled: true },
+          threadRoles: { assistant: "t3-assistant" },
+        });
+        const upstream = {
+          dispatch: (cmd: OrchestrationV2ServerCommand) =>
+            Effect.sync(() => {
+              sent.push(`${cmd.type}:${"threadId" in cmd ? cmd.threadId : ""}`);
+              return { sequence: sent.length, storedEvents: [] };
+            }),
+        } as unknown as Orchestrator.OrchestratorV2["Service"];
+        const settingsService = {
+          getSettings: Effect.sync(() => settings),
+        } as unknown as ServerSettingsService["Service"];
+        const wrapped = skipAutoSettleOfKeptAssistant(upstream, settingsService);
+        const autoSettle = (threadId: string) =>
+          ({
+            type: "thread.auto-settle",
+            commandId: CommandId.make(`cmd:${threadId}`),
+            threadId: ThreadId.make(threadId),
+            snapshotAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+          }) as unknown as OrchestrationV2ServerCommand;
+        // Kept assistant while on: skipped cleanly (nothing dispatched).
+        assert.deepStrictEqual(yield* wrapped.dispatch(autoSettle("t3-assistant")), {
+          sequence: 0,
+          storedEvents: [],
+        });
+        assert.deepStrictEqual(sent, []);
+        // Normal thread: dispatched as upstream.
+        yield* wrapped.dispatch(autoSettle("thread-other"));
+        // Assistant switched off: pointer preserved, auto-settle passes through again.
+        settings = decodeSettings({
+          assistant: { enabled: false },
+          threadRoles: { assistant: "t3-assistant" },
+        });
+        yield* wrapped.dispatch(autoSettle("t3-assistant"));
+        assert.deepStrictEqual(sent, [
+          "thread.auto-settle:thread-other",
+          "thread.auto-settle:t3-assistant",
+        ]);
+        // server.ts wires layerThreadSettlementWorker under ForkLayers.handoffThreadsSkipIdleCompaction.
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const server = yield* fs.readFileString(
+          yield* path.fromFileUrl(new URL("../server.ts", import.meta.url)),
+        );
+        const start = server.indexOf("const layerRuntimeCoreDependenciesBase = Layer.mergeAll(");
+        const pipe = server.indexOf("\n).pipe(\n", start) + 1;
+        assert.match(server.slice(start, pipe), /^\s*layerThreadSettlementWorker,$/m);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

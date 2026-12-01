@@ -28,12 +28,12 @@ Settings shows which thread it is, with **Open**.
 - The thread sits at the top of the sidebar under the heading Assistant, with the assistant's round
   face (a white ball with two black oval eyes, drawn in the app), also with the calm view off; with
   calm on it is the first role row, as before. A search shows the list as it is.
-- It cannot be archived, deleted, settled or renamed: the server refuses those commands for it from
-  every client, agent and tool, with a text that says to switch the assistant off first. The thread
-  menu has no Role entry for it, and the server refuses a settings save that moves or clears
-  `threadRoles.assistant` (only the keeper's own save may). The menus still show Archive, Delete,
-  Settle and Rename for it for now (hiding them needs new lines in upstream files, a later pull
-  request); the server refuses each.
+- It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
+  those commands for it from every client, agent and tool (and automatic settlement skips it), with
+  a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
+  the server refuses a settings save that moves or clears `threadRoles.assistant` (only the keeper's
+  own save may). The menus still show Archive, Delete, Settle and Rename for it for now (hiding them
+  needs new lines in upstream files, a later pull request); the server refuses each.
 - If it goes missing anyway (its project deleted, a restored database without it), the keeper makes
   it again; an archived one is unarchived.
 
@@ -180,8 +180,9 @@ only when the one before was deleted (a deleted thread's id cannot be used again
 the settings again, and runs one at a time.
 
 - **Made twice:** cannot happen. A second trigger waits for the first run; a run after a stop finds
-  the thread the first one made (by its fixed id) and points at it instead of making another. Its
-  create command has a fixed id too, so a repeat replays it.
+  the thread the first one made (by its fixed id) and points at it instead of making another. A
+  concurrent create on the same fixed thread id is refused by the orchestrator (command ids are
+  never reused, so a deleted thread's receipt is never replayed).
 - **Stops half-way:** after the pick only, the next run makes the thread. After the thread is made
   but before the role, the next run finds it and names it the assistant.
 - **A second machine:** each server keeps its own settings, so a machine makes an assistant only if

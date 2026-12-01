@@ -184,8 +184,9 @@ export function resolveHandoffSettings(
 }
 
 /**
- * The role a thread holds in `threadRoles`: the assistant, or its own project's orchestrator. The
- * caller checks the thread is there and not archived (the handoff's read does).
+ * The role a thread holds in `threadRoles`: the assistant (only while `assistantEnabled` is on),
+ * or its own project's orchestrator. The caller checks the thread is there and not archived (the
+ * handoff's read does).
  */
 export function holdsThreadRole(
   roles: {
@@ -193,8 +194,9 @@ export function holdsThreadRole(
     readonly orchestrators: { readonly [projectId: string]: string };
   },
   thread: { readonly id: string; readonly projectId: string },
+  assistantEnabled = true,
 ): HandoffThreadRole {
-  if (roles.assistant === thread.id) return "assistant";
+  if (assistantEnabled && roles.assistant === thread.id) return "assistant";
   return Object.hasOwn(roles.orchestrators, thread.projectId) &&
     roles.orchestrators[thread.projectId] === thread.id
     ? "orchestrator"

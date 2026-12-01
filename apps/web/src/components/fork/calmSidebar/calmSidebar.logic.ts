@@ -52,23 +52,67 @@ function inFoldedShelf(thread: EnvironmentThreadShell, now: string): boolean {
 }
 
 /**
- * The calm view of `visible`, the threads the sidebar lists (with calm on: scope applied, no
- * archived or child rows; off: every listed thread, so the kept assistant shows in any scope).
- * `roles` are the resolved roles of every server.
+ * Adds any kept assistant (which lives in Scratch) excluded only by a project scope, so calm-on
+ * keeps the assistant on top under any project scope just as calm-off does.
+ */
+export function includeKeptAssistants(
+  scopedVisible: ReadonlyArray<EnvironmentThreadShell>,
+  listedThreads: ReadonlyArray<EnvironmentThreadShell>,
+  roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
+  assistantOn: ReadonlySet<EnvironmentId>,
+): ReadonlyArray<EnvironmentThreadShell> {
+  if (assistantOn.size === 0) return scopedVisible;
+  const seen = new Set(scopedVisible.map(calmThreadKey));
+  const extras = listedThreads.filter(
+    (thread) =>
+      !seen.has(calmThreadKey(thread)) &&
+      assistantOn.has(thread.environmentId) &&
+      threadRole(thread, roles.get(thread.environmentId)) === "assistant",
+  );
+  return extras.length === 0 ? scopedVisible : [...extras, ...scopedVisible];
+}
+
+/** Drops the assistant role for any server whose assistant is off when `assistantOn` is given. */
+function rolesForCalm(
+  roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
+  assistantOn: ReadonlySet<EnvironmentId> | undefined,
+): ReadonlyMap<EnvironmentId, ResolvedThreadRoles> {
+  if (assistantOn === undefined) return roles;
+  const filtered = new Map<EnvironmentId, ResolvedThreadRoles>();
+  for (const [environmentId, value] of roles) {
+    if (value.assistant !== null && !assistantOn.has(environmentId)) {
+      if (value.orchestrators.size > 0) {
+        filtered.set(environmentId, { assistant: null, orchestrators: value.orchestrators });
+      }
+    } else {
+      filtered.set(environmentId, value);
+    }
+  }
+  return filtered;
+}
+
+/**
+ * The calm view of `visible`, the threads the sidebar lists (with calm on: scope applied plus any
+ * kept assistant, no archived or child rows; off: every listed thread, so the kept assistant shows
+ * in any scope). `roles` are the resolved roles of every server.
  */
 export function calmSidebarView(input: {
   readonly visible: ReadonlyArray<EnvironmentThreadShell>;
   readonly roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>;
   readonly enabled: boolean;
   readonly searching: boolean;
-  /** The servers whose assistant is on (`assistant.enabled`): with calm off, its thread is on top. */
+  /** The servers whose assistant is on (`assistant.enabled`); off hides the assistant row in both views. */
   readonly assistantOn?: ReadonlySet<EnvironmentId>;
   /** For "snoozed now"; the clock by default. */
   readonly now?: string;
 }): CalmSidebarView {
   if (input.searching) return { kind: "off" };
   if (!input.enabled) return keptAssistantView(input);
-  const partition = calmPartition(input.visible, input.roles, input.enabled);
+  const partition = calmPartition(
+    input.visible,
+    rolesForCalm(input.roles, input.assistantOn),
+    input.enabled,
+  );
   if (partition.kind !== "calm") return { kind: partition.kind };
   const now = input.now ?? new Date().toISOString();
   const folded = partition.otherThreads.filter((thread) => !inFoldedShelf(thread, now));

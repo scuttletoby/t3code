@@ -18,6 +18,7 @@ import {
   calmListRows,
   calmSidebarView,
   calmThreadKey,
+  includeKeptAssistants,
   type CalmSidebarView,
 } from "./calmSidebar.logic";
 import type { Top } from "./calmSidebarList";
@@ -54,10 +55,15 @@ export function useForkCalmSidebar(input: {
   const [expanded, setExpanded] = useLocalStorage(CALM_OTHER_EXPANDED_KEY, false, Schema.Boolean);
   const view = calmSidebarView({
     visible: enabled
-      ? filterSidebarV2VisibleThreads(
+      ? includeKeptAssistants(
+          filterSidebarV2VisibleThreads(
+            input.listedThreads,
+            input.scopedProjectKeys,
+            delegatedUnderParent,
+          ),
           input.listedThreads,
-          input.scopedProjectKeys,
-          delegatedUnderParent,
+          roles,
+          assistantOn,
         )
       : assistantOn.size === 0
         ? EMPTY_THREADS

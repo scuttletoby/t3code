@@ -127,6 +127,7 @@ const KEPT_ASSISTANT_TYPES: ReadonlySet<string> = new Set([
   "thread.archive",
   "thread.delete",
   "thread.settle",
+  "thread.auto-settle",
   "thread.metadata.update",
 ]);
 const keptAssistantCheck = Effect.fn("ModelPolicyBackstop.keptAssistant")(function* (

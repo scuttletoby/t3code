@@ -46,8 +46,8 @@ export function CalmSidebarTop(props: {
         data-testid="fork-calm-no-roles"
         className="mx-0.5 list-none rounded-md px-2 py-1.5 text-xs text-sidebar-foreground/70"
       >
-        Calm view is on, but no thread holds a role yet. Open a thread&apos;s menu and pick Role to
-        make it the assistant or its project&apos;s orchestrator.
+        Calm view is on, but no thread holds a role yet. Turn on the assistant in Settings → Fork,
+        or open a thread&apos;s menu and pick Role to make it its project&apos;s orchestrator.
       </li>
     );
   }

@@ -10,10 +10,11 @@ import {
   DEFAULT_RUNTIME_MODE,
   type ThreadId,
 } from "@t3tools/contracts";
-import { Duration, Effect, Layer, Stream } from "effect";
+import { Duration, Effect, Layer, Option, Stream } from "effect";
 import * as Clock from "effect/Clock";
 import * as Semaphore from "effect/Semaphore";
 
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -22,9 +23,11 @@ import {
   ASSISTANT_THREAD_TITLE,
   AssistantKeeperError,
   AssistantKeeperSave,
+  assistantCommandProblem,
   assistantModelSelection,
   ensureAssistant,
 } from "./assistantKeep.ts";
+import { ThreadRoleTargets } from "./threadRoleTargets.ts";
 
 /** How often the keeper looks again without a settings change. */
 const RECHECK = Duration.minutes(5);
@@ -52,6 +55,7 @@ export const layer = Layer.effectDiscard(
     const threads = yield* ThreadManagement.ThreadManagementService;
     const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
     const registry = yield* ProviderRegistry.ProviderRegistry;
+    const roleTargets = yield* ThreadRoleTargets;
     // Taken before the first run, so no change between the two goes unseen.
     const changes = yield* settings.subscribeChanges;
     const lock = yield* Semaphore.make(1);
@@ -63,6 +67,7 @@ export const layer = Layer.effectDiscard(
           .updateSettings(patch)
           .pipe(
             Effect.provideService(AssistantKeeperSave, keeper),
+            Effect.provideService(ThreadRoleTargets, roleTargets),
             Effect.asVoid,
             failed("save settings"),
           ),
@@ -117,4 +122,38 @@ export const layer = Layer.effectDiscard(
       Effect.forkScoped,
     );
   }).pipe(Effect.withSpan("AssistantKeeper.make")),
+);
+
+/**
+ * Upstream's orchestrator for the runtime's workers, except that `thread.auto-settle` on the kept
+ * assistant is skipped (reports nothing stored), so automatic settlement after idle days never
+ * settles it while `assistant.enabled` is on. Unreadable settings pass through (fail open).
+ */
+export const skipAutoSettleOfKeptAssistant = (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  serverSettings: ServerSettingsService["Service"],
+): Orchestrator.OrchestratorV2["Service"] => ({
+  ...orchestrator,
+  dispatch: (command) =>
+    command.type === "thread.auto-settle"
+      ? serverSettings.getSettings.pipe(
+          Effect.option,
+          Effect.flatMap((settings) =>
+            Option.isSome(settings) &&
+            assistantCommandProblem(command, settings.value) !== undefined
+              ? Effect.succeed({ sequence: 0, storedEvents: [] })
+              : orchestrator.dispatch(command),
+          ),
+        )
+      : orchestrator.dispatch(command),
+});
+
+/** Wired in `ForkLayers.handoffThreadsSkipIdleCompaction` for `layerThreadSettlementWorker`. */
+export const skipAutoSettleLayer = Layer.effect(
+  Orchestrator.OrchestratorV2,
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const settings = yield* ServerSettingsService;
+    return skipAutoSettleOfKeptAssistant(orchestrator, settings);
+  }),
 );

@@ -89,11 +89,11 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
-  ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
-  // With assistant.enabled on, T3 makes and keeps the assistant's thread.
-  AssistantKeeper.layer,
+  // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets
+  // so its pointer save passes `threadRolesSaveProblem`, and merged so the routes still read it.
+  AssistantKeeper.layer.pipe(Layer.provideMerge(ThreadRoleTargets.layer)),
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
@@ -105,10 +105,12 @@ export const layerRuntimeServices = Layer.mergeAll(
 
 /**
  * For the runtime's own workers only (first in server.ts's `layerRuntimeCoreDependenciesBase`):
- * idle compaction skips a thread the handoff service owns, then a run into an idle thread from a
- * pull request watch, idle compaction or a delegated task's question takes an agent slot.
+ * idle compaction skips a thread the handoff service owns, automatic settlement skips the kept
+ * assistant thread, and a run into an idle thread from a pull request watch, idle compaction or a
+ * delegated task's question takes an agent slot.
  */
 export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
+  Layer.provide(AssistantKeeper.skipAutoSettleLayer),
   Layer.provide(HandoffOwner.layer),
   Layer.provide(WorkerWakeSlots.layer),
 );

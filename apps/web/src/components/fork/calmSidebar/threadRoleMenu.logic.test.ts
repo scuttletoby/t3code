@@ -29,10 +29,12 @@ const state = (
   self: ReturnType<typeof thread> | null,
   value: ThreadRoles | null,
   canWriteSettings = true,
+  assistantEnabled = true,
 ) =>
   threadRoleMenuState({
     thread: self,
     roles: value,
+    assistantEnabled,
     canWriteSettings,
     titleOf: (id) => TITLES[id] ?? null,
   });
@@ -52,8 +54,14 @@ describe("thread menu Role entry", () => {
     expect(state(thread("a", "project-game", { lineage: subagent }), roles(null))).toBeUndefined();
     expect(state(thread("a", "project-game", { delegatedFrom: {} }), roles(null))).toBeUndefined();
     expect(state(thread("a", "project-game", { deletedAt: "x" }), roles(null))).toBeUndefined();
-    // The assistant's thread: T3 keeps it, so no role is set or removed here.
-    expect(state(thread("lead"), roles("lead", { "project-game": "lead" }))).toBeUndefined();
+    // The active assistant's thread: T3 keeps it, so no role is set or removed here.
+    expect(
+      state(thread("lead"), roles("lead", { "project-game": "lead" }), true, true),
+    ).toBeUndefined();
+    // With assistant.enabled off (pointer preserved), the thread is ordinary and keeps its Role menu.
+    expect(picks(state(thread("lead"), roles("lead"), true, false))).toEqual([
+      [MAKE_ORCHESTRATOR, "Make project orchestrator", undefined],
+    ]);
     expect(threadRoleMenuItems(undefined)).toEqual([]);
   });
 

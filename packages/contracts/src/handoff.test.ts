@@ -146,6 +146,14 @@ describe("handoff settings", () => {
   it("knows the assistant and a project's own orchestrator as holding a role (HO6)", () => {
     const roles = { assistant: "t-assistant", orchestrators: { "p-1": "t-orch" } };
     expect(holdsThreadRole(roles, { id: "t-assistant", projectId: "p-9" })).toBe("assistant");
+    expect(holdsThreadRole(roles, { id: "t-assistant", projectId: "p-9" }, false)).toBeNull();
+    expect(
+      holdsThreadRole(
+        { assistant: "t-orch", orchestrators: { "p-1": "t-orch" } },
+        { id: "t-orch", projectId: "p-1" },
+        false,
+      ),
+    ).toBe("orchestrator");
     expect(holdsThreadRole(roles, { id: "t-orch", projectId: "p-1" })).toBe("orchestrator");
     // Another project's orchestrator pointer is no role here; nor an inherited key name.
     expect(holdsThreadRole(roles, { id: "t-orch", projectId: "p-2" })).toBeNull();
