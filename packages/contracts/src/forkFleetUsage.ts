@@ -80,6 +80,12 @@ export type ForkFleetUsageMachine = typeof ForkFleetUsageMachine.Type;
 /** One account across the fleet, once, with every machine that uses it. */
 export const ForkFleetUsageAccount = Schema.Struct({
   key: TrimmedNonEmptyString,
+  /**
+   * With a shared key: hash of the account's stable id without the workspace (same as
+   * `ForkUsageReading.base`), so clients can match workspace-less and workspace-ful views of the
+   * same login without guessing. Absent on local-only, ambiguous, or older-version accounts.
+   */
+  base: Schema.optionalKey(TrimmedNonEmptyString),
   driver: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   plan: Schema.optionalKey(TrimmedNonEmptyString),
