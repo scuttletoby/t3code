@@ -4598,6 +4598,10 @@ MAY_SKIP = {
     "fork-ci/actions/head-check/review_guide.test.py": ["ReleaseTags." + t for t in (
         "test_override_authors_is_first_in_the_release_after_the_one_the_notes_name",
         "test_the_path_rules_are_first_in_the_release_the_guide_names")],
+    # Needs the Codex CLI (AGENT_GUARDS_CODEX_TEST=1 locally); CI does not install it.
+    "fork-kit/agent-guards/tests/codex.test.py": [
+        "CodexSession.test_pre_tool_use_blocks_json_and_stderr_guards",
+        "CodexSession.test_session_start_user_prompt_submit_and_stop_events"],
     # Run older releases' installers, found by their ci/vN tags; CI's checkout fetches none.
     "fork-kit/heavy/tests/install.test.py": [
         "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",

@@ -3,6 +3,9 @@
 Run with Python 3.11+ and set AGENT_GUARDS_CODEX_TEST=1 to run the real CLI tests
 (against a local 127.0.0.1 fake Responses API in a scratch HOME; zero Codex API usage).
 """
+# CI does not install the Codex CLI, so the live Codex CLI tests skip there (set AGENT_GUARDS_CODEX_TEST=1 locally):
+# fork-ci: may skip CodexSession.test_pre_tool_use_blocks_json_and_stderr_guards
+# fork-ci: may skip CodexSession.test_session_start_user_prompt_submit_and_stop_events
 import http.server
 import io
 import json
