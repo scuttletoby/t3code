@@ -8,21 +8,44 @@ tools ([#879](https://github.com/scuttletoby/t3code/issues/879)).
 
 ## Making it
 
-1. **Settings → Fork**, section Assistant: switch on **Offer an assistant thread** (`assistant.enabled`).
-2. Press **Make assistant**. T3 first saves the MCP profile pick `assistant` for a new thread id
-   (`mcpThreadProfiles`), then makes a thread named "Assistant" with that id in the Scratch project
-   (the project with no folder), then names it the assistant (`threadRoles.assistant`). The app
-   opens it. The pick comes first so a thread called "Assistant" never runs with a wider profile,
-   even if setup stops half-way.
+**Settings → Fork**, section Assistant: switch on **Keep an assistant thread** (`assistant.enabled`).
+T3 makes the thread itself ([#1528](https://github.com/scuttletoby/t3code/issues/1528)); there is no
+button. The server's keeper (`apps/server/src/fork/assistantKeep.ts`) runs at start, after every
+settings change and every 5 minutes. When no thread holds the role, it:
 
-The button needs exactly one environment selected at the top and a Claude provider that is on and
-available. The thread gets Claude's default model; change it in the thread as usual.
+1. saves the MCP profile pick `assistant` for the thread id (`mcpThreadProfiles`),
+2. makes a thread named "Assistant" with that id in the Scratch project (the project with no
+   folder), on an on and available Claude instance (the default one first) with Claude's default
+   model,
+3. names it the assistant (`threadRoles.assistant`).
 
-Only you can do this: both keys are person-only, so no agent's tool can name a thread the assistant
-or give it a profile. The server checks the role as for any `threadRoles` save: the thread must
-exist and be a top-level thread. If that save is refused, the new thread is removed again while it
-is still empty. The button is locked while a managed policy owns `threadRoles` or
-`mcpThreadProfiles`.
+The pick comes first, so a thread called "Assistant" never runs with a wider profile, even if a run
+stops half-way. Without a usable Claude instance it makes nothing and tries again at the next run.
+Settings shows which thread it is, with **Open**.
+
+**It is always there.** While the switch is on:
+
+- The thread sits at the top of the sidebar under the heading Assistant, with the assistant's round
+  face (a white ball with two black oval eyes, drawn in the app), also with the calm view off; with
+  calm on it is the first role row, as before. A search shows the list as it is.
+- It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
+  those commands for it from every client, agent and tool (and automatic settlement skips it), with
+  a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
+  the server refuses a settings save that moves or clears `threadRoles.assistant` (only the keeper's
+  own save may). The menus still show Archive, Delete, Settle and Rename for it for now (hiding them
+  needs new lines in upstream files, a later pull request); the server refuses each.
+- If it goes missing anyway (its project deleted, a restored database without it), the keeper makes
+  it again; an archived or settled one is unarchived and unsettled.
+
+**Runs for years on a small budget.** It hands off to a fresh session by itself, small and without
+a write turn ([handoff.md](handoff.md#threads-with-a-role)): no per-thread setting is needed.
+
+**Switched off** it is hidden: no row on top, and the thread is an ordinary one again (it can be
+archived, settled or deleted; its pointer and narrow pick stay). Switched on again, the same thread
+comes back (unarchived and unsettled if needed), or a new one if it was deleted.
+
+Only you can do this: `assistant`, `threadRoles` and `mcpThreadProfiles` are person-only, so no
+agent's tool can switch it, name a thread the assistant or give it a profile.
 
 ## The profile `assistant`
 
@@ -152,35 +175,37 @@ thread tools. It reads this server only: roles on a linked machine are that mach
 
 ## When things change
 
-- **Made twice:** the second press makes a new thread and moves the pointer to it. The old thread
-  keeps its `assistant` profile pick and stays as it is; delete or archive it if you like. The
-  button is off while a setup runs, so a double click makes one thread.
-- **Stops half-way:** after the pick only, nothing is made (a pick for a thread that does not exist
-  does nothing). After the thread is made but before the role, an "Assistant" thread is left in
-  Scratch with the `assistant` profile and no role; Settings still says there is no assistant.
-- **A run that stops or fails after the pick** (thread not made, not seen by this client, role
-  refused, or an error): the new thread is deleted if nobody wrote in it yet, and once this client
-  sees it gone, its pick is removed, so retries do not pile up picks. A thread that stays (someone
-  wrote in it, or the delete or the check did not go through) keeps its narrow pick, with one rare
-  exception: if someone writes in it from another client in the seconds before the delete, the
-  delete does nothing, but this client counts it as gone and removes its pick. That thread never
-  got the role, so it gets the defaults like any ordinary thread.
-- **A managed policy owns `mcpThreadProfiles` or `threadRoles`:** the button is locked. A policy
-  that owns `mcpThreadProfiles` and leaves out the assistant's pick does not widen the assistant
-  (see above). A policy that owns `threadRoles` and moves or drops the pointer makes that thread an
-  ordinary one again: from then on it gets its pick, or the defaults if the policy dropped that too.
-- **Its thread archived or deleted:** Settings says it is archived, deleted or not on this server
-  (the app's thread list holds active threads only), and readers treat it as no assistant. The
-  pointer and the profile pick stay in the file until a new Make assistant replaces the pointer.
+The keeper's thread ids are fixed: `t3-assistant`, then `t3-assistant-2` and so on, the next one
+only when the one before was deleted (a deleted thread's id cannot be used again). Each run reads
+the settings again, and runs one at a time.
+
+- **Made twice:** cannot happen. A second trigger waits for the first run; a run after a stop finds
+  the thread the first one made (by its fixed id) and points at it instead of making another. A
+  concurrent create on the same fixed thread id is refused by the orchestrator (command ids are
+  never reused, so a deleted thread's receipt is never replayed).
+- **Stops half-way:** after the pick only, the next run makes the thread. After the thread is made
+  but before the role, the next run finds it and names it the assistant.
+- **A second machine:** each server keeps its own settings, so a machine makes an assistant only if
+  the switch is on there. Moving the settings with the database keeps the thread: the pointer names
+  a thread that exists. Copying only the settings to a machine without the thread is the next case.
+- **An old settings file whose thread id no longer exists** (or a pointer from before the keeper to
+  a thread that is gone): the keeper takes the first fixed id; if a thread it made before is there
+  it is used, else one new thread is made, once.
+- **A restored backup** that has the thread but an older pointer: the keeper finds its thread by
+  the fixed id and points at it; no second one is made. A thread made by the old **Make assistant**
+  button that the pointer still names keeps the role.
+- **An older build saves the settings:** it knows `assistant` as `{ enabled }` only, and
+  `threadRoles` as today, so its save keeps the switch and the pointer: the role stays. A later
+  field in `assistant` is dropped by such a save: read a missing field as its default. An older
+  server running the file makes nothing and does not refuse archive or delete; the newer one
+  unarchives or remakes the thread at its next run.
+- **A managed policy owns `threadRoles` or `mcpThreadProfiles`:** a keeper save the policy does not
+  take is logged and the run stops; one the policy names is kept as it is. A policy that leaves out
+  the assistant's pick does not widen the assistant (see above).
 - **Profile edited by hand:** an entry `mcpProfiles.assistant` makes the assistant's turns refused
   (fail closed) until it is removed; the switch and pointer are not touched.
 - **Settings unreadable:** a bad `assistant` value reads as off; a bad `threadRoles` as no roles; a
-  thread whose profile cannot be read is refused, never given every tool.
-- **An older client or server:** an older fork server does not know the profile `assistant`, so
-  it refuses the first save (the pick) and nothing is made, and it refuses the turns of a thread
-  already set to it, never giving it more. An older client has no Assistant section and shows the pick as a
-  profile it does not know.
-- **An older build saves the settings:** it knows `assistant` as `{ enabled }` only, so a save from
-  it writes back just `enabled` and drops any field a newer build added to `assistant`. Today
-  `enabled` is the only field, so nothing is lost; a later pull request that adds a field must keep
-  this in mind (read a missing field as its default).
+  thread whose profile cannot be read is refused, never given every tool. While the server cannot
+  read its settings, it refuses nothing for the assistant's thread (the next run repairs it).
+- **An older client:** it may still show **Make assistant**, Role entries for the assistant, and
+  archive or delete in the menu; the server refuses each with its reason.

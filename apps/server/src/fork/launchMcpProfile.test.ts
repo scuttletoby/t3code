@@ -488,6 +488,7 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
   const TINY = { servers: [], t3Tools: ["read"], builtinTools: "none" };
   /** The role thread launches; the narrow project is on `tiny`, within `assistant`. */
   const AS_ASSISTANT = {
+    assistant: { enabled: true },
     mcpProfiles: { tiny: TINY },
     threadRoles: { assistant: CALLER, orchestrators: {} },
     projectSettingsFolded: true,

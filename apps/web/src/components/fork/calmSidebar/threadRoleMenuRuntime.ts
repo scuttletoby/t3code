@@ -26,14 +26,16 @@ import {
 } from "./threadRoleMenu.logic";
 import { installThreadRoleMenuRuntime } from "./threadRoleMenu";
 
-const readRoles = (threadRef: ScopedThreadRef) =>
-  appAtomRegistry.get(serverEnvironment.settingsValueAtom(threadRef.environmentId))?.threadRoles;
+const readSettings = (threadRef: ScopedThreadRef) =>
+  appAtomRegistry.get(serverEnvironment.settingsValueAtom(threadRef.environmentId));
 
 /** The "Role" entry's state for the thread menu, or none. */
 function readThreadRoleMenuState(threadRef: ScopedThreadRef): ThreadRoleMenuState | undefined {
+  const settings = readSettings(threadRef);
   return threadRoleMenuState({
     thread: readThreadShell(threadRef),
-    roles: readRoles(threadRef),
+    roles: settings?.threadRoles,
+    assistantEnabled: settings?.assistant?.enabled === true,
     canWriteSettings: readEnvironmentScope(threadRef.environmentId, AuthSettingsWriteScope),
     titleOf: (threadId) =>
       readThreadShell({ environmentId: threadRef.environmentId, threadId: threadId as ThreadId })
@@ -44,7 +46,7 @@ function readThreadRoleMenuState(threadRef: ScopedThreadRef): ThreadRoleMenuStat
 /** Runs a "Role" pick (the caller has checked the id). */
 function runThreadRoleMenuAction(threadRef: ScopedThreadRef, id: ThreadRoleMenuId): void {
   const thread = readThreadShell(threadRef);
-  const roles = readRoles(threadRef);
+  const roles = readSettings(threadRef)?.threadRoles;
   if (thread === null || roles == null) return;
   const patch = threadRolePatch(id, thread, roles);
   if (patch === null) return;

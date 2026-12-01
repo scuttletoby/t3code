@@ -117,13 +117,27 @@ describe("handoff settings", () => {
 
   it("gives a thread holding a role the roles mode, below its own mode (HO6)", () => {
     const server = decodeHandoff({ mode: "off", roles: "handoff", threads: { t1: "compact" } });
-    expect(resolveHandoffSettings(server, undefined, "t2", true).mode).toBe("handoff");
-    expect(resolveHandoffSettings(server, undefined, "t2", false).mode).toBe("off");
+    expect(resolveHandoffSettings(server, undefined, "t2", "orchestrator").mode).toBe("handoff");
+    expect(resolveHandoffSettings(server, undefined, "t2", null).mode).toBe("off");
     // A thread's own mode still wins.
-    expect(resolveHandoffSettings(server, undefined, "t1", true).mode).toBe("compact");
+    expect(resolveHandoffSettings(server, undefined, "t1", "orchestrator").mode).toBe("compact");
     // A project's value replaces the server's whole, `roles` too: not set there, its `mode`.
     const project = decodeHandoff({ mode: "compact" });
-    expect(resolveHandoffSettings(server, project, "t2", true).mode).toBe("compact");
+    expect(resolveHandoffSettings(server, project, "t2", "orchestrator").mode).toBe("compact");
+    // The assistant hands off by default, small and never by a write turn; a lower value,
+    // idle `0`, `roles` or its own mode stand.
+    const assistant = (handoff: HandoffSettings, threadId = "t2") =>
+      resolveHandoffSettings(handoff, undefined, threadId, "assistant");
+    expect(assistant(DEFAULT_HANDOFF_SETTINGS)).toEqual({
+      settings: { ...DEFAULT_HANDOFF_SETTINGS, sizeTokens: 60_000, idleTokens: 30_000 },
+      mode: "handoff",
+    });
+    const low = decodeHandoff({ sizeTokens: 40_000, idleTokens: 0, source: "agent" });
+    expect(assistant(low).settings).toMatchObject({ sizeTokens: 40_000, idleTokens: 0 });
+    expect(assistant(low).settings.source).toBe("none");
+    expect(assistant(server).mode).toBe("handoff");
+    expect(assistant(decodeHandoff({ roles: "off" })).mode).toBe("off");
+    expect(assistant(server, "t1").mode).toBe("compact");
     // Old settings without `roles` read as before.
     expect(DEFAULT_HANDOFF_SETTINGS.roles).toBeUndefined();
     expect(() => decodeUnknownHandoff({ roles: "sometimes" })).toThrow();
@@ -131,14 +145,22 @@ describe("handoff settings", () => {
 
   it("knows the assistant and a project's own orchestrator as holding a role (HO6)", () => {
     const roles = { assistant: "t-assistant", orchestrators: { "p-1": "t-orch" } };
-    expect(holdsThreadRole(roles, { id: "t-assistant", projectId: "p-9" })).toBe(true);
-    expect(holdsThreadRole(roles, { id: "t-orch", projectId: "p-1" })).toBe(true);
+    expect(holdsThreadRole(roles, { id: "t-assistant", projectId: "p-9" })).toBe("assistant");
+    expect(holdsThreadRole(roles, { id: "t-assistant", projectId: "p-9" }, false)).toBeNull();
+    expect(
+      holdsThreadRole(
+        { assistant: "t-orch", orchestrators: { "p-1": "t-orch" } },
+        { id: "t-orch", projectId: "p-1" },
+        false,
+      ),
+    ).toBe("orchestrator");
+    expect(holdsThreadRole(roles, { id: "t-orch", projectId: "p-1" })).toBe("orchestrator");
     // Another project's orchestrator pointer is no role here; nor an inherited key name.
-    expect(holdsThreadRole(roles, { id: "t-orch", projectId: "p-2" })).toBe(false);
-    expect(holdsThreadRole(roles, { id: "t-other", projectId: "toString" })).toBe(false);
+    expect(holdsThreadRole(roles, { id: "t-orch", projectId: "p-2" })).toBeNull();
+    expect(holdsThreadRole(roles, { id: "t-other", projectId: "toString" })).toBeNull();
     expect(
       holdsThreadRole({ assistant: null, orchestrators: {} }, { id: "t", projectId: "p" }),
-    ).toBe(false);
+    ).toBeNull();
   });
 
   it("takes the command from the person's settings only, never an agent or a repository file", () => {
