@@ -20,6 +20,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collaps
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ScrollArea } from "../ui/scroll-area";
 import type { RestartingMachine, UpdateEverythingRow } from "./updateEverything.logic";
+import * as ForkUpdate from "../fork/perMachineUpdate/ForkUpdateMachinesDialog"; // Fork
 
 const isRunning = (status: string) =>
   status === "preparing" || status === "starting" || status === "running";
@@ -75,6 +76,8 @@ export function UpdateEverythingDialog({
   ...content
 }: UpdateEverythingDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const forkProps = { open, onOpenChange, cancelRef, ...content }; // Fork: per-machine update
+  if (!content.title) return <ForkUpdate.Dialog {...forkProps} />; // Fork: per-machine update
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       {/* Refocusing the trigger after a pointer close shows its focus ring and opens its tooltip. */}
