@@ -3,12 +3,17 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildUiHostConfirmMessage,
+  buildVisibleDialogRows,
+  finishForkRunMachineProviders,
   isUiHostEnvironment,
   isUiHostRow,
   type PerMachineEnvironment,
+  registerForkUpdateRunMachines,
   resolveMachineRowActionState,
   resolveRowServerTarget,
   resolveSkippedManualTarget,
+  settleForkUpdateRunMachine,
+  syncForkUpdateRunState,
 } from "./perMachineUpdate.logic";
 
 const ENV_PRIMARY = EnvironmentId.make("env-primary");
@@ -325,5 +330,195 @@ describe("perMachineUpdate.logic", () => {
     expect(fleet).toContain("2 other machines first");
     expect(fleet).toContain("Primary Server");
     expect(fleet).toContain("3 running threads");
+  });
+
+  it("retains environment-keyed local app rows during local download and failure", () => {
+    const primary = makeEnvironment({ id: ENV_PRIMARY, label: "This Mac", primary: true });
+    const rememberedRow = {
+      environmentId: ENV_PRIMARY,
+      label: "This Mac",
+      app: "this-app" as const,
+      skipped: null,
+      providers: [],
+    };
+    const baseInput = {
+      rememberedRows: new Map([[ENV_PRIMARY, rememberedRow]]),
+      environments: [primary],
+      updateStateById: new Map(),
+      updatingProvidersIds: new Set<EnvironmentId>(),
+      runningServerKeys: new Set<string>(),
+      completedKeys: new Set<string>(),
+      failedProviderKeys: new Set<string>(),
+      failedServerKeys: new Set<string>(),
+      hasLocalFailure: false,
+      isUpdatingLocal: false,
+      isDownloadingLocal: false,
+      isDesktop: true,
+    };
+
+    // Local app download drops the row from upstream's plan; keep it visible with app "this-app".
+    const duringDownload = buildVisibleDialogRows({
+      ...baseInput,
+      rows: [],
+      isDownloadingLocal: true,
+    });
+    expect(duringDownload.visibleRows).toEqual([rememberedRow]);
+
+    // When a provider update remains on the same local row during download, preserve app "this-app".
+    const duringDownloadWithProviders = buildVisibleDialogRows({
+      ...baseInput,
+      rows: [
+        {
+          environmentId: ENV_PRIMARY,
+          label: "This Mac",
+          app: null,
+          skipped: null,
+          providers: ["Claude"],
+        },
+      ],
+      isDownloadingLocal: true,
+    });
+    expect(duringDownloadWithProviders.visibleRows).toEqual([
+      {
+        environmentId: ENV_PRIMARY,
+        label: "This Mac",
+        app: "this-app",
+        skipped: null,
+        providers: ["Claude"],
+      },
+    ]);
+
+    // Local app download/install failure keeps the environment-keyed row visible too.
+    const afterLocalFailure = buildVisibleDialogRows({
+      ...baseInput,
+      rows: [],
+      hasLocalFailure: true,
+    });
+    expect(afterLocalFailure.visibleRows).toEqual([rememberedRow]);
+  });
+
+  it("manages fork updateEverythingRun phase transitions, UI-host capsule retry suppression, and desktop localVersion guard", () => {
+    const remoteServer = {
+      environmentId: ENV_REMOTE,
+      serverLabel: "Server A",
+      selfUpdate: "boot-service" as const,
+      targetVersion: "0.1.14-nightly.2",
+    };
+    const hostServer = {
+      environmentId: ENV_PRIMARY,
+      serverLabel: "UI Host",
+      selfUpdate: "boot-service" as const,
+      targetVersion: "0.1.14-nightly.2",
+    };
+
+    // 1) Provider-only success advances phase out of providers and closes the run to null.
+    const providerRun = registerForkUpdateRunMachines(
+      null,
+      [
+        {
+          environmentId: ENV_REMOTE,
+          label: "Server A",
+          updatesProviders: true,
+          server: null,
+          handedOffVersion: null,
+          startedAt: 1,
+          result: null,
+          failure: null,
+          providerFailure: null,
+        },
+      ],
+      "providers",
+      null,
+    );
+    expect(providerRun?.phase).toBe("providers");
+    expect(
+      settleForkUpdateRunMachine(providerRun, { environmentId: ENV_REMOTE, failure: null }),
+    ).toBeNull();
+
+    // 2) Failed web UI host clears `server` so capsule Retry only retries non-host remotes.
+    const webBatch = registerForkUpdateRunMachines(
+      null,
+      [
+        {
+          environmentId: ENV_REMOTE,
+          label: "Server A",
+          updatesProviders: true,
+          server: remoteServer,
+          handedOffVersion: null,
+          startedAt: 1,
+          result: null,
+          failure: null,
+          providerFailure: null,
+        },
+        {
+          environmentId: ENV_PRIMARY,
+          label: "UI Host",
+          updatesProviders: false,
+          server: hostServer,
+          handedOffVersion: null,
+          startedAt: 1,
+          result: null,
+          failure: null,
+          providerFailure: null,
+        },
+      ],
+      "providers",
+      null,
+    );
+    const afterProviders = finishForkRunMachineProviders(webBatch, ENV_REMOTE);
+    expect(afterProviders?.phase).toBe("servers");
+    const afterRemoteFail = settleForkUpdateRunMachine(afterProviders, {
+      environmentId: ENV_REMOTE,
+      failure: "remote failed",
+    });
+    const afterHostFail = settleForkUpdateRunMachine(afterRemoteFail, {
+      environmentId: ENV_PRIMARY,
+      failure: "host failed",
+      preventCapsuleRetry: true,
+    });
+    expect(afterHostFail?.machines.find((m) => m.environmentId === ENV_REMOTE)?.server).toEqual(
+      remoteServer,
+    );
+    expect(afterHostFail?.machines.find((m) => m.environmentId === ENV_PRIMARY)?.server).toBeNull();
+
+    // 3) Desktop run with downloaded local update keeps localVersion while active, strips server on fail, and closes cleanly on success or dismiss.
+    const desktopRun = registerForkUpdateRunMachines(
+      null,
+      [
+        {
+          environmentId: ENV_REMOTE,
+          label: "Server A",
+          updatesProviders: false,
+          server: remoteServer,
+          handedOffVersion: null,
+          startedAt: 1,
+          result: null,
+          failure: null,
+          providerFailure: null,
+        },
+      ],
+      "servers",
+      "0.1.14-nightly.2",
+    );
+    expect(desktopRun?.localVersion).toBe("0.1.14-nightly.2");
+    expect(
+      settleForkUpdateRunMachine(desktopRun, {
+        environmentId: ENV_REMOTE,
+        failure: null,
+        serverUpdated: true,
+      }),
+    ).toBeNull();
+    const desktopFailed = settleForkUpdateRunMachine(desktopRun, {
+      environmentId: ENV_REMOTE,
+      failure: "network error",
+    });
+    expect(desktopFailed?.localVersion).toBe("0.1.14-nightly.2");
+    expect(desktopFailed?.machines[0]?.server).toBeNull();
+    expect(
+      syncForkUpdateRunState(
+        { ...desktopFailed!, machines: [] },
+        { isDesktop: true, localGuardVersion: "0.1.14-nightly.2" },
+      ),
+    ).toBeNull();
   });
 });

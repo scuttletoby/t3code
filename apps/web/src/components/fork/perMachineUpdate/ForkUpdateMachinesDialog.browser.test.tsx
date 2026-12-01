@@ -1,19 +1,25 @@
 import {
   AuthEnvironmentMaintainScope,
   EnvironmentId,
+  type DesktopBridge,
   type DesktopUpdateState,
   type ServerConfig,
 } from "@t3tools/contracts";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
-import { AsyncResult } from "effect/reactivity";
+import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { createRef } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../../test/render";
+import { AppAtomRegistryProvider, appAtomRegistry } from "~/rpc/atomRegistry";
+import { act, render, stubGlobal } from "../../../../test/render";
 import type { ServerUpdateTarget } from "../../ServerUpdateAction";
-import type { UpdateEverythingRow } from "../../sidebar/updateEverything.logic";
+import type {
+  UpdateEverythingRow,
+  UpdateEverythingRun,
+} from "../../sidebar/updateEverything.logic";
 
 const ENV_PRIMARY = EnvironmentId.make("env-primary");
 const ENV_REMOTE_A = EnvironmentId.make("env-remote-a");
@@ -29,38 +35,51 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-const mocks = vi.hoisted(() => ({
-  sessionMarker: Symbol("session"),
-  updateStatesMarker: Symbol("updateStates"),
-  threadsMarker: Symbol("threads"),
-  isElectron: false,
-  environments: [] as Array<{
-    environmentId: EnvironmentId;
-    label: string;
-    connection: { phase: string };
-    serverConfig: ServerConfig | null;
-    entry: {
-      target: {
-        _tag: "PrimaryConnectionTarget" | "BearerConnectionTarget";
-        environmentId: EnvironmentId;
-        label: string;
-        httpBaseUrl: string;
-        wsBaseUrl: string;
-      };
-      enabled: boolean;
+type TestEnvironment = {
+  environmentId: EnvironmentId;
+  label: string;
+  connection: { phase: string };
+  serverConfig: ServerConfig | null;
+  entry: {
+    target: {
+      _tag: "PrimaryConnectionTarget" | "BearerConnectionTarget";
+      connectionId?: string;
+      environmentId: EnvironmentId;
+      label: string;
+      httpBaseUrl: string;
+      wsBaseUrl: string;
     };
-  }>,
-  updateStatesById: new Map<EnvironmentId, ServerUpdateState>(),
-  runningThreadsById: new Map<EnvironmentId, number>(),
-  providerMachines: [] as Array<{
-    environmentId: EnvironmentId;
-    label: string;
-    candidates: Array<{ driver: string; instanceId: string }>;
-  }>,
+    enabled: boolean;
+  };
+};
+
+type TestProviderMachine = {
+  environmentId: EnvironmentId;
+  label: string;
+  candidates: Array<{ driver: string; instanceId: string }>;
+};
+
+const mocks = vi.hoisted(() => ({
+  isElectron: false,
+  environments: [] as TestEnvironment[],
+  providerMachines: [] as TestProviderMachine[],
   desktopState: null as DesktopUpdateState | null,
+  atoms: {} as {
+    environmentsAtom: Atom.Writable<ReadonlyArray<TestEnvironment>>;
+    providerMachinesAtom: Atom.Writable<ReadonlyArray<TestProviderMachine>>;
+    desktopStateAtom: Atom.Writable<DesktopUpdateState | null>;
+    testPresentationsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, TestEnvironment>>;
+    testSessionStateAtom: (envId: EnvironmentId) => Atom.Atom<unknown>;
+    testSessionStatesAtom: (idsKey: string) => Atom.Atom<unknown>;
+    testUpdateStatesAtom: (idsKey: string) => Atom.Atom<ReadonlyArray<ServerUpdateState>>;
+    testConfigValueAtom: (envId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
+    testThreadsAtom: (envId: EnvironmentId) => Atom.Atom<ReadonlyArray<{ status: string }>>;
+    getUpdateStateAtom: (envId: EnvironmentId) => Atom.Writable<ServerUpdateState>;
+  },
   updateServer: vi.fn(
     async (
       _target: ServerUpdateTarget,
+      _options?: { readonly quiet?: boolean },
     ): Promise<
       | { readonly status: "updated" | "skipped" }
       | { readonly status: "failed"; readonly message: string }
@@ -94,13 +113,95 @@ const mocks = vi.hoisted(() => ({
       },
     }),
   ),
-  downloadLocal: vi.fn(async (..._args: unknown[]) => true),
-  installLocal: vi.fn(async (..._args: unknown[]) => true),
   requestConfirmDialog: vi.fn(async (_message: string, _opts?: unknown) => true),
-  setUpdateEverythingRun: vi.fn(),
-  settleUpdateRunMachine: vi.fn(),
-  handoffResolvers: new Map<EnvironmentId, () => void>(),
+  localConfirm: vi.fn(async (_message: string, _opts?: unknown) => true),
 }));
+
+const environmentsAtom = Atom.make<ReadonlyArray<TestEnvironment>>([]).pipe(Atom.keepAlive);
+const providerMachinesAtom = Atom.make<ReadonlyArray<TestProviderMachine>>([]).pipe(Atom.keepAlive);
+const desktopStateAtom = Atom.make<DesktopUpdateState | null>(null).pipe(Atom.keepAlive);
+const updateStateAtomById = new Map<EnvironmentId, Atom.Writable<ServerUpdateState>>();
+const runningThreadCountById = new Map<EnvironmentId, Atom.Writable<number>>();
+
+function getUpdateStateAtom(envId: EnvironmentId): Atom.Writable<ServerUpdateState> {
+  let atom = updateStateAtomById.get(envId);
+  if (!atom) {
+    atom = Atom.make<ServerUpdateState>({ status: "idle" }).pipe(Atom.keepAlive);
+    updateStateAtomById.set(envId, atom);
+  }
+  return atom;
+}
+
+function getRunningThreadsCountAtom(envId: EnvironmentId): Atom.Writable<number> {
+  let atom = runningThreadCountById.get(envId);
+  if (!atom) {
+    atom = Atom.make<number>(0).pipe(Atom.keepAlive);
+    runningThreadCountById.set(envId, atom);
+  }
+  return atom;
+}
+
+const sessionOkResult = AsyncResult.success({
+  authenticated: true,
+  scopes: [AuthEnvironmentMaintainScope],
+});
+
+const testSessionStateAtom = Atom.family((_envId: EnvironmentId) =>
+  Atom.make(sessionOkResult).pipe(Atom.keepAlive),
+);
+
+const testSessionStatesAtom = Atom.family((idsKey: string) =>
+  Atom.make(() =>
+    idsKey
+      .split("\n")
+      .filter(Boolean)
+      .map(() => sessionOkResult),
+  ),
+);
+
+const testUpdateStatesAtom = Atom.family((idsKey: string) =>
+  Atom.make((get) =>
+    idsKey
+      .split("\n")
+      .filter(Boolean)
+      .map((id) => get(getUpdateStateAtom(EnvironmentId.make(id)))),
+  ),
+);
+
+const testConfigValueAtom = Atom.family((envId: EnvironmentId) =>
+  Atom.make(
+    (get) => get(environmentsAtom).find((env) => env.environmentId === envId)?.serverConfig ?? null,
+  ),
+);
+
+const testThreadsAtom = Atom.family((envId: EnvironmentId) =>
+  Atom.make((get) =>
+    Array.from({ length: get(getRunningThreadsCountAtom(envId)) }, () => ({
+      status: "running",
+    })),
+  ),
+);
+
+const testPresentationsAtom = Atom.make((get) => {
+  const map = new Map<EnvironmentId, TestEnvironment>();
+  for (const env of get(environmentsAtom)) {
+    map.set(env.environmentId, env);
+  }
+  return map;
+}).pipe(Atom.keepAlive);
+
+mocks.atoms = {
+  environmentsAtom,
+  providerMachinesAtom,
+  desktopStateAtom,
+  testPresentationsAtom,
+  testSessionStateAtom,
+  testSessionStatesAtom,
+  testUpdateStatesAtom,
+  testConfigValueAtom,
+  testThreadsAtom,
+  getUpdateStateAtom,
+};
 
 vi.mock("~/env", () => ({
   get isElectron() {
@@ -111,163 +212,74 @@ vi.mock("~/confirmDialog", () => ({
   requestConfirmDialog: (message: string, opts?: unknown) =>
     mocks.requestConfirmDialog(message, opts),
 }));
+vi.mock("~/localApi", () => ({
+  ensureLocalApi: () => ({
+    dialogs: {
+      confirm: (message: string, opts?: unknown) => mocks.localConfirm(message, opts),
+    },
+  }),
+}));
 vi.mock("~/state/environments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/environments")>()),
-  useEnvironments: () => ({ environments: mocks.environments }),
+  useEnvironments: () => ({ environments: useAtomValue(mocks.atoms.environmentsAtom) }),
+}));
+vi.mock("~/state/presentation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/presentation")>()),
+  environmentPresentations: {
+    get presentationsAtom() {
+      return mocks.atoms.testPresentationsAtom;
+    },
+  },
 }));
 vi.mock("~/state/desktopUpdate", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/desktopUpdate")>()),
-  useDesktopUpdateState: () => mocks.desktopState,
+  useDesktopUpdateState: () => useAtomValue(mocks.atoms.desktopStateAtom),
 }));
 vi.mock("~/state/managedPolicy", () => ({
   useManagedPolicy: () => undefined,
+  usePrimaryManagedPolicy: () => undefined,
 }));
 vi.mock("~/state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/session")>()),
-  environmentSessionStatesAtom: () => mocks.sessionMarker,
+  environmentSessionStatesAtom: (idsKey: string) => mocks.atoms.testSessionStatesAtom(idsKey),
   environmentSession: {
-    sessionStateAtom: () => mocks.sessionMarker,
+    sessionStateAtom: (envId: EnvironmentId) => mocks.atoms.testSessionStateAtom(envId),
   },
 }));
 vi.mock("~/state/threads", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/threads")>()),
   environmentThreadShells: {
-    environmentThreadsAtom: (envId: EnvironmentId) => ({
-      marker: mocks.threadsMarker,
-      envId,
-    }),
+    environmentThreadsAtom: (envId: EnvironmentId) => mocks.atoms.testThreadsAtom(envId),
   },
 }));
 vi.mock("~/state/server", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/server")>()),
-  environmentUpdateStatesAtom: () => mocks.updateStatesMarker,
+  environmentUpdateStatesAtom: (idsKey: string) => mocks.atoms.testUpdateStatesAtom(idsKey),
   serverEnvironment: {
     updateProvider: "updateProvider",
-    updateStateAtom: (envId: EnvironmentId) => ({ marker: mocks.updateStatesMarker, envId }),
-  },
-}));
-vi.mock("~/rpc/atomRegistry", () => ({
-  appAtomRegistry: {
-    get: (atom: unknown) => {
-      if (atom === mocks.sessionMarker) {
-        return AsyncResult.success({
-          authenticated: true,
-          scopes: [AuthEnvironmentMaintainScope],
-        });
-      }
-      if (
-        typeof atom === "object" &&
-        atom !== null &&
-        "marker" in atom &&
-        (atom as { marker?: unknown }).marker === mocks.threadsMarker &&
-        "envId" in atom
-      ) {
-        const envId = (atom as { envId: EnvironmentId }).envId;
-        const count = mocks.runningThreadsById.get(envId) ?? 0;
-        return Array.from({ length: count }, () => ({ status: "running" }));
-      }
-      return { status: "idle" as const };
-    },
-    subscribe: (
-      atom: unknown,
-      cb: (value: ServerUpdateState) => void,
-      opts?: { immediate?: boolean },
-    ) => {
-      if (opts?.immediate) {
-        const envId = (atom as { envId?: EnvironmentId })?.envId;
-        cb((envId ? mocks.updateStatesById.get(envId) : undefined) ?? { status: "idle" });
-      }
-      return () => {};
-    },
+    stageServerUpdate: "stageServerUpdate",
+    updateStateAtom: (envId: EnvironmentId) => mocks.atoms.getUpdateStateAtom(envId),
+    configValueAtom: (envId: EnvironmentId) => mocks.atoms.testConfigValueAtom(envId),
   },
 }));
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: () => mocks.updateProvider,
 }));
-vi.mock("@effect/atom-react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@effect/atom-react")>();
-  return {
-    ...actual,
-    useAtomValue: (atom: unknown, selector?: (value: unknown) => unknown) => {
-      if (typeof atom === "object" && atom !== null && "label" in atom) {
-        const rawLabel = (atom as { label?: string | readonly [string, ...unknown[]] }).label;
-        const label = Array.isArray(rawLabel) ? String(rawLabel[0] ?? "") : String(rawLabel ?? "");
-        if (label.startsWith("fork-per-machine-update-running-threads:")) {
-          const ids = label
-            .slice("fork-per-machine-update-running-threads:".length)
-            .split("\n")
-            .filter(Boolean);
-          return ids.reduce(
-            (sum, id) => sum + (mocks.runningThreadsById.get(EnvironmentId.make(id)) ?? 0),
-            0,
-          );
-        }
-      }
-      if (
-        typeof atom === "object" &&
-        atom !== null &&
-        "marker" in atom &&
-        (atom as { marker?: unknown }).marker === mocks.threadsMarker &&
-        "envId" in atom
-      ) {
-        const envId = (atom as { envId: EnvironmentId }).envId;
-        const count = mocks.runningThreadsById.get(envId) ?? 0;
-        const threads = Array.from({ length: count }, () => ({ status: "running" }));
-        return selector ? selector(threads) : threads;
-      }
-      if (atom === mocks.sessionMarker) {
-        if (selector) {
-          return selector(
-            AsyncResult.success({
-              authenticated: true,
-              scopes: [AuthEnvironmentMaintainScope],
-            }),
-          );
-        }
-        return mocks.environments.map(() =>
-          AsyncResult.success({
-            authenticated: true,
-            scopes: [AuthEnvironmentMaintainScope],
-          }),
-        );
-      }
-      if (atom === mocks.updateStatesMarker) {
-        return mocks.environments.map(
-          (env) => mocks.updateStatesById.get(env.environmentId) ?? ({ status: "idle" } as const),
-        );
-      }
-      return mocks.environments.map(() => ({ status: "idle" as const }));
-    },
-  };
-});
 vi.mock("../../ProviderUpdatesAction", () => ({
   useProviderUpdates: () => ({
-    machines: mocks.providerMachines,
+    machines: useAtomValue(mocks.atoms.providerMachinesAtom),
     updateAll: vi.fn(async () => []),
   }),
+  useCheckProviderUpdates: () => async () => {},
 }));
 vi.mock("../../ServerUpdateAction", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../ServerUpdateAction")>()),
   canUpdateServer: () => true,
   useServerUpdate: () => mocks.updateServer,
 }));
-vi.mock("../../sidebar/SidebarUpdatePill", () => ({
-  downloadLocalUpdate: (...args: unknown[]) => mocks.downloadLocal(...args),
-  installLocalUpdate: (...args: unknown[]) => mocks.installLocal(...args),
-}));
-vi.mock("../../sidebar/updateEverythingRun", () => ({
-  setUpdateEverythingRun: (...args: unknown[]) => mocks.setUpdateEverythingRun(...args),
-  settleUpdateRunMachine: (...args: unknown[]) => mocks.settleUpdateRunMachine(...args),
-  waitForServerUpdateHandoff: (envId: EnvironmentId, finished: Promise<unknown>) =>
-    new Promise<void>((resolve) => {
-      mocks.handoffResolvers.set(envId, resolve);
-      void finished.then(
-        () => resolve(),
-        () => resolve(),
-      );
-    }),
-}));
 
+import { SidebarUpdatePill } from "../../sidebar/SidebarUpdatePill";
+import { setUpdateEverythingRun } from "../../sidebar/updateEverythingRun";
 import { Action as ForkBannerMachineUpdateAction } from "./ForkBannerMachineUpdate";
 import { Dialog as ForkUpdateMachinesDialog } from "./ForkUpdateMachinesDialog";
 
@@ -289,7 +301,7 @@ function makeEnv(
   label: string,
   primary = false,
   { connected = true, serverVersion = "0.1.14-nightly.1" } = {},
-) {
+): TestEnvironment {
   return {
     environmentId: id,
     label,
@@ -317,14 +329,72 @@ function makeEnv(
   };
 }
 
+function makeDesktopUpdateState(overrides: Partial<DesktopUpdateState> = {}): DesktopUpdateState {
+  return {
+    enabled: true,
+    status: "available",
+    channel: "nightly",
+    currentVersion: "0.1.14-nightly.1",
+    hostArch: "arm64",
+    appArch: "arm64",
+    runningUnderArm64Translation: false,
+    availableVersion: "0.1.14-nightly.2",
+    downloadedVersion: null,
+    releaseNotes: [],
+    omittedReleaseCount: 0,
+    downloadPercent: null,
+    checkedAt: null,
+    message: null,
+    errorContext: null,
+    canRetry: false,
+    ...overrides,
+  };
+}
+
+function setEnvironments(envs: ReadonlyArray<TestEnvironment>) {
+  mocks.environments = [...envs];
+  appAtomRegistry.set(environmentsAtom, mocks.environments);
+}
+
+function setProviderMachines(machines: ReadonlyArray<TestProviderMachine>) {
+  mocks.providerMachines = [...machines];
+  appAtomRegistry.set(providerMachinesAtom, mocks.providerMachines);
+}
+
+function setDesktopState(state: DesktopUpdateState | null) {
+  mocks.desktopState = state;
+  appAtomRegistry.set(desktopStateAtom, state);
+}
+
+function setServerUpdateState(envId: EnvironmentId, state: ServerUpdateState) {
+  appAtomRegistry.set(getUpdateStateAtom(envId), state);
+}
+
+function setRunningThreads(envId: EnvironmentId, count: number) {
+  appAtomRegistry.set(getRunningThreadsCountAtom(envId), count);
+}
+
+function readUpdateEverythingRun(): UpdateEverythingRun | null {
+  let snapshot: UpdateEverythingRun | null = null;
+  setUpdateEverythingRun((current) => {
+    snapshot = current;
+    return current;
+  });
+  return snapshot;
+}
+
 function resetMocks() {
   mocks.isElectron = false;
-  mocks.environments = [];
-  mocks.updateStatesById.clear();
-  mocks.runningThreadsById.clear();
-  mocks.providerMachines = [];
-  mocks.desktopState = null;
-  mocks.handoffResolvers.clear();
+  setEnvironments([]);
+  setProviderMachines([]);
+  setDesktopState(null);
+  for (const atom of updateStateAtomById.values()) {
+    appAtomRegistry.set(atom, { status: "idle" });
+  }
+  for (const atom of runningThreadCountById.values()) {
+    appAtomRegistry.set(atom, 0);
+  }
+  setUpdateEverythingRun(() => null);
   mocks.updateServer.mockReset().mockResolvedValue({ status: "updated" });
   mocks.updateProvider.mockReset().mockResolvedValue({
     _tag: "Success",
@@ -338,20 +408,14 @@ function resetMocks() {
       ],
     },
   });
-  mocks.downloadLocal.mockReset().mockResolvedValue(true);
-  mocks.installLocal.mockReset().mockResolvedValue(true);
   mocks.requestConfirmDialog.mockReset().mockResolvedValue(true);
-  mocks.setUpdateEverythingRun.mockReset();
-  mocks.settleUpdateRunMachine.mockReset();
+  mocks.localConfirm.mockReset().mockResolvedValue(true);
 }
 
 describe("ForkUpdateMachinesDialog", () => {
   it("keeps an active remote visible, blocks Update all while running, tracks it in updateEverythingRun, and keeps completed rows visible", async () => {
     resetMocks();
-    mocks.environments = [
-      makeEnv(ENV_REMOTE_A, "Server Alpha"),
-      makeEnv(ENV_REMOTE_B, "Server Beta"),
-    ];
+    setEnvironments([makeEnv(ENV_REMOTE_A, "Server Alpha"), makeEnv(ENV_REMOTE_B, "Server Beta")]);
     const initialRows: UpdateEverythingRow[] = [
       {
         environmentId: ENV_REMOTE_A,
@@ -373,29 +437,33 @@ describe("ForkUpdateMachinesDialog", () => {
     const onConfirm = vi.fn();
 
     await using screen = await render(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={initialRows}
-        restarts={[]}
-        onConfirm={onConfirm}
-      />,
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={0}
+          rows={initialRows}
+          restarts={[]}
+          onConfirm={onConfirm}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     await userEvent.click(page.getByRole("button", { name: "Update Server Alpha" }));
     await vi.waitFor(() => expect(mocks.updateServer).toHaveBeenCalledTimes(1));
     expect(mocks.updateServer.mock.calls[0]![0].environmentId).toBe(ENV_REMOTE_A);
-    expect(mocks.setUpdateEverythingRun).toHaveBeenCalled();
+    expect(readUpdateEverythingRun()?.machines.map((m) => m.environmentId)).toEqual([ENV_REMOTE_A]);
 
     // Simulate useUpdateEverything moving the running server into skipped.
-    mocks.updateStatesById.set(ENV_REMOTE_A, {
-      status: "running",
-      stage: "downloading",
-      fromVersion: "0.1.14-nightly.1",
-      targetVersion: "0.1.14-nightly.2",
+    await act(() => {
+      setServerUpdateState(ENV_REMOTE_A, {
+        status: "running",
+        stage: "downloading",
+        fromVersion: "0.1.14-nightly.1",
+        targetVersion: "0.1.14-nightly.2",
+      });
     });
     const runningRows: UpdateEverythingRow[] = [
       {
@@ -408,16 +476,18 @@ describe("ForkUpdateMachinesDialog", () => {
       initialRows[1]!,
     ];
     await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={runningRows}
-        restarts={[]}
-        onConfirm={onConfirm}
-      />,
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={0}
+          rows={runningRows}
+          restarts={[]}
+          onConfirm={onConfirm}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     // Active remote row stays visible in the table with live progress, and Update all is blocked.
@@ -430,20 +500,24 @@ describe("ForkUpdateMachinesDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
 
     // Finish Server Alpha and drop it from upstream rows as now current.
-    mocks.updateStatesById.set(ENV_REMOTE_A, { status: "idle" });
-    alphaDeferred.resolve({ status: "updated" });
-    await vi.waitFor(() => expect(mocks.settleUpdateRunMachine).toHaveBeenCalled());
+    await act(() => {
+      setServerUpdateState(ENV_REMOTE_A, { status: "idle" });
+      alphaDeferred.resolve({ status: "updated" });
+    });
+    await vi.waitFor(() => expect(readUpdateEverythingRun()).toBeNull());
     await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={[initialRows[1]!]}
-        restarts={[]}
-        onConfirm={onConfirm}
-      />,
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={0}
+          rows={[initialRows[1]!]}
+          restarts={[]}
+          onConfirm={onConfirm}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     await expect
@@ -458,10 +532,10 @@ describe("ForkUpdateMachinesDialog", () => {
 
   it("warns with live counts and re-checks eligibility before restarting the UI-hosting primary server", async () => {
     resetMocks();
-    mocks.environments = [
+    setEnvironments([
       makeEnv(ENV_PRIMARY, "UI Host Server", true),
       makeEnv(ENV_REMOTE_A, "Server Alpha"),
-    ];
+    ]);
     const rows: UpdateEverythingRow[] = [
       {
         environmentId: ENV_PRIMARY,
@@ -479,17 +553,19 @@ describe("ForkUpdateMachinesDialog", () => {
       },
     ];
 
-    await using screen = await render(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={rows}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={0}
+          rows={rows}
+          restarts={[]}
+          onConfirm={() => {}}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     await userEvent.click(page.getByRole("button", { name: "Update UI Host Server" }));
@@ -499,60 +575,30 @@ describe("ForkUpdateMachinesDialog", () => {
     expect(mocks.updateServer).not.toHaveBeenCalled();
 
     // A new running thread starts while the confirmation warning is open.
-    mocks.runningThreadsById.set(ENV_PRIMARY, 2);
-    await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={[...rows]}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
-    );
+    await act(() => {
+      setRunningThreads(ENV_PRIMARY, 2);
+    });
     await expect
       .element(alert.getByText(/2 running threads on this machine will be interrupted/))
       .toBeVisible();
 
     // Disconnecting the host while the warning is open invalidates the confirmation.
-    mocks.environments = [
-      makeEnv(ENV_PRIMARY, "UI Host Server", true, { connected: false }),
-      makeEnv(ENV_REMOTE_A, "Server Alpha"),
-    ];
-    await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={[...rows]}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
-    );
+    await act(() => {
+      setEnvironments([
+        makeEnv(ENV_PRIMARY, "UI Host Server", true, { connected: false }),
+        makeEnv(ENV_REMOTE_A, "Server Alpha"),
+      ]);
+    });
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).toBeNull());
     expect(mocks.updateServer).not.toHaveBeenCalled();
 
     // Reconnect and confirm restarts only the UI host server.
-    mocks.environments = [
-      makeEnv(ENV_PRIMARY, "UI Host Server", true),
-      makeEnv(ENV_REMOTE_A, "Server Alpha"),
-    ];
-    await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={[...rows]}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
-    );
+    await act(() => {
+      setEnvironments([
+        makeEnv(ENV_PRIMARY, "UI Host Server", true),
+        makeEnv(ENV_REMOTE_A, "Server Alpha"),
+      ]);
+    });
     await userEvent.click(page.getByRole("button", { name: "Update UI Host Server" }));
     await userEvent.click(
       page.getByRole("alert").getByRole("button", { name: "Update UI Host Server" }),
@@ -561,13 +607,10 @@ describe("ForkUpdateMachinesDialog", () => {
     expect(mocks.updateServer.mock.calls[0]![0].environmentId).toBe(ENV_PRIMARY);
   });
 
-  it("keeps failed provider-only and mixed rows actionable for Retry without re-running completed servers", async () => {
+  it("keeps failed provider-only and mixed rows actionable for row and footer Retry without re-running completed servers", async () => {
     resetMocks();
-    mocks.environments = [
-      makeEnv(ENV_REMOTE_A, "Server Alpha"),
-      makeEnv(ENV_REMOTE_B, "Server Beta"),
-    ];
-    mocks.providerMachines = [
+    setEnvironments([makeEnv(ENV_REMOTE_A, "Server Alpha"), makeEnv(ENV_REMOTE_B, "Server Beta")]);
+    setProviderMachines([
       {
         environmentId: ENV_REMOTE_A,
         label: "Server Alpha",
@@ -578,7 +621,7 @@ describe("ForkUpdateMachinesDialog", () => {
         label: "Server Beta",
         candidates: [{ driver: "claudeAgent", instanceId: "claudeAgent" }],
       },
-    ];
+    ]);
     mocks.updateProvider.mockResolvedValue({
       _tag: "Success",
       value: {
@@ -607,35 +650,42 @@ describe("ForkUpdateMachinesDialog", () => {
         providers: ["Claude"],
       },
     ];
+    const onConfirm = vi.fn();
 
     await using screen = await render(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={2}
-        rows={rows}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={2}
+          rows={rows}
+          restarts={[]}
+          onConfirm={onConfirm}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     // 1) Provider-only failure stays Retry even if its candidate disappears from live state.
     await userEvent.click(page.getByRole("button", { name: "Update Server Alpha" }));
     await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(1));
-    mocks.providerMachines = [mocks.providerMachines[1]!];
+    await act(() => {
+      setProviderMachines([mocks.providerMachines[1]!]);
+    });
     await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={() => {}}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={1}
-        rows={[rows[1]!]}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={1}
+          rows={[rows[1]!]}
+          restarts={[]}
+          onConfirm={onConfirm}
+        />
+      </AppAtomRegistryProvider>,
     );
     const retryAlpha = page.getByRole("button", { name: "Retry Server Alpha" });
     await expect.element(retryAlpha).toBeVisible();
@@ -649,6 +699,24 @@ describe("ForkUpdateMachinesDialog", () => {
     const retryBeta = page.getByRole("button", { name: "Retry Server Beta" });
     await expect.element(retryBeta).toBeVisible();
 
+    // 3) Footer "Retry all" submits the saved failed candidates (including disappeared Alpha) without calling onConfirm or re-running Beta's server.
+    await act(() => {
+      setProviderMachines([]);
+    });
+    await screen.rerender(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={0}
+          rows={[]}
+          restarts={[]}
+          onConfirm={onConfirm}
+        />
+      </AppAtomRegistryProvider>,
+    );
     mocks.updateProvider.mockResolvedValue({
       _tag: "Success",
       value: {
@@ -661,17 +729,28 @@ describe("ForkUpdateMachinesDialog", () => {
         ],
       },
     });
-    await userEvent.click(retryBeta);
-    await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(4));
+    const footerRetryAll = page.getByRole("button", { name: "Retry all" });
+    await expect.element(footerRetryAll).toBeVisible();
+    await userEvent.click(footerRetryAll);
+    await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(5));
+    expect(onConfirm).not.toHaveBeenCalled();
     expect(mocks.updateServer).toHaveBeenCalledTimes(1);
   });
 
-  it("in web mode, Update all warns first, waits for deferred remote handoff before restarting UI host, and stays open on failure", async () => {
+  it("in web mode, Update all warns first, waits for deferred remote handoff (including externally started remotes) before restarting UI host, and stays open on failure", async () => {
     resetMocks();
-    mocks.environments = [
+    setEnvironments([
       makeEnv(ENV_PRIMARY, "UI Host Server", true),
       makeEnv(ENV_REMOTE_A, "Server Alpha"),
-    ];
+      makeEnv(ENV_REMOTE_B, "Provider Node"),
+    ]);
+    setProviderMachines([
+      {
+        environmentId: ENV_REMOTE_B,
+        label: "Provider Node",
+        candidates: [{ driver: "claudeAgent", instanceId: "claudeAgent" }],
+      },
+    ]);
     const initialRows: UpdateEverythingRow[] = [
       {
         environmentId: ENV_PRIMARY,
@@ -687,90 +766,474 @@ describe("ForkUpdateMachinesDialog", () => {
         skipped: null,
         providers: [],
       },
+      {
+        environmentId: ENV_REMOTE_B,
+        label: "Provider Node",
+        app: null,
+        skipped: null,
+        providers: ["Claude"],
+      },
     ];
-    const remoteDeferred = deferred<{ readonly status: "updated" }>();
+    const providerDeferred = deferred<{
+      readonly _tag: "Success";
+      readonly value: {
+        readonly providers: ReadonlyArray<{
+          readonly instanceId: string;
+          readonly driver: string;
+          readonly updateState: { readonly status: "succeeded"; readonly message: string };
+        }>;
+      };
+    }>();
+    mocks.updateProvider.mockImplementationOnce(() => providerDeferred.promise);
+
     const callOrder: EnvironmentId[] = [];
     mocks.updateServer.mockImplementation(async (target: ServerUpdateTarget) => {
       callOrder.push(target.environmentId);
       if (target.environmentId === ENV_REMOTE_A) {
-        return remoteDeferred.promise;
+        // Simulates ServerUpdateAction returning "skipped" because another entry point already started Server Alpha.
+        return { status: "skipped" };
       }
       return { status: "failed", message: "primary restart failed" };
     });
     const onOpenChange = vi.fn();
 
-    await using screen = await render(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={onOpenChange}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={initialRows}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={onOpenChange}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={1}
+          rows={initialRows}
+          restarts={[]}
+          onConfirm={() => {}}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     // Mixed web fleet Update all shows an explicit UI-host warning before starting.
     await userEvent.click(page.getByRole("button", { name: "Update all" }));
     const alert = page.getByRole("alert");
     await expect.element(alert).toBeVisible();
-    await expect.element(alert.getByText(/1 other machine first/)).toBeVisible();
+    await expect.element(alert.getByText(/2 other machines first/)).toBeVisible();
     expect(callOrder).toEqual([]);
 
-    // Confirm starts remote first; while remote is downloading, UI host is NOT started.
+    // Confirm starts provider-only node first.
     await userEvent.click(alert.getByRole("button", { name: "Update all" }));
+    await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(1));
+
+    // While waiting on the provider node, another entry point starts Server Alpha externally.
+    await act(() => {
+      setServerUpdateState(ENV_REMOTE_A, {
+        status: "running",
+        stage: "downloading",
+        fromVersion: "0.1.14-nightly.1",
+        targetVersion: "0.1.14-nightly.2",
+      });
+    });
+
+    // Finish provider node -> fleet calls Server Alpha (which returns skipped because it's already running).
+    await act(() => {
+      providerDeferred.resolve({
+        _tag: "Success",
+        value: {
+          providers: [
+            {
+              instanceId: "claudeAgent",
+              driver: "claudeAgent",
+              updateState: { status: "succeeded", message: "Updated" },
+            },
+          ],
+        },
+      });
+    });
     await vi.waitFor(() => expect(callOrder).toEqual([ENV_REMOTE_A]));
 
-    // Simulate live transition of remote to running/skipped while downloading.
-    mocks.updateStatesById.set(ENV_REMOTE_A, {
-      status: "running",
-      stage: "downloading",
-      fromVersion: "0.1.14-nightly.1",
-      targetVersion: "0.1.14-nightly.2",
-    });
-    await screen.rerender(
-      <ForkUpdateMachinesDialog
-        open
-        onOpenChange={onOpenChange}
-        cancelRef={createRef()}
-        version="0.1.14-nightly.2"
-        providerCount={0}
-        rows={[
-          initialRows[0]!,
-          {
-            environmentId: ENV_REMOTE_A,
-            label: "Server Alpha",
-            app: null,
-            skipped: "already updating",
-            providers: [],
-          },
-        ]}
-        restarts={[]}
-        onConfirm={() => {}}
-      />,
-    );
+    // Flush microtasks and verify live Downloading state: UI host MUST NOT restart while external Server Alpha is still downloading.
     await expect.element(page.getByRole("table").getByText("Downloading…")).toBeVisible();
+    await Promise.resolve();
     expect(callOrder).toEqual([ENV_REMOTE_A]);
 
-    // Hand off the remote; only then does the UI-hosting primary start.
-    mocks.updateStatesById.set(ENV_REMOTE_A, {
-      status: "running",
-      stage: "resuming",
-      fromVersion: "0.1.14-nightly.1",
-      targetVersion: "0.1.14-nightly.2",
+    // External Server Alpha hands off ("resuming") -> ONLY NOW may UI host start.
+    await act(() => {
+      setServerUpdateState(ENV_REMOTE_A, {
+        status: "running",
+        stage: "resuming",
+        fromVersion: "0.1.14-nightly.1",
+        targetVersion: "0.1.14-nightly.2",
+      });
     });
-    mocks.handoffResolvers.get(ENV_REMOTE_A)?.();
     await vi.waitFor(() => expect(callOrder).toEqual([ENV_REMOTE_A, ENV_PRIMARY]));
 
-    // Complete remote, while primary failed: dialog stays open with Retry on primary.
-    remoteDeferred.resolve({ status: "updated" });
+    // Complete external Server Alpha while primary failed: dialog stays open with Retry on primary.
+    await act(() => {
+      setServerUpdateState(ENV_REMOTE_A, { status: "idle" });
+    });
     await vi.waitFor(() =>
       expect(document.querySelector('button[aria-label="Retry UI Host Server"]')).not.toBeNull(),
     );
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
-    expect(mocks.setUpdateEverythingRun).toHaveBeenCalled();
+  });
+
+  it("keeps environment-keyed This app row visible with Downloading progress and keys local provider failure properly", async () => {
+    resetMocks();
+    mocks.isElectron = true;
+    setEnvironments([makeEnv(ENV_PRIMARY, "This Mac", true)]);
+    const downloadDeferred = deferred<{
+      readonly accepted: boolean;
+      readonly completed: boolean;
+      readonly state: DesktopUpdateState;
+    }>();
+    const initialDesktopState = makeDesktopUpdateState({ status: "available" });
+    setDesktopState(initialDesktopState);
+    const bridgeStub = {
+      downloadUpdate: vi.fn(() => downloadDeferred.promise),
+      installUpdate: vi.fn(async () => ({
+        accepted: true,
+        completed: true,
+        state: makeDesktopUpdateState({
+          status: "downloaded",
+          downloadedVersion: "0.1.14-nightly.2",
+        }),
+      })),
+      onUpdateState: vi.fn(() => () => {}),
+    } as unknown as DesktopBridge;
+    using _bridge = stubGlobal("desktopBridge", bridgeStub);
+
+    const initialRows: UpdateEverythingRow[] = [
+      {
+        environmentId: ENV_PRIMARY,
+        label: "This Mac",
+        app: "this-app",
+        skipped: null,
+        providers: [],
+      },
+    ];
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version="0.1.14-nightly.2"
+          providerCount={0}
+          rows={initialRows}
+          restarts={[]}
+          onConfirm={() => {}}
+        />
+      </AppAtomRegistryProvider>,
+    );
+
+    await userEvent.click(page.getByRole("button", { name: "Update This Mac" }));
+    await userEvent.click(page.getByRole("alert").getByRole("button", { name: "Update This Mac" }));
+    await vi.waitFor(() => expect(bridgeStub.downloadUpdate).toHaveBeenCalledTimes(1));
+
+    // Upstream stops emitting the local app row while desktopState is downloading.
+    await act(() => {
+      setDesktopState(
+        makeDesktopUpdateState({
+          status: "downloading",
+          downloadPercent: 42,
+        }),
+      );
+    });
+    await screen.rerender(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version={null}
+          providerCount={0}
+          rows={[]}
+          restarts={[]}
+          onConfirm={() => {}}
+        />
+      </AppAtomRegistryProvider>,
+    );
+
+    const table = page.getByRole("table");
+    await expect.element(table.getByRole("cell", { name: "This Mac", exact: true })).toBeVisible();
+    await expect.element(table.getByText("Downloading 42%")).toBeVisible();
+
+    // Finish with download failure -> row stays visible with Retry.
+    await act(() => {
+      const errorState = makeDesktopUpdateState({
+        status: "error",
+        errorContext: "download",
+        message: "network timeout",
+      });
+      setDesktopState(errorState);
+      downloadDeferred.resolve({ accepted: true, completed: false, state: errorState });
+    });
+    await expect.element(page.getByRole("button", { name: "Retry This Mac" })).toBeVisible();
+
+    // Environment-keyed local provider failure and completion also key by environmentId (not hardcoded "this-app").
+    await act(() => {
+      setDesktopState(makeDesktopUpdateState({ status: "up-to-date", availableVersion: null }));
+      setProviderMachines([
+        {
+          environmentId: ENV_PRIMARY,
+          label: "This Mac",
+          candidates: [{ driver: "claudeAgent", instanceId: "claudeAgent" }],
+        },
+      ]);
+    });
+    mocks.updateProvider.mockResolvedValueOnce({
+      _tag: "Success",
+      value: {
+        providers: [
+          {
+            instanceId: "claudeAgent",
+            driver: "claudeAgent",
+            updateState: { status: "failed", message: "local provider error" },
+          },
+        ],
+      },
+    });
+    await screen.rerender(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version={null}
+          providerCount={1}
+          rows={[
+            {
+              environmentId: ENV_PRIMARY,
+              label: "This Mac",
+              app: "this-app",
+              skipped: null,
+              providers: ["Claude"],
+            },
+          ]}
+          restarts={[]}
+          onConfirm={() => {}}
+        />
+      </AppAtomRegistryProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Retry This Mac" }));
+    await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(1));
+    await expect.element(table.getByText(/local provider error/)).toBeVisible();
+
+    mocks.updateProvider.mockResolvedValueOnce({
+      _tag: "Success",
+      value: {
+        providers: [
+          {
+            instanceId: "claudeAgent",
+            driver: "claudeAgent",
+            updateState: { status: "succeeded", message: "Updated" },
+          },
+        ],
+      },
+    });
+    await userEvent.click(page.getByRole("button", { name: "Retry This Mac" }));
+    await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(2));
+    await act(() => {
+      setProviderMachines([]);
+    });
+    await screen.rerender(
+      <AppAtomRegistryProvider>
+        <ForkUpdateMachinesDialog
+          open
+          onOpenChange={() => {}}
+          cancelRef={createRef()}
+          version={null}
+          providerCount={0}
+          rows={[]}
+          restarts={[]}
+          onConfirm={() => {}}
+        />
+      </AppAtomRegistryProvider>,
+    );
+    await expect.element(table.getByText("Updated")).toBeVisible();
+  });
+
+  it("enforces capsule safeguards through SidebarUpdatePill: never retries web UI host from capsule, hides desktop Restart to update during remote download, and clears completed provider-only runs", async () => {
+    // 1) Web capsule Retry after both remote and UI host fail only retries the remote, never the UI host.
+    resetMocks();
+    setEnvironments([
+      makeEnv(ENV_PRIMARY, "UI Host Server", true, { serverVersion: "0.0.1-old" }),
+      makeEnv(ENV_REMOTE_A, "Server Alpha", false, { serverVersion: "0.0.1-old" }),
+    ]);
+    mocks.updateServer.mockImplementation(async (target: ServerUpdateTarget) => ({
+      status: "failed",
+      message: `${target.serverLabel} failed`,
+    }));
+
+    {
+      await using _screen = await render(
+        <AppAtomRegistryProvider>
+          <SidebarUpdatePill />
+        </AppAtomRegistryProvider>,
+      );
+
+      // Open dialog from the real sidebar pill button.
+      await userEvent.click(page.getByRole("button", { name: /Update 2 servers/i }));
+      await userEvent.click(page.getByRole("button", { name: "Update all" }));
+      await userEvent.click(page.getByRole("alert").getByRole("button", { name: "Update all" }));
+      await vi.waitFor(() => expect(mocks.updateServer).toHaveBeenCalledTimes(2));
+
+      // Close dialog to expose the real SidebarUpdateCapsule.
+      await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+      const capsuleRetry = page.getByRole("button", { name: "Retry" });
+      await expect.element(capsuleRetry).toBeVisible();
+
+      const retriedEnvIds: EnvironmentId[] = [];
+      mocks.updateServer.mockImplementation(async (target: ServerUpdateTarget) => {
+        retriedEnvIds.push(target.environmentId);
+        return { status: "updated" };
+      });
+      await userEvent.click(capsuleRetry);
+      await vi.waitFor(() => expect(retriedEnvIds).toEqual([ENV_REMOTE_A]));
+      // Once the remote retry finishes, the capsule offers only Dismiss for the failed UI host — never retrying it unconfirmed.
+      await expect.element(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
+      expect(retriedEnvIds).toEqual([ENV_REMOTE_A]);
+    }
+
+    // 2) Provider-only individual success clears the real updateEverythingRun so no stuck "1 of 1 updated" capsule remains and later updates work.
+    resetMocks();
+    setEnvironments([
+      makeEnv(ENV_REMOTE_A, "Server Alpha", false, { serverVersion: "99.0.0" }),
+      makeEnv(ENV_REMOTE_B, "Server Beta", false, { serverVersion: "99.0.0" }),
+    ]);
+    setProviderMachines([
+      {
+        environmentId: ENV_REMOTE_A,
+        label: "Server Alpha",
+        candidates: [{ driver: "claudeAgent", instanceId: "claudeAgent" }],
+      },
+    ]);
+    const providerOnlyDeferred = deferred<{
+      readonly _tag: "Success";
+      readonly value: {
+        readonly providers: ReadonlyArray<{
+          readonly instanceId: string;
+          readonly driver: string;
+          readonly updateState: { readonly status: "succeeded"; readonly message: string };
+        }>;
+      };
+    }>();
+    mocks.updateProvider.mockImplementationOnce(() => providerOnlyDeferred.promise);
+    {
+      await using _screen = await render(
+        <AppAtomRegistryProvider>
+          <SidebarUpdatePill />
+        </AppAtomRegistryProvider>,
+      );
+
+      await userEvent.click(page.getByRole("button", { name: /Update 1 provider/i }));
+      await userEvent.click(page.getByRole("button", { name: "Update Server Alpha" }));
+      await vi.waitFor(() => expect(mocks.updateProvider).toHaveBeenCalledTimes(1));
+
+      // Close dialog while provider update is running -> capsule tracks it.
+      await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+      await expect.element(page.getByRole("button", { name: /0 of 1 updated/i })).toBeVisible();
+
+      // Finish provider-only update -> run clears cleanly instead of sticking on "1 of 1 updated".
+      await act(() => {
+        providerOnlyDeferred.resolve({
+          _tag: "Success",
+          value: {
+            providers: [
+              {
+                instanceId: "claudeAgent",
+                driver: "claudeAgent",
+                updateState: { status: "succeeded", message: "Updated" },
+              },
+            ],
+          },
+        });
+      });
+      await vi.waitFor(() => expect(readUpdateEverythingRun()).toBeNull());
+      await act(() => {
+        setProviderMachines([]);
+      });
+      expect(document.body.textContent).not.toContain("1 of 1 updated");
+
+      // A later update arrives and restores the normal sidebar update trigger.
+      await act(() => {
+        setProviderMachines([
+          {
+            environmentId: ENV_REMOTE_B,
+            label: "Server Beta",
+            candidates: [{ driver: "claudeAgent", instanceId: "claudeAgent" }],
+          },
+        ]);
+      });
+      await expect.element(page.getByRole("button", { name: /Update 1 provider/i })).toBeVisible();
+    }
+
+    // 3) On desktop with a downloaded local app update, starting an individual remote update and closing the dialog MUST NOT expose "Restart to update" during the remote download.
+    resetMocks();
+    setEnvironments([
+      makeEnv(ENV_REMOTE_A, "Server Alpha", false, { serverVersion: "0.1.14-nightly.1" }),
+    ]);
+    setDesktopState(
+      makeDesktopUpdateState({
+        status: "downloaded",
+        downloadedVersion: "0.1.14-nightly.2",
+      }),
+    );
+    const bridgeStub = {
+      downloadUpdate: vi.fn(),
+      installUpdate: vi.fn(async () => ({
+        accepted: true,
+        completed: true,
+        state: makeDesktopUpdateState({
+          status: "downloaded",
+          downloadedVersion: "0.1.14-nightly.2",
+        }),
+      })),
+      onUpdateState: vi.fn(() => () => {}),
+    } as unknown as DesktopBridge;
+    using _bridge = stubGlobal("desktopBridge", bridgeStub);
+
+    const remoteDeferred = deferred<
+      { readonly status: "updated" } | { readonly status: "failed"; readonly message: string }
+    >();
+    mocks.updateServer.mockImplementationOnce(async () => remoteDeferred.promise);
+
+    {
+      await using _screen = await render(
+        <AppAtomRegistryProvider>
+          <SidebarUpdatePill />
+        </AppAtomRegistryProvider>,
+      );
+
+      await userEvent.click(page.getByRole("button", { name: /Update this app and 1 server/i }));
+      await userEvent.click(page.getByRole("button", { name: "Update Server Alpha" }));
+      await vi.waitFor(() => expect(mocks.updateServer).toHaveBeenCalledTimes(1));
+      await act(() => {
+        setServerUpdateState(ENV_REMOTE_A, {
+          status: "running",
+          stage: "downloading",
+          fromVersion: "0.1.14-nightly.1",
+          targetVersion: "0.1.14-nightly.2",
+        });
+      });
+
+      // Close dialog and open the sidebar capsule popover.
+      await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+      await userEvent.click(page.getByRole("button", { name: /0 of 1 updated/i }));
+      await expect.element(page.getByText("Server Alpha")).toBeVisible();
+      expect(document.body.textContent).not.toContain("Restart to update");
+      expect(bridgeStub.installUpdate).not.toHaveBeenCalled();
+
+      // Finish remote update with failure -> still no "Restart to update", and Dismiss clears the capsule cleanly.
+      await act(() => {
+        setServerUpdateState(ENV_REMOTE_A, { status: "idle" });
+        remoteDeferred.resolve({ status: "failed", message: "remote unreachable" });
+      });
+      await expect.element(page.getByRole("button", { name: "Dismiss" }).first()).toBeVisible();
+      expect(document.body.textContent).not.toContain("Restart to update");
+      await userEvent.click(page.getByRole("button", { name: "Dismiss" }).first());
+      await vi.waitFor(() => expect(readUpdateEverythingRun()).toBeNull());
+    }
   });
 });
 
@@ -779,25 +1242,27 @@ describe("ForkBannerMachineUpdate", () => {
     resetMocks();
     const primary = makeEnv(ENV_PRIMARY, "UI Host Server", true);
     const remote = makeEnv(ENV_REMOTE_A, "Server Alpha");
-    mocks.environments = [primary, remote];
-    mocks.runningThreadsById.set(ENV_PRIMARY, 2);
+    setEnvironments([primary, remote]);
+    setRunningThreads(ENV_PRIMARY, 2);
 
     const confirmDeferred = deferred<boolean>();
     mocks.requestConfirmDialog.mockImplementationOnce(() => confirmDeferred.promise);
 
     await using _screen = await render(
-      <ForkBannerMachineUpdateAction
-        machine={{
-          environmentId: ENV_PRIMARY,
-          serverLabel: "UI Host Server",
-          selfUpdate: "boot-service",
-          targetVersion: "0.1.14-nightly.2",
-          connected: true,
-          remoteUpdate: true,
-          state: { status: "idle" },
-        }}
-        environments={mocks.environments as never}
-      />,
+      <AppAtomRegistryProvider>
+        <ForkBannerMachineUpdateAction
+          machine={{
+            environmentId: ENV_PRIMARY,
+            serverLabel: "UI Host Server",
+            selfUpdate: "boot-service",
+            targetVersion: "0.1.14-nightly.2",
+            connected: true,
+            remoteUpdate: true,
+            state: { status: "idle" },
+          }}
+          environments={mocks.environments as never}
+        />
+      </AppAtomRegistryProvider>,
     );
 
     const button = page.getByRole("button", { name: "Update UI Host Server" });

@@ -5,7 +5,7 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this fork add-on is English only; upstream's translation catalogs hold no fork keys. */
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { DesktopUpdateState, EnvironmentId } from "@t3tools/contracts";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 
@@ -16,8 +16,17 @@ import {
   resolveVersionMismatch,
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
+import {
+  getDesktopUpdateDownloadedVersion,
+  type DesktopUpdateButtonAction,
+} from "../../desktopUpdate.logic";
 import type { ServerUpdateTarget } from "../../ServerUpdateAction";
-import type { UpdateEverythingRow } from "../../sidebar/updateEverything.logic";
+import {
+  closeFinishedUpdateRun,
+  type UpdateEverythingRow,
+  type UpdateEverythingRun,
+  type UpdateRunMachine,
+} from "../../sidebar/updateEverything.logic";
 
 export type PerMachineEnvironment = Pick<
   EnvironmentPresentation,
@@ -100,15 +109,19 @@ export function buildVisibleDialogRows(input: {
   const envById = new Map(environments.map((env) => [env.environmentId, env]));
   const visibleByKey = new Map<string, UpdateEverythingRow>();
 
-  const isRowTracked = (key: string, envId: EnvironmentId | null): boolean => {
+  const isRowTracked = (
+    key: string,
+    envId: EnvironmentId | null,
+    app: UpdateEverythingRow["app"],
+  ): boolean => {
+    const localTracked =
+      (envId === null || app === "this-app") &&
+      (isUpdatingLocal || isDownloadingLocal || hasLocalFailure);
+    if (localTracked || completedKeys.has(key) || failedProviderKeys.has(key)) {
+      return true;
+    }
     if (envId === null) {
-      return (
-        isUpdatingLocal ||
-        isDownloadingLocal ||
-        completedKeys.has(key) ||
-        failedProviderKeys.has(key) ||
-        hasLocalFailure
-      );
+      return false;
     }
     const serverStatus = updateStateById.get(envId)?.status;
     return (
@@ -116,8 +129,6 @@ export function buildVisibleDialogRows(input: {
       serverStatus === "failed" ||
       updatingProvidersIds.has(envId) ||
       runningServerKeys.has(key) ||
-      completedKeys.has(key) ||
-      failedProviderKeys.has(key) ||
       failedServerKeys.has(key)
     );
   };
@@ -132,17 +143,22 @@ export function buildVisibleDialogRows(input: {
       serverStatus === "failed" ||
       runningServerKeys.has(key) ||
       failedServerKeys.has(key);
+    const localActiveOrFailed =
+      (row.app === "this-app" || remembered?.app === "this-app") &&
+      (isUpdatingLocal || isDownloadingLocal || hasLocalFailure);
 
     if (row.app !== null || row.providers.length > 0) {
       const resolvedApp =
         row.app ??
-        (serverActiveOrFailed
-          ? (remembered?.app ??
-            inferServerRowApp(
-              row.environmentId !== null ? envById.get(row.environmentId) : undefined,
-              isDesktop,
-            ))
-          : null);
+        (localActiveOrFailed
+          ? "this-app"
+          : serverActiveOrFailed
+            ? (remembered?.app ??
+              inferServerRowApp(
+                row.environmentId !== null ? envById.get(row.environmentId) : undefined,
+                isDesktop,
+              ))
+            : null);
       visibleByKey.set(key, {
         ...row,
         app: resolvedApp,
@@ -151,7 +167,7 @@ export function buildVisibleDialogRows(input: {
       continue;
     }
 
-    if (isRowTracked(key, row.environmentId)) {
+    if (isRowTracked(key, row.environmentId, remembered?.app ?? null)) {
       const resolvedApp =
         remembered?.app ??
         (serverActiveOrFailed
@@ -172,7 +188,7 @@ export function buildVisibleDialogRows(input: {
 
   for (const [key, remembered] of rememberedRows) {
     if (visibleByKey.has(key)) continue;
-    if (!isRowTracked(key, remembered.environmentId)) continue;
+    if (!isRowTracked(key, remembered.environmentId, remembered.app)) continue;
     visibleByKey.set(key, remembered);
   }
 
@@ -478,4 +494,166 @@ export function resolveMachineRowActionState(input: {
     buttonLabel: null,
     requiresConfirm: null,
   };
+}
+
+/**
+ * Returns the desktop version to hold in `UpdateEverythingRun.localVersion` while a fork-owned
+ * remote run is active on desktop, preventing `SidebarUpdatePill` from exposing an unconfirmed
+ * `Restart to update` button during a remote download.
+ */
+export function resolveLocalGuardVersion(
+  isDesktop: boolean,
+  desktopState: DesktopUpdateState | null,
+  desktopAction: DesktopUpdateButtonAction,
+): string | null {
+  if (!isDesktop || desktopState === null) return null;
+  if (desktopAction === "install" || desktopState.status === "downloading") {
+    return getDesktopUpdateDownloadedVersion(desktopState) ?? desktopState.availableVersion;
+  }
+  return null;
+}
+
+/**
+ * Registers machines in `updateEverythingRun` for a fork-owned individual or web-batch run.
+ */
+export function registerForkUpdateRunMachines(
+  current: UpdateEverythingRun | null,
+  machines: ReadonlyArray<UpdateRunMachine>,
+  phase: "providers" | "servers",
+  localGuardVersion: string | null,
+): UpdateEverythingRun | null {
+  if (machines.length === 0) return current;
+  if (current === null) {
+    return {
+      localVersion: localGuardVersion,
+      phase,
+      restartAt: null,
+      machines,
+    };
+  }
+  const incomingById = new Map(machines.map((machine) => [machine.environmentId, machine]));
+  const merged = current.machines.map(
+    (existing) => incomingById.get(existing.environmentId) ?? existing,
+  );
+  for (const machine of machines) {
+    if (!current.machines.some((existing) => existing.environmentId === machine.environmentId)) {
+      merged.push(machine);
+    }
+  }
+  return {
+    ...current,
+    localVersion: current.localVersion ?? localGuardVersion,
+    phase: current.phase === "providers" || phase === "providers" ? "providers" : "servers",
+    machines: merged,
+  };
+}
+
+/**
+ * Marks a machine's provider phase finished and advances the run to `servers` once no unsettled
+ * machine is still updating providers.
+ */
+export function finishForkRunMachineProviders(
+  run: UpdateEverythingRun | null,
+  environmentId: EnvironmentId,
+): UpdateEverythingRun | null {
+  if (run === null) return null;
+  const machines = run.machines.map((machine) =>
+    machine.environmentId === environmentId ? { ...machine, updatesProviders: false } : machine,
+  );
+  const stillUpdatingProviders = machines.some(
+    (machine) => machine.result === null && machine.updatesProviders,
+  );
+  return {
+    ...run,
+    phase: run.phase === "providers" && !stillUpdatingProviders ? "servers" : run.phase,
+    machines,
+  };
+}
+
+/**
+ * Settles a machine in a fork-owned run: advances `phase` out of `providers` once no unsettled
+ * machine is still updating providers, strips `server` when capsule Retry must not fire (web UI
+ * host or desktop local-restart guard), and clears `localVersion` once all machines are done so
+ * `closeFinishedUpdateRun` releases the sidebar slot cleanly.
+ */
+export function settleForkUpdateRunMachine(
+  run: UpdateEverythingRun | null,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly failure: string | null;
+    readonly serverUpdated?: boolean;
+    readonly providerFailure?: string | null;
+    readonly preventCapsuleRetry?: boolean;
+  },
+): UpdateEverythingRun | null {
+  if (run === null) return null;
+  const clearServer =
+    input.serverUpdated === true || input.preventCapsuleRetry === true || run.localVersion !== null;
+  const machines = run.machines.map((machine) =>
+    machine.environmentId === input.environmentId
+      ? {
+          ...machine,
+          updatesProviders: false,
+          result: input.failure === null ? ("done" as const) : ("failed" as const),
+          failure: input.failure,
+          ...(clearServer ? { server: null } : {}),
+          ...(input.providerFailure === undefined
+            ? {}
+            : { providerFailure: input.providerFailure }),
+        }
+      : machine,
+  );
+  const stillUpdatingProviders = machines.some(
+    (machine) => machine.result === null && machine.updatesProviders,
+  );
+  const nextPhase = run.phase === "providers" && !stillUpdatingProviders ? "servers" : run.phase;
+  const allDone = machines.every((machine) => machine.result === "done");
+  return closeFinishedUpdateRun({
+    ...run,
+    phase: nextPhase,
+    localVersion: allDone ? null : run.localVersion,
+    machines,
+  });
+}
+
+/**
+ * Keeps a fork-owned run synchronized while the dialog is closed (for example, releasing the run
+ * after the user clicks Dismiss or finishes a capsule Retry on desktop, or applying the local
+ * restart guard if a background desktop download completes mid-run).
+ */
+export function syncForkUpdateRunState(
+  run: UpdateEverythingRun | null,
+  {
+    isDesktop,
+    localGuardVersion,
+  }: {
+    readonly isDesktop: boolean;
+    readonly localGuardVersion: string | null;
+  },
+): UpdateEverythingRun | null {
+  if (run === null || (run.phase !== "providers" && run.phase !== "servers")) return run;
+  if (run.machines.every((machine) => machine.result === "done")) {
+    return closeFinishedUpdateRun({
+      ...run,
+      phase: "servers",
+      localVersion: null,
+    });
+  }
+  if (!isDesktop) return run;
+  if (localGuardVersion !== null && run.localVersion === null) {
+    return {
+      ...run,
+      localVersion: localGuardVersion,
+      machines: run.machines.map((machine) =>
+        machine.result === "failed" ? { ...machine, server: null } : machine,
+      ),
+    };
+  }
+  if (localGuardVersion === null && run.localVersion !== null) {
+    return {
+      ...run,
+      localVersion: null,
+    };
+  }
+  return run;
 }

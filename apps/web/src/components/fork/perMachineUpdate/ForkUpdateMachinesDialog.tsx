@@ -10,7 +10,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { ChevronRightIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { Fragment, type RefObject, useRef, useState } from "react";
+import { Fragment, type RefObject, useEffect, useRef, useState } from "react";
 
 import { APP_VERSION } from "~/branding";
 import { isElectron } from "~/env";
@@ -18,6 +18,7 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { useEnvironments } from "~/state/environments";
+import { environmentPresentations } from "~/state/presentation";
 import { environmentUpdateStatesAtom, serverEnvironment } from "~/state/server";
 import { environmentSessionStatesAtom } from "~/state/session";
 import { environmentThreadShells } from "~/state/threads";
@@ -47,8 +48,8 @@ import {
   type UpdateRunMachine,
 } from "../../sidebar/updateEverything.logic";
 import {
-  settleUpdateRunMachine,
   setUpdateEverythingRun,
+  useUpdateEverythingRun,
   waitForServerUpdateHandoff,
 } from "../../sidebar/updateEverythingRun";
 import {
@@ -70,12 +71,17 @@ import {
   buildRemoteDesktopConfirmMessage,
   buildUiHostConfirmMessage,
   buildVisibleDialogRows,
+  finishForkRunMachineProviders,
   isUiHostEnvironment,
   isUiHostRow,
   planUpdateAllOrder,
+  registerForkUpdateRunMachines,
+  resolveLocalGuardVersion,
   resolveMachineRowActionState,
   resolveRowServerTarget,
   resolveSkippedManualTarget,
+  settleForkUpdateRunMachine,
+  syncForkUpdateRunState,
 } from "./perMachineUpdate.logic";
 
 const isRunning = (status: string) =>
@@ -154,36 +160,66 @@ function mergeUpdatingRows(
   return next ?? previous;
 }
 
+const LOCAL_APP_IN_FLIGHT_KEY = "__this-app__";
+
+let forkRunOwned = false;
+
+function releaseForkRunOwnership(): void {
+  forkRunOwned = false;
+}
+
+function reconcileForkRunOwnership(
+  run: ReturnType<typeof useUpdateEverythingRun>,
+  isDesktop: boolean,
+  localGuardVersion: string | null,
+): void {
+  if (!forkRunOwned) return;
+  if (run === null) {
+    forkRunOwned = false;
+    return;
+  }
+  const next = syncForkUpdateRunState(run, { isDesktop, localGuardVersion });
+  if (next !== run) {
+    setUpdateEverythingRun((current) => {
+      const synced = syncForkUpdateRunState(current, {
+        isDesktop,
+        localGuardVersion,
+      });
+      if (synced === null) forkRunOwned = false;
+      return synced;
+    });
+  }
+}
+
+function isDesktopRuntime(): boolean {
+  return isElectron || (typeof window !== "undefined" && window.desktopBridge !== undefined);
+}
+
 function registerTrackedRunMachines(
   machines: ReadonlyArray<Omit<UpdateRunMachine, "startedAt">>,
   phase: "providers" | "servers",
+  localGuardVersion: string | null,
 ): void {
   if (machines.length === 0) return;
+  forkRunOwned = true;
   const startedAt = Date.now();
   const stamped: UpdateRunMachine[] = machines.map((machine) => ({ ...machine, startedAt }));
+  setUpdateEverythingRun((current) =>
+    registerForkUpdateRunMachines(current, stamped, phase, localGuardVersion),
+  );
+}
+
+function settleTrackedRunMachine(input: {
+  readonly environmentId: EnvironmentId;
+  readonly failure: string | null;
+  readonly serverUpdated?: boolean;
+  readonly providerFailure?: string | null;
+  readonly preventCapsuleRetry?: boolean;
+}): void {
   setUpdateEverythingRun((current) => {
-    if (current === null) {
-      return {
-        localVersion: null,
-        phase,
-        restartAt: null,
-        machines: stamped,
-      };
-    }
-    const incomingById = new Map(stamped.map((machine) => [machine.environmentId, machine]));
-    const merged = current.machines.map(
-      (existing) => incomingById.get(existing.environmentId) ?? existing,
-    );
-    for (const machine of stamped) {
-      if (!current.machines.some((existing) => existing.environmentId === machine.environmentId)) {
-        merged.push(machine);
-      }
-    }
-    return {
-      ...current,
-      phase: current.phase === "providers" || phase === "providers" ? "providers" : "servers",
-      machines: merged,
-    };
+    const next = settleForkUpdateRunMachine(current, input);
+    if (next === null) forkRunOwned = false;
+    return next;
   });
 }
 
@@ -204,6 +240,70 @@ function waitForExistingServerHandoff(environmentId: EnvironmentId): Promise<voi
       { immediate: true },
     );
   });
+}
+
+function waitForExistingServerCompletion(
+  environmentId: EnvironmentId,
+): Promise<
+  { readonly status: "updated" } | { readonly status: "failed"; readonly message: string }
+> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (
+      result:
+        | { readonly status: "updated" }
+        | { readonly status: "failed"; readonly message: string },
+    ) => {
+      if (done) return;
+      done = true;
+      queueMicrotask(() => unsubscribe());
+      resolve(result);
+    };
+    const unsubscribe = appAtomRegistry.subscribe(
+      serverEnvironment.updateStateAtom(environmentId),
+      (state) => {
+        if (state.status === "running") return;
+        if (state.status === "failed") {
+          finish({ status: "failed", message: state.message });
+          return;
+        }
+        finish({ status: "updated" });
+      },
+      { immediate: true },
+    );
+  });
+}
+
+function collectLiveRemoteEnvironmentIds(
+  excludedEnvironmentId: EnvironmentId | null,
+  fallbackRemoteIds: ReadonlyArray<EnvironmentId>,
+): ReadonlyArray<EnvironmentId> {
+  const ids = new Set<EnvironmentId>(fallbackRemoteIds);
+  const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
+  if (presentations instanceof Map) {
+    for (const envId of presentations.keys()) {
+      ids.add(envId);
+    }
+  }
+  if (excludedEnvironmentId !== null) {
+    ids.delete(excludedEnvironmentId);
+  }
+  return [...ids];
+}
+
+async function waitForAllLiveRemoteHandoffs(
+  excludedEnvironmentId: EnvironmentId | null,
+  fallbackRemoteIds: ReadonlyArray<EnvironmentId>,
+): Promise<void> {
+  while (true) {
+    const remoteIds = collectLiveRemoteEnvironmentIds(excludedEnvironmentId, fallbackRemoteIds);
+    const activeBeforeHandoff = remoteIds.filter((envId) => {
+      const state = appAtomRegistry.get(serverEnvironment.updateStateAtom(envId));
+      return state.status === "running" && !isServerUpdateHandedOff(state);
+    });
+    if (activeBeforeHandoff.length === 0) return;
+    await Promise.all(activeBeforeHandoff.map((envId) => waitForExistingServerHandoff(envId)));
+  }
 }
 
 export interface ForkUpdateMachinesDialogProps {
@@ -229,6 +329,17 @@ export function Dialog({
   cancelRef,
   ...content
 }: ForkUpdateMachinesDialogProps) {
+  const isDesktop = isDesktopRuntime();
+  const run = useUpdateEverythingRun();
+  const desktopState = useDesktopUpdateState();
+  const desktopAction = desktopState ? resolveDesktopUpdateButtonAction(desktopState) : "none";
+  const localGuardVersion = resolveLocalGuardVersion(isDesktop, desktopState, desktopAction);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Syncs the external appAtomRegistry updateEverythingRun atom when upstream SidebarUpdateCapsule actions (Dismiss/Retry) or background desktop download transitions settle a fork-owned run while the dialog is closed.
+  useEffect(() => {
+    reconcileForkRunOwnership(run, isDesktop, localGuardVersion);
+  }, [run, isDesktop, localGuardVersion]);
+
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       {/* Refocusing the trigger after a pointer close shows its focus ring and opens its tooltip. */}
@@ -272,12 +383,14 @@ function ForkUpdateMachinesDialogContent({
   const gt = useGT();
   const m = useMessages();
   const { environments } = useEnvironments();
+  const isDesktop = isDesktopRuntime();
   const desktopState = useDesktopUpdateState();
   const desktopAction = desktopState ? resolveDesktopUpdateButtonAction(desktopState) : "none";
   const localUpdateVersion =
     desktopState && desktopAction !== "none"
       ? getDesktopUpdateDownloadedVersion(desktopState)
       : null;
+  const localGuardVersion = resolveLocalGuardVersion(isDesktop, desktopState, desktopAction);
   const targetVersion = version ?? localUpdateVersion ?? APP_VERSION;
 
   const environmentIds = environmentIdsKey(environments.map(({ environmentId }) => environmentId));
@@ -364,13 +477,13 @@ function ForkUpdateMachinesDialogContent({
     hasLocalFailure: localFailure !== null,
     isUpdatingLocal,
     isDownloadingLocal,
-    isDesktop: isElectron,
+    isDesktop,
   });
 
-  const uiHostEnv = environments.find((env) => isUiHostEnvironment(env, isElectron)) ?? null;
+  const uiHostEnv = environments.find((env) => isUiHostEnvironment(env, isDesktop)) ?? null;
   const uiHostRunningThreads = useAtomValue(
     runningThreadCountAtom(
-      isElectron
+      isDesktop
         ? environments
             .filter((env) => isUiHostEnvironment(env, true))
             .map((env) => env.environmentId)
@@ -382,13 +495,13 @@ function ForkUpdateMachinesDialogContent({
   const rowEntries = visibleRows.map((row) => {
     const key = row.environmentId ?? "this-app";
     const envId = row.environmentId;
-    const isUiHost = isUiHostRow(row, environments, isElectron);
+    const isUiHost = isUiHostRow(row, environments, isDesktop);
     const serverCompletedLocally = completedServerKeys.has(key);
     const serverTarget = resolveRowServerTarget(
       row,
       environments,
       targetVersion,
-      isElectron,
+      isDesktop,
       envId !== null ? (canMaintainById.get(envId) ?? false) : false,
     );
     const effectiveServerTarget = serverCompletedLocally ? null : serverTarget;
@@ -396,10 +509,13 @@ function ForkUpdateMachinesDialogContent({
       (envId !== null ? updateStateById.get(envId) : undefined) ?? ({ status: "idle" } as const);
     const liveProviderMachine =
       row.app === "this-app"
-        ? providerUpdates.machines.find((machine) => {
-            const env = environments.find((e) => e.environmentId === machine.environmentId);
-            return env !== undefined && isUiHostEnvironment(env, true);
-          })
+        ? ((envId !== null ? providersByEnvId.get(envId) : undefined) ??
+          (envId === null
+            ? providerUpdates.machines.find((machine) => {
+                const env = environments.find((e) => e.environmentId === machine.environmentId);
+                return env !== undefined && isUiHostEnvironment(env, true);
+              })
+            : undefined))
         : envId !== null
           ? providersByEnvId.get(envId)
           : undefined;
@@ -422,9 +538,11 @@ function ForkUpdateMachinesDialogContent({
       desktopAction !== "none";
     const localProviderUpdating =
       row.app === "this-app" &&
-      environments.some(
-        (env) => isUiHostEnvironment(env, true) && updatingProvidersIds.has(env.environmentId),
-      );
+      (envId !== null
+        ? updatingProvidersIds.has(envId)
+        : environments.some(
+            (env) => isUiHostEnvironment(env, true) && updatingProvidersIds.has(env.environmentId),
+          ));
     const actionState = resolveMachineRowActionState({
       row,
       serverTarget: effectiveServerTarget,
@@ -452,6 +570,7 @@ function ForkUpdateMachinesDialogContent({
       providerRunTarget,
       failedProvider,
       failedServerMessage,
+      serverCompletedLocally,
       actionState,
     };
   });
@@ -535,21 +654,25 @@ function ForkUpdateMachinesDialogContent({
     };
   };
 
-  const runLocalAppUpdate = async () => {
-    const key = "this-app";
-    if (inFlightKeysRef.current.has(key)) return;
-    inFlightKeysRef.current.add(key);
+  const runLocalAppUpdate = async (
+    rowKey: string,
+    rowEnvId: EnvironmentId | null,
+  ): Promise<boolean> => {
+    if (inFlightKeysRef.current.has(LOCAL_APP_IN_FLIGHT_KEY)) return false;
+    inFlightKeysRef.current.add(LOCAL_APP_IN_FLIGHT_KEY);
     setIsUpdatingLocal(true);
     setLocalFailure(null);
-    await settlePromise(async () => {
+    let ok = true;
+    const settled = await settlePromise(async () => {
       // Update providers only on servers hosted by this desktop app, never remote machines.
       const localProviderMachines: Array<ProviderRunTarget> = providerUpdates.machines.filter(
         (machine) => {
+          if (rowEnvId !== null) return machine.environmentId === rowEnvId;
           const env = environments.find((e) => e.environmentId === machine.environmentId);
           return env !== undefined && isUiHostEnvironment(env, true);
         },
       );
-      const savedLocalFailure = failedProvidersByKey.get(key);
+      const savedLocalFailure = failedProvidersByKey.get(rowKey);
       if (localProviderMachines.length === 0 && savedLocalFailure !== undefined) {
         localProviderMachines.push({
           environmentId: savedLocalFailure.environmentId,
@@ -558,9 +681,9 @@ function ForkUpdateMachinesDialogContent({
         });
       }
       setFailedProvidersByKey((prev) => {
-        if (!prev.has(key)) return prev;
+        if (!prev.has(rowKey)) return prev;
         const next = new Map(prev);
-        next.delete(key);
+        next.delete(rowKey);
         return next;
       });
       let allProvidersOk = true;
@@ -572,9 +695,10 @@ function ForkUpdateMachinesDialogContent({
         );
         if (!result.ok) {
           allProvidersOk = false;
+          ok = false;
           setFailedProvidersByKey((prev) => {
             const next = new Map(prev);
-            next.set(key, {
+            next.set(rowKey, {
               environmentId: machine.environmentId,
               label: machine.label,
               candidates: result.failedCandidates,
@@ -591,19 +715,22 @@ function ForkUpdateMachinesDialogContent({
           ready = await downloadLocalUpdate(bridge, { notifyDownloaded: false });
         }
         if (!ready) {
+          ok = false;
           setLocalFailure("Could not download update.");
           return;
         }
         const installed = await installLocalUpdate(bridge);
         if (!installed) {
+          ok = false;
           setLocalFailure("Could not install update.");
         }
       } else if (allProvidersOk) {
-        setCompletedKeys((prev) => new Set(prev).add(key));
+        setCompletedKeys((prev) => new Set(prev).add(rowKey));
       }
     });
-    inFlightKeysRef.current.delete(key);
+    inFlightKeysRef.current.delete(LOCAL_APP_IN_FLIGHT_KEY);
     setIsUpdatingLocal(false);
+    return settled._tag === "Success" && ok;
   };
 
   const runSingleRemoteMachine = async (
@@ -611,7 +738,15 @@ function ForkUpdateMachinesDialogContent({
     label: string,
     serverTarget: ServerUpdateTarget | null,
     providerRunTarget: ProviderRunTarget | null,
-    { registerInBatch = true }: { readonly registerInBatch?: boolean } = {},
+    {
+      registerInBatch = true,
+      preventCapsuleRetry = false,
+      beforeServerStart,
+    }: {
+      readonly registerInBatch?: boolean;
+      readonly preventCapsuleRetry?: boolean;
+      readonly beforeServerStart?: () => Promise<void>;
+    } = {},
   ): Promise<{
     readonly ok: boolean;
     readonly serverOk: boolean;
@@ -637,6 +772,7 @@ function ForkUpdateMachinesDialogContent({
           },
         ],
         providerRunTarget !== null ? "providers" : "servers",
+        localGuardVersion,
       );
     }
 
@@ -674,11 +810,14 @@ function ForkUpdateMachinesDialogContent({
           });
         }
         if (serverTarget !== null && trackedEnvId !== null) {
-          setUpdateEverythingRun((run) => (run ? { ...run, phase: "servers" } : run));
+          setUpdateEverythingRun((run) => finishForkRunMachineProviders(run, trackedEnvId));
         }
       }
 
       if (serverTarget !== null) {
+        if (beforeServerStart) {
+          await beforeServerStart();
+        }
         setFailedServerByKey((prev) => {
           if (!prev.has(key)) return prev;
           const next = new Map(prev);
@@ -687,35 +826,67 @@ function ForkUpdateMachinesDialogContent({
         });
         setRunningServerKeys((prev) => new Set(prev).add(key));
         const outcome = await updateServer(serverTarget);
-        setRunningServerKeys((prev) => {
-          if (!prev.has(key)) return prev;
-          const next = new Set(prev);
-          next.delete(key);
-          return next;
-        });
         if (outcome.status === "updated") {
           serverOk = true;
           serverUpdated = true;
           setCompletedServerKeys((prev) => new Set(prev).add(key));
-        } else {
+        } else if (outcome.status === "skipped") {
+          const liveState = appAtomRegistry.get(
+            serverEnvironment.updateStateAtom(serverTarget.environmentId),
+          );
+          if (liveState.status === "running") {
+            const externalOutcome = await waitForExistingServerCompletion(
+              serverTarget.environmentId,
+            );
+            if (externalOutcome.status === "updated") {
+              serverOk = true;
+              serverUpdated = true;
+              setCompletedServerKeys((prev) => new Set(prev).add(key));
+            } else {
+              serverOk = false;
+              serverFailure = externalOutcome.message;
+              setFailedServerByKey((prev) => {
+                const next = new Map(prev);
+                next.set(key, serverFailure!);
+                return next;
+              });
+            }
+          } else {
+            serverOk = false;
+            serverFailure = "Could not start the update.";
+            setFailedServerByKey((prev) => {
+              const next = new Map(prev);
+              next.set(key, serverFailure!);
+              return next;
+            });
+          }
+        } else if (outcome.status === "failed") {
           serverOk = false;
-          serverFailure =
-            outcome.status === "failed" ? outcome.message : "Could not start the update.";
+          serverFailure = outcome.message;
           setFailedServerByKey((prev) => {
             const next = new Map(prev);
             next.set(key, serverFailure!);
             return next;
           });
         }
+        setRunningServerKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
 
       if (providersOk && serverOk) {
         setCompletedKeys((prev) => new Set(prev).add(key));
       }
       if (trackedEnvId !== null) {
-        settleUpdateRunMachine(trackedEnvId, serverFailure ?? providerFailure, {
+        settleTrackedRunMachine({
+          environmentId: trackedEnvId,
+          failure: serverFailure ?? providerFailure,
           serverUpdated,
           providerFailure,
+          preventCapsuleRetry,
         });
       }
     });
@@ -723,7 +894,11 @@ function ForkUpdateMachinesDialogContent({
     if (settled._tag === "Failure") {
       serverOk = false;
       if (trackedEnvId !== null) {
-        settleUpdateRunMachine(trackedEnvId, "Update failed.");
+        settleTrackedRunMachine({
+          environmentId: trackedEnvId,
+          failure: "Update failed.",
+          preventCapsuleRetry,
+        });
       }
     }
 
@@ -739,7 +914,7 @@ function ForkUpdateMachinesDialogContent({
 
   const executeRowEntry = (entry: (typeof rowEntries)[number]) => {
     if (entry.row.app === "this-app") {
-      void runLocalAppUpdate();
+      void runLocalAppUpdate(entry.key, entry.row.environmentId);
       return;
     }
     void runSingleRemoteMachine(
@@ -747,6 +922,7 @@ function ForkUpdateMachinesDialogContent({
       entry.row.label,
       entry.serverTarget,
       entry.providerRunTarget,
+      { preventCapsuleRetry: !isDesktop && entry.isUiHost },
     );
   };
 
@@ -759,7 +935,7 @@ function ForkUpdateMachinesDialogContent({
   };
 
   const webBatchPlan = (() => {
-    if (isElectron || uiHostEnv === null) return null;
+    if (isDesktop || uiHostEnv === null) return null;
     const serverEntries = readyEntries.filter((entry) => entry.serverTarget !== null);
     const providerOnlyEntries = readyEntries.filter(
       (entry) => entry.serverTarget === null && entry.providerRunTarget !== null,
@@ -778,6 +954,7 @@ function ForkUpdateMachinesDialogContent({
   const runWebUpdateAllWithUiHostLast = async () => {
     if (webBatchPlan === null || anyServerRunning) return;
     const { ordered, providerOnlyEntries, lastEntry } = webBatchPlan;
+    const uiHostEnvironmentId = lastEntry.serverTarget!.environmentId;
     const batchMachines: Array<Omit<UpdateRunMachine, "startedAt">> = [
       ...providerOnlyEntries.map((entry) => ({
         environmentId: entry.providerRunTarget!.environmentId,
@@ -800,7 +977,7 @@ function ForkUpdateMachinesDialogContent({
         providerFailure: null,
       })),
       {
-        environmentId: lastEntry.serverTarget!.environmentId,
+        environmentId: uiHostEnvironmentId,
         label: lastEntry.row.label,
         updatesProviders: lastEntry.providerRunTarget !== null,
         server: lastEntry.serverTarget,
@@ -811,20 +988,20 @@ function ForkUpdateMachinesDialogContent({
       },
     ];
     const hasProviders = batchMachines.some((machine) => machine.updatesProviders);
-    registerTrackedRunMachines(batchMachines, hasProviders ? "providers" : "servers");
+    registerTrackedRunMachines(batchMachines, hasProviders ? "providers" : "servers", null);
 
-    // Capture any externally-running remote servers so the UI host never restarts before they hand off.
-    const alreadyRunningRemoteIds = environments
-      .filter(
-        (env) =>
-          env.environmentId !== lastEntry.serverTarget!.environmentId &&
-          updateStateById.get(env.environmentId)?.status === "running",
-      )
-      .map((env) => env.environmentId);
+    const fallbackRemoteIds = [
+      ...new Set([
+        ...environments
+          .filter((env) => env.environmentId !== uiHostEnvironmentId)
+          .map((env) => env.environmentId),
+        ...ordered.first.map(({ environmentId }) => environmentId),
+      ]),
+    ];
 
     setIsRunningWebAll(true);
     let allSucceeded = false;
-    await settlePromise(async () => {
+    const settled = await settlePromise(async () => {
       const providerResults = await Promise.all(
         providerOnlyEntries.map((entry) =>
           runSingleRemoteMachine(entry.key, entry.row.label, null, entry.providerRunTarget, {
@@ -841,20 +1018,23 @@ function ForkUpdateMachinesDialogContent({
           { registerInBatch: false },
         ),
       );
-      await Promise.all([
-        ...ordered.first.map(({ environmentId }, index) =>
+      await Promise.all(
+        ordered.first.map(({ environmentId }, index) =>
           waitForServerUpdateHandoff(environmentId, firstRuns[index]!),
         ),
-        ...alreadyRunningRemoteIds.map((environmentId) =>
-          waitForExistingServerHandoff(environmentId),
-        ),
-      ]);
+      );
+      await waitForAllLiveRemoteHandoffs(uiHostEnvironmentId, fallbackRemoteIds);
       const lastResult = await runSingleRemoteMachine(
         lastEntry.key,
         lastEntry.row.label,
         lastEntry.serverTarget,
         lastEntry.providerRunTarget,
-        { registerInBatch: false },
+        {
+          registerInBatch: false,
+          preventCapsuleRetry: true,
+          beforeServerStart: () =>
+            waitForAllLiveRemoteHandoffs(uiHostEnvironmentId, fallbackRemoteIds),
+        },
       );
       const firstResults = await Promise.all(firstRuns);
       allSucceeded =
@@ -862,11 +1042,129 @@ function ForkUpdateMachinesDialogContent({
         providerResults.every((result) => result.ok) &&
         firstResults.every((result) => result.ok);
     });
+    if (settled._tag === "Failure") {
+      for (const machine of batchMachines) {
+        settleTrackedRunMachine({
+          environmentId: machine.environmentId,
+          failure: "Update failed.",
+          preventCapsuleRetry: machine.environmentId === uiHostEnvironmentId,
+        });
+      }
+    }
     setIsRunningWebAll(false);
     if (allSucceeded) {
       onClose();
     }
   };
+
+  const runForkReadyBatch = async (
+    remoteEntries: ReadonlyArray<(typeof rowEntries)[number]>,
+    thisAppEntry: (typeof rowEntries)[number] | null,
+  ) => {
+    const providerOnlyEntries = remoteEntries.filter(
+      (entry) => entry.serverTarget === null && entry.providerRunTarget !== null,
+    );
+    const serverEntries = remoteEntries.filter((entry) => entry.serverTarget !== null);
+    const batchMachines: Array<Omit<UpdateRunMachine, "startedAt">> = [
+      ...providerOnlyEntries.map((entry) => ({
+        environmentId: entry.providerRunTarget!.environmentId,
+        label: entry.row.label,
+        updatesProviders: true,
+        server: null,
+        handedOffVersion: null,
+        result: null,
+        failure: null,
+        providerFailure: null,
+      })),
+      ...serverEntries.map((entry) => ({
+        environmentId: entry.serverTarget!.environmentId,
+        label: entry.row.label,
+        updatesProviders: entry.providerRunTarget !== null,
+        server: entry.serverTarget,
+        handedOffVersion: null,
+        result: null,
+        failure: null,
+        providerFailure: null,
+      })),
+    ];
+    const hasProviders = batchMachines.some((machine) => machine.updatesProviders);
+    const batchLocalGuard =
+      thisAppEntry !== null ? (localUpdateVersion ?? localGuardVersion) : localGuardVersion;
+    registerTrackedRunMachines(
+      batchMachines,
+      hasProviders ? "providers" : "servers",
+      batchLocalGuard,
+    );
+
+    const fallbackRemoteIds = [
+      ...new Set([
+        ...environments
+          .filter((env) => !isUiHostEnvironment(env, isDesktop))
+          .map((env) => env.environmentId),
+        ...serverEntries.map((entry) => entry.serverTarget!.environmentId),
+      ]),
+    ];
+
+    setIsRunningWebAll(true);
+    let allSucceeded = false;
+    const settled = await settlePromise(async () => {
+      const providerResults = await Promise.all(
+        providerOnlyEntries.map((entry) =>
+          runSingleRemoteMachine(entry.key, entry.row.label, null, entry.providerRunTarget, {
+            registerInBatch: false,
+            preventCapsuleRetry: !isDesktop && entry.isUiHost,
+          }),
+        ),
+      );
+      const serverRuns = serverEntries.map((entry) =>
+        runSingleRemoteMachine(
+          entry.key,
+          entry.row.label,
+          entry.serverTarget,
+          entry.providerRunTarget,
+          {
+            registerInBatch: false,
+            preventCapsuleRetry: !isDesktop && entry.isUiHost,
+          },
+        ),
+      );
+      let localOk = true;
+      if (thisAppEntry !== null) {
+        await Promise.all(
+          serverEntries.map((entry, index) =>
+            waitForServerUpdateHandoff(entry.serverTarget!.environmentId, serverRuns[index]!),
+          ),
+        );
+        await waitForAllLiveRemoteHandoffs(thisAppEntry.row.environmentId, fallbackRemoteIds);
+        localOk = await runLocalAppUpdate(thisAppEntry.key, thisAppEntry.row.environmentId);
+      }
+      const serverResults = await Promise.all(serverRuns);
+      allSucceeded =
+        localOk &&
+        providerResults.every((result) => result.ok) &&
+        serverResults.every((result) => result.ok);
+    });
+    if (settled._tag === "Failure") {
+      for (const machine of batchMachines) {
+        settleTrackedRunMachine({
+          environmentId: machine.environmentId,
+          failure: "Update failed.",
+        });
+      }
+    }
+    setIsRunningWebAll(false);
+    if (allSucceeded) {
+      onClose();
+    }
+  };
+
+  const hasForkRetryTargets = readyEntries.some(
+    (entry) =>
+      entry.failedProvider !== null ||
+      entry.failedServerMessage !== null ||
+      entry.serverCompletedLocally ||
+      (entry.row.app === "this-app" && localFailure !== null),
+  );
 
   const handleUpdateAll = () => {
     if (anyIndividualRunning) return;
@@ -879,6 +1177,23 @@ function ForkUpdateMachinesDialogContent({
       setPendingConfirm({ kind: "web-update-all" });
       return;
     }
+    if (hasForkRetryTargets) {
+      const thisAppEntry = readyEntries.find((entry) => entry.row.app === "this-app") ?? null;
+      const remoteEntries = readyEntries.filter((entry) => entry.row.app !== "this-app");
+      if (remoteEntries.length === 0 && thisAppEntry !== null) {
+        if (thisAppEntry.actionState.requiresConfirm !== null) {
+          setPendingConfirm({ kind: "row", key: thisAppEntry.key });
+          return;
+        }
+        setPendingConfirm(null);
+        void runLocalAppUpdate(thisAppEntry.key, thisAppEntry.row.environmentId);
+        return;
+      }
+      setPendingConfirm(null);
+      void runForkReadyBatch(remoteEntries, thisAppEntry);
+      return;
+    }
+    releaseForkRunOwnership();
     setPendingConfirm(null);
     onConfirm();
   };
