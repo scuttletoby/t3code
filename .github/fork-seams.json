@@ -1057,11 +1057,20 @@
       }
     },
     "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
-      "why": "The Usage tab's limits (fork issue 1146) get the fork's fleet list first: one import and one element at the top of upstream's list, which renders nothing while the server it is connected to has no linked machine (components/fork/fleetUsage).",
+      "why": "The Usage tab's limits (fork issue 1146) get the fork's fleet list first: one import and one element at the top of upstream's list, which renders nothing while the server it is connected to has no linked machine (components/fork/fleetUsage). Announced (#1553): replace the separate fleet card with one namespace import, one hook call and presentations binding before upstream's pool collection so linked-machine readings fold into the original per-provider bars (deduped, freshest reading wins), and one quiet reading-notes element under each provider section; all inert while the server has no linked machine.",
       "added": [
         "import { ForkFleetUsage } from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
         "<ForkFleetUsage now={now} />"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkFleetUsage from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
+          "const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)",
+          "presentations = forkFleet.presentations; // Fork (fleet usage)",
+          "<ForkFleetUsage.ReadingNotes pool={pool} notes={forkFleet.notes} />"
+        ]
+      }
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
       "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element before ThreadRelationshipsPanel, and one spread after its props that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
