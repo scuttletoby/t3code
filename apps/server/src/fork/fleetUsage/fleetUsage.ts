@@ -21,7 +21,7 @@ import * as Schema from "effect/Schema";
 import * as Environment from "../../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../../peer/PeerMcpClient.ts";
-import { type MachineRound, mergeFleet } from "./fleetMerge.ts";
+import { ageFleetAnswer, type MachineRound, mergeFleet } from "./fleetMerge.ts";
 import { readSnapshot } from "./usageSnapshot.ts";
 
 /** One round serves every reader this long; the Usage tab asks once a minute while it shows. */
@@ -100,7 +100,13 @@ export const makeCollector = Effect.fn("ForkFleetUsage.makeCollector")(function*
       machines: [...hereRound, ...remote],
     });
   }).pipe(Effect.withSpan("ForkFleetUsage.round"));
-  return { read: yield* Effect.cachedWithTTL(round, ROUND_TTL) };
+  const cached = yield* Effect.cachedWithTTL(round, ROUND_TTL);
+  return {
+    read: Effect.gen(function* () {
+      const answer = yield* cached;
+      return ageFleetAnswer(answer, yield* Clock.currentTimeMillis);
+    }),
+  };
 });
 
 const UsageAnswer = Schema.Struct({ usage: Schema.optionalKey(Schema.Unknown) });
