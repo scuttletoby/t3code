@@ -175,10 +175,32 @@ class Idle(Case):
         self.git(repo, 'add', '-f', os.path.join('a', '.local', 'three', 'server.properties'))
         self.git(repo, 'commit', '-qm', 'tracked')                       # clean: only ls-files sees it
         self.age(tracked, 30)
-        plan = self.plan(self.idle_cfg(self.servers()))
-        self.assertDeletes(plan, ignored, 'idle')
+        cfg = self.idle_cfg(self.servers())
+        plan = self.plan(cfg)
+        item = self.assertDeletes(plan, ignored, 'idle')
         self.assertKept(plan, untracked, 'git folder')
         self.assertKept(plan, tracked, 'git folder')
+
+        with self.subTest(checkout='redirected work tree'):
+            other = self.mkdir('elsewhere')
+            self.git(repo, 'config', 'core.worktree', other)
+            try:
+                plan = self.plan(cfg)
+                refusal = self.c.rules.recheck(cfg, self.facts(cfg), item)
+            finally:
+                self.git(repo, 'config', '--unset', 'core.worktree')
+            self.assertKept(plan, untracked, 'git folder')
+            self.assertIsNotNone(refusal)
+            self.assertEqual(refusal.code, 'git folder')
+
+        with self.subTest(checkout='symlinked Git directory'):
+            dotgit = os.path.join(repo, '.git')
+            metadata = self.path('metadata')
+            os.rename(dotgit, metadata)
+            os.symlink(metadata, dotgit)
+            plan = self.plan(cfg)
+            self.assertKept(plan, os.path.dirname(ignored), 'git folder')
+            self.assertNotCandidate(plan, ignored)
 
     def test_the_last_check_reads_it_all_again(self):
         root = self.mkdir('backups')

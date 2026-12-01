@@ -199,12 +199,15 @@ def above(facts, root):
         gits.append(root)
     # Only a checkout can use the worktree exception. The marker also finds bare repositories and separate Git dirs.
     for top in gits:
+        dotgit = os.path.join(top, '.git')
         try:
-            os.lstat(os.path.join(top, '.git'))
+            mode = os.lstat(dotgit).st_mode
         except FileNotFoundError:
             return Refusal('git folder', f'{root} is in or below the Git repository {top}'), ()
         except OSError as ex:
-            return Refusal('could not read', f'{top}: {ex.strerror}'), ()
+            return Refusal('could not read', f'{dotgit}: {ex.strerror}'), ()
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            return Refusal('git folder', f'{dotgit} must be a directory or a regular file to check what Git ignores'), ()
     return None, tuple(gits)
 
 
@@ -216,6 +219,10 @@ def git_refusal(path, gits):
                                          'git holds there is not known')
         rel = os.path.relpath(path, top)
         try:
+            # Empty results can mean Git looked at a different checkout (for example through core.worktree).
+            checkout = git(top, 'rev-parse', '--is-inside-work-tree', '--show-toplevel')
+            if checkout != f'true\n{os.path.realpath(top)}\n':
+                return Refusal('git folder', f'Git does not use {top} as the root of the work tree for {path}')
             tracked = git(top, '--literal-pathspecs', 'ls-files', '-z', '--', rel)
             changed = git(top, '--literal-pathspecs', 'status', '--porcelain', '-z', '--untracked-files=all',
                           '--ignore-submodules=none', '--', rel)
