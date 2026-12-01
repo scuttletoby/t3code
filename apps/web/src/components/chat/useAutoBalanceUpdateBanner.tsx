@@ -25,6 +25,7 @@ import { InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { ComposerServerUpdateIcon } from "./ComposerServerUpdateStatus";
+import * as ForkUpdate from "../fork/perMachineUpdate/ForkBannerMachineUpdate"; // Fork
 
 export function useAutoBalanceUpdateBanner(
   environments: readonly EnvironmentPresentation[],
@@ -131,6 +132,7 @@ export function useAutoBalanceUpdateBanner(
                       : gt("Reconnect this machine to update")}
                   </div>
                 )}
+                <ForkUpdate.Action machine={machine} environments={environments} />
               </div>
             ))}
           </div>
