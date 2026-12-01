@@ -530,7 +530,8 @@ const fromLinkedAgent = Effect.map(
 /**
  * `t3_thread_launch` once its model is known: an agent's launch (a calling thread here, or one on a
  * linked machine that sent it) is checked; the owner's client is not. A replay is checked again only
- * when it names a model (that model wins and can start a run). Advice goes to the log.
+ * when it names a model: the handler passes the effective selection, which keeps the already
+ * accepted model and options on a replay. Advice goes to the log.
  */
 export const checkLaunch = Effect.fn("ModelPolicyCheck.checkLaunch")(function* (
   caller: { readonly id: unknown } | undefined,
