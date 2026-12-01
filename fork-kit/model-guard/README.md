@@ -97,7 +97,7 @@ Where the effort is read:
   | `claudeAgent` | `effort`          | `apps/server/src/claudeModelOptions.ts`                             |
   | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`       |
   | `fx`          | `effort`          | `packages/provider-fx/src/server/acpSupport.ts`                     |
-  | `grok`        | `reasoningEffort` | `packages/provider-grok/src/server/adapter.ts`                      |
+  | `grok`        | `reasoningEffort` | Retired built-in, kept for older linked servers                     |
   | `kiro`        | `reasoningEffort` | `packages/provider-kiro/src/server/adapter.ts`                      |
   | `muse`        | `reasoningEffort` | `packages/provider-muse/src/server/adapter.ts`                      |
   | `opencode`    | `variant`         | `packages/provider-opencode/src/server/adapter.ts`, `v2/adapter.ts` |
