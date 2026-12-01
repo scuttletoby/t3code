@@ -12,6 +12,7 @@ import type { Nodes } from "hast";
 import { markdownTree } from "~/markdown/wordsHast";
 
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
+import { forkHandoffMinimapItem } from "../fork/handoff/handoffNotes"; // Fork (handoff line)
 
 export interface TimelineMinimapItem {
   readonly id: string;
@@ -36,6 +37,7 @@ export function deriveTimelineMinimapItems(
       userText: isAttachmentOnlyBootstrapPrompt(row.message.text) ? "" : row.message.text,
       assistantText: resolveFinalAssistantTextForTurn(rows, index),
     });
+    forkHandoffMinimapItem(items, row); // Fork (handoff line)
   }
   return items;
 }
