@@ -48,7 +48,7 @@ import {
   formatResetsIn,
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
-import { ForkFleetUsage } from "../fork/fleetUsage/ForkFleetUsage"; // Fork (fleet usage)
+import * as ForkFleetUsage from "../fork/fleetUsage/ForkFleetUsage"; // Fork (fleet usage)
 
 export function accountInitials(email: string): string {
   const [local = "", domain = ""] = email.split("@");
@@ -813,6 +813,8 @@ export function UsageLimitsPooled({
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
+  const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)
+  presentations = forkFleet.presentations; // Fork (fleet usage)
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
   const quotaSources = collectHttpQuotaSources(presentations);
   const notices = collectLimitNotices(presentations, m);
@@ -822,7 +824,6 @@ export function UsageLimitsPooled({
   );
   return (
     <div className="flex flex-col gap-8">
-      <ForkFleetUsage now={now} />
       {pools.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
@@ -839,6 +840,7 @@ export function UsageLimitsPooled({
               now={now}
               links={externalLinks.filter((link) => link.driver === pool.driver)}
             />
+            <ForkFleetUsage.ReadingNotes pool={pool} notes={forkFleet.notes} />
           </Fragment>
         ))}
       </SegmentPopoverContext>

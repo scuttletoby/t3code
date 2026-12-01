@@ -92,10 +92,13 @@ describe("fleet usage collector", () => {
     Effect.gen(function* () {
       const { collector, calls } = yield* world({ links: ["b", "c"] });
       const first = yield* collector.read;
-      yield* collector.read;
+      yield* TestClock.adjust(Duration.seconds(30));
+      const cached = yield* collector.read;
       expect(yield* Ref.get(calls)).toEqual(["b", "c"]);
       expect(first.linked).toBe(true);
       expect(first.accounts.map((a) => a.key)).toEqual(["mine", "of-b", "of-c"]);
+      expect(cached.answeredAt).toBe(first.answeredAt + 30_000);
+      expect(cached.accounts[0]?.ageMs).toBe((first.accounts[0]?.ageMs ?? 0) + 30_000);
       yield* TestClock.adjust(Duration.sum(ROUND_TTL, Duration.seconds(1)));
       yield* collector.read;
       expect(yield* Ref.get(calls)).toHaveLength(4);
