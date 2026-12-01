@@ -93,7 +93,7 @@ describe("mergeFleet", () => {
       ],
     });
     expect(answer.accounts).toHaveLength(1);
-    expect(answer.accounts[0]).toMatchObject({ key: "login:ws-1", state: "known" });
+    expect(answer.accounts[0]).toMatchObject({ key: "login:ws-1", base: "login", state: "known" });
     expect(answer.accounts[0]?.machines.map((entry) => entry.label)).toEqual([
       "Machine a",
       "Machine b",
@@ -138,6 +138,8 @@ describe("mergeFleet", () => {
       "login:ws-1",
       "login:ws-2",
     ]);
+    expect(answer.accounts.find((account) => account.key === "b:login")?.base).toBeUndefined();
+    expect(answer.accounts.find((account) => account.key === "login:ws-1")?.base).toBe("login");
   });
 
   it("never merges accounts without a stable id, even with the same local key", () => {
@@ -222,6 +224,42 @@ describe("mergeFleet", () => {
       ],
     });
     expect(answer.accounts[0]).toMatchObject({ state: "known", ageMs: MINUTE });
+
+    // An unparseable peer timestamp stays unknown-age and never beats a valid reading as age 0.
+    const badTimestamp = "not-a-timestamp" as ForkUsageReading["checkedAt"];
+    const mixed = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("here", { here: true }),
+        machine("b", {
+          snapshot: snapshot([
+            reading({
+              checkedAt: badTimestamp,
+              windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 95 }],
+            }),
+          ]),
+        }),
+      ],
+    });
+    expect(mixed.accounts[0]).toMatchObject({
+      state: "known",
+      readFrom: { environmentId: "here" },
+      ageMs: MINUTE,
+      windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 40 }],
+    });
+
+    const onlyBad = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("b", {
+          snapshot: snapshot([reading({ checkedAt: badTimestamp })]),
+        }),
+      ],
+    });
+    expect(onlyBad.accounts[0]).toMatchObject({ state: "unknown", windows: [] });
+    expect(onlyBad.accounts[0]?.ageMs).toBeUndefined();
   });
 
   it("gives the provider's reason when it reports no limits for an account", () => {
