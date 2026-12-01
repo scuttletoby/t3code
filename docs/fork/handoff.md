@@ -22,6 +22,11 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
   run has finished since, that newer run decides instead. A late update of an older run (a child
   of an earlier run settling, say) does not lose the timer: the service takes over the latest
   completed run, as upstream's idle compaction does.
+- **Growth after a handoff.** A fresh session starts at about 54,000 tokens (system prompt, tools,
+  instructions and the handoff text). Its size and idle handoffs are due only once it is at least
+  30,000 tokens past that start (`HANDOFF_MIN_GROWTH_TOKENS`), whatever the thresholds: below it,
+  a handoff's own cost (the note turn and a fresh cache write) is not won back. The start is the
+  handoff run's first reading in the active session; a thread never handed off has none.
 - **Before the account runs out.** With an [account order](#on-the-account-order) set, at the end
   of a turn on an account that is at its limit, a thread hands off at any size from 20,000 when an
   account in the order has room for the new session.
@@ -160,13 +165,22 @@ for the thread; off, the menu opens at once.
 When a due handoff waits on a busy thread, a chip above the composer says "Handoff waiting on …"
 and goes once it no longer waits.
 
-The handoff's first message shows a "Handoff N" divider (N counts the thread's handoffs, from 1) in
-place of upstream's "New session" one. The app knows that message by its id
-(`handoff:<thread>:<run>`, with `:loud` or `:retry1` after it) and by the `[T3 handoff N]` header
-its text starts with, and it starts a fresh session. Any other message keeps upstream's divider. The
-label is one fork element just before upstream's fresh-session line in `UserMessageRow`; it hides
-upstream's divider, its next sibling, with CSS, so no upstream line changes
-(`apps/web/src/components/fork/handoff/handoffDivider.tsx`).
+A handoff shows in the thread as one gray line, not a page of text (#1529). The handoff's first
+message shows "Context handed off to a fresh session · Handoff N" (N counts the thread's handoffs,
+from 1) in place of upstream's "New session" divider and the message's bubble; a click on the line
+opens the full text that was passed on, and a second click closes it. The `agent` source's write
+turn prompt shows nothing. The app knows the first message by its id (`handoff:<thread>:<run>`, with
+`:loud` or `:retry1` after it), by the `[T3 handoff N]` header its text starts with and by its
+fresh session, and the write turn's prompt by its id (`handoff-write:<thread>:<run>`, with its
+marks) and the line that asks for the `[T3 handoff notes]` marker. Any other message keeps
+upstream's look. Display only: the stored items keep their full text, so `t3_thread_read`, the
+handoff itself and exports read it all; whether the line is open is the row's own state and is not
+kept. The line is one fork element first in `UserMessageRow`; it hides its later siblings (upstream's
+divider, a model switch line and the bubble) with CSS, so no upstream line changes
+(`apps/web/src/components/fork/handoff/handoffDivider.tsx`). Not yet: the write turn's notes reply
+still shows as a message, and the minimap's hover preview still shows the handoff's text; both wait
+on the seam lines announced for `TimelineAssistantRows.tsx` and `timelineMinimapItems.ts`. The calm
+sidebar shows no message text, so it needs nothing.
 
 The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses with `POST
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read
@@ -397,11 +411,14 @@ The new session's first message has these parts:
      - **Quiet.** A write turn that completes is marked quiet as the handoff run is (same rule,
        same `:loud` suffix when the settle saw the relay not show the person's finish), so its end
        does not alert. A write turn started where the fallback follows its failure (the size
-       backstop, or a person asking) has `:fallback` in its message id, before `:loud`; it is quiet
+       backstop, account order, or a person asking) has `:fallback` in its message id, before
+       `:loud` (and `:account` before `:fallback` when the account order started it, so a restart
+       still runs the send-time account guard); it is quiet
        when it fails too, as the fallback, with the reason, follows at once. At the idle trigger
        nothing follows a failed write turn, so it has no `:fallback` and its failure alerts as
        upstream's failed run, besides the server log's "handoff write turn did not count". Found
-       after a restart, a `:fallback` write turn gets the fallback. One the person steered into
+       after a restart, an `:account` write turn keeps the `account` reason and a `:fallback` write
+       turn gets the fallback. One the person steered into
        alerts. Upstream's alerts for a failed run (the relay's in
        `packages/shared/src/agentAwareness.ts`, the browser's in
        `ThreadNotificationCoordinator.tsx`) honour the mark once their announced seam lines are in

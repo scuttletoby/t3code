@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
   HANDOFF_MESSAGE_PREFIX,
@@ -114,15 +115,21 @@ export const quietHandoffRunOrSql = (sql: SqlClient.SqlClient, alias: string) =>
     WHEN ${startsWith(HANDOFF_WRITE_PREFIX)}
       THEN substr(${messageId}, length(${prefixOf(HANDOFF_WRITE_PREFIX)}) + 1)
     ELSE '' END)`;
-  const endsWith = (suffix: string) => sql`substr(${rest}, ${-suffix.length}) = ${suffix}`;
-  // The source run's id: `rest` without a write turn's `:fallback` (a loud id never reads quiet).
-  const source = sql`(CASE WHEN ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(HANDOFF_FALLBACK_SUFFIX)}
-    THEN substr(${rest}, 1, length(${rest}) - ${HANDOFF_FALLBACK_SUFFIX.length}) ELSE ${rest} END)`;
+  const endsWith = (value: typeof rest, suffix: string) =>
+    sql`substr(${value}, ${-suffix.length}) = ${suffix}`;
+  const stripWriteSuffix = (value: typeof rest, suffix: string) =>
+    sql`(CASE WHEN ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(value, suffix)}
+      THEN substr(${value}, 1, length(${value}) - ${suffix.length}) ELSE ${value} END)`;
+  // The source run's id: `rest` without a write turn's `:fallback` and `:account` (a loud id never reads quiet).
+  const source = stripWriteSuffix(
+    stripWriteSuffix(rest, HANDOFF_FALLBACK_SUFFIX),
+    HANDOFF_ACCOUNT_SUFFIX,
+  );
   return sql`COALESCE((CASE
-    WHEN (${run}.status = 'completed' OR (${run}.status = 'failed' AND ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(HANDOFF_FALLBACK_SUFFIX)}))
-      AND ${rest} <> ''
-      AND NOT ${endsWith(HANDOFF_RETRY_SUFFIX)}
-      AND NOT ${endsWith(HANDOFF_LOUD_SUFFIX)}
+    WHEN (${run}.status = 'completed' OR (${run}.status = 'failed' AND ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(rest, HANDOFF_FALLBACK_SUFFIX)}))
+      AND ${source} <> ''
+      AND NOT ${endsWith(rest, HANDOFF_RETRY_SUFFIX)}
+      AND NOT ${endsWith(rest, HANDOFF_LOUD_SUFFIX)}
     THEN EXISTS (
       SELECT 1 FROM orchestration_v2_projection_messages prompt
       WHERE prompt.message_id = ${messageId} AND prompt.thread_id = ${run}.thread_id
