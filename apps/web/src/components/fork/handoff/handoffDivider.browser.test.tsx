@@ -1,10 +1,12 @@
 import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
 import type { TimelineRow } from "../../chat/timelineRowContext";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
+import { collectThreadFindRanges } from "../../chat/threadFindHighlights";
 import { UserMessageRow } from "../../chat/TimelineUserMessageRow";
 import { handoffNumber, Label } from "./handoffDivider";
 
@@ -12,6 +14,8 @@ type MessageRow = Extract<TimelineRow, { kind: "message" }>;
 
 const THREAD = "thread-1";
 const CREATED_AT = "2026-11-28T12:00:00.000Z";
+const WRITE_TEXT =
+  "Write the handoff.\n\nStart your reply with this line, alone: [T3 handoff notes]\n\nKeep the reply under 64 KB.";
 const HANDOFF_TEXT =
   "[T3 handoff 3] Thread thread-1, made from run run-7 at 2026-11-28T12:00:00.000Z.\n\nRecent conversation:\n…";
 
@@ -58,8 +62,9 @@ function messageRow(input: {
 const handoffRow = (item: Record<string, unknown> = {}) =>
   messageRow({ id: `handoff:${THREAD}:run-7`, text: HANDOFF_TEXT, item });
 
-async function renderRow(row: MessageRow) {
+async function renderRow(row: MessageRow, findActive = false) {
   const container = document.createElement("div");
+  container.dataset.timelineRowId = row.id;
   container.style.cssText = "width: 900px; display: flex; flex-direction: column;";
   return render(
     <TimelineRowCtx
@@ -71,7 +76,7 @@ async function renderRow(row: MessageRow) {
           },
           activeThreadEnvironmentId: EnvironmentId.make("environment-1"),
           workspaceRoot: "/repo",
-          findActive: false,
+          findActive,
         } as never
       }
     >
@@ -81,24 +86,67 @@ async function renderRow(row: MessageRow) {
   );
 }
 
+/** The text a person sees: hidden elements (upstream's divider and bubble under the line) have none. */
+const visibleText = (container: HTMLElement) => container.innerText.replace(/\s+/g, " ").trim();
+const handoffLine = (number: number) => `Context handed off to a fresh session · Handoff ${number}`;
+
 /** The dividers a person sees: those whose box is laid out (upstream's hidden one has none). */
 const visibleDividers = (container: HTMLElement) =>
   [...container.querySelectorAll<HTMLElement>("div")]
-    .filter((element) => /^(New session|Handoff \d+)$/.test(element.textContent?.trim() ?? ""))
     .filter((element) => element.querySelector("div") === null)
     .filter((element) => element.getClientRects().length > 0)
-    .map((element) => element.textContent?.trim());
+    .map((element) => element.innerText.replace(/\s+/g, " ").trim())
+    .filter((text) => text === "New session" || text?.startsWith("Context handed off"));
 
-describe("handoff divider (HO5)", () => {
-  it("shows Handoff N with the message's number and hides upstream's New session divider", async () => {
+describe("handoff line (HO5)", () => {
+  it("shows a handoff's first message as one gray line that opens its full text", async () => {
     await using screen = await renderRow(handoffRow());
-    expect(visibleDividers(screen.container)).toEqual(["Handoff 3"]);
-    // Upstream's divider is still rendered, only hidden: its line stays as it is.
+    expect(visibleText(screen.container)).toBe(handoffLine(3));
+    // Upstream's divider and bubble are still rendered, only hidden: their lines stay as they are.
     const upstream = [...screen.container.querySelectorAll<HTMLElement>("div")].find(
       (element) => element.textContent?.trim() === "New session",
     );
     expect(upstream).toBeDefined();
     expect(getComputedStyle(upstream!).display).toBe("none");
+    expect(screen.container.textContent).toContain("Recent conversation");
+
+    await page.getByRole("button", { name: "Show what was handed off" }).click();
+    expect(visibleText(screen.container)).toBe(
+      `${handoffLine(3)} ${HANDOFF_TEXT}`.replace(/\s+/g, " "),
+    );
+    await page.getByRole("button", { name: "Hide the handoff" }).click();
+    expect(visibleText(screen.container)).toBe(handoffLine(3));
+  });
+
+  it("gives find one copy of a handoff, which a match opens, and none of the write prompt", async () => {
+    await using screen = await renderRow(handoffRow(), true);
+    const ranges = collectThreadFindRanges(screen.container, "Recent conversation");
+    expect(ranges).toHaveLength(1);
+    const fold = ranges[0]!.range.startContainer.parentElement!.closest("[hidden]")!;
+    fold.dispatchEvent(new Event("beforematch"));
+    await expect.poll(() => visibleText(screen.container)).toContain("Recent conversation");
+
+    const write = messageRow({
+      id: `handoff-write:${THREAD}:run-7`,
+      text: WRITE_TEXT,
+      item: { freshContext: false },
+    });
+    await using writeScreen = await renderRow(write, true);
+    expect(collectThreadFindRanges(writeScreen.container, "Write the handoff")).toEqual([]);
+  });
+
+  it("shows nothing for the write turn's prompt, also with the fallback and loud marks", async () => {
+    for (const suffix of ["", ":fallback", ":fallback:loud"]) {
+      await using screen = await renderRow(
+        messageRow({
+          id: `handoff-write:${THREAD}:run-7${suffix}`,
+          text: WRITE_TEXT,
+          item: { freshContext: false },
+        }),
+      );
+      expect(visibleText(screen.container), suffix).toBe("");
+      expect(screen.container.querySelector("[data-fork-handoff-write]"), suffix).not.toBeNull();
+    }
   });
 
   it("reads N from the header, also for the loud and the retried handoff ids", async () => {
@@ -107,7 +155,7 @@ describe("handoff divider (HO5)", () => {
       await using screen = await renderRow(
         messageRow({ id: `handoff:${THREAD}:run-7${suffix}`, text }),
       );
-      expect(visibleDividers(screen.container)).toEqual(["Handoff 12"]);
+      expect(visibleDividers(screen.container)).toEqual([handoffLine(12)]);
     }
   });
 
@@ -126,6 +174,10 @@ describe("handoff divider (HO5)", () => {
         messageRow({ id: `handoff-write:${THREAD}:run-7`, text: HANDOFF_TEXT }),
       ],
       [
+        "a typed write turn prompt",
+        messageRow({ id: "message-3", text: WRITE_TEXT, item: { freshContext: false } }),
+      ],
+      [
         "a handoff id without the header",
         messageRow({ id: handoffId, text: "Recent conversation" }),
       ],
@@ -136,8 +188,13 @@ describe("handoff divider (HO5)", () => {
     for (const [what, row] of others) {
       expect(handoffNumber(row), what).toBeNull();
       await using screen = await renderRow(row);
-      expect(visibleDividers(screen.container), what).toEqual(["New session"]);
-      expect(screen.container.querySelector("[data-fork-handoff-divider]"), what).toBeNull();
+      const fresh =
+        row.projectedItem?.item.type === "user_message" && row.projectedItem.item.freshContext;
+      expect(visibleDividers(screen.container), what).toEqual(fresh ? ["New session"] : []);
+      expect(
+        screen.container.querySelector("[data-fork-handoff-line], [data-fork-handoff-write]"),
+        what,
+      ).toBeNull();
     }
   });
 
@@ -145,7 +202,7 @@ describe("handoff divider (HO5)", () => {
     for (const freshContext of [false, undefined]) {
       await using screen = await renderRow(handoffRow({ freshContext }));
       expect(visibleDividers(screen.container)).toEqual([]);
-      expect(screen.container.querySelector("[data-fork-handoff-divider]")).toBeNull();
+      expect(screen.container.querySelector("[data-fork-handoff-line]")).toBeNull();
     }
   });
 
