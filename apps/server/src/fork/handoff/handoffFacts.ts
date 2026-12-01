@@ -49,38 +49,49 @@ export function parseHandoffMessageId(
 }
 
 /**
- * The write turn's (agent source) message id: `handoff-write:<thread>:<run>`, fixed per source run,
- * then `:fallback` when a failure is followed by the fallback handoff (any trigger but idle), then
- * `:loud` when its finish must alert (as a handoff's). The command id has no suffix, so a second
+ * Write turn message id: `handoff-write:<thread>:<run>`, then `:account` (account order),
+ * `:fallback` (any trigger but idle), `:loud` (alerts). The command id has no suffix, so a second
  * trigger for the run cannot start a second write turn.
  */
 export const HANDOFF_WRITE_PREFIX = "handoff-write:";
+export const HANDOFF_ACCOUNT_SUFFIX = ":account";
 export const HANDOFF_FALLBACK_SUFFIX = ":fallback";
 export const handoffWriteIds = (
   threadId: ThreadId,
   sourceRunId: string,
-  marks: { readonly loud?: boolean; readonly fallback?: boolean } = {},
+  marks: {
+    readonly loud?: boolean;
+    readonly fallback?: boolean;
+    readonly account?: boolean;
+  } = {},
 ) => ({
   commandId: `server:${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}`,
-  messageId: `${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}${marks.fallback === true ? HANDOFF_FALLBACK_SUFFIX : ""}${marks.loud === true ? HANDOFF_LOUD_SUFFIX : ""}`,
+  messageId: `${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}${marks.account === true ? HANDOFF_ACCOUNT_SUFFIX : ""}${marks.fallback === true ? HANDOFF_FALLBACK_SUFFIX : ""}${marks.loud === true ? HANDOFF_LOUD_SUFFIX : ""}`,
 });
 
 /**
- * The source run a write turn's message id names, whether it alerts, and whether the fallback
- * follows its failure; null for any other id.
+ * The source run a write turn's message id names, whether it alerts, whether the fallback
+ * follows its failure, and whether the account order started it; null for any other id.
  */
 export function parseHandoffWrite(
   threadId: ThreadId,
   messageId: string,
-): { readonly runId: string; readonly loud: boolean; readonly fallback: boolean } | null {
+): {
+  readonly runId: string;
+  readonly loud: boolean;
+  readonly fallback: boolean;
+  readonly account: boolean;
+} | null {
   const prefix = `${HANDOFF_WRITE_PREFIX}${threadId}:`;
   if (!messageId.startsWith(prefix)) return null;
   let rest = messageId.slice(prefix.length);
   const loud = rest.endsWith(HANDOFF_LOUD_SUFFIX);
   if (loud) rest = rest.slice(0, -HANDOFF_LOUD_SUFFIX.length);
   const fallback = rest.endsWith(HANDOFF_FALLBACK_SUFFIX);
-  const runId = fallback ? rest.slice(0, -HANDOFF_FALLBACK_SUFFIX.length) : rest;
-  return runId === "" ? null : { runId, loud, fallback };
+  if (fallback) rest = rest.slice(0, -HANDOFF_FALLBACK_SUFFIX.length);
+  const account = rest.endsWith(HANDOFF_ACCOUNT_SUFFIX);
+  const runId = account ? rest.slice(0, -HANDOFF_ACCOUNT_SUFFIX.length) : rest;
+  return runId === "" ? null : { runId, loud, fallback, account };
 }
 
 /** The source run a write turn's message id names; null for any other id. */
@@ -100,7 +111,7 @@ export function handoffWriteChain(
   run: OrchestrationV2Run,
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): {
-  readonly write: { readonly runId: string; readonly loud: boolean; readonly fallback: boolean };
+  readonly write: NonNullable<ReturnType<typeof parseHandoffWrite>>;
   readonly chain: ReadonlyArray<OrchestrationV2Run>;
 } | null {
   const chain = [run];
@@ -133,6 +144,18 @@ export function latestStartedRun(
       (latest, run) => (latest === undefined || run.ordinal > latest.ordinal ? run : latest),
       undefined,
     );
+}
+
+/**
+ * The run that started the current fresh session: the newest handoff run that started. Absent for
+ * a thread never handed off. Its first provider turn's size is the session's start size.
+ */
+export function sessionStartRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined {
+  return latestStartedRun(
+    runs.filter((run) => run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX)),
+  );
 }
 
 /**
@@ -213,15 +236,25 @@ export function handoffThreadFacts(
   records: HandoffRecords,
 ): Pick<
   HandoffFacts,
-  "threadAvailable" | "lastRun" | "usedTokens" | "cacheExpiresAtMs" | "blockers"
+  "threadAvailable" | "lastRun" | "usedTokens" | "startTokens" | "cacheExpiresAtMs" | "blockers"
 > {
   const { thread } = records;
   const run = latestStartedRun(records.runs);
   const text = records.messages.find((message) => message.id === run?.userMessageId)?.text;
-  const usage = records.providerTurns
-    .filter((turn) => turn.providerThreadId === thread.activeProviderThreadId)
+  const active = records.providerTurns.filter(
+    (turn) => turn.providerThreadId === thread.activeProviderThreadId,
+  );
+  const usage = active
     .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
     .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+  // The fresh session's start size: its handoff run's first measured turn in the active session.
+  const startAttempt = sessionStartRun(records.runs)?.activeAttemptId ?? null;
+  const start =
+    startAttempt === null
+      ? undefined
+      : active
+          .filter((turn) => turn.runAttemptId === startAttempt && turn.tokenUsage !== undefined)
+          .toSorted((left, right) => left.ordinal - right.ordinal)[0]?.tokenUsage;
   return {
     threadAvailable: thread.deletedAt === null && thread.archivedAt === null,
     lastRun:
@@ -240,6 +273,7 @@ export function handoffThreadFacts(
               run.status === "completed" || run.status === "failed" ? run.status : "interrupted",
           },
     usedTokens: usage?.usedTokens,
+    startTokens: start?.usedTokens,
     cacheExpiresAtMs:
       usage?.promptCacheExpiresAt === undefined
         ? undefined

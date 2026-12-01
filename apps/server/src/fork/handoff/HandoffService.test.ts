@@ -18,6 +18,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
@@ -587,6 +588,34 @@ const lateRun1 = () => ({
   id: EventId.make(`event:late:${(changes += 1)}`),
 });
 
+/** A fresh session that started at 140K and is now at 160K: above the 150K backstop, below 170K growth. */
+const freshPastBackstop = () => {
+  const attempt = RunAttemptId.make("attempt-handoff");
+  const base160 = projection({ usedTokens: 160_000 });
+  return {
+    ...base160,
+    runs: [
+      run({
+        id: RunId.make("run-0"),
+        ordinal: 1,
+        userMessageId: MessageId.make(`handoff:${threadId}:run-0`),
+        activeAttemptId: attempt,
+      }),
+      run({ ordinal: 2 }),
+    ],
+    providerTurns: [
+      {
+        ...base160.providerTurns[0]!,
+        id: ProviderTurnId.make("provider-turn-0"),
+        runAttemptId: attempt,
+        ordinal: 1,
+        tokenUsage: { usedTokens: 140_000, updatedAt: "2026-01-01T00:00:00.000Z" },
+      },
+      { ...base160.providerTurns[0]!, ordinal: 2 },
+    ],
+  };
+};
+
 describe("HandoffService", () => {
   it.effect("default off reads no records and sends nothing", () =>
     Effect.gen(function* () {
@@ -1118,16 +1147,20 @@ describe("HandoffService", () => {
         });
 
     it.effect.each([
-      ["at its limit", 100],
-      ["unread (stale)", "stale"],
+      ["at its limit", 100, undefined],
+      ["unread (stale)", "stale", undefined],
+      ["at its limit on a fresh session past the raw backstop", 100, freshPastBackstop],
     ] as const)(
       "the other account %s by the send: the old session carries on, no fresh session on the spent one",
-      ([, other]) =>
+      ([, other, data]) =>
         Effect.gen(function* () {
-          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          const state: Parameters<typeof harness>[0] = {
+            ...spentThread,
+            ...(data === undefined ? {} : { data: data() }),
+          };
           state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: other });
           const { sent, emit, moves } = yield* harness(state);
-          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* emit(runUpdated(state.data.runs.at(-1)!), "readThread", 1);
           yield* settle;
           yield* emit(null, "handOffWhenDue", 1);
           expect(writes(sent)).toHaveLength(1);
@@ -3009,51 +3042,118 @@ describe("HandoffService, agent source", () => {
   );
 
   it.effect.each([
-    ["marked `:fallback` (the size backstop or a person asked)", true],
-    ["not marked (the idle trigger)", false],
-  ] as const)(
-    "found after a restart, a failed write turn %s: only the marked one gets the fallback (#973)",
-    ([, fallback]) =>
+    {
+      name: "failed, marked `:fallback` (older write, size backstop or asked)",
+      mode: "marker" as const,
+      fallback: true,
+      endStatus: "failed" as const,
+      expectedPart2: [notCounted("the write turn failed")],
+      expectedInstance: undefined,
+    },
+    {
+      name: "failed, not marked (the idle trigger)",
+      mode: "marker" as const,
+      fallback: false,
+      endStatus: "failed" as const,
+      expectedPart2: [] as ReadonlyArray<string>,
+      expectedInstance: undefined,
+    },
+    {
+      name: "account write past the raw backstop whose target lost room before completion",
+      mode: "account" as const,
+      targetAfterRestart: 100,
+      endStatus: "completed" as const,
+      expectedPart2: [] as ReadonlyArray<string>,
+      expectedInstance: undefined,
+    },
+    {
+      name: "failed account write past the raw backstop whose target still has room",
+      mode: "account" as const,
+      targetAfterRestart: 10,
+      endStatus: "failed" as const,
+      expectedPart2: [notCounted("the write turn failed")],
+      expectedInstance: otherInstanceId,
+    },
+  ])(
+    "found after a restart, a write turn ($name): recovers its reason and fallback",
+    (row) =>
       Effect.gen(function* () {
-        // Below the size backstop now: only the mark says the fallback follows its failure.
-        const data = projection(usage.idle);
-        const write = run({
-          id: RunId.make("write-2"),
-          ordinal: 2,
-          userMessageId: MessageId.make(
-            `handoff-write:${threadId}:${runId}${fallback ? HANDOFF_FALLBACK_SUFFIX : ""}`,
-          ),
-          status: "running",
-          requestedAt: at(),
-          startedAt: at(),
-          completedAt: null,
-        });
-        const state = {
-          data: {
-            ...data,
-            runs: [...data.runs, write],
-            turnItems: [
-              turnItem(write.id, 1, {
-                type: "user_message",
-                messageId: write.userMessageId,
-                text: "Write it.",
-              }),
-            ],
-          },
-          settings: on,
-        };
-        const { sent, emit, events } = yield* harness(state);
+        const state: Parameters<typeof harness>[0] =
+          row.mode === "marker"
+            ? (() => {
+                // Below the size backstop now: only the mark says the fallback follows its failure.
+                const data = projection(usage.idle);
+                const write = run({
+                  id: RunId.make("write-2"),
+                  ordinal: 2,
+                  userMessageId: MessageId.make(
+                    `handoff-write:${threadId}:${runId}${row.fallback ? HANDOFF_FALLBACK_SUFFIX : ""}`,
+                  ),
+                  status: "running",
+                  requestedAt: at(),
+                  startedAt: at(),
+                  completedAt: null,
+                });
+                return {
+                  data: {
+                    ...data,
+                    runs: [...data.runs, write],
+                    turnItems: [
+                      turnItem(write.id, 1, {
+                        type: "user_message",
+                        messageId: write.userMessageId,
+                        text: "Write it.",
+                      }),
+                    ],
+                  },
+                  settings: on,
+                };
+              })()
+            : {
+                data: freshPastBackstop(),
+                settings: on,
+                providerInstances: otherInstanceConfig(true),
+                accountOrder: [modelSelection.instanceId, otherInstanceId],
+                accounts: { [modelSelection.instanceId]: 100, [otherInstanceId]: 10 },
+                write: { status: "running" as const },
+              };
+
+        if (row.mode === "account") {
+          // First server starts the account write turn, then stops (restart) before it ends.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const first = yield* harness(state);
+              yield* first.emit(runUpdated(state.data.runs.at(-1)!), "readThread", 1);
+              yield* settle;
+              yield* first.emit(null, "HandoffDispatch.dispatch", 1);
+              expect(writes(first.sent)).toHaveLength(1);
+            }),
+          );
+          state.accounts = {
+            [modelSelection.instanceId]: 100,
+            [otherInstanceId]: row.targetAfterRestart,
+          };
+        }
+
+        const write = writeOf(state);
+        const { sent, emit, events, moves } = yield* harness(state);
         // The new server sees the running write turn reported again: no loop had it.
         yield* emit(runUpdated(write), "readThread", 1);
-        const failed = { ...write, status: "failed" as const, completedAt: at() };
+        const finished = { ...write, status: row.endStatus, completedAt: at() };
         state.data = {
           ...state.data,
-          runs: state.data.runs.map((one) => (one.id === failed.id ? failed : one)),
+          runs: state.data.runs.map((one) => (one.id === finished.id ? finished : one)),
         };
-        yield* Queue.offer(events, runUpdated(failed));
+        yield* Queue.offer(events, runUpdated(finished));
         yield* emit(null, "finishWrite", 1);
-        expect(part2(sent)).toEqual(fallback ? [notCounted("the write turn failed")] : []);
+        expect(part2(sent)).toEqual(row.expectedPart2);
         expect(writes(sent)).toEqual([]);
+        if (row.expectedInstance !== undefined) {
+          expect(messages(sent)[0]?.modelSelection?.instanceId).toBe(row.expectedInstance);
+        } else if (row.expectedPart2.length === 0) {
+          expect(messages(sent)).toEqual([]);
+          expect(moves.size).toBe(0);
+        }
       }),
     SHORT_TIMEOUT_MS,
   );
