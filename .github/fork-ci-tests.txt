@@ -81,7 +81,7 @@
 .github/scripts/fork-run-alert.test.sh
 .github/scripts/fork-reusable-permissions.test.py ok lines
 .github/scripts/fork-schema-check.test.cjs ~6s
-.github/scripts/fork-seam-check.test.cjs ~23s
+.github/scripts/fork-seam-check.test.cjs ~64s
 .github/scripts/fork-server-shards.test.cjs
 .github/scripts/fork-temp-files.test.sh
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
@@ -180,7 +180,7 @@ fork-kit/golive/tests/check.test.py unittest
 fork-kit/golive/tests/contract.test.py unittest
 fork-kit/golive/tests/copy.test.py ~36s unittest
 fork-kit/golive/tests/gap.test.py ~84s unittest
-fork-kit/golive/tests/install.test.py ~50s unittest
+fork-kit/golive/tests/install.test.py ~18s unittest
 fork-kit/golive/tests/journal.test.py unittest
 fork-kit/golive/tests/rehearse.test.py ~56s unittest
 fork-kit/golive/tests/switch.test.py ~105s unittest
