@@ -42,6 +42,10 @@ vi.mock(import("./workPanelAtom"), () => ({
   useForkUsageAccounts: (() => state.accounts) as never,
 }));
 
+import { ChatCanvasContext } from "../../chat/ChatCanvasContext";
+import { resolveChatCanvasLayout } from "../../chat/chatCanvasLayout";
+import { ThreadDetailsCard } from "../../chat/ThreadDetailsCard";
+import { PopoverCreateHandle } from "../../ui/popover";
 import { ForkWorkPanel } from "./ForkWorkPanel";
 import { REASON_SERVER_UNANSWERED } from "./workPanel.logic";
 import { WorkPanelSettings } from "../../settings/fork/WorkPanelSettings";
@@ -266,6 +270,63 @@ describe("the work panel", () => {
       .element(screen.getByText("No pull requests are linked to this thread or its sub-agents."))
       .toBeVisible();
     expect(screen.container.querySelector("[data-testid=fork-work-panel-repo-queue]")).toBeNull();
+  });
+
+  it("keeps Work and Lineage visible when a delegated child's CI list outgrows the card", async () => {
+    const childPullRequests = Array.from({ length: 20 }, (_, index) => link(index + 1));
+    setUp({
+      enabled: true,
+      result: AsyncResult.success(answer()),
+      shells: [
+        shell("parent", null, []),
+        shell("thread:delegated-task:child", "parent", childPullRequests),
+      ],
+    });
+    const container = { width: 1200, height: 800 };
+    const placement = { x: 908, y: 0, right: 12, width: 280, height: 400 } as const;
+    const noop = () => {};
+    await using screen = await render(
+      <ChatCanvasContext
+        value={{
+          container,
+          lane: { padding: 48, minChatWidth: 640 },
+          layout: resolveChatCanvasLayout({ container, preview: null }),
+          previewKey: null,
+          registerTimeline: noop,
+          measureDetailsCard: noop,
+          detailsCardTopInset: 0,
+          preferredDetailsCard: placement,
+          detailsCardPlacement: placement,
+        }}
+      >
+        <ThreadDetailsCard
+          threadRef={{ environmentId: "env" as never, threadId: "parent" as never }}
+          anchor={{ current: null }}
+          handle={PopoverCreateHandle()}
+          contentKey="lineage"
+        >
+          {(density) => (
+            <>
+              <div style={{ height: 220 }}>Controls</div>
+              {density === "full" ? (
+                <section data-thread-relationships-panel>Delegated child</section>
+              ) : null}
+              {panel(density)}
+            </>
+          )}
+        </ThreadDetailsCard>
+      </ChatCanvasContext>,
+    );
+
+    const card = screen.container.querySelector("[data-thread-details-panel]");
+    expect(card?.getAttribute("data-density")).toBe("full");
+    await expect.element(screen.getByText("Delegated child")).toBeVisible();
+    const work = screen.getByRole("region", { name: "Work" });
+    await expect.element(work).toBeVisible();
+    expect(screen.getByTestId("fork-work-panel-pr").elements()).toHaveLength(20);
+    const body = work.element().lastElementChild as HTMLElement | null;
+    expect(body).not.toBeNull();
+    expect(body!.scrollHeight).toBeGreaterThan(body!.clientHeight);
   });
 
   it("shows only in the full side panel", async () => {
