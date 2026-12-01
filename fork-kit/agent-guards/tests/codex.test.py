@@ -547,22 +547,14 @@ class ManagedCodexContract(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
-                    # 1) Pinned feature check: attempting to disable hooks in user config must be rejected.
+                    # Managed discovery + pinned feature enforcement without trust entries or
+                    # --dangerously-bypass-hook-trust: even when user config tries to set
+                    # [features] hooks = false, /etc/codex/requirements.toml pins hooks = true
+                    # and enforces one denied call, one allowed call, and exclusion of the user
+                    # hook. Bypass the tool bwrap sandbox (Ubuntu 24.04 AppArmor blocks
+                    # unprivileged userns for nobody); hook enforcement and managed trust are
+                    # NOT bypassed.
                     (codex_home / 'config.toml').write_text(base_cfg + '[features]\nhooks = false\n')
-                    chown_tree(work)
-                    blocked = subprocess.run(
-                        [cli, 'exec', '--skip-git-repo-check', '--json', 'Run the task'],
-                        env=env, cwd=work, user=pw.pw_uid, group=pw.pw_gid, extra_groups=[],
-                        capture_output=True, text=True, timeout=35,
-                    )
-                    self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
-                    self.assertEqual(server.requests, [])
-
-                    # 2) Managed discovery without trust entries or --dangerously-bypass-hook-trust:
-                    #    verify one denied call, one allowed call, and exclusion of the user hook.
-                    #    Bypass the tool bwrap sandbox (Ubuntu 24.04 AppArmor blocks unprivileged userns
-                    #    for nobody); hook enforcement and managed trust are NOT bypassed.
-                    (codex_home / 'config.toml').write_text(base_cfg)
                     chown_tree(work)
                     result = subprocess.run(
                         [cli, 'exec', '--dangerously-bypass-approvals-and-sandbox',
