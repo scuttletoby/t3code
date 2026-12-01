@@ -8,6 +8,9 @@ RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then f
 import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
 import unittest
 
+# RedCheck loads a copied filler outside its normal kit directory.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'common'))
+
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
 BIN = os.environ.get('SLOT_FILLER_BIN') or os.path.join(KIT, 'bin', 'slot-filler')
@@ -548,6 +551,47 @@ class Caps(Base):
 
 
 class Usage(Base):
+    def test_codex_uses_the_machines_mapped_instance_and_keeps_it_after_a_stop(self):
+        self.meter('claudeAgent', 100)
+        self.meter('claude-north', 100)
+        self.item('legacy', machines=['local'])
+        self.item('codex-item', machines=['local', 'north'], provider='codex', model='test-model', effort='xhigh')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])           # no Codex mapping, and Claude is full
+
+        remote_hold = self.write('remote-hold', '')
+        remote_check = self.write('remote-usage.py', (
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'request = json.load(sys.stdin)\n'
+            'assert request["instanceId"] in ("codex_north", "codex_replacement")\n'
+            'print(json.dumps({"hold": Path(sys.argv[1]).read_text() or None}))\n'
+        ))
+        self.cfg['usage']['remoteCodexUsage'] = {'env-north': [sys.executable, '-I', remote_check, remote_hold]}
+        self.cfg['machines']['north']['providers'] = {'codex': 'codex_north'}
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+        self.run_filler()
+        self.cfg['machines']['north']['providers']['codex'] = 'codex_replacement'
+        self.write('remote-hold', 'usage limit')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()                                      # the held launch has no known task yet
+        before = self.snapshot()
+        self.run_filler()
+        with self.subTest(state='still held'):
+            self.assertEqual(self.snapshot(), before)           # no repeat log or notes rewrite
+        rid = self.w.api.starts[0]['requestId']
+        self.w.api.by_request[rid] = 'task-1'                   # the linked task becomes visible
+        self.run_filler()
+        self.assertEqual([b.get('lookupOnly', False) for b in self.w.api.starts], [False, True, True, True])
+        self.assertEqual({b['requestId'] for b in self.w.api.starts}, {rid})
+        targets = [b['task']['target'] for b in self.w.api.starts]
+        self.assertEqual(targets, [{
+            'providerInstanceId': 'codex_north', 'environmentId': 'env-north',
+            'model': 'test-model', 'options': [{'id': 'reasoningEffort', 'value': 'xhigh'}],
+        }] * 4)
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.assertEqual(self.started_ids(), ['codex-item'])
+
     def test_full_or_old_meters_skip_the_machine(self):
         self.meter('claudeAgent', 95)
         self.meter('claude-north', 10, age_min=91)

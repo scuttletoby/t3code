@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""usage-guard: PreToolUse hook. Refuses starting a child agent (delegate_task, t3_thread_launch,
+create_threads) if the target Claude or Codex account cannot start.
+Config: ~/.config/usage-guard/config.json (account map, threshold). Exit 2 = refuse."""
+import datetime
+import json
+import os
+import sys
+
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
+import t3_codex_usage  # noqa: E402
+
+CFG = os.path.expanduser(os.environ.get("USAGE_GUARD_CONFIG", "~/.config/usage-guard/config.json"))
+
+def refuse(msg):
+    print("usage-guard: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+def main():
+    try:
+        ev = json.load(sys.stdin)
+    except Exception:
+        refuse("could not read the hook input: start refused")
+    tool = ev.get("tool_name", "")
+    if not any(tool.endswith(t) for t in ("delegate_task", "t3_thread_launch", "create_threads")):
+        return
+    try:
+        cfg = json.load(open(CFG))
+    except Exception as e:
+        refuse(f"config {CFG} unreadable ({e}): start refused")
+    inp = ev.get("tool_input") or {}
+    targets = []
+    if tool.endswith("create_threads"):
+        for t in inp.get("threads") or [inp]:
+            targets.append(t)
+    else:
+        targets.append(inp)
+    for t in targets:
+        check(cfg, t)
+
+def target_of(inp):
+    tgt = inp.get("target", {})
+    if isinstance(tgt, str):
+        try:
+            tgt = json.loads(tgt)
+        except ValueError:
+            refuse("target is invalid JSON: start refused")
+    if not isinstance(tgt, dict):
+        refuse("target must be an object: start refused")
+    env = tgt.get("environmentId") or inp.get("environmentId")
+    prov = tgt.get("providerInstanceId") or inp.get("providerInstanceId")
+    ms = inp.get("modelSelection") or {}
+    prov = prov or ms.get("providerInstanceId") or ms.get("instanceId") or ms.get("provider")
+    model = tgt.get("model") or inp.get("model") or ms.get("model") or ""
+    return env, prov, model, tgt.get("driverKind")
+
+
+def provider_for(cfg, env, prov, model):
+    if env and env != cfg.get("localEnvironmentId"):
+        remote = cfg.get("remoteAccounts", {}).get(env)
+        if remote is None:
+            refuse(f"environment {env} has no entry in remoteAccounts of {CFG}: add which account it runs on first")
+        key = prov or "claudeAgent"
+        if key not in remote:
+            if not key.startswith("claude"):
+                return None, model
+            refuse(f"provider {key} on environment {env} is not mapped in {CFG}")
+        return remote[key], model
+    if not prov:
+        prov = cfg.get("inheritByConfigDir", {}).get(os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude")).rstrip("/"))
+        if not prov:
+            refuse("no providerInstanceId given and this session's account is not in inheritByConfigDir: name the provider")
+    if not prov.startswith("claude"):
+        return None, model
+    return prov, model
+
+def check(cfg, inp):
+    env, prov, model, driver = target_of(inp)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if driver == "codex" and not prov:
+        refuse("name target.providerInstanceId so the Codex usage guard can check its instance")
+    if driver == "codex" or (prov and (
+            prov == "codex" or prov.startswith("codex_") or prov in (cfg.get("codexInstances") or []))):
+        problem = t3_codex_usage.usage_problem(cfg, env, prov, now)
+        if problem:
+            refuse(problem)
+        return
+    acct, model = provider_for(cfg, env, prov, model)
+    if acct is None:
+        return
+    cache_dir = cfg.get("cacheDir")
+    if cache_dir is not None and not isinstance(cache_dir, str):
+        refuse("cacheDir must be a path string: start refused")
+    cache_dir = os.path.expanduser(cache_dir or "~/.t3/caches")
+    path = os.path.join(cache_dir, acct + ".json")
+    try:
+        lim = json.load(open(path)).get("usageLimits") or {}
+    except Exception as e:
+        refuse(f"no usage data for account {acct} ({path}: {e}): start refused")
+    checked = lim.get("checkedAt")
+    try:
+        age = (now - datetime.datetime.fromisoformat(checked.replace("Z", "+00:00"))).total_seconds() / 60
+    except Exception:
+        refuse(f"usage data for {acct} has no checkedAt: start refused")
+    maxp = (cfg.get("maxUsedPercentByAccount") or {}).get(acct) or cfg.get("maxUsedPercent", 95)
+    fam = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in model.lower()), "")
+    full = []
+    for w in lim.get("windows") or []:
+        wid = w.get("id", "")
+        scoped = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in wid), None)
+        if scoped and scoped != fam:
+            continue
+        resets = w.get("resetsAt")
+        try:
+            if resets and datetime.datetime.fromisoformat(resets.replace("Z", "+00:00")) <= now:
+                continue  # window already reset since the reading
+        except Exception:
+            pass
+        if (w.get("usedPercent") or 0) >= maxp:
+            full.append(f"{w.get('label', wid)} {w.get('usedPercent')}% (resets {resets})")
+    if full:
+        others = []
+        try:
+            files = sorted(os.listdir(cache_dir))
+        except OSError:
+            files = []
+        for f in files:
+            if f.startswith("claudeAgent") and f.endswith(".json") and f[:-5] != acct:
+                try:
+                    ws = json.load(open(os.path.join(cache_dir, f)))["usageLimits"]["windows"]
+                    worst = max((x.get("usedPercent") or 0) for x in ws if not any(s in x.get("id", "") for s in ("fable",)) ) if ws else 0
+                    others.append(f"{f[:-5]} {worst}%")
+                except Exception:
+                    pass
+        refuse(f"account {acct} is full: {'; '.join(full)}. Start refused. Other accounts (highest non-Fable window): {', '.join(others) or 'none'}. "
+               "Start on an account with usage left (providerInstanceId), or wait for the reset.")
+    if age > cfg.get("maxAgeMinutes", 45):
+        refuse(f"usage data for {acct} is {age:.0f} min old (limit {cfg.get('maxAgeMinutes', 45)}): refresh it in T3 (provider status) before starting")
+
+if __name__ == "__main__":
+    main()
