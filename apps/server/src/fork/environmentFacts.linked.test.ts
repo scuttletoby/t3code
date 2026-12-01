@@ -34,7 +34,9 @@ import {
   linkTo,
   servePeer,
 } from "../peer/PeerLinks.testkit.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 
@@ -73,6 +75,8 @@ const layerMachine = (cpuCount: number, maxPerMachine: number, used: number) =>
         fromFile({ linkedEnvironmentsEnabled: true, agentSlots: { enabled: true, maxPerMachine } }),
       ),
     }),
+    Layer.mock(ProjectService.ProjectService)({}),
+    Layer.mock(SecretRequests.SecretRequests)({}),
   );
 
 const layerCallerThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -98,6 +102,8 @@ const layerOlderEnvironmentHandlers = McpToolAccess.toLayer(EnvironmentToolkit, 
   t3_environment_preferences_update: McpToolAccess.writesEnvironment(() =>
     Effect.die("not called"),
   ),
+  t3_mcp_servers_read: McpToolAccess.reads(() => Effect.die("not called")),
+  t3_mcp_server_update: McpToolAccess.writesEnvironment(() => Effect.die("not called")),
 });
 
 /** The box's `/mcp` with the environment toolkit, behind its real OAuth. */

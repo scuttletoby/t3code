@@ -220,10 +220,13 @@
         "logSettingsFileRead,",
         "prepareSettingsFile,",
         "} from \"./fork/settingsFileRead.ts\"; // Fork: load",
-        ");",
         "const parsed = decodeSettingsFileJsonExit(raw);",
         "? parsed",
-        ": decodeSettingsFileSilently(raw, managed.withDefaults, decodePersistedSettings); // Fork: read",
+        ": decodeSettingsFileSilently(",
+        "raw,",
+        "(v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),",
+        "decodePersistedSettings,",
+        "); // Fork: read",
         "automaticUpdates: false, // Fork: never update on a guess.",
         "modelPolicy: ForkPolicy.afterLoadFailure(decoded, raw, managed.defaults), // Fork: model policy",
         "* Fork: the load's decode of a settings file's text: parse, rename retired keys, fill policy",
@@ -232,7 +235,7 @@
         "// Fork: what the read renames or drops is logged through the server's logger.",
         "yield* logSettingsFileRead(",
         "yield* readRawConfig,",
-        "managed.withDefaults,",
+        "(v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),",
         "decodePersistedSettings,",
         "yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy"
       ]
@@ -340,12 +343,8 @@
       }
     },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
-      "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses. Upstream's test \"bolds $word after '$prefix' with Mod+B over a selection\" presses End and reads the editor at once, but ProseMirror sees End's caret move only in Chrome's later selectionchange, so on a loaded runner the shown markers were still there (\"expected [] to deeply equal [ 'word' ]\" for prefix '\\\\'). The fork lines wait for the collapsed caret first. Drop those when upstream's test waits for the caret after End.",
+      "why": "Fork CI flake: upstream's test \"bolds $word after '$prefix' with Mod+B over a selection\" presses End and reads the editor at once, but ProseMirror sees End's caret move only in Chrome's later selectionchange, so on a loaded runner the shown markers were still there (\"expected [] to deeply equal [ 'word' ]\" for prefix '\\\\'). The fork lines wait for the collapsed caret first. Drop those when upstream's test waits for the caret after End.",
       "added": [
-        "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
-        "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
-        "// reads the press, and Chrome then ends the drag under the held button.",
-        "await focusAt(editor, end);",
         "// Fork: Chrome reports End's caret move in a later selectionchange, so wait",
         "// until ProseMirror has read it before checking what leaving the markers did.",
         "await vi.waitFor(() => expect(editor.state.selection.empty).toBe(true));"
@@ -1299,6 +1298,7 @@
     "apps/web/src/routes/_chat.owner-questions.tsx",
     "apps/web/src/components/settings/ReviewRulesSettings*",
     "apps/web/src/components/settings/reviewRulesSettings*",
+    "!scripts/scenarios/fork-title-follows-language.e2e.ts",
     "!scripts/scenarios/fork-title-regenerates-from-inherited-history.e2e.ts",
     "!.repos/effect/packages/effect/test/utils/forkRegistration.ts"
   ],
@@ -1313,8 +1313,8 @@
       "gone": 1
     },
     "apps/server/src/serverSettings.ts": {
-      "lines": 5,
-      "gone": 5
+      "lines": 7,
+      "gone": 6
     },
     "apps/server/src/cloud/CloudLink.ts": {
       "lines": 1,
@@ -1333,8 +1333,8 @@
       "gone": 3
     },
     "apps/server/src/mcp/McpHttpServer.ts": {
-      "lines": 1,
-      "gone": 1
+      "lines": 3,
+      "gone": 3
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
       "lines": 5,
