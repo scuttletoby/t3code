@@ -490,4 +490,35 @@ describe("the backstop in ThreadManagementService.dispatch (#876 M4)", () => {
       }).pipe(Effect.provide(threadsLayer(settingsLayer("enforce"), dispatched)));
     },
   );
+
+  it.effect(
+    "refuses thread.auto-settle on the kept assistant thread, and passes it for other threads",
+    () => {
+      const dispatched: Array<string> = [];
+      const assistantSettings = ServerSettings.layerTest({
+        assistant: { enabled: true },
+        threadRoles: { assistant: SOURCE, orchestrators: {} },
+      } as never);
+      const autoSettle = (threadId: ThreadId, commandId: string) =>
+        ({
+          type: "thread.auto-settle",
+          commandId: CommandId.make(commandId),
+          threadId,
+          snapshotAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+        }) as unknown as OrchestrationV2ServerCommand;
+      return Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const refused = yield* Effect.flip(
+          threads.dispatch(autoSettle(SOURCE, "command:auto-settle-assistant")),
+        );
+        assert.strictEqual(refused._tag, "OrchestratorCommandRejectedError");
+        assert.include(isRejected(refused) ? String(refused.cause) : "", "cannot be settled");
+        assert.deepStrictEqual(dispatched, []);
+        yield* threads.dispatch(
+          autoSettle(ThreadId.make("thread:other"), "command:auto-settle-other"),
+        );
+        assert.deepStrictEqual(dispatched, ["thread.auto-settle"]);
+      }).pipe(Effect.provide(threadsLayer(assistantSettings, dispatched)));
+    },
+  );
 });
