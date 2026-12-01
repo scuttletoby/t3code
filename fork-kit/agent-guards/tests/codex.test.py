@@ -269,17 +269,20 @@ class Contract(unittest.TestCase):
         self.assertTrue(codex.ours(r.stdout))
 
 
-def rpc_hooks(cli, temp, env):
+def rpc_hooks(cli, temp, env, **popen_kwargs):
     """Get scratch user hook hashes the same way the CLI's trust review does."""
     with subprocess.Popen([cli, 'app-server'], env=env, cwd=temp, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **popen_kwargs) as proc:
         def request(identifier, method, params):
             proc.stdin.write((json.dumps({'id': identifier, 'method': method, 'params': params}) + '\n').encode())
             proc.stdin.flush()
             for _ in range(50):
                 if not select.select([proc.stdout], [], [], 5)[0]:
                     raise RuntimeError(f'app-server timed out on {method}')
-                reply = json.loads(proc.stdout.readline())
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError(f'app-server exited before answering {method}')
+                reply = json.loads(line)
                 if reply.get('id') == identifier:
                     return reply['result']
             raise RuntimeError(f'app-server did not answer {method}')
@@ -292,6 +295,15 @@ def rpc_hooks(cli, temp, env):
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def trust_hooks_toml(entries):
+    """Format Codex's normal [hooks.state.<key>] trust entries for the listed user hooks."""
+    return ''.join(
+        f'\n[hooks.state.{json.dumps(entry["key"])}]\n'
+        f'trusted_hash = {json.dumps(entry["currentHash"])}\n'
+        for entry in entries
+    )
 
 
 class Responses(http.server.BaseHTTPRequestHandler):
@@ -343,9 +355,7 @@ class CodexSession(unittest.TestCase):
                                   f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
                                   'wire_api = "responses"\n')
                 with config.open('a') as f:
-                    for entry in rpc_hooks(cli, temp, env):
-                        f.write(f'\n[hooks.state.{json.dumps(entry["key"])}]\n'
-                                f'trusted_hash = {json.dumps(entry["currentHash"])}\n')
+                    f.write(trust_hooks_toml(rpc_hooks(cli, temp, env)))
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
@@ -473,9 +483,11 @@ class ManagedCodexContract(unittest.TestCase):
     """End-to-end offline contract with the pinned Codex CLI loading the real installed /etc/codex/requirements.toml.
 
     Runs only as root on a throw-away GitHub Actions runner (`kit_root_tests`) against a local 127.0.0.1 fake
-    Responses API (zero real Codex usage). Verifies managed discovery without hook-trust overrides, the pinned
-    `features.hooks = true` requirement, one denied Bash call, one allowed Bash call through the installed fast
-    path, and suppression of user hooks under `allow_managed_hooks_only = true`.
+    Responses API (zero real Codex usage). First trusts a user hook through Codex's normal [hooks.state] trust
+    state and verifies it fires before managed policy exists; then installs /etc/codex/requirements.toml and
+    verifies managed discovery without managed-hook trust entries, pinned `features.hooks = true` enforcement
+    (under both user `hooks = true` and `hooks = false`), one denied Bash call, one allowed Bash call through
+    the installed fast path, and suppression of the same trusted user hook under `allow_managed_hooks_only = true`.
     """
 
     def test_managed_requirements_deny_allow_and_suppress_user_hooks(self):
@@ -494,15 +506,6 @@ class ManagedCodexContract(unittest.TestCase):
         installed = False
         scratch = Path(tempfile.mkdtemp(prefix='agent-guards-codex-managed-', dir='/tmp'))
         try:
-            res = subprocess.run([*installer, 'install', '--source', str(kit_dir), '--sha', sha, '--settings'],
-                                 capture_output=True, text=True, timeout=120)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            installed = True
-            version_bin = f'/usr/local/libexec/agent-guards/versions/{sha}/bin'
-            self.assertEqual(Path(codex.REQUIREMENTS).read_text(encoding='utf-8'), codex.requirements_text(version_bin))
-            self.assertTrue((Path(version_bin) / wiring.FAST).is_file())
-            self.assertTrue((Path(version_bin) / codex.ADAPTER).is_file())
-
             pw = pwd.getpwnam('nobody')
             scratch.chmod(0o755)
             work = scratch / 'work'
@@ -514,9 +517,10 @@ class ManagedCodexContract(unittest.TestCase):
             gh_stub = tools / 'gh'
             gh_stub.write_text(f'#!/bin/sh\ntouch {work / "gh-ran"}\n')
             gh_stub.chmod(0o755)
+            user_marker = work / 'user-hook-ran'
             # User hook that would both leave a marker and deny every Bash call if it were not suppressed.
             user_hook_cmd = (
-                f'/bin/sh -c \'touch {work / "user-hook-ran"}; printf "USER_HOOK_RAN\\n" >&2; exit 2\''
+                f'/bin/sh -c \'touch {user_marker}; printf "USER_HOOK_RAN\\n" >&2; exit 2\''
             )
             (codex_home / 'hooks.json').write_text(json.dumps({
                 'hooks': {'PreToolUse': [{'matcher': '^Bash$', 'hooks': [{
@@ -533,11 +537,29 @@ class ManagedCodexContract(unittest.TestCase):
 
             def chown_tree(root):
                 for p in [root, *root.rglob('*')]:
-                    os.chown(p, pw.pw_uid, pw.pw_gid)
+                    os.lchown(p, pw.pw_uid, pw.pw_gid)
+
+            def run_as_nobody(server, commands):
+                # Bypass the tool bwrap sandbox (Ubuntu 24.04 AppArmor blocks unprivileged userns
+                # for nobody); hook enforcement, user hook trust, and managed trust are NOT bypassed.
+                server.requests = []
+                server.commands = list(commands)
+                chown_tree(work)
+                result = subprocess.run(
+                    [cli, 'exec', '--dangerously-bypass-approvals-and-sandbox',
+                     '--skip-git-repo-check', '--json', 'Run the task'],
+                    env=env, cwd=work, user=pw.pw_uid, group=pw.pw_gid, extra_groups=[],
+                    capture_output=True, text=True, timeout=45,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertGreaterEqual(len(server.requests), len(commands) + 1, result.stdout)
+                outputs = [item['output'] for item in server.requests[len(commands)]['input']
+                           if item.get('type') == 'function_call_output']
+                return json.dumps(outputs)
 
             with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
                 server.requests = []
-                server.commands = [f'{gh_stub} workflow disable ci.yml', 'echo codex-managed-allow-ok']
+                server.commands = []
                 base_cfg = (
                     'model = "test"\nmodel_provider = "test"\n'
                     '[model_providers.test]\nname = "test"\n'
@@ -547,35 +569,57 @@ class ManagedCodexContract(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
-                    # Managed discovery + pinned feature enforcement without trust entries or
-                    # --dangerously-bypass-hook-trust: even when user config tries to set
-                    # [features] hooks = false, /etc/codex/requirements.toml pins hooks = true
-                    # and enforces one denied call, one allowed call, and exclusion of the user
-                    # hook. Bypass the tool bwrap sandbox (Ubuntu 24.04 AppArmor blocks
-                    # unprivileged userns for nobody); hook enforcement and managed trust are
-                    # NOT bypassed.
-                    (codex_home / 'config.toml').write_text(base_cfg + '[features]\nhooks = false\n')
+                    # 1) Control BEFORE managed policy exists: trust the user hook through Codex's normal
+                    #    [hooks.state.<key>] trusted_hash state and prove it fires and blocks the Bash call.
+                    #    Without this trust state, Codex 0.172.0 skips untrusted user hooks on its own and
+                    #    would hide a regression in allow_managed_hooks_only.
+                    (codex_home / 'config.toml').write_text(base_cfg + '[features]\nhooks = true\n')
                     chown_tree(work)
-                    result = subprocess.run(
-                        [cli, 'exec', '--dangerously-bypass-approvals-and-sandbox',
-                         '--skip-git-repo-check', '--json', 'Run the task'],
-                        env=env, cwd=work, user=pw.pw_uid, group=pw.pw_gid, extra_groups=[],
-                        capture_output=True, text=True, timeout=45,
-                    )
+                    user_hooks = rpc_hooks(cli, work, env, user=pw.pw_uid, group=pw.pw_gid, extra_groups=[])
+                    self.assertEqual(len(user_hooks), 1, user_hooks)
+                    self.assertFalse(user_hooks[0].get('isManaged'), user_hooks)
+                    self.assertEqual(user_hooks[0].get('trustStatus'), 'untrusted', user_hooks)
+                    trust_toml = trust_hooks_toml(user_hooks)
+                    (codex_home / 'config.toml').write_text(base_cfg + '[features]\nhooks = true\n' + trust_toml)
+
+                    control_out = run_as_nobody(server, ['echo codex-managed-allow-ok'])
+                    self.assertTrue(user_marker.exists(), 'trusted user hook did not fire before managed policy')
+                    self.assertIn('USER_HOOK_RAN', control_out)
+                    self.assertNotIn('codex-managed-allow-ok', control_out)
+                    user_marker.unlink()
+
+                    # 2) Install the kit with --settings, writing /etc/codex/requirements.toml.
+                    res = subprocess.run([*installer, 'install', '--source', str(kit_dir), '--sha', sha, '--settings'],
+                                         capture_output=True, text=True, timeout=120)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    installed = True
+                    version_bin = f'/usr/local/libexec/agent-guards/versions/{sha}/bin'
+                    self.assertEqual(Path(codex.REQUIREMENTS).read_text(encoding='utf-8'),
+                                     codex.requirements_text(version_bin))
+                    self.assertTrue((Path(version_bin) / wiring.FAST).is_file())
+                    self.assertTrue((Path(version_bin) / codex.ADAPTER).is_file())
+
+                    # 3) Managed policy active: verify the SAME trusted user hook is suppressed while
+                    #    managed guards run (with no trust entries for managed hooks), both when user
+                    #    config leaves hooks = true and when it tries to disable hooks = false.
+                    for user_hooks_flag in (True, False):
+                        with self.subTest(user_hooks_flag=user_hooks_flag):
+                            flag_val = 'true' if user_hooks_flag else 'false'
+                            (codex_home / 'config.toml').write_text(
+                                base_cfg + f'[features]\nhooks = {flag_val}\n' + trust_toml
+                            )
+                            joined = run_as_nobody(
+                                server, [f'{gh_stub} workflow disable ci.yml', 'echo codex-managed-allow-ok']
+                            )
+                            self.assertFalse((work / 'gh-ran').exists(), 'denied command executed')
+                            self.assertFalse(user_marker.exists(),
+                                             'trusted user hook was not suppressed by managed policy')
+                            self.assertIn('disable', joined)
+                            self.assertIn('codex-managed-allow-ok', joined)
+                            self.assertNotIn('USER_HOOK_RAN', joined)
                 finally:
                     server.shutdown()
                     thread.join()
-
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertGreaterEqual(len(server.requests), 3, result.stdout)
-            self.assertFalse((work / 'gh-ran').exists(), 'denied command executed')
-            self.assertFalse((work / 'user-hook-ran').exists(), 'user hook was not suppressed by managed policy')
-            outputs = [item['output'] for item in server.requests[2]['input']
-                       if item.get('type') == 'function_call_output']
-            joined = json.dumps(outputs)
-            self.assertIn('disable', joined)
-            self.assertIn('codex-managed-allow-ok', joined)
-            self.assertNotIn('USER_HOOK_RAN', joined)
         finally:
             if installed:
                 un = subprocess.run([*installer, 'uninstall'], capture_output=True, text=True, timeout=120)

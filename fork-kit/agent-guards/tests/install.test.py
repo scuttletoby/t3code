@@ -7,7 +7,11 @@ No root, no network.
 
   python3 -I -B fork-kit/agent-guards/tests/install.test.py
 """
-import contextlib, io, json, os, shlex, shutil, sys, time, tomllib, unittest
+# CI's checkout is shallow without tags, so the test that runs a real pre-Codex release skips there (it runs locally):
+# fork-ci: may skip Install.test_downgrade_to_real_pre_codex_release
+import json, os, shlex, shutil, subprocess, sys, time, tomllib, unittest
+
+PRE_CODEX_RELEASE = 'ci/v41'   # last release before Codex managed hooks (its real installer is run below)
 
 sys.dont_write_bytecode = True   # the CI runner has no -B: a __pycache__ in an installed version folder is a change
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -471,86 +475,45 @@ class Install(fx.FakeHost):
             self.assertFalse(os.path.lexists(self.path('/usr/local/bin/actions-disable-guard')))
         self.assertGreater(n, 3)
 
-    def make_pre_codex_release(self):
-        """Build a genuinely pre-Codex kit source and installer (no codex module, adapter, docs, or policy handling)."""
-        top = os.path.join(self.host, 'pre-codex-src')
-        shutil.rmtree(top, ignore_errors=True)
-        src = os.path.join(top, 'fork-kit', 'agent-guards')
-        ignore = shutil.ignore_patterns('__pycache__')
-        shutil.copytree(self.KIT_DIR, src, ignore=ignore)
-        shutil.copytree(fx.COMMON, os.path.join(top, 'fork-kit', 'common'), ignore=ignore)
-        for rel in (f'bin/{codex.ADAPTER}', 'lib/agent_guards/codex.py', 'CODEX.md'):
-            os.unlink(os.path.join(src, rel))
-        old_installer_path = os.path.join(src, 'sbin', 'agent-guards-install')
-        with open(old_installer_path, 'w', encoding='utf-8') as f:
-            f.write(
-                '#!/usr/bin/python3 -IB\n'
-                'import json, os, sys, time\n'
-                '_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))\n'
-                '_common = os.path.join(_kit, "common")\n'
-                'sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), "common"),\n'
-                '                os.path.join(_kit, "lib")]\n'
-                'import kit_install\n'
-                'from agent_guards import wiring\n'
-                'HOOKS = wiring.HOOKS\n'
-                'COMMANDS = ("agent-guards", "facts", "fork-lens-packet", "leak-scan", "fork-ci-why", "fork-clone", "fork-precheck")\n'
-                'HELPERS = (wiring.FAST,)\n'
-                'class PreCodexInstaller(kit_install.Installer):\n'
-                '    PROG = "agent-guards-install"\n'
-                '    PROGRAM = __file__\n'
-                '    KIT = "agent-guards"\n'
-                '    ETC = "/etc/agent-guards"\n'
-                '    LIBEXEC = "/usr/local/libexec/agent-guards"\n'
-                '    LINKS = dict({f"{wiring.BIN}/{h}": f"bin/{h}" for h in HOOKS + COMMANDS + HELPERS},\n'
-                '                 **{"/usr/local/sbin/agent-guards-install": "sbin/agent-guards-install"})\n'
-                '    OPTIONAL_LINKS = (f"{wiring.BIN}/facts",)\n'
-                '    SOURCE_FILES = tuple(f"bin/{h}" for h in HOOKS + COMMANDS + HELPERS) + (\n'
-                '        "sbin/agent-guards-install", "README.md", "FACTS.md", "LEAK.md", "COMMANDS.md",\n'
-                '        "common/machine_file.py", "common/kit_install.py", "common/t3_slot_count.py")\n'
-                '    EXECUTABLE = frozenset([f"bin/{h}" for h in HOOKS + COMMANDS + HELPERS] + ["sbin/agent-guards-install"])\n'
-                '    PACKAGE = "agent_guards"\n'
-                '    MODULES = ("__init__", "approval", "check", "config", "facts", "fast", "kitcmds", "leak", "lenspacket", "quick", "wiring")\n'
-                '    BYTECODE = tuple(f"bin/{h}" for h in wiring.FAST_HOOKS) + tuple(f"lib/agent_guards/{m}.py" for m in MODULES)\n'
-                '    HELP = ("bin/agent-guards", "agent-guards check")\n'
-                '    HAS_CONFIG = True\n'
-                '    CONFIG_KEYS = ("version", "settings", "settingsOff")\n'
-                '    KIT_STEPS = ("settings",)\n'
-                '    def add_install_options(self, parser):\n'
-                '        parser.add_argument("--settings", dest="settings", action="store_true", default=None)\n'
-                '        parser.add_argument("--no-settings", dest="settings", action="store_false")\n'
-                '    def plan(self, a):\n'
-                '        settings = a.settings if a.settings is not None else bool(self.read_config().get("settings"))\n'
-                '        return {"settings": settings, "settingsOff": None if settings else self.read_config().get("settingsOff")}\n'
-                '    def config(self, a, plan):\n'
-                '        out = {"version": 1, "settings": plan["settings"]}\n'
-                '        if plan.get("settingsOff") is not None:\n'
-                '            out["settingsOff"] = plan["settingsOff"]\n'
-                '        return out\n'
-                '    def kit_step(self, step, a, plan, dest):\n'
-                '        if plan["settings"]:\n'
-                '            self.ensure_dir(os.path.dirname(wiring.DROP_IN))\n'
-                '            self.write_file(wiring.DROP_IN, wiring.drop_in_text())\n'
-                '        elif os.path.lexists(self.p(wiring.DROP_IN)):\n'
-                '            os.unlink(self.p(wiring.DROP_IN))\n'
-                'INSTALLER = PreCodexInstaller()\n'
-                'def main(argv, stop_after=None):\n'
-                '    return INSTALLER.main(argv, stop_after)\n'
-                'if __name__ == "__main__":\n'
-                '    sys.exit(main(sys.argv[1:]))\n'
-            )
-        os.chmod(old_installer_path, 0o755)
-        old_mod = fx.load(old_installer_path)
-        old_mod.INSTALLER.PREFIX = self.root
-        old_mod.INSTALLER.ROOT_UID = os.geteuid()
-        old_mod.INSTALLER.PROC = self.m.PROC
-        old_mod.INSTALLER.RUN = self.m.RUN
-        return src, old_mod
+    def pre_codex_archive(self, release=PRE_CODEX_RELEASE):
+        """Extract RELEASE's real fork-kit/{agent-guards,common} tree from git, or None without the tag (CI)."""
+        repo = os.path.dirname(os.path.dirname(KIT))
+        r = subprocess.run(['git', '-C', repo, 'rev-parse', '--verify', '-q', release + '^{commit}'],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return None
+        older = os.path.join(self.host, 'older-' + release.replace('/', '-'))
+        shutil.rmtree(older, ignore_errors=True)
+        os.makedirs(older)
+        tree = subprocess.run(['git', '-C', repo, 'archive', release, 'fork-kit/agent-guards', 'fork-kit/common'],
+                              capture_output=True, timeout=120, check=True).stdout
+        subprocess.run(['tar', '-x', '-C', older], input=tree, check=True, timeout=120)
+        return os.path.join(older, 'fork-kit', 'agent-guards')
 
-    def run_other_installer(self, mod, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = mod.main(list(argv))
-        return code, out.getvalue(), err.getvalue()
+    def run_archived_installer(self, src, *argv):
+        """Run an archived release's real agent-guards-install in its own process with its own kit_install."""
+        installer_path = os.path.join(src, 'sbin', 'agent-guards-install')
+        runner = (
+            'import importlib.machinery, importlib.util, json, os, sys\n'
+            'path, root, proc, run_dir, homes_json = sys.argv[1:6]\n'
+            'loader = importlib.machinery.SourceFileLoader("old_agent_guards_install", path)\n'
+            'spec = importlib.util.spec_from_loader("old_agent_guards_install", loader)\n'
+            'mod = importlib.util.module_from_spec(spec)\n'
+            'loader.exec_module(mod)\n'
+            'inst = mod.INSTALLER\n'
+            'inst.PREFIX = root\n'
+            'inst.ROOT_UID = os.geteuid()\n'
+            'inst.PROC = proc\n'
+            'inst.RUN = run_dir\n'
+            'inst.HOMES = json.loads(homes_json)\n'
+            'sys.exit(mod.main(sys.argv[6:]))\n'
+        )
+        r = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', runner, installer_path,
+             self.root, self.m.PROC, self.m.RUN, json.dumps(self.m.HOMES), *argv],
+            capture_output=True, text=True, timeout=120,
+        )
+        return r.returncode, r.stdout, r.stderr
 
     # lens A/B minor: uninstall removed hook files that running sessions or other settings files still named
     def test_rollback_is_no_settings_and_keeps_the_hooks(self):
@@ -570,9 +533,42 @@ class Install(fx.FakeHost):
         self.assertEqual(self.install('--no-settings', sha=SHA2)[0], 0)
         self.assertEqual(self.snapshot(), before)
 
-        # Real pre-Codex downgrade: bootstrap runs the older release's installer, which switches `current`
-        # to a version without agent-guards-codex and knows nothing about /etc/codex/requirements.toml.
-        old_src, old_mod = self.make_pre_codex_release()
+        # Versioned-path layout invariant (always runs, including tagless CI checkouts; the real ci/v41
+        # installer runs in test_downgrade_to_real_pre_codex_release): switching `current` to a pre-Codex
+        # release without agent-guards-codex leaves SHA1's versioned adapter and hooks intact.
+        versioned_adapter = f'/usr/local/libexec/agent-guards/versions/{SHA1}/bin/{codex.ADAPTER}'
+        for mode in ('direct-downgrade', 'two-stage-rollback'):
+            with self.subTest(mode=mode):
+                self.fresh()
+                self.assertEqual(self.install('--settings', sha=SHA1)[0], 0)
+                if mode == 'two-stage-rollback':
+                    self.assertEqual(self.install('--no-settings', sha=SHA1)[0], 0)
+                    self.assertFalse(os.path.lexists(self.path(codex.REQUIREMENTS)))
+                old_release = self.path(f'/usr/local/libexec/agent-guards/versions/{SHA2}/bin')
+                os.makedirs(old_release)
+                for name in (*wiring.HOOKS, wiring.FAST):
+                    shutil.copy2(self.path(f'/usr/local/libexec/agent-guards/versions/{SHA1}/bin/{name}'),
+                                 os.path.join(old_release, name))
+                os.unlink(self.path('/usr/local/libexec/agent-guards/current'))
+                os.symlink(f'/usr/local/libexec/agent-guards/versions/{SHA2}',
+                           self.path('/usr/local/libexec/agent-guards/current'))
+                self.assertFalse(self.is_file(f'/usr/local/libexec/agent-guards/current/bin/{codex.ADAPTER}'))
+                self.assertTrue(self.is_file(versioned_adapter))
+                for hook in codex.ALLOWED_HOOKS:
+                    self.assertTrue(self.is_file(f'/usr/local/libexec/agent-guards/versions/{SHA1}/bin/{hook}'), hook)
+                if mode == 'direct-downgrade':
+                    self.assertTrue(os.path.lexists(self.path(codex.REQUIREMENTS)))
+                    self.assert_named_hooks_there()
+                else:
+                    self.assertFalse(os.path.lexists(self.path(codex.REQUIREMENTS)))
+
+    def test_downgrade_to_real_pre_codex_release(self):
+        # Run the pinned historical pre-Codex release's real installer and shared kit_install library,
+        # following the exact code the bootstrap runs during a rollback.
+        old_src = self.pre_codex_archive(PRE_CODEX_RELEASE)
+        if old_src is None:
+            self.skipTest(f'{PRE_CODEX_RELEASE} is not in this checkout (a shallow clone without tags); '
+                          'test_rollback_is_no_settings_and_keeps_the_hooks covers the versioned-path layout')
         versioned_adapter = f'/usr/local/libexec/agent-guards/versions/{SHA1}/bin/{codex.ADAPTER}'
         for mode in ('direct-downgrade', 'two-stage-rollback'):
             with self.subTest(mode=mode):
@@ -582,9 +578,9 @@ class Install(fx.FakeHost):
                     # Stage 1: disable settings from the Codex-aware release first.
                     self.assertEqual(self.install('--no-settings', sha=SHA1)[0], 0)
                     self.assertFalse(os.path.lexists(self.path(codex.REQUIREMENTS)))
-                # Stage 2 (or direct): run the genuinely pre-Codex installer for SHA2.
-                code, _, err = self.run_other_installer(
-                    old_mod, 'install', '--source', old_src, '--sha', SHA2, '--no-settings')
+                # Stage 2 (or direct): run the pinned historical release's real installer for SHA2.
+                code, _, err = self.run_archived_installer(
+                    old_src, 'install', '--source', old_src, '--sha', SHA2, '--no-settings')
                 self.assertEqual(code, 0, err)
                 self.assertEqual(self.current(), f'/usr/local/libexec/agent-guards/versions/{SHA2}')
                 self.assertFalse(self.is_file(f'/usr/local/libexec/agent-guards/current/bin/{codex.ADAPTER}'))

@@ -4606,6 +4606,8 @@ MAY_SKIP = {
         "CodexSession.test_session_start_user_prompt_submit_and_stop_events",
         "ManagedCodexContract.test_managed_requirements_deny_allow_and_suppress_user_hooks"],
     # Run older releases' installers, found by their ci/vN tags; CI's checkout fetches none.
+    "fork-kit/agent-guards/tests/install.test.py": [
+        "Install.test_downgrade_to_real_pre_codex_release"],
     "fork-kit/heavy/tests/install.test.py": [
         "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",
         "Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity"],
