@@ -1267,9 +1267,9 @@ class GuardTest(Case):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
         self.write('move', '#!/bin/sh\ngh workflow dis' + 'able 1\n')
-        # A shell elsewhere in the command does not run echo's text or a commit message.
-        for cmd in ('echo "use: move --help"; bash < /dev/null',
-                    'git commit -m "use: move --help"; bash < /dev/null'):
+        # Standalone messages and ordinary git chains still treat the arguments as data.
+        for cmd in ('echo "use: move --help"', 'git commit -m "use: move --help"',
+                    'git add file && git commit -m "use: move --help" && git status'):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
         # The guard must read these arguments as possible shell text. The empty shells and eval test the
@@ -1292,6 +1292,48 @@ class GuardTest(Case):
         # tell the mention from the call (lens round on #1543: requests.delete(...) of branch protection passed).
         # Known over-refusal; the tests of such a tool run through run_tests.py, which is read and names none.
         self.assertIn('cannot prove', self.decide('python3 ok.py'))
+
+    def test_message_text_is_read_when_the_invocation_cannot_prove_it_is_data(self):
+        message = ': example message'
+        echo = f'echo "{message}"'
+        commit = f'git commit -m "{message}"'
+        # Simulate the shell-text scanner rejecting a message. The fixture itself is a no-op.
+        refusal = self.g.reason('test message reached the shell-text scanner', 'Use separate commands.')
+        decide_text = self.g.decide_text
+
+        def check_text(text, *args, **kwargs):
+            return refusal if text == message else decide_text(text, *args, **kwargs)
+
+        shell = 'bash -c ":"'
+        for command, read in (
+            (echo, False),
+            (f'git add example && {commit} && git status', False),
+            (f'if true; then {echo}; fi > report.txt; {shell}', True),
+            (f'for n in 1; do {echo}; done > report.txt; {shell}', True),
+            (f'while false; do {echo}; done > report.txt; {shell}', True),
+            (f'case 1 in 1) {echo};; esac > report.txt; {shell}', True),
+            (f'function report {{ {echo}; }}; {shell}', True),
+            (f'coproc {echo}; {shell}', True),
+            (f'coproc {{ {echo}; }}; {shell}', True),
+            (f'exec > report.txt; {echo}; {shell}', True),
+            (f'{echo}; : "$(python3 --version)"', True),
+            (f'{commit}; bash -c ":"', True),
+            (f'{commit}; (python3 --version)', True),
+            (f'{commit} | wc -l', True),
+        ):
+            with self.subTest(command=command), mock.patch.object(self.g, 'QUICK', False), mock.patch.object(
+                self.g, 'decide_text', side_effect=check_text
+            ):
+                self.assertEqual(refusal if read else None, self.decide(command))
+
+    def test_interpreter_input_from_a_descriptor_is_hidden(self):
+        for command, hidden in (('bash <&0', True), ('python3 <&0', True), ('wc -l <&0', False)):
+            with self.subTest(command=command):
+                cmds, _, _, _ = self.g.parse(command)
+                self.assertEqual(hidden, self.g.runs_hidden([command.split()[0]], cmds[0]))
+
+    def test_empty_stdin_after_unrelated_output_redirection(self):
+        self.assertIsNone(self.decide('echo hello > report.txt; bash < /dev/null'))
 
     def test_text_files_and_the_guard_itself_are_not_scripts(self):
         self.write('docs/plan.md', 'Then PUT repos/a/b/actions/permissions enabled=false.\n', 0o644)
@@ -5302,7 +5344,8 @@ class Issue1208ScriptNameTest(Case):
         self.write('chain/conf/dev.conf', 'SETTING=1\n', 0o644)
         outside = self.write('conf/outside.conf', 'SETTING=2\n', 0o644)
         match = os.path.join(self.dir, 'chain', 'conf', '00.conf')
-        for target, why in ((outside, 'too deep'), ('/dev/stdin', 'not a regular file')):
+        for target, why in ((outside, 'too deep'), ('/dev/stdin', 'not a regular file'),
+                            ('/dev/fd/2147483647', 'not a regular file')):
             with self.subTest(target=os.path.basename(target)):
                 os.symlink(target, match)
                 try:
@@ -5314,6 +5357,10 @@ class Issue1208ScriptNameTest(Case):
         self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
         os.mkfifo(match)
         self.assertIn('not a regular file', self.decide('bash l1.sh') or '')
+        self.write('linked/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        os.symlink('../conf', os.path.join(self.dir, 'linked', 'conf'))
+        self.write('l1.sh', 'bash linked/l2.sh\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
 
     def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
         # the tests above find the bug they are for: with no refusal at a limit, the capped search passes again

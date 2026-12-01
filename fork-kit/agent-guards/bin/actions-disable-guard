@@ -5069,18 +5069,19 @@ def segment_reason(toks, ctx, loose):
     guesses = set()   # words read as shell text only in case they are (loose, a word the guard does not know)
     foreign = set()
     dynamic_exec = ctx.get('dynamic_exec')
-    if (shellish and not interp) or loose or (dynamic_exec and kind in ('echo', 'git')) or kind in TEXT_ARGS or lost:
+    sub, sub_at = git_sub(toks[h + 1:]) if kind == 'git' else ('', 0)
+    scan_echo = kind == 'echo' and ctx.get('scan_echo')
+    scan_commit = sub == 'commit' and not ctx.get('message_data')
+    if (shellish and not interp) or loose or scan_echo or scan_commit \
+            or (dynamic_exec and kind == 'git') or kind in TEXT_ARGS or lost:
         words = toks
         cmd = ctx.get('cmd') or {}
-        if loose and not shellish and not dynamic_exec and not ctx.get('leak') and not ctx.get('feeds_code') \
-                and not (cmd.get('redirs') or cmd.get('docs') or cmd.get('groups')):
-            # Only a standalone print or commit message can be treated as data in a loose reading.
-            if kind == 'echo':
+        if not shellish and not ctx.get('leak') and not ctx.get('feeds_code'):
+            if kind == 'echo' and not scan_echo and ctx.get('message_data') and not (
+                    cmd.get('redirs') or cmd.get('docs') or cmd.get('groups')):
                 words = toks[:h + 1]
-            elif kind == 'git':
-                sub, at = git_sub(toks[h + 1:])
-                if sub == 'commit':
-                    words = toks[:h + 2 + at]
+            elif sub == 'commit' and not scan_commit:
+                words = toks[:h + 2 + sub_at]
         words = [t for t in words if SHELL_TEXT.search(t)]   # also behind a word the guard does not know (sg -c ..)
         if not ((shellish and not interp) or kind in TEXT_ARGS):
             guesses = set(words) - set(texts)
@@ -5724,7 +5725,7 @@ def fed_texts(cmd, env, ctx):
 
 def runs_hidden(toks, cmd):
     """Whether a command runs a word the text does not show as shell or code: eval/bash -c/source/python3 with a
-    hidden word, or a shell or interpreter fed by a hidden <<< word or < file (bash <<< "$(..)", sh < <(..))."""
+    hidden word, or a shell or interpreter fed by a hidden <<< word or < file, or another descriptor."""
     if not toks:
         return False
     h, via = head(toks)
@@ -5732,7 +5733,7 @@ def runs_hidden(toks, cmd):
     if not (via & {'shell', 'eval'} or word in ('source', '.', 'eval') or INTERPRETERS.match(word)):
         return False
     return any(hidden(t) for t in toks) or \
-        any(op in ('<', '<<<') and any(p[0] != 'L' for p in w) for op, w in cmd['redirs'])
+        any(op == '<&' or (op in ('<', '<<<') and any(p[0] != 'L' for p in w)) for op, w in cmd['redirs'])
 
 
 def pure_word(variants):
@@ -5756,6 +5757,25 @@ def inert(variants, ctx):
         if word == 'find' and any(a.startswith(('-exec', '-ok', '-fprint', '-fls')) for a in args):
             return False
         if word == 'sed' and (sed_runs_input(args) or any(sed_program(t)[0] for t in sed_args(args)[0])):
+            return False
+    return True
+
+
+def message_data_command(cmd, variants, ctx):
+    """Whether this command can share a shell invocation with an exempt print or commit message."""
+    if cmd['redirs'] or cmd['docs'] or any(cmd.get(k) for k in ('groups', 'sub', 'pipe', 'pat')):
+        return False
+    # Require direct commands. In particular, head() skips control words such as if, coproc and exec.
+    for toks in variants:
+        h, via = head(toks)
+        if h != 0 or via:
+            return False
+        if toks[h] == 'git':
+            sub, at = git_sub(toks[1:])
+            if sub not in GIT_SAFE or at or 'git' in ctx['funcs'] or 'git' in ctx['aliases'] \
+                    or path_script('git', ctx) or any(git_runs(a) for a in toks[2:]):
+                return False
+        elif ('/' in toks[h] and os.path.dirname(toks[h]) not in STD_BINS) or not inert([toks], ctx):
             return False
     return True
 
@@ -6711,6 +6731,8 @@ class Fed:
             if texts is None:
                 raise NotRead('a file named at run time ($X, a glob, $(..))')
             return [''.join(texts)]   # bash < o*.sh with two files: an ambiguous redirect (read all the same)
+        if name == '/dev/null':
+            return ['']
         if std_stream(name):   # cat -, /dev/stdin, /dev/fd/0: what comes in (any other stream: read the same way)
             return self.stdin(k)
         writers = [j for j, ts in enumerate(self.targets) if j != k and any(self.same_file(t, name, self.copier(j))
@@ -7559,16 +7581,20 @@ def decide_text(text, ctx, scan_raw=True):
     loose = any(reads_stdin_as_shell(t) for t in firsts)
     funcs, aliases, cfg = set(), {}, list(ctx.get('cfg', ()))
     ran = {'shell': set(), 'exec': set(), 'code': set()}   # the files the text runs, by how: see written()
-    eval_runs = False
+    eval_runs, message_runner = False, False
     for m in FUNC_RE.finditer(plain):
         funcs.add(m.group(1) or m.group(2))
-    for toks in (t for _, r in runs for t in r if t):
+    for cmd, toks in ((cmd, t) for cmd, variants in runs for t in variants if t):
         h, via = head(toks)
         eval_runs = eval_runs or 'eval' in via
+        word = os.path.basename(toks[h]) if h is not None else ''
+        interpreter = INTERPRETERS.match(word)
+        if not message_runner and not (cmd.get('pat') or cmd.get('array')):
+            message_runner = bool(via & {'shell', 'eval', 'xargs'} or interpreter or word in AWKS
+                                  or (h is not None and hidden(toks[h])))
         if h is None:
             continue
-        word = os.path.basename(toks[h])
-        if INTERPRETERS.match(word):
+        if interpreter:
             ran['code'].update(os.path.basename(a) for a in positional(toks[h + 1:], set())[:1])
         elif word:
             ran['shell' if 'shell' in via else 'exec'].add(word)
@@ -7683,8 +7709,8 @@ def decide_text(text, ctx, scan_raw=True):
             feeds_at[k] = any(stdin_runs(runs[j][1][0], hows[j], loose) for j in spans[k]) or \
                 (h is not None and os.path.basename(nxt[h]) == 'sed' and sed_runs_input(nxt[h + 1:])) or \
                 (feeds_at[k + 1] and bool(runs[k + 1][0].get('pipe')) and pure_word(runs[k + 1][1]))
-    sub_runs = any(not cmd.get('sub') and any(runs_hidden(toks, cmd) for toks in variants)
-                   for cmd, variants in runs)
+    hidden_run_scopes = {cmd['sub'] for cmd, variants in runs if any(runs_hidden(toks, cmd) for toks in variants)}
+    sub_runs = False in hidden_run_scopes   # an enclosing command can run the output of a substitution
     outs = list(hows)   # cat p.txt | tee ~/.local/bin/ls; ls: the text a pipe carries into such a write
     for k in range(len(runs) - 2, -1, -1):
         if not outs[k] and runs[k][0].get('pipe') and outs[k + 1] and pure_word(runs[k + 1][1]):
@@ -7713,7 +7739,14 @@ def decide_text(text, ctx, scan_raw=True):
     # while read -r l; do $l; done < f: a loop that runs a hidden command word runs the lines it reads; so does a
     # read or mapfile of a file in a text that runs a hidden word (read -r x < f; $x)
     hid_runs = any(h is not None and hidden(t[h]) for t in firsts for h in [head(t)[0]])
-    c['dynamic_exec'] = eval_runs or sub_runs or (loose and hid_runs)
+    c['dynamic_exec'] = eval_runs or bool(hidden_run_scopes) or (loose and hid_runs)
+    # An echo can inherit an enclosing or process-wide redirection. Any runner in the text keeps its arguments
+    # in the shell-text scan, including when that runner is in a substitution.
+    c['scan_echo'] = message_runner or c['dynamic_exec']
+    # A commit stores its message, so even an unrecognized tool later in the text may read and run it.
+    c['message_data'] = (not c['scan_echo'] and not rest and not funcs and
+                         (not (loose or 'git' in ran['exec']) or
+                          all(message_data_command(cmd, variants, c) for cmd, variants in runs)))
     # { python3 -; } < f, ( bash ) < f, exec < f; python3 -: a part that starts no command hands its stdin to the
     # group before it, or (exec) to the rest of the text: read as fed to any interpreter of the text
     group_code = any(INTERPRETERS.match(os.path.basename(t[h])) for t in firsts for h in [head(t)[0]] if h is not None)
