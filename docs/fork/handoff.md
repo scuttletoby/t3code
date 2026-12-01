@@ -167,13 +167,15 @@ upstream's "New session" divider and the message's bubble; a click folds out the
 message with its handoff number), and a second click folds them back. The `agent` source's write
 turn prompt shows nothing, and its `[T3 handoff notes]` reply (with its meta bar) shows nothing
 once the handoff's first message is in the thread (or one gray "Handoff notes" line before then),
-so request + notes + handoff message are one gray line in total. The minimap's hover preview drops
-the write turn and shows the short "Context handed off" label instead of the raw handoff text.
+and an identical `:retry1` handoff row collapses into the first handoff row so request + notes +
+handoff message + retry are one gray line in total. The minimap's hover preview drops
+the write turn, collapses an identical retry, and shows the short "Context handed off" label instead
+of the raw handoff text.
 The app knows the first message by its id (`handoff:<thread>:<run>`, with `:loud` or `:retry1`
 after it), by the `[T3 handoff N]` header its text starts with and by its fresh session, the write
 turn's prompt by its id (`handoff-write:<thread>:<run>`, with its marks) and the line that asks for
 the `[T3 handoff notes]` marker, and the notes reply by its `[T3 handoff notes]` first line inside
-a write turn. Any other message keeps upstream's look. Display only: the stored items keep their
+a confirmed write turn (partial history without the run or write prompt stays visible). Any other message keeps upstream's look. Display only: the stored items keep their
 full text, so `t3_thread_read`, the handoff itself and exports read it all; whether the line is
 open is the row's own state and is not kept. Each fork element sits first in its upstream row and
 hides its later siblings with CSS while marking them out of thread find

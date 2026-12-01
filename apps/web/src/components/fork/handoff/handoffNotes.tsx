@@ -8,8 +8,6 @@
 import { use } from "react";
 
 import { useAssistantMessageText, useQuietThreadProjection } from "../../../state/entities";
-import { appAtomRegistry } from "../../../rpc/atomRegistry";
-import { environmentThreadDetails } from "../../../state/threads";
 import type { ChatMessage } from "../../../types";
 import type { TimelineMinimapItem } from "../../chat/timelineMinimapItems";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
@@ -22,8 +20,10 @@ import {
   hasHandoffFirstMessage,
   isHandoffNotesText,
   isHandoffWrite,
+  makeFullProjectionReader,
   type HandoffFoldSection,
   type MessageRow,
+  parseHandoffMessageId,
   resolveWriteTurnForRun,
   useHiddenSiblingsOutOfFind,
 } from "./handoffDivider";
@@ -40,24 +40,21 @@ function HandoffNotesMatched({ row, text }: { readonly row: MessageRow; readonly
   const projection = useQuietThreadProjection(ctx.threadRef)?.projection ?? null;
   const runId = row.projectedItem?.item.runId ?? row.message.runId;
   const writeTurn = resolveWriteTurnForRun(projection, runId);
-  if (writeTurn.kind === "other") return null;
-  if (
-    writeTurn.kind === "write" &&
-    hasHandoffFirstMessage(projection, writeTurn.threadId, writeTurn.sourceRunId)
-  ) {
+  if (writeTurn.kind !== "write") return null;
+  if (hasHandoffFirstMessage(projection, writeTurn.threadId, writeTurn.sourceRunId)) {
     return <HandoffNotesHidden />;
   }
-  const fullProjection =
-    ctx.threadRef !== null
-      ? (appAtomRegistry.get(environmentThreadDetails.threadAtom(ctx.threadRef))?.projection ??
-        null)
-      : null;
-  const request =
-    writeTurn.kind === "write"
-      ? findWriteRequestText(projection, fullProjection, writeTurn.threadId, writeTurn.sourceRunId)
-      : null;
+  const readFullProjection = makeFullProjectionReader(ctx.threadRef);
+  const request = findWriteRequestText(
+    projection,
+    readFullProjection,
+    writeTurn.threadId,
+    writeTurn.sourceRunId,
+  );
   const sections: HandoffFoldSection[] = [
-    ...(request !== null ? [{ key: "request", title: "Handoff request", text: request.text }] : []),
+    ...(request !== null
+      ? [{ key: "request", rowId: request.id, title: "Handoff request", text: request.text }]
+      : []),
     { key: `notes:${row.message.id}`, title: "Handoff notes", text },
   ];
   return (
@@ -72,7 +69,7 @@ function HandoffNotesMatched({ row, text }: { readonly row: MessageRow; readonly
   );
 }
 
-/** First child in `AssistantTimelineRow`: hides or folds a write turn's notes reply; else nothing. */
+/** First child in `AssistantTimelineRow`: hides or folds a confirmed write turn's notes reply; else nothing. */
 export function Line({ row }: { readonly row: MessageRow }) {
   const ctx = use(TimelineRowCtx);
   const liveText = useAssistantMessageText(
@@ -89,11 +86,11 @@ function HandoffNotesMetaMatched({ message }: { readonly message: ChatMessage })
   const ctx = use(TimelineRowCtx);
   const projection = useQuietThreadProjection(ctx.threadRef)?.projection ?? null;
   const writeTurn = resolveWriteTurnForRun(projection, message.runId);
-  if (writeTurn.kind === "other") return null;
+  if (writeTurn.kind !== "write") return null;
   return <div data-fork-handoff-notes-meta="" className="[&~*]:hidden" />;
 }
 
-/** First child in `AssistantMetaTimelineRow`: hides the meta bar of a handoff notes reply; else nothing. */
+/** First child in `AssistantMetaTimelineRow`: hides the meta bar of a confirmed write turn's notes reply; else nothing. */
 export function Meta({ message }: { readonly message: ChatMessage }) {
   if (!isHandoffNotesText(message.text)) return null;
   return <HandoffNotesMetaMatched message={message} />;
@@ -101,7 +98,8 @@ export function Meta({ message }: { readonly message: ChatMessage }) {
 
 /**
  * Called right after `deriveTimelineMinimapItems` pushes a user turn's item: drops the write
- * turn's prompt (and its notes reply), and replaces a handoff's first message with its short label.
+ * turn's prompt (and its notes reply), replaces a handoff's first message with its short label,
+ * and collapses an identical retry into that single minimap item.
  */
 export function forkHandoffMinimapItem(items: TimelineMinimapItem[], row: MessageRow): void {
   if (items.length === 0) return;
@@ -112,8 +110,20 @@ export function forkHandoffMinimapItem(items: TimelineMinimapItem[], row: Messag
   const handoff = handoffFirstMessage(row);
   if (handoff !== null) {
     const last = items.at(-1);
-    if (last !== undefined) {
-      items[items.length - 1] = { ...last, userText: handoffLineSummary(handoff.text) };
+    if (last === undefined) return;
+    const summary = handoffLineSummary(handoff.text);
+    const previous = items.at(-2);
+    if (
+      previous !== undefined &&
+      parseHandoffMessageId(handoff.threadId, previous.id) === handoff.sourceRunId &&
+      previous.userText === summary
+    ) {
+      items.pop();
+      if (last.assistantText !== null) {
+        items[items.length - 1] = { ...previous, assistantText: last.assistantText };
+      }
+      return;
     }
+    items[items.length - 1] = { ...last, userText: summary };
   }
 }

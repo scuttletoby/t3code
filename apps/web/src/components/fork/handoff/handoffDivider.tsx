@@ -43,10 +43,12 @@ export interface HandoffFoldSection {
   readonly key: string;
   readonly title: string;
   readonly text: string;
+  /** Original timeline row id when this section was relocated from another row (for thread find). */
+  readonly rowId?: string;
 }
 
 /** Parses `handoff:<thread>:<run>[:loud][:retry1]` for `threadId`; null for any other id. */
-function parseHandoffMessageId(threadId: string, messageId: string): string | null {
+export function parseHandoffMessageId(threadId: string, messageId: string): string | null {
   const prefix = `${HANDOFF_MESSAGE_PREFIX}${threadId}:`;
   if (!messageId.startsWith(prefix)) return null;
   let rest = messageId.slice(prefix.length);
@@ -154,14 +156,43 @@ export function isHandoffWrite(row: MessageRow | null | undefined): boolean {
   );
 }
 
-/** Walks `restartContinuationOfRunId` back to the first run of the chain, or null on a broken/looping chain. */
-function runChainOrigin(runs: ThreadStructure["runs"], runId: string) {
-  const start = runs.find((candidate) => candidate.id === runId);
+type WriteTurnClassification =
+  | { readonly kind: "write"; readonly threadId: string; readonly sourceRunId: string }
+  | { readonly kind: "other" };
+
+interface WriteCandidate {
+  readonly id: string;
+  readonly runId: string | null;
+  readonly itemText: string | undefined;
+}
+
+interface ProjectionHandoffIndex {
+  readonly messagesById: ReadonlyMap<string, string>;
+  readonly writeTurnByRunId: ReadonlyMap<string, WriteTurnClassification>;
+  readonly writeRunIdsByKey: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly writeCandidatesByKey: ReadonlyMap<string, ReadonlyArray<WriteCandidate>>;
+  readonly firstHandoffByKey: ReadonlyMap<
+    string,
+    { readonly messageId: string; readonly text: string }
+  >;
+  readonly assistantMessageIdsByRunId: ReadonlyMap<string, ReadonlyArray<string>>;
+}
+
+const handoffIndexCache = new WeakMap<ThreadStructure, ProjectionHandoffIndex>();
+
+const handoffKey = (threadId: string, sourceRunId: string) => `${threadId}\0${sourceRunId}`;
+
+/** Walks `restartContinuationOfRunId` back to the first run of the chain via indexed lookup. */
+function runChainOrigin(
+  runsById: ReadonlyMap<string, ThreadStructure["runs"][number]>,
+  runId: string,
+) {
+  const start = runsById.get(runId);
   if (start === undefined) return undefined;
   const seen = new Set<string>([start.id]);
   let current = start;
   while (current.restartContinuationOfRunId !== undefined) {
-    const prior = runs.find((candidate) => candidate.id === current.restartContinuationOfRunId);
+    const prior = runsById.get(current.restartContinuationOfRunId);
     if (prior === undefined || seen.has(prior.id) || seen.size > MAX_CONTINUATIONS) {
       return null;
     }
@@ -169,6 +200,111 @@ function runChainOrigin(runs: ThreadStructure["runs"], runId: string) {
     current = prior;
   }
   return current;
+}
+
+/** Indexes runs, write-turn classifications, first handoff owners, and companion items once per projection. */
+function getProjectionHandoffIndex(projection: ThreadStructure): ProjectionHandoffIndex {
+  const cached = handoffIndexCache.get(projection);
+  if (cached !== undefined) return cached;
+
+  const messagesById = new Map<string, string>();
+  for (const message of projection.messages) {
+    if (typeof message.text === "string" && message.text !== "") {
+      messagesById.set(message.id, message.text);
+    }
+  }
+
+  const runsById = new Map<string, ThreadStructure["runs"][number]>();
+  for (const run of projection.runs) {
+    runsById.set(run.id, run);
+  }
+
+  const writeTurnByRunId = new Map<string, WriteTurnClassification>();
+  const writeRunIdsByKey = new Map<string, Set<string>>();
+  for (const run of projection.runs) {
+    const origin = runChainOrigin(runsById, run.id);
+    if (origin === null) {
+      writeTurnByRunId.set(run.id, { kind: "other" });
+      continue;
+    }
+    if (origin === undefined) continue;
+    const sourceRunId = parseHandoffWriteId(origin.threadId, origin.userMessageId);
+    if (sourceRunId !== null) {
+      writeTurnByRunId.set(run.id, { kind: "write", threadId: origin.threadId, sourceRunId });
+      const key = handoffKey(origin.threadId, sourceRunId);
+      let runIds = writeRunIdsByKey.get(key);
+      if (runIds === undefined) {
+        runIds = new Set();
+        writeRunIdsByKey.set(key, runIds);
+      }
+      runIds.add(run.id);
+    } else {
+      writeTurnByRunId.set(run.id, { kind: "other" });
+    }
+  }
+
+  const writeCandidatesByKey = new Map<string, WriteCandidate[]>();
+  const firstHandoffByKey = new Map<
+    string,
+    { readonly messageId: string; readonly text: string }
+  >();
+  const assistantMessageIdsByRunId = new Map<string, string[]>();
+
+  for (const entry of projection.visibleTurnItems) {
+    const item = entry.item;
+    if (item.type === "user_message") {
+      const writeSourceRunId = parseHandoffWriteId(item.threadId, item.messageId);
+      if (item.runId !== null && !writeTurnByRunId.has(item.runId)) {
+        writeTurnByRunId.set(
+          item.runId,
+          writeSourceRunId !== null
+            ? { kind: "write", threadId: item.threadId, sourceRunId: writeSourceRunId }
+            : { kind: "other" },
+        );
+      }
+      if (writeSourceRunId !== null) {
+        const key = handoffKey(item.threadId, writeSourceRunId);
+        let candidates = writeCandidatesByKey.get(key);
+        if (candidates === undefined) {
+          candidates = [];
+          writeCandidatesByKey.set(key, candidates);
+        }
+        candidates.push({ id: item.messageId, runId: item.runId, itemText: item.text });
+      }
+      if (item.freshContext === true) {
+        const handoffSourceRunId = parseHandoffMessageId(item.threadId, item.messageId);
+        if (handoffSourceRunId !== null) {
+          const key = handoffKey(item.threadId, handoffSourceRunId);
+          if (!firstHandoffByKey.has(key)) {
+            const text =
+              messagesById.get(item.messageId) ??
+              (typeof item.text === "string" && item.text !== "" ? item.text : null);
+            if (text !== null && HANDOFF_HEADER.test(text)) {
+              firstHandoffByKey.set(key, { messageId: item.messageId, text });
+            }
+          }
+        }
+      }
+    } else if (item.type === "assistant_message" && item.runId !== null) {
+      let ids = assistantMessageIdsByRunId.get(item.runId);
+      if (ids === undefined) {
+        ids = [];
+        assistantMessageIdsByRunId.set(item.runId, ids);
+      }
+      ids.push(item.messageId);
+    }
+  }
+
+  const index: ProjectionHandoffIndex = {
+    messagesById,
+    writeTurnByRunId,
+    writeRunIdsByKey,
+    writeCandidatesByKey,
+    firstHandoffByKey,
+    assistantMessageIdsByRunId,
+  };
+  handoffIndexCache.set(projection, index);
+  return index;
 }
 
 /**
@@ -183,35 +319,19 @@ export function resolveWriteTurnForRun(
   | { readonly kind: "other" }
   | { readonly kind: "unknown" } {
   if (!projection || !runId) return { kind: "unknown" };
-  const origin = runChainOrigin(projection.runs, runId);
-  if (origin !== undefined) {
-    if (origin === null) return { kind: "other" };
-    const sourceRunId = parseHandoffWriteId(origin.threadId, origin.userMessageId);
-    return sourceRunId !== null
-      ? { kind: "write", threadId: origin.threadId, sourceRunId }
-      : { kind: "other" };
-  }
-  const userItem = projection.visibleTurnItems.find(
-    (entry) => entry.item.type === "user_message" && entry.item.runId === runId,
-  )?.item;
-  if (userItem?.type === "user_message") {
-    const sourceRunId = parseHandoffWriteId(userItem.threadId, userItem.messageId);
-    return sourceRunId !== null
-      ? { kind: "write", threadId: userItem.threadId, sourceRunId }
-      : { kind: "other" };
-  }
-  return { kind: "unknown" };
+  return getProjectionHandoffIndex(projection).writeTurnByRunId.get(runId) ?? { kind: "unknown" };
 }
 
 function readMessageText(
-  projection: ThreadStructure,
-  fullProjection: OrchestrationV2ThreadProjection | null | undefined,
+  index: ProjectionHandoffIndex,
+  readFullProjection: () => OrchestrationV2ThreadProjection | null | undefined,
   messageId: string,
   itemText?: string,
 ): string | null {
-  const fromMessages = projection.messages.find((candidate) => candidate.id === messageId)?.text;
-  if (typeof fromMessages === "string" && fromMessages !== "") return fromMessages;
+  const fromMessages = index.messagesById.get(messageId);
+  if (fromMessages !== undefined) return fromMessages;
   if (typeof itemText === "string" && itemText !== "") return itemText;
+  const fullProjection = readFullProjection();
   const fromFullMessages = fullProjection?.messages.find(
     (candidate) => candidate.id === messageId,
   )?.text;
@@ -238,31 +358,26 @@ export function hasHandoffFirstMessage(
   sourceRunId: string,
 ): boolean {
   if (!projection) return false;
-  return projection.visibleTurnItems.some((entry) => {
-    const item = entry.item;
-    if (item.type !== "user_message" || item.freshContext !== true) return false;
-    if (item.threadId !== threadId) return false;
-    if (parseHandoffMessageId(threadId, item.messageId) !== sourceRunId) return false;
-    const text = readMessageText(projection, null, item.messageId, item.text);
-    return text !== null && HANDOFF_HEADER.test(text);
-  });
+  return getProjectionHandoffIndex(projection).firstHandoffByKey.has(
+    handoffKey(threadId, sourceRunId),
+  );
 }
 
-/** Finds the write turn's prompt text for `(threadId, sourceRunId)` in `projection`, if present. */
+/** Finds the write turn's prompt id and text for `(threadId, sourceRunId)` in `projection`, if present. */
 export function findWriteRequestText(
   projection: ThreadStructure | null | undefined,
-  fullProjection: OrchestrationV2ThreadProjection | null | undefined,
+  readFullProjection: () => OrchestrationV2ThreadProjection | null | undefined,
   threadId: string,
   sourceRunId: string,
-): { readonly text: string; readonly runId: string | null } | null {
+): { readonly id: string; readonly text: string; readonly runId: string | null } | null {
   if (!projection) return null;
-  for (const entry of projection.visibleTurnItems) {
-    const item = entry.item;
-    if (item.type !== "user_message" || item.threadId !== threadId) continue;
-    if (parseHandoffWriteId(threadId, item.messageId) !== sourceRunId) continue;
-    const text = readMessageText(projection, fullProjection, item.messageId, item.text);
+  const index = getProjectionHandoffIndex(projection);
+  const candidates = index.writeCandidatesByKey.get(handoffKey(threadId, sourceRunId));
+  if (candidates === undefined) return null;
+  for (const candidate of candidates) {
+    const text = readMessageText(index, readFullProjection, candidate.id, candidate.itemText);
     if (text !== null && text.includes(HANDOFF_WRITE_LINE)) {
-      return { text, runId: item.runId };
+      return { id: candidate.id, text, runId: candidate.runId };
     }
   }
   return null;
@@ -270,66 +385,51 @@ export function findWriteRequestText(
 
 /**
  * Finds the hidden companion items (request prompt and `[T3 handoff notes]` reply) that belong to
- * `handoff`. When a handoff was retried, only the first visible handoff message for that source
- * run attaches them so thread find never counts them twice.
+ * `handoff`. Only the first visible handoff message for that source run owns them.
  */
 function findHandoffCompanionItems(
   projection: ThreadStructure | null | undefined,
-  fullProjection: OrchestrationV2ThreadProjection | null | undefined,
+  readFullProjection: () => OrchestrationV2ThreadProjection | null | undefined,
   handoff: {
     readonly threadId: string;
     readonly sourceRunId: string;
     readonly messageId: string;
   },
 ): {
-  readonly requestText: string | null;
+  readonly request: { readonly id: string; readonly text: string } | null;
   readonly notes: ReadonlyArray<{ readonly id: string; readonly text: string }>;
 } {
-  if (!projection) return { requestText: null, notes: [] };
-
-  const firstOwner = projection.visibleTurnItems.find((entry) => {
-    const item = entry.item;
-    if (item.type !== "user_message" || item.freshContext !== true) return false;
-    if (item.threadId !== handoff.threadId) return false;
-    if (parseHandoffMessageId(handoff.threadId, item.messageId) !== handoff.sourceRunId)
-      return false;
-    const text = readMessageText(projection, fullProjection, item.messageId, item.text);
-    return text !== null && HANDOFF_HEADER.test(text);
-  });
-  if (firstOwner?.item.type === "user_message" && firstOwner.item.messageId !== handoff.messageId) {
-    return { requestText: null, notes: [] };
+  if (!projection) return { request: null, notes: [] };
+  const index = getProjectionHandoffIndex(projection);
+  const key = handoffKey(handoff.threadId, handoff.sourceRunId);
+  const firstOwner = index.firstHandoffByKey.get(key);
+  if (firstOwner !== undefined && firstOwner.messageId !== handoff.messageId) {
+    return { request: null, notes: [] };
   }
 
   const request = findWriteRequestText(
     projection,
-    fullProjection,
+    readFullProjection,
     handoff.threadId,
     handoff.sourceRunId,
   );
-  const writeRunIds = new Set<string>();
+  const indexedWriteRuns = index.writeRunIdsByKey.get(key);
+  const writeRunIds = new Set<string>(indexedWriteRuns);
   if (request?.runId) writeRunIds.add(request.runId);
-  for (const candidate of projection.runs) {
-    const origin = runChainOrigin(projection.runs, candidate.id);
-    if (
-      origin &&
-      origin.threadId === handoff.threadId &&
-      parseHandoffWriteId(handoff.threadId, origin.userMessageId) === handoff.sourceRunId
-    ) {
-      writeRunIds.add(candidate.id);
-    }
-  }
 
   const notes: Array<{ readonly id: string; readonly text: string }> = [];
-  if (writeRunIds.size > 0) {
-    for (const entry of projection.visibleTurnItems) {
-      const item = entry.item;
-      if (item.type !== "assistant_message" || item.runId === null || !writeRunIds.has(item.runId))
-        continue;
-      const text = readMessageText(projection, fullProjection, item.messageId);
-      if (isHandoffNotesText(text)) notes.push({ id: item.messageId, text });
+  for (const runId of writeRunIds) {
+    const messageIds = index.assistantMessageIdsByRunId.get(runId);
+    if (messageIds === undefined) continue;
+    for (const messageId of messageIds) {
+      const text = readMessageText(index, readFullProjection, messageId);
+      if (isHandoffNotesText(text)) notes.push({ id: messageId, text });
     }
   }
-  return { requestText: request?.text ?? null, notes };
+  return {
+    request: request !== null ? { id: request.id, text: request.text } : null,
+    notes,
+  };
 }
 
 const FIND_TEXT = "[data-thread-find-text]";
@@ -389,7 +489,8 @@ export function HandoffFoldDivider({
   const ref = useHiddenSiblingsOutOfFind();
   // Find reads the DOM, so the closed text stays mounted but hidden while find is open, and a
   // match in it opens it (`beforematch` does not bubble, so the listener sits on the panel itself),
-  // as upstream's folded automation prompts do. It is the row's only find copy.
+  // as upstream's folded automation prompts do. Relocated companion sections keep their original
+  // `data-timeline-row-id` so server Find selections for those messages open and highlight here.
   const revealRef = findRevealRef(() => setOpen(true));
   const mounted = open || ctx.findActive;
   const chevron = (
@@ -432,25 +533,50 @@ export function HandoffFoldDivider({
           ref={revealRef}
           hidden={!open}
           className="mx-auto max-h-96 max-w-3xl space-y-3 overflow-auto rounded-lg border border-border/70 px-3 py-2 text-xs whitespace-pre-wrap wrap-anywhere text-muted-foreground"
-          data-thread-find-text="true"
         >
-          {sections.length === 1
-            ? sections[0]!.text
-            : sections.map((section, index) => (
-                <div
-                  key={section.key}
-                  className={cn(index > 0 && "border-t border-border/50 pt-2")}
-                >
-                  <div className="mb-1 text-2xs font-medium text-foreground/70">
-                    {section.title}
-                  </div>
-                  <div>{section.text}</div>
-                </div>
-              ))}
+          {sections.length === 1 ? (
+            <div data-timeline-row-id={sections[0]!.rowId} data-thread-find-text="true">
+              {sections[0]!.text}
+            </div>
+          ) : (
+            sections.map((section, index) => (
+              <div
+                key={section.key}
+                data-timeline-row-id={section.rowId}
+                className={cn(index > 0 && "border-t border-border/50 pt-2")}
+              >
+                <div className="mb-1 text-2xs font-medium text-foreground/70">{section.title}</div>
+                <div data-thread-find-text="true">{section.text}</div>
+              </div>
+            ))
+          )}
         </div>
       ) : null}
     </div>
   );
+}
+
+/** Lazy reader for the thread's full projection, called only when `ThreadStructure` lacks message text. */
+export function makeFullProjectionReader(
+  threadRef: Parameters<typeof environmentThreadDetails.threadAtom>[0] | null,
+): () => OrchestrationV2ThreadProjection | null {
+  let cached: OrchestrationV2ThreadProjection | null | undefined;
+  return () => {
+    if (cached === undefined) {
+      cached =
+        threadRef !== null
+          ? (appAtomRegistry.get(environmentThreadDetails.threadAtom(threadRef))?.projection ??
+            null)
+          : null;
+    }
+    return cached;
+  };
+}
+
+/** A retried handoff repeating the first handoff's identical body: hidden so only one gray line and Find copy show. */
+function HandoffDuplicateHidden() {
+  const ref = useHiddenSiblingsOutOfFind();
+  return <div ref={ref} data-fork-handoff-duplicate="" className="[&~*]:hidden" />;
 }
 
 /** The handoff's gray line, and its hidden request, notes reply, and handoff text once opened. */
@@ -467,18 +593,36 @@ function HandoffLine({
 }) {
   const ctx = use(TimelineRowCtx);
   const projection = useQuietThreadProjection(ctx.threadRef)?.projection ?? null;
-  const fullProjection =
-    ctx.threadRef !== null
-      ? (appAtomRegistry.get(environmentThreadDetails.threadAtom(ctx.threadRef))?.projection ??
-        null)
-      : null;
-  const companions = findHandoffCompanionItems(projection, fullProjection, handoff);
+  const firstOwner = projection
+    ? getProjectionHandoffIndex(projection).firstHandoffByKey.get(
+        handoffKey(handoff.threadId, handoff.sourceRunId),
+      )
+    : undefined;
+  if (
+    firstOwner !== undefined &&
+    firstOwner.messageId !== handoff.messageId &&
+    firstOwner.text === handoff.text
+  ) {
+    return <HandoffDuplicateHidden />;
+  }
+
+  const readFullProjection = makeFullProjectionReader(ctx.threadRef);
+
+  const companions = findHandoffCompanionItems(projection, readFullProjection, handoff);
   const sections: HandoffFoldSection[] = [
-    ...(companions.requestText !== null
-      ? [{ key: "request", title: "Handoff request", text: companions.requestText }]
+    ...(companions.request !== null
+      ? [
+          {
+            key: "request",
+            rowId: companions.request.id,
+            title: "Handoff request",
+            text: companions.request.text,
+          },
+        ]
       : []),
     ...companions.notes.map((note) => ({
       key: `notes:${note.id}`,
+      rowId: note.id,
       title: "Handoff notes",
       text: note.text,
     })),

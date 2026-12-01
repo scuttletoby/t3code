@@ -7,11 +7,7 @@ import "~/index.css";
 import { render } from "../../../../test/render";
 import { environmentThreadDetails } from "../../../state/threads";
 import { AssistantMetaTimelineRow, AssistantTimelineRow } from "../../chat/TimelineAssistantRows";
-import { collectThreadFindRanges } from "../../chat/threadFindHighlights";
-import {
-  deriveTimelineMinimapItems,
-  resolveTimelineMinimapPreview,
-} from "../../chat/timelineMinimapItems";
+import { collectThreadFindRanges, useThreadFindHighlights } from "../../chat/threadFindHighlights";
 import type { TimelineRow } from "../../chat/timelineRowContext";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
 import { UserMessageRow } from "../../chat/TimelineUserMessageRow";
@@ -25,10 +21,15 @@ const THREAD = "thread-1";
 const CREATED_AT = "2026-11-28T12:00:00.000Z";
 const WRITE_TEXT =
   "T3 is about to move this thread to a fresh session.\n\nStart your reply with this line, alone: [T3 handoff notes]\n\nKeep the reply under 32 KB.";
-const NOTES_TEXT =
-  "[T3 handoff notes]\n\nGoal: finish handoff fold.\nUnique note fact: alpha-notes-only.";
+const NOTES_BODY = "Goal: finish handoff fold.\nUnique note fact: alpha-notes-only.";
+const NOTES_TEXT = `[T3 handoff notes]\n${NOTES_BODY}`;
 const HANDOFF_TEXT =
-  "[T3 handoff 3] Thread thread-1, made from run run-7 at 2026-11-28T12:00:00.000Z.\n\nRecent conversation:\n…";
+  "[T3 handoff 3] Thread thread-1, made from run run-7 at 2026-11-28T12:00:00.000Z.\n\n" +
+  "Handoff written by the old session:\n" +
+  "----- begin handoff from the old session deadbeef -----\n" +
+  `${NOTES_BODY}\n` +
+  "----- end handoff from the old session deadbeef -----\n\n" +
+  "Recent conversation:\n…";
 
 /** A user message row as the timeline builds it; `item` overrides the projected item's fields. */
 function messageRow(input: {
@@ -184,6 +185,12 @@ function seedProjection(input: {
   return vi.spyOn(environmentThreadDetails, "quietThreadAtom").mockReturnValue(quietAtom as never);
 }
 
+/** Drives `useThreadFindHighlights` against a rendered timeline container. */
+function FindSelection(props: Parameters<typeof useThreadFindHighlights>[0]) {
+  useThreadFindHighlights(props);
+  return null;
+}
+
 /** The text a person sees: hidden elements (upstream's divider and bubble under the line) have none. */
 const visibleText = (container: HTMLElement) => container.innerText.replace(/\s+/g, " ").trim();
 
@@ -233,7 +240,7 @@ describe("handoff line (HO5)", () => {
   });
 
   it("folds request, notes reply, and handoff message into one gray line with clean thread find", async () => {
-    const request = writeRow();
+    const request = writeRow(":account:fallback");
     const notes = notesRow();
     const meta = assistantMetaRow(notes);
     const handoff = handoffRow();
@@ -272,17 +279,19 @@ describe("handoff line (HO5)", () => {
     const rowEl = (id: string) =>
       screen.container.querySelector<HTMLElement>(`[data-timeline-row-id="${id}"]`)!;
 
-    // Request, notes reply, and notes meta are completely hidden (no "Sent by T3 Code" bubble).
+    // Request, notes reply, notes meta, and the identical retry are all hidden; one gray line shows.
     expect(visibleText(rowEl(request.id))).toBe("");
     expect(visibleText(rowEl(notes.id))).toBe("");
     expect(visibleText(rowEl(meta.id))).toBe("");
-    // The handoff row is the single gray line; closed by default.
+    expect(visibleText(rowEl(retry.id))).toBe("");
+    expect(visibleDividers(screen.container)).toEqual([handoffLineSummary(HANDOFF_TEXT)]);
     expect(visibleText(rowEl(handoff.id))).toBe(handoffLineSummary(HANDOFF_TEXT));
 
     // Clicking opens request + notes + handoff message (with the counter inside); clicking again closes.
     const buttons = screen.container.querySelectorAll<HTMLButtonElement>(
       'button[aria-label="Show what was handed off"]',
     );
+    expect(buttons).toHaveLength(1);
     buttons[0]!.click();
     await expect.poll(() => visibleText(rowEl(handoff.id))).toContain("Handoff request");
     expect(visibleText(rowEl(handoff.id))).toContain("T3 is about to move this thread");
@@ -295,19 +304,68 @@ describe("handoff line (HO5)", () => {
       .click();
     await expect.poll(() => visibleText(rowEl(handoff.id))).toBe(handoffLineSummary(HANDOFF_TEXT));
 
-    // Thread find across all rows (including the retry) finds each hidden item once and reveals it.
-    await using findScreen = await renderTimeline(true);
+    // Thread find across all rows (including the retry): hidden companion rows contribute nothing
+    // themselves, retry does not duplicate handoff-body hits, and real Find selection opens the fold
+    // for matches unique to the request, unique to the notes, and in the handoff body.
+    await using rangeScreen = await renderTimeline(true);
+    const rangeRowEl = (id: string) =>
+      rangeScreen.container.querySelector<HTMLElement>(`[data-timeline-row-id="${id}"]`)!;
     expect(
-      collectThreadFindRanges(findScreen.container, "T3 is about to move this thread"),
-    ).toHaveLength(1);
-    const noteRanges = collectThreadFindRanges(findScreen.container, "alpha-notes-only");
-    expect(noteRanges).toHaveLength(1);
-    const fold = noteRanges[0]!.range.startContainer.parentElement!.closest("[hidden]")!;
-    fold.dispatchEvent(new Event("beforematch"));
-    await expect.poll(() => visibleText(findScreen.container)).toContain("alpha-notes-only");
+      collectThreadFindRanges(rangeRowEl(request.id), "T3 is about to move this thread"),
+    ).toEqual([]);
+    expect(
+      collectThreadFindRanges(rangeScreen.container, "T3 is about to move this thread").map(
+        (match) => match.rowId,
+      ),
+    ).toEqual([request.id]);
+    expect(
+      collectThreadFindRanges(rangeScreen.container, "[T3 handoff notes] Goal:").map(
+        (match) => match.rowId,
+      ),
+    ).toEqual([notes.id]);
+    expect(
+      collectThreadFindRanges(rangeScreen.container, "alpha-notes-only").map(
+        (match) => match.rowId,
+      ),
+    ).toEqual([notes.id, handoff.id]);
+    expect(
+      collectThreadFindRanges(rangeScreen.container, "Recent conversation").map(
+        (match) => match.rowId,
+      ),
+    ).toEqual([handoff.id]);
+
+    for (const [label, query, activeRowId] of [
+      ["request match", "T3 is about to move this thread", request.id],
+      ["notes match", "[T3 handoff notes] Goal:", notes.id],
+      ["handoff body match", "Recent conversation", handoff.id],
+    ] as const) {
+      await using findScreen = await renderTimeline(true);
+      const onActiveRange = vi.fn<(range: Range | null) => void>();
+      await using _highlights = await render(
+        <FindSelection
+          container={findScreen.container}
+          query={query}
+          activeRowId={activeRowId}
+          activeOccurrence={0}
+          onActiveRange={onActiveRange}
+        />,
+      );
+      await expect
+        .poll(() => visibleText(findScreen.container), { message: label })
+        .toContain(query);
+      await expect
+        .poll(() => onActiveRange.mock.lastCall?.[0]?.toString().replace(/\s+/g, " ") ?? null, {
+          message: label,
+        })
+        .toBe(query);
+      const matchedRowId = onActiveRange.mock.lastCall?.[0]?.startContainer.parentElement
+        ?.closest("[data-timeline-row-id]")
+        ?.getAttribute("data-timeline-row-id");
+      expect(matchedRowId, label).toBe(activeRowId);
+    }
   });
 
-  it("folds an orphan write-turn notes reply into one line, while leaving normal replies alone", async () => {
+  it("folds an orphan write-turn notes reply into one line, while leaving normal and partial-history replies alone", async () => {
     const request = writeRow();
     const notes = notesRow();
     const meta = assistantMetaRow(notes);
@@ -324,9 +382,16 @@ describe("handoff line (HO5)", () => {
       runId: "run-normal",
     });
     const normalMeta = assistantMetaRow(normalNotesLookAlike);
+    const partialHistoryLookAlike = messageRow({
+      id: "assistant-partial",
+      role: "assistant",
+      text: NOTES_TEXT,
+      runId: "run-missing-from-projection",
+    });
+    const partialMeta = assistantMetaRow(partialHistoryLookAlike);
 
     using _seed = seedProjection({
-      rows: [request, notes, normalUser, normalNotesLookAlike],
+      rows: [request, notes, normalUser, normalNotesLookAlike, partialHistoryLookAlike],
       runs: [
         { id: "run-write-7", userMessageId: request.id },
         { id: "run-normal", userMessageId: normalUser.id },
@@ -335,6 +400,9 @@ describe("handoff line (HO5)", () => {
 
     await using screen = await render(
       <TimelineRowCtx value={timelineCtx(true)}>
+        <div data-timeline-row-id={request.id}>
+          <UserMessageRow row={request} />
+        </div>
         <div data-timeline-row-id={notes.id}>
           <AssistantTimelineRow row={notes} />
         </div>
@@ -347,6 +415,12 @@ describe("handoff line (HO5)", () => {
         <div data-timeline-row-id={normalMeta.id}>
           <AssistantMetaTimelineRow row={normalMeta} />
         </div>
+        <div data-timeline-row-id={partialHistoryLookAlike.id}>
+          <AssistantTimelineRow row={partialHistoryLookAlike} />
+        </div>
+        <div data-timeline-row-id={partialMeta.id}>
+          <AssistantMetaTimelineRow row={partialMeta} />
+        </div>
       </TimelineRowCtx>,
     );
     const rowEl = (id: string) =>
@@ -355,77 +429,47 @@ describe("handoff line (HO5)", () => {
     const expectedNotesLine = `Handoff notes · ${formatHandoffTokens(NOTES_TEXT)}`;
     expect(visibleText(rowEl(notes.id))).toBe(expectedNotesLine);
     expect(visibleText(rowEl(meta.id))).toBe("");
-    // Find sees one copy of the write turn's notes reply and opens it on match.
-    const orphanRanges = collectThreadFindRanges(rowEl(notes.id), "alpha-notes-only");
-    expect(orphanRanges).toHaveLength(1);
-    orphanRanges[0]!.range.startContainer
-      .parentElement!.closest("[hidden]")!
-      .dispatchEvent(new Event("beforematch"));
-    await expect.poll(() => visibleText(rowEl(notes.id))).toContain("alpha-notes-only");
-    expect(visibleText(rowEl(notes.id))).toContain("Handoff request");
+    // Find selection on the relocated request opens the orphan notes panel too.
+    expect(collectThreadFindRanges(rowEl(notes.id), "alpha-notes-only")).toHaveLength(1);
+    const onActiveRange = vi.fn<(range: Range | null) => void>();
+    await using _highlights = await render(
+      <FindSelection
+        container={screen.container}
+        query="T3 is about to move this thread"
+        activeRowId={request.id}
+        activeOccurrence={0}
+        onActiveRange={onActiveRange}
+      />,
+    );
+    await expect.poll(() => visibleText(rowEl(notes.id))).toContain("Handoff request");
+    expect(visibleText(rowEl(notes.id))).toContain("alpha-notes-only");
 
-    // A normal assistant reply starting with `[T3 handoff notes]` stays visible with its meta row.
-    expect(visibleText(rowEl(normalNotesLookAlike.id))).toContain("alpha-notes-only");
-    expect(
-      rowEl(normalNotesLookAlike.id).querySelector("[data-fork-handoff-notes-line]"),
-    ).toBeNull();
-    expect(rowEl(normalMeta.id).querySelector("[data-fork-handoff-notes-meta]")).toBeNull();
+    // Both a confirmed non-write reply and a partial-history reply (missing run and prompt)
+    // starting with `[T3 handoff notes]` stay visible with their action/timestamp meta bar.
+    for (const [label, replyRow, metaRow] of [
+      ["confirmed normal reply", normalNotesLookAlike, normalMeta],
+      ["partial-history reply", partialHistoryLookAlike, partialMeta],
+    ] as const) {
+      expect(visibleText(rowEl(replyRow.id)), label).toContain("alpha-notes-only");
+      expect(
+        rowEl(replyRow.id).querySelector(
+          "[data-fork-handoff-notes-line], [data-fork-handoff-notes-hidden]",
+        ),
+        label,
+      ).toBeNull();
+      expect(rowEl(metaRow.id).querySelector("[data-fork-handoff-notes-meta]"), label).toBeNull();
+      expect(visibleText(rowEl(metaRow.id)), label).not.toBe("");
+    }
   });
 
-  it("shows the short handoff label in the minimap preview and drops the write turn", () => {
-    const userBefore = messageRow({
-      id: "user-1",
-      text: "Check status",
-      runId: "run-7",
-      item: { freshContext: false },
-    });
-    const assistantBefore = messageRow({
-      id: "asst-1",
-      role: "assistant",
-      text: "All good.",
-      runId: "run-7",
-    });
-    const request = writeRow();
-    const notes = notesRow();
-    const handoff = handoffRow();
-    const ack = messageRow({
-      id: "asst-handoff",
-      role: "assistant",
-      text: "Ready.",
-      runId: "run-8",
-    });
-
-    const items = deriveTimelineMinimapItems([
-      userBefore,
-      assistantBefore,
-      request,
-      notes,
-      handoff,
-      ack,
-    ]);
-    expect(items.map((item) => item.id)).toEqual(["user-1", handoff.id]);
-    const handoffPreview = resolveTimelineMinimapPreview(items[1]!);
-    expect(handoffPreview?.userText).toBe(handoffLineSummary(HANDOFF_TEXT));
-    expect(handoffPreview?.userText).not.toContain("Recent conversation");
-    expect(handoffPreview?.assistantText).toBe("Ready.");
-  });
-
-  it("gives find one copy of a handoff, which a match opens, and none of the write prompt", async () => {
-    await using screen = await renderRow(handoffRow(), true);
-    const ranges = collectThreadFindRanges(screen.container, "Recent conversation");
-    expect(ranges).toHaveLength(1);
-    const fold = ranges[0]!.range.startContainer.parentElement!.closest("[hidden]")!;
-    fold.dispatchEvent(new Event("beforematch"));
-    await expect.poll(() => visibleText(screen.container)).toContain("Recent conversation");
-
-    await using writeScreen = await renderRow(writeRow(), true);
-    expect(
-      collectThreadFindRanges(writeScreen.container, "T3 is about to move this thread"),
-    ).toEqual([]);
-  });
-
-  it("shows nothing for the write turn's prompt, also with the fallback and loud marks", async () => {
-    for (const suffix of ["", ":fallback", ":fallback:loud"]) {
+  it("shows nothing for the write turn's prompt, also with the account, fallback and loud marks", async () => {
+    for (const suffix of [
+      "",
+      ":account",
+      ":fallback",
+      ":account:fallback",
+      ":account:fallback:loud",
+    ]) {
       await using screen = await renderRow(writeRow(suffix));
       expect(visibleText(screen.container), suffix).toBe("");
       expect(screen.container.querySelector("[data-fork-handoff-write]"), suffix).not.toBeNull();
