@@ -808,8 +808,32 @@
         ]
       }
     },
+    "apps/web/src/components/chat/TimelineAssistantRows.tsx": {
+      "why": "Announced (#1529, handoff line): a handoff write turn's notes reply (an assistant message whose first line is \"[T3 handoff notes]\") shows as one gray line that opens its text, or nothing once its handoff's first message is in the thread (that line opens the full text passed on). One fork element first in AssistantTimelineRow and one first in AssistantMetaTimelineRow hide their later siblings with CSS (fork/handoff/handoffNotes.tsx), so no upstream line moves; any other message renders nothing there.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkHandoffNotes from \"../fork/handoff/handoffNotes\"; // Fork (handoff line)",
+          "{/* Fork (handoff line): a handoff's notes reply shows as one gray line. */}",
+          "<ForkHandoffNotes.Line row={row} />",
+          "<ForkHandoffNotes.Meta message={row.message} />"
+        ]
+      }
+    },
+    "apps/web/src/components/chat/timelineMinimapItems.ts": {
+      "why": "Announced (#1529, handoff line): the minimap's hover preview shows a handoff's first message as \"Context handed off to a fresh session\" and leaves out the write turn's prompt and its notes reply, as the thread view does. One call after upstream's push replaces or drops the item it pushed (fork/handoff/handoffNotes.tsx), so no upstream line changes.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { forkHandoffMinimapItem } from \"../fork/handoff/handoffNotes\"; // Fork (handoff line)",
+          "forkHandoffMinimapItem(items, row); // Fork (handoff line)"
+        ]
+      }
+    },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
-      "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
+      "why": "A handoff shows as one gray line, not a page of text (handoff, HO5 and #1529): one fork element first in UserMessageRow renders, for a handoff's first message, the line \"Context handed off to a fresh session · Handoff N\" (a click opens the full text) and, for the write turn's prompt, nothing; for both it hides every later sibling (upstream's \"New session\" divider, a model switch line and the bubble) with CSS and keeps their text out of thread find with upstream's own `data-thread-find-ignore` (find cannot open a CSS-hidden element; the line's own panel is the one copy find counts and opens) (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. Any other message renders nothing there. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
       "added": [
         "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
         "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
@@ -1057,11 +1081,20 @@
       }
     },
     "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
-      "why": "The Usage tab's limits (fork issue 1146) get the fork's fleet list first: one import and one element at the top of upstream's list, which renders nothing while the server it is connected to has no linked machine (components/fork/fleetUsage).",
+      "why": "The Usage tab's limits (fork issue 1146) get the fork's fleet list first: one import and one element at the top of upstream's list, which renders nothing while the server it is connected to has no linked machine (components/fork/fleetUsage). Announced (#1553): replace the separate fleet card with one namespace import, one hook call and presentations binding before upstream's pool collection so linked-machine readings fold into the original per-provider bars (deduped, freshest reading wins), and one quiet reading-notes element under each provider section; all inert while the server has no linked machine.",
       "added": [
         "import { ForkFleetUsage } from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
         "<ForkFleetUsage now={now} />"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkFleetUsage from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
+          "const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)",
+          "presentations = forkFleet.presentations; // Fork (fleet usage)",
+          "<ForkFleetUsage.ReadingNotes pool={pool} notes={forkFleet.notes} />"
+        ]
+      }
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
       "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element before ThreadRelationshipsPanel, and one spread after its props that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
@@ -1132,6 +1165,29 @@
         "import { ForkCalmHomeSettings } from \"../../fork/calmSidebar/ForkCalmHomeSettings\"; // Fork (calm sidebar)",
         "<ForkCalmHomeSettings />"
       ]
+    },
+    "apps/web/src/components/sidebar/UpdateEverythingDialog.tsx": {
+      "why": "Per-machine Update buttons in the sidebar update dialog alongside Update all (#1560; components/fork/perMachineUpdate/ForkUpdateMachinesDialog.tsx): one namespace import, one props object, and one early return when title is unset (track switches pass a title and stay upstream's). Keeps every upstream line intact.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkUpdateMachinesDialog\"; // Fork",
+          "const forkProps = { open, onOpenChange, cancelRef, ...content }; // Fork: per-machine update",
+          "if (!content.title) return <ForkUpdate.Dialog {...forkProps} />; // Fork: per-machine update"
+        ]
+      }
+    },
+    "apps/web/src/components/chat/useAutoBalanceUpdateBanner.tsx": {
+      "why": "Per-machine Update/Retry button inside the auto-balance composer update banner popover alongside Update all (#1560; components/fork/perMachineUpdate/ForkBannerMachineUpdate.tsx): one namespace import and one element per machine row. Inert for manual, disconnected, or running machines; warns before restarting the web UI host.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkBannerMachineUpdate\"; // Fork",
+          "<ForkUpdate.Action machine={machine} environments={environments} />"
+        ]
+      }
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
