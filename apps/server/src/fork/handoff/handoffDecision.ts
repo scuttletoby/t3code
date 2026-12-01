@@ -15,6 +15,22 @@ export const HANDOFF_IDLE_LEAD_MS: Readonly<Record<HandoffSource, number>> = {
   command: 2 * 60_000,
 };
 
+/**
+ * How far a fresh session must grow past its own start (about 54K) before a size or idle handoff
+ * is due again: under this, a handoff's note turn and fresh cache write are not won back.
+ */
+const HANDOFF_MIN_GROWTH_TOKENS = 30_000;
+
+/**
+ * The size at which a threshold (`sizeTokens` or `idleTokens`) is due: a fresh session is due only
+ * once it grew `HANDOFF_MIN_GROWTH_TOKENS` past its own start (`startTokens`).
+ */
+export function handoffDueAt(threshold: number, startTokens: number | undefined): number {
+  return startTokens !== undefined && Number.isFinite(startTokens)
+    ? Math.max(threshold, startTokens + HANDOFF_MIN_GROWTH_TOKENS)
+    : threshold;
+}
+
 /** `turn-end`: a run finished. `idle-timer`: the timer set at a turn end fired. `asked`: a person. */
 export type HandoffTrigger = "turn-end" | "idle-timer" | "asked";
 
@@ -51,6 +67,12 @@ export interface HandoffFacts {
     | undefined;
   /** The last provider turn's `usedTokens`; absent when the provider reports none. */
   readonly usedTokens?: number | undefined;
+  /**
+   * The current session's size at its start (its handoff run's first reading); absent for a
+   * thread never handed off. A size or idle handoff waits until the session grew
+   * `HANDOFF_MIN_GROWTH_TOKENS` past it.
+   */
+  readonly startTokens?: number | undefined;
   /** When the prompt cache expires (ms); absent when unknown. */
   readonly cacheExpiresAtMs?: number | undefined;
   readonly nowMs: number;
@@ -118,6 +140,9 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   const cacheExpiresAtMs = finite(facts.cacheExpiresAtMs);
   if (size === undefined && !asked) return skip("no-size");
   if (size !== undefined && size < HANDOFF_MIN_TOKENS) return skip("too-small");
+  // A threshold at or under a fresh session's start would hand off again at once: it is due only
+  // once the session grew a real amount past its own start.
+  const dueAt = (threshold: number) => handoffDueAt(threshold, facts.startTokens);
 
   const handoff = (reason: HandoffReason): HandoffDecision =>
     facts.blockers.length > 0
@@ -129,13 +154,15 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
           messageId: `handoff:${facts.threadId}:${run.id}`,
         };
   if (asked) return handoff("asked");
-  if (facts.trigger === "turn-end" && (size ?? 0) >= facts.sizeTokens) return handoff("size");
+  if (facts.trigger === "turn-end" && (size ?? 0) >= dueAt(facts.sizeTokens)) {
+    return handoff("size");
+  }
   // Before the account runs out: the next turn would spend the reserve the order keeps.
   if (facts.trigger === "turn-end" && facts.accountDue === true) return handoff("account");
 
   // The idle trigger: only while the cache is warm, and only at a quiet thread.
   if (facts.idleTokens === 0) return skip("idle-off");
-  if ((size ?? 0) < facts.idleTokens) return skip("too-small");
+  if ((size ?? 0) < dueAt(facts.idleTokens)) return skip("too-small");
   if (cacheExpiresAtMs === undefined) return skip("cache-expiry-unknown");
   if (facts.nowMs >= cacheExpiresAtMs) return skip("cache-expired");
   const windowStartMs = cacheExpiresAtMs - HANDOFF_IDLE_LEAD_MS[facts.source];
