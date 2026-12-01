@@ -16,6 +16,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   asLimitAccounts,
   mergeFleetPresentations,
+  receiveFleetUsage,
   type ReceivedFleetUsage,
 } from "./fleetUsage.logic";
 
@@ -232,6 +233,285 @@ describe("mergeFleetPresentations", () => {
     expect(staleAccounts[0]?.limits.windows[0]?.usedPercent).toBe(70);
     const notices = collectLimitNotices(stale.presentations);
     expect(notices.some((line) => line.includes("too old to show"))).toBe(true);
+  });
+
+  it("refuses unproven matches after a login switch or across incompatible workspaces", () => {
+    const laptop = { environmentId: laptopId, label: "Laptop" };
+    const desk = { environmentId: deskId, label: "Desk" };
+    const baseAccount = answer().accounts[0]!;
+
+    const cases = [
+      {
+        label: "login switch on same host",
+        direct: makeProvider({
+          auth: { status: "authenticated", email: "new@example.com", label: "Max" },
+        }),
+        fleetKey: hashShared("claudeAgent:old@example.com"),
+      },
+      {
+        label: "different workspace on same email",
+        direct: makeProvider({
+          auth: {
+            status: "authenticated",
+            email: "person@example.com",
+            workspaceId: "ws-new",
+            label: "Max",
+          },
+        }),
+        fleetKey: hashShared("claudeAgent:person@example.com:ws-old"),
+      },
+    ];
+
+    for (const row of cases) {
+      const fleet = received({
+        accounts: [
+          {
+            ...baseAccount,
+            key: row.fleetKey,
+            machines: [desk, laptop],
+            readFrom: laptop,
+            ageMs: MINUTE,
+            windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 12 }],
+          },
+        ],
+      });
+      const { presentations } = mergeFleetPresentations(
+        directPresentations([row.direct]),
+        fleet,
+        NOW,
+      );
+      const directAccount = collectLimitAccounts(presentations).find(
+        (a) => a.key === `${deskId}:claude`,
+      );
+      expect(directAccount?.limits.windows[0]?.usedPercent, row.label).toBe(70);
+    }
+
+    // Compatible workspace match via shared base hash: workspace-less direct joins single-workspace fleet.
+    const workspaceFleet = received({
+      accounts: [
+        {
+          ...baseAccount,
+          key: hashShared("claudeAgent:person@example.com:ws-1"),
+          base: hashShared("claudeAgent:person@example.com"),
+          machines: [desk, laptop],
+          readFrom: laptop,
+          ageMs: MINUTE,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 18 }],
+        },
+      ],
+    });
+    const matched = collectLimitAccounts(
+      mergeFleetPresentations(directPresentations(), workspaceFleet, NOW).presentations,
+    );
+    expect(matched).toHaveLength(1);
+    expect(matched[0]?.limits.windows[0]?.usedPercent).toBe(18);
+  });
+
+  it("compares ages in a common clock frame and treats unknown ages as unknown", () => {
+    const baseAccount = answer().accounts[0]!;
+    const laptop = { environmentId: laptopId, label: "Laptop" };
+
+    // Server clock 8 min ahead: direct reading is 5 min old (checkedAt = NOW + 3 min),
+    // fleet reading is 2 min old -> fleet wins; when fleet is 7 min old -> direct wins at "5 min ago".
+    const skewedNow = NOW + 8 * MINUTE;
+    const skewedDirect = directPresentations([
+      makeProvider({
+        checkedAt: new Date(skewedNow - 5 * MINUTE).toISOString(),
+        usageLimits: {
+          checkedAt: new Date(skewedNow - 5 * MINUTE).toISOString(),
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 70 }],
+        },
+      }),
+    ]);
+
+    const fresherFleet = received({
+      answeredAt: skewedNow,
+      accounts: [
+        {
+          ...baseAccount,
+          key: hashShared(identity),
+          readFrom: laptop,
+          ageMs: 2 * MINUTE,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 20 }],
+        },
+      ],
+    });
+    const skewedFleetWins = mergeFleetPresentations(skewedDirect, fresherFleet, NOW);
+    const skewedFleetAccount = collectLimitAccounts(skewedFleetWins.presentations)[0]!;
+    expect(skewedFleetAccount.limits.windows[0]?.usedPercent).toBe(20);
+    expect(skewedFleetWins.notes.get(skewedFleetAccount.key)).toBe("on Laptop, 2 min ago");
+
+    const olderFleet = received({
+      answeredAt: skewedNow,
+      accounts: [
+        {
+          ...baseAccount,
+          key: hashShared(identity),
+          readFrom: laptop,
+          ageMs: 7 * MINUTE,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 20 }],
+        },
+      ],
+    });
+    const skewedDirectWins = mergeFleetPresentations(skewedDirect, olderFleet, NOW);
+    const skewedDirectAccount = collectLimitAccounts(skewedDirectWins.presentations)[0]!;
+    expect(skewedDirectAccount.limits.windows[0]?.usedPercent).toBe(70);
+    expect(skewedDirectWins.notes.get(skewedDirectAccount.key)).toBe("on Desk, 5 min ago");
+
+    // Unparseable direct timestamp loses to a valid fresh fleet age.
+    const badDirect = directPresentations([
+      makeProvider({
+        checkedAt: "not-a-timestamp",
+        usageLimits: {
+          checkedAt: "not-a-timestamp",
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 70 }],
+        },
+      }),
+    ]);
+    const validFleet = received({
+      accounts: [
+        {
+          ...baseAccount,
+          key: hashShared(identity),
+          readFrom: laptop,
+          ageMs: 2 * MINUTE,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 25 }],
+        },
+      ],
+    });
+    expect(
+      collectLimitAccounts(mergeFleetPresentations(badDirect, validFleet, NOW).presentations)[0]
+        ?.limits.windows[0]?.usedPercent,
+    ).toBe(25);
+
+    // Missing fleet age does not act as 0 and cannot beat a valid direct reading.
+    const { ageMs: _missing, ...withoutAge } = baseAccount;
+    const unknownAgeFleet = received({
+      accounts: [
+        {
+          ...withoutAge,
+          key: hashShared(identity),
+          readFrom: laptop,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 15 }],
+        },
+      ],
+    });
+    expect(
+      collectLimitAccounts(
+        mergeFleetPresentations(directPresentations(), unknownAgeFleet, NOW).presentations,
+      )[0]?.limits.windows[0]?.usedPercent,
+    ).toBe(70);
+
+    // Rereading a server's cached round (same answeredAt) preserves the original arrival time.
+    const firstRead = receiveFleetUsage(null, answer(), NOW);
+    const reread = receiveFleetUsage(firstRead, answer(), NOW + 4 * MINUTE);
+    expect(reread.receivedAt).toBe(NOW);
+  });
+
+  it("keeps original direct timestamps for reset-credit and redemption selection when fleet windows win", () => {
+    const secondId = EnvironmentId.make("second");
+    const olderDirect = makeProvider({
+      instanceId: ProviderInstanceId.make("claude-old"),
+      checkedAt: new Date(NOW - 15 * MINUTE).toISOString(),
+      usageLimits: {
+        checkedAt: new Date(NOW - 15 * MINUTE).toISOString(),
+        windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 80 }],
+        resetCredits: { availableCount: 1, nextCreditId: "stale-credit" },
+      },
+    });
+    const newerDirect = makeProvider({
+      instanceId: ProviderInstanceId.make("claude-new"),
+      checkedAt: new Date(NOW - 5 * MINUTE).toISOString(),
+      usageLimits: {
+        checkedAt: new Date(NOW - 5 * MINUTE).toISOString(),
+        windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 70 }],
+        resetCredits: { availableCount: 0 },
+      },
+    });
+    const twoDirects: LimitPresentations = new Map([
+      [
+        deskId,
+        { entry: { target: { label: "Desk" } }, serverConfig: { providers: [olderDirect] } },
+      ],
+      [
+        secondId,
+        { entry: { target: { label: "Second" } }, serverConfig: { providers: [newerDirect] } },
+      ],
+    ]);
+    const laptop = { environmentId: laptopId, label: "Laptop" };
+    const fleet = received({
+      accounts: [
+        {
+          ...answer().accounts[0]!,
+          key: hashShared(identity),
+          machines: [
+            { environmentId: deskId, label: "Desk" },
+            { environmentId: secondId, label: "Second" },
+            laptop,
+          ],
+          readFrom: laptop,
+          ageMs: MINUTE,
+          windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 30 }],
+        },
+      ],
+    });
+
+    const { presentations } = mergeFleetPresentations(twoDirects, fleet, NOW);
+    const [merged] = collectLimitAccounts(presentations);
+    expect(merged?.limits.windows[0]?.usedPercent).toBe(30);
+    expect(merged?.limits.resetCredits).toEqual({ availableCount: 0 });
+    expect(merged?.redeem).toEqual({
+      environmentId: secondId,
+      input: { instanceId: "claude-new" },
+    });
+  });
+
+  it("attaches fleet-only reading notes to the final pooled key and surfaces account-less unknown machines as notices", () => {
+    const oldBoxId = EnvironmentId.make("old-box");
+    const laptop = { environmentId: laptopId, label: "Laptop" };
+    const desk = { environmentId: deskId, label: "Desk" };
+    const fleet = received({
+      machines: [
+        { environmentId: deskId, label: "Desk", here: true, state: "answered" },
+        { environmentId: laptopId, label: "Laptop", here: false, state: "answered" },
+        {
+          environmentId: oldBoxId,
+          label: "Old box",
+          here: false,
+          state: "unknown",
+          reason:
+            "This machine's version does not report its usage, so its accounts are unknown here.",
+        },
+      ],
+      accounts: [
+        {
+          key: "remote-codex",
+          driver: "codex",
+          name: "Codex",
+          machines: [desk, laptop],
+          state: "known",
+          readFrom: laptop,
+          ageMs: 4 * MINUTE,
+          windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+        },
+      ],
+    });
+
+    // Desk is already earlier in presentations than Laptop (readFrom), so upstream pools Codex
+    // under Desk's synthetic provider key; the reading note must attach to that final key.
+    const { presentations, notes } = mergeFleetPresentations(directPresentations(), fleet, NOW);
+    const codex = collectLimitAccounts(presentations).find((a) => a.driver === "codex");
+    expect(codex).toBeDefined();
+    expect(notes.get(codex!.key)).toBe("on Laptop, 4 min ago");
+
+    const notices = collectLimitNotices(presentations);
+    expect(
+      notices.some(
+        (line) =>
+          line.includes("Old box") &&
+          line.includes("This machine's version does not report its usage"),
+      ),
+    ).toBe(true);
   });
 });
 

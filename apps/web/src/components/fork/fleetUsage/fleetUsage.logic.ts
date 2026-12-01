@@ -8,20 +8,18 @@ import {
   FORK_FLEET_USAGE_STALE_AFTER_MS,
   ProviderDriverKind,
   ProviderInstanceId,
+  UsageLimitSourceId,
   type EnvironmentId,
   type ForkFleetMachineRef,
   type ForkFleetUsageAccount,
   type ForkFleetUsageAnswer,
+  type ForkFleetUsageMachine,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type UsageLimitSourceAccount,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
-import {
-  type LimitPresentations,
-  providerAccountIdentity,
-  providersWithLimits,
-} from "@t3tools/shared/usageLimits";
+import { type LimitPresentations, providersWithLimits } from "@t3tools/shared/usageLimits";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import * as Schema from "effect/Schema";
@@ -35,6 +33,8 @@ export interface ReceivedFleetUsage {
 export interface UsageScope {
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly hiddenDrivers: ReadonlySet<ServerProvider["driver"]>;
+  /** Converts client epoch ms to `environmentId`'s clock (for directly-connected non-primary hosts). */
+  readonly serverNow?: (environmentId: EnvironmentId, clientNowMs: number) => number;
 }
 
 export interface MergedFleetUsage {
@@ -50,8 +50,29 @@ const agoText = (ms: number) => {
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
 };
 
+const formatReadingNote = (label: string, ageMs: number | null) =>
+  ageMs === null ? `on ${label}` : `on ${label}, ${agoText(Math.max(0, ageMs))}`;
+
 /** Since it arrived: a refresh (once a minute) was missed, so the answer is a kept one. */
 const KEPT_AFTER_MS = 2 * 60_000;
+
+/** Synthetic peer entries never beat real direct reports in upstream's timestamp comparisons. */
+const SYNTHETIC_PEER_EPOCH = "1970-01-01T00:00:00.000Z";
+
+/**
+ * Keep the earliest client arrival time for a given server `answeredAt`, so rereading a server's
+ * cached round never resets its elapsed age back to zero.
+ */
+export function receiveFleetUsage(
+  previous: ReceivedFleetUsage | null,
+  answer: ForkFleetUsageAnswer,
+  receivedAt: number,
+): ReceivedFleetUsage {
+  if (previous !== null && previous.answer.answeredAt === answer.answeredAt) {
+    return { answer, receivedAt: Math.min(previous.receivedAt, receivedAt) };
+  }
+  return { answer, receivedAt };
+}
 
 /**
  * The answer as of `now`: each reading's age grows by the time since this client received it (one
@@ -67,13 +88,30 @@ function agedFleetUsage(
   const kept = elapsed >= KEPT_AFTER_MS;
   return {
     ...received.answer,
+    machines: received.answer.machines.map((machine): ForkFleetUsageMachine => {
+      if (machine.state === "answered") return machine;
+      return kept && machine.reason !== undefined
+        ? { ...machine, reason: `${machine.reason} (as of ${agoText(elapsed)})` }
+        : machine;
+    }),
     accounts: received.answer.accounts.map((account): ForkFleetUsageAccount => {
       // The server's reason was true when it answered; a kept one says how long ago that was.
       if (account.state !== "known")
         return kept && account.reason !== undefined
           ? { ...account, reason: `${account.reason} (as of ${agoText(elapsed)})` }
           : account;
-      const ageMs = (account.ageMs ?? 0) + elapsed;
+      // Preserve an unknown reading age instead of fabricating 0 ms ("just now").
+      if (account.ageMs === undefined) {
+        if (elapsed <= FORK_FLEET_USAGE_STALE_AFTER_MS) return account;
+        const { readFrom, ...rest } = account;
+        return {
+          ...rest,
+          state: "unknown",
+          reason: `Last read ${agoText(elapsed)} on ${readFrom?.label ?? "an unnamed machine"}, too old to show.`,
+          windows: [],
+        };
+      }
+      const ageMs = account.ageMs + elapsed;
       if (ageMs <= FORK_FLEET_USAGE_STALE_AFTER_MS) return { ...account, ageMs };
       const { readFrom, ageMs: _age, ...rest } = account;
       return {
@@ -117,6 +155,13 @@ const hasUsableWindows = (
   limits.unavailable === undefined &&
   limits.windows.length > 0;
 
+/** Strictly younger valid age wins; a valid age beats an unknown age; equal ages keep the first. */
+const isMoreRecentAge = (candidate: number | null, current: number | null): boolean => {
+  if (candidate === null) return false;
+  if (current === null) return true;
+  return candidate < current;
+};
+
 function accountBaseKey(
   driver: ServerProvider["driver"],
   email: string | undefined,
@@ -159,7 +204,7 @@ function createIdentityResolver(presentations: LimitPresentations) {
       for (const account of source.accounts) record(account);
     }
   }
-  return (input: AccountIdentityInput): string | null => {
+  const resolve = (input: AccountIdentityInput): string | null => {
     const base = accountBaseKey(input.driver, input.email, input.usageLimits);
     if (!base) return null;
     if (input.workspaceId) return `${base}:${input.workspaceId}`;
@@ -167,19 +212,15 @@ function createIdentityResolver(presentations: LimitPresentations) {
     if (!known) return base;
     return known.size === 1 ? `${base}:${[...known][0]}` : null;
   };
+  return { resolve, workspaces };
 }
 
-/** Matches `apps/server/src/fork/fleetUsage/usageSnapshot.ts` + `fleetMerge.ts`. */
-function snapshotKey(
-  environmentId: EnvironmentId,
-  identity: string | null,
-  localId: string,
-): string {
-  const input =
-    identity === null ? `t3-fleet-usage-local\n${localId}` : `t3-fleet-usage\n${identity}`;
-  const hash = bytesToHex(sha256(new TextEncoder().encode(input))).slice(0, 32);
-  return identity === null ? `${environmentId}:${hash}` : hash;
-}
+/** Matches `apps/server/src/fork/fleetUsage/usageSnapshot.ts` (`accountKey`). */
+const hashShared = (identity: string): string =>
+  bytesToHex(sha256(new TextEncoder().encode(`t3-fleet-usage\n${identity}`))).slice(0, 32);
+
+const hashLocal = (localId: string): string =>
+  bytesToHex(sha256(new TextEncoder().encode(`t3-fleet-usage-local\n${localId}`))).slice(0, 32);
 
 /** Matches upstream's `hubIdentity` for local vs remote hub endpoints. */
 function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnapshot): string {
@@ -228,14 +269,16 @@ function makeSyntheticProvider(input: {
   };
 }
 
-function isFreshForScope(
-  account: ForkFleetUsageAccount,
-  selected: ReadonlySet<EnvironmentId> | null | undefined,
-): account is ForkFleetUsageAccount & {
+type FreshFleetAccount = ForkFleetUsageAccount & {
   readonly state: "known";
   readonly readFrom: ForkFleetMachineRef;
   readonly ageMs: number;
-} {
+};
+
+function isFreshForScope(
+  account: ForkFleetUsageAccount,
+  selected: ReadonlySet<EnvironmentId> | null | undefined,
+): account is FreshFleetAccount {
   return (
     account.state === "known" &&
     account.readFrom !== undefined &&
@@ -248,16 +291,23 @@ function isFreshForScope(
 interface DirectRef {
   readonly kind: "native" | "hub";
   readonly environmentId: EnvironmentId;
+  readonly envLabel: string;
   readonly driver: ServerProvider["driver"];
-  readonly key: string;
-  readonly snapshotKey: string;
+  readonly refKey: string;
+  readonly rowKey: string;
+  readonly base: string | null;
+  readonly workspaceId: string | undefined;
+  readonly resolvedIdentity: string | null;
+  readonly baseHash: string | null;
+  readonly exactKey: string;
+  readonly usable: boolean;
+  readonly ageMs: number | null;
 }
 
-interface DirectGroup {
-  readonly firstKey: string;
-  label: string;
-  checkedAtMs: number;
-  hasWindows: boolean;
+interface GroupDecision {
+  readonly hasUsableDirect: boolean;
+  readonly fleetWins: boolean;
+  readonly bestFleet: FreshFleetAccount | null;
 }
 
 /**
@@ -273,7 +323,21 @@ export function mergeFleetPresentations(
   scope?: UsageScope,
 ): MergedFleetUsage {
   const answer = agedFleetUsage(received, now);
-  if (!answer?.linked) return { presentations, notes: EMPTY_NOTES };
+  if (!answer?.linked || received === null) return { presentations, notes: EMPTY_NOTES };
+
+  const elapsed = Math.max(0, now - received.receivedAt);
+  const hereEnvId = answer.machines.find((machine) => machine.here)?.environmentId;
+  const envNowMs = (environmentId: EnvironmentId): number => {
+    if (environmentId === hereEnvId && Number.isFinite(answer.answeredAt)) {
+      return answer.answeredAt + elapsed;
+    }
+    return scope?.serverNow ? scope.serverNow(environmentId, now) : now;
+  };
+  const directAgeMs = (environmentId: EnvironmentId, checkedAt: string): number | null => {
+    const parsed = Date.parse(checkedAt);
+    if (!Number.isFinite(parsed)) return null;
+    return envNowMs(environmentId) - parsed;
+  };
 
   const selected = scope?.selectedEnvironmentIds;
   const fleetByKey = new Map<string, ForkFleetUsageAccount>();
@@ -286,110 +350,166 @@ export function mergeFleetPresentations(
     fleetByKey.set(account.key, account);
   }
 
-  const resolveKey = createIdentityResolver(presentations);
+  const { resolve: resolveKey, workspaces } = createIdentityResolver(presentations);
 
-  // Collect direct entries to match against fleet accounts (exact snapshotKey first, then safe
-  // 1-to-1 fallback per (environmentId, driver) when workspace resolution differed between hosts).
+  // Collect direct entries in upstream `collectLimitAccounts` order (native across all environments
+  // first, then hub accounts) with exact keys and common-frame ages.
   const directRefs: Array<DirectRef> = [];
   for (const [environmentId, presentation] of presentations) {
+    const envLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      const identity = resolveKey({
+      if (!provider.usageLimits) continue;
+      const base = accountBaseKey(provider.driver, provider.auth.email, provider.usageLimits);
+      const workspaceId = provider.auth.workspaceId || undefined;
+      const resolvedIdentity = resolveKey({
         driver: provider.driver,
         email: provider.auth.email,
-        workspaceId: provider.auth.workspaceId,
+        workspaceId,
         usageLimits: provider.usageLimits,
       });
-      // Match server's own provider identity too (in case a single presentation lacks another host's workspace).
-      const directId = providerAccountIdentity(provider);
-      const rawIdentity =
-        identity ??
-        (directId === null
-          ? null
-          : directId.workspaceId
-            ? `${directId.base}:${directId.workspaceId}`
-            : directId.base);
+      const baseHash = base === null ? null : hashShared(base);
+      const exactKey =
+        resolvedIdentity !== null
+          ? hashShared(resolvedIdentity)
+          : baseHash !== null
+            ? `${environmentId}:${baseHash}`
+            : `${environmentId}:${hashLocal(provider.instanceId)}`;
       directRefs.push({
         kind: "native",
         environmentId,
+        envLabel,
         driver: provider.driver,
-        key: `${environmentId}:${provider.instanceId}`,
-        snapshotKey: snapshotKey(environmentId, rawIdentity, provider.instanceId),
+        refKey: `${environmentId}:${provider.instanceId}`,
+        rowKey: resolvedIdentity ?? `${environmentId}:${provider.instanceId}`,
+        base,
+        workspaceId,
+        resolvedIdentity,
+        baseHash,
+        exactKey,
+        usable: hasUsableWindows(provider.usageLimits),
+        ageMs: directAgeMs(environmentId, provider.usageLimits.checkedAt),
       });
     }
+  }
+  for (const [environmentId, presentation] of presentations) {
+    const envLabel = presentation.entry.target.label;
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       for (const account of source.accounts) {
-        const identity = resolveKey(account);
+        const base = accountBaseKey(account.driver, account.email, account.usageLimits);
+        const workspaceId = account.workspaceId || undefined;
+        const resolvedIdentity = resolveKey(account);
+        const baseHash = base === null ? null : hashShared(base);
+        const exactKey =
+          resolvedIdentity !== null
+            ? hashShared(resolvedIdentity)
+            : baseHash !== null
+              ? `${environmentId}:${baseHash}`
+              : `${environmentId}:${hashLocal(`${source.id}:${account.id}`)}`;
         directRefs.push({
           kind: "hub",
           environmentId,
+          envLabel,
           driver: account.driver,
-          key: `${environmentId}:${source.id}:${account.id}`,
-          snapshotKey: snapshotKey(environmentId, identity, `${source.id}:${account.id}`),
+          refKey: `${environmentId}:${source.id}:${account.id}`,
+          rowKey:
+            resolvedIdentity ??
+            `${hubIdentity(environmentId, source)}:${account.id}${workspaceId ? `:${workspaceId}` : ""}`,
+          base,
+          workspaceId,
+          resolvedIdentity,
+          baseHash,
+          exactKey,
+          usable: hasUsableWindows(account.usageLimits),
+          ageMs: directAgeMs(environmentId, account.usageLimits.checkedAt),
         });
       }
     }
   }
 
+  // Proven account matching only: exact key first, then compatible workspace match by shared base
+  // hash (never guessing across different logins or conflicting workspaces).
   const matchedFleetKeys = new Set<string>();
   const directMatchByRefKey = new Map<string, ForkFleetUsageAccount>();
+  const refByRefKey = new Map(directRefs.map((ref) => [ref.refKey, ref]));
 
   for (const ref of directRefs) {
-    const exact = fleetByKey.get(ref.snapshotKey);
-    if (exact) {
-      directMatchByRefKey.set(ref.key, exact);
+    const exact = fleetByKey.get(ref.exactKey);
+    if (exact && exact.driver === ref.driver) {
+      directMatchByRefKey.set(ref.refKey, exact);
       matchedFleetKeys.add(exact.key);
+      continue;
+    }
+    if (ref.base === null || ref.baseHash === null || ref.resolvedIdentity === null) continue;
+    const directWorkspaceCount = workspaces.get(ref.base)?.size ?? 0;
+
+    // Direct has a single workspace for this login; fleet reported the same login without one.
+    if (directWorkspaceCount === 1 && ref.resolvedIdentity !== ref.base) {
+      const baseOnly = fleetByKey.get(ref.baseHash);
+      const hasConflictingFleetWorkspace = answer.accounts.some(
+        (account) =>
+          account.driver === ref.driver &&
+          account.base === ref.baseHash &&
+          account.key !== ref.baseHash,
+      );
+      if (baseOnly && baseOnly.driver === ref.driver && !hasConflictingFleetWorkspace) {
+        directMatchByRefKey.set(ref.refKey, baseOnly);
+        matchedFleetKeys.add(baseOnly.key);
+      }
+      continue;
+    }
+
+    // Direct has no workspace for this login; fleet has exactly one workspace for the same base.
+    if (ref.workspaceId === undefined && directWorkspaceCount === 0) {
+      const fleetForBase = answer.accounts.filter(
+        (account) => account.driver === ref.driver && account.base === ref.baseHash,
+      );
+      if (fleetForBase.length === 1) {
+        const candidate = fleetByKey.get(fleetForBase[0]!.key);
+        if (candidate) {
+          directMatchByRefKey.set(ref.refKey, candidate);
+          matchedFleetKeys.add(candidate.key);
+        }
+      }
     }
   }
 
-  // Safe 1-to-1 fallback for workspace-less vs workspace-ful reports of the same account on a host.
-  const unmatchedDirectByHostDriver = new Map<string, Array<DirectRef>>();
+  // Decide the winning reading per pooled account row before building presentations so direct
+  // timestamps stay intact for upstream reset-credit, plan, and redemption selection.
+  const refsByRowKey = new Map<string, Array<DirectRef>>();
   for (const ref of directRefs) {
-    if (directMatchByRefKey.has(ref.key)) continue;
-    const bucketKey = `${ref.environmentId}\n${ref.driver}`;
-    unmatchedDirectByHostDriver.set(bucketKey, [
-      ...(unmatchedDirectByHostDriver.get(bucketKey) ?? []),
-      ref,
-    ]);
+    refsByRowKey.set(ref.rowKey, [...(refsByRowKey.get(ref.rowKey) ?? []), ref]);
   }
-  for (const [bucketKey, refs] of unmatchedDirectByHostDriver) {
-    if (refs.length !== 1) continue;
-    const ref = refs[0]!;
-    const candidates = [...fleetByKey.values()].filter(
-      (account) =>
-        !matchedFleetKeys.has(account.key) &&
-        account.driver === ref.driver &&
-        account.machines.some((machine) => machine.environmentId === ref.environmentId),
-    );
-    if (candidates.length === 1) {
-      const candidate = candidates[0]!;
-      directMatchByRefKey.set(ref.key, candidate);
-      matchedFleetKeys.add(candidate.key);
-    }
-    void bucketKey;
-  }
+  const decisionByRowKey = new Map<string, GroupDecision>();
+  const noteByRowKey = new Map<string, string>();
 
-  // Track merged LimitAccount groups (matching upstream `collectLimitAccounts` iteration order:
-  // native providers across all presentations first, then hub accounts) so reading notes key
-  // identically to `LimitAccount.key` and reflect the freshest source across direct + fleet.
-  const groups = new Map<string, DirectGroup>();
-  const recordGroup = (
-    rowKey: string,
-    firstKey: string,
-    label: string,
-    checkedAtMs: number,
-    usable: boolean,
-  ) => {
-    if (!usable) return;
-    const existing = groups.get(rowKey);
-    if (!existing) {
-      groups.set(rowKey, { firstKey, label, checkedAtMs, hasWindows: true });
-      return;
+  for (const [rowKey, refs] of refsByRowKey) {
+    let bestDirect: { label: string; ageMs: number | null } | null = null;
+    for (const ref of refs) {
+      if (!ref.usable) continue;
+      if (bestDirect === null || isMoreRecentAge(ref.ageMs, bestDirect.ageMs)) {
+        bestDirect = { label: ref.envLabel, ageMs: ref.ageMs };
+      }
     }
-    if (checkedAtMs > existing.checkedAtMs) {
-      existing.label = label;
-      existing.checkedAtMs = checkedAtMs;
+    let bestFleet: FreshFleetAccount | null = null;
+    for (const ref of refs) {
+      const fleetAccount = directMatchByRefKey.get(ref.refKey);
+      if (!fleetAccount || !isFreshForScope(fleetAccount, selected)) continue;
+      if (bestFleet === null || fleetAccount.ageMs < bestFleet.ageMs) {
+        bestFleet = fleetAccount;
+      }
     }
-  };
+    const hasUsableDirect = bestDirect !== null;
+    const fleetWins =
+      bestFleet !== null &&
+      (bestDirect === null || isMoreRecentAge(bestFleet.ageMs, bestDirect.ageMs));
+    decisionByRowKey.set(rowKey, { hasUsableDirect, fleetWins, bestFleet });
+
+    if (fleetWins && bestFleet !== null) {
+      noteByRowKey.set(rowKey, formatReadingNote(bestFleet.readFrom.label, bestFleet.ageMs));
+    } else if (bestDirect !== null) {
+      noteByRowKey.set(rowKey, formatReadingNote(bestDirect.label, bestDirect.ageMs));
+    }
+  }
 
   // Extra machine memberships to attach to matched native direct accounts (so the popover lists
   // every linked machine that shares the account while keeping the direct provider as winner).
@@ -398,76 +518,74 @@ export function mergeFleetPresentations(
     readonly provider: ServerProvider;
   }> = [];
 
-  // Build updated direct presentations.
+  interface MergedServerConfig {
+    readonly providers: Array<ServerProvider>;
+    usageLimitSources?: Array<UsageLimitSourceSnapshot> | undefined;
+  }
+
   const merged = new Map<
     EnvironmentId,
     {
       readonly entry: { readonly target: { readonly label: string } };
-      readonly serverConfig: {
-        readonly providers: Array<ServerProvider>;
-        readonly usageLimitSources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
-      } | null;
+      readonly serverConfig: MergedServerConfig | null;
     }
   >();
 
-  // Pass 1: native providers (same order as `collectLimitAccounts`).
+  // Pass 1: native providers (keep original `checkedAt` so credit/redemption selection is unchanged).
   const updatedProvidersByEnv = new Map<EnvironmentId, Array<ServerProvider>>();
   const attachedExtraForRow = new Set<string>();
 
   for (const [environmentId, presentation] of presentations) {
-    const envLabel = presentation.entry.target.label;
     const providers = presentation.serverConfig?.providers ?? [];
     const availableSet = new Set(providersWithLimits(providers));
     const nextProviders = providers.map((provider): ServerProvider => {
       if (!availableSet.has(provider) || !provider.usageLimits) return provider;
       const refKey = `${environmentId}:${provider.instanceId}`;
+      const ref = refByRefKey.get(refKey);
+      if (!ref) return provider;
+      const decision = decisionByRowKey.get(ref.rowKey);
       const fleetAccount = directMatchByRefKey.get(refKey);
-      const localCheckedAtMs = Date.parse(provider.usageLimits.checkedAt);
-      const localUsable = hasUsableWindows(provider.usageLimits);
       let nextProvider = provider;
-      let readingLabel = envLabel;
-      let readingCheckedAtMs = Number.isFinite(localCheckedAtMs) ? localCheckedAtMs : now;
 
-      if (fleetAccount && isFreshForScope(fleetAccount, selected)) {
-        const fleetCheckedAtMs = now - fleetAccount.ageMs;
-        if (!localUsable || fleetCheckedAtMs > readingCheckedAtMs) {
-          const checkedAt = new Date(fleetCheckedAtMs).toISOString();
+      if (
+        decision?.fleetWins &&
+        decision.bestFleet !== null &&
+        (ref.usable || !decision.hasUsableDirect)
+      ) {
+        if (ref.usable) {
+          nextProvider = {
+            ...provider,
+            usageLimits: {
+              ...provider.usageLimits,
+              windows: decision.bestFleet.windows,
+            },
+          };
+        } else {
           const { unavailable: _u, needsUsageAccess: _n, ...restLimits } = provider.usageLimits;
           nextProvider = {
             ...provider,
             usageLimits: {
               ...restLimits,
-              checkedAt,
-              windows: fleetAccount.windows,
+              windows: decision.bestFleet.windows,
             },
           };
-          readingLabel = fleetAccount.readFrom.label;
-          readingCheckedAtMs = fleetCheckedAtMs;
         }
       }
 
-      const identity = resolveKey({
-        driver: nextProvider.driver,
-        email: nextProvider.auth.email,
-        workspaceId: nextProvider.auth.workspaceId,
-        usageLimits: nextProvider.usageLimits,
-      });
-      const rowKey = identity ?? `${environmentId}:${nextProvider.instanceId}`;
       const usable = hasUsableWindows(nextProvider.usageLimits);
-      recordGroup(
-        rowKey,
-        `${environmentId}:${nextProvider.instanceId}`,
-        readingLabel,
-        readingCheckedAtMs,
-        usable,
-      );
-
       // Attach linked machines not directly connected so the popover's "Signed in" lists them too.
-      if (fleetAccount && usable && identity !== null && !attachedExtraForRow.has(rowKey)) {
-        attachedExtraForRow.add(rowKey);
+      if (
+        fleetAccount &&
+        usable &&
+        ref.resolvedIdentity !== null &&
+        !attachedExtraForRow.has(ref.rowKey)
+      ) {
+        attachedExtraForRow.add(ref.rowKey);
         const directEnvIdsForAccount = new Set(
           directRefs
-            .filter((r) => r.kind === "native" && directMatchByRefKey.get(r.key) === fleetAccount)
+            .filter(
+              (r) => r.kind === "native" && directMatchByRefKey.get(r.refKey) === fleetAccount,
+            )
             .map((r) => r.environmentId),
         );
         for (const machine of fleetAccount.machines) {
@@ -485,15 +603,10 @@ export function mergeFleetPresentations(
                 ...(nextProvider.auth.workspaceId
                   ? { workspaceId: nextProvider.auth.workspaceId }
                   : {}),
-                ...(nextProvider.auth.label
-                  ? { label: nextProvider.auth.label }
-                  : fleetAccount.plan
-                    ? { label: fleetAccount.plan }
-                    : {}),
               },
-              checkedAt: nextProvider.usageLimits!.checkedAt,
+              checkedAt: SYNTHETIC_PEER_EPOCH,
               usageLimits: {
-                checkedAt: nextProvider.usageLimits!.checkedAt,
+                checkedAt: SYNTHETIC_PEER_EPOCH,
                 ...(nextProvider.usageLimits!.credentialFingerprint
                   ? { credentialFingerprint: nextProvider.usageLimits!.credentialFingerprint }
                   : {}),
@@ -509,101 +622,77 @@ export function mergeFleetPresentations(
     updatedProvidersByEnv.set(environmentId, nextProviders);
   }
 
-  // Pass 2: hub accounts (same order as `collectLimitAccounts`).
+  // Pass 2: hub accounts (keep original `checkedAt` so credit/redemption selection is unchanged).
   for (const [environmentId, presentation] of presentations) {
-    const envLabel = presentation.entry.target.label;
     const sources = presentation.serverConfig?.usageLimitSources;
     const nextSources = sources?.map((source): UsageLimitSourceSnapshot => ({
       ...source,
       accounts: source.accounts.map((account): UsageLimitSourceAccount => {
         const refKey = `${environmentId}:${source.id}:${account.id}`;
-        const fleetAccount = directMatchByRefKey.get(refKey);
-        const localCheckedAtMs = Date.parse(account.usageLimits.checkedAt);
-        const localUsable = hasUsableWindows(account.usageLimits);
-        let nextAccount = account;
-        let readingLabel = envLabel;
-        let readingCheckedAtMs = Number.isFinite(localCheckedAtMs) ? localCheckedAtMs : now;
-
-        if (fleetAccount && isFreshForScope(fleetAccount, selected)) {
-          const fleetCheckedAtMs = now - fleetAccount.ageMs;
-          if (!localUsable || fleetCheckedAtMs > readingCheckedAtMs) {
-            const checkedAt = new Date(fleetCheckedAtMs).toISOString();
-            const { unavailable: _u, needsUsageAccess: _n, ...restLimits } = account.usageLimits;
-            nextAccount = {
+        const ref = refByRefKey.get(refKey);
+        if (!ref) return account;
+        const decision = decisionByRowKey.get(ref.rowKey);
+        if (
+          decision?.fleetWins &&
+          decision.bestFleet !== null &&
+          (ref.usable || !decision.hasUsableDirect)
+        ) {
+          if (ref.usable) {
+            return {
               ...account,
               usageLimits: {
-                ...restLimits,
-                checkedAt,
-                windows: fleetAccount.windows,
+                ...account.usageLimits,
+                windows: decision.bestFleet.windows,
               },
             };
-            readingLabel = fleetAccount.readFrom.label;
-            readingCheckedAtMs = fleetCheckedAtMs;
           }
+          const { unavailable: _u, needsUsageAccess: _n, ...restLimits } = account.usageLimits;
+          return {
+            ...account,
+            usageLimits: {
+              ...restLimits,
+              windows: decision.bestFleet.windows,
+            },
+          };
         }
-
-        const resolved = resolveKey(nextAccount);
-        const hub = resolved ? `${environmentId}:${source.id}` : hubIdentity(environmentId, source);
-        const accountKey = `${hub}:${nextAccount.id}${nextAccount.workspaceId ? `:${nextAccount.workspaceId}` : ""}`;
-        const rowKey =
-          resolved ??
-          `${hubIdentity(environmentId, source)}:${nextAccount.id}${nextAccount.workspaceId ? `:${nextAccount.workspaceId}` : ""}`;
-        recordGroup(
-          rowKey,
-          accountKey,
-          readingLabel,
-          readingCheckedAtMs,
-          hasUsableWindows(nextAccount.usageLimits),
-        );
-        return nextAccount;
+        return account;
       }),
     }));
 
+    const serverConfig: MergedServerConfig | null =
+      presentation.serverConfig === null
+        ? null
+        : {
+            ...presentation.serverConfig,
+            providers: updatedProvidersByEnv.get(environmentId) ?? [
+              ...presentation.serverConfig.providers,
+            ],
+            usageLimitSources: nextSources === undefined ? undefined : [...nextSources],
+          };
     merged.set(environmentId, {
       entry: presentation.entry,
-      serverConfig:
-        presentation.serverConfig === null
-          ? null
-          : {
-              ...presentation.serverConfig,
-              providers: updatedProvidersByEnv.get(environmentId) ?? [
-                ...presentation.serverConfig.providers,
-              ],
-              ...(nextSources !== undefined ? { usageLimitSources: nextSources } : {}),
-            },
+      serverConfig,
     });
   }
 
-  const ensureEnvProviders = (machine: ForkFleetMachineRef): Array<ServerProvider> => {
+  const ensureEnvConfig = (machine: ForkFleetMachineRef): MergedServerConfig => {
     const existing = merged.get(machine.environmentId);
     if (existing) {
-      if (existing.serverConfig !== null) return existing.serverConfig.providers;
-      const providers: Array<ServerProvider> = [];
-      merged.set(machine.environmentId, {
-        entry: existing.entry,
-        serverConfig: { providers },
-      });
-      return providers;
+      if (existing.serverConfig !== null) return existing.serverConfig;
+      const serverConfig: MergedServerConfig = { providers: [] };
+      merged.set(machine.environmentId, { entry: existing.entry, serverConfig });
+      return serverConfig;
     }
-    const providers: Array<ServerProvider> = [];
+    const serverConfig: MergedServerConfig = { providers: [] };
     merged.set(machine.environmentId, {
       entry: { target: { label: machine.label } },
-      serverConfig: { providers },
+      serverConfig,
     });
-    return providers;
+    return serverConfig;
   };
 
   for (const extra of extraNativeMachines) {
-    ensureEnvProviders(extra.machine).push(extra.provider);
-  }
-
-  const notes = new Map<string, string>();
-  for (const group of groups.values()) {
-    if (!group.hasWindows) continue;
-    notes.set(
-      group.firstKey,
-      `on ${group.label}, ${agoText(Math.max(0, now - group.checkedAtMs))}`,
-    );
+    ensureEnvConfig(extra.machine).providers.push(extra.provider);
   }
 
   // Pass 3: fleet-only accounts (present on linked machines, absent from direct presentations).
@@ -623,11 +712,10 @@ export function mergeFleetPresentations(
             ? visibleMachines
             : [readFrom]),
       ];
-      const firstMachine = orderedMachines[0]!;
       const checkedAt = new Date(now - account.ageMs).toISOString();
       const instanceId = syntheticInstanceId("fork-fleet", account.key);
       for (const machine of orderedMachines) {
-        ensureEnvProviders(machine).push(
+        ensureEnvConfig(machine).providers.push(
           makeSyntheticProvider({
             instanceId,
             driver: account.driver,
@@ -645,9 +733,9 @@ export function mergeFleetPresentations(
           }),
         );
       }
-      notes.set(
-        `${firstMachine.environmentId}:${instanceId}`,
-        `on ${readFrom.label}, ${agoText(account.ageMs)}`,
+      noteByRowKey.set(
+        `${account.driver}:credential:${instanceId}`,
+        formatReadingNote(readFrom.label, account.ageMs),
       );
       continue;
     }
@@ -657,7 +745,7 @@ export function mergeFleetPresentations(
     const hostMachine = visibleMachines[0];
     if (!hostMachine) continue;
     const checkedAt = new Date(now).toISOString();
-    ensureEnvProviders(hostMachine).push(
+    ensureEnvConfig(hostMachine).providers.push(
       makeSyntheticProvider({
         instanceId: syntheticInstanceId("fork-fleet-unknown", account.key),
         driver: account.driver,
@@ -677,6 +765,85 @@ export function mergeFleetPresentations(
         },
       }),
     );
+  }
+
+  // Pass 4: offline or older-version machines with no account row surface their reason through
+  // upstream's existing LimitNotices instead of disappearing.
+  const machinesWithAccount = new Set<EnvironmentId>();
+  for (const account of answer.accounts) {
+    for (const machine of account.machines) machinesWithAccount.add(machine.environmentId);
+  }
+  for (const [environmentId, presentation] of presentations) {
+    if (
+      providersWithLimits(presentation.serverConfig?.providers ?? []).length > 0 ||
+      (presentation.serverConfig?.usageLimitSources?.length ?? 0) > 0
+    ) {
+      machinesWithAccount.add(environmentId);
+    }
+  }
+  const accountlessUnknownMachines = answer.machines.filter(
+    (machine) =>
+      machine.state !== "answered" &&
+      (!selected || selected.has(machine.environmentId)) &&
+      !machinesWithAccount.has(machine.environmentId),
+  );
+  for (const machine of accountlessUnknownMachines) {
+    ensureEnvConfig(machine);
+  }
+  for (const machine of accountlessUnknownMachines) {
+    const config = ensureEnvConfig(machine);
+    const sources = config.usageLimitSources ?? [];
+    sources.push({
+      id: UsageLimitSourceId.make(syntheticInstanceId("fork-fleet-machine", machine.environmentId)),
+      kind: "cliproxy",
+      label: merged.size > 1 ? (machine.here ? "Usage" : "Linked machine") : machine.label,
+      checkedAt: new Date(now).toISOString(),
+      accounts: [],
+      error: machine.reason ?? "This machine did not answer.",
+    });
+    config.usageLimitSources = sources;
+  }
+
+  // Pass 5: attach every reading note to the final pooled `LimitAccount.key` upstream's
+  // `collectLimitAccounts` assigns when iterating `merged`.
+  const { resolve: resolveFinalKey } = createIdentityResolver(merged);
+  const firstKeyByRowKey = new Map<string, string>();
+  for (const [environmentId, presentation] of merged) {
+    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
+      if (!hasUsableWindows(provider.usageLimits)) continue;
+      const rowKey =
+        resolveFinalKey({
+          driver: provider.driver,
+          email: provider.auth.email,
+          workspaceId: provider.auth.workspaceId,
+          usageLimits: provider.usageLimits,
+        }) ?? `${environmentId}:${provider.instanceId}`;
+      if (!firstKeyByRowKey.has(rowKey)) {
+        firstKeyByRowKey.set(rowKey, `${environmentId}:${provider.instanceId}`);
+      }
+    }
+  }
+  for (const [environmentId, presentation] of merged) {
+    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      for (const account of source.accounts) {
+        if (!hasUsableWindows(account.usageLimits)) continue;
+        const resolved = resolveFinalKey(account);
+        const hub = resolved ? `${environmentId}:${source.id}` : hubIdentity(environmentId, source);
+        const accountKey = `${hub}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
+        const rowKey =
+          resolved ??
+          `${hubIdentity(environmentId, source)}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
+        if (!firstKeyByRowKey.has(rowKey)) {
+          firstKeyByRowKey.set(rowKey, accountKey);
+        }
+      }
+    }
+  }
+
+  const notes = new Map<string, string>();
+  for (const [rowKey, note] of noteByRowKey) {
+    const finalKey = firstKeyByRowKey.get(rowKey);
+    if (finalKey !== undefined) notes.set(finalKey, note);
   }
 
   return { presentations: merged, notes };

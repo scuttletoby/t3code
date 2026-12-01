@@ -81,6 +81,7 @@ const ageOf = (
 interface Seen {
   readonly machine: ForkFleetMachineRef;
   readonly reading: ForkUsageReading;
+  readonly shared: boolean;
   readonly ageMs: number;
   /** The machine answered this round with this reading. */
   readonly current: boolean;
@@ -90,11 +91,14 @@ interface Seen {
 const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccount => {
   const byAge = seen.toSorted((a, b) => a.ageMs - b.ageMs);
   const named = byAge.find((entry) => entry.current) ?? byAge[0]!;
+  const sharedBase = seen.find((entry) => entry.shared && entry.reading.base !== undefined)?.reading
+    .base;
   const machines = [
     ...new Map(byAge.map((entry) => [entry.machine.environmentId, entry.machine])).values(),
   ].toSorted((a, b) => a.label.localeCompare(b.label));
   const base = {
     key,
+    ...(sharedBase !== undefined ? { base: sharedBase } : {}),
     driver: named.reading.driver,
     name: named.reading.name,
     ...(named.reading.plan ? { plan: named.reading.plan } : {}),
@@ -156,10 +160,12 @@ export const mergeFleet = (input: {
     if (round.last === null) continue;
     for (const reading of round.last.snapshot.accounts) {
       // An account with no stable id (or no single workspace to join) is this machine's alone.
-      const key = sharedKey(reading) ?? `${round.environmentId}:${reading.key}`;
+      const resolved = sharedKey(reading);
+      const key = resolved ?? `${round.environmentId}:${reading.key}`;
       const entry: Seen = {
         machine: ref,
         reading,
+        shared: resolved !== null,
         ageMs: ageOf(reading, round.last, input.answeredAt),
         current,
         silentReason,
@@ -177,5 +183,46 @@ export const mergeFleet = (input: {
       (a, b) => Number(b.here) - Number(a.here) || a.label.localeCompare(b.label),
     ),
     accounts,
+  };
+};
+
+/**
+ * Advance a cached fleet answer to `now` (same server clock), so rereads within `ROUND_TTL` carry
+ * accurate reading ages, machine ages, and stale transitions instead of resetting to the round's
+ * original age.
+ */
+export const ageFleetAnswer = (answer: ForkFleetUsageAnswer, now: number): ForkFleetUsageAnswer => {
+  const elapsed = Math.max(0, now - answer.answeredAt);
+  if (elapsed === 0) return answer;
+  return {
+    ...answer,
+    answeredAt: now,
+    machines: answer.machines.map((machine) =>
+      machine.answeredAgoMs === undefined
+        ? machine
+        : { ...machine, answeredAgoMs: Math.round(machine.answeredAgoMs + elapsed) },
+    ),
+    accounts: answer.accounts.map((account): ForkFleetUsageAccount => {
+      if (account.state !== "known") return account;
+      if (account.ageMs === undefined) {
+        if (elapsed <= STALE_AFTER_MS) return account;
+        const { readFrom, ...rest } = account;
+        return {
+          ...rest,
+          state: "unknown",
+          reason: `Last read ${minutes(elapsed)} ago on ${readFrom?.label ?? "an unnamed machine"}, too old to show.`,
+          windows: [],
+        };
+      }
+      const ageMs = Math.round(account.ageMs + elapsed);
+      if (ageMs <= STALE_AFTER_MS) return { ...account, ageMs };
+      const { readFrom, ageMs: _age, ...rest } = account;
+      return {
+        ...rest,
+        state: "unknown",
+        reason: `Last read ${minutes(ageMs)} ago on ${readFrom?.label ?? "an unnamed machine"}, too old to show.`,
+        windows: [],
+      };
+    }),
   };
 };

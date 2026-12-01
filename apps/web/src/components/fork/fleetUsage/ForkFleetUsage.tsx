@@ -6,6 +6,7 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { LimitAccount, LimitPool, LimitPresentations } from "@t3tools/shared/usageLimits";
 
 import { environmentPresentations } from "../../../state/presentation";
@@ -49,6 +50,7 @@ export function useFleetUsage(presentations: LimitPresentations, now: number): M
   return mergeFleetPresentations(presentations, fleet, fleetNow, {
     selectedEnvironmentIds,
     hiddenDrivers,
+    serverNow: toServerClock,
   });
 }
 

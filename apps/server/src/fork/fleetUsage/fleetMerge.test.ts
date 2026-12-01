@@ -93,7 +93,7 @@ describe("mergeFleet", () => {
       ],
     });
     expect(answer.accounts).toHaveLength(1);
-    expect(answer.accounts[0]).toMatchObject({ key: "login:ws-1", state: "known" });
+    expect(answer.accounts[0]).toMatchObject({ key: "login:ws-1", base: "login", state: "known" });
     expect(answer.accounts[0]?.machines.map((entry) => entry.label)).toEqual([
       "Machine a",
       "Machine b",
@@ -138,6 +138,8 @@ describe("mergeFleet", () => {
       "login:ws-1",
       "login:ws-2",
     ]);
+    expect(answer.accounts.find((account) => account.key === "b:login")?.base).toBeUndefined();
+    expect(answer.accounts.find((account) => account.key === "login:ws-1")?.base).toBe("login");
   });
 
   it("never merges accounts without a stable id, even with the same local key", () => {
