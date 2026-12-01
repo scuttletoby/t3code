@@ -1,6 +1,6 @@
 """heavy's memory queue: a job of a known kind starts only when its memory fits; the others wait in order.
 
-  heavy --kind <name> [--mb N] [--wait S] [--] <command> [args...]
+  heavy --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
   heavy waits [--days N] [--json] minutes waited for memory per day (from the wait log)
 
@@ -65,10 +65,11 @@ HOOK_OUTPUT_GRACE = 1       # seconds an admit command's output may stay open af
 LOCK_MIN = 5                # a waiter waits at least this long for the lock, even with --wait 0
 STOP_SIGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DEFAULT_MB = 3072
-KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
+KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
 STEP_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}\Z')
 TICKET_RE = re.compile(r'^t-([0-9]{1,15})-([0-9]{1,10})\.json\Z')
 EXIT_GAVE_UP = 76
+STALL_ROOM_MB = 64          # roomMb must grow by at least this over the best seen to count as progress for --stall
 PRINT_EVERY = 60
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
@@ -174,7 +175,8 @@ def default_settings():
 
 def check_kind(kind):
     if not isinstance(kind, str) or not KIND_RE.match(kind):
-        raise Refused(f'bad --kind {kind!r} (lower-case letters, digits, _ . -; at most 40)')
+        raise Refused(f'bad --kind {kind!r} (lower-case letters, digits, _ - and dotted segments like test.unit; '
+                      f'at most 40)')
     return kind
 
 
@@ -607,8 +609,9 @@ class Queue:
 
     # ----- waiting -----
 
-    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None):
-        """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s, Stopped on INT/TERM/HUP.
+    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None):
+        """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
+        improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
         taking a lock and keeping its fd. keep_blocked: once admitted they stay blocked (heavy takes them itself,
         so a Ctrl-C just after the admission is no traceback); every other end restores the mask."""
@@ -616,18 +619,25 @@ class Queue:
         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
         self.sigs = sigs
         start = self.monotonic()
-        lock_deadline = max(start + wait_s, start + LOCK_MIN)
+        wait_limit = min(wait_s, stall_s) if stall_s is not None else wait_s
+        lock_deadline = max(start + wait_limit, start + LOCK_MIN)
         t = None
         admitted = False
         try:
             with _Locked(self, lock_deadline):
                 t = self.create(kind, mb, scope, cmd, step)
             last, last_print = None, None
+            best_pos = best_room = None
+            progress_at = start
             while True:
                 self.box.refresh()                      # may ask systemd: outside the lock
-                with _Locked(self, lock_deadline):
+                step_deadline = max(start + wait_s, start + LOCK_MIN)
+                if stall_s is not None:
+                    step_deadline = max(min(start + wait_s, progress_at + stall_s), start + LOCK_MIN)
+                with _Locked(self, step_deadline):
                     ok, why, fig = self.look(t)
-                    waited = self.monotonic() - start
+                    now = self.monotonic()
+                    waited = now - start
                     if ok:
                         self.stop_pending()             # a stop that came while deciding wins over the admission
                         t.data.update(state='admitted', admittedAt=self.now())
@@ -639,6 +649,11 @@ class Queue:
                             self.out(f'admitted {kind} ({mb} MB) after waiting {_dur(waited)} for memory')
                         admitted = True
                         return t
+                    if best_pos is None or fig['position'] < best_pos:
+                        best_pos, best_room, progress_at = fig['position'], fig['roomMb'], now
+                    elif fig['roomMb'] >= best_room + STALL_ROOM_MB:
+                        best_room, progress_at = fig['roomMb'], now
+                    stalled = now - progress_at
                     if waited >= wait_s:
                         self.log(kind, mb, waited, 'gave-up')
                         whole = ''
@@ -647,6 +662,15 @@ class Queue:
                                      f'MB: it runs only when the slice is near empty; lower --mb or raise the '
                                      f"slice's memory.high)")
                         raise GaveUp(f'gave up after waiting {_dur(waited)} for memory: {kind} {why}{whole}')
+                    if stall_s is not None and stalled >= stall_s:
+                        self.log(kind, mb, waited, 'stalled')
+                        whole = ''
+                        if mb >= fig['budgetMb']:
+                            whole = (f' (its reservation {mb} MB is not below the whole budget of {fig["budgetMb"]} '
+                                     f'MB: it runs only when the slice is near empty; lower --mb or raise the '
+                                     f"slice's memory.high)")
+                        raise GaveUp(f'gave up after waiting {_dur(waited)} (stalled {_dur(stalled)} with no '
+                                     f'progress in position or room): {kind} {why}{whole}')
                 key = (why.split(',')[0].split('(')[0], fig['position'])
                 if key != last or last_print is None or self.monotonic() - last_print >= PRINT_EVERY:
                     self.out(f'waiting for memory: {kind} {why} (budget {fig["budgetMb"]} MB, used '
@@ -654,7 +678,10 @@ class Queue:
                              f'{fig["availMb"]}); position {fig["position"]} of {fig["waiting"]}, waited '
                              f'{_dur(waited)}')
                     last, last_print = key, self.monotonic()
-                self.pause(min(self.cfg['pollSeconds'], max(0.0, wait_s - waited) + 0.01))
+                rem = wait_s - waited
+                if stall_s is not None:
+                    rem = min(rem, stall_s - stalled)
+                self.pause(min(self.cfg['pollSeconds'], max(0.0, rem) + 0.01))
         except Stopped:
             self.sigs = None                            # clean-up below waits without ending on a second signal
             try:
@@ -1168,7 +1195,7 @@ def waits(state_dir, days, now):
         d['jobs'] += 1
         d['waitedMinutes'] += waited / 60
         d['longestMinutes'] = max(d['longestMinutes'], waited / 60)
-        d['gaveUp'] += outcome == 'gave-up'
+        d['gaveUp'] += outcome in ('gave-up', 'stalled')
         k = d['kinds'].setdefault(kind, {'jobs': 0, 'waitedMinutes': 0.0})
         k['jobs'] += 1
         k['waitedMinutes'] += waited / 60

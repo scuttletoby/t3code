@@ -995,6 +995,13 @@ class Reservations(Case):
         self.reserve_line(f'tsc {folder}/')                  # a kind the rule does not know: the expensive job default
         self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'],
                          self.cost(RULE['unknownKinds']['job']))
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test': [1718], 'test.light': [386], 'test.heavy': [1718]}}, f)
+        self.reserve_line(f'test.light {folder}/')
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'], self.cost('job-test'))
+        self.reserve_line(f'test.heavy {folder}/')
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'],
+                         hq.reservation('test.heavy', self.cost('job-test'), state, out=lambda m: None)[0])
 
     def test_ttl_ends_a_reservation_its_writer_stopped_renewing(self):
         folder = os.path.join(self.tmp, 'game')
@@ -3199,6 +3206,62 @@ class Kinds(Case):
         self.assertEqual(d['memory']['owedMb'], 5000 - 10 + self.cost(self.JOB) + 1000 - 10)
         code, d = self.facts('--kind', 'test', '--mb', '6000', '--fresh')
         self.assertEqual(d['memory']['costMb'], 6000, 'an ask that declares more costs that much')
+
+    def test_dotted_sub_kinds_resolve_to_their_base_job_kind_with_separate_peaks(self):
+        # A.B resolves to the job rule kind of A (never unknownKinds.job when A/job-A is known), and each sub-kind
+        # keeps its own peak history without inheriting its base kind's or a sibling sub-kind's peak.
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state)
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test': [1718], 'test.light': [386], 'test.heavy': [1718]}}, f)
+        light_mb = self.cost('job-test')
+        heavy_mb = hq.reservation('test.heavy', light_mb, state, out=lambda m: None)[0]
+        self.assertGreater(heavy_mb, light_mb)
+
+        # Dotted sub-kinds map to job-test (multi-dot and job-prefixed too); unknown/agent/malformed fail safe.
+        for name, want_kind, want_mb in (
+                ('test.light', 'job-test', light_mb),
+                ('test.unit.fast', 'job-test', light_mb),
+                ('job-test.unit', 'job-test', light_mb),
+                ('test.heavy', 'job-test', heavy_mb),
+                ('test', 'job-test', heavy_mb),
+                ('nosuch.sub', self.JOB, self.cost(self.JOB)),
+                ('agent-writer.sub', self.JOB, self.cost(self.JOB))):
+            with self.subTest(ask=name):
+                code, d = self.facts('--kind', name, '--fresh')
+                self.assertEqual((code, d['kind'], d['memory']['costMb']), (0, want_kind, want_mb))
+
+        # Running test.light owes its own cost (not flat test's or test.heavy's), even when test.heavy asks.
+        self.m.job('test.light', light_mb, demand_mb=100)
+        code, d = self.facts('--kind', 'test.heavy', '--fresh')
+        self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
+                         (0, 'job-test', heavy_mb, light_mb - 100))
+        code, d = self.facts('--kind', 'test.light', '--mb', str(light_mb), '--fresh')
+        self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
+                         (0, 'job-test', light_mb, light_mb - 100))
+
+        # Shared rule limits (maxAtOnce on job-typecheck) still hold across sub-kinds of one rule kind.
+        self.m.job('typecheck.a', self.cost('job-typecheck'), demand_mb=10)
+        code, d = self.facts('--kind', 'typecheck.b', '--fresh')
+        self.assertEqual((code, d['free'], d['kind']), (75, False, 'job-typecheck'))
+        self.assertIn('kind-limit', d['reason'])
+
+        # Invalid dotted names are refused on the CLI, and a malformed ticket on disk fails closed to unknownKinds.job.
+        for bad in ('.test', 'test.', 'test..a', 'test.-a'):
+            with self.subTest(bad_cli=bad):
+                self.assertEqual(self.facts('--kind', bad)[0], 2)
+        for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
+            os.unlink(os.path.join(self.m.queue, 'heavy.slice', name))
+        self.m.job('test.', 64, demand_mb=10)
+        self.m.job('test..a', 64, demand_mb=10)
+        d = self.facts('--kind', 'build', '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], 2 * (self.cost(self.JOB) - 10))
+
+        # Exact/longest configured dotted job kind wins over the shorter base prefix.
+        custom = dict(RULE, kinds=dict(RULE['kinds'], **{'job-test.gpu': {'group': 'job', 'startMb': 1536, 'startCentiCores': 170}}))
+        self.assertEqual(hf.ask_kind(custom, 'test.gpu'), 'job-test.gpu')
+        self.assertEqual(hf.ticket_kind(custom, 'test.gpu.fast'), 'job-test.gpu')
+        self.assertEqual(hf.ticket_kind(custom, 'test.cpu'), 'job-test')
 
 
 class OtherUsers(Case):

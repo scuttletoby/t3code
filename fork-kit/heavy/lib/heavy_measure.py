@@ -41,7 +41,7 @@ import datetime, errno, fcntl, json, math, os, pwd, re, stat, sys, time
 
 VERSION = 1
 MB = 1 << 20
-KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
+KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
 WHOLE_RE = re.compile(r'^[0-9]+\Z')
 HISTORY = 'measured.jsonl'
 LOCK = 'measured.lock'
@@ -110,7 +110,8 @@ def state_dir():
 
 def check_kind(kind):
     if not isinstance(kind, str) or not KIND_RE.match(kind):
-        raise Refused(f'bad kind {kind!r} (lower-case letters, digits, _ . -; at most 40)')
+        raise Refused(f'bad kind {kind!r} (lower-case letters, digits, _ - and dotted segments like test.unit; '
+                      f'at most 40)')
     return kind
 
 
