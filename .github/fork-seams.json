@@ -1141,6 +1141,29 @@
         "import { ForkCalmHomeSettings } from \"../../fork/calmSidebar/ForkCalmHomeSettings\"; // Fork (calm sidebar)",
         "<ForkCalmHomeSettings />"
       ]
+    },
+    "apps/web/src/components/sidebar/UpdateEverythingDialog.tsx": {
+      "why": "Per-machine Update buttons in the sidebar update dialog alongside Update all (#1560; components/fork/perMachineUpdate/ForkUpdateMachinesDialog.tsx): one namespace import, one props object, and one early return when title is unset (track switches pass a title and stay upstream's). Keeps every upstream line intact.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkUpdateMachinesDialog\"; // Fork",
+          "const forkProps = { open, onOpenChange, cancelRef, ...content }; // Fork: per-machine update",
+          "if (!content.title) return <ForkUpdate.Dialog {...forkProps} />; // Fork: per-machine update"
+        ]
+      }
+    },
+    "apps/web/src/components/chat/useAutoBalanceUpdateBanner.tsx": {
+      "why": "Per-machine Update/Retry button inside the auto-balance composer update banner popover alongside Update all (#1560; components/fork/perMachineUpdate/ForkBannerMachineUpdate.tsx): one namespace import and one element per machine row. Inert for manual, disconnected, or running machines; warns before restarting the web UI host.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkBannerMachineUpdate\"; // Fork",
+          "<ForkUpdate.Action machine={machine} environments={environments} />"
+        ]
+      }
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
