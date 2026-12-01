@@ -12,7 +12,6 @@ import { buildThreadRouteParams } from "../../../threadRoutes";
 import { Button } from "../../ui/button";
 import { Switch } from "../../ui/switch";
 import { useSettingsScope } from "../SettingsScopeContext";
-import { SettingsSection } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 import { useUpdateScopedSettings } from "../useScopedSettings";
 import { ForkRow } from "./ForkRow";
@@ -90,13 +89,5 @@ export function AssistantRows() {
         />
       ) : null}
     </>
-  );
-}
-
-export function AssistantSettings() {
-  return (
-    <SettingsSection id="assistant-section" title="Assistant">
-      <AssistantRows />
-    </SettingsSection>
   );
 }

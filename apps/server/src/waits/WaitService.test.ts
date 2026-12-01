@@ -33,6 +33,7 @@ const PROJECT = ProjectId.make("project-a");
 const OTHER_PROJECT = ProjectId.make("project-b");
 
 const ON = { waitFor: { enabled: true } } as const;
+const OFF = { waitFor: { enabled: false } } as const;
 /** A wait check with every field, as the settings hold it. */
 const check = {
   argv: ["true"],
@@ -656,7 +657,7 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
           send.sent.map((message) => message.threadId),
           [THREAD],
         );
-      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+      }).pipe(Effect.provide(ServerSettingsService.layerTest(OFF))),
   );
 
   it.effect(
@@ -1282,7 +1283,7 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
         yield* service.runDue();
         assert.strictEqual(send.sent.length, 1);
         assert.strictEqual((yield* storedWaits(filePath))[0]?.state, "delivered");
-      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+      }).pipe(Effect.provide(ServerSettingsService.layerTest(OFF))),
   );
 
   it.effect("runDue on a newer store touches nothing and looks again a minute later", () =>

@@ -1,7 +1,7 @@
 /**
  * Fork: usage pacing (`usagePacingGate`, `usagePacingLowerEffort`, `usagePacing`) and the account
  * order (`accountOrder`) with its per-thread rules (`accountThreadRules`). Pacing is server-wide, so a project screen does not show it; the account
- * order is the one row a project may set for itself ({@link AccountOrderSettings}). Every write is
+ * order is the one row a project may set for itself ({@link AccountOrderProjectRow}). Every write is
  * an ordinary settings patch from the person at the screen; agents cannot change it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
@@ -154,15 +154,6 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
 export function AccountOrderProjectRow() {
   const updateSettings = useUpdateScopedSettings();
   return <AccountOrderRows updateSettings={updateSettings} isProjectScope />;
-}
-
-export function AccountOrderSettings() {
-  const updateSettings = useUpdateScopedSettings();
-  return (
-    <SettingsSection id="account-order-section" title="Account order">
-      <AccountOrderRows updateSettings={updateSettings} isProjectScope />
-    </SettingsSection>
-  );
 }
 
 function AccountOrderRows({

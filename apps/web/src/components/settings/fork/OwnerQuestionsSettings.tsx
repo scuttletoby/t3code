@@ -8,7 +8,7 @@ import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { ownerQuestionRuleText } from "../../fork/ownerQuestions/waitingOnYou.logic";
 import { Switch } from "../../ui/switch";
-import { SettingsRow, SettingsSection } from "../settingsLayout";
+import { SettingsRow } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 
 export function OwnerQuestionsRow() {
@@ -27,13 +27,5 @@ export function OwnerQuestionsRow() {
         />
       }
     />
-  );
-}
-
-export function OwnerQuestionsSettings() {
-  return (
-    <SettingsSection id="owner-questions-section" title="Issues page">
-      <OwnerQuestionsRow />
-    </SettingsSection>
   );
 }

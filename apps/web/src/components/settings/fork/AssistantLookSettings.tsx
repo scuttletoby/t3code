@@ -8,7 +8,7 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { Switch } from "../../ui/switch";
-import { SettingResetButton, SettingsRow, SettingsSection } from "../settingsLayout";
+import { SettingResetButton, SettingsRow } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 
 export function AssistantLookRow() {
@@ -41,13 +41,5 @@ export function AssistantLookRow() {
         />
       }
     />
-  );
-}
-
-export function AssistantLookSettings() {
-  return (
-    <SettingsSection id="assistant-look-section" title="Assistant chat view">
-      <AssistantLookRow />
-    </SettingsSection>
   );
 }

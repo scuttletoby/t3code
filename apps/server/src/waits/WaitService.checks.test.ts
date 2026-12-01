@@ -649,7 +649,14 @@ it.effect("with waits off, check and unit waits never run and the store is not t
     assert.strictEqual(counter.runs, 0);
     assert.deepStrictEqual(store.touched, []);
     assert.strictEqual(store.files.get(filePath), text);
-  }).pipe(Effect.provide(ServerSettingsService.layerTest({ waitChecks: { build: check() } }))),
+  }).pipe(
+    Effect.provide(
+      ServerSettingsService.layerTest({
+        waitFor: { enabled: false },
+        waitChecks: { build: check() },
+      }),
+    ),
+  ),
 );
 
 it.effect("a newer or corrupt store runs no check", () =>

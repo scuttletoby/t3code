@@ -764,7 +764,7 @@ export function AgentSlotsAdvancedRows() {
 }
 
 /** Agent waits and the server's wait checks; a project screen shows only its wait checks. */
-export function WaitsSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
+function WaitsSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
   const updateSettings = useUpdateScopedSettings();
   return (
     <>
@@ -775,7 +775,7 @@ export function WaitsSettings({ isProjectScope }: { readonly isProjectScope: boo
 }
 
 /** Agent slots are environment-wide, so a project screen does not show them. */
-export function AgentSlotsSettings() {
+function AgentSlotsSettings() {
   const updateSettings = useUpdateScopedSettings();
   return <AgentSlotsSection updateSettings={updateSettings} />;
 }
