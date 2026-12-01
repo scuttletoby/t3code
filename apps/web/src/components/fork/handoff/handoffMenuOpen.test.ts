@@ -38,7 +38,8 @@ vi.mock("../../../rpc/atomRegistry", () => ({
 }));
 vi.mock("../../../state/server", () => ({ primaryServerConfigAtom: "primary-config" }));
 vi.mock("../../CustomSnoozeDialog", () => ({ requestCustomSnooze: vi.fn() }));
-vi.mock("react", () => ({
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
   useCallback: (callback: unknown) => callback,
   useMemo: (factory: () => unknown) => factory(),
 }));
@@ -64,6 +65,10 @@ vi.mock("../../../state/entities", () => ({
   useProjects: () => [{ id: "project", environmentId: "primary" }],
 }));
 vi.mock("../../../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
+vi.mock("../../../state/threadHandoff", () => ({
+  openThreadHandoffDialog: vi.fn(),
+  readCanMoveThreads: () => false,
+}));
 vi.mock("../../../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
 vi.mock("../../../state/use-atom-command", () => ({
   useAtomCommand: () => async () => AsyncResult.success(undefined),
