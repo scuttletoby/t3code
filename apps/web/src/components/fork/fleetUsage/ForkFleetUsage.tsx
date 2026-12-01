@@ -1,77 +1,95 @@
 /**
- * Fork (fleet usage, fork issue 1146): at the top of the Usage tab's limits, every provider account
- * across the linked machines, once each, with the machines that use it, each window's room left
- * and reset, and where and how long ago it was read. An account or machine with no fresh answer is
- * grey and says unknown and why. Renders nothing while the server has no linked machine.
+ * Fork (fleet usage, fork issues 1146 & 1553): fold linked-machine usage readings into the
+ * original Usage tab's per-provider pooled bars (one deduped list, no separate card) and render
+ * each account's quiet "read on <machine>" note beneath its provider section. Inert while the
+ * server has no linked machine.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this section is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { cn } from "../../../lib/utils";
-import { fleetUsageView } from "./fleetUsage.logic";
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { useAtomValue } from "@effect/atom-react";
+import { toServerClock } from "@t3tools/client-runtime/clock";
+import type { LimitAccount, LimitPool, LimitPresentations } from "@t3tools/shared/usageLimits";
+
+import { environmentPresentations } from "../../../state/presentation";
+import { providerClients } from "../../settings/providerDriverMeta";
+import { readUsagePagePreferences } from "../../usage/usagePagePreferences";
+import { PROVIDER_PRESENTATION } from "../../usage/usageProviders";
+import { mergeFleetPresentations, type MergedFleetUsage } from "./fleetUsage.logic";
 import { useForkFleetUsage } from "./fleetUsageAtom";
 import { useFleetUsageNow } from "./fleetUsageClock";
 
-export function ForkFleetUsage(props: { readonly now: number }) {
-  // The page's `now` moves only on a limits refresh; this one ticks, so a kept answer ages.
-  const now = useFleetUsageNow(props.now);
-  const view = fleetUsageView(useForkFleetUsage(), now);
-  if (view === null) return null;
+function accountInitials(email: string): string {
+  const [local = "", domain = ""] = email.split("@");
+  return `${local[0] ?? ""}${domain[0] ?? ""}`.toUpperCase() || "?";
+}
+
+function accountLabel(account: LimitAccount): string {
+  if (account.displayName) return account.displayName;
+  if (account.email) return accountInitials(account.email);
+  return providerClients.get(account.driver)?.label ?? String(account.driver);
+}
+
+/**
+ * Merge linked-machine usage readings into `presentations` (freshest reading wins, deduped,
+ * honoring the Usage page's environment and provider filters). Returns `presentations` untouched
+ * and an empty `notes` map when no linked machine exists.
+ */
+export function useFleetUsage(presentations: LimitPresentations, now: number): MergedFleetUsage {
+  const fleet = useForkFleetUsage();
+  // The page's `now` moves only on a limits refresh; this one ticks so a kept answer ages.
+  const fleetNow = useFleetUsageNow(now);
+  const allPresentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
+  const selectedEnvironmentIds =
+    allPresentations.size > 0 && presentations.size < allPresentations.size
+      ? new Set(presentations.keys())
+      : null;
+  const hiddenDrivers = new Set(
+    (readUsagePagePreferences().hiddenProviders ?? []).map(
+      (provider) => PROVIDER_PRESENTATION[provider].driverKind,
+    ),
+  );
+  return mergeFleetPresentations(presentations, fleet, fleetNow, {
+    selectedEnvironmentIds,
+    hiddenDrivers,
+    serverNow: toServerClock,
+  });
+}
+
+/** Quiet per-account reading note ("Read on <machine>, 9 min ago") beneath a provider's bars. */
+export function ReadingNotes({
+  pool,
+  notes,
+}: {
+  readonly pool: LimitPool;
+  readonly notes: ReadonlyMap<string, string>;
+}) {
+  const items = pool.accounts.flatMap((account) => {
+    const note = notes.get(account.key);
+    return note ? [{ account, note }] : [];
+  });
+  if (items.length === 0) return null;
+  const multi = pool.accounts.length > 1;
   return (
-    <section
-      className="space-y-3 rounded-xl border p-4"
-      aria-label="Accounts across linked machines"
-      data-testid="fork-fleet-usage"
+    <ul
+      className="-mt-5 flex flex-col gap-1 text-xs text-muted-foreground"
+      data-testid="fork-fleet-usage-notes"
     >
-      <h2 className="text-sm font-medium">Across linked machines</h2>
-      {view.accounts.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No machine reports a provider account.</p>
-      ) : (
-        <ul className="space-y-3">
-          {view.accounts.map((account) => (
-            <li
-              key={account.key}
-              className={cn("space-y-1", !account.known && "text-muted-foreground/70")}
-              data-testid="fork-fleet-usage-account"
-              data-state={account.known ? "known" : "unknown"}
-            >
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h3 className="text-sm font-medium">{account.title}</h3>
-                <span className="text-xs text-muted-foreground">{account.machinesText}</span>
-              </div>
-              {account.windows.map((window) => (
-                <div key={window.id} className="space-y-0.5">
-                  <div className="flex justify-between gap-3 text-sm text-muted-foreground">
-                    <span>{window.label}</span>
-                    <span>
-                      {window.left}% left{window.resetText ? ` · ${window.resetText}` : ""}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full rounded-full bg-primary"
-                      style={{ width: `${window.left}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
-              <p className="text-xs text-muted-foreground" data-testid="fork-fleet-usage-detail">
-                {account.detail}
-              </p>
-            </li>
-          ))}
-        </ul>
-      )}
-      <ul className="space-y-0.5 border-t pt-2 text-xs" aria-label="Machines">
-        {view.machines.map((machine) => (
-          <li
-            key={machine.environmentId}
-            className={machine.known ? "text-muted-foreground" : "text-muted-foreground/70"}
-            data-testid="fork-fleet-usage-machine"
-            data-state={machine.known ? "answered" : "unknown"}
-          >
-            {machine.text}
-          </li>
-        ))}
-      </ul>
-    </section>
+      {items.map(({ account, note }) => (
+        <li
+          key={account.key}
+          className="flex min-w-0 flex-wrap items-baseline gap-x-1.5"
+          data-testid="fork-fleet-usage-note"
+        >
+          {multi ? (
+            <>
+              <span className="font-medium text-foreground/80">{accountLabel(account)}</span>
+              <span aria-hidden>·</span>
+              <span>read {note}</span>
+            </>
+          ) : (
+            <span>Read {note}</span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
