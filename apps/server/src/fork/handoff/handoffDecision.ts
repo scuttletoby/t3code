@@ -21,6 +21,16 @@ export const HANDOFF_IDLE_LEAD_MS: Readonly<Record<HandoffSource, number>> = {
  */
 const HANDOFF_MIN_GROWTH_TOKENS = 30_000;
 
+/**
+ * The size at which a threshold (`sizeTokens` or `idleTokens`) is due: a fresh session is due only
+ * once it grew `HANDOFF_MIN_GROWTH_TOKENS` past its own start (`startTokens`).
+ */
+export function handoffDueAt(threshold: number, startTokens: number | undefined): number {
+  return startTokens !== undefined && Number.isFinite(startTokens)
+    ? Math.max(threshold, startTokens + HANDOFF_MIN_GROWTH_TOKENS)
+    : threshold;
+}
+
 /** `turn-end`: a run finished. `idle-timer`: the timer set at a turn end fired. `asked`: a person. */
 export type HandoffTrigger = "turn-end" | "idle-timer" | "asked";
 
@@ -130,11 +140,9 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   const cacheExpiresAtMs = finite(facts.cacheExpiresAtMs);
   if (size === undefined && !asked) return skip("no-size");
   if (size !== undefined && size < HANDOFF_MIN_TOKENS) return skip("too-small");
-  const start = finite(facts.startTokens);
   // A threshold at or under a fresh session's start would hand off again at once: it is due only
   // once the session grew a real amount past its own start.
-  const dueAt = (threshold: number) =>
-    start === undefined ? threshold : Math.max(threshold, start + HANDOFF_MIN_GROWTH_TOKENS);
+  const dueAt = (threshold: number) => handoffDueAt(threshold, facts.startTokens);
 
   const handoff = (reason: HandoffReason): HandoffDecision =>
     facts.blockers.length > 0

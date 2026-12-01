@@ -42,8 +42,15 @@ describe("handoffDecision: when", () => {
     expect(handoffDecision(facts({ usedTokens: 150_000 }))).toMatchObject({ reason: "size" });
     // A fresh session is due once it grew the minimum past its own start (130K + 30K).
     expect(handoffDecision(facts({ startTokens: 130_000 }))).toMatchObject({ reason: "size" });
+    // A non-finite start size counts as missing and falls back to the plain thresholds.
+    expect(handoffDecision(facts({ usedTokens: 150_000, startTokens: Number.NaN }))).toMatchObject({
+      reason: "size",
+    });
     const timer = idle({ trigger: "idle-timer", cacheExpiresAtMs: NOW + 3 * MINUTE });
     expect(handoffDecision({ ...timer, startTokens: 50_000 })).toMatchObject({ reason: "idle" });
+    expect(handoffDecision({ ...timer, startTokens: Number.NaN })).toMatchObject({
+      reason: "idle",
+    });
   });
 
   it.each<[string, HandoffBlocker]>([
@@ -119,6 +126,7 @@ describe("handoffDecision: when", () => {
     expect(asked({ usedTokens: 20_000 })).toEqual({ kind: "handoff", reason: "asked", ...IDS });
     expect(asked({ usedTokens: undefined })).toMatchObject({ reason: "asked" });
     expect(asked({ usedTokens: 19_999 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(asked({ usedTokens: 80_000, startTokens: 75_000 })).toMatchObject({ reason: "asked" });
     expect(asked({ blockers: [{ kind: "run-active" }] })).toMatchObject({ kind: "wait" });
     // A person may hand off after a failed run; T3 never does unasked.
     expect(asked({ lastRun: { ...run, state: "failed" } })).toMatchObject({ kind: "handoff" });
@@ -139,6 +147,9 @@ describe("handoffDecision: before the account runs out (the account order)", () 
     });
     // Over the backstop it is a size handoff, as before.
     expect(due({ usedTokens: 160_000 })).toMatchObject({ reason: "size" });
+    // Before 30K growth past its start, an account move still runs (even above the raw backstop).
+    expect(due({ startTokens: 75_000 })).toMatchObject({ reason: "account" });
+    expect(due({ usedTokens: 160_000, startTokens: 140_000 })).toMatchObject({ reason: "account" });
   });
 
   it("waits on a busy thread, and keeps every never rule", () => {

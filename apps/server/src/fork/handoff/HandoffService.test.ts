@@ -18,6 +18,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
@@ -1117,17 +1118,48 @@ describe("HandoffService", () => {
             state.data = { ...state.data, providerTurns: projection({ usedTokens }).providerTurns };
         });
 
+    const freshPastBackstop = () => {
+      const attempt = RunAttemptId.make("attempt-handoff");
+      const base160 = projection({ usedTokens: 160_000 });
+      return {
+        ...base160,
+        runs: [
+          run({
+            id: RunId.make("run-0"),
+            ordinal: 1,
+            userMessageId: MessageId.make(`handoff:${threadId}:run-0`),
+            activeAttemptId: attempt,
+          }),
+          run({ ordinal: 2 }),
+        ],
+        providerTurns: [
+          {
+            ...base160.providerTurns[0]!,
+            id: ProviderTurnId.make("provider-turn-0"),
+            runAttemptId: attempt,
+            ordinal: 1,
+            tokenUsage: { usedTokens: 140_000, updatedAt: "2026-01-01T00:00:00.000Z" },
+          },
+          { ...base160.providerTurns[0]!, ordinal: 2 },
+        ],
+      };
+    };
+
     it.effect.each([
-      ["at its limit", 100],
-      ["unread (stale)", "stale"],
+      ["at its limit", 100, undefined],
+      ["unread (stale)", "stale", undefined],
+      ["at its limit on a fresh session past the raw backstop", 100, freshPastBackstop],
     ] as const)(
       "the other account %s by the send: the old session carries on, no fresh session on the spent one",
-      ([, other]) =>
+      ([, other, data]) =>
         Effect.gen(function* () {
-          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          const state: Parameters<typeof harness>[0] = {
+            ...spentThread,
+            ...(data === undefined ? {} : { data: data() }),
+          };
           state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: other });
           const { sent, emit, moves } = yield* harness(state);
-          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* emit(runUpdated(state.data.runs.at(-1)!), "readThread", 1);
           yield* settle;
           yield* emit(null, "handOffWhenDue", 1);
           expect(writes(sent)).toHaveLength(1);

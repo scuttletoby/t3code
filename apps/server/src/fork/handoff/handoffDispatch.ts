@@ -44,9 +44,14 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
     },
   );
   // The fresh session's first turns (its handoff run's): their size is the session's start size.
-  const startAttempt = sessionStartRun(records.runs)?.activeAttemptId ?? null;
+  const startRun = sessionStartRun(records.runs);
+  const startAttempt =
+    thread.activeProviderThreadId !== null &&
+    startRun?.providerThreadId === thread.activeProviderThreadId
+      ? startRun.activeAttemptId
+      : null;
   const startTurns =
-    startAttempt === null || active.length === 0
+    startAttempt === null
       ? []
       : (yield* projections.getThreadRecords(threadId, ["providerTurns"], {
           providerTurnAttemptIds: [startAttempt],

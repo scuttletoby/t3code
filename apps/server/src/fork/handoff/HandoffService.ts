@@ -67,6 +67,7 @@ import {
   type HandoffTrigger,
   handoffAtTurnEnd,
   handoffDecision,
+  handoffDueAt,
 } from "./handoffDecision.ts";
 import { leaveLine } from "../agentSlotRoutes.ts";
 import {
@@ -576,8 +577,13 @@ export const make = Effect.gen(function* () {
     // stale or spent during the write turn) sends nothing below the size backstop: a fresh
     // session on the spent account is what it was to avoid. The old session carries on.
     if (reason === "account" && read.account?.due !== true) {
-      const size = handoffThreadFacts(read.records).usedTokens;
-      if (size === undefined || !Number.isFinite(size) || size < read.settings.sizeTokens) {
+      const facts = handoffThreadFacts(read.records);
+      const size = facts.usedTokens;
+      if (
+        size === undefined ||
+        !Number.isFinite(size) ||
+        size < handoffDueAt(read.settings.sizeTokens, facts.startTokens)
+      ) {
         yield* Effect.logInfo(
           "handoff not sent: the account order no longer moves the new session; the old session carries on",
           {
@@ -980,14 +986,17 @@ export const make = Effect.gen(function* () {
           },
         );
       }
-      const size = handoffThreadFacts(read.records).usedTokens;
+      const facts = handoffThreadFacts(read.records);
+      const size = facts.usedTokens;
       // Found after a restart: a write turn marked `:fallback` was started where the fallback
       // follows its failure (and its failure is quiet for that), so it gets it; else the size
       // decides.
       const trigger =
         reason ??
         (parsed.fallback ||
-        (size !== undefined && Number.isFinite(size) && size >= read.settings.sizeTokens)
+        (size !== undefined &&
+          Number.isFinite(size) &&
+          size >= handoffDueAt(read.settings.sizeTokens, facts.startTokens))
           ? "size"
           : "idle");
       if (!agent.ok) {
