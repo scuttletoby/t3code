@@ -108,7 +108,7 @@
         },
         {
           "name": "Finish installing browser secret helper build libraries",
-          "digest": "f4047c9d5eb47c6f"
+          "digest": "867022ffa4c417e7"
         },
         {
           "name": "Build desktop pipeline",
@@ -193,7 +193,7 @@
         },
         {
           "name": "Finish installing browser secret helper build libraries",
-          "digest": "939804bc6530a921"
+          "digest": "1b93f3c1ebee5242"
         },
         {
           "name": "Test",

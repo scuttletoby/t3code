@@ -352,6 +352,7 @@ const HELD_LINES = [
   "Automatic project pull held (--hold-work)",
   "Startup analytics heartbeat held (--hold-work)",
   "Remote delegated task follower held (--hold-work)",
+  "Thread handoff worker held (--hold-work)",
   "T3 Connect held (--hold-work)",
   "Agent activity publishing held (--hold-work)",
 ];
@@ -377,7 +378,12 @@ const CONNECT_SPANS = [
 ];
 
 /** The spans that show a hold was not kept: each runs only when its part starts. */
-const HELD_SPANS = ["autoPullProjects", "RemoteDelegation.followOnce", ...CONNECT_SPANS];
+const HELD_SPANS = [
+  "autoPullProjects",
+  "RemoteDelegation.followOnce",
+  "ThreadHandoff.settle",
+  ...CONNECT_SPANS,
+];
 
 /**
  * Spans only the fork's own server layers make while built (fork/forkLayers.ts). A server.ts that
@@ -547,7 +553,22 @@ const seedThreads = (dbPath: string, nowMs: number, activityRoot: string) => {
       },
     });
     const store = yield* ProjectionStore.ProjectionStoreV2;
+    const moving = thread("moving", twoHoursAgo);
     for (const event of [
+      {
+        ...moving,
+        payload: {
+          ...moving.payload,
+          handoff: {
+            state: "pending",
+            handoffId: "hold-work-move",
+            environmentId: EnvironmentId.make("environment-hold-work-remote"),
+            label: "Test link",
+            projectId,
+            acceptedAt: iso(-60_000),
+          },
+        },
+      },
       thread("finished", at(-5 * 60_000), activityProjectId),
       runEvent("finished", finished, "run.created"),
       thread("mid-turn", twoHoursAgo),
@@ -680,7 +701,12 @@ const seed = async (root: string, relayUrl: string) => {
   }
   NodeFS.writeFileSync(
     NodePath.join(stateDir, "settings.json"),
-    JSON.stringify({ waitFor: { enabled: true }, autoResumeLimitedThreads: true }),
+    JSON.stringify({
+      waitFor: { enabled: true },
+      autoResumeLimitedThreads: true,
+      // The copy's work gate is under test. Host load must not block work after a normal boot.
+      agentSlots: { enabled: false, mode: "fixed" },
+    }),
   );
   // The child server reads the real clock, so the seed is dated from it (due, overdue, expired).
   const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
@@ -759,6 +785,7 @@ interface Snapshot {
   readonly sessions: number;
   readonly waits: ReadonlyArray<{ readonly id: string; readonly state: string }>;
   readonly remoteTask: Record<string, unknown>;
+  readonly handoffState: string;
   readonly connect: Record<string, string>;
 }
 
@@ -805,6 +832,12 @@ const snapshot = (paths: { stateDir: string; dbPath: string }): Snapshot => {
          WHERE subagent_id = 'node:hold-work:remote-task'`,
       )
       .get() as Record<string, unknown>,
+    handoffState: db
+      .prepare(
+        `SELECT json_extract(payload_json, '$.handoff.state') AS state
+         FROM orchestration_v2_projection_threads WHERE thread_id = 'thread:hold-work:moving'`,
+      )
+      .get()?.state as string,
     // Every Connect file in the copy, by name, so a written, changed or removed one shows.
     connect: Object.fromEntries(
       NodeFS.readdirSync(NodePath.join(paths.stateDir, "secrets"))
@@ -857,6 +890,7 @@ describe("serve --hold-work on a seeded home", () => {
 
       expect(Object.keys(seeded.connect)).toHaveLength(8);
       expect(seeded.remoteTask).toBeDefined();
+      expect(seeded.handoffState).toBe("pending");
 
       // A home linked before held copies were marked: no marker until it boots held.
       const marker = NodePath.join(root, "t3", HoldWorkConnect.HELD_COPY_MARKER_FILE);
@@ -918,6 +952,7 @@ describe("serve --hold-work on a seeded home", () => {
       expect(HELD_SPANS.filter((name) => heldSpans.names.has(name))).toEqual([]);
       expect(afterHeld.connect).toEqual(seeded.connect);
       expect(afterHeld.remoteTask).toEqual(seeded.remoteTask);
+      expect(afterHeld.handoffState).toBe("pending");
       expect(
         afterHeld.effects.find((row) => row.effect_id === "effect:hold-work:continue"),
       ).toEqual(seeded.effects[0]);
@@ -964,6 +999,8 @@ describe("serve --hold-work on a seeded home", () => {
             ) &&
             heartbeats(remote).length > 0 &&
             spans.has("RemoteDelegation.followOnce") &&
+            spans.has("ThreadHandoff.settle") &&
+            now.handoffState === "failed" &&
             // The seeded turns asked the orchestration layer for their adapter (each such span
             // ends after the instance read inside it), so the check below has its spans.
             TURN_CHECK_READERS.every((name) => spans.has(name)) &&

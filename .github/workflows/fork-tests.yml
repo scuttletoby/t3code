@@ -552,8 +552,6 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-grok/src/client.ts
-            /packages/provider-grok/src/server/adapter.ts
             /packages/provider-kiro/src/client.ts
             /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
@@ -734,8 +732,6 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-grok/src/client.ts
-            /packages/provider-grok/src/server/adapter.ts
             /packages/provider-kiro/src/client.ts
             /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
@@ -841,8 +837,6 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-grok/src/client.ts
-            /packages/provider-grok/src/server/adapter.ts
             /packages/provider-kiro/src/client.ts
             /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
@@ -1221,21 +1215,11 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
         timeout-minutes: 5
         run: |
-          until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
+          # Give up before the step timeout so a stuck install still prints its log.
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/apt-status")"
-
-      # The wait above has no output of its own when it times out (a stalled mirror, 2026-11-29):
-      # show what apt was doing. A finished install already printed its whole log, so this stays quiet then.
-      - name: Show the browser secret helper install log after a timeout
-        if: ${{ !cancelled() && steps.apt.outcome == 'failure' }}
-        timeout-minutes: 1
-        run: |
-          if test -s "$RUNNER_TEMP/apt-status"; then exit 0; fi
-          echo "::error::The browser secret helper install did not finish in 5 minutes; the last lines of its log:"
-          tail -n 60 "$RUNNER_TEMP/apt.log" 2>/dev/null || echo "(no apt.log)"
-          echo "apt processes still running:"
-          pgrep -a 'apt|dpkg|http' || echo "(none)"
 
       - name: Build desktop pipeline
         id: build
@@ -1432,21 +1416,11 @@ jobs:
         if: steps.shard.outputs.any == 'true'
         timeout-minutes: 5
         run: |
-          until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
+          # Give up before the step timeout so a stuck install still prints its log.
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/apt-status")"
-
-      # The wait above has no output of its own when it times out (a stalled mirror, 2026-11-29):
-      # show what apt was doing. A finished install already printed its whole log, so this stays quiet then.
-      - name: Show the browser secret helper install log after a timeout
-        if: ${{ failure() && steps.apt.outcome == 'failure' }}
-        timeout-minutes: 1
-        run: |
-          if test -s "$RUNNER_TEMP/apt-status"; then exit 0; fi
-          echo "::error::The browser secret helper install did not finish in 5 minutes; the last lines of its log:"
-          tail -n 60 "$RUNNER_TEMP/apt.log" 2>/dev/null || echo "(no apt.log)"
-          echo "apt processes still running:"
-          pgrep -a 'apt|dpkg|http' || echo "(none)"
 
       # Fork only, as upstream's Test Server: Vitest's module cache (transformed files, keyed
       # inside by each file's content, the config and Vitest's version), saved only by pushes
