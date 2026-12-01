@@ -7,7 +7,9 @@ memory left, until nothing more fits ([Placement by memory](#placement-by-memory
 slots that stay idle with nothing ready for them make the filler tell the parent. A PR that items wait on and whose CI
 check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-One file, Python 3 standard library only: `bin/slot-filler`. Tests: `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
+`common/t3_codex_usage.py` inside the kit next to `bin/` when copying it out.
+Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
 
@@ -487,6 +489,51 @@ checkout:
 - Slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
+
+## Codex queue items
+
+Set `"provider": "codex"` on a queue or backlog item to use that machine's
+`machines.<name>.providers.codex` instance. Supply `model` and `effort` to choose a model and reasoning
+effort, or omit either to let T3 select it. A machine without a Codex mapping is skipped for that item.
+Items with no `provider` use the existing account selection.
+
+```json
+{
+  "id": "fix-login",
+  "title": "Fix the login retry",
+  "kind": "writer",
+  "brief": "/abs/path/brief.md",
+  "provider": "codex",
+  "model": "<codex model id>",
+  "effort": "high"
+}
+```
+
+Add these fields to the local filler config and replace the example instance IDs with the IDs for those
+environments. Keep the rest of each machine's config.
+
+```json
+{
+  "machines": {
+    "local": { "providers": { "codex": "codex_local_example" } },
+    "linked": {
+      "environmentId": "<linked environment id>",
+      "providers": { "codex": "codex_linked_example" }
+    }
+  },
+  "usage": { "guardConfig": "~/.config/usage-guard/config.json" }
+}
+```
+
+The [usage guard config](../agent-guards/README.md#usage-guard) supplies `unsupportedCooldownHours` (4 by
+default), the local meter and database paths, and `remoteCodexUsage` for linked environments. The same
+fields can be set directly in the filler's `usage` object. When the instance's cache reports unsupported
+usage with no windows, a typed usage-limit failure on that instance holds new starts until the cooldown
+expires. The cooldown uses the failed run's completion time and works without a reported reset time.
+
+A pending Codex start keeps its original target across filler restarts and mapping edits. While the
+instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
+any start that T3 has yet to record.
 
 ## The state question
 
