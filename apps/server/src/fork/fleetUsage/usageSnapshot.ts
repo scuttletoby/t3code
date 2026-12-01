@@ -208,7 +208,12 @@ export const readSnapshot = Effect.fn("ForkFleetUsage.readSnapshot")(function* (
           ? read
           : { ...read, key };
     const seen = byKey.get(reading.key);
-    if (seen === undefined || Date.parse(reading.checkedAt) > Date.parse(seen.checkedAt))
+    const seenTime = seen === undefined ? Number.NaN : Date.parse(seen.checkedAt);
+    const nextTime = Date.parse(reading.checkedAt);
+    if (
+      seen === undefined ||
+      (Number.isFinite(nextTime) && (!Number.isFinite(seenTime) || nextTime > seenTime))
+    )
       byKey.set(reading.key, reading);
   }
   const snapshot: ForkUsageSnapshot = {

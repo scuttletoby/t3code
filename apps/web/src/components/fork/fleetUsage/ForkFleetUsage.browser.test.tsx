@@ -1,6 +1,15 @@
-// Fork (fleet usage, fork issue 1146): the Usage tab's fleet list in a browser, with the server's
-// answer faked. Each test names the question it answers.
-import type { ForkFleetUsageAnswer } from "@t3tools/contracts";
+// Fork (fleet usage, fork issues 1146 & 1553): the original UsageLimitsPooled bars with linked
+// machines folded in (one deduped list, quiet reading notes, no separate fleet card).
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ForkFleetUsageAnswer,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
+import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import "~/index.css";
@@ -9,23 +18,68 @@ import { act, fakeTimers, render } from "../../../../test/render";
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const MINUTE = 60_000;
 
-const state = vi.hoisted(() => ({ answer: null as unknown }));
+const state = vi.hoisted(() => ({ answer: null as ForkFleetUsageAnswer | null }));
+const emptyPresentationsAtom = vi.hoisted(() => ({ atom: null as unknown }));
 
 vi.mock(import("./fleetUsageAtom"), () => ({
   useForkFleetUsage: (() =>
     state.answer === null ? null : { answer: state.answer, receivedAt: NOW }) as never,
 }));
 
-import { ForkFleetUsage } from "./ForkFleetUsage";
+vi.mock(import("../../../state/presentation"), () => ({
+  environmentPresentations: {
+    get presentationsWithProvidersAtom() {
+      return (emptyPresentationsAtom.atom ??= Atom.make(new Map()));
+    },
+  } as never,
+}));
+
+import { UsageLimitsPooled } from "../../usage/UsageLimitsPooled";
+
+const hashShared = (identity: string) =>
+  bytesToHex(sha256(new TextEncoder().encode(`t3-fleet-usage\n${identity}`))).slice(0, 32);
+
+const deskId = EnvironmentId.make("here");
+const laptopId = EnvironmentId.make("b");
+const buildId = EnvironmentId.make("c");
+
+const directClaude: ServerProvider = {
+  instanceId: ProviderInstanceId.make("claude"),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  displayName: "Claude",
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated", email: "person@example.com", label: "Max" },
+  checkedAt: new Date(NOW - 10 * MINUTE).toISOString(),
+  models: [],
+  slashCommands: [],
+  skills: [],
+  usageLimits: {
+    checkedAt: new Date(NOW - 10 * MINUTE).toISOString(),
+    windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 70 }],
+  },
+};
+
+const directPresentations = new Map([
+  [
+    deskId,
+    {
+      entry: { target: { label: "Desk" } },
+      serverConfig: { providers: [directClaude] },
+    },
+  ],
+]);
 
 const fleet: ForkFleetUsageAnswer = {
   answeredAt: NOW,
   linked: true,
   machines: [
-    { environmentId: "here" as never, label: "Desk", here: true, state: "answered" },
-    { environmentId: "b" as never, label: "Laptop", here: false, state: "answered" },
+    { environmentId: deskId, label: "Desk", here: true, state: "answered" },
+    { environmentId: laptopId, label: "Laptop", here: false, state: "answered" },
     {
-      environmentId: "c" as never,
+      environmentId: buildId,
       label: "Build box",
       here: false,
       state: "unknown",
@@ -34,27 +88,35 @@ const fleet: ForkFleetUsageAnswer = {
   ],
   accounts: [
     {
-      key: "shared",
+      key: hashShared("claudeAgent:person@example.com"),
       driver: "claudeAgent",
       name: "Claude",
       plan: "Max",
       machines: [
-        { environmentId: "here" as never, label: "Desk" },
-        { environmentId: "b" as never, label: "Laptop" },
+        { environmentId: deskId, label: "Desk" },
+        { environmentId: laptopId, label: "Laptop" },
       ],
       state: "known",
-      readFrom: { environmentId: "b" as never, label: "Laptop" },
+      readFrom: { environmentId: laptopId, label: "Laptop" },
       ageMs: 2 * MINUTE,
-      windows: [
-        { id: "session", kind: "session", label: "Session", usedPercent: 25 },
-        { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 60 },
-      ],
+      windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 25 }],
     },
     {
-      key: "stale",
+      key: "remote-codex",
       driver: "codex",
       name: "Codex",
-      machines: [{ environmentId: "c" as never, label: "Build box" }],
+      plan: "Plus",
+      machines: [{ environmentId: laptopId, label: "Laptop" }],
+      state: "known",
+      readFrom: { environmentId: laptopId, label: "Laptop" },
+      ageMs: 4 * MINUTE,
+      windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+    },
+    {
+      key: "stale-cursor",
+      driver: "cursor",
+      name: "Cursor",
+      machines: [{ environmentId: buildId, label: "Build box" }],
       state: "unknown",
       reason: "Build box did not answer: The linked environment stopped answering.",
       windows: [],
@@ -62,87 +124,74 @@ const fleet: ForkFleetUsageAnswer = {
   ],
 };
 
-/** The section's own clock (a minute ticker) on fake time, starting when the answer arrived. */
 const atNow = (): Disposable => {
   const timers = fakeTimers();
   vi.setSystemTime(NOW);
   return timers;
 };
 
-describe("ForkFleetUsage", () => {
-  it("renders nothing with no linked machine, so the tab is as it always was", async () => {
+describe("UsageLimitsPooled with linked machines", () => {
+  it("leaves the original list untouched and shows no reading notes when unlinked", async () => {
     using _timers = atNow();
     state.answer = { ...fleet, linked: false };
-    const screen = await render(<ForkFleetUsage now={NOW} />);
-    expect(document.querySelector("[data-testid=fork-fleet-usage]")).toBeNull();
-    await screen.unmount();
-    state.answer = null;
-    const empty = await render(<ForkFleetUsage now={NOW} />);
-    expect(document.querySelector("[data-testid=fork-fleet-usage]")).toBeNull();
-    await empty.unmount();
-  });
-
-  it("shows a shared account once, with both machines and where it was read", async () => {
-    using _timers = atNow();
-    state.answer = fleet;
-    const screen = await render(<ForkFleetUsage now={NOW} />);
-    const accounts = document.querySelectorAll("[data-testid=fork-fleet-usage-account]");
-    expect(accounts).toHaveLength(2);
-    const shared = accounts[0]!;
-    expect(shared.getAttribute("data-state")).toBe("known");
-    expect(shared.textContent).toContain("Claude · Max");
-    expect(shared.textContent).toContain("Used on Desk, Laptop");
-    expect(shared.textContent).toContain("75% left");
-    expect(shared.textContent).toContain("40% left");
-    expect(shared.textContent).toContain("Read 2 min ago on Laptop");
-    await screen.unmount();
-  });
-
-  it("shows an unreachable machine's account grey and unknown with why, never 0 or 100", async () => {
-    using _timers = atNow();
-    state.answer = fleet;
-    const screen = await render(<ForkFleetUsage now={NOW} />);
-    const stale = document.querySelectorAll("[data-testid=fork-fleet-usage-account]")[1]!;
-    expect(stale.getAttribute("data-state")).toBe("unknown");
-    expect(stale.textContent).toContain(
-      "Unknown: Build box did not answer: The linked environment stopped answering.",
+    await using screen = await render(
+      <UsageLimitsPooled presentations={directPresentations} now={NOW} />,
     );
-    expect(stale.textContent).not.toMatch(/\d+% left/);
-    const machines = [...document.querySelectorAll("[data-testid=fork-fleet-usage-machine]")];
-    expect(machines.map((machine) => machine.getAttribute("data-state"))).toEqual([
-      "answered",
-      "answered",
-      "unknown",
-    ]);
-    expect(machines[2]?.textContent).toBe(
-      "Build box: unknown. The linked environment stopped answering.",
-    );
-    await screen.unmount();
+    await expect.element(screen.getByText("30%").first()).toBeVisible();
+    expect(document.querySelector("[data-testid=fork-fleet-usage]")).toBeNull();
+    expect(document.querySelector("[data-testid=fork-fleet-usage-notes]")).toBeNull();
   });
 
-  // A refresh failed (the server restarted onto a version without the request): the atom keeps
-  // the last answer as received at NOW, and the page's own `now` does not move. Past 30 minutes,
-  // does the row stop showing its old numbers?
-  it("shows a kept answer too old once its own clock passes 30 minutes, with no numbers", async () => {
+  it("folds shared and remote-only accounts into the original bars with quiet notes and no separate card", async () => {
     using _timers = atNow();
     state.answer = fleet;
-    const screen = await render(<ForkFleetUsage now={NOW} />);
-    const before = document.querySelectorAll("[data-testid=fork-fleet-usage-account]")[0]!;
-    expect(before.getAttribute("data-state")).toBe("known");
+    await using screen = await render(
+      <UsageLimitsPooled presentations={directPresentations} now={NOW} />,
+    );
+
+    // No separate fleet card.
+    expect(document.querySelector("[data-testid=fork-fleet-usage]")).toBeNull();
+    expect(screen.getByText("Across linked machines").query()).toBeNull();
+
+    // Shared Claude account shows once with Laptop's fresher 75% left (not Desk's stale 30%).
+    await expect.element(screen.getByText("75%").first()).toBeVisible();
+    expect(screen.getByText("30%").query()).toBeNull();
+
+    // Remote-only Codex account shows in the original bars with 60% left.
+    await expect.element(screen.getByText("60%").first()).toBeVisible();
+
+    // Quiet reading notes identify where and when each account was read.
+    const notes = [...document.querySelectorAll("[data-testid=fork-fleet-usage-note]")].map(
+      (el) => el.textContent,
+    );
+    expect(notes).toContain("Read on Laptop, 2 min ago");
+    expect(notes).toContain("Read on Laptop, 4 min ago");
+
+    // Unreachable machine's Cursor account shows as a notice with no bar.
+    await expect
+      .element(
+        screen.getByText(/Build box did not answer: The linked environment stopped answering\./),
+      )
+      .toBeVisible();
+  });
+
+  it("stops showing stale remote numbers once a kept fleet answer ages past 30 minutes", async () => {
+    using _timers = atNow();
+    state.answer = fleet;
+    await using screen = await render(
+      <UsageLimitsPooled presentations={directPresentations} now={NOW} />,
+    );
+    await expect.element(screen.getByText("60%").first()).toBeVisible();
+
+    vi.setSystemTime(NOW + 31 * MINUTE);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(31 * MINUTE);
+      await vi.advanceTimersByTimeAsync(MINUTE);
     });
-    const shared = document.querySelectorAll("[data-testid=fork-fleet-usage-account]")[0]!;
-    expect(shared.getAttribute("data-state")).toBe("unknown");
-    expect(shared.textContent).toContain("Last read 33 min ago on Laptop, too old to show.");
-    expect(shared.textContent).not.toMatch(/\d+% left/);
-    const machines = [...document.querySelectorAll("[data-testid=fork-fleet-usage-machine]")];
-    expect(machines.map((machine) => machine.getAttribute("data-state"))).toEqual([
-      "unknown",
-      "unknown",
-      "unknown",
-    ]);
-    expect(machines[0]?.textContent).toBe("Desk (this server): not refreshed for 31 min.");
-    await screen.unmount();
+
+    // Remote-only Codex drops out of the bars and surfaces its stale reason instead.
+    expect(screen.getByText("60%").query()).toBeNull();
+    await expect
+      .element(screen.getByText(/Last read 36 min ago on Laptop, too old to show\./))
+      .toBeVisible();
   });
 });
