@@ -41,7 +41,10 @@ is needed only for a linked Codex target.
 
 `cacheDir` and `stateDatabase` default to the paths shown. The remote command runs
 [`t3_codex_usage.py`](../common/t3_codex_usage.py) under a user with read access to that T3 server's
-cache and database. Use `--t3-home` to give the reader a different T3 base directory. The command
+cache and database. T3 opens `statev2.sqlite` in WAL mode. With `mode=ro`, the reader still needs
+access to the `-wal` and `-shm` sidecar files. SQLite may need to write to `-shm` or create the
+sidecars in `userdata/` if they are missing. See [SQLite's WAL permissions](https://sqlite.org/wal.html#read_only_databases).
+Use `--t3-home` to give the reader a different T3 base directory. The command
 receives the target instance on stdin and returns the usage decision as JSON. It must complete
 within five seconds. The command can use any transport that passes stdin and stdout through.
 

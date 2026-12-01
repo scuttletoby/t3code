@@ -2478,6 +2478,8 @@ class Filler:
             hold = self.usage(machine, codex_target['providerInstanceId'], '', codex_target)
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != current or bool(hold)
+        if retry and not look_only:
+            self.note(f'inflight/{it["id"]}', f'asking again for {it["id"]} on {machine} (request {rid}) after a stop')
         key = f'start/{it["id"]}/{machine}'
         # A retry resends the text its first try checked. A new start, or a marker from before the text was kept,
         # is checked in full (a left-over marker stays when that fails: what it asked may have started).
@@ -2677,8 +2679,6 @@ class Filler:
                     self.note(f'inflight/{iid}', f'waiting {iid}: its start on {machine} has no clear answer yet; '
                               f'{why}')
                     continue
-                self.note(f'inflight/{iid}', f'asking again for {iid} on {machine} (request {intent["requestId"]}) '
-                          'after a stop')
             if self.start(intent['item'], machine) == 'parent_missing':
                 self.ask_parent(parent)['gone'] = True      # its other items wait too; other parents' go on
         return bool(paths)

@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 DEFAULT_COOLDOWN_HOURS = 4
+FUTURE_SKEW_S = 60
 CONFIG_KEYS = ('unsupportedCooldownHours', 'stateDatabase', 'remoteCodexUsage')
 METER_KEYS = ('unsupportedCooldownHours', 'maxUsedPercentByAccount', 'maxUsedPercent', 'maxAgeMinutes')
 
@@ -28,6 +29,8 @@ def read_time(value):
 def last_limit_stop(database, instance, since, now):
     # The per-run instance survives later provider switches. Use the same typed root failure
     # and partial index predicate as T3's getLimitRecoveryCandidates, including stops without resetAt.
+    # Linked hosts and the caller can differ slightly. Include recent stops within that skew.
+    latest = now + timedelta(seconds=FUTURE_SKEW_S)
     uri = Path(database).expanduser().resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
         return db.execute("""
@@ -52,14 +55,14 @@ def last_limit_stop(database, instance, since, now):
               )
             ORDER BY julianday(run.completed_at) DESC
             LIMIT 1
-        """, (instance, since.isoformat(), now.isoformat())).fetchone()
+        """, (instance, since.isoformat(), latest.isoformat())).fetchone()
 
 
 def local_problem(cfg, instance, now, home=Path('~/.t3')):
     if not valid_instance_id(instance):
         return 'invalid Codex provider instance id'
-    cache = Path(cfg.get('cacheDir') or home / 'caches').expanduser()
     try:
+        cache = Path(cfg.get('cacheDir') or home / 'caches').expanduser()
         usage = json.loads((cache / (instance + '.json')).read_text(encoding='utf-8'))['usageLimits']
         windows = usage.get('windows') or []
         unsupported = not windows and (usage.get('unavailable') or {}).get('reason') == 'unsupported'

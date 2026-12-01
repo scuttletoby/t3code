@@ -41,13 +41,20 @@ def main():
         check(cfg, t)
 
 def target_of(inp):
-    tgt = inp.get("target") or {}
+    tgt = inp.get("target", {})
+    if isinstance(tgt, str):
+        try:
+            tgt = json.loads(tgt)
+        except ValueError:
+            refuse("target is invalid JSON: start refused")
+    if not isinstance(tgt, dict):
+        refuse("target must be an object: start refused")
     env = tgt.get("environmentId") or inp.get("environmentId")
     prov = tgt.get("providerInstanceId") or inp.get("providerInstanceId")
     ms = inp.get("modelSelection") or {}
-    prov = prov or ms.get("providerInstanceId") or ms.get("instanceId")
+    prov = prov or ms.get("providerInstanceId") or ms.get("instanceId") or ms.get("provider")
     model = tgt.get("model") or inp.get("model") or ms.get("model") or ""
-    return env, prov, model
+    return env, prov, model, tgt.get("driverKind")
 
 
 def provider_for(cfg, env, prov, model):
@@ -70,8 +77,7 @@ def provider_for(cfg, env, prov, model):
     return prov, model
 
 def check(cfg, inp):
-    env, prov, model = target_of(inp)
-    driver = (inp.get("target") or {}).get("driverKind")
+    env, prov, model, driver = target_of(inp)
     now = datetime.datetime.now(datetime.timezone.utc)
     if driver == "codex" and not prov:
         refuse("name target.providerInstanceId so the Codex usage guard can check its instance")
@@ -84,7 +90,11 @@ def check(cfg, inp):
     acct, model = provider_for(cfg, env, prov, model)
     if acct is None:
         return
-    path = os.path.join(cfg.get("cacheDir", os.path.expanduser("~/.t3/caches")), acct + ".json")
+    cache_dir = cfg.get("cacheDir")
+    if cache_dir is not None and not isinstance(cache_dir, str):
+        refuse("cacheDir must be a path string: start refused")
+    cache_dir = os.path.expanduser(cache_dir or "~/.t3/caches")
+    path = os.path.join(cache_dir, acct + ".json")
     try:
         lim = json.load(open(path)).get("usageLimits") or {}
     except Exception as e:
@@ -112,10 +122,14 @@ def check(cfg, inp):
             full.append(f"{w.get('label', wid)} {w.get('usedPercent')}% (resets {resets})")
     if full:
         others = []
-        for f in sorted(os.listdir(cfg.get("cacheDir"))):
+        try:
+            files = sorted(os.listdir(cache_dir))
+        except OSError:
+            files = []
+        for f in files:
             if f.startswith("claudeAgent") and f.endswith(".json") and f[:-5] != acct:
                 try:
-                    ws = json.load(open(os.path.join(cfg["cacheDir"], f)))["usageLimits"]["windows"]
+                    ws = json.load(open(os.path.join(cache_dir, f)))["usageLimits"]["windows"]
                     worst = max((x.get("usedPercent") or 0) for x in ws if not any(s in x.get("id", "") for s in ("fable",)) ) if ws else 0
                     others.append(f"{f[:-5]} {worst}%")
                 except Exception:

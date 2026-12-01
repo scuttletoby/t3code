@@ -569,18 +569,26 @@ class Usage(Base):
         ))
         self.cfg['usage']['remoteCodexUsage'] = {'env-north': [sys.executable, '-I', remote_check, remote_hold]}
         self.cfg['machines']['north']['providers'] = {'codex': 'codex_north'}
-        self.w.api.crash_after_start = True
-        with self.assertRaises(Crash):
-            self.run_filler()
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+        self.run_filler()
         self.cfg['machines']['north']['providers']['codex'] = 'codex_replacement'
         self.write('remote-hold', 'usage limit')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()                                      # the held launch has no known task yet
+        before = self.snapshot()
         self.run_filler()
-        self.assertTrue(self.w.api.starts[1]['lookupOnly'])
+        with self.subTest(state='still held'):
+            self.assertEqual(self.snapshot(), before)           # no repeat log or notes rewrite
+        rid = self.w.api.starts[0]['requestId']
+        self.w.api.by_request[rid] = 'task-1'                   # the linked task becomes visible
+        self.run_filler()
+        self.assertEqual([b.get('lookupOnly', False) for b in self.w.api.starts], [False, True, True, True])
+        self.assertEqual({b['requestId'] for b in self.w.api.starts}, {rid})
         targets = [b['task']['target'] for b in self.w.api.starts]
         self.assertEqual(targets, [{
             'providerInstanceId': 'codex_north', 'environmentId': 'env-north',
             'model': 'test-model', 'options': [{'id': 'reasoningEffort', 'value': 'xhigh'}],
-        }] * 2)
+        }] * 4)
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['codex-item'])
 
