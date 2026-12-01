@@ -969,32 +969,32 @@ describe("the model policy on t3_thread_launch (#731)", () => {
     }),
   );
 
-  it.effect("a retry with the same key that names a new model is checked again", () =>
+  it.effect("a retry with the same key keeps the original model and effort", () =>
     Effect.gen(function* () {
       const { launched, launch } = harness(policy("enforce"));
-      // An idle launch (no message, so no run) with an allowed model.
+      const modelSelection = opus("high");
       expect(
-        refusal(
-          yield* launch({ clientRequestId: "same", message: null, modelSelection: opus("high") }),
-        ),
+        refusal(yield* launch({ clientRequestId: "same", message: null, modelSelection })),
       ).toBeUndefined();
       expect(launched).toHaveLength(1);
-      // The retry adds a message (it would start the run) and names a model off the rows.
-      for (const modelSelection of [{ instanceId: INSTANCE, model: "claude-other" }, opus("max")]) {
-        expect(refusal(yield* launch({ clientRequestId: "same", modelSelection }))).toContain(
-          "Model policy refused this pick",
-        );
+      expect(launched[0]?.initialMessage).toBeUndefined();
+
+      // A retry can add the first message, but upstream reuses the already accepted selection.
+      for (const requested of [
+        { instanceId: INSTANCE, model: "claude-other" },
+        opus("max"),
+        null,
+      ]) {
+        expect(
+          refusal(yield* launch({ clientRequestId: "same", modelSelection: requested })),
+        ).toBeUndefined();
+        expect(launched.at(-1)?.initialMessage?.text).toBe("Do the work");
       }
-      expect(launched).toHaveLength(1);
-      // Runs again with the allowed model, or naming none (it keeps the checked first one): starts.
-      expect(
-        refusal(yield* launch({ clientRequestId: "same", modelSelection: opus("high") })),
-      ).toBeUndefined();
-      expect(
-        refusal(yield* launch({ clientRequestId: "same", modelSelection: null })),
-      ).toBeUndefined();
-      expect(launched).toHaveLength(3);
-      expect(launched.every((launch) => launch.threadId === launched[0]!.threadId)).toBe(true);
+      expect(launched).toHaveLength(4);
+      for (const replay of launched.slice(1)) {
+        expect(replay.threadId).toBe(launched[0]?.threadId);
+        expect(replay.modelSelection).toEqual(modelSelection);
+      }
     }),
   );
 });
