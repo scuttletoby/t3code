@@ -157,6 +157,27 @@ describe("CalmSidebarSettings", () => {
     });
   });
 
+  it("while assistant.enabled is on, the Assistant row offers no Remove button while orchestrators keep theirs", async () => {
+    setup({
+      assistant: { enabled: true },
+      threadRoles: {
+        assistant: "lead",
+        orchestrators: { "project-game": "lead" },
+      },
+    });
+    await using screen = await render(<CalmSidebarSettings />);
+    await expect
+      .element(screen.getByTestId("thread-role-assistant").getByRole("button", { name: /Remove/ }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(
+        screen
+          .getByTestId("thread-role-orchestrator:project-game")
+          .getByRole("button", { name: /Remove/ }),
+      )
+      .toBeInTheDocument();
+  });
+
   it("with several environments selected, it asks for one instead of mixing their roles", async () => {
     setup({ threadRoles: { assistant: "lead" } }, { targets: 2 });
     await using screen = await render(<CalmSidebarSettings />);

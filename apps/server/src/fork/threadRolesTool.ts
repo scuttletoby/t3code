@@ -69,13 +69,14 @@ export interface ThreadRolePointer {
 const NOTE =
   "A row whose problem is not null holds no role now (missing, deleted, archived, a sub-agent or delegated task, or moved to another project). Only the person sets roles, in a thread's menu (Role) or Settings. An orchestrator row whose modelProblem is not null runs at its provider's default effort: orchestrators always name an effort, so tell the person to pick one in that thread's model picker.";
 
-/** The pointers `roles` holds; none for a missing value. */
+/** The pointers `roles` holds; none for a missing value. Omits the assistant while disabled. */
 export function threadRolePointers(
   roles: ThreadRoles | null | undefined,
+  assistantEnabled = true,
 ): ReadonlyArray<ThreadRolePointer> {
   if (roles == null) return [];
   return [
-    ...(roles.assistant == null
+    ...(!assistantEnabled || roles.assistant == null
       ? []
       : [{ role: "assistant" as const, projectId: null, threadId: roles.assistant }]),
     ...Object.entries(roles.orchestrators ?? {}).map(([projectId, threadId]) => ({
@@ -122,7 +123,7 @@ export const threadRolesCall = Effect.fn("fork.threadRolesCall")(function* () {
     Effect.flatMap((service) => service.getSettings),
     Effect.mapError(unavailable),
   );
-  const pointers = threadRolePointers(settings.threadRoles);
+  const pointers = threadRolePointers(settings.threadRoles, settings.assistant.enabled);
   const threads = new Map<ThreadId, ThreadRoleThread | null>();
   for (const { threadId } of pointers) {
     if (threads.has(threadId)) continue;

@@ -407,6 +407,9 @@ const FORK_LAYER_SPANS = [
   // The assistant id for sender notes in `ForkLayers.layerRuntimeServices`. Without it the
   // assistant's messages read as any agent's and nothing else fails.
   "AssistantSenderRole.make",
+  // The assistant's keeper in `ForkLayers.layerRuntimeServices`. Without it no assistant
+  // thread is made with assistant.enabled on, and nothing else fails.
+  "AssistantKeeper.make",
   // The facts read's `factsCommand` runs in `ForkLayers.layerRuntimeServices`. Without them every
   // machine with a `factsCommand` reads "no process runner here" and nothing else fails.
   "FactsCommands.make",

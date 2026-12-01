@@ -25,11 +25,16 @@ import type { ServerSettings } from "./settings.ts";
  */
 export type McpProfileSettings = Pick<
   ServerSettings,
-  "mcpProfiles" | "mcpProfile" | "mcpSubagentProfile" | "mcpThreadProfiles" | "mcpCarriedProfiles"
+  | "assistant"
+  | "mcpProfiles"
+  | "mcpProfile"
+  | "mcpSubagentProfile"
+  | "mcpThreadProfiles"
+  | "mcpCarriedProfiles"
 > & {
   /**
-   * The role pointers; only `assistant` is read: that thread never gets more than the built-in
-   * `assistant` profile (see {@link resolveMcpProfile}).
+   * The role pointers; only `assistant` is read, and only while `assistant.enabled` is on: that
+   * thread never gets more than the built-in `assistant` profile (see {@link resolveMcpProfile}).
    */
   readonly threadRoles: { readonly assistant: string | null };
 };
@@ -496,10 +501,18 @@ function cannotApply(
   };
 }
 
+/** The active assistant thread id, or `undefined` when the assistant switch is off or unset. */
+function activeAssistantId(settings: McpProfileSettings): string | undefined {
+  if (!settings.assistant?.enabled) return undefined;
+  const roles: unknown = settings.threadRoles;
+  const assistant = isRecord(roles) ? roles.assistant : undefined;
+  return typeof assistant === "string" ? assistant : undefined;
+}
+
 /**
- * The thread's profile, held within the built-in `assistant` for the `threadRoles.assistant` thread,
- * so a managed policy that drops its pick cannot give it the wide defaults. Within stands; wider is
- * cut to `assistant`; a broken `assistant` refuses.
+ * The thread's profile, held within the built-in `assistant` for the active `threadRoles.assistant`
+ * thread (while `assistant.enabled` is on), so a managed policy that drops its pick cannot give it
+ * the wide defaults. Within stands; wider is cut to `assistant`; a broken `assistant` refuses.
  */
 function resolveAt(
   settings: McpProfileSettings,
@@ -509,8 +522,7 @@ function resolveAt(
 ): McpProfileResolution {
   const thread = lineage[index]!;
   const resolved = resolveOwnAt(settings, lineage, index, carried);
-  const roles: unknown = settings.threadRoles;
-  const assistant = isRecord(roles) ? roles.assistant : undefined;
+  const assistant = activeAssistantId(settings);
   if (resolved._tag === "CannotApply" || assistant !== thread.threadId) return resolved;
   const bound = lookUp(settings, MCP_PROFILE_ASSISTANT);
   if (!bound.ok) return cannotApply(bound.problem, thread, MCP_PROFILE_ASSISTANT, bound.issue);
@@ -524,22 +536,21 @@ function resolveAt(
 }
 
 /**
- * True when `lineage` (a thread, then its parents) has the `threadRoles.assistant` thread or a
- * thread marked as started by it, or its top came from another machine's assistant (carried as
- * `assistant`).
+ * True when `lineage` (a thread, then its parents) has the active `threadRoles.assistant` thread
+ * (while `assistant.enabled` is on) or a thread marked as started by it, or its top came from
+ * another machine's assistant (carried as `assistant`).
  */
 function inAssistantLineage(
   settings: McpProfileSettings,
   lineage: ReadonlyArray<McpProfileThread>,
   carried: unknown,
 ): boolean {
-  const roles: unknown = settings.threadRoles;
-  const assistant = isRecord(roles) ? roles.assistant : undefined;
+  const assistant = activeAssistantId(settings);
   return (
     lineage.some(
       (thread) =>
         thread.assistantMarked === true ||
-        (typeof assistant === "string" && thread.threadId === assistant),
+        (assistant !== undefined && thread.threadId === assistant),
     ) ||
     (isRecord(carried) && carried.name === MCP_PROFILE_ASSISTANT)
   );

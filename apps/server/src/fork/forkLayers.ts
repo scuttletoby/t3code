@@ -20,6 +20,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
+import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
@@ -67,8 +68,8 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 
 /**
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
- * refresher, handoff service (beside upstream's idle compaction worker), run records, result
- * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
+ * refresher, handoff service (beside upstream's idle compaction), run records, result reminder,
+ * finished children's session stop, `threadRoles` (save check, sender note, the assistant's keeper),
  * `factsCommand` runs, shared runs read, fleet usage round and orchestrator effort notice.
  */
 export const layerRuntimeServices = Layer.mergeAll(
@@ -88,9 +89,11 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
-  ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
+  // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets
+  // so its pointer save passes `threadRolesSaveProblem`, and merged so the routes still read it.
+  AssistantKeeper.layer.pipe(Layer.provideMerge(ThreadRoleTargets.layer)),
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
@@ -102,10 +105,12 @@ export const layerRuntimeServices = Layer.mergeAll(
 
 /**
  * For the runtime's own workers only (first in server.ts's `layerRuntimeCoreDependenciesBase`):
- * idle compaction skips a thread the handoff service owns, then a run into an idle thread from a
- * pull request watch, idle compaction or a delegated task's question takes an agent slot.
+ * idle compaction skips a thread the handoff service owns, automatic settlement skips the kept
+ * assistant thread, and a run into an idle thread from a pull request watch, idle compaction or a
+ * delegated task's question takes an agent slot.
  */
 export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
+  Layer.provide(AssistantKeeper.skipAutoSettleLayer),
   Layer.provide(HandoffOwner.layer),
   Layer.provide(WorkerWakeSlots.layer),
 );
