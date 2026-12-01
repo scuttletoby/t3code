@@ -75,8 +75,16 @@ function WorkPanelBody(props: {
   };
 
   return (
-    <ThreadDetailsSection headingId="fork-work-panel-heading" title="Work" data-fork-work-panel>
-      <div className="flex flex-col gap-1.5 px-2.5 text-xs">
+    // Mark as a scrolling details list so ThreadDetailsCard excludes Work's height from its
+    // density check (otherwise many child PRs push the card to compact mode, hiding Work and
+    // Lineage) without adding a fork seam to upstream ThreadDetailsCard.tsx.
+    <ThreadDetailsSection
+      headingId="fork-work-panel-heading"
+      title="Work"
+      data-fork-work-panel
+      data-thread-details-pr-list
+    >
+      <div className="flex max-h-72 flex-col gap-1.5 overflow-y-auto px-2.5 text-xs">
         <CapacityBar environmentId={props.environmentId} repoQueues={lines} />
         <p className="text-2xs font-medium text-muted-foreground">CI</p>
         {pullRequests.length === 0 ? (
