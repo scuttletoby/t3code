@@ -535,6 +535,80 @@ A pending Codex start keeps its original target across filler restarts and mappi
 instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
 any start that T3 has yet to record.
 
+## Model tiers
+
+Set `"jobKind"` (or `"tier"`) on a queue or backlog item to route it through the ordered model-tier table instead
+of pinning one provider and model. The filler walks the job kind's allowed models best-first and picks the first
+entry whose provider is configured on a fitting machine and has usage room under both its cap (`maxUsedPercent` /
+`maxUsedPercentByAccount`) and its pace line (when `usage.pacing` or `usage.usagePacing` is configured). If no
+allowed model has room, the item waits (logged once; repeat runs stay quiet) and starts automatically on a later
+pass when usage returns — it is never downgraded to an unallowed model. Items without `jobKind`/`tier` keep
+existing behavior unchanged.
+
+Default kinds in the fork kit (`normal-review`, `critical-review-second`, `writer`, `mechanical`, `design`,
+`claude-refused`) match existing defaults. Projects override or add kinds in `modelTiers` in the filler config:
+
+```json
+{
+  "machines": {
+    "local": {
+      "providers": {
+        "claude": ["claudeAgent_a", "claudeAgent_b"],
+        "codex": "codex_local_example",
+        "antigravity": ["antigravity", "antigravity_alt"]
+      }
+    }
+  },
+  "modelTiers": {
+    "writer": [
+      { "provider": "claude", "model": "claude-opus-5-5", "effort": "high", "family": "claude" },
+      { "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "family": "openai" }
+    ],
+    "critical-review-second": {
+      "soleReviewer": false,
+      "models": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "family": "gemini",
+          "soleReviewer": false
+        },
+        {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "family": "openai",
+          "soleReviewer": false
+        }
+      ]
+    }
+  },
+  "usage": {
+    "guardConfig": "~/.config/usage-guard/config.json",
+    "usageReadingsDir": "~/.t3/userdata/usage-readings",
+    "pacing": { "enabled": true, "reservePercent": 5 }
+  }
+}
+```
+
+- **Multiple instances per provider:** `machines.<name>.providers.<provider>` (`claude`, `codex`, `antigravity`)
+  accepts either one instance ID or a non-empty ordered list; when the first account is full or paced, the filler
+  tries the next instance on that machine.
+- **Antigravity usage:** read from T3's usage cache (`<cacheDir>/<meter>.json`) and/or history
+  (`<usageReadingsDir>/<meter>.jsonl`, matching `gemini-5h`/`gemini-weekly` buckets). Missing, stale, corrupt, or
+  `probeFailed` readings fail closed. Linked machines use `usage.remoteAntigravityUsage` or `usage.remoteAccounts`.
+- **Review seat rules:** an item's `excludeFamilies` (list) or `otherReviewerFamily` (string) excludes every model
+  entry of those families (for example, keeping a 2nd critical review off the 1st reviewer's family). An entry with
+  `"soleReviewer": false` never fills a sole-reviewer seat (`"soleReviewer": true` on the tier or item).
+- **Crash recovery & isolation:** an in-flight start stores its chosen `target` and `tierChoice` in
+  `stateDir/inflight/<id>.json` and retries with the same target and request ID — never switching models mid-start.
+  A malformed `modelTiers` override or queue item field fails closed for affected items without crashing the pass.
+- **Run & finding ledger:** each started job records its chosen model in `started/<id>.json` (`chosenModel`) and
+  appends a compact JSONL line to `<stateDir>/tier-runs.jsonl`. Record confirmed findings against a run or reviewer
+  model for data-driven tuning with:
+  `slot-filler record-finding --config <config> --run-id <id> --severity blocker --summary "<short summary>"`.
+
 ## The state question
 
 - **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new

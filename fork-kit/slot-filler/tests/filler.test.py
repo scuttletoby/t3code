@@ -4538,6 +4538,290 @@ class Memory(Base):
         self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
 
 
+class ModelTiers(Base):
+    """Model-tier routing: ordered provider/model fallback, Antigravity usage fail-closed + recovery,
+    review seat rules, crash-safe target preservation, config/item isolation, and run/finding ledger."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.readings_dir = os.path.join(self.tmp, 'userdata', 'usage-readings')
+        os.makedirs(self.readings_dir, exist_ok=True)
+        self.cfg['usage']['usageReadingsDir'] = self.readings_dir
+        self.cfg['machines']['local']['providers'] = {
+            'claude': ['claudeAgent'],
+            'codex': ['codex_a', 'codex_b'],
+            'antigravity': ['antigravity_a', 'antigravity_b'],
+        }
+
+    def ag_windows(self, used_5h, used_weekly=20, reset_5h='2026-11-21T14:00:00Z', reset_weekly='2026-11-25T12:00:00Z'):
+        return [
+            {'id': 'gemini-5h', 'label': 'Gemini · 5-hour', 'kind': 'session', 'usedPercent': used_5h,
+             'resetsAt': reset_5h, 'windowDurationMins': 300},
+            {'id': 'gemini-weekly', 'label': 'Gemini · Weekly', 'kind': 'weekly', 'usedPercent': used_weekly,
+             'resetsAt': reset_weekly, 'windowDurationMins': 10080},
+        ]
+
+    def ag_jsonl(self, name, payload):
+        path = os.path.join(self.readings_dir, name + '.jsonl')
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(payload + '\n')
+        return path
+
+    def test_routes_best_first_across_providers_and_multi_instance_accounts_with_pacing(self):
+        self.cfg['modelTiers'] = {
+            'writer': [
+                {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+                {'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'},
+            ],
+        }
+        self.cfg['usage']['pacing'] = {'enabled': True, 'reservePercent': 5}
+        self.meter('claudeAgent', 100)
+        # codex_a is under 95% cap but ahead of pace (5h window 60% elapsed -> 80% used > 65% target)
+        self.meter('codex_a', 80)
+        # codex_b is under both cap and pace line (30% used < 60% elapsed)
+        self.meter('codex_b', 30)
+        self.item('w-codex', kind='writer', jobKind='writer')
+        self.item('r-claude-only', kind='lens', jobKind='normal-review')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-codex'])
+        self.assertEqual(self.w.api.starts[0]['task']['target'], {
+            'providerInstanceId': 'codex_b',
+            'model': 'gpt-test-codex',
+            'options': [{'id': 'reasoningEffort', 'value': 'high'}],
+        })
+        # Claude-only job waits and is never downgraded to Codex
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'r-claude-only.json')))
+        self.assertTrue(any('waiting r-claude-only: no allowed model available for normal-review' in l
+                            for l in self.log_lines()))
+
+    def test_antigravity_returns_and_missing_stale_corrupt_or_probe_failed_fail_closed(self):
+        self.cfg['machines']['local']['providers'] = {'antigravity': ['antigravity_a']}
+        self.cfg['modelTiers'] = {
+            'ag-job': [{'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high', 'family': 'gemini'}],
+        }
+        self.cfg['usage']['pacing'] = {'enabled': True, 'reservePercent': 5}
+        self.item('ag1', kind='lens', jobKind='ag-job')
+        cache_file = os.path.join(self.caches, 'antigravity_a.json')
+        jsonl_file = os.path.join(self.readings_dir, 'antigravity_a.jsonl')
+
+        def clear_ag():
+            for p in (cache_file, jsonl_file):
+                if os.path.exists(p):
+                    os.remove(p)
+
+        fresh = (NOW - datetime.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        stale = (NOW - datetime.timedelta(minutes=95)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        future = (NOW + datetime.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        fail_cases = [
+            ('missing', lambda: None),
+            ('stale cache', lambda: self.meter('antigravity_a', 10, age_min=95, windows=self.ag_windows(10))),
+            ('corrupt cache json', lambda: self.write('caches/antigravity_a.json', '{broken')),
+            ('corrupt jsonl', lambda: self.ag_jsonl('antigravity_a', '{broken')),
+            ('empty jsonl', lambda: self.write('userdata/usage-readings/antigravity_a.jsonl', '\n')),
+            ('probeFailed cache with carried windows', lambda: self.write('caches/antigravity_a.json', json.dumps({
+                'usageLimits': {'checkedAt': fresh, 'windows': self.ag_windows(10),
+                                'unavailable': {'reason': 'probeFailed', 'message': 'timed out'}}
+            }))),
+            ('probeFailed jsonl', lambda: self.ag_jsonl('antigravity_a', json.dumps({
+                'checkedAt': fresh, 'windows': self.ag_windows(10), 'unavailable': 'probeFailed'
+            }))),
+            ('stale jsonl', lambda: self.ag_jsonl('antigravity_a', json.dumps({
+                'checkedAt': stale, 'windows': self.ag_windows(10)
+            }))),
+            ('ahead of clock', lambda: self.ag_jsonl('antigravity_a', json.dumps({
+                'checkedAt': future, 'windows': self.ag_windows(10)
+            }))),
+            ('full 5h bucket', lambda: self.ag_jsonl('antigravity_a', json.dumps({
+                'checkedAt': fresh, 'windows': self.ag_windows(95)
+            }))),
+            ('ahead of pace', lambda: self.ag_jsonl('antigravity_a', json.dumps({
+                'checkedAt': fresh, 'windows': self.ag_windows(80)
+            }))),
+        ]
+        for label, setup_fn in fail_cases:
+            with self.subTest(case=label):
+                clear_ag()
+                setup_fn()
+                self.run_filler()
+                self.assertEqual(self.started_ids(), [])
+                self.assertEqual(self.w.api.starts, [])
+
+        # Usage returns in usage-readings JSONL -> waiting Antigravity job starts automatically without manual action
+        clear_ag()
+        self.ag_jsonl('antigravity_a', json.dumps({'checkedAt': fresh, 'windows': self.ag_windows(20, 15)}))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['ag1'])
+        self.assertEqual(self.w.api.starts[0]['task']['target'], {
+            'providerInstanceId': 'antigravity_a',
+            'model': 'gemini-4-neon',
+            'options': [{'id': 'thought_level', 'value': 'high'}],
+        })
+
+    def test_waiting_when_no_allowed_model_has_usage_stays_quiet_on_repeat_runs(self):
+        self.meter('claudeAgent', 100)
+        self.meter('codex_a', 100)
+        self.meter('codex_b', 100)
+        self.cfg['modelTiers'] = {
+            'writer': [
+                {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+                {'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'},
+            ],
+        }
+        self.item('w1', kind='writer', jobKind='writer')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        before = self.snapshot()
+        self.run_filler()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_review_seat_rules_exclude_families_and_block_non_sole_models(self):
+        self.cfg['modelTiers'] = {
+            'normal-review': {
+                'soleReviewer': True,
+                'models': [
+                    {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium',
+                     'family': 'claude', 'soleReviewer': True},
+                    {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high',
+                     'family': 'gemini', 'soleReviewer': False},
+                ],
+            },
+            'critical-review-second': {
+                'soleReviewer': False,
+                'models': [
+                    {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high',
+                     'family': 'claude', 'soleReviewer': True},
+                    {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high',
+                     'family': 'gemini', 'soleReviewer': False},
+                    {'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high',
+                     'family': 'openai', 'soleReviewer': False},
+                ],
+            },
+        }
+        # Claude full, Antigravity has room: soleReviewer=false model must NOT fill sole-reviewer seat
+        self.meter('claudeAgent', 100)
+        self.meter('antigravity_a', 10, windows=self.ag_windows(10))
+        self.meter('codex_a', 10)
+        self.item('sole1', kind='lens', jobKind='normal-review')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(any('may not review alone' in l for l in self.log_lines()))
+
+        # Critical 2nd review excludes 1st reviewer's family (claude) -> picks Antigravity even when Claude has room
+        self.meter('claudeAgent', 10)
+        self.item('crit2', kind='lens', jobKind='critical-review-second', otherReviewerFamily='claude')
+        # Exclude both claude and gemini -> skips both and picks codex (openai family)
+        self.item('crit3', kind='lens', jobKind='critical-review-second', excludeFamilies=['claude', 'gemini'])
+        self.run_filler()
+        by_title = {b['task']['title']: b['task']['target'] for b in self.w.api.starts}
+        self.assertEqual(by_title['Task crit2']['providerInstanceId'], 'antigravity_a')
+        self.assertEqual(by_title['Task crit3']['providerInstanceId'], 'codex_a')
+
+    def test_mid_start_crash_and_recovery_preserves_chosen_target(self):
+        self.cfg['modelTiers'] = {
+            'writer': [
+                {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+                {'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'},
+            ],
+        }
+        self.meter('claudeAgent', 100)
+        self.meter('codex_a', 20)
+        self.item('w1', kind='writer', jobKind='writer')
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        rid = self.w.api.starts[0]['requestId']
+        first_target = self.w.api.starts[0]['task']['target']
+        self.assertEqual(first_target['providerInstanceId'], 'codex_a')
+
+        # Before recovery: Claude frees up AND config changes; retry must keep the exact saved target + requestId
+        self.meter('claudeAgent', 10)
+        self.cfg['machines']['local']['providers']['codex'] = ['codex_b']
+        self.cfg['modelTiers']['writer'] = [
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+        ]
+        # While codex_a is held, retry only looks up and never switches models
+        self.meter('codex_a', 100)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts[-1].get('lookupOnly'), True)
+        self.assertEqual(self.w.api.starts[-1]['requestId'], rid)
+        self.assertEqual(self.w.api.starts[-1]['task']['target'], first_target)
+
+        # Codex usage returns -> completes recovery on the exact same saved target + requestId
+        self.meter('codex_a', 20)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=5)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.w.api.starts[-1]['requestId'], rid)
+        self.assertEqual(self.w.api.starts[-1]['task']['target'], first_target)
+
+    def test_malformed_model_tiers_and_queue_fields_fail_closed_in_isolation(self):
+        self.cfg['modelTiers'] = {
+            'bad-tier': 'not-a-list',
+            'good-tier': [{'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude'}],
+        }
+        self.item('ok-plain', kind='writer')
+        self.item('ok-tier', kind='lens', jobKind='good-tier')
+        self.item('bad-tier-item', kind='lens', jobKind='bad-tier')
+        self.item('unknown-tier', kind='lens', jobKind='does-not-exist')
+        self.item('bad-combo', kind='writer', jobKind='good-tier', provider='codex')
+        self.item('bad-excl', kind='lens', jobKind='good-tier', excludeFamilies='claude')
+        self.item('bad-sole', kind='lens', jobKind='good-tier', soleReviewer='yes')
+        self.item('bad-disagree', kind='lens', jobKind='good-tier', tier='writer')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['ok-plain', 'ok-tier'])
+        for iid in ('bad-tier-item', 'unknown-tier', 'bad-combo', 'bad-excl', 'bad-sole', 'bad-disagree'):
+            self.assertTrue(os.path.exists(os.path.join(self.q, iid + '.json')), iid)
+
+        # Non-object modelTiers isolates tiered items while non-tiered items still start
+        self.cfg['modelTiers'] = ['invalid']
+        self.item('ok-plain-2', kind='writer')
+        self.item('tier-blocked', kind='lens', jobKind='normal-review')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertIn('ok-plain-2', self.started_ids())
+        self.assertNotIn('tier-blocked', self.started_ids())
+
+    def test_started_record_ledger_and_record_finding(self):
+        self.cfg['modelTiers'] = {
+            'normal-review': [
+                {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude'},
+            ],
+        }
+        self.item('rev-42', kind='lens', jobKind='normal-review', pr=42)
+        self.run_filler()
+        with open(os.path.join(self.q, 'started', 'rev-42.json'), encoding='utf-8') as f:
+            rec = json.load(f)
+        self.assertEqual(rec['chosenModel'], {
+            'jobKind': 'normal-review', 'provider': 'claude', 'instance': 'claudeAgent',
+            'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude',
+        })
+        ledger_path = os.path.join(self.state, sf.LEDGER_FILE)
+        with open(ledger_path, encoding='utf-8') as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['type'], 'run')
+        self.assertEqual((rows[0]['id'], rows[0]['model'], rows[0]['provider'], rows[0]['pr']),
+                         ('rev-42', 'claude-opus-5-5', 'claude', 42))
+
+        # Record a confirmed finding via CLI by --run-id, and another directly by --model/--provider
+        cfg_path = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdout', new_callable=io.StringIO):
+            rc = sf.main(['record-finding', '--config', cfg_path, '--run-id', 'rev-42',
+                          '--severity', 'blocker', '--summary', 'missed nil guard'])
+        self.assertEqual(rc, 0)
+        finding2 = sf.record_finding(self.cfg, task_id=rec['taskId'], severity='major', summary='race on retry',
+                                     now=lambda: NOW)
+        self.assertEqual((finding2['runId'], finding2['model'], finding2['family']),
+                         ('rev-42', 'claude-opus-5-5', 'claude'))
+        with open(ledger_path, encoding='utf-8') as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual([r['type'] for r in rows], ['run', 'finding', 'finding'])
+        self.assertEqual((rows[1]['runId'], rows[1]['pr'], rows[1]['model'], rows[1]['severity'], rows[1]['summary']),
+                         ('rev-42', 42, 'claude-opus-5-5', 'blocker', 'missed nil guard'))
+
+
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
         with open(os.path.join(KIT, 'bin', 'slot-filler')) as f:
