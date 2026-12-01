@@ -52,7 +52,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+import argparse, datetime, errno, fcntl, json, math, os, re, shutil, stat, subprocess, sys, time, urllib.error, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -199,10 +199,26 @@ LOG_JOBS_MAX = 3
 LOG_LINES_MAX = 60
 
 
+MAX_REPEAT_MINUTES = int((datetime.datetime.max - datetime.datetime.min).total_seconds() // 60)
+
+
+def pr_number_ok(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def finite_number(v):
+    return type(v) is int or (isinstance(v, float) and math.isfinite(v))
+
+
+def autostep_mark_ok(mark):
+    return (isinstance(mark, dict) and pr_number_ok(mark.get('pr'))
+            and all(isinstance(mark.get(k), str) and mark[k] for k in ('head', 'key')))
+
+
 def thread_id_ok(v):
     """Whether v can be a thread id T3 takes: a non-empty string with no spaces around it (T3 answers any other
     with a 400 that would stop the whole run)."""
-    return isinstance(v, str) and bool(v) and v == v.strip()
+    return isinstance(v, str) and bool(v) and v == v.strip() and not re.search(r'[\x00\ud800-\udfff]', v)
 
 
 def expand(p):
@@ -311,7 +327,10 @@ def row_problem(row):
 
 def read_json(path):
     with open(path) as f:
-        return json.load(f)
+        try:
+            return json.load(f)
+        except RecursionError as e:
+            raise ValueError('JSON is nested too deeply') from e
 
 
 class ConfigError(Exception):
@@ -665,7 +684,7 @@ class Filler:
     def log(self, line):
         text = f'{iso(self.w.now())} {line}'
         os.makedirs(os.path.dirname(self.cfg['log']) or '.', exist_ok=True)
-        with open(self.cfg['log'], 'a') as f:
+        with open(self.cfg['log'], 'a', errors='backslashreplace') as f:
             f.write(text + '\n')
 
     def note(self, key, line):
@@ -701,42 +720,66 @@ class Filler:
                 text = f.read()
         except OSError as e:
             return None, f'unreadable ({e.strerror})'
+        except UnicodeError:
+            return None, 'file is not valid text'
         if not text.strip():
             return None, 'empty file'
         try:
             it = json.loads(text)
+        except RecursionError:
+            return None, 'JSON is nested too deeply'
         except ValueError as e:
             return None, f'not JSON ({e})'
         if not isinstance(it, dict):
             return None, 'not a JSON object'
-        if it.get('id') != stem or not ID_RE.match(stem):
+        if it.get('id') != stem or not ID_RE.fullmatch(stem):
             return None, f'"id" must equal the file name ({stem}) and use only letters, digits, . _ -'
         if not isinstance(it.get('title'), str) or not it['title'].strip():
             return None, '"title" is required'
         if it.get('kind') not in KINDS:
             return None, f'"kind" must be one of {", ".join(KINDS)}'
         brief = expand(it.get('brief'))
-        if not isinstance(brief, str) or not os.path.isabs(brief):
-            return None, '"brief" must be an absolute path'
+        if not isinstance(brief, str) or not os.path.isabs(brief) or '\x00' in brief:
+            return None, '"brief" must be a valid absolute path'
         try:
-            if os.path.getsize(brief) == 0:
+            info = os.stat(brief)
+            if not stat.S_ISREG(info.st_mode):
+                return None, f'brief {brief} is not a regular file'
+            if info.st_size == 0:
                 return None, f'brief {brief} is empty'
+        except UnicodeError:
+            return None, '"brief" must be a valid absolute path'
         except OSError:
             return None, f'brief {brief} is missing'
         it['brief'] = brief
-        rw = it.get('readyWhen') or {'type': 'none'}
-        if rw.get('type') not in ('none', 'pr-green', 'pr-merged', 'pr-red') or (
-                rw['type'] != 'none' and not (isinstance(rw.get('pr'), int) and rw['pr'] > 0)):
-            return None, '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged"|"pr-red","pr":<n>}'
+        rw = it.get('readyWhen', {'type': 'none'})
+        ready_help = '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged"|"pr-red","pr":<n>}'
+        if not isinstance(rw, dict) or rw.get('type') not in ('none', 'pr-green', 'pr-merged', 'pr-red'):
+            return None, ready_help
+        if rw['type'] != 'none':
+            pr = rw.get('pr')
+            if not pr_number_ok(pr):
+                return None, ready_help
+        if rw.get('head') is not None and not isinstance(rw['head'], str):
+            return None, '"readyWhen" must give a string for "head" when set'
         it['readyWhen'] = rw
-        pr = it.get('priority', 0)
-        if isinstance(pr, bool) or not isinstance(pr, (int, float)):
-            return None, '"priority" must be a number'
-        it['priority'] = pr
+        if 'autostep' in it and not autostep_mark_ok(it['autostep']):
+            return None, '"autostep" must give a positive PR number and a non-empty head and key'
+        priority = it.get('priority', 0)
+        if not finite_number(priority):
+            return None, '"priority" must be a finite number'
+        it['priority'] = priority
         machines = it.get('machines')
         if machines is not None and (not isinstance(machines, list) or not machines
-                                     or any(m not in self.cfg['machines'] for m in machines)):
+                                     or any(not isinstance(m, str) or m not in self.cfg['machines'] for m in machines)):
             return None, f'"machines" must list names from the config ({", ".join(self.cfg["machines"])})'
+        for key in ('model', 'effort', 'role', 'prompt'):
+            if it.get(key) is not None and not isinstance(it[key], str):
+                return None, f'"{key}" must be a string'
+        if it.get('target') is not None and not isinstance(it['target'], dict):
+            return None, '"target" must be an object'
+        if it.get('isolation') not in (None, '', 'shared', 'worktree'):
+            return None, '"isolation" must be "shared" or "worktree"'
         if it.get('isolation') == 'worktree':
             # T3 refuses a worktree child on a linked machine (it runs in that project's checkout) and on a project
             # that is not a git checkout (no VCS driver): refuse it here, not at every start.
@@ -770,8 +813,8 @@ class Filler:
             it['capacityMb'] = mb
         if backlog:
             rep = it.get('repeat')
-            if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or rep < 0):
-                return None, '"repeat" must be the minutes between runs (a number, 0 or more)'
+            if rep is not None and (not finite_number(rep) or not 0 <= rep <= MAX_REPEAT_MINUTES):
+                return None, f'"repeat" must be a finite number of minutes from 0 to {MAX_REPEAT_MINUTES}'
             if 'expires' in it and parse_time(it['expires']) is None:
                 return None, '"expires" must be a UTC time like 2026-12-01T00:00:00Z'
         return it, None
@@ -834,7 +877,8 @@ class Filler:
         by queue, backlog, in-flight and started items (a started task runs on under its parent)."""
         out = [self.cfg['parentThreadId']] + [p['id'] for p in self.cfg.get('parents') or []]
         for d in (self.q, self.backlog_dir, self.started_dir):
-            out += [self.parent_of(it) for _, it, _ in self.raw_items(d)]
+            out += [self.parent_of(it) for _, it, _ in self.raw_items(d)
+                    if d == self.started_dir or not self.parent_problem(it)]
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -1002,7 +1046,7 @@ class Filler:
                 lw = read_json(os.path.join(d, name))
                 pr = lw['pr']
                 lenses = lw['lenses']
-                assert isinstance(pr, int) and pr > 0 and isinstance(lenses, list) and lenses
+                assert pr_number_ok(pr) and isinstance(lenses, list) and lenses
                 assert all(isinstance(x, dict) and ID_RE.match(str(x.get('lens', ''))) for x in lenses)
             except Exception:  # noqa: BLE001
                 self.note(key, f'refused {key}: needs {{"pr": <n>, "lenses": [{{"lens": "code", "focus": "..."}}]}}; kept')
@@ -1080,25 +1124,32 @@ class Filler:
                 it = read_json(path)
             except (OSError, ValueError):
                 continue
-            if isinstance(it, dict):
-                out.append((str(it.get('id') or os.path.basename(path)[:-5]), it, path))
+            if not isinstance(it, dict):
+                continue
+            stem = os.path.basename(path)[:-5]
+            if d in (self.q, self.backlog_dir) and (it.get('id') != stem or not ID_RE.fullmatch(stem)):
+                continue
+            out.append((str(it.get('id') or stem), it, path))
         return out
 
     def brief_of(self, path, cache):
         if not isinstance(path, str) or not path:
             return ''
         if path not in cache:
+            cache[path] = ''
             try:
-                with open(expand(path), errors='replace') as f:
-                    cache[path] = f.read(65536)
-            except OSError:
-                cache[path] = ''
+                brief = expand(path)
+                if os.path.isfile(brief):
+                    with open(brief, errors='replace') as f:
+                        cache[path] = f.read(65536)
+            except (OSError, ValueError):
+                pass
         return cache[path]
 
-    @staticmethod
-    def parent_fields(it):
-        """An item's own parent fields, as a sortable tuple ('' when unset)."""
-        return tuple(it.get(k) if isinstance(it.get(k), str) else '' for k in PARENT_KEYS)
+    def parent_fields(self, it):
+        """An item's own parent fields, as a sortable tuple ('' when unset or refused)."""
+        fields = it if self.parent_problem(it) is None else {}
+        return tuple(fields.get(k, '') for k in PARENT_KEYS)
 
     def red_waiters(self, queued, started_ids):
         """{pr: [(label, machines or None, priority, pinned head or None, parent fields)]}: the queue items that
@@ -1107,7 +1158,8 @@ class Filler:
         out = {}
         for iid, it, _ in queued:
             rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
-            if rw.get('type') == 'pr-green' and isinstance(rw.get('pr'), int) and iid not in started_ids:
+            if (rw.get('type') == 'pr-green' and pr_number_ok(rw.get('pr')) and iid not in started_ids
+                    and (rw.get('head') is None or isinstance(rw['head'], str))):
                 out.setdefault(rw['pr'], []).append((iid, it.get('machines'), it.get('priority'), rw.get('head'),
                                                      self.parent_fields(it)))
         for path in self.queue_files(os.path.join(self.q, 'lens-watch')):
@@ -1115,7 +1167,7 @@ class Filler:
                 lw = read_json(path)
             except (OSError, ValueError):
                 continue
-            if isinstance(lw, dict) and isinstance(lw.get('pr'), int) and lw.get('lenses'):
+            if isinstance(lw, dict) and pr_number_ok(lw.get('pr')) and lw.get('lenses'):
                 out.setdefault(lw['pr'], []).append((f'lens-watch/{os.path.basename(path)}', lw.get('machines'),
                                                      lw.get('priority'), None, self.parent_fields(lw)))
         return out
@@ -1230,7 +1282,7 @@ class Filler:
                     os.path.basename(path) == iid + '.json':
                 known[iid] = it['fixRed'].get('head')
         waiters = self.red_waiters(queued, {i for i, _, _ in started})
-        num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+        num = lambda v: v if finite_number(v) else None  # noqa: E731
         lens_prios = [num(it.get('priority', 0)) for _, it, _ in queued if it.get('kind') == 'lens']
         lens_prios += [num(w[2] if w[2] is not None else 0) for ws in waiters.values() for w in ws
                        if w[0].startswith('lens-watch/')]
@@ -1551,7 +1603,7 @@ class Filler:
 
         def add(ns, name):
             for n in ns:
-                if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                if pr_number_ok(n):
                     out.setdefault(n, set()).add(name)
 
         def prs_of(it, iid=None):
@@ -1559,18 +1611,20 @@ class Filler:
             if not isinstance(it, dict):
                 return got
             rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
-            if isinstance(rw.get('pr'), int):
-                got.add(rw['pr'])
-            if isinstance(it.get('autostep'), dict) and isinstance(it['autostep'].get('pr'), int):
-                got.add(it['autostep']['pr'])
-            if isinstance(it.get('pr'), int):
+            pr = rw.get('pr')
+            if pr_number_ok(pr):
+                got.add(pr)
+            mark = it.get('autostep')
+            if autostep_mark_ok(mark):
+                got.add(mark['pr'])
+            if pr_number_ok(it.get('pr')):
                 got.add(it['pr'])
             if isinstance(it.get('prs'), list):
-                got.update(x for x in it['prs'] if isinstance(x, int))
+                got.update(x for x in it['prs'] if pr_number_ok(x))
             got.update(int(m) for m in PR_REF_RE.findall(str(it.get('title') or '')))
             got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
-            if rw.get('type') == 'pr-merged':
-                got.discard(rw.get('pr'))   # it waits for that pull request to merge: it never holds its steps
+            if rw.get('type') == 'pr-merged' and pr_number_ok(pr):
+                got.discard(pr)   # it waits for that pull request to merge: it never holds its steps
             return got
 
         for d in (self.q, self.backlog_dir):
@@ -1610,10 +1664,12 @@ class Filler:
         for path in self.queue_files():
             try:
                 it = read_json(path)
-                mark = it['autostep']
-                n, head, key = mark['pr'], mark['head'], mark['key']
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError):
                 continue
+            mark = it.get('autostep') if isinstance(it, dict) else None
+            if not autostep_mark_ok(mark):
+                continue
+            n, head, key = mark['pr'], mark['head'], mark['key']
             iid = os.path.basename(path)[:-5]
             if os.path.exists(os.path.join(self.inflight_dir, iid + '.json')):
                 continue
@@ -1647,9 +1703,9 @@ class Filler:
         # result is stale, and the log says so once (a person or the orchestrator stops it).
         for rec in self.started_records().values():
             mark = rec.get('autostep') if isinstance(rec, dict) else None
-            if not isinstance(mark, dict) or rec.get('taskId') not in self.live_tasks:
+            if not autostep_mark_ok(mark) or rec.get('taskId') not in self.live_tasks:
                 continue
-            now = now_steps.get(mark.get('pr'))
+            now = now_steps.get(mark['pr'])
             if now is None and cut:
                 continue
             if now is None or now[0] != mark.get('head'):
@@ -2304,13 +2360,13 @@ class Filler:
             pass
         elif m.get('inlineBrief', bool(m.get('environmentId'))):
             # another machine cannot read this machine's files: the brief goes in the task text
-            with open(it['brief']) as f:
+            with open(it['brief'], encoding='utf-8') as f:
                 text = f.read(MAX_INLINE + 1)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
-                with open(pre) as f:
+                with open(pre, encoding='utf-8') as f:
                     preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
             if len(preamble) + len(text) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
@@ -2354,6 +2410,9 @@ class Filler:
             return False
         try:
             self.body(it, name, '', '')
+        except UnicodeError as e:
+            self.note(f'start/{it["id"]}/{name}', f'refused {it["id"]} on {name}: {e}')
+            return False
         except (OSError, BriefTooLong):
             return False
         return True
@@ -2486,7 +2545,7 @@ class Filler:
         kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None
         try:
             body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept, target=codex_target)
-        except (OSError, BriefTooLong) as e:
+        except (OSError, UnicodeError, BriefTooLong) as e:
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
         if not look_only and kept is None:
@@ -2710,7 +2769,11 @@ class Filler:
             if os.path.exists(os.path.join(self.started_dir, name)):
                 self.note(f'item/{name}', f'refused {name}: started/{name} exists (already started); use a new id; kept')
                 continue
-            items.append((it, os.path.getmtime(path), f'item/{name}', None, False))
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            items.append((it, mtime, f'item/{name}', None, False))
         return items
 
     def backlog_runs(self, bid):
@@ -2745,6 +2808,10 @@ class Filler:
             if why:
                 self.note(key, f'refused backlog/{name}: {why}; kept')
                 continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
             bid = it['id']
             if bid in queue_ids:
                 self.note(key, f'refused backlog/{name}: the queue has an item with the same id; kept')
@@ -2777,14 +2844,19 @@ class Filler:
                     self.waiting_repeats.append((f'backlog/{name}', it.get('machines'), why))
                     continue
                 at = parse_time((last or {}).get('startedAt'))
-                if at is not None and (self.w.now() - at).total_seconds() < rep * 60:
-                    nxt = iso(at + datetime.timedelta(minutes=rep))
-                    why = f'repeats every {rep:g} min, next after {nxt}'
-                    self.note(key, f'waiting backlog/{name}: {why}')
-                    self.waiting_repeats.append((f'backlog/{name}', it.get('machines'), why))
-                    continue
+                if at is not None:
+                    try:
+                        nxt = at + datetime.timedelta(minutes=rep)
+                    except OverflowError:
+                        self.note(key, f'refused backlog/{name}: "repeat" puts the next run outside the date range; kept')
+                        continue
+                    if self.w.now() < nxt:
+                        why = f'repeats every {rep:g} min, next after {iso(nxt)}'
+                        self.note(key, f'waiting backlog/{name}: {why}')
+                        self.waiting_repeats.append((f'backlog/{name}', it.get('machines'), why))
+                        continue
             run_ids.add(run['id'])
-            items.append((run, os.path.getmtime(path), key, path, keep))
+            items.append((run, mtime, key, path, keep))
         return items, run_ids
 
     def fill(self, items, counts, pinned, full, wanted):
