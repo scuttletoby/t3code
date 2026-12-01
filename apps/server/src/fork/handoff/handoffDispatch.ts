@@ -10,7 +10,7 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "../agentSlotRoutes.ts";
-import { type HandoffRecords, handoffDispatchDropped } from "./handoffFacts.ts";
+import { type HandoffRecords, handoffDispatchDropped, sessionStartRun } from "./handoffFacts.ts";
 
 export type HandoffDispatchCommand = Extract<
   OrchestrationV2Command,
@@ -43,6 +43,20 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
       contextTransferStatuses: ["pending"],
     },
   );
+  // The fresh session's first turns (its handoff run's): their size is the session's start size.
+  const startRun = sessionStartRun(records.runs);
+  const startAttempt =
+    thread.activeProviderThreadId !== null &&
+    startRun?.providerThreadId === thread.activeProviderThreadId
+      ? startRun.activeAttemptId
+      : null;
+  const startTurns =
+    startAttempt === null
+      ? []
+      : (yield* projections.getThreadRecords(threadId, ["providerTurns"], {
+          providerTurnAttemptIds: [startAttempt],
+          providerTurnThreadIds: active,
+        })).providerTurns;
   // The messages the facts look at: each run's own (for `/compact`) and child results due.
   const { messages } = yield* projections.getThreadRecords(threadId, ["messages"], {
     messageIds: records.runs.flatMap((run) => [
@@ -50,7 +64,12 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
       ...(run.delegatedCompletion?.delivery ? [run.delegatedCompletion.delivery.messageId] : []),
     ]),
   });
-  return { ...records, thread, messages } satisfies HandoffRecords;
+  return {
+    ...records,
+    providerTurns: [...records.providerTurns, ...startTurns],
+    thread,
+    messages,
+  } satisfies HandoffRecords;
 });
 
 /** Nothing was sent: the gate refused the run the handoff would start (`detail` says why). */
