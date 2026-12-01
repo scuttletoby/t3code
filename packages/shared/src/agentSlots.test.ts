@@ -31,6 +31,8 @@ const SECOND = ProviderInstanceId.make("claude-second");
 const slots = (patch: Partial<AgentSlotsSettings>): AgentSlotsSettings => ({
   ...DEFAULT_SERVER_SETTINGS.agentSlots,
   enabled: true,
+  maxPerMachine: 0,
+  minFreeMemoryMb: 0,
   ...patch,
 });
 
@@ -69,15 +71,17 @@ describe("effectiveSlotLimits", () => {
     }
   });
 
-  it("enforces by default: the rule decides, typed limits only while switched on", () => {
+  it("uses observe mode with typed defaults out of the box, and enforce mode when selected", () => {
     const byDefault = effectiveSlotLimits(DEFAULT_SERVER_SETTINGS.agentSlots);
-    expect(byDefault).toMatchObject({ machine: ENFORCE_COUNT_LIMIT, enforce: true });
-    const off = effectiveSlotLimits({
+    expect(byDefault).toMatchObject({ machine: 10, minFreeMemoryBytes: 1024 * MB });
+    expect(byDefault?.enforce).toBeUndefined();
+    const offEnforce = effectiveSlotLimits({
       ...slots({ maxPerMachine: 2, maxPerAccount: { [MAIN]: 1 }, minFreeMemoryMb: 100 }),
       enabled: false,
+      mode: "enforce",
     });
-    expect(off).toMatchObject({ machine: ENFORCE_COUNT_LIMIT, minFreeMemoryBytes: null });
-    expect(off?.account(MAIN)).toBeNull();
+    expect(offEnforce).toMatchObject({ machine: ENFORCE_COUNT_LIMIT, minFreeMemoryBytes: null });
+    expect(offEnforce?.account(MAIN)).toBeNull();
     const on = effectiveSlotLimits({
       ...slots({ maxPerMachine: 200, maxPerAccount: { [MAIN]: 1 } }),
       mode: "enforce",
@@ -429,7 +433,7 @@ describe("agentSlotsMode", () => {
     // A newer build's mode never runs here, and never makes this build read more.
     expect(agentSlotsMode({ enabled: false, mode: "dynamic" })).toBe("fixed");
     expect(agentSlotsMode({ enabled: true, mode: "" })).toBe("fixed");
-    expect(agentSlotsMode(DEFAULT_SERVER_SETTINGS.agentSlots)).toBe("enforce");
+    expect(agentSlotsMode(DEFAULT_SERVER_SETTINGS.agentSlots)).toBe("observe");
   });
 });
 

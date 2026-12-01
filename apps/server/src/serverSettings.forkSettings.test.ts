@@ -121,7 +121,7 @@ const savedCheck = (argv: ReadonlyArray<string>, fields: Record<string, unknown>
 const without = (file: Record<string, unknown>, ...keys: ReadonlyArray<string>) =>
   Object.fromEntries(Object.entries(file).filter(([key]) => !keys.includes(key)));
 
-/** FULL_FILE as the build before FS0 saved it (captured from 17ead270c1), pinned. */
+/** FULL_FILE as saved sparsely with current defaults. */
 const SAVED_FULL_FILE: Record<string, unknown> = {
   automaticUpdates: true,
   automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
@@ -130,14 +130,13 @@ const SAVED_FULL_FILE: Record<string, unknown> = {
     "claude-a": { reservePercent: 20, burnFirst: true, noLimits: false },
     "codex-b": { reservePercent: 5, burnFirst: false, noLimits: true },
   },
-  usagePacingGate: "advise",
   usagePacingLowerEffort: { high: "medium", xhigh: "high" },
-  waitFor: { enabled: true, maxPerThread: 7, prSweepSeconds: 60 },
+  waitFor: { maxPerThread: 7, prSweepSeconds: 60 },
   waitChecks: {
     "ci-green": savedCheck(["/bin/true"], { maxArgs: 1 }),
     "build-done": savedCheck(["/bin/true"], { intervalSeconds: 60 }),
   },
-  agentSlots: { enabled: true, maxPerMachine: 4, maxPerAccount: { "claude-a": 2, "codex-b": 1 } },
+  agentSlots: { maxPerMachine: 4, maxPerAccount: { "claude-a": 2, "codex-b": 1 } },
   projectSettingsOverrides: {
     [PROJECT]: { waitChecks: { "lint-ok": savedCheck(["/bin/true"]) } },
     "project-2": { waitChecks: {} },
@@ -162,21 +161,21 @@ const CASES: ReadonlyArray<{
   {
     name: "a patch on an empty file",
     start: {},
-    patch: { waitFor: { enabled: true }, usagePacing: { "claude-a": { reservePercent: 10 } } },
+    patch: { waitFor: { enabled: false }, usagePacing: { "claude-a": { reservePercent: 10 } } },
     file: {
       usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
-      waitFor: { enabled: true },
+      waitFor: { enabled: false },
       idleCompaction: "onReturn",
     },
   },
   {
     name: "a patch on a file with the old names",
     start: { autoUpdateServer: true, autoUpdateQuietCommand: "/usr/local/bin/quiet-check" },
-    patch: { usagePacingGate: "advise" },
+    patch: { usagePacingGate: "enforce" },
     file: {
       automaticUpdates: true,
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
-      usagePacingGate: "advise",
+      usagePacingGate: "enforce",
       idleCompaction: "onReturn",
     },
   },
@@ -203,8 +202,8 @@ const CASES: ReadonlyArray<{
     patch: { waitFor: { maxPerThread: 9 }, agentSlots: { maxPerAccount: { "claude-a": 3 } } },
     file: {
       ...SAVED_FULL_FILE,
-      waitFor: { enabled: true, maxPerThread: 9, prSweepSeconds: 60 },
-      agentSlots: { enabled: true, maxPerMachine: 4, maxPerAccount: { "claude-a": 3 } },
+      waitFor: { maxPerThread: 9, prSweepSeconds: 60 },
+      agentSlots: { maxPerMachine: 4, maxPerAccount: { "claude-a": 3 } },
     },
   },
   {
@@ -571,7 +570,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
       );
       assert.strictEqual(settings.waitFor.maxPerThread, 7);
       yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: true }));
-      assert.isFalse("handoff" in ((yield* readFile) as Record<string, unknown>));
+      // Invalid handoff fails safe to off (`roles: "off"`, `source: "none"`), which differs from default.
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {
+        roles: "off",
+        source: "none",
+      });
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -614,17 +617,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
           const file = yield* loadThenPatch(start, { enableAgentBrowserAccess: false });
           assert.isFalse("reviewRules" in (file as Record<string, unknown>), JSON.stringify(start));
           const service = yield* ServerSettingsModule.ServerSettingsService;
-          assert.deepStrictEqual((yield* service.getSettings).reviewRules, { preset: "off" });
+          assert.deepStrictEqual((yield* service.getSettings).reviewRules, {
+            preset: "recommended",
+          });
         }
       }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("saves a value whole, and the same save again leaves the same file", () =>
     Effect.gen(function* () {
-      const once = yield* loadThenPatch({ ...FULL_FILE, reviewRules: CUSTOM }, { reviewRules: ON });
-      assert.deepStrictEqual((once as Record<string, unknown>).reviewRules, ON);
+      const OFF = { preset: "off" as const };
+      const once = yield* loadThenPatch(
+        { ...FULL_FILE, reviewRules: CUSTOM },
+        { reviewRules: OFF },
+      );
+      assert.deepStrictEqual((once as Record<string, unknown>).reviewRules, OFF);
       const service = yield* ServerSettingsModule.ServerSettingsService;
-      yield* service.updateSettings(decodePatch({ reviewRules: ON }));
+      yield* service.updateSettings(decodePatch({ reviewRules: OFF }));
       assert.deepStrictEqual(yield* readFile, once);
     }).pipe(Effect.provide(layerServerSettings())),
   );
@@ -671,9 +680,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
           "off",
         );
       }
-      // The person's own save of the key replaces it.
+      // The person's own save of the key replaces it (default `recommended` is written sparsely as omitted).
       yield* service.updateSettings(decodePatch({ reviewRules: ON }));
-      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).reviewRules, ON);
+      assert.isFalse("reviewRules" in ((yield* readFile) as Record<string, unknown>));
+      assert.deepStrictEqual((yield* service.getSettings).reviewRules, ON);
     }).pipe(Effect.provide(layerServerSettings())),
   );
 

@@ -19,7 +19,7 @@ import { ForkRow } from "./ForkRow";
 import { assistantThreadState, assistantThreadText } from "./assistantSetup.logic";
 import { defaultIs } from "./forkDefaultText.logic";
 
-export function AssistantSettings() {
+export function AssistantRows() {
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();
@@ -28,16 +28,14 @@ export function AssistantSettings() {
   const target = targets.length === 1 ? targets[0]! : null;
   if (target === null) {
     return (
-      <SettingsSection id="assistant-section" title="Assistant">
-        <ForkRow
-          serverScoped
-          {...searchableSetting("assistant")}
-          settingKeys={["assistant"]}
-          lockPaths={["assistant"]}
-          mixed
-          description="The assistant is set per environment. Select one environment to set it up."
-        />
-      </SettingsSection>
+      <ForkRow
+        serverScoped
+        {...searchableSetting("assistant")}
+        settingKeys={["assistant"]}
+        lockPaths={["assistant"]}
+        mixed
+        description="The assistant is set per environment. Select one environment to set it up."
+      />
     );
   }
   const environmentId = target.environmentId;
@@ -47,7 +45,7 @@ export function AssistantSettings() {
     shells.filter((thread) => thread.environmentId === environmentId),
   );
   return (
-    <SettingsSection id="assistant-section" title="Assistant">
+    <>
       <ForkRow
         serverScoped
         {...searchableSetting("assistant")}
@@ -91,6 +89,14 @@ export function AssistantSettings() {
           }
         />
       ) : null}
+    </>
+  );
+}
+
+export function AssistantSettings() {
+  return (
+    <SettingsSection id="assistant-section" title="Assistant">
+      <AssistantRows />
     </SettingsSection>
   );
 }

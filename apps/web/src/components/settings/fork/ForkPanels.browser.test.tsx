@@ -37,6 +37,10 @@ function scope() {
       members: [],
       environmentIds: environments.map(({ environmentId }) => environmentId),
     },
+    search: {},
+    singleEnvironment: true,
+    groups: [],
+    selectScope: vi.fn(),
     environments,
     connectedEnvironments: environments,
     environment: environments[0] ?? null,
@@ -75,6 +79,11 @@ vi.mock(import("../../../state/environments"), async (original) => ({
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
   useThreadShells: (() => [{ id: "thread-1", title: "Fix the login page" }]) as never,
+  useProjects: (() => []) as never,
+}));
+vi.mock(import("@tanstack/react-router"), async (original) => ({
+  ...(await original()),
+  useNavigate: (() => vi.fn()) as never,
 }));
 vi.mock(import("../../../state/session"), async (original) => ({
   ...(await original()),
@@ -82,6 +91,7 @@ vi.mock(import("../../../state/session"), async (original) => ({
     new Set(environments.map(({ environmentId }) => environmentId))) as never,
 }));
 
+import { ForkSettingsPanel } from "./ForkSettingsPanel";
 import { HandoffSettings } from "./HandoffSettings";
 import { PlaytestSettings } from "./PlaytestSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
@@ -147,10 +157,10 @@ describe("HandoffSettings", () => {
     state.update.mock.calls[1]![1]?.onSaved?.();
     await expect.element(threadId).toHaveValue("");
 
-    // HO6: the role threads' own mode.
+    // HO6: the role threads' own mode (defaults to Handoff; switch it to Off).
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
-    await userEvent.click(page.getByRole("option", { name: "Handoff" }));
-    expect(state.update.mock.calls[2]![0]).toEqual({ handoff: { ...empty, roles: "handoff" } });
+    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    expect(state.update.mock.calls[2]![0]).toEqual({ handoff: { ...empty, roles: "off" } });
   });
 
   it("greys out every control of a locked handoff, the thread list and command too", async () => {
@@ -243,5 +253,31 @@ describe("PlaytestSettings", () => {
     expect(state.update.mock.calls[0]![0]).toEqual({
       playtest: decodeServerSettings({}).playtest,
     });
+  });
+});
+
+describe("ForkSettingsPanel", () => {
+  it("groups primary settings into scannable sections and keeps rarely changed settings under collapsed Advanced", async () => {
+    setup({});
+    await using screen = await render(<ForkSettingsPanel />);
+
+    // Primary sections are visible immediately.
+    await expect.element(screen.getByRole("heading", { name: "Overview" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Agents & capacity" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("heading", { name: "Threads, reviews & updates" }))
+      .toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Interface" })).toBeVisible();
+
+    // Rarely changed settings sit inside the collapsed Advanced disclosure.
+    const advanced = screen.getByRole("button", { name: /^Advanced Models,/ });
+    await expect.element(advanced).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("heading", { name: "Playtest sessions" }).query()).toBeNull();
+
+    // Expanding Advanced reveals them.
+    await userEvent.click(advanced);
+    await expect.element(advanced).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByRole("heading", { name: "Playtest sessions" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Tool profiles" })).toBeVisible();
   });
 });

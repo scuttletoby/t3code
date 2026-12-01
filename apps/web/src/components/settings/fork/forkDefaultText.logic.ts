@@ -39,6 +39,7 @@ export const FORK_DEFAULT_TEXT = {
   agentSlotsPerAccount: Object.keys(D.agentSlots.maxPerAccount).length === 0 ? "0" : "set",
   modelPolicy: labelOf(MODEL_POLICY_MODE_OPTIONS, D.modelPolicy.mode),
   handoff: labelOf(HANDOFF_MODE_OPTIONS, D.handoff.mode),
+  handoffRoles: labelOf(HANDOFF_MODE_OPTIONS, D.handoff.roles),
   handoffInstructions: textOrEmpty(D.handoff.instructions),
   reviewRules: "preset" in D.reviewRules ? String(D.reviewRules.preset) : "off",
   playtest: onOff(D.playtest.enabled),

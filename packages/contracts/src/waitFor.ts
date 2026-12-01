@@ -28,7 +28,7 @@ const nonNegativeIntDefault = (value: number) =>
 
 /** Server-wide wait settings. `enabled: false` judges and delivers nothing; list and cancel work. */
 export const WaitForSettings = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Deadline when the caller gives none. */
   defaultTimeoutHours: positiveIntDefault(24),
   /** Largest deadline a caller may ask for. */
@@ -189,15 +189,15 @@ export type AgentSlotsMode = typeof AgentSlotsMode.Type;
  * once they run, but never refused.
  */
 export const AgentSlotsSettings = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
-   * {@link AgentSlotsMode}, read by `agentSlotsMode` (shared/agentSlots.ts): absent is `fixed` while
-   * `enabled` (a file from before the key decides exactly as it did) and `enforce` while off; any
-   * other text (a mode of a newer build) is `fixed`. Kept as written.
+   * {@link AgentSlotsMode}, read by `agentSlotsMode` (shared/agentSlots.ts): defaults to `observe`
+   * (typed limits decide, capacity rule records without refusing); any other text (a mode of a
+   * newer build) is `fixed`. Kept as written.
    */
-  mode: Schema.optionalKey(Schema.String),
+  mode: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed("observe"))),
   /** Most running agents on this server; 0 = no limit. */
-  maxPerMachine: nonNegativeIntDefault(0),
+  maxPerMachine: nonNegativeIntDefault(10),
   /** Most running agents per provider instance; a missing instance or 0 has no limit. */
   maxPerAccount: Schema.Record(ProviderInstanceId, NonNegativeInt).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -207,7 +207,7 @@ export const AgentSlotsSettings = Schema.Struct({
    * limits: when the running agents cannot be counted in time (an overloaded machine), the counts
    * let the call through and only this floor still holds.
    */
-  minFreeMemoryMb: nonNegativeIntDefault(0),
+  minFreeMemoryMb: nonNegativeIntDefault(1024),
   /** How long a woken slot wait keeps its slot. */
   reserveSeconds: nonNegativeIntDefault(120),
   /**

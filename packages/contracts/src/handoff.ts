@@ -48,8 +48,7 @@ const HandoffSettingsStruct = Schema.Struct({
       ),
     )
     .pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  // Not `agent`: settings saved before the sources existed must not start write turns unasked.
-  source: HandoffSource.pipe(Schema.withDecodingDefault(Effect.succeed("none"))),
+  source: HandoffSource.pipe(Schema.withDecodingDefault(Effect.succeed("agent"))),
   /**
    * For `source: command`: program and fixed arguments, run without a shell. It must only read and
    * be safe to run twice. Only the person's settings set it, never an agent or a repository file.
@@ -69,9 +68,9 @@ const HandoffSettingsStruct = Schema.Struct({
   modelSelection: Schema.optionalKey(ModelSelection),
   /**
    * The mode of a thread that holds a role (`threadRoles`: the assistant, or its project's
-   * orchestrator); wins over `mode`, a thread's own mode wins over it. Not set: `mode`.
+   * orchestrator); wins over `mode`, a thread's own mode wins over it. Defaults to `handoff`.
    */
-  roles: Schema.optionalKey(HandoffMode),
+  roles: HandoffMode.pipe(Schema.withDecodingDefault(Effect.succeed("handoff"))),
 });
 
 const STRUCT_DEFAULTS = Schema.decodeSync(HandoffSettingsStruct)({});
@@ -93,8 +92,15 @@ export const HandoffSettings = HandoffSettingsStruct.check(
 );
 export type HandoffSettings = typeof HandoffSettings.Type;
 
-/** Off, no thread modes, no source (T3's state only), 150K backstop, 75K idle. */
+/** Ordinary threads off, role threads handoff, agent writer, 150K backstop, 75K idle. */
 export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({});
+
+/** Fail-safe off value used when a settings file's `handoff` entry is invalid or unreadable. */
+export const OFF_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({
+  mode: "off",
+  roles: "off",
+  source: "none",
+});
 
 const decodeHandoffSettingsOption = Schema.decodeUnknownOption(HandoffSettings);
 /** Also refuses an unknown field, nested ones too: a typo would else be dropped quietly. */
@@ -132,7 +138,7 @@ export const HandoffSettingsFromSettingsFile = Schema.Unknown.pipe(
         yield* Effect.logWarning(
           "settings: invalid handoff settings read as off; the next settings save replaces them",
         );
-        return {};
+        return { mode: "off", roles: "off", source: "none" } as typeof HandoffSettings.Encoded;
       }),
       encode: (settings) => Effect.succeed(settings as unknown),
     }),

@@ -4,16 +4,17 @@ Fork only. This fork is T3 Code with a thin set of changes on top; every change 
 [FORK_CHANGES.md](../../FORK_CHANGES.md). This page lists every fork setting: what it does, its
 default, and how to switch it on. Then it says how to install the fork today.
 
-The rule: a machine whose settings never name a fork setting behaves as upstream's T3 Code. Every
-fork switch is off by default, except one read-only refresh of usage limits.
+The rule: non-personal fork defaults match the working setup so a fresh install behaves like it out of
+the box, while per-machine and personal settings stay unset by default. Every fork setting, its
+default and where it was decided are listed in the table below.
 
 ## Where settings live
 
 Server settings are in `settings.json` in the server's `userdata` folder (by default
 `~/.t3/userdata/settings.json`). The server reads the file again when it changes; no restart is
-needed. Fork settings also have rows on the app's own **Settings → Fork** page (named below), grouped by
-what a person wants to do (plan usage and machine load, waiting, models and tools, then one section each for handoff,
-review rules, assistant, playtest sessions and updates), rare options folded under **Advanced**, and one line per
+needed. Fork settings also have rows on the app's own **Settings → Fork** page (named below), grouped into
+a few scannable sections (Overview, Agents & capacity, Threads, reviews & updates, and Interface), with
+rarely changed settings and tuning folded under one collapsed **Advanced** section, and one line per
 feature at the top saying whether it is on, by the same rules as the fork report below
 (on a server, a project's override or one thread's handoff entry counts too). A project's overrides are set in **Settings** with that project chosen at the top ("Applying settings
 for …", see [project settings](../user/project-settings.md)).
@@ -44,52 +45,52 @@ The defaults, "off" and "decided in" below come from one table in the code,
 (`packages/shared/src/forkDocs.test.ts`) fails when this table and that one differ, or a setting has
 no section below. "Off" means the default leaves the machine as upstream's would be.
 
-| Setting                                                                      | Default                                 | Off | Decided in                                                 |
-| ---------------------------------------------------------------------------- | --------------------------------------- | --- | ---------------------------------------------------------- |
-| [`server.automaticUpdates`](#serverautomaticupdates)                         | `false`                                 | yes | [#41](https://github.com/scuttletoby/t3code/issues/41)     |
-| [`server.automaticUpdatesQuietCommand`](#serverautomaticupdatesquietcommand) | `""`                                    | yes | [#5](https://github.com/scuttletoby/t3code/issues/5)       |
-| [`server.activityProbe`](#serveractivityprobe)                               | `false`                                 | yes | [#509](https://github.com/scuttletoby/t3code/issues/509)   |
-| [`server.usagePacing`](#serverusagepacing)                                   | `{}`                                    | yes | [#52](https://github.com/scuttletoby/t3code/issues/52)     |
-| [`server.usagePacingGate`](#serverusagepacinggate)                           | `"off"`                                 | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
-| [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                    | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
-| [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
-| [`server.accountThreadRules`](#serveraccountthreadrules)                     | `{}`                                    | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
-| [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":false}`                     | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
-| [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                    | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
-| [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                     | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
-| [`server.reviewRules`](#serverreviewrules)                                   | `{"preset":"off"}`                      | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
-| [`server.modelPolicy`](#servermodelpolicy)                                   | `{"mode":"off","allow":[]}`             | yes | [#268](https://github.com/scuttletoby/t3code/issues/268)   |
-| [`server.placement`](#serverplacement)                                       | `{"mode":"off"}`                        | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
-| [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                    | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
-| [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":false}`                     | no  | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
-| [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)     |
-| [`server.antigravityUsageLimits`](#serverantigravityusagelimits)             | `true`                                  | no  | [#1149](https://github.com/scuttletoby/t3code/issues/1149) |
-| [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
-| [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
-| [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                             | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
-| [`server.mcpThreadProfiles`](#servermcpthreadprofiles)                       | `{}`                                    | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
-| [`server.mcpCarriedProfiles`](#servermcpcarriedprofiles)                     | `"apply"`                               | yes | [#640](https://github.com/scuttletoby/t3code/issues/640)   |
-| [`server.handoff`](#serverhandoff)                                           | `{"mode":"off"}`                        | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
-| [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}` | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
-| [`server.assistant`](#serverassistant)                                       | `{"enabled":false}`                     | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
-| [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                     | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
-| [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                 | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
-| [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                     | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
-| [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`        | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
-| [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                    | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
-| [`server.roleQuestionsWait`](#serverrolequestionswait)                       | `true`                                  | yes | [#808](https://github.com/scuttletoby/t3code/issues/808)   |
-| [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                 | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
-| [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                 | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
-| [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                 | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
-| [`projectOverride.mcpProfile`](#projectoverridemcpprofile)                   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
-| [`projectOverride.mcpSubagentProfile`](#projectoverridemcpsubagentprofile)   | not set                                 | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
-| [`projectOverride.handoff`](#projectoverridehandoff)                         | not set                                 | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
-| [`projectOverride.placementNeeds`](#projectoverrideplacementneeds)           | not set                                 | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
-| [`projectOverride.accountOrder`](#projectoverrideaccountorder)               | not set                                 | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
-| [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                 | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
-| [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                  | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
-| [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `false`                                 | yes | [#1136](https://github.com/scuttletoby/t3code/issues/1136) |
-| [`client.assistantChatView`](#clientassistantchatview)                       | `true`                                  | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
+| Setting                                                                      | Default                                                                       | Off | Decided in                                                 |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --- | ---------------------------------------------------------- |
+| [`server.automaticUpdates`](#serverautomaticupdates)                         | `false`                                                                       | yes | [#41](https://github.com/scuttletoby/t3code/issues/41)     |
+| [`server.automaticUpdatesQuietCommand`](#serverautomaticupdatesquietcommand) | `""`                                                                          | yes | [#5](https://github.com/scuttletoby/t3code/issues/5)       |
+| [`server.activityProbe`](#serveractivityprobe)                               | `true`                                                                        | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.usagePacing`](#serverusagepacing)                                   | `{}`                                                                          | yes | [#52](https://github.com/scuttletoby/t3code/issues/52)     |
+| [`server.usagePacingGate`](#serverusagepacinggate)                           | `"advise"`                                                                    | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.usagePacingLowerEffort`](#serverusagepacinglowereffort)             | `{}`                                                                          | yes | [#73](https://github.com/scuttletoby/t3code/issues/73)     |
+| [`server.accountOrder`](#serveraccountorder)                                 | `[]`                                                                          | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`server.accountThreadRules`](#serveraccountthreadrules)                     | `{}`                                                                          | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`server.waitFor`](#serverwaitfor)                                           | `{"enabled":true}`                                                            | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.waitChecks`](#serverwaitchecks)                                     | `{}`                                                                          | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
+| [`server.playtest`](#serverplaytest)                                         | `{"enabled":false}`                                                           | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
+| [`server.reviewRules`](#serverreviewrules)                                   | `{"preset":"recommended"}`                                                    | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.modelPolicy`](#servermodelpolicy)                                   | `{"mode":"off","allow":[]}`                                                   | yes | [#268](https://github.com/scuttletoby/t3code/issues/268)   |
+| [`server.placement`](#serverplacement)                                       | `{"mode":"off"}`                                                              | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`server.placementNeeds`](#serverplacementneeds)                             | `[]`                                                                          | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`server.agentSlots`](#serveragentslots)                                     | `{"enabled":true,"mode":"observe","maxPerMachine":10,"minFreeMemoryMb":1024}` | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.headlessUsageRefreshInterval`](#serverheadlessusagerefreshinterval) | `600000`                                                                      | no  | [#42](https://github.com/scuttletoby/t3code/issues/42)     |
+| [`server.antigravityUsageLimits`](#serverantigravityusagelimits)             | `true`                                                                        | no  | [#1149](https://github.com/scuttletoby/t3code/issues/1149) |
+| [`server.mcpProfiles`](#servermcpprofiles)                                   | `{}`                                                                          | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpProfile`](#servermcpprofile)                                     | `"all"`                                                                       | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpSubagentProfile`](#servermcpsubagentprofile)                     | `"inherit"`                                                                   | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpThreadProfiles`](#servermcpthreadprofiles)                       | `{}`                                                                          | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`server.mcpCarriedProfiles`](#servermcpcarriedprofiles)                     | `"apply"`                                                                     | yes | [#640](https://github.com/scuttletoby/t3code/issues/640)   |
+| [`server.handoff`](#serverhandoff)                                           | `{"mode":"off","roles":"handoff","source":"agent"}`                           | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.threadRoles`](#serverthreadroles)                                   | `{"assistant":null,"orchestrators":{}}`                                       | yes | [#138](https://github.com/scuttletoby/t3code/issues/138)   |
+| [`server.assistant`](#serverassistant)                                       | `{"enabled":true}`                                                            | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`server.stopFinishedChildren`](#serverstopfinishedchildren)                 | `{"enabled":false}`                                                           | yes | [#925](https://github.com/scuttletoby/t3code/issues/925)   |
+| [`server.childPullRequestWatch`](#serverchildpullrequestwatch)               | `false`                                                                       | yes | [#851](https://github.com/scuttletoby/t3code/issues/851)   |
+| [`server.lanes`](#serverlanes)                                               | `{"enabled":false}`                                                           | yes | [#1156](https://github.com/scuttletoby/t3code/issues/1156) |
+| [`server.hostTools`](#serverhosttools)                                       | `{"computers":{},"projects":[]}`                                              | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.hostToolsOutsideInput`](#serverhosttoolsoutsideinput)               | `{}`                                                                          | yes | [#885](https://github.com/scuttletoby/t3code/issues/885)   |
+| [`server.roleQuestionsWait`](#serverrolequestionswait)                       | `true`                                                                        | yes | [#808](https://github.com/scuttletoby/t3code/issues/808)   |
+| [`projectOverride.waitChecks`](#projectoverridewaitchecks)                   | not set                                                                       | yes | [#84](https://github.com/scuttletoby/t3code/issues/84)     |
+| [`projectOverride.playtest`](#projectoverrideplaytest)                       | not set                                                                       | yes | [#260](https://github.com/scuttletoby/t3code/issues/260)   |
+| [`projectOverride.reviewRules`](#projectoverridereviewrules)                 | not set                                                                       | yes | [#291](https://github.com/scuttletoby/t3code/issues/291)   |
+| [`projectOverride.mcpProfile`](#projectoverridemcpprofile)                   | not set                                                                       | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`projectOverride.mcpSubagentProfile`](#projectoverridemcpsubagentprofile)   | not set                                                                       | yes | [#145](https://github.com/scuttletoby/t3code/issues/145)   |
+| [`projectOverride.handoff`](#projectoverridehandoff)                         | not set                                                                       | yes | [#215](https://github.com/scuttletoby/t3code/issues/215)   |
+| [`projectOverride.placementNeeds`](#projectoverrideplacementneeds)           | not set                                                                       | yes | [#134](https://github.com/scuttletoby/t3code/issues/134)   |
+| [`projectOverride.accountOrder`](#projectoverrideaccountorder)               | not set                                                                       | yes | [#881](https://github.com/scuttletoby/t3code/issues/881)   |
+| [`client.calmSidebarEnabled`](#clientcalmsidebarenabled)                     | `false`                                                                       | yes | [#139](https://github.com/scuttletoby/t3code/issues/139)   |
+| [`client.ownerQuestionsPage`](#clientownerquestionspage)                     | `true`                                                                        | no  | [#828](https://github.com/scuttletoby/t3code/issues/828)   |
+| [`client.workPanelEnabled`](#clientworkpanelenabled)                         | `true`                                                                        | no  | [#1556](https://github.com/scuttletoby/t3code/issues/1556) |
+| [`client.assistantChatView`](#clientassistantchatview)                       | `true`                                                                        | yes | [#879](https://github.com/scuttletoby/t3code/issues/879)   |
 
 For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch is pinned, and for `handoff`
 and `placement` only `mode`; their other fields are tuning that does nothing while the switch is off.

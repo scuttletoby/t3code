@@ -53,6 +53,27 @@ type UpdateSettings = ReturnType<typeof useUpdateScopedSettings>;
 
 const MIXED = "The selected environments have different values. Select one environment to edit it.";
 
+export function UsagePacingPrimaryRows() {
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <>
+      <GateRow updateSettings={updateSettings} />
+      <AccountOrderRows updateSettings={updateSettings} isProjectScope={false} />
+    </>
+  );
+}
+
+export function UsagePacingAdvancedRows() {
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <>
+      <AccountRows updateSettings={updateSettings} />
+      <AccountThreadRulesRow />
+      <LowerEffortRow updateSettings={updateSettings} />
+    </>
+  );
+}
+
 export function UsagePacingSettings() {
   const updateSettings = useUpdateScopedSettings();
   return (
@@ -130,6 +151,11 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
  * the project's delegated tasks (an empty one moves nothing by order; the pacing gate, when on,
  * can still move a task); the row's reset gives it back.
  */
+export function AccountOrderProjectRow() {
+  const updateSettings = useUpdateScopedSettings();
+  return <AccountOrderRows updateSettings={updateSettings} isProjectScope />;
+}
+
 export function AccountOrderSettings() {
   const updateSettings = useUpdateScopedSettings();
   return (

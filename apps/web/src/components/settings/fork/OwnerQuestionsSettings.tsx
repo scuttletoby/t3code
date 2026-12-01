@@ -11,25 +11,29 @@ import { Switch } from "../../ui/switch";
 import { SettingsRow, SettingsSection } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 
-export function OwnerQuestionsSettings() {
+export function OwnerQuestionsRow() {
   const searchableSetting = useSearchableSetting();
   const enabled = useClientSettings((settings) => settings.ownerQuestionsPage);
   return (
+    <SettingsRow
+      {...searchableSetting("owner-questions-page")}
+      devicePreference
+      description={`On: Issues opens Waiting on you, the open owner questions of every project. Off: upstream's Issues page. ${ownerQuestionRuleText(DEFAULT_OWNER_QUESTION_RULE)} This device only.`}
+      control={
+        <Switch
+          checked={enabled}
+          onCheckedChange={(checked) => void updateClientSettings({ ownerQuestionsPage: checked })}
+          aria-label="Issues opens Waiting on you"
+        />
+      }
+    />
+  );
+}
+
+export function OwnerQuestionsSettings() {
+  return (
     <SettingsSection id="owner-questions-section" title="Issues page">
-      <SettingsRow
-        {...searchableSetting("owner-questions-page")}
-        devicePreference
-        description={`On: Issues opens Waiting on you, the open owner questions of every project. Off: upstream's Issues page with every issue. ${ownerQuestionRuleText(DEFAULT_OWNER_QUESTION_RULE)} Saved on this device; on by default.`}
-        control={
-          <Switch
-            checked={enabled}
-            onCheckedChange={(checked) =>
-              void updateClientSettings({ ownerQuestionsPage: checked })
-            }
-            aria-label="Issues opens Waiting on you"
-          />
-        }
-      />
+      <OwnerQuestionsRow />
     </SettingsSection>
   );
 }

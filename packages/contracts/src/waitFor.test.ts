@@ -46,22 +46,25 @@ const record = {
 };
 
 describe("wait settings", () => {
-  it("decodes an old settings file without the keys to defaults that are off", () => {
+  it("decodes a missing settings block to the working-setup defaults", () => {
     const settings = decodeServerSettings({});
     expect(settings.waitFor).toEqual(decodeWaitFor({}));
-    expect(settings.waitFor.enabled).toBe(false);
+    expect(settings.waitFor.enabled).toBe(true);
     expect(settings.waitChecks).toEqual({});
     expect(settings.agentSlots).toEqual(decodeAgentSlots({}));
-    expect(settings.agentSlots.enabled).toBe(false);
-    expect(DEFAULT_SERVER_SETTINGS.waitFor.enabled).toBe(false);
-    expect(DEFAULT_SERVER_SETTINGS.agentSlots.enabled).toBe(false);
+    expect(settings.agentSlots.enabled).toBe(true);
+    expect(settings.agentSlots.mode).toBe("observe");
+    expect(settings.agentSlots.maxPerMachine).toBe(10);
+    expect(settings.agentSlots.minFreeMemoryMb).toBe(1024);
+    expect(DEFAULT_SERVER_SETTINGS.waitFor.enabled).toBe(true);
+    expect(DEFAULT_SERVER_SETTINGS.agentSlots.enabled).toBe(true);
   });
 
   it("keeps an agentSlots mode of a newer build when reading and when sent back as a patch", () => {
     expect(decodeServerSettings({ agentSlots: { mode: "dynamic" } }).agentSlots.mode).toBe(
       "dynamic",
     );
-    expect("mode" in decodeServerSettings({}).agentSlots).toBe(false);
+    expect(decodeServerSettings({}).agentSlots.mode).toBe("observe");
     expect(decodePatch({ agentSlots: { mode: "observe" } }).agentSlots?.mode).toBe("observe");
     expect(decodePatch({ agentSlots: { mode: "dynamic" } }).agentSlots?.mode).toBe("dynamic");
   });

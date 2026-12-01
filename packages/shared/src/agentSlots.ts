@@ -89,7 +89,7 @@ export function effectiveSlotLimits(settings: AgentSlotsSettings): SlotLimits | 
  * newer build, is `fixed`. To turn the gate off: `mode: "fixed"` while switched off.
  */
 export function agentSlotsMode(
-  settings: Pick<AgentSlotsSettings, "enabled" | "mode">,
+  settings: Pick<AgentSlotsSettings, "enabled"> & { readonly mode?: string | undefined },
 ): AgentSlotsMode {
   if (settings.mode === "observe" || settings.mode === "fixed" || settings.mode === "enforce") {
     return settings.mode;

@@ -51,10 +51,11 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "activityProbe",
-    default: false,
-    off: true,
-    reason: "No activity route: a quiet check falls back to what it can see from outside.",
-    decidedIn: "#509",
+    default: true,
+    off: false,
+    reason:
+      "On by default: loopback read-only busy check (`GET /api/fork/activity`) matches the working setup; ignores remote, proxied and browser callers.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
@@ -67,10 +68,11 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "usagePacingGate",
-    default: "off",
-    off: true,
-    reason: "Delegated tasks start as upstream's do; no pace is read.",
-    decidedIn: "#73",
+    default: "advise",
+    off: false,
+    reason:
+      "On in `advise` mode by default: warns (never refuses) when delegating ahead of pace, matching the working setup.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
@@ -100,11 +102,12 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "waitFor",
-    default: { enabled: false },
+    default: { enabled: true },
     fields: true,
-    off: true,
-    reason: "Waits judge and deliver nothing until switched on.",
-    decidedIn: "#84",
+    off: false,
+    reason:
+      "On by default: agents can use `wait_for` instead of polling, matching the working setup.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
@@ -127,21 +130,21 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "handoff",
-    default: { mode: "off" },
+    default: { mode: "off", roles: "handoff", source: "agent" },
     fields: true,
-    off: true,
+    off: false,
     reason:
-      "No thread hands off to a fresh session; upstream's compaction settings apply as they are.",
-    decidedIn: "#215",
+      "Ordinary threads stay off (upstream compaction), while role threads (assistant and orchestrators) hand off automatically with the old session writing the note.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
     key: "reviewRules",
-    default: { preset: "off" },
-    off: true,
+    default: { preset: "recommended" },
+    off: false,
     reason:
-      "No review lens is listed, changed or checked until a person sets the preset; the repo's CI gate stays the guarantee.",
-    decidedIn: "#291",
+      "On with the recommended preset by default, matching the working setup; the repo's CI gate stays the guarantee.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
@@ -172,12 +175,12 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "agentSlots",
-    default: { enabled: false },
+    default: { enabled: true, mode: "observe", maxPerMachine: 10, minFreeMemoryMb: 1024 },
     fields: true,
     off: false,
     reason:
-      'delegate_task is never refused for slots until switched on. Without `mode` while off, the mode is `observe`: at each slot decision the capacity rule reads live memory (read only, off the decision path) and records what it would have answered, in the log and in wait_list. It never changes or delays an answer. `mode: "fixed"` reads nothing.',
-    decidedIn: "#84",
+      "On in `observe` mode by default (10 agents/machine, 1024 MB free memory floor), matching the working setup: typed limits guard the host while the capacity rule only observes without refusing.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
@@ -249,10 +252,11 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "assistant",
-    default: { enabled: false },
-    off: true,
-    reason: "T3 makes and keeps no assistant thread; one made before becomes an ordinary thread.",
-    decidedIn: "#879",
+    default: { enabled: true },
+    off: false,
+    reason:
+      "On by default: T3 makes and keeps one assistant thread, matching the working setup.",
+    decidedIn: "#1556",
   },
   {
     scope: "server",
@@ -391,10 +395,11 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "client",
     key: "workPanelEnabled",
-    default: false,
-    off: true,
-    reason: "Each device shows upstream's side panel until its owner turns the work panel on.",
-    decidedIn: "#1136",
+    default: true,
+    off: false,
+    reason:
+      "On by default: a thread's side panel shows capacity and linked pull request CI next to its sub-agents, matching the working setup.",
+    decidedIn: "#1556",
   },
   {
     scope: "client",
@@ -402,7 +407,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     default: true,
     off: true,
     reason:
-      "On, but it changes only the thread holding the assistant role, and no thread holds it until server.assistant (off) is turned on; so an untouched machine looks as upstream's.",
+      "On, but it changes only the thread holding the assistant role, and no thread holds it until `threadRoles.assistant` is set; so an untouched machine looks as upstream's.",
     decidedIn: "#879",
   },
 ];

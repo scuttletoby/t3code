@@ -5,6 +5,7 @@ import {
   DEFAULT_HANDOFF_SETTINGS,
   HANDOFF_THREADS_MAX,
   HandoffSettings,
+  OFF_HANDOFF_SETTINGS,
   holdsThreadRole,
   resolveHandoffSettings,
 } from "./handoff.ts";
@@ -23,30 +24,28 @@ const decodeRepoFile = Schema.decodeUnknownSync(T3ProjectFile);
 const ON = { mode: "handoff" } as const;
 
 describe("handoff settings", () => {
-  it("defaults to off, no source, a 150K backstop and a 75K idle size", () => {
+  it("defaults to off for ordinary threads, handoff for role threads, agent writer, 150K backstop and 75K idle", () => {
     expect(DEFAULT_HANDOFF_SETTINGS).toEqual({
       mode: "off",
+      roles: "handoff",
       threads: {},
-      // Not `agent`: settings saved without a source start no write turns (they read as before).
-      source: "none",
+      source: "agent",
       instructions: "",
       sizeTokens: 150_000,
       idleTokens: 75_000,
     });
   });
 
-  it("reads old settings without the key as off", () => {
+  it("reads missing key as defaults and leaves project overrides unset", () => {
     expect(readFile(undefined)).toEqual(DEFAULT_HANDOFF_SETTINGS);
     expect(decodeProject({}).handoff).toBeUndefined();
   });
 
-  it("reads a handoff saved without a source as `none`; `agent` only when it is set", () => {
-    // Old settings: `mode: handoff` alone keeps its handoffs (parts 1, 3 and 4), no write turns.
-    expect(readFile(ON).source).toBe("none");
-    expect(readFile({ ...ON, source: "agent" }).source).toBe("agent");
-    // A save writes the value sparse, defaults left out: a chosen `agent` stays in the file.
+  it("defaults source to `agent` and preserves explicit `none` through save", () => {
+    expect(readFile(ON).source).toBe("agent");
+    expect(readFile({ ...ON, source: "none" }).source).toBe("none");
     const encode = Schema.encodeSync(HandoffSettings);
-    expect(encode(decodeHandoff({ ...ON, source: "agent" }))).toMatchObject({ source: "agent" });
+    expect(encode(decodeHandoff({ ...ON, source: "none" }))).toMatchObject({ source: "none" });
   });
 
   it("reads a good value as written", () => {
@@ -71,12 +70,12 @@ describe("handoff settings", () => {
     ["a list, not an object", [ON]],
     ["too many thread modes", { ...ON, threads: threadModes(HANDOFF_THREADS_MAX + 1) }],
   ])("reads %s as off, never as handoff, and a save refuses it", (_name, value) => {
-    expect(readFile(value)).toEqual(DEFAULT_HANDOFF_SETTINGS);
+    expect(readFile(value)).toEqual(OFF_HANDOFF_SETTINGS);
     expect(
       decodeServer({
         projectSettingsOverrides: { p: { handoff: value } },
       }).projectSettingsOverrides["p" as never]?.handoff,
-    ).toEqual(DEFAULT_HANDOFF_SETTINGS);
+    ).toEqual(OFF_HANDOFF_SETTINGS);
     expect(() => decodePatch({ handoff: value })).toThrow();
   });
 
@@ -88,7 +87,7 @@ describe("handoff settings", () => {
       { ...ON, modelSelection: { instanceId: "a", model: "x", newer: 1 } },
     ],
   ])("reads %s as off; a save refuses it", (_name, value) => {
-    expect(readFile(value)).toEqual(DEFAULT_HANDOFF_SETTINGS);
+    expect(readFile(value)).toEqual(OFF_HANDOFF_SETTINGS);
     expect(() => decodePatch({ handoff: value })).toThrow();
     expect(() => decodePatch({ projectSettingsOverrides: { p: { handoff: value } } })).toThrow();
   });
@@ -129,7 +128,7 @@ describe("handoff settings", () => {
     const assistant = (handoff: HandoffSettings, threadId = "t2") =>
       resolveHandoffSettings(handoff, undefined, threadId, "assistant");
     expect(assistant(DEFAULT_HANDOFF_SETTINGS)).toEqual({
-      settings: { ...DEFAULT_HANDOFF_SETTINGS, sizeTokens: 60_000, idleTokens: 30_000 },
+      settings: { ...DEFAULT_HANDOFF_SETTINGS, source: "none", sizeTokens: 60_000, idleTokens: 30_000 },
       mode: "handoff",
     });
     const low = decodeHandoff({ sizeTokens: 40_000, idleTokens: 0, source: "agent" });
@@ -138,8 +137,8 @@ describe("handoff settings", () => {
     expect(assistant(server).mode).toBe("handoff");
     expect(assistant(decodeHandoff({ roles: "off" })).mode).toBe("off");
     expect(assistant(server, "t1").mode).toBe("compact");
-    // Old settings without `roles` read as before.
-    expect(DEFAULT_HANDOFF_SETTINGS.roles).toBeUndefined();
+    // Fresh profile defaults roles to `handoff`.
+    expect(DEFAULT_HANDOFF_SETTINGS.roles).toBe("handoff");
     expect(() => decodeUnknownHandoff({ roles: "sometimes" })).toThrow();
   });
 
