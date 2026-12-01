@@ -1,5 +1,6 @@
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId, ServerSettings } from "@t3tools/contracts";
 import type { AgentSlotsSettings } from "@t3tools/contracts/waitFor";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -96,6 +97,27 @@ describe("effectiveSlotLimits", () => {
   it("is null when on with nothing to limit", () => {
     expect(effectiveSlotLimits(slots({}))).toBeNull();
     expect(effectiveSlotLimits(slots({ maxPerAccount: { [MAIN]: 0 } }))).toBeNull();
+  });
+
+  it("preserves legacy sparse slot settings: fixed without memory floor, and off with implicit enforce", () => {
+    const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+    const legacyFixed = decodeServer({
+      agentSlots: { enabled: true, maxPerMachine: 4 },
+    }).agentSlots;
+    expect(agentSlotsMode(legacyFixed)).toBe("fixed");
+    expect(effectiveSlotLimits(legacyFixed)).toMatchObject({
+      machine: 4,
+      minFreeMemoryBytes: null,
+    });
+    expect(effectiveSlotLimits(legacyFixed)?.enforce).toBeUndefined();
+
+    const legacyOff = decodeServer({ agentSlots: { enabled: false } }).agentSlots;
+    expect(agentSlotsMode(legacyOff)).toBe("enforce");
+    expect(effectiveSlotLimits(legacyOff)).toMatchObject({
+      machine: ENFORCE_COUNT_LIMIT,
+      minFreeMemoryBytes: null,
+      enforce: true,
+    });
   });
 
   it("reads 0 as no limit for every key, an account entry too", () => {

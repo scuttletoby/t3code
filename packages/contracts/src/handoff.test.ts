@@ -41,11 +41,35 @@ describe("handoff settings", () => {
     expect(decodeProject({}).handoff).toBeUndefined();
   });
 
-  it("defaults source to `agent` and preserves explicit `none` through save", () => {
-    expect(readFile(ON).source).toBe("agent");
-    expect(readFile({ ...ON, source: "none" }).source).toBe("none");
+  it("reads a handoff saved without a source as `none`; `agent` only when it is set", () => {
+    // Old settings: `mode: handoff` alone keeps its handoffs (parts 1, 3 and 4), no write turns.
+    expect(readFile(ON).source).toBe("none");
+    expect(readFile({ ...ON, source: "agent" }).source).toBe("agent");
+    // A save preserves the explicit source; fresh missing key still defaults to `agent`.
     const encode = Schema.encodeSync(HandoffSettings);
+    expect(encode(decodeHandoff({ ...ON, source: "agent" }))).toMatchObject({ source: "agent" });
     expect(encode(decodeHandoff({ ...ON, source: "none" }))).toMatchObject({ source: "none" });
+  });
+
+  it("preserves legacy role fallback and no-source writer on saved server and project profiles", () => {
+    // Saved server profile with mode off and custom size keeps role threads off and source none.
+    const savedOff = readFile({ mode: "off", sizeTokens: 100_000 });
+    expect(savedOff.mode).toBe("off");
+    expect(savedOff.roles).toBe("off");
+    expect(savedOff.source).toBe("none");
+    expect(savedOff.sizeTokens).toBe(100_000);
+    expect(resolveHandoffSettings(savedOff, undefined, "t-role", true).mode).toBe("off");
+
+    // Saved project override without roles falls back to the project's own mode, not server's roles.
+    const serverDefault = readFile(undefined);
+    const projectCompact = decodeServer({
+      projectSettingsOverrides: { p: { handoff: { mode: "compact" } } },
+    }).projectSettingsOverrides["p" as never]?.handoff;
+    expect(projectCompact?.roles).toBe("compact");
+    expect(projectCompact?.source).toBe("none");
+    expect(resolveHandoffSettings(serverDefault, projectCompact, "t-role", true).mode).toBe(
+      "compact",
+    );
   });
 
   it("reads a good value as written", () => {

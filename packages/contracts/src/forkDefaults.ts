@@ -134,7 +134,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     fields: true,
     off: false,
     reason:
-      "Ordinary threads stay off (upstream compaction), while role threads (assistant and orchestrators) hand off automatically with the old session writing the note.",
+      "On fresh installs, ordinary threads stay off (upstream compaction) while role threads (assistant and orchestrators) hand off automatically with the old session writing the note; saved sparse profiles keep legacy role fallback and `source: none`.",
     decidedIn: "#1556",
   },
   {
@@ -179,7 +179,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     fields: true,
     off: false,
     reason:
-      "On in `observe` mode by default (10 agents/machine, 1024 MB free memory floor), matching the working setup: typed limits guard the host while the capacity rule only observes without refusing.",
+      "On fresh installs, on in `observe` mode (10 agents/machine, 1024 MB free memory floor): the typed limits refuse new starts when reached while the dynamic capacity rule only observes without refusing; saved sparse profiles keep legacy mode and zero limits.",
     decidedIn: "#1556",
   },
   {

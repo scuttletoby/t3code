@@ -176,28 +176,30 @@ export const WaitChecksFromSettingsFile = Schema.Record(Schema.String, Schema.Un
 );
 
 /**
- * How the slot gate decides. `fixed`: the typed limits only. `observe`: the same, the capacity rule
- * only records what it would do. `enforce` (default): the rule decides, derived ceilings, fixed
- * ones after an OOM kill or full swap; typed limits too while `enabled`.
+ * How the slot gate decides. `fixed`: the typed limits only. `observe` (default on fresh installs):
+ * typed limits still refuse starts while `enabled`, while the capacity rule only records what it
+ * would do. `enforce`: the capacity rule decides (derived ceilings, fixed ones after an OOM kill or
+ * full swap), even while `enabled` is false; typed limits also apply while `enabled`.
  */
 export const AgentSlotsMode = Schema.Literals(["fixed", "observe", "enforce"]);
 export type AgentSlotsMode = typeof AgentSlotsMode.Type;
 
 /**
- * Server-wide agent slot limits. `enabled: false` leaves `delegate_task` as upstream's. Only
- * `delegate_task` is refused; threads started by `t3_thread_launch` or `create_threads` are counted
- * once they run, but never refused.
+ * Server-wide agent slot limits (`fixed`/`observe` off when `enabled: false`; `enforce` still
+ * applies the capacity rule). Field defaults preserve legacy saved sparse files; fresh installs
+ * without an `agentSlots` block receive {@link DEFAULT_AGENT_SLOTS_SETTINGS}.
  */
 export const AgentSlotsSettings = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
-   * {@link AgentSlotsMode}, read by `agentSlotsMode` (shared/agentSlots.ts): defaults to `observe`
-   * (typed limits decide, capacity rule records without refusing); any other text (a mode of a
-   * newer build) is `fixed`. Kept as written.
+   * {@link AgentSlotsMode}, read by `agentSlotsMode` (shared/agentSlots.ts): absent on a saved
+   * profile is `fixed` while `enabled` and `enforce` while off; fresh installs default to `observe`
+   * ({@link DEFAULT_AGENT_SLOTS_SETTINGS}). Any other text (a mode of a newer build) is `fixed`.
+   * Kept as written.
    */
-  mode: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed("observe"))),
+  mode: Schema.optionalKey(Schema.String),
   /** Most running agents on this server; 0 = no limit. */
-  maxPerMachine: nonNegativeIntDefault(10),
+  maxPerMachine: nonNegativeIntDefault(0),
   /** Most running agents per provider instance; a missing instance or 0 has no limit. */
   maxPerAccount: Schema.Record(ProviderInstanceId, NonNegativeInt).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -207,7 +209,7 @@ export const AgentSlotsSettings = Schema.Struct({
    * limits: when the running agents cannot be counted in time (an overloaded machine), the counts
    * let the call through and only this floor still holds.
    */
-  minFreeMemoryMb: nonNegativeIntDefault(1024),
+  minFreeMemoryMb: nonNegativeIntDefault(0),
   /** How long a woken slot wait keeps its slot. */
   reserveSeconds: nonNegativeIntDefault(120),
   /**
@@ -217,6 +219,67 @@ export const AgentSlotsSettings = Schema.Struct({
   startGraceSeconds: nonNegativeIntDefault(30),
 });
 export type AgentSlotsSettings = typeof AgentSlotsSettings.Type;
+
+/**
+ * Working-setup default for fresh installs (when `agentSlots` is absent from `settings.json`):
+ * `enabled: true` in `observe` mode with `maxPerMachine: 10` and `minFreeMemoryMb: 1024`. The typed
+ * limits refuse new starts when reached, while the capacity rule only observes without refusing.
+ */
+export const DEFAULT_AGENT_SLOTS_SETTINGS: AgentSlotsSettings = {
+  enabled: true,
+  mode: "observe",
+  maxPerMachine: 10,
+  maxPerAccount: {},
+  minFreeMemoryMb: 1024,
+  reserveSeconds: 120,
+  startGraceSeconds: 30,
+};
+
+/**
+ * The settings file's `agentSlots` block. Preserves legacy defaults on saved sparse objects
+ * (`enabled: false`, `maxPerMachine: 0`, `minFreeMemoryMb: 0`, omitted `mode` -> `fixed` while
+ * `enabled` and `enforce` while off) while re-attaching stripped fresh-default fields on sparse
+ * writes so edits and off-switches never flip back to legacy semantics on reload.
+ */
+export const AgentSlotsSettingsFromSettingsFile = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    AgentSlotsSettings,
+    SchemaTransformation.transform({
+      decode: (raw: unknown): typeof AgentSlotsSettings.Encoded => {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+          return raw as typeof AgentSlotsSettings.Encoded;
+        }
+        const record = raw as Record<string, unknown>;
+        if (record.mode !== undefined) {
+          return raw as typeof AgentSlotsSettings.Encoded;
+        }
+        return {
+          ...record,
+          mode: record.enabled === true ? "fixed" : "enforce",
+        } as typeof AgentSlotsSettings.Encoded;
+      },
+      encode: (settings: typeof AgentSlotsSettings.Encoded): unknown => {
+        if (typeof settings === "object" && settings !== null && !Array.isArray(settings)) {
+          const record = settings as Record<string, unknown>;
+          return {
+            ...record,
+            ...(record.enabled === undefined
+              ? { enabled: DEFAULT_AGENT_SLOTS_SETTINGS.enabled }
+              : {}),
+            ...(record.mode === undefined ? { mode: DEFAULT_AGENT_SLOTS_SETTINGS.mode } : {}),
+            ...(record.maxPerMachine === undefined
+              ? { maxPerMachine: DEFAULT_AGENT_SLOTS_SETTINGS.maxPerMachine }
+              : {}),
+            ...(record.minFreeMemoryMb === undefined
+              ? { minFreeMemoryMb: DEFAULT_AGENT_SLOTS_SETTINGS.minFreeMemoryMb }
+              : {}),
+          };
+        }
+        return settings as unknown;
+      },
+    }),
+  ),
+);
 
 const PositiveIntPatch = Schema.optionalKey(PositiveInt);
 const NonNegativeIntPatch = Schema.optionalKey(NonNegativeInt);

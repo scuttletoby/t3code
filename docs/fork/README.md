@@ -1313,10 +1313,14 @@ never ask the kit. Asked under the gate's lock: a kit that hangs delays one deci
 **Per machine** list shows whether the gate finds and asks the kit and its last answer
 (`client.workPanelEnabled`).
 
-Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
-switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
-switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
-`"mode": "fixed"` turns the rule off and stops the memory reads at each `delegate_task`.
+On fresh installs (when `agentSlots` is absent from `settings.json`), it defaults to
+`enabled: true`, `mode: "observe"`, `maxPerMachine: 10`, and `minFreeMemoryMb: 1024`: those typed
+limits refuse new starts when reached, while the capacity rule only observes without refusing.
+Typed limits (`maxPerMachine`, ...) still apply while `enabled`. On a saved `agentSlots` block
+without `mode`, a switched-on gate stays `"fixed"` with `0` for omitted limits (a file from an
+older build decides exactly as before) and a switched-off one stays `"enforce"`; a mode this build
+does not know (from a newer build) is `"fixed"`. `"mode": "fixed"` turns the rule off and stops the
+memory reads at each `delegate_task`.
 
 ### `server.headlessUsageRefreshInterval`
 
@@ -1778,13 +1782,15 @@ Only the person can change it; agents cannot. `mode` is `off` (the default: upst
 settings apply as they are), `handoff` (upstream's idle compaction then skips the thread, so
 only the handoff acts on it), or `compact` (the same as `off`, so one thread can opt out
 of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
-500). `roles` (not set by default) is the mode of a thread that holds a role in
+500). `roles` (`handoff` on fresh installs; omitted on a saved profile falls back to `mode`) is the
+mode of a thread that holds a role in
 [`server.threadRoles`](#serverthreadroles): the assistant, or its own project's orchestrator. It wins
-over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff: `none` (the default: T3's state and the recent
-conversation only), `agent` (the old session, in one turn; `instructions` replaces the built-in
-text) or `command` (a program given as `command`, run without a shell in the project folder; it
-must only read and be safe to run twice; its output is the handoff). Settings saved before `none`
-existed have no `source` and read as `none`, so they start no write turns until `agent` is chosen.
+over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff:
+`none` (T3's state and the recent conversation only), `agent` (the fresh-install default: the old
+session, in one turn; `instructions` replaces the built-in text) or `command` (a program given as
+`command`, run without a shell in the project folder; it must only read and be safe to run twice;
+its output is the handoff). Saved profiles without `source` still read as `none`, so existing
+configurations start no write turns until `agent` is chosen.
 `sizeTokens` (150,000) is the size backstop, `idleTokens` (75,000; `0` never) the
 smallest idle thread handed off before its cache expires, and `modelSelection` the new session's
 model (not set: the thread's current one). A save with a bad value, a field T3 does not know (a

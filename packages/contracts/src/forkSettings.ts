@@ -10,7 +10,11 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedString } from "./baseSchemas.ts";
-import { HandoffSettingsFromSettingsFile, HandoffSettingsPatch } from "./handoff.ts";
+import {
+  DEFAULT_HANDOFF_SETTINGS,
+  HandoffSettingsFromSettingsFile,
+  HandoffSettingsPatch,
+} from "./handoff.ts";
 import {
   HOST_TOOLS_OUTSIDE_INPUT_MAX,
   HostToolsOutsideInputFromSettingsFile,
@@ -71,8 +75,9 @@ import {
   UsagePacingLowerEffort,
 } from "./usagePacing.ts";
 import {
-  AgentSlotsSettings,
+  AgentSlotsSettingsFromSettingsFile,
   AgentSlotsSettingsPatch,
+  DEFAULT_AGENT_SLOTS_SETTINGS,
   WaitChecks,
   WaitChecksFromSettingsFile,
   WaitForSettings,
@@ -142,9 +147,9 @@ export const ForkServerSettingsFields = {
   ),
   /** Named check commands for waits; only settings can add one. Bad entries are dropped on read. */
   waitChecks: WaitChecksFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Agent slot limits on `delegate_task`; on in `observe` mode by default. */
-  agentSlots: AgentSlotsSettings.pipe(
-    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(AgentSlotsSettings)({}))),
+  /** Agent slot limits on `delegate_task`; on in `observe` mode with typed defaults on fresh installs. */
+  agentSlots: AgentSlotsSettingsFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_SLOTS_SETTINGS)),
   ),
   /** Never more often than `providerHealthRefreshInterval`; 0 turns it off. */
   headlessUsageRefreshInterval: Schema.DurationFromMillis.pipe(
@@ -170,8 +175,10 @@ export const ForkServerSettingsFields = {
   ),
   /** Playtest sessions and their adapter's steps; off by default. A bad value reads as off. */
   playtest: PlaytestSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Handoff instead of compaction for long threads; ordinary threads off, role threads hand off with agent writer by default. A bad value reads as off. */
-  handoff: HandoffSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Handoff instead of compaction for long threads; ordinary threads off, role threads hand off with agent writer on fresh installs. A bad value reads as off. */
+  handoff: HandoffSettingsFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_HANDOFF_SETTINGS)),
+  ),
   /** How this machine runs a review lens; recommended preset by default. A bad value reads as off, kept as written. */
   reviewRules: ReviewRulesFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Which models agents may pick; off by default. A bad value reads as enforce, nothing allowed. */

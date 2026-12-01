@@ -1,4 +1,5 @@
 import {
+  DEFAULT_HANDOFF_SETTINGS,
   HANDOFF_MAX_TOKENS,
   HANDOFF_MIN_TOKENS,
   HANDOFF_THREADS_MAX,
@@ -102,11 +103,10 @@ describe("boundHandoffTokens", () => {
   });
 });
 
-const decodeHandoff = Schema.decodeSync(HandoffSettings);
 const isHandoffSettings = Schema.is(HandoffSettings);
 
 describe("the role threads' mode (HO6)", () => {
-  const base = decodeHandoff({ mode: "off" });
+  const base = DEFAULT_HANDOFF_SETTINGS;
 
   it("sets the roles mode as a save the server takes", () => {
     const off = withRolesMode(base, "off");

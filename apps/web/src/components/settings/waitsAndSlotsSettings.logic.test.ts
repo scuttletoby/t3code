@@ -97,6 +97,22 @@ describe("turning a feature off while it runs", () => {
     const on = applyServerSettingsPatch(off, { agentSlots: { enabled: true } });
     expect(agentSlotsSummary(on.agentSlots)).toBe("On: 4 per machine · 1 account limited");
   });
+
+  it("never claims Off or every sub-agent starts when mode is enforce", () => {
+    const offEnforce = decodeSettings({
+      agentSlots: { enabled: false, mode: "enforce" },
+    }).agentSlots;
+    expect(agentSlotsSummary(offEnforce)).not.toBe("Off");
+    expect(agentSlotsDescription(offEnforce)).not.toContain("Off: every sub-agent starts");
+    expect(agentSlotsDescription(offEnforce)).toContain("capacity rule");
+
+    const onEnforceNoTyped = decodeSettings({
+      agentSlots: { enabled: true, mode: "enforce", maxPerMachine: 0, minFreeMemoryMb: 0 },
+    }).agentSlots;
+    expect(agentSlotsSummary(onEnforceNoTyped)).not.toBe("On, no limit set");
+    expect(agentSlotsDescription(onEnforceNoTyped)).not.toContain("every sub-agent still starts");
+    expect(agentSlotsDescription(onEnforceNoTyped)).toContain("capacity rule");
+  });
 });
 
 describe("number fields", () => {

@@ -48,7 +48,8 @@ const HandoffSettingsStruct = Schema.Struct({
       ),
     )
     .pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  source: HandoffSource.pipe(Schema.withDecodingDefault(Effect.succeed("agent"))),
+  // Not `agent`: settings saved without a source must not start write turns unasked.
+  source: HandoffSource.pipe(Schema.withDecodingDefault(Effect.succeed("none"))),
   /**
    * For `source: command`: program and fixed arguments, run without a shell. It must only read and
    * be safe to run twice. Only the person's settings set it, never an agent or a repository file.
@@ -68,19 +69,15 @@ const HandoffSettingsStruct = Schema.Struct({
   modelSelection: Schema.optionalKey(ModelSelection),
   /**
    * The mode of a thread that holds a role (`threadRoles`: the assistant, or its project's
-   * orchestrator); wins over `mode`, a thread's own mode wins over it. Defaults to `handoff`.
+   * orchestrator); wins over `mode`, a thread's own mode wins over it. Omitted on a saved profile:
+   * falls back to `mode`. Fresh profiles default to `handoff` ({@link DEFAULT_HANDOFF_SETTINGS}).
    */
-  roles: HandoffMode.pipe(Schema.withDecodingDefault(Effect.succeed("handoff"))),
+  roles: HandoffMode.pipe(Schema.withDecodingDefault(Effect.succeed("off"))),
 });
 
 const STRUCT_DEFAULTS = Schema.decodeSync(HandoffSettingsStruct)({});
 
-/**
- * Handoff settings: a bad value or `source: command` without a command fails. A save uses
- * {@link HandoffSettingsPatch} and reading the settings file {@link HandoffSettingsFromSettingsFile}:
- * both also refuse a field this build does not know.
- */
-export const HandoffSettings = HandoffSettingsStruct.check(
+const HandoffSettingsBase = HandoffSettingsStruct.check(
   // A save is encoded sparse (defaults left out), so the check fills them in before it looks.
   Schema.makeFilter(
     (settings) => {
@@ -90,10 +87,38 @@ export const HandoffSettings = HandoffSettingsStruct.check(
     { expected: "a command while the source is `command`" },
   ),
 );
+
+const HandoffSettingsEncoded = Schema.Struct({
+  ...HandoffSettingsStruct.fields,
+  roles: Schema.optionalKey(HandoffMode),
+});
+
+/**
+ * Handoff settings: a bad value or `source: command` without a command fails. A save uses
+ * {@link HandoffSettingsPatch} and reading the settings file {@link HandoffSettingsFromSettingsFile}:
+ * both also refuse a field this build does not know. Saved profiles without `source` default to
+ * `none` and without `roles` fall back to `mode`.
+ */
+export const HandoffSettings = HandoffSettingsEncoded.pipe(
+  Schema.decodeTo(
+    HandoffSettingsBase,
+    SchemaTransformation.transform({
+      decode: (raw): typeof HandoffSettingsBase.Encoded => ({
+        ...raw,
+        roles: raw.roles ?? raw.mode,
+      }),
+      encode: (settings) => settings as typeof HandoffSettingsEncoded.Type,
+    }),
+  ),
+);
 export type HandoffSettings = typeof HandoffSettings.Type;
 
 /** Ordinary threads off, role threads handoff, agent writer, 150K backstop, 75K idle. */
-export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({});
+export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({
+  mode: "off",
+  roles: "handoff",
+  source: "agent",
+});
 
 /** Fail-safe off value used when a settings file's `handoff` entry is invalid or unreadable. */
 export const OFF_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({
@@ -121,9 +146,9 @@ export const HandoffSettingsPatch = Schema.Unknown.check(
 ).pipe(Schema.decodeTo(HandoffSettings, checkedHandoffSettings));
 
 /**
- * The settings file's value. A bad one (also an unknown field, as from a newer build) reads as off
- * with a warning, never as `handoff`; the rest of the file still loads, and the next save writes
- * the default in its place. In a project's overrides it reads as off too, never as the server's.
+ * The settings file's value. A bad one (unknown fields included) reads as off with a warning and is
+ * replaced on the next save; in project overrides it reads as off too. Sparse writes re-attach
+ * stripped fresh defaults (`roles`, `source`) so reloads never trigger legacy fallbacks.
  */
 export const HandoffSettingsFromSettingsFile = Schema.Unknown.pipe(
   Schema.decodeTo(
@@ -140,7 +165,17 @@ export const HandoffSettingsFromSettingsFile = Schema.Unknown.pipe(
         );
         return { mode: "off", roles: "off", source: "none" } as typeof HandoffSettings.Encoded;
       }),
-      encode: (settings) => Effect.succeed(settings as unknown),
+      encode: (settings) => {
+        if (typeof settings === "object" && settings !== null && !Array.isArray(settings)) {
+          const record = settings as Record<string, unknown>;
+          return Effect.succeed({
+            ...record,
+            ...(record.roles === undefined ? { roles: DEFAULT_HANDOFF_SETTINGS.roles } : {}),
+            ...(record.source === undefined ? { source: DEFAULT_HANDOFF_SETTINGS.source } : {}),
+          });
+        }
+        return Effect.succeed(settings as unknown);
+      },
     }),
   ),
 );
