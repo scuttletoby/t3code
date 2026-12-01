@@ -44,10 +44,11 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
 
 ### The assistant
 
-- **One thread for everything.** The assistant is one long-lived thread you talk to across all your
-  projects. It reads your threads and starts and messages work in any project, so you ask in one
-  place instead of hunting for the right thread. Settings → Fork → Assistant, then **Make assistant**
-  ([assistant.md](assistant.md)). Claude only.
+- **One thread for everything.** The assistant is one long-lived thread, always at the top of the
+  sidebar, that you talk to across all your projects. It reads your threads and starts and messages
+  work in any project, so you ask in one place instead of hunting for the right thread. T3 makes and
+  keeps it once you switch it on: Settings → Fork → Assistant ([assistant.md](assistant.md)). Claude
+  only.
 - **It reaches everything and has few tools.** The assistant gets only T3's read, start and message
   tools: no shell, no file tools, no web, and nothing that deletes, stops or reconfigures. The thread
   that can see every project is also the one with the fewest tools.
@@ -66,10 +67,10 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   keeps its id, its running sub-agents, its watched pull requests and its waits, so a long-running
   orchestrator stays small without losing track of its work. **Hand off now** in a thread's menu
   does it at once. Settings → Fork → Handoff instead of compaction ([handoff.md](handoff.md)).
-- **Thread roles.** Name one thread the assistant and one orchestrator per project, from a thread's
-  menu (**Role**). Roles are what the calm sidebar, the assistant and the badges in the thread header
-  read, and an orchestrator can pass its role to another thread of its project (`role_pass`). The
-  list is in Settings → Fork → Calm sidebar.
+- **Thread roles.** Name one orchestrator per project from a thread's menu (**Role**); T3 sets the
+  assistant when you switch it on. Roles are what the calm sidebar, the assistant and the badges in
+  the thread header read, and an orchestrator can pass its role to another thread of its project
+  (`role_pass`). The list is in Settings → Fork → Calm sidebar.
 - **Lanes: sub-orchestrators.** A lane is a long-lived child thread under a project's orchestrator
   that owns one kind of work, such as the pull request queue, so one thread no longer does
   everything or spends every token. The settings, the lane store and the lane tools (`lane_start`,
