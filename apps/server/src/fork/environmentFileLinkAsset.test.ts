@@ -64,6 +64,8 @@ import * as PeerClientPairing from "../peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerThreadRelay from "../peer/PeerThreadRelay.ts";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
+import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as PreviewManager from "../preview/Manager.ts";
@@ -235,6 +237,8 @@ const layerStubbedServices = Layer.mergeAll(
   Layer.mock(WorkflowRuntime.WorkflowDefinitions)({}),
   Workflows.layerDisabled,
   FeatureFlags.layerTest(),
+  Layer.succeed(BuiltInDrivers.SourceControlDrivers, []),
+  HandoffTestkit.layerUnused,
 );
 
 const layerRealAssetServices = Layer.mergeAll(

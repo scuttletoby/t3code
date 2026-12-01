@@ -1105,7 +1105,7 @@ const make = Effect.gen(function* () {
       // Fork: what the read renames or drops is logged through the server's logger.
       yield* logSettingsFileRead(
         yield* readRawConfig,
-        managed.withDefaults,
+        (v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),
         decodePersistedSettings,
       );
       const file = decodeSettingsFile(yield* readRawConfig, managed);
