@@ -402,11 +402,14 @@ The new session's first message has these parts:
      - **Quiet.** A write turn that completes is marked quiet as the handoff run is (same rule,
        same `:loud` suffix when the settle saw the relay not show the person's finish), so its end
        does not alert. A write turn started where the fallback follows its failure (the size
-       backstop, or a person asking) has `:fallback` in its message id, before `:loud`; it is quiet
+       backstop, account order, or a person asking) has `:fallback` in its message id, before
+       `:loud` (and `:account` before `:fallback` when the account order started it, so a restart
+       still runs the send-time account guard); it is quiet
        when it fails too, as the fallback, with the reason, follows at once. At the idle trigger
        nothing follows a failed write turn, so it has no `:fallback` and its failure alerts as
        upstream's failed run, besides the server log's "handoff write turn did not count". Found
-       after a restart, a `:fallback` write turn gets the fallback. One the person steered into
+       after a restart, an `:account` write turn keeps the `account` reason and a `:fallback` write
+       turn gets the fallback. One the person steered into
        alerts. Upstream's alerts for a failed run (the relay's in
        `packages/shared/src/agentAwareness.ts`, the browser's in
        `ThreadNotificationCoordinator.tsx`) honour the mark once their announced seam lines are in

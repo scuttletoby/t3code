@@ -988,17 +988,20 @@ export const make = Effect.gen(function* () {
       }
       const facts = handoffThreadFacts(read.records);
       const size = facts.usedTokens;
-      // Found after a restart: a write turn marked `:fallback` was started where the fallback
+      // Found after a restart: `:account` keeps the account reason (so the send-time guard still
+      // stops a fresh session on a spent account); `:fallback` was started where the fallback
       // follows its failure (and its failure is quiet for that), so it gets it; else the size
       // decides.
-      const trigger =
+      const trigger: HandoffReason =
         reason ??
-        (parsed.fallback ||
-        (size !== undefined &&
-          Number.isFinite(size) &&
-          size >= handoffDueAt(read.settings.sizeTokens, facts.startTokens))
-          ? "size"
-          : "idle");
+        (parsed.account
+          ? "account"
+          : parsed.fallback ||
+              (size !== undefined &&
+                Number.isFinite(size) &&
+                size >= handoffDueAt(read.settings.sizeTokens, facts.startTokens))
+            ? "size"
+            : "idle");
       if (!agent.ok) {
         // At the idle trigger this log is all T3 adds: the write turn is not marked `:fallback`,
         // so a failed one alerts as upstream's failed run.
@@ -1256,13 +1259,13 @@ export const make = Effect.gen(function* () {
               reason: agentResult.reason,
             });
           } else {
-            // The `agent` source: one normal turn on the old session (its model, no fresh
-            // context), with the same check before it as the handoff.
-            // `:fallback` where the fallback follows a failed write turn (any trigger but idle),
-            // so only that failure is quiet: at the idle trigger nothing follows it.
+            // Normal turn on the old session (same model, no fresh context). `:account` keeps the
+            // account reason across a restart; `:fallback` marks non-idle triggers so their failure
+            // stays quiet and falls back (at idle nothing follows a failed write turn).
             const writeIds = handoffWriteIds(threadId, run.id, {
               loud: settle.loud,
               fallback: decision.reason !== "idle",
+              account: decision.reason === "account",
             });
             const written = yield* withStores(
               dispatchHandoff({

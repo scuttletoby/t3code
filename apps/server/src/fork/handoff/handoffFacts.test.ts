@@ -19,6 +19,7 @@ import {
   threadId,
 } from "./handoff.testkit.ts";
 import {
+  HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
   handoffBlockers,
@@ -93,11 +94,13 @@ describe("parseHandoffWriteMessageId", () => {
       runId,
       loud: true,
       fallback: false,
+      account: false,
     });
     expect(parseHandoffWrite(threadId, ids.messageId)).toEqual({
       runId,
       loud: false,
       fallback: false,
+      account: false,
     });
     // The fallback follows its failure (any trigger but idle): before `:loud`, the same command id.
     const both = handoffWriteIds(threadId, runId, { loud: true, fallback: true });
@@ -109,13 +112,43 @@ describe("parseHandoffWriteMessageId", () => {
       runId,
       loud: true,
       fallback: true,
+      account: false,
     });
     expect(
       parseHandoffWrite(threadId, handoffWriteIds(threadId, runId, { fallback: true }).messageId),
-    ).toEqual({ runId, loud: false, fallback: true });
+    ).toEqual({ runId, loud: false, fallback: true, account: false });
+    // Account reason: before `:fallback` and `:loud`, keeping the same command id.
+    const accountAll = handoffWriteIds(threadId, runId, {
+      loud: true,
+      fallback: true,
+      account: true,
+    });
+    expect(accountAll).toEqual({
+      commandId: ids.commandId,
+      messageId: `${ids.messageId}${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_FALLBACK_SUFFIX}${HANDOFF_LOUD_SUFFIX}`,
+    });
+    expect(parseHandoffWrite(threadId, accountAll.messageId)).toEqual({
+      runId,
+      loud: true,
+      fallback: true,
+      account: true,
+    });
+    expect(
+      parseHandoffWrite(
+        threadId,
+        handoffWriteIds(threadId, runId, { fallback: true, account: true }).messageId,
+      ),
+    ).toEqual({ runId, loud: false, fallback: true, account: true });
     expect(parseHandoffWriteMessageId(threadId, loud.messageId)).toBe(runId);
+    expect(parseHandoffWriteMessageId(threadId, accountAll.messageId)).toBe(runId);
     expect(
       parseHandoffWrite(threadId, `handoff-write:${threadId}:${HANDOFF_LOUD_SUFFIX}`),
+    ).toBeNull();
+    expect(
+      parseHandoffWrite(
+        threadId,
+        `handoff-write:${threadId}:${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_FALLBACK_SUFFIX}`,
+      ),
     ).toBeNull();
   });
 });
