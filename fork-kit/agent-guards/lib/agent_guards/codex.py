@@ -14,6 +14,34 @@ from agent_guards import wiring
 REQUIREMENTS = '/etc/codex/requirements.toml'
 ADAPTER = 'agent-guards-codex'
 MARKER = '# agent-guards generated policy sha256: '
+POSIX_SHELLS = frozenset({'sh', 'dash', 'bash', 'zsh', 'ash', 'ksh', 'mksh'})
+NON_INTERACTIVE_SHELLS = frozenset({'nologin', 'false', 'sync', 'halt', 'shutdown'})
+
+
+def launch_shell_problems(shells, sh_bin='/bin/sh'):
+    """Verify the outer shell environment Codex 0.172 uses to start command hooks.
+
+    Codex runs command hooks via `$SHELL -lc` (falling back to `/bin/sh -lc`) and treats
+    command-runner spawn/parse errors as non-blocking failures, even for closed guards.
+    `shells` is an iterable of `(label, path)` pairs (e.g. login shell, `$SHELL`).
+    """
+    problems = []
+    if not os.path.isabs(sh_bin) or not os.path.isfile(sh_bin) or not os.access(sh_bin, os.X_OK):
+        problems.append(f'Codex launch shell: {sh_bin} is missing or not executable '
+                        '(closed guards depend on /bin/sh)')
+    for label, shell in shells:
+        if not shell:
+            continue
+        if not os.path.isabs(shell) or not os.path.isfile(shell) or not os.access(shell, os.X_OK):
+            problems.append(f'Codex launch shell: {label} ({shell}) is missing or not executable '
+                            '(Codex treats hook spawn errors as non-blocking)')
+            continue
+        names = {os.path.basename(shell), os.path.basename(os.path.realpath(shell))}
+        if not (names & POSIX_SHELLS):
+            problems.append(f'Codex launch shell: {label} ({shell}) is not a supported POSIX shell '
+                            f'({", ".join(sorted(POSIX_SHELLS))}); Codex runs hooks via $SHELL -lc and '
+                            'treats outer shell errors as non-blocking')
+    return problems
 
 # Claude's Read/Edit, compact instructions, rollout readers and background process
 # detector need different inputs in Codex. See CODEX.md.

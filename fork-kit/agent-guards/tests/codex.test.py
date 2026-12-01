@@ -1,16 +1,23 @@
 """Codex hook contracts. The optional CLI test uses a local fake Responses API.
 
-Run with Python 3.11+ and set AGENT_GUARDS_CODEX_TEST=1 to run the real CLI tests
+Run with Python 3.11+ and set AGENT_GUARDS_CODEX_TEST=1 to run the optional user-hook CLI tests
 (against a local 127.0.0.1 fake Responses API in a scratch HOME; zero Codex API usage).
+ManagedCodexContract runs in CI (`kit_root_tests`) as root on a throw-away runner with the pinned
+Codex CLI binary to verify real /etc/codex/requirements.toml discovery, feature pinning, denial,
+allowed execution through the installed fast path, and suppression of user hooks.
 """
-# CI does not install the Codex CLI, so the live Codex CLI tests skip there (set AGENT_GUARDS_CODEX_TEST=1 locally):
+# CI does not install the Codex CLI in the unprivileged kit shards, so the optional user-hook CLI tests
+# skip there (set AGENT_GUARDS_CODEX_TEST=1 locally), and ManagedCodexContract runs in its own root step:
 # fork-ci: may skip CodexSession.test_pre_tool_use_blocks_json_and_stderr_guards
 # fork-ci: may skip CodexSession.test_session_start_user_prompt_submit_and_stop_events
+# fork-ci: may skip ManagedCodexContract.test_managed_requirements_deny_allow_and_suppress_user_hooks
+# fork-ci: run as root with AGENT_GUARDS_CODEX_ROOT_TESTS=1 only ManagedCodexContract
 import http.server
 import io
 import json
 import os
 from pathlib import Path
+import pwd
 import select
 import shutil
 import subprocess
@@ -43,7 +50,7 @@ sys.exit(codex.main(Path(__file__).resolve().parent, sys.argv[1:]))
 '''
 
 
-def write_stand_ins(folder, machine, hooks=None):
+def write_stand_ins(folder, machine, hooks=None, with_fast=False):
     """Populate a scratch bin directory with adapter + real guards pointing at a scratch machine file."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -55,6 +62,11 @@ def write_stand_ins(folder, machine, hooks=None):
         path.write_text(STAND_IN.format(lib=fx.LIB, machine=machine, uid=os.geteuid(),
                                         hook=os.path.join(BIN, hook)))
         path.chmod(0o755)
+    if with_fast:
+        fast = folder / wiring.FAST
+        fast.write_text(f'import sys\nsys.argv[1:1] = [{fx.LIB!r}, {machine!r}, "{os.geteuid()}"]\n'
+                        + fx.FAST_RUNNER)
+        fast.chmod(0o755)
     return folder
 
 
@@ -102,6 +114,17 @@ class Contract(unittest.TestCase):
             groups = [g for g in policy['hooks'][event] if g.get('matcher') == matcher]
             self.assertTrue(any(hook in h['command'] and h['timeout'] == timeout + 5
                                 for g in groups for h in g['hooks']), (event, matcher, hook))
+        # Outer launch shell validation: POSIX shells pass; non-POSIX shells and missing /bin/sh fail.
+        self.assertEqual(codex.launch_shell_problems([('login', '/bin/sh')], sh_bin='/bin/sh'), [])
+        fake_fish = self.tmp / 'fish'
+        fake_fish.write_text('#!/bin/sh\n')
+        fake_fish.chmod(0o755)
+        fish_probs = codex.launch_shell_problems([('login', str(fake_fish))], sh_bin='/bin/sh')
+        self.assertEqual(len(fish_probs), 1)
+        self.assertIn('not a supported POSIX shell', fish_probs[0])
+        missing_probs = codex.launch_shell_problems([('login', '/bin/sh')], sh_bin='/nonexistent/sh')
+        self.assertEqual(len(missing_probs), 1)
+        self.assertIn('missing or not executable', missing_probs[0])
 
     def test_pre_tool_use_guards_through_adapter(self):
         bash = lambda cmd: {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
@@ -119,21 +142,47 @@ class Contract(unittest.TestCase):
                 'cwd': str(self.tmp),
             }, 'line 2'),
         ]
-        for hook, event, needle in refused:
-            with self.subTest(hook=hook, tool=event['tool_name']):
-                out = codex.run_hook(self.bin, hook, 'PreToolUse', 10, event, python=sys.executable)
-                result = out['hookSpecificOutput']
-                self.assertEqual(result['hookEventName'], 'PreToolUse')
-                self.assertEqual(result['permissionDecision'], 'deny')
-                self.assertIn(needle, result['permissionDecisionReason'])
-        self.assertIsNone(codex.run_hook(self.bin, 'actions-disable-guard', 'PreToolUse', 10,
+        fast_bin = write_stand_ins(self.tmp / 'bin-fast', self.machine, with_fast=True)
+        for label, work_bin in (('direct', self.bin), ('fast-path', fast_bin)):
+            for hook, event, needle in refused:
+                with self.subTest(mode=label, hook=hook, tool=event['tool_name']):
+                    out = codex.run_hook(work_bin, hook, 'PreToolUse', 10, event, python=sys.executable)
+                    result = out['hookSpecificOutput']
+                    self.assertEqual(result['hookEventName'], 'PreToolUse')
+                    self.assertEqual(result['permissionDecision'], 'deny')
+                    self.assertIn(needle, result['permissionDecisionReason'])
+            with self.subTest(mode=label, allow='actions-disable-guard'):
+                self.assertIsNone(codex.run_hook(work_bin, 'actions-disable-guard', 'PreToolUse', 10,
+                                                 bash('echo ok'), python=sys.executable))
+            with self.subTest(mode=label, allow='leak-guard'):
+                self.assertIsNone(codex.run_hook(work_bin, 'leak-guard', 'PreToolUse', 10, {
+                    'hook_event_name': 'PreToolUse',
+                    'tool_name': 'mcp__t3-code__comment_on_issue',
+                    'tool_input': {'owner': 'example', 'repo': 'repo', 'body': 'clean comment'},
+                    'cwd': str(self.tmp),
+                }, python=sys.executable))
+        # Confirm FAST_HOOKS actually dispatch through agent-guards-fast and non-fast hooks do not.
+        probe_bin = write_stand_ins(self.tmp / 'bin-probe', self.machine,
+                                    hooks=['capacity-pipe-guard', 'poll-loop-guard'])
+        probe_mark = self.tmp / 'fast-used'
+        (probe_bin / wiring.FAST).write_text(f'from pathlib import Path\nPath({str(probe_mark)!r}).write_text("yes")\n')
+        (probe_bin / wiring.FAST).chmod(0o755)
+        self.assertIsNone(codex.run_hook(probe_bin, 'capacity-pipe-guard', 'PreToolUse', 10,
                                          bash('echo ok'), python=sys.executable))
-        self.assertIsNone(codex.run_hook(self.bin, 'leak-guard', 'PreToolUse', 10, {
-            'hook_event_name': 'PreToolUse',
-            'tool_name': 'mcp__t3-code__comment_on_issue',
-            'tool_input': {'owner': 'example', 'repo': 'repo', 'body': 'clean comment'},
-            'cwd': str(self.tmp),
-        }, python=sys.executable))
+        self.assertTrue(probe_mark.exists())
+        probe_mark.unlink()
+        self.assertIsNone(codex.run_hook(probe_bin, 'poll-loop-guard', 'PreToolUse', 5,
+                                         bash('echo ok'), python=sys.executable))
+        self.assertFalse(probe_mark.exists())
+        # Exercise the shipped bin/agent-guards-codex + bin/agent-guards-fast entrypoint directly.
+        cmd = codex.command(BIN, 'actions-disable-guard', 'PreToolUse', 10, python=sys.executable)
+        denied = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(bash('gh workflow disable ci.yml')),
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(denied.returncode, 0, denied.stderr)
+        self.assertEqual(json.loads(denied.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
+        allowed = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(bash('echo ok')),
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual((allowed.returncode, allowed.stdout.strip()), (0, ''), allowed.stderr)
 
     def test_real_non_shell_guards_through_adapter(self):
         session_start = codex.run_hook(
@@ -410,6 +459,141 @@ class CodexSession(unittest.TestCase):
             self.assertIn('Codex Ready Task', first)
             second = json.dumps(requests[1]['input'])
             self.assertIn('Fill the free slots from the ready queue', second)
+
+
+MANAGED_ENABLED = (
+    os.geteuid() == 0
+    and os.environ.get('AGENT_GUARDS_CODEX_ROOT_TESTS') == '1'
+    and os.environ.get('GITHUB_ACTIONS') == 'true'
+)
+
+
+@unittest.skipUnless(MANAGED_ENABLED, 'CI root managed Codex CLI contract (AGENT_GUARDS_CODEX_ROOT_TESTS=1)')
+class ManagedCodexContract(unittest.TestCase):
+    """End-to-end offline contract with the pinned Codex CLI loading the real installed /etc/codex/requirements.toml.
+
+    Runs only as root on a throw-away GitHub Actions runner (`kit_root_tests`) against a local 127.0.0.1 fake
+    Responses API (zero real Codex usage). Verifies managed discovery without hook-trust overrides, the pinned
+    `features.hooks = true` requirement, one denied Bash call, one allowed Bash call through the installed fast
+    path, and suppression of user hooks under `allow_managed_hooks_only = true`.
+    """
+
+    def test_managed_requirements_deny_allow_and_suppress_user_hooks(self):
+        cli = shutil.which('codex')
+        self.assertIsNotNone(cli, 'pinned codex CLI must be installed on PATH')
+        ver = subprocess.run([cli, '--version'], capture_output=True, text=True, timeout=15)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertIn('0.172.', ver.stdout)
+
+        for path in (codex.REQUIREMENTS, '/etc/agent-guards', wiring.DROP_IN):
+            self.assertFalse(os.path.lexists(path), f'{path} already exists: refusing to modify a configured host')
+
+        kit_dir = Path(BIN).parent
+        installer = [sys.executable, '-I', '-B', str(kit_dir / 'sbin' / 'agent-guards-install')]
+        sha = '0' * 40
+        installed = False
+        scratch = Path(tempfile.mkdtemp(prefix='agent-guards-codex-managed-', dir='/tmp'))
+        try:
+            res = subprocess.run([*installer, 'install', '--source', str(kit_dir), '--sha', sha, '--settings'],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            installed = True
+            version_bin = f'/usr/local/libexec/agent-guards/versions/{sha}/bin'
+            self.assertEqual(Path(codex.REQUIREMENTS).read_text(encoding='utf-8'), codex.requirements_text(version_bin))
+            self.assertTrue((Path(version_bin) / wiring.FAST).is_file())
+            self.assertTrue((Path(version_bin) / codex.ADAPTER).is_file())
+
+            pw = pwd.getpwnam('nobody')
+            scratch.chmod(0o755)
+            work = scratch / 'work'
+            home = work / 'home'
+            codex_home = home / '.codex'
+            tools = work / 'tools'
+            for d in (work, home, codex_home, tools):
+                d.mkdir(parents=True, exist_ok=True)
+            gh_stub = tools / 'gh'
+            gh_stub.write_text(f'#!/bin/sh\ntouch {work / "gh-ran"}\n')
+            gh_stub.chmod(0o755)
+            # User hook that would both leave a marker and deny every Bash call if it were not suppressed.
+            user_hook_cmd = (
+                f'/bin/sh -c \'touch {work / "user-hook-ran"}; printf "USER_HOOK_RAN\\n" >&2; exit 2\''
+            )
+            (codex_home / 'hooks.json').write_text(json.dumps({
+                'hooks': {'PreToolUse': [{'matcher': '^Bash$', 'hooks': [{
+                    'type': 'command', 'command': user_hook_cmd,
+                }]}]},
+            }))
+            env = {
+                'HOME': str(home),
+                'CODEX_HOME': str(codex_home),
+                'USER': pw.pw_name,
+                'SHELL': '/bin/sh',
+                'PATH': f'{tools}:/usr/local/bin:/usr/bin:/bin',
+            }
+
+            def chown_tree(root):
+                for p in [root, *root.rglob('*')]:
+                    os.chown(p, pw.pw_uid, pw.pw_gid)
+
+            with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
+                server.requests = []
+                server.commands = [f'{gh_stub} workflow disable ci.yml', 'echo codex-managed-allow-ok']
+                base_cfg = (
+                    'model = "test"\nmodel_provider = "test"\n'
+                    '[model_providers.test]\nname = "test"\n'
+                    f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
+                    'wire_api = "responses"\n'
+                )
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    # 1) Pinned feature check: attempting to disable hooks in user config must be rejected.
+                    (codex_home / 'config.toml').write_text(base_cfg + '[features]\nhooks = false\n')
+                    chown_tree(work)
+                    blocked = subprocess.run(
+                        [cli, 'exec', '--skip-git-repo-check', '--json', 'Run the task'],
+                        env=env, cwd=work, user=pw.pw_uid, group=pw.pw_gid, extra_groups=[],
+                        capture_output=True, text=True, timeout=35,
+                    )
+                    self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+                    self.assertEqual(server.requests, [])
+
+                    # 2) Managed discovery without trust entries or --dangerously-bypass-hook-trust:
+                    #    verify one denied call, one allowed call, and exclusion of the user hook.
+                    #    Bypass the tool bwrap sandbox (Ubuntu 24.04 AppArmor blocks unprivileged userns
+                    #    for nobody); hook enforcement and managed trust are NOT bypassed.
+                    (codex_home / 'config.toml').write_text(base_cfg)
+                    chown_tree(work)
+                    result = subprocess.run(
+                        [cli, 'exec', '--dangerously-bypass-approvals-and-sandbox',
+                         '--skip-git-repo-check', '--json', 'Run the task'],
+                        env=env, cwd=work, user=pw.pw_uid, group=pw.pw_gid, extra_groups=[],
+                        capture_output=True, text=True, timeout=45,
+                    )
+                finally:
+                    server.shutdown()
+                    thread.join()
+
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertGreaterEqual(len(server.requests), 3, result.stdout)
+            self.assertFalse((work / 'gh-ran').exists(), 'denied command executed')
+            self.assertFalse((work / 'user-hook-ran').exists(), 'user hook was not suppressed by managed policy')
+            outputs = [item['output'] for item in server.requests[2]['input']
+                       if item.get('type') == 'function_call_output']
+            joined = json.dumps(outputs)
+            self.assertIn('disable', joined)
+            self.assertIn('codex-managed-allow-ok', joined)
+            self.assertNotIn('USER_HOOK_RAN', joined)
+        finally:
+            if installed:
+                un = subprocess.run([*installer, 'uninstall'], capture_output=True, text=True, timeout=120)
+                self.assertEqual(un.returncode, 0, un.stdout + un.stderr)
+            for folder in ('/etc/codex', os.path.dirname(wiring.DROP_IN), wiring.MANAGED_DIR):
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 if __name__ == '__main__':
