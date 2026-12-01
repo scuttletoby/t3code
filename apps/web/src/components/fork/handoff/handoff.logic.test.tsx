@@ -1,11 +1,17 @@
-import type { HandoffRouteState } from "@t3tools/contracts";
+import { MessageId, RunId, type HandoffRouteState } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import {
+  deriveTimelineMinimapItems,
+  resolveTimelineMinimapPreview,
+} from "../../chat/timelineMinimapItems";
+import type { TimelineRow } from "../../chat/timelineRowContext";
 import {
   buildThreadActionMenuItems,
   threadActionRequiresOperate,
   type ThreadActionMenuState,
 } from "../../threadActionMenu.logic";
+import { handoffLineSummary } from "./handoffDivider";
 import { answerToast, HAND_OFF_NOW, handOffNowItems } from "./handoffMenu";
 import { handoffWaitingItem } from "./useForkHandoffWaitingItems";
 
@@ -103,5 +109,123 @@ describe("the handoff waiting chip (HO5)", () => {
       id: "fork-handoff-waiting",
       title: "Handoff waiting on a child's result not read yet, an active goal",
     });
+  });
+});
+
+describe("handoff minimap preview (HO5)", () => {
+  const createdAt = "2026-11-28T12:00:00.000Z";
+  const threadId = "thread-1";
+  const writeText =
+    "T3 is about to move this thread to a fresh session.\n\nStart your reply with this line, alone: [T3 handoff notes]\n\nKeep the reply under 32 KB.";
+  const notesText = "[T3 handoff notes]\nGoal: finish handoff fold.";
+  const handoffText =
+    "[T3 handoff 3] Thread thread-1, made from run run-7 at 2026-11-28T12:00:00.000Z.\n\nRecent conversation:\n…";
+
+  type MessageRow = Extract<TimelineRow, { kind: "message" }>;
+
+  function minimapRow(input: {
+    readonly id: string;
+    readonly text: string;
+    readonly role?: "user" | "assistant";
+    readonly runId: string;
+    readonly freshContext?: boolean;
+  }): MessageRow {
+    const role = input.role ?? "user";
+    const item =
+      role === "user"
+        ? {
+            type: "user_message",
+            id: `item:${input.id}`,
+            threadId,
+            runId: input.runId,
+            messageId: input.id,
+            text: input.text,
+            attachments: [],
+            freshContext: input.freshContext ?? false,
+            createdAt,
+          }
+        : {
+            type: "assistant_message",
+            id: `item:${input.id}`,
+            threadId,
+            runId: input.runId,
+            messageId: input.id,
+            text: input.text,
+            streaming: false,
+            status: "completed",
+            createdAt,
+          };
+    return {
+      kind: "message",
+      id: input.id,
+      createdAt,
+      message: {
+        id: MessageId.make(input.id),
+        role,
+        text: input.text,
+        runId: RunId.make(input.runId),
+        streaming: false,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      projectedItem: { item },
+      showAssistantMeta: false,
+      showAssistantCopyButton: false,
+      assistantCopyStreaming: false,
+    } as never;
+  }
+
+  it("shows one short handoff label in the minimap preview, drops the write turn, and collapses a retry", () => {
+    const userBefore = minimapRow({ id: "user-1", text: "Check status", runId: "run-7" });
+    const assistantBefore = minimapRow({
+      id: "asst-1",
+      role: "assistant",
+      text: "All good.",
+      runId: "run-7",
+    });
+    const request = minimapRow({
+      id: `handoff-write:${threadId}:run-7:account`,
+      text: writeText,
+      runId: "run-write-7",
+    });
+    const notes = minimapRow({
+      id: "notes:run-write-7",
+      role: "assistant",
+      text: notesText,
+      runId: "run-write-7",
+    });
+    const handoff = minimapRow({
+      id: `handoff:${threadId}:run-7`,
+      text: handoffText,
+      runId: "run-8",
+      freshContext: true,
+    });
+    const retry = minimapRow({
+      id: `handoff:${threadId}:run-7:retry1`,
+      text: handoffText,
+      runId: "run-9",
+      freshContext: true,
+    });
+    const ack = minimapRow({
+      id: "asst-handoff",
+      role: "assistant",
+      text: "Ready.",
+      runId: "run-9",
+    });
+
+    const items = deriveTimelineMinimapItems([
+      userBefore,
+      assistantBefore,
+      request,
+      notes,
+      handoff,
+      retry,
+      ack,
+    ]);
+    expect(items.map((item) => item.id)).toEqual(["user-1", handoff.id]);
+    const handoffPreview = resolveTimelineMinimapPreview(items[1]!);
+    expect(handoffPreview?.userText).toBe(handoffLineSummary(handoffText));
+    expect(handoffPreview?.userText).not.toContain("Recent conversation");
+    expect(handoffPreview?.assistantText).toBe("Ready.");
   });
 });
