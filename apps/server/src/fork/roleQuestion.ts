@@ -28,9 +28,14 @@ export type RoleQuestionThread = ThreadRoleSubject & { readonly id: ThreadId };
 export function roleHeldBy(
   roles: ThreadRoles | null | undefined,
   thread: RoleQuestionThread | null | undefined,
+  assistantEnabled = true,
 ): RoleQuestionRole | null {
   if (roles == null || thread == null) return null;
-  if (roles.assistant === thread.id && threadRoleProblem(thread, null) === null) {
+  if (
+    assistantEnabled &&
+    roles.assistant === thread.id &&
+    threadRoleProblem(thread, null) === null
+  ) {
     return "assistant";
   }
   const orchestrators: Readonly<Record<string, ThreadId>> = roles.orchestrators ?? {};
@@ -80,6 +85,8 @@ export function ownerQuestionId(threadId: ThreadId, toolCallId: string): string 
 export interface RoleQuestionInput {
   /** The fork setting; off is upstream's behaviour. */
   readonly enabled: boolean;
+  /** Whether the assistant switch is on; off ignores `roles.assistant` (default true). */
+  readonly assistantEnabled?: boolean;
   readonly roles: ThreadRoles | null | undefined;
   readonly thread: RoleQuestionThread | null | undefined;
   readonly toolCallId: string;
@@ -113,7 +120,7 @@ function roleQuestionReply(record: OpenOwnerQuestion): string {
 export function planRoleQuestion(input: RoleQuestionInput): RoleQuestionPlan {
   if (!input.enabled) return WAIT;
   if (input.toolCallId.trim().length === 0 || input.questions.length === 0) return WAIT;
-  const role = roleHeldBy(input.roles, input.thread);
+  const role = roleHeldBy(input.roles, input.thread, input.assistantEnabled ?? true);
   if (role === null || input.thread == null) return WAIT;
   const record: OwnerQuestionRecord = {
     id: ownerQuestionId(input.thread.id, input.toolCallId),
