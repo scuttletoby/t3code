@@ -143,6 +143,7 @@ fork-kit/agent-guards/tests/memory-index.test.py unittest
 fork-kit/agent-guards/tests/poll-loop.test.py unittest
 fork-kit/agent-guards/tests/read-size.test.py unittest
 fork-kit/agent-guards/tests/rule-guard.test.py unittest
+fork-kit/agent-guards/tests/usage-guard.test.py unittest
 fork-kit/agent-guards/tests/wiring.test.py unittest
 fork-kit/ci-lane/tests/install.test.py unittest
 fork-kit/ci-lane/tests/lane.test.py unittest
@@ -222,7 +223,7 @@ fork-kit/schedule-kick/tests/keepon.test.py unittest
 fork-kit/schedule-kick/tests/kick.test.py unittest
 fork-kit/schedule-kick/tests/late.test.py unittest
 fork-kit/slot-filler/tests/catch-up.test.py unittest
-fork-kit/slot-filler/tests/filler.test.py ~33s unittest
+fork-kit/slot-filler/tests/filler.test.py ~34s unittest
 fork-kit/update-policy/tests/baseline.test.py unittest
 fork-kit/update-policy/tests/exposure.test.py unittest
 fork-kit/update-policy/tests/idle.test.py unittest
