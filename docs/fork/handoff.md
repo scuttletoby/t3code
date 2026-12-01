@@ -178,7 +178,11 @@ the `[T3 handoff notes]` marker, and the notes reply by its `[T3 handoff notes]`
 a confirmed write turn (partial history without the run or write prompt stays visible). Any other message keeps upstream's look. Display only: the stored items keep their
 full text, so `t3_thread_read`, the handoff itself and exports read it all; whether the line is
 open is the row's own state and is not kept. Each fork element sits first in its upstream row and
-hides its later siblings with CSS while marking them out of thread find
+hides its later siblings with CSS while marking them out of thread find; when thread find selects a
+hidden request, notes, or identical `:retry1` row, the hidden row redirects the virtual list to the
+visible fold owner (if offscreen) and the fold opens and highlights under the selected row id
+(upstream server `ThreadFind.ts` stays untouched and still counts an identical retry record in its
+total until a server seam is added)
 (`apps/web/src/components/fork/handoff/handoffDivider.tsx`, `handoffNotes.tsx`). The calm sidebar
 shows no message text, so it needs nothing.
 

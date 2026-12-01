@@ -12,12 +12,12 @@ import type { ChatMessage } from "../../../types";
 import type { TimelineMinimapItem } from "../../chat/timelineMinimapItems";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
 import {
+  findHandoffOwnerRowId,
   findWriteRequestText,
   formatHandoffTokens,
   HandoffFoldDivider,
   handoffFirstMessage,
   handoffLineSummary,
-  hasHandoffFirstMessage,
   isHandoffNotesText,
   isHandoffWrite,
   makeFullProjectionReader,
@@ -26,11 +26,19 @@ import {
   parseHandoffMessageId,
   resolveWriteTurnForRun,
   useHiddenSiblingsOutOfFind,
+  useRedirectFindToOwner,
 } from "./handoffDivider";
 
 /** Completely hides the notes reply once its handoff's first message is in the thread. */
-function HandoffNotesHidden() {
+function HandoffNotesHidden({
+  rowId,
+  ownerId,
+}: {
+  readonly rowId: string;
+  readonly ownerId: string;
+}) {
   const ref = useHiddenSiblingsOutOfFind();
+  useRedirectFindToOwner(rowId, ownerId);
   return <div ref={ref} data-fork-handoff-notes-hidden="" className="[&~*]:hidden" />;
 }
 
@@ -41,8 +49,13 @@ function HandoffNotesMatched({ row, text }: { readonly row: MessageRow; readonly
   const runId = row.projectedItem?.item.runId ?? row.message.runId;
   const writeTurn = resolveWriteTurnForRun(projection, runId);
   if (writeTurn.kind !== "write") return null;
-  if (hasHandoffFirstMessage(projection, writeTurn.threadId, writeTurn.sourceRunId)) {
-    return <HandoffNotesHidden />;
+  const handoffOwnerId = findHandoffOwnerRowId(
+    projection,
+    writeTurn.threadId,
+    writeTurn.sourceRunId,
+  );
+  if (handoffOwnerId !== null) {
+    return <HandoffNotesHidden rowId={row.id} ownerId={handoffOwnerId} />;
   }
   const readFullProjection = makeFullProjectionReader(ctx.threadRef);
   const request = findWriteRequestText(

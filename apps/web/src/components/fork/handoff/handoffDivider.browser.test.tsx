@@ -1,5 +1,7 @@
+import type { LegendListRef } from "@legendapp/list/react";
 import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Atom from "effect/reactivity/Atom";
+import { useLayoutEffect, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -7,10 +9,13 @@ import "~/index.css";
 import { render } from "../../../../test/render";
 import { environmentThreadDetails } from "../../../state/threads";
 import { AssistantMetaTimelineRow, AssistantTimelineRow } from "../../chat/TimelineAssistantRows";
-import { collectThreadFindRanges, useThreadFindHighlights } from "../../chat/threadFindHighlights";
-import type { TimelineRow } from "../../chat/timelineRowContext";
+import { ThreadFindTimelineContext } from "../../chat/ThreadFindProvider";
+import type { ThreadFindMatch } from "../../chat/threadFind";
+import { collectThreadFindRanges } from "../../chat/threadFindHighlights";
+import type { TimelineRow, TimelineRowSharedState } from "../../chat/timelineRowContext";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
 import { UserMessageRow } from "../../chat/TimelineUserMessageRow";
+import { useThreadFindNavigation } from "../../chat/useThreadFindNavigation";
 import { formatHandoffTokens, handoffLineSummary, handoffNumber, Label } from "./handoffDivider";
 
 type MessageRow = Extract<TimelineRow, { kind: "message" }>;
@@ -128,7 +133,7 @@ const notesRow = (runId = "run-write-7", text = NOTES_TEXT) =>
     runId,
   });
 
-function timelineCtx(findActive = false) {
+function timelineCtx(findActive = false): TimelineRowSharedState {
   return {
     threadRef: { environmentId: ENV, threadId: ThreadId.make(THREAD) },
     activeThreadEnvironmentId: ENV,
@@ -138,7 +143,7 @@ function timelineCtx(findActive = false) {
     citationRequest: null,
     skills: [],
     findActive,
-  } as never;
+  } as unknown as TimelineRowSharedState;
 }
 
 async function renderRow(row: MessageRow, findActive = false) {
@@ -185,10 +190,109 @@ function seedProjection(input: {
   return vi.spyOn(environmentThreadDetails, "quietThreadAtom").mockReturnValue(quietAtom as never);
 }
 
-/** Drives `useThreadFindHighlights` against a rendered timeline container. */
-function FindSelection(props: Parameters<typeof useThreadFindHighlights>[0]) {
-  useThreadFindHighlights(props);
-  return null;
+/**
+ * Virtualized timeline harness mounting only a 3-row window around `centerIndex`, driven by real
+ * `useThreadFindNavigation` (with upstream's exact `rows.findIndex` lookup) and `ThreadFindTimelineContext`.
+ */
+function WindowedFindTimeline({
+  rows,
+  initialCenter,
+  query,
+  match,
+  navigationId,
+  scrolledIndices,
+}: {
+  readonly rows: ReadonlyArray<MessageRow>;
+  readonly initialCenter: number;
+  readonly query: string;
+  readonly match: ThreadFindMatch | null;
+  readonly navigationId: number;
+  readonly scrolledIndices: number[];
+}) {
+  const [centerIndex, setCenterIndex] = useState(initialCenter);
+  const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [listRef] = useState<{ current: LegendListRef | null }>(() => ({ current: null }));
+
+  useLayoutEffect(() => {
+    const indexById = new Map(rows.map((row, index) => [row.id, index]));
+    listRef.current = {
+      getScrollableNode: () => containerRef.current,
+      getState: () => ({
+        data: rows,
+        indexByKey: (key: string) => indexById.get(key),
+        scroll: containerRef.current?.scrollTop ?? 0,
+      }),
+      scrollToIndex: ({ index }: { index: number }) => {
+        scrolledIndices.push(index);
+        setCenterIndex(index);
+        return Promise.resolve();
+      },
+      scrollToOffset: ({ offset }: { offset: number }) => {
+        if (containerRef.current) containerRef.current.scrollTop = offset;
+        return Promise.resolve();
+      },
+    } as unknown as LegendListRef;
+  }, [listRef, rows, scrolledIndices]);
+
+  useThreadFindNavigation({
+    listReady: container !== null,
+    entries: rows,
+    container,
+    query,
+    match,
+    navigationId,
+    rowIndex: match ? rows.findIndex((row) => row.id === match.entryId) : -1,
+    listRef,
+    contentInsetEndAdjustment: 0,
+  });
+
+  const findContext = {
+    findOpen: true,
+    findExpanded: true,
+    findQuery: query,
+    activeFindMatch: match,
+    findNavigationId: navigationId,
+  };
+  const rowContext: TimelineRowSharedState = { ...timelineCtx(true), listRef };
+
+  return (
+    <ThreadFindTimelineContext value={findContext}>
+      <TimelineRowCtx value={rowContext}>
+        <div
+          ref={(node) => {
+            containerRef.current = node;
+            setContainer(node);
+          }}
+          style={{ width: "900px", height: "400px", overflow: "auto" }}
+        >
+          {rows.map((row, index) =>
+            Math.abs(index - centerIndex) <= 1 ? (
+              <div key={row.id} data-timeline-row-id={row.id}>
+                {row.message.role === "assistant" ? (
+                  <AssistantTimelineRow row={row} />
+                ) : (
+                  <UserMessageRow row={row} />
+                )}
+              </div>
+            ) : null,
+          )}
+        </div>
+      </TimelineRowCtx>
+    </ThreadFindTimelineContext>
+  );
+}
+
+/** Reads the single active Thread Find highlight range painted into `CSS.highlights`. */
+function activeFindHighlight(): { readonly text: string; readonly rowId: string | null } | null {
+  const [range] = CSS.highlights.get("t3-thread-find-active") ?? [];
+  if (!(range instanceof Range)) return null;
+  const text = range.toString().replace(/\s+/g, " ");
+  const rowId =
+    range.startContainer.parentElement
+      ?.closest("[data-timeline-row-id]")
+      ?.getAttribute("data-timeline-row-id") ?? null;
+  return { text, rowId };
 }
 
 /** The text a person sees: hidden elements (upstream's divider and bubble under the line) have none. */
@@ -334,34 +438,85 @@ describe("handoff line (HO5)", () => {
       ),
     ).toEqual([handoff.id]);
 
-    for (const [label, query, activeRowId] of [
-      ["request match", "T3 is about to move this thread", request.id],
-      ["notes match", "[T3 handoff notes] Goal:", notes.id],
-      ["handoff body match", "Recent conversation", handoff.id],
+    const spacer = (id: string) =>
+      messageRow({ id, text: `spacer ${id}`, runId: `run-${id}`, item: { freshContext: false } });
+    const windowedRows = [
+      request,
+      spacer("s-1"),
+      spacer("s-2"),
+      spacer("s-3"),
+      spacer("s-4"),
+      notes,
+      spacer("s-5"),
+      spacer("s-6"),
+      spacer("s-7"),
+      spacer("s-8"),
+      handoff,
+      spacer("s-9"),
+      spacer("s-10"),
+      spacer("s-11"),
+      spacer("s-12"),
+      retry,
+      spacer("s-13"),
+      spacer("s-14"),
+      spacer("s-15"),
+    ];
+    const handoffIndex = windowedRows.indexOf(handoff);
+
+    for (const [label, query, activeRowId, runId] of [
+      [
+        "request match with fold offscreen",
+        "T3 is about to move this thread",
+        request.id,
+        "run-write-7",
+      ],
+      ["notes match with fold offscreen", "[T3 handoff notes] Goal:", notes.id, "run-write-7"],
+      ["handoff body match with fold offscreen", "Recent conversation", handoff.id, "run-8"],
+      ["retried handoff match with fold offscreen", "Recent conversation", retry.id, "run-9"],
     ] as const) {
-      await using findScreen = await renderTimeline(true);
-      const onActiveRange = vi.fn<(range: Range | null) => void>();
-      await using _highlights = await render(
-        <FindSelection
-          container={findScreen.container}
+      const scrolledIndices: number[] = [];
+      await using findScreen = await render(
+        <WindowedFindTimeline
+          rows={windowedRows}
+          initialCenter={windowedRows.length - 1}
           query={query}
-          activeRowId={activeRowId}
-          activeOccurrence={0}
-          onActiveRange={onActiveRange}
+          match={{ entryId: activeRowId, runId: RunId.make(runId), occurrence: 0 }}
+          navigationId={1}
+          scrolledIndices={scrolledIndices}
         />,
       );
       await expect
         .poll(() => visibleText(findScreen.container), { message: label })
         .toContain(query);
       await expect
-        .poll(() => onActiveRange.mock.lastCall?.[0]?.toString().replace(/\s+/g, " ") ?? null, {
-          message: label,
-        })
-        .toBe(query);
-      const matchedRowId = onActiveRange.mock.lastCall?.[0]?.startContainer.parentElement
-        ?.closest("[data-timeline-row-id]")
-        ?.getAttribute("data-timeline-row-id");
-      expect(matchedRowId, label).toBe(activeRowId);
+        .poll(() => activeFindHighlight(), { message: label })
+        .toEqual({
+          text: query,
+          rowId: activeRowId,
+        });
+      expect(scrolledIndices.at(-1), label).toBe(handoffIndex);
+
+      if (activeRowId === retry.id) {
+        await findScreen.rerender(
+          <WindowedFindTimeline
+            rows={windowedRows}
+            initialCenter={windowedRows.length - 1}
+            query={query}
+            match={{ entryId: handoff.id, runId: RunId.make("run-8"), occurrence: 0 }}
+            navigationId={2}
+            scrolledIndices={scrolledIndices}
+          />,
+        );
+        await expect
+          .poll(() => activeFindHighlight(), { message: "switch back from retry" })
+          .toEqual({
+            text: query,
+            rowId: handoff.id,
+          });
+        expect(
+          collectThreadFindRanges(findScreen.container, query).map((match) => match.rowId),
+        ).toEqual([handoff.id]);
+      }
     }
   });
 
@@ -429,20 +584,43 @@ describe("handoff line (HO5)", () => {
     const expectedNotesLine = `Handoff notes · ${formatHandoffTokens(NOTES_TEXT)}`;
     expect(visibleText(rowEl(notes.id))).toBe(expectedNotesLine);
     expect(visibleText(rowEl(meta.id))).toBe("");
-    // Find selection on the relocated request opens the orphan notes panel too.
+    // Find selection on the relocated request opens the orphan notes panel even when offscreen.
     expect(collectThreadFindRanges(rowEl(notes.id), "alpha-notes-only")).toHaveLength(1);
-    const onActiveRange = vi.fn<(range: Range | null) => void>();
-    await using _highlights = await render(
-      <FindSelection
-        container={screen.container}
+    const orphanSpacer = (id: string) =>
+      messageRow({ id, text: `spacer ${id}`, runId: `run-${id}`, item: { freshContext: false } });
+    const orphanWindowedRows = [
+      request,
+      orphanSpacer("o-1"),
+      orphanSpacer("o-2"),
+      orphanSpacer("o-3"),
+      orphanSpacer("o-4"),
+      notes,
+      orphanSpacer("o-5"),
+      orphanSpacer("o-6"),
+      orphanSpacer("o-7"),
+    ];
+    const orphanScrolled: number[] = [];
+    await using orphanFindScreen = await render(
+      <WindowedFindTimeline
+        rows={orphanWindowedRows}
+        initialCenter={orphanWindowedRows.length - 1}
         query="T3 is about to move this thread"
-        activeRowId={request.id}
-        activeOccurrence={0}
-        onActiveRange={onActiveRange}
+        match={{ entryId: request.id, runId: RunId.make("run-write-7"), occurrence: 0 }}
+        navigationId={1}
+        scrolledIndices={orphanScrolled}
       />,
     );
-    await expect.poll(() => visibleText(rowEl(notes.id))).toContain("Handoff request");
-    expect(visibleText(rowEl(notes.id))).toContain("alpha-notes-only");
+    await expect
+      .poll(() => visibleText(orphanFindScreen.container))
+      .toContain("T3 is about to move this thread");
+    await expect
+      .poll(() => activeFindHighlight())
+      .toEqual({
+        text: "T3 is about to move this thread",
+        rowId: request.id,
+      });
+    expect(orphanScrolled.at(-1)).toBe(orphanWindowedRows.indexOf(notes));
+    expect(visibleText(orphanFindScreen.container)).toContain("alpha-notes-only");
 
     // Both a confirmed non-write reply and a partial-history reply (missing run and prompt)
     // starting with `[T3 handoff notes]` stay visible with their action/timestamp meta bar.

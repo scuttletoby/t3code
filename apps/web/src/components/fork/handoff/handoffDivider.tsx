@@ -4,17 +4,19 @@
  * upstream line moves. Display only: stored items keep their full text.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import type { LegendListRef } from "@legendapp/list/react";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import { ChevronDownIcon, EraserIcon } from "lucide-react";
-import { use, useLayoutEffect, useRef, useState } from "react";
+import { use, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { useQuietThreadProjection } from "../../../state/entities";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { environmentThreadDetails } from "../../../state/threads";
 import { findRevealRef } from "../../chat/markdownFindContext";
+import { ThreadFindTimelineContext } from "../../chat/ThreadFindProvider";
 import { TimelineRowCtx, type TimelineRow } from "../../chat/timelineRowContext";
 import { TimelineSystemDivider } from "../../chat/TimelineSystemDivider";
 
@@ -175,6 +177,7 @@ interface ProjectionHandoffIndex {
     string,
     { readonly messageId: string; readonly text: string }
   >;
+  readonly duplicateRetryIdsByKey: ReadonlyMap<string, ReadonlySet<string>>;
   readonly assistantMessageIdsByRunId: ReadonlyMap<string, ReadonlyArray<string>>;
 }
 
@@ -248,6 +251,7 @@ function getProjectionHandoffIndex(projection: ThreadStructure): ProjectionHando
     string,
     { readonly messageId: string; readonly text: string }
   >();
+  const duplicateRetryIdsByKey = new Map<string, Set<string>>();
   const assistantMessageIdsByRunId = new Map<string, string[]>();
 
   for (const entry of projection.visibleTurnItems) {
@@ -275,12 +279,20 @@ function getProjectionHandoffIndex(projection: ThreadStructure): ProjectionHando
         const handoffSourceRunId = parseHandoffMessageId(item.threadId, item.messageId);
         if (handoffSourceRunId !== null) {
           const key = handoffKey(item.threadId, handoffSourceRunId);
-          if (!firstHandoffByKey.has(key)) {
-            const text =
-              messagesById.get(item.messageId) ??
-              (typeof item.text === "string" && item.text !== "" ? item.text : null);
-            if (text !== null && HANDOFF_HEADER.test(text)) {
+          const text =
+            messagesById.get(item.messageId) ??
+            (typeof item.text === "string" && item.text !== "" ? item.text : null);
+          if (text !== null && HANDOFF_HEADER.test(text)) {
+            const firstOwner = firstHandoffByKey.get(key);
+            if (firstOwner === undefined) {
               firstHandoffByKey.set(key, { messageId: item.messageId, text });
+            } else if (firstOwner.messageId !== item.messageId && firstOwner.text === text) {
+              let retries = duplicateRetryIdsByKey.get(key);
+              if (retries === undefined) {
+                retries = new Set();
+                duplicateRetryIdsByKey.set(key, retries);
+              }
+              retries.add(item.messageId);
             }
           }
         }
@@ -301,6 +313,7 @@ function getProjectionHandoffIndex(projection: ThreadStructure): ProjectionHando
     writeRunIdsByKey,
     writeCandidatesByKey,
     firstHandoffByKey,
+    duplicateRetryIdsByKey,
     assistantMessageIdsByRunId,
   };
   handoffIndexCache.set(projection, index);
@@ -351,16 +364,51 @@ function readMessageText(
   return null;
 }
 
-/** True when `projection`'s visible timeline already holds a fresh-session handoff message for `(threadId, sourceRunId)`. */
-export function hasHandoffFirstMessage(
+/** Returns the first visible fresh-session handoff message id for `(threadId, sourceRunId)`, or null. */
+export function findHandoffOwnerRowId(
   projection: ThreadStructure | null | undefined,
   threadId: string,
   sourceRunId: string,
-): boolean {
-  if (!projection) return false;
-  return getProjectionHandoffIndex(projection).firstHandoffByKey.has(
-    handoffKey(threadId, sourceRunId),
+): string | null {
+  if (!projection) return null;
+  return (
+    getProjectionHandoffIndex(projection).firstHandoffByKey.get(handoffKey(threadId, sourceRunId))
+      ?.messageId ?? null
   );
+}
+
+/**
+ * Resolves the visible fold owner for a hidden write-turn prompt: the first handoff row when
+ * present, else the first `[T3 handoff notes]` reply of that write turn (orphan fold), else null.
+ */
+function findWriteOwnerRowId(
+  projection: ThreadStructure | null | undefined,
+  readFullProjection: () => OrchestrationV2ThreadProjection | null | undefined,
+  threadId: string,
+  sourceRunId: string,
+  rowId: string,
+): string | null {
+  if (!projection) return null;
+  const index = getProjectionHandoffIndex(projection);
+  const key = handoffKey(threadId, sourceRunId);
+  const firstHandoff = index.firstHandoffByKey.get(key);
+  if (firstHandoff !== undefined && firstHandoff.messageId !== rowId) {
+    return firstHandoff.messageId;
+  }
+  const writeRunIds = new Set<string>(index.writeRunIdsByKey.get(key));
+  for (const candidate of index.writeCandidatesByKey.get(key) ?? []) {
+    if (candidate.id === rowId && candidate.runId !== null) writeRunIds.add(candidate.runId);
+  }
+  for (const runId of writeRunIds) {
+    const messageIds = index.assistantMessageIdsByRunId.get(runId);
+    if (messageIds === undefined) continue;
+    for (const messageId of messageIds) {
+      if (messageId === rowId) continue;
+      const text = readMessageText(index, readFullProjection, messageId);
+      if (isHandoffNotesText(text)) return messageId;
+    }
+  }
+  return null;
 }
 
 /** Finds the write turn's prompt id and text for `(threadId, sourceRunId)` in `projection`, if present. */
@@ -434,6 +482,68 @@ function findHandoffCompanionItems(
 
 const FIND_TEXT = "[data-thread-find-text]";
 const FIND_IGNORE = "data-thread-find-ignore";
+const FIND_MATCH_VIEW_MARGIN = 96;
+
+function findRowIndexInList(list: LegendListRef, rowId: string): number {
+  const state = list.getState?.();
+  const fromKey = state?.indexByKey?.(rowId);
+  if (typeof fromKey === "number" && fromKey >= 0) return fromKey;
+  if (Array.isArray(state?.data)) {
+    return state.data.findIndex(
+      (candidate: unknown) =>
+        typeof candidate === "object" &&
+        candidate !== null &&
+        "id" in candidate &&
+        (candidate as { readonly id?: unknown }).id === rowId,
+    );
+  }
+  return -1;
+}
+
+/**
+ * When Thread Find materializes a hidden companion or duplicate-retry row while its visible fold
+ * owner is outside LegendList's mounted window, redirects LegendList to the owner row so the fold
+ * mounts, opens on `beforematch`, and highlights under the original row id.
+ */
+export function useRedirectFindToOwner(rowId: string, ownerId: string | null): void {
+  const ctx = use(TimelineRowCtx);
+  const find = useContext(ThreadFindTimelineContext);
+  const activeMatch = find?.activeFindMatch ?? null;
+  const navigationId = find?.findNavigationId ?? 0;
+  const occurrence = activeMatch?.occurrence ?? 0;
+  const redirectKey =
+    ctx.findActive && ownerId !== null && ownerId !== rowId && activeMatch?.entryId === rowId
+      ? `${navigationId}:${occurrence}:${ownerId}`
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- redirects LegendList from a hidden handoff companion or retry row to its visible fold owner when Find targets this row offscreen
+  useEffect(() => {
+    if (redirectKey === null || ownerId === null) return;
+    // Wait one frame so upstream's useThreadFindNavigation commits its materialize() call first
+    // and any already-mounted owner row has painted before deciding whether to scroll.
+    const frame = requestAnimationFrame(() => {
+      const list = ctx.listRef.current;
+      if (!list) return;
+      const scrollNode = list.getScrollableNode?.() ?? null;
+      if (scrollNode) {
+        const escaped =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(ownerId)
+            : ownerId;
+        const ownerEl = scrollNode.querySelector(`[data-timeline-row-id="${escaped}"]`);
+        if (ownerEl !== null) return;
+      }
+      const ownerIndex = findRowIndexInList(list, ownerId);
+      if (ownerIndex < 0) return;
+      void list.scrollToIndex({
+        index: ownerIndex,
+        animated: false,
+        viewOffset: FIND_MATCH_VIEW_MARGIN,
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [ctx.listRef, ownerId, redirectKey]);
+}
 
 /**
  * Keeps the text of the upstream elements this one hides with CSS out of thread find: find cannot
@@ -535,7 +645,11 @@ export function HandoffFoldDivider({
           className="mx-auto max-h-96 max-w-3xl space-y-3 overflow-auto rounded-lg border border-border/70 px-3 py-2 text-xs whitespace-pre-wrap wrap-anywhere text-muted-foreground"
         >
           {sections.length === 1 ? (
-            <div data-timeline-row-id={sections[0]!.rowId} data-thread-find-text="true">
+            <div
+              key={sections[0]!.key}
+              data-timeline-row-id={sections[0]!.rowId}
+              data-thread-find-text="true"
+            >
               {sections[0]!.text}
             </div>
           ) : (
@@ -574,15 +688,24 @@ export function makeFullProjectionReader(
 }
 
 /** A retried handoff repeating the first handoff's identical body: hidden so only one gray line and Find copy show. */
-function HandoffDuplicateHidden() {
+function HandoffDuplicateHidden({
+  rowId,
+  ownerId,
+}: {
+  readonly rowId: string;
+  readonly ownerId: string;
+}) {
   const ref = useHiddenSiblingsOutOfFind();
+  useRedirectFindToOwner(rowId, ownerId);
   return <div ref={ref} data-fork-handoff-duplicate="" className="[&~*]:hidden" />;
 }
 
 /** The handoff's gray line, and its hidden request, notes reply, and handoff text once opened. */
 function HandoffLine({
+  rowId,
   handoff,
 }: {
+  readonly rowId: string;
   readonly handoff: {
     readonly number: number;
     readonly threadId: string;
@@ -592,21 +715,28 @@ function HandoffLine({
   };
 }) {
   const ctx = use(TimelineRowCtx);
+  const find = useContext(ThreadFindTimelineContext);
   const projection = useQuietThreadProjection(ctx.threadRef)?.projection ?? null;
-  const firstOwner = projection
-    ? getProjectionHandoffIndex(projection).firstHandoffByKey.get(
-        handoffKey(handoff.threadId, handoff.sourceRunId),
-      )
-    : undefined;
+  const key = handoffKey(handoff.threadId, handoff.sourceRunId);
+  const index = projection ? getProjectionHandoffIndex(projection) : null;
+  const firstOwner = index?.firstHandoffByKey.get(key);
   if (
     firstOwner !== undefined &&
     firstOwner.messageId !== handoff.messageId &&
     firstOwner.text === handoff.text
   ) {
-    return <HandoffDuplicateHidden />;
+    return <HandoffDuplicateHidden rowId={rowId} ownerId={firstOwner.messageId} />;
   }
 
   const readFullProjection = makeFullProjectionReader(ctx.threadRef);
+  const activeMatchId = ctx.findActive ? (find?.activeFindMatch?.entryId ?? null) : null;
+  // When server Thread Find selects a collapsed identical `:retry1` row, expose its id on this
+  // single fold section so highlight selection opens and highlights the exact occurrence here
+  // without duplicating DOM ranges when the retry is not selected.
+  const activeRetryId =
+    activeMatchId !== null && index?.duplicateRetryIdsByKey.get(key)?.has(activeMatchId)
+      ? activeMatchId
+      : undefined;
 
   const companions = findHandoffCompanionItems(projection, readFullProjection, handoff);
   const sections: HandoffFoldSection[] = [
@@ -626,7 +756,12 @@ function HandoffLine({
       title: "Handoff notes",
       text: note.text,
     })),
-    { key: `handoff:${handoff.messageId}`, title: `Handoff ${handoff.number}`, text: handoff.text },
+    {
+      key: `handoff:${activeRetryId ?? handoff.messageId}`,
+      ...(activeRetryId !== undefined ? { rowId: activeRetryId } : {}),
+      title: `Handoff ${handoff.number}`,
+      text: handoff.text,
+    },
   ];
   return (
     <HandoffFoldDivider
@@ -641,15 +776,32 @@ function HandoffLine({
 }
 
 /** The write turn's prompt: nothing seen and nothing found here (folded into the handoff line). */
-function HandoffWrite() {
+function HandoffWrite({ row }: { readonly row: MessageRow }) {
+  const ctx = use(TimelineRowCtx);
   const ref = useHiddenSiblingsOutOfFind();
+  const projection =
+    useQuietThreadProjection(ctx.findActive ? ctx.threadRef : null)?.projection ?? null;
+  const message = ctx.findActive ? userMessageFields(row) : null;
+  const sourceRunId =
+    message !== null ? parseHandoffWriteId(message.threadId, message.messageId) : null;
+  const ownerId =
+    message !== null && sourceRunId !== null
+      ? findWriteOwnerRowId(
+          projection,
+          makeFullProjectionReader(ctx.threadRef),
+          message.threadId,
+          sourceRunId,
+          row.id,
+        )
+      : null;
+  useRedirectFindToOwner(row.id, ownerId);
   return <div ref={ref} data-fork-handoff-write="" className="[&~*]:hidden" />;
 }
 
 /** The handoff's line for its first message; nothing for the write turn's prompt; else nothing. */
 export function Label({ row }: { readonly row: MessageRow }) {
   const handoff = handoffFirstMessage(row);
-  if (handoff !== null) return <HandoffLine handoff={handoff} />;
-  if (isHandoffWrite(row)) return <HandoffWrite />;
+  if (handoff !== null) return <HandoffLine rowId={row.id} handoff={handoff} />;
+  if (isHandoffWrite(row)) return <HandoffWrite row={row} />;
   return null;
 }
