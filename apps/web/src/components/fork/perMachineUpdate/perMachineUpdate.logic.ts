@@ -1,7 +1,7 @@
 /**
  * Fork: pure rules for per-machine updates in the update dialog and composer update banner.
- * Keeps UI-host detection, per-machine target resolution, confirmation warnings, and web
- * "Update all" ordering (UI-hosting primary server last) in one testable place.
+ * Keeps UI-host detection, per-machine target resolution, visible-row retention, confirmation
+ * warnings, and web "Update all" ordering (UI-hosting primary server last) in one testable place.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this fork add-on is English only; upstream's translation catalogs hold no fork keys. */
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
@@ -46,6 +46,147 @@ export function isUiHostRow(
   if (row.environmentId === null) return false;
   const environment = environments.find((env) => env.environmentId === row.environmentId);
   return environment !== undefined && isUiHostEnvironment(environment, isDesktop);
+}
+
+function inferServerRowApp(
+  environment: PerMachineEnvironment | undefined,
+  isDesktop: boolean,
+): UpdateEverythingRow["app"] {
+  if (environment === undefined) return "server";
+  if (isDesktop && isUiHostEnvironment(environment, true)) return "this-app";
+  const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
+  return selfUpdate === "desktop-managed" ? "desktop-app" : "server";
+}
+
+/**
+ * Keeps active, failed, and completed machine rows visible in the main dialog table even after
+ * upstream's `collectServerUpdateTargets` moves a running server to `skipped` ("already updating")
+ * or drops a finished machine/provider row from `rows`.
+ */
+export function buildVisibleDialogRows(input: {
+  readonly rows: ReadonlyArray<UpdateEverythingRow>;
+  readonly rememberedRows: ReadonlyMap<string, UpdateEverythingRow>;
+  readonly environments: ReadonlyArray<PerMachineEnvironment>;
+  readonly updateStateById: ReadonlyMap<EnvironmentId, ServerUpdateState>;
+  readonly updatingProvidersIds: ReadonlySet<EnvironmentId>;
+  readonly runningServerKeys: ReadonlySet<string>;
+  readonly completedKeys: ReadonlySet<string>;
+  readonly failedProviderKeys: ReadonlySet<string>;
+  readonly failedServerKeys: ReadonlySet<string>;
+  readonly hasLocalFailure: boolean;
+  readonly isUpdatingLocal: boolean;
+  readonly isDownloadingLocal: boolean;
+  readonly isDesktop: boolean;
+}): {
+  readonly visibleRows: ReadonlyArray<UpdateEverythingRow>;
+  readonly skippedRows: ReadonlyArray<UpdateEverythingRow>;
+} {
+  const {
+    rows,
+    rememberedRows,
+    environments,
+    updateStateById,
+    updatingProvidersIds,
+    runningServerKeys,
+    completedKeys,
+    failedProviderKeys,
+    failedServerKeys,
+    hasLocalFailure,
+    isUpdatingLocal,
+    isDownloadingLocal,
+    isDesktop,
+  } = input;
+
+  const envById = new Map(environments.map((env) => [env.environmentId, env]));
+  const visibleByKey = new Map<string, UpdateEverythingRow>();
+
+  const isRowTracked = (key: string, envId: EnvironmentId | null): boolean => {
+    if (envId === null) {
+      return (
+        isUpdatingLocal ||
+        isDownloadingLocal ||
+        completedKeys.has(key) ||
+        failedProviderKeys.has(key) ||
+        hasLocalFailure
+      );
+    }
+    const serverStatus = updateStateById.get(envId)?.status;
+    return (
+      serverStatus === "running" ||
+      serverStatus === "failed" ||
+      updatingProvidersIds.has(envId) ||
+      runningServerKeys.has(key) ||
+      completedKeys.has(key) ||
+      failedProviderKeys.has(key) ||
+      failedServerKeys.has(key)
+    );
+  };
+
+  for (const row of rows) {
+    const key = row.environmentId ?? "this-app";
+    const remembered = rememberedRows.get(key);
+    const serverStatus =
+      row.environmentId !== null ? updateStateById.get(row.environmentId)?.status : undefined;
+    const serverActiveOrFailed =
+      serverStatus === "running" ||
+      serverStatus === "failed" ||
+      runningServerKeys.has(key) ||
+      failedServerKeys.has(key);
+
+    if (row.app !== null || row.providers.length > 0) {
+      const resolvedApp =
+        row.app ??
+        (serverActiveOrFailed
+          ? (remembered?.app ??
+            inferServerRowApp(
+              row.environmentId !== null ? envById.get(row.environmentId) : undefined,
+              isDesktop,
+            ))
+          : null);
+      visibleByKey.set(key, {
+        ...row,
+        app: resolvedApp,
+        skipped: serverActiveOrFailed ? null : row.skipped,
+      });
+      continue;
+    }
+
+    if (isRowTracked(key, row.environmentId)) {
+      const resolvedApp =
+        remembered?.app ??
+        (serverActiveOrFailed
+          ? inferServerRowApp(
+              row.environmentId !== null ? envById.get(row.environmentId) : undefined,
+              isDesktop,
+            )
+          : null);
+      visibleByKey.set(key, {
+        environmentId: row.environmentId,
+        label: row.label,
+        app: resolvedApp,
+        skipped: null,
+        providers: remembered?.providers ?? [],
+      });
+    }
+  }
+
+  for (const [key, remembered] of rememberedRows) {
+    if (visibleByKey.has(key)) continue;
+    if (!isRowTracked(key, remembered.environmentId)) continue;
+    visibleByKey.set(key, remembered);
+  }
+
+  const skippedRows = rows.filter((row) => {
+    if (row.skipped === null) return false;
+    const key = row.environmentId ?? "this-app";
+    const serverStatus =
+      row.environmentId !== null ? updateStateById.get(row.environmentId)?.status : undefined;
+    // Do not duplicate an actively updating server under the collapsed "skipped" section.
+    if (serverStatus === "running" || runningServerKeys.has(key)) return false;
+    return true;
+  });
+
+  return { visibleRows: [...visibleByKey.values()], skippedRows };
 }
 
 /**
@@ -149,28 +290,68 @@ export function planUpdateAllOrder<T extends { readonly environmentId: Environme
   return { first, last };
 }
 
+export function countOtherBannerMachines(
+  currentEnvironmentId: EnvironmentId,
+  environments: ReadonlyArray<PerMachineEnvironment>,
+  updateStateById: ReadonlyMap<EnvironmentId, ServerUpdateState>,
+  isPendingUpdate: (env: PerMachineEnvironment, state: ServerUpdateState) => boolean,
+): { readonly otherPendingCount: number; readonly otherRunningCount: number } {
+  let otherPendingCount = 0;
+  let otherRunningCount = 0;
+  for (const env of environments) {
+    if (env.environmentId === currentEnvironmentId) continue;
+    const state = updateStateById.get(env.environmentId) ?? ({ status: "idle" } as const);
+    if (state.status === "running") {
+      otherRunningCount += 1;
+    } else if (isPendingUpdate(env, state)) {
+      otherPendingCount += 1;
+    }
+  }
+  return { otherPendingCount, otherRunningCount };
+}
+
 export function buildUiHostConfirmMessage({
   label,
   isThisApp,
   otherPendingCount,
+  otherRunningCount = 0,
   runningThreads,
+  isFleetUpdateAll = false,
 }: {
   readonly label: string;
   readonly isThisApp: boolean;
   readonly otherPendingCount: number;
+  readonly otherRunningCount?: number;
   readonly runningThreads: number;
+  readonly isFleetUpdateAll?: boolean;
 }): string {
-  const parts: string[] = [
-    isThisApp
-      ? `Updating ${label} will close and relaunch the T3 Code app you are using.`
-      : `Updating ${label} will restart the server hosting the T3 Code UI you are using, briefly disconnecting this page.`,
-  ];
-  if (otherPendingCount > 0) {
+  const parts: string[] = [];
+  if (isFleetUpdateAll && !isThisApp && otherPendingCount > 0) {
     parts.push(
       otherPendingCount === 1
-        ? "1 other machine still has an update waiting; you can update it first or after this restarts."
-        : `${otherPendingCount} other machines still have updates waiting; you can update them first or after this restarts.`,
+        ? `Updating all machines will update 1 other machine first, then restart ${label}, which hosts the T3 Code UI you are using, briefly disconnecting this page.`
+        : `Updating all machines will update ${otherPendingCount} other machines first, then restart ${label}, which hosts the T3 Code UI you are using, briefly disconnecting this page.`,
     );
+  } else {
+    parts.push(
+      isThisApp
+        ? `Updating ${label} will close and relaunch the T3 Code app you are using.`
+        : `Updating ${label} will restart the server hosting the T3 Code UI you are using, briefly disconnecting this page.`,
+    );
+    if (otherRunningCount > 0) {
+      parts.push(
+        otherRunningCount === 1
+          ? "1 other machine is currently updating; restarting now may interrupt tracking its progress."
+          : `${otherRunningCount} other machines are currently updating; restarting now may interrupt tracking their progress.`,
+      );
+    }
+    if (otherPendingCount > 0) {
+      parts.push(
+        otherPendingCount === 1
+          ? "1 other machine still has an update waiting; you can update it first or after this restarts."
+          : `${otherPendingCount} other machines still have updates waiting; you can update them first or after this restarts.`,
+      );
+    }
   }
   if (runningThreads > 0) {
     parts.push(
@@ -212,6 +393,11 @@ export function resolveMachineRowActionState(input: {
   readonly canUpdateLocalApp: boolean;
   readonly isUiHost: boolean;
   readonly completedLocally: boolean;
+  readonly isRunningServerLocal?: boolean;
+  readonly hasProviderFailure?: boolean;
+  readonly hasServerFailure?: boolean;
+  readonly hasLocalFailure?: boolean;
+  readonly serverCompletedLocally?: boolean;
 }): MachineRowActionState {
   const {
     row,
@@ -224,6 +410,11 @@ export function resolveMachineRowActionState(input: {
     canUpdateLocalApp,
     isUiHost,
     completedLocally,
+    isRunningServerLocal = false,
+    hasProviderFailure = false,
+    hasServerFailure = false,
+    hasLocalFailure = false,
+    serverCompletedLocally = false,
   } = input;
 
   if (row.app === "this-app") {
@@ -233,8 +424,17 @@ export function resolveMachineRowActionState(input: {
     if (isUpdatingProviders) {
       return { kind: "running-providers", buttonLabel: null, requiresConfirm: null };
     }
-    if (canUpdateLocalApp || hasProviderUpdates) {
-      return { kind: "ready", buttonLabel: "Update", requiresConfirm: "ui-host" };
+    const canRun = canUpdateLocalApp || hasProviderUpdates || hasProviderFailure;
+    const requiresConfirm = canUpdateLocalApp ? "ui-host" : null;
+    if (hasLocalFailure || hasProviderFailure) {
+      return {
+        kind: "failed",
+        buttonLabel: canRun ? "Retry" : null,
+        requiresConfirm: canRun ? requiresConfirm : null,
+      };
+    }
+    if (canRun) {
+      return { kind: "ready", buttonLabel: "Update", requiresConfirm };
     }
     return {
       kind: completedLocally ? "done" : "unavailable",
@@ -246,21 +446,22 @@ export function resolveMachineRowActionState(input: {
   if (isUpdatingProviders) {
     return { kind: "running-providers", buttonLabel: null, requiresConfirm: null };
   }
-  if (serverUpdateState.status === "running") {
+  if (serverUpdateState.status === "running" || isRunningServerLocal) {
     return { kind: "running-server", buttonLabel: null, requiresConfirm: null };
   }
 
-  const canRun = serverTarget !== null || hasProviderUpdates;
+  const effectiveServerTarget = serverCompletedLocally ? null : serverTarget;
+  const canRun = effectiveServerTarget !== null || hasProviderUpdates || hasProviderFailure;
   const requiresConfirm =
-    serverTarget === null
+    effectiveServerTarget === null
       ? null
       : isUiHost
         ? "ui-host"
-        : serverTarget.selfUpdate === "desktop-managed"
+        : effectiveServerTarget.selfUpdate === "desktop-managed"
           ? "remote-desktop"
           : null;
 
-  if (serverUpdateState.status === "failed") {
+  if (serverUpdateState.status === "failed" || hasServerFailure || hasProviderFailure) {
     return {
       kind: "failed",
       buttonLabel: canRun ? "Retry" : null,

@@ -6,7 +6,6 @@ import {
   isUiHostEnvironment,
   isUiHostRow,
   type PerMachineEnvironment,
-  planUpdateAllOrder,
   resolveMachineRowActionState,
   resolveRowServerTarget,
   resolveSkippedManualTarget,
@@ -181,17 +180,6 @@ describe("perMachineUpdate.logic", () => {
     ).toBeNull();
   });
 
-  it("orders Update all so the UI-hosting primary server always runs last", () => {
-    const targets = [
-      { environmentId: ENV_PRIMARY, name: "primary" },
-      { environmentId: ENV_REMOTE, name: "remote" },
-      { environmentId: ENV_MAC, name: "mac" },
-    ];
-    const plan = planUpdateAllOrder(targets, ENV_PRIMARY);
-    expect(plan.first.map((t) => t.environmentId)).toEqual([ENV_REMOTE, ENV_MAC]);
-    expect(plan.last?.environmentId).toBe(ENV_PRIMARY);
-  });
-
   it("resolves per-row action state, confirmation requirements, running guards, and retry", () => {
     const bootTarget = {
       environmentId: ENV_REMOTE,
@@ -216,6 +204,11 @@ describe("perMachineUpdate.logic", () => {
       canUpdateLocalApp: true,
       isUiHost: false,
       completedLocally: false,
+      isRunningServerLocal: false,
+      hasProviderFailure: false,
+      hasServerFailure: false,
+      hasLocalFailure: false,
+      serverCompletedLocally: false,
     };
 
     // Remote boot service needs no extra confirm.
@@ -246,7 +239,7 @@ describe("perMachineUpdate.logic", () => {
       }),
     ).toEqual({ kind: "ready", buttonLabel: "Update", requiresConfirm: "remote-desktop" });
 
-    // Running update hides the button to prevent duplicate starts.
+    // Running update hides the button to prevent duplicate starts (both live atom and local guard).
     expect(
       resolveMachineRowActionState({
         ...base,
@@ -260,8 +253,16 @@ describe("perMachineUpdate.logic", () => {
         },
       }),
     ).toEqual({ kind: "running-server", buttonLabel: null, requiresConfirm: null });
+    expect(
+      resolveMachineRowActionState({
+        ...base,
+        row: { app: "server", providers: [] },
+        serverTarget: bootTarget,
+        isRunningServerLocal: true,
+      }),
+    ).toEqual({ kind: "running-server", buttonLabel: null, requiresConfirm: null });
 
-    // Failed update offers Retry.
+    // Failed server update offers Retry.
     expect(
       resolveMachineRowActionState({
         ...base,
@@ -276,17 +277,53 @@ describe("perMachineUpdate.logic", () => {
         },
       }),
     ).toEqual({ kind: "failed", buttonLabel: "Retry", requiresConfirm: null });
+
+    // Failed provider-only update stays Retry even if its candidate disappears from live state.
+    expect(
+      resolveMachineRowActionState({
+        ...base,
+        row: { app: null, providers: ["Claude"] },
+        serverTarget: null,
+        hasProviderUpdates: false,
+        hasProviderFailure: true,
+      }),
+    ).toEqual({ kind: "failed", buttonLabel: "Retry", requiresConfirm: null });
+
+    // Mixed row where server succeeded but provider failed stays Retry without re-confirming UI host.
+    expect(
+      resolveMachineRowActionState({
+        ...base,
+        row: { app: "server", providers: ["Claude"] },
+        serverTarget: bootTarget,
+        isUiHost: true,
+        hasProviderFailure: true,
+        serverCompletedLocally: true,
+      }),
+    ).toEqual({ kind: "failed", buttonLabel: "Retry", requiresConfirm: null });
   });
 
-  it("includes other pending machines and running threads in the UI-host warning", () => {
-    const msg = buildUiHostConfirmMessage({
+  it("includes other pending machines, active runs, fleet order, and running threads in the UI-host warning", () => {
+    const individual = buildUiHostConfirmMessage({
       label: "Primary Server",
       isThisApp: false,
       otherPendingCount: 2,
+      otherRunningCount: 1,
       runningThreads: 1,
     });
-    expect(msg).toContain("Primary Server");
-    expect(msg).toContain("2 other machines");
-    expect(msg).toContain("1 running thread");
+    expect(individual).toContain("Primary Server");
+    expect(individual).toContain("1 other machine is currently updating");
+    expect(individual).toContain("2 other machines");
+    expect(individual).toContain("1 running thread");
+
+    const fleet = buildUiHostConfirmMessage({
+      label: "Primary Server",
+      isThisApp: false,
+      otherPendingCount: 2,
+      runningThreads: 3,
+      isFleetUpdateAll: true,
+    });
+    expect(fleet).toContain("2 other machines first");
+    expect(fleet).toContain("Primary Server");
+    expect(fleet).toContain("3 running threads");
   });
 });

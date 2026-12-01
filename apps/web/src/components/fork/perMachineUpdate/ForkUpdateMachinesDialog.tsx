@@ -1,11 +1,11 @@
 /**
  * Fork: per-machine Update buttons in the sidebar update dialog alongside "Update all".
- * Preserves upstream's table layout, focus behavior, and running-thread warnings while letting
- * the user update any single machine independently without restarting others, and ensuring the
- * UI-hosting machine warns first when updated alone or updates last in "Update all".
+ * Keeps active/failed/completed rows visible, blocks fleet restarts on active remotes,
+ * and warns first + updates the web UI host last.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this dialog extension is the fork's own and its new text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
+import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { ChevronRightIcon } from "lucide-react";
@@ -14,6 +14,7 @@ import { Fragment, type RefObject, useRef, useState } from "react";
 
 import { APP_VERSION } from "~/branding";
 import { isElectron } from "~/env";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { useEnvironments } from "~/state/environments";
@@ -26,6 +27,7 @@ import {
   resolveDesktopUpdateButtonAction,
 } from "../../desktopUpdate.logic";
 import {
+  getProviderUpdateRunOutcome,
   getProviderUpdateRunToastView,
   type ProviderUpdateRun,
 } from "../../ProviderUpdateLaunchNotification.logic";
@@ -38,8 +40,17 @@ import {
   useServerUpdate,
 } from "../../ServerUpdateAction";
 import { downloadLocalUpdate, installLocalUpdate } from "../../sidebar/SidebarUpdatePill";
-import type { RestartingMachine, UpdateEverythingRow } from "../../sidebar/updateEverything.logic";
-import { waitForServerUpdateHandoff } from "../../sidebar/updateEverythingRun";
+import {
+  isServerUpdateHandedOff,
+  type RestartingMachine,
+  type UpdateEverythingRow,
+  type UpdateRunMachine,
+} from "../../sidebar/updateEverything.logic";
+import {
+  settleUpdateRunMachine,
+  setUpdateEverythingRun,
+  waitForServerUpdateHandoff,
+} from "../../sidebar/updateEverythingRun";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -53,10 +64,12 @@ import { Button } from "../../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../ui/collapsible";
 import { MiddleTruncate } from "../../ui/middle-truncate";
 import { ScrollArea } from "../../ui/scroll-area";
+import { SharedTooltipTrigger } from "../../ui/shared-tooltip";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
 import {
   buildRemoteDesktopConfirmMessage,
   buildUiHostConfirmMessage,
+  buildVisibleDialogRows,
   isUiHostEnvironment,
   isUiHostRow,
   planUpdateAllOrder,
@@ -83,6 +96,115 @@ const runningThreadCountAtom = Atom.family((environmentIds: string) =>
       ),
   ).pipe(Atom.withLabel(`fork-per-machine-update-running-threads:${environmentIds}`)),
 );
+
+type ProviderCandidates = ReturnType<typeof useProviderUpdates>["machines"][number]["candidates"];
+
+interface ProviderRunTarget {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly candidates: ProviderCandidates;
+}
+
+interface FailedProviderRetry extends ProviderRunTarget {
+  readonly message: string;
+}
+
+type PendingConfirmTarget =
+  | { readonly kind: "row"; readonly key: string }
+  | { readonly kind: "web-update-all" };
+
+function collectUpdatingRowsMap(
+  rows: ReadonlyArray<UpdateEverythingRow>,
+): ReadonlyMap<string, UpdateEverythingRow> {
+  const next = new Map<string, UpdateEverythingRow>();
+  for (const row of rows) {
+    if (row.app !== null || row.providers.length > 0) {
+      next.set(row.environmentId ?? "this-app", row);
+    }
+  }
+  return next;
+}
+
+function mergeUpdatingRows(
+  previous: ReadonlyMap<string, UpdateEverythingRow>,
+  rows: ReadonlyArray<UpdateEverythingRow>,
+): ReadonlyMap<string, UpdateEverythingRow> {
+  let next: Map<string, UpdateEverythingRow> | null = null;
+  for (const row of rows) {
+    if (row.app === null && row.providers.length === 0) continue;
+    const key = row.environmentId ?? "this-app";
+    const existing = previous.get(key);
+    const merged: UpdateEverythingRow = {
+      environmentId: row.environmentId,
+      label: row.label,
+      app: row.app ?? existing?.app ?? null,
+      skipped: row.skipped,
+      providers: row.providers.length > 0 ? row.providers : (existing?.providers ?? []),
+    };
+    if (
+      existing === undefined ||
+      existing.label !== merged.label ||
+      existing.app !== merged.app ||
+      existing.providers.length !== merged.providers.length
+    ) {
+      next ??= new Map(previous);
+      next.set(key, merged);
+    }
+  }
+  return next ?? previous;
+}
+
+function registerTrackedRunMachines(
+  machines: ReadonlyArray<Omit<UpdateRunMachine, "startedAt">>,
+  phase: "providers" | "servers",
+): void {
+  if (machines.length === 0) return;
+  const startedAt = Date.now();
+  const stamped: UpdateRunMachine[] = machines.map((machine) => ({ ...machine, startedAt }));
+  setUpdateEverythingRun((current) => {
+    if (current === null) {
+      return {
+        localVersion: null,
+        phase,
+        restartAt: null,
+        machines: stamped,
+      };
+    }
+    const incomingById = new Map(stamped.map((machine) => [machine.environmentId, machine]));
+    const merged = current.machines.map(
+      (existing) => incomingById.get(existing.environmentId) ?? existing,
+    );
+    for (const machine of stamped) {
+      if (!current.machines.some((existing) => existing.environmentId === machine.environmentId)) {
+        merged.push(machine);
+      }
+    }
+    return {
+      ...current,
+      phase: current.phase === "providers" || phase === "providers" ? "providers" : "servers",
+      machines: merged,
+    };
+  });
+}
+
+function waitForExistingServerHandoff(environmentId: EnvironmentId): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      queueMicrotask(() => unsubscribe());
+      resolve();
+    };
+    const unsubscribe = appAtomRegistry.subscribe(
+      serverEnvironment.updateStateAtom(environmentId),
+      (state) => {
+        if (state.status !== "running" || isServerUpdateHandedOff(state)) finish();
+      },
+      { immediate: true },
+    );
+  });
+}
 
 export interface ForkUpdateMachinesDialogProps {
   readonly open: boolean;
@@ -131,14 +253,6 @@ const APP_LABELS = {
   "desktop-app": msg("Desktop app"),
 } as const;
 
-interface PendingConfirm {
-  readonly key: string;
-  readonly label: string;
-  readonly message: string;
-  readonly confirmText: string;
-  readonly run: () => Promise<void>;
-}
-
 function ForkUpdateMachinesDialogContent({
   version,
   providerCount,
@@ -185,13 +299,36 @@ function ForkUpdateMachinesDialogContent({
     reportFailure: false,
   });
 
+  const [syncedRows, setSyncedRows] = useState(rows);
+  const [rememberedRows, setRememberedRows] = useState<ReadonlyMap<string, UpdateEverythingRow>>(
+    () => collectUpdatingRowsMap(rows),
+  );
+  if (syncedRows !== rows) {
+    setSyncedRows(rows);
+    const merged = mergeUpdatingRows(rememberedRows, rows);
+    if (merged !== rememberedRows) {
+      setRememberedRows(merged);
+    }
+  }
+
   const [updatingProvidersIds, setUpdatingProvidersIds] = useState<ReadonlySet<EnvironmentId>>(
     () => new Set(),
   );
+  const [runningServerKeys, setRunningServerKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [completedKeys, setCompletedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [completedServerKeys, setCompletedServerKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [failedProvidersByKey, setFailedProvidersByKey] = useState<
+    ReadonlyMap<string, FailedProviderRetry>
+  >(() => new Map());
+  const [failedServerByKey, setFailedServerByKey] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+  const [localFailure, setLocalFailure] = useState<string | null>(null);
   const [isUpdatingLocal, setIsUpdatingLocal] = useState(false);
   const [isRunningWebAll, setIsRunningWebAll] = useState(false);
-  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmTarget | null>(null);
   const inFlightKeysRef = useRef(new Set<string>());
 
   const stopped = useAtomValue(
@@ -212,8 +349,23 @@ function ForkUpdateMachinesDialogContent({
   );
   const running = stopped + continuing;
   const restarting = new Set(restarts.map((machine) => machine.environmentId));
-  const updating = rows.filter((row) => row.app !== null || row.providers.length > 0);
-  const skipped = rows.filter((row) => row.skipped !== null);
+  const isDownloadingLocal = desktopState?.status === "downloading";
+
+  const { visibleRows, skippedRows } = buildVisibleDialogRows({
+    rows,
+    rememberedRows,
+    environments,
+    updateStateById,
+    updatingProvidersIds,
+    runningServerKeys,
+    completedKeys,
+    failedProviderKeys: new Set(failedProvidersByKey.keys()),
+    failedServerKeys: new Set(failedServerByKey.keys()),
+    hasLocalFailure: localFailure !== null,
+    isUpdatingLocal,
+    isDownloadingLocal,
+    isDesktop: isElectron,
+  });
 
   const uiHostEnv = environments.find((env) => isUiHostEnvironment(env, isElectron)) ?? null;
   const uiHostRunningThreads = useAtomValue(
@@ -227,10 +379,11 @@ function ForkUpdateMachinesDialogContent({
     ),
   );
 
-  const rowEntries = updating.map((row) => {
+  const rowEntries = visibleRows.map((row) => {
     const key = row.environmentId ?? "this-app";
     const envId = row.environmentId;
     const isUiHost = isUiHostRow(row, environments, isElectron);
+    const serverCompletedLocally = completedServerKeys.has(key);
     const serverTarget = resolveRowServerTarget(
       row,
       environments,
@@ -238,9 +391,10 @@ function ForkUpdateMachinesDialogContent({
       isElectron,
       envId !== null ? (canMaintainById.get(envId) ?? false) : false,
     );
+    const effectiveServerTarget = serverCompletedLocally ? null : serverTarget;
     const serverUpdateState =
       (envId !== null ? updateStateById.get(envId) : undefined) ?? ({ status: "idle" } as const);
-    const providerMachine =
+    const liveProviderMachine =
       row.app === "this-app"
         ? providerUpdates.machines.find((machine) => {
             const env = environments.find((e) => e.environmentId === machine.environmentId);
@@ -249,31 +403,55 @@ function ForkUpdateMachinesDialogContent({
         : envId !== null
           ? providersByEnvId.get(envId)
           : undefined;
-    const hasProviderUpdates = providerMachine !== undefined;
+    const failedProvider = failedProvidersByKey.get(key) ?? null;
+    const providerRunTarget: ProviderRunTarget | null =
+      liveProviderMachine !== undefined
+        ? liveProviderMachine
+        : failedProvider !== null
+          ? {
+              environmentId: failedProvider.environmentId,
+              label: failedProvider.label,
+              candidates: failedProvider.candidates,
+            }
+          : null;
+    const failedServerMessage = failedServerByKey.get(key) ?? null;
     const canUpdateLocalApp =
       row.app === "this-app" &&
       typeof window !== "undefined" &&
       window.desktopBridge !== undefined &&
       desktopAction !== "none";
+    const localProviderUpdating =
+      row.app === "this-app" &&
+      environments.some(
+        (env) => isUiHostEnvironment(env, true) && updatingProvidersIds.has(env.environmentId),
+      );
     const actionState = resolveMachineRowActionState({
       row,
-      serverTarget,
+      serverTarget: effectiveServerTarget,
       serverUpdateState,
-      hasProviderUpdates,
-      isUpdatingProviders: envId !== null && updatingProvidersIds.has(envId),
+      hasProviderUpdates: liveProviderMachine !== undefined,
+      isUpdatingProviders:
+        localProviderUpdating || (envId !== null && updatingProvidersIds.has(envId)),
       isUpdatingLocal,
-      isDownloadingLocal: desktopState?.status === "downloading",
+      isDownloadingLocal,
       canUpdateLocalApp,
       isUiHost,
       completedLocally: completedKeys.has(key),
+      isRunningServerLocal: runningServerKeys.has(key),
+      hasProviderFailure: failedProvider !== null,
+      hasServerFailure: failedServerMessage !== null,
+      hasLocalFailure: row.app === "this-app" && localFailure !== null,
+      serverCompletedLocally,
     });
     return {
       key,
       row,
       isUiHost,
-      serverTarget,
+      serverTarget: effectiveServerTarget,
       serverUpdateState,
-      providerMachine,
+      providerRunTarget,
+      failedProvider,
+      failedServerMessage,
       actionState,
     };
   });
@@ -282,16 +460,29 @@ function ForkUpdateMachinesDialogContent({
     ({ actionState }) => actionState.kind === "ready" || actionState.kind === "failed",
   );
   const anyProvidersUpdating = updatingProvidersIds.size > 0;
-  const anyIndividualRunning = isUpdatingLocal || isRunningWebAll || anyProvidersUpdating;
+  const anyServerRunning =
+    runningServerKeys.size > 0 ||
+    environments.some((env) => updateStateById.get(env.environmentId)?.status === "running");
+  const anyIndividualRunning =
+    isUpdatingLocal ||
+    isDownloadingLocal ||
+    isRunningWebAll ||
+    anyProvidersUpdating ||
+    anyServerRunning;
 
-  const updateProvidersForMachine = (
+  const updateProvidersForMachine = async (
     environmentId: EnvironmentId,
     label: string,
-    candidates: NonNullable<(typeof rowEntries)[number]["providerMachine"]>["candidates"],
-  ) => {
+    candidates: ProviderCandidates,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly failedCandidates: ProviderCandidates;
+    readonly failureMessage: string | null;
+  }> => {
     setUpdatingProvidersIds((prev) => new Set(prev).add(environmentId));
-    return (async () => {
-      const runs = await Promise.all(
+    let runs: ProviderUpdateRun[] = [];
+    await settlePromise(async () => {
+      runs = await Promise.all(
         candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
           environmentId,
           machineLabel: label,
@@ -312,29 +503,86 @@ function ForkUpdateMachinesDialogContent({
           }),
         );
       }
-      return runs;
-    })().finally(() => {
-      setUpdatingProvidersIds((prev) => {
-        const next = new Set(prev);
-        next.delete(environmentId);
-        return next;
-      });
     });
+    setUpdatingProvidersIds((prev) => {
+      const next = new Set(prev);
+      next.delete(environmentId);
+      return next;
+    });
+
+    const failedCandidates: Array<ProviderCandidates[number]> = [];
+    const failureLines: string[] = [];
+    for (let index = 0; index < candidates.length; index++) {
+      const candidate = candidates[index]!;
+      const run = runs[index];
+      if (!run) {
+        failedCandidates.push(candidate);
+        failureLines.push(`${label}: Provider update failed.`);
+        continue;
+      }
+      const outcome = getProviderUpdateRunOutcome(run);
+      if (outcome.status !== "updated") {
+        failedCandidates.push(candidate);
+        failureLines.push(
+          outcome.status === "failed" ? outcome.line : `${label}: Provider update interrupted.`,
+        );
+      }
+    }
+    return {
+      ok: failedCandidates.length === 0,
+      failedCandidates,
+      failureMessage: failureLines.length > 0 ? failureLines.join("\n") : null,
+    };
   };
 
-  const runLocalAppUpdate = () => {
+  const runLocalAppUpdate = async () => {
     const key = "this-app";
-    if (inFlightKeysRef.current.has(key)) return Promise.resolve();
+    if (inFlightKeysRef.current.has(key)) return;
     inFlightKeysRef.current.add(key);
     setIsUpdatingLocal(true);
-    return (async () => {
+    setLocalFailure(null);
+    await settlePromise(async () => {
       // Update providers only on servers hosted by this desktop app, never remote machines.
-      const localProviderMachines = providerUpdates.machines.filter((machine) => {
-        const env = environments.find((e) => e.environmentId === machine.environmentId);
-        return env !== undefined && isUiHostEnvironment(env, true);
+      const localProviderMachines: Array<ProviderRunTarget> = providerUpdates.machines.filter(
+        (machine) => {
+          const env = environments.find((e) => e.environmentId === machine.environmentId);
+          return env !== undefined && isUiHostEnvironment(env, true);
+        },
+      );
+      const savedLocalFailure = failedProvidersByKey.get(key);
+      if (localProviderMachines.length === 0 && savedLocalFailure !== undefined) {
+        localProviderMachines.push({
+          environmentId: savedLocalFailure.environmentId,
+          label: savedLocalFailure.label,
+          candidates: savedLocalFailure.candidates,
+        });
+      }
+      setFailedProvidersByKey((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Map(prev);
+        next.delete(key);
+        return next;
       });
+      let allProvidersOk = true;
       for (const machine of localProviderMachines) {
-        await updateProvidersForMachine(machine.environmentId, machine.label, machine.candidates);
+        const result = await updateProvidersForMachine(
+          machine.environmentId,
+          machine.label,
+          machine.candidates,
+        );
+        if (!result.ok) {
+          allProvidersOk = false;
+          setFailedProvidersByKey((prev) => {
+            const next = new Map(prev);
+            next.set(key, {
+              environmentId: machine.environmentId,
+              label: machine.label,
+              candidates: result.failedCandidates,
+              message: result.failureMessage ?? "Provider update failed.",
+            });
+            return next;
+          });
+        }
       }
       const bridge = window.desktopBridge;
       if (bridge && desktopAction !== "none") {
@@ -342,159 +590,378 @@ function ForkUpdateMachinesDialogContent({
         if (desktopAction === "download") {
           ready = await downloadLocalUpdate(bridge, { notifyDownloaded: false });
         }
-        if (ready) {
-          await installLocalUpdate(bridge);
+        if (!ready) {
+          setLocalFailure("Could not download update.");
+          return;
         }
-      } else {
+        const installed = await installLocalUpdate(bridge);
+        if (!installed) {
+          setLocalFailure("Could not install update.");
+        }
+      } else if (allProvidersOk) {
         setCompletedKeys((prev) => new Set(prev).add(key));
       }
-    })().finally(() => {
-      inFlightKeysRef.current.delete(key);
-      setIsUpdatingLocal(false);
     });
+    inFlightKeysRef.current.delete(key);
+    setIsUpdatingLocal(false);
   };
 
-  const runSingleRemoteMachine = (
+  const runSingleRemoteMachine = async (
     key: string,
+    label: string,
     serverTarget: ServerUpdateTarget | null,
-    providerMachine: (typeof rowEntries)[number]["providerMachine"],
-  ) => {
-    if (inFlightKeysRef.current.has(key)) return Promise.resolve();
+    providerRunTarget: ProviderRunTarget | null,
+    { registerInBatch = true }: { readonly registerInBatch?: boolean } = {},
+  ): Promise<{
+    readonly ok: boolean;
+    readonly serverOk: boolean;
+    readonly providersOk: boolean;
+  }> => {
+    if (inFlightKeysRef.current.has(key)) {
+      return { ok: false, serverOk: false, providersOk: false };
+    }
     inFlightKeysRef.current.add(key);
-    return (async () => {
-      if (providerMachine) {
-        await updateProvidersForMachine(
-          providerMachine.environmentId,
-          providerMachine.label,
-          providerMachine.candidates,
+    const trackedEnvId = serverTarget?.environmentId ?? providerRunTarget?.environmentId ?? null;
+    if (registerInBatch && trackedEnvId !== null) {
+      registerTrackedRunMachines(
+        [
+          {
+            environmentId: trackedEnvId,
+            label,
+            updatesProviders: providerRunTarget !== null,
+            server: serverTarget,
+            handedOffVersion: null,
+            result: null,
+            failure: null,
+            providerFailure: null,
+          },
+        ],
+        providerRunTarget !== null ? "providers" : "servers",
+      );
+    }
+
+    let providersOk = true;
+    let providerFailure: string | null = null;
+    let serverOk = true;
+    let serverFailure: string | null = null;
+    let serverUpdated = false;
+
+    const settled = await settlePromise(async () => {
+      if (providerRunTarget !== null) {
+        setFailedProvidersByKey((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Map(prev);
+          next.delete(key);
+          return next;
+        });
+        const providerResult = await updateProvidersForMachine(
+          providerRunTarget.environmentId,
+          providerRunTarget.label,
+          providerRunTarget.candidates,
         );
-      }
-      if (serverTarget !== null) {
-        const outcome = await updateServer(serverTarget);
-        if (outcome.status === "updated") {
-          setCompletedKeys((prev) => new Set(prev).add(key));
+        providersOk = providerResult.ok;
+        providerFailure = providerResult.failureMessage;
+        if (!providerResult.ok) {
+          setFailedProvidersByKey((prev) => {
+            const next = new Map(prev);
+            next.set(key, {
+              environmentId: providerRunTarget.environmentId,
+              label: providerRunTarget.label,
+              candidates: providerResult.failedCandidates,
+              message: providerResult.failureMessage ?? "Provider update failed.",
+            });
+            return next;
+          });
         }
-      } else {
+        if (serverTarget !== null && trackedEnvId !== null) {
+          setUpdateEverythingRun((run) => (run ? { ...run, phase: "servers" } : run));
+        }
+      }
+
+      if (serverTarget !== null) {
+        setFailedServerByKey((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Map(prev);
+          next.delete(key);
+          return next;
+        });
+        setRunningServerKeys((prev) => new Set(prev).add(key));
+        const outcome = await updateServer(serverTarget);
+        setRunningServerKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+        if (outcome.status === "updated") {
+          serverOk = true;
+          serverUpdated = true;
+          setCompletedServerKeys((prev) => new Set(prev).add(key));
+        } else {
+          serverOk = false;
+          serverFailure =
+            outcome.status === "failed" ? outcome.message : "Could not start the update.";
+          setFailedServerByKey((prev) => {
+            const next = new Map(prev);
+            next.set(key, serverFailure!);
+            return next;
+          });
+        }
+      }
+
+      if (providersOk && serverOk) {
         setCompletedKeys((prev) => new Set(prev).add(key));
       }
-    })().finally(() => {
-      inFlightKeysRef.current.delete(key);
+      if (trackedEnvId !== null) {
+        settleUpdateRunMachine(trackedEnvId, serverFailure ?? providerFailure, {
+          serverUpdated,
+          providerFailure,
+        });
+      }
     });
+
+    if (settled._tag === "Failure") {
+      serverOk = false;
+      if (trackedEnvId !== null) {
+        settleUpdateRunMachine(trackedEnvId, "Update failed.");
+      }
+    }
+
+    inFlightKeysRef.current.delete(key);
+    setRunningServerKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    return { ok: settled._tag === "Success" && providersOk && serverOk, serverOk, providersOk };
+  };
+
+  const executeRowEntry = (entry: (typeof rowEntries)[number]) => {
+    if (entry.row.app === "this-app") {
+      void runLocalAppUpdate();
+      return;
+    }
+    void runSingleRemoteMachine(
+      entry.key,
+      entry.row.label,
+      entry.serverTarget,
+      entry.providerRunTarget,
+    );
   };
 
   const handleRowButtonClick = (entry: (typeof rowEntries)[number]) => {
-    const { key, row, serverTarget, providerMachine, actionState } = entry;
-    const execute =
-      row.app === "this-app"
-        ? () => runLocalAppUpdate()
-        : () => runSingleRemoteMachine(key, serverTarget, providerMachine);
-
-    if (actionState.requiresConfirm === "ui-host") {
-      const otherPendingCount = readyEntries.filter((other) => other.key !== key).length;
-      setPendingConfirm({
-        key,
-        label: row.label,
-        message: buildUiHostConfirmMessage({
-          label: row.label,
-          isThisApp: row.app === "this-app",
-          otherPendingCount,
-          runningThreads: uiHostRunningThreads,
-        }),
-        confirmText: `Update ${row.label}`,
-        run: execute,
-      });
+    if (entry.actionState.requiresConfirm !== null) {
+      setPendingConfirm({ kind: "row", key: entry.key });
       return;
     }
-
-    if (actionState.requiresConfirm === "remote-desktop") {
-      setPendingConfirm({
-        key,
-        label: row.label,
-        message: buildRemoteDesktopConfirmMessage(row.label),
-        confirmText: `Update ${row.label}`,
-        run: execute,
-      });
-      return;
-    }
-
-    void execute();
+    executeRowEntry(entry);
   };
 
-  const runWebUpdateAllWithUiHostLast = () => {
+  const webBatchPlan = (() => {
+    if (isElectron || uiHostEnv === null) return null;
     const serverEntries = readyEntries.filter((entry) => entry.serverTarget !== null);
     const providerOnlyEntries = readyEntries.filter(
-      (entry) => entry.serverTarget === null && entry.providerMachine !== undefined,
+      (entry) => entry.serverTarget === null && entry.providerRunTarget !== null,
     );
-    const uiHostId = uiHostEnv?.environmentId ?? null;
     const ordered = planUpdateAllOrder(
       serverEntries.map((entry) => ({
         environmentId: entry.serverTarget!.environmentId,
         entry,
       })),
-      uiHostId,
+      uiHostEnv.environmentId,
     );
+    if (ordered.last === null) return null;
+    return { ordered, providerOnlyEntries, lastEntry: ordered.last.entry };
+  })();
 
-    if (ordered.last === null) {
-      onConfirm();
-      return Promise.resolve();
-    }
+  const runWebUpdateAllWithUiHostLast = async () => {
+    if (webBatchPlan === null || anyServerRunning) return;
+    const { ordered, providerOnlyEntries, lastEntry } = webBatchPlan;
+    const batchMachines: Array<Omit<UpdateRunMachine, "startedAt">> = [
+      ...providerOnlyEntries.map((entry) => ({
+        environmentId: entry.providerRunTarget!.environmentId,
+        label: entry.row.label,
+        updatesProviders: true,
+        server: null,
+        handedOffVersion: null,
+        result: null,
+        failure: null,
+        providerFailure: null,
+      })),
+      ...ordered.first.map(({ entry }) => ({
+        environmentId: entry.serverTarget!.environmentId,
+        label: entry.row.label,
+        updatesProviders: entry.providerRunTarget !== null,
+        server: entry.serverTarget,
+        handedOffVersion: null,
+        result: null,
+        failure: null,
+        providerFailure: null,
+      })),
+      {
+        environmentId: lastEntry.serverTarget!.environmentId,
+        label: lastEntry.row.label,
+        updatesProviders: lastEntry.providerRunTarget !== null,
+        server: lastEntry.serverTarget,
+        handedOffVersion: null,
+        result: null,
+        failure: null,
+        providerFailure: null,
+      },
+    ];
+    const hasProviders = batchMachines.some((machine) => machine.updatesProviders);
+    registerTrackedRunMachines(batchMachines, hasProviders ? "providers" : "servers");
 
-    const lastEntry = ordered.last.entry;
-
-    // If only the UI-hosting primary server is left, warn before restarting this page's host.
-    if (ordered.first.length === 0 && providerOnlyEntries.length === 0) {
-      handleRowButtonClick(lastEntry);
-      return Promise.resolve();
-    }
+    // Capture any externally-running remote servers so the UI host never restarts before they hand off.
+    const alreadyRunningRemoteIds = environments
+      .filter(
+        (env) =>
+          env.environmentId !== lastEntry.serverTarget!.environmentId &&
+          updateStateById.get(env.environmentId)?.status === "running",
+      )
+      .map((env) => env.environmentId);
 
     setIsRunningWebAll(true);
-    return (async () => {
-      await Promise.all(
+    let allSucceeded = false;
+    await settlePromise(async () => {
+      const providerResults = await Promise.all(
         providerOnlyEntries.map((entry) =>
-          runSingleRemoteMachine(entry.key, null, entry.providerMachine),
+          runSingleRemoteMachine(entry.key, entry.row.label, null, entry.providerRunTarget, {
+            registerInBatch: false,
+          }),
         ),
       );
       const firstRuns = ordered.first.map(({ entry }) =>
-        runSingleRemoteMachine(entry.key, entry.serverTarget, entry.providerMachine),
-      );
-      await Promise.all(
-        ordered.first.map(({ environmentId }, index) =>
-          waitForServerUpdateHandoff(environmentId, firstRuns[index]!),
+        runSingleRemoteMachine(
+          entry.key,
+          entry.row.label,
+          entry.serverTarget,
+          entry.providerRunTarget,
+          { registerInBatch: false },
         ),
       );
-      await runSingleRemoteMachine(
+      await Promise.all([
+        ...ordered.first.map(({ environmentId }, index) =>
+          waitForServerUpdateHandoff(environmentId, firstRuns[index]!),
+        ),
+        ...alreadyRunningRemoteIds.map((environmentId) =>
+          waitForExistingServerHandoff(environmentId),
+        ),
+      ]);
+      const lastResult = await runSingleRemoteMachine(
         lastEntry.key,
+        lastEntry.row.label,
         lastEntry.serverTarget,
-        lastEntry.providerMachine,
+        lastEntry.providerRunTarget,
+        { registerInBatch: false },
       );
-      onClose();
-    })().finally(() => {
-      setIsRunningWebAll(false);
+      const firstResults = await Promise.all(firstRuns);
+      allSucceeded =
+        lastResult.ok &&
+        providerResults.every((result) => result.ok) &&
+        firstResults.every((result) => result.ok);
     });
+    setIsRunningWebAll(false);
+    if (allSucceeded) {
+      onClose();
+    }
   };
 
   const handleUpdateAll = () => {
-    setPendingConfirm(null);
-    if (!isElectron && uiHostEnv !== null) {
-      const includesUiHost = readyEntries.some(
-        (entry) => entry.serverTarget?.environmentId === uiHostEnv.environmentId,
-      );
-      if (includesUiHost) {
-        void runWebUpdateAllWithUiHostLast();
+    if (anyIndividualRunning) return;
+    if (webBatchPlan !== null) {
+      const { ordered, providerOnlyEntries, lastEntry } = webBatchPlan;
+      if (ordered.first.length === 0 && providerOnlyEntries.length === 0) {
+        setPendingConfirm({ kind: "row", key: lastEntry.key });
         return;
       }
+      setPendingConfirm({ kind: "web-update-all" });
+      return;
     }
+    setPendingConfirm(null);
     onConfirm();
   };
 
+  // Resolve confirmation copy and runner from LIVE render state rather than a stale click snapshot.
+  const pendingConfirmView = (() => {
+    if (pendingConfirm === null) return null;
+    if (pendingConfirm.kind === "row") {
+      const entry = rowEntries.find((candidate) => candidate.key === pendingConfirm.key);
+      if (
+        entry === undefined ||
+        entry.actionState.buttonLabel === null ||
+        entry.actionState.requiresConfirm === null
+      ) {
+        return null;
+      }
+      if (entry.actionState.requiresConfirm === "ui-host") {
+        const otherPendingCount = readyEntries.filter((other) => other.key !== entry.key).length;
+        const otherRunningCount = rowEntries.filter(
+          (other) =>
+            other.key !== entry.key &&
+            (other.actionState.kind === "running-server" ||
+              other.actionState.kind === "running-providers" ||
+              other.actionState.kind === "running-local"),
+        ).length;
+        return {
+          kind: "row" as const,
+          entry,
+          message: buildUiHostConfirmMessage({
+            label: entry.row.label,
+            isThisApp: entry.row.app === "this-app",
+            otherPendingCount,
+            otherRunningCount,
+            runningThreads: uiHostRunningThreads,
+          }),
+          confirmText: `${entry.actionState.buttonLabel} ${entry.row.label}`,
+        };
+      }
+      return {
+        kind: "row" as const,
+        entry,
+        message: buildRemoteDesktopConfirmMessage(entry.row.label),
+        confirmText: `${entry.actionState.buttonLabel} ${entry.row.label}`,
+      };
+    }
+
+    if (webBatchPlan === null || anyIndividualRunning) return null;
+    const otherPendingCount =
+      webBatchPlan.ordered.first.length + webBatchPlan.providerOnlyEntries.length;
+    return {
+      kind: "web-update-all" as const,
+      message: buildUiHostConfirmMessage({
+        label: webBatchPlan.lastEntry.row.label,
+        isThisApp: false,
+        otherPendingCount,
+        runningThreads: uiHostRunningThreads,
+        isFleetUpdateAll: true,
+      }),
+      confirmText: "Update all",
+    };
+  })();
+
+  if (pendingConfirm !== null && pendingConfirmView === null) {
+    setPendingConfirm(null);
+  }
+
+  const allReadyFailed =
+    readyEntries.length > 0 &&
+    readyEntries.every(({ actionState }) => actionState.kind === "failed");
   const updateAllLabel =
     confirmLabel ??
-    (updating.length > 1 ? "Update all" : gt("Update", { $context: "verb, confirms the update" }));
+    (allReadyFailed
+      ? readyEntries.length > 1
+        ? "Retry all"
+        : "Retry"
+      : visibleRows.length > 1
+        ? "Update all"
+        : gt("Update", { $context: "verb, confirms the update" }));
   const updateAllDisabled =
     disabledReason !== null ||
     busy ||
     anyIndividualRunning ||
-    pendingConfirm !== null ||
+    pendingConfirmView !== null ||
     (environments.length > 0 && readyEntries.length === 0);
 
   return (
@@ -502,7 +969,7 @@ function ForkUpdateMachinesDialogContent({
       <AlertDialogHeader className="shrink-0">
         <AlertDialogTitle>
           {gt("{count, plural, one {Update {count} machine?} other {Update {count} machines?}}", {
-            count: updating.length,
+            count: visibleRows.length,
           })}
         </AlertDialogTitle>
         <AlertDialogDescription>
@@ -530,12 +997,12 @@ function ForkUpdateMachinesDialogContent({
               {note}
             </p>
           ))}
-          {pendingConfirm !== null ? (
+          {pendingConfirmView !== null ? (
             <div
               role="alert"
               className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/8 p-3 text-sm"
             >
-              <p>{pendingConfirm.message}</p>
+              <p>{pendingConfirmView.message}</p>
               <div className="flex justify-end gap-2">
                 <Button size="xs" variant="outline" onClick={() => setPendingConfirm(null)}>
                   Cancel
@@ -543,12 +1010,15 @@ function ForkUpdateMachinesDialogContent({
                 <Button
                   size="xs"
                   onClick={() => {
-                    const confirm = pendingConfirm;
                     setPendingConfirm(null);
-                    void confirm.run();
+                    if (pendingConfirmView.kind === "row") {
+                      executeRowEntry(pendingConfirmView.entry);
+                    } else {
+                      void runWebUpdateAllWithUiHostLast();
+                    }
                   }}
                 >
-                  {pendingConfirm.confirmText}
+                  {pendingConfirmView.confirmText}
                 </Button>
               </div>
             </div>
@@ -575,7 +1045,21 @@ function ForkUpdateMachinesDialogContent({
               </span>
             </div>
             {rowEntries.map((entry) => {
-              const { key, row, isUiHost, serverUpdateState, actionState } = entry;
+              const {
+                key,
+                row,
+                isUiHost,
+                serverUpdateState,
+                failedProvider,
+                failedServerMessage,
+                actionState,
+              } = entry;
+              const inlineFailureMessage =
+                serverUpdateState.status === "failed"
+                  ? null
+                  : (failedServerMessage ??
+                    failedProvider?.message ??
+                    (row.app === "this-app" ? localFailure : null));
               return (
                 <div
                   key={key}
@@ -626,15 +1110,27 @@ function ForkUpdateMachinesDialogContent({
                       </span>
                     ) : actionState.kind === "running-providers" ? (
                       <span className="text-muted-foreground text-xs">Updating providers…</span>
-                    ) : actionState.kind === "running-server" &&
+                    ) : actionState.kind === "running-server" ? (
                       serverUpdateState.status === "running" ? (
-                      <ServerUpdateProgress state={serverUpdateState} />
+                        <ServerUpdateProgress state={serverUpdateState} />
+                      ) : (
+                        <span className="text-muted-foreground text-xs">Updating…</span>
+                      )
                     ) : actionState.kind === "done" ? (
                       <span className="text-muted-foreground text-xs">Updated</span>
                     ) : actionState.buttonLabel !== null ? (
                       <>
                         {actionState.kind === "failed" && serverUpdateState.status === "failed" ? (
                           <ServerUpdateProgress state={serverUpdateState} />
+                        ) : actionState.kind === "failed" && inlineFailureMessage !== null ? (
+                          <SharedTooltipTrigger
+                            render={
+                              <span className="max-w-44 truncate text-xs text-destructive">
+                                {inlineFailureMessage}
+                              </span>
+                            }
+                            label={inlineFailureMessage}
+                          />
                         ) : null}
                         <Button
                           size="xs"
@@ -648,23 +1144,32 @@ function ForkUpdateMachinesDialogContent({
                       </>
                     ) : actionState.kind === "failed" && serverUpdateState.status === "failed" ? (
                       <ServerUpdateProgress state={serverUpdateState} />
+                    ) : actionState.kind === "failed" && inlineFailureMessage !== null ? (
+                      <SharedTooltipTrigger
+                        render={
+                          <span className="max-w-44 truncate text-xs text-destructive">
+                            {inlineFailureMessage}
+                          </span>
+                        }
+                        label={inlineFailureMessage}
+                      />
                     ) : null}
                   </span>
                 </div>
               );
             })}
           </div>
-          {skipped.length > 0 ? (
+          {skippedRows.length > 0 ? (
             <Collapsible>
               <CollapsibleTrigger className="flex items-center gap-1 text-muted-foreground text-xs hover:text-foreground data-panel-open:[&_svg]:rotate-90">
                 <ChevronRightIcon className="size-3.5 transition-transform" aria-hidden />
                 {gt("{count, plural, one {{count} skipped} other {{count} skipped}}", {
-                  count: skipped.length,
+                  count: skippedRows.length,
                 })}
               </CollapsibleTrigger>
               <CollapsiblePanel>
                 <div className="grid grid-cols-[minmax(0,max-content)_1fr_max-content] items-center gap-x-3 gap-y-1 pt-1.5 ps-4.5 text-muted-foreground text-xs">
-                  {skipped.map((row) => {
+                  {skippedRows.map((row) => {
                     const manualTarget = resolveSkippedManualTarget(
                       row,
                       environments,
