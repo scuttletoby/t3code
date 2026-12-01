@@ -160,13 +160,22 @@ for the thread; off, the menu opens at once.
 When a due handoff waits on a busy thread, a chip above the composer says "Handoff waiting on …"
 and goes once it no longer waits.
 
-The handoff's first message shows a "Handoff N" divider (N counts the thread's handoffs, from 1) in
-place of upstream's "New session" one. The app knows that message by its id
-(`handoff:<thread>:<run>`, with `:loud` or `:retry1` after it) and by the `[T3 handoff N]` header
-its text starts with, and it starts a fresh session. Any other message keeps upstream's divider. The
-label is one fork element just before upstream's fresh-session line in `UserMessageRow`; it hides
-upstream's divider, its next sibling, with CSS, so no upstream line changes
-(`apps/web/src/components/fork/handoff/handoffDivider.tsx`).
+A handoff shows in the thread as one gray line, not a page of text (#1529). The handoff's first
+message shows "Context handed off to a fresh session · Handoff N" (N counts the thread's handoffs,
+from 1) in place of upstream's "New session" divider and the message's bubble; a click on the line
+opens the full text that was passed on, and a second click closes it. The `agent` source's write
+turn prompt shows nothing. The app knows the first message by its id (`handoff:<thread>:<run>`, with
+`:loud` or `:retry1` after it), by the `[T3 handoff N]` header its text starts with and by its
+fresh session, and the write turn's prompt by its id (`handoff-write:<thread>:<run>`, with its
+marks) and the line that asks for the `[T3 handoff notes]` marker. Any other message keeps
+upstream's look. Display only: the stored items keep their full text, so `t3_thread_read`, the
+handoff itself and exports read it all; whether the line is open is the row's own state and is not
+kept. The line is one fork element first in `UserMessageRow`; it hides its later siblings (upstream's
+divider, a model switch line and the bubble) with CSS, so no upstream line changes
+(`apps/web/src/components/fork/handoff/handoffDivider.tsx`). Not yet: the write turn's notes reply
+still shows as a message, and the minimap's hover preview still shows the handoff's text; both wait
+on the seam lines announced for `TimelineAssistantRows.tsx` and `timelineMinimapItems.ts`. The calm
+sidebar shows no message text, so it needs nothing.
 
 The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses with `POST
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read
