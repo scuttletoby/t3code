@@ -1797,10 +1797,12 @@ The MCP profile check reads `assistant`: that thread never gets more than the pr
 marked as in Settings ([assistant.md](assistant.md#finding-the-orchestrators)); it changes nothing.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
-project orchestrator or Make assistant, Replace (naming the thread that holds it now) when another
-thread does, and Remove role, which clears every pointer to that thread. A pick saves one pointer;
+project orchestrator, Replace (naming the thread that holds it now) when another thread does, and
+Remove role, which clears every orchestrator pointer to that thread. A pick saves one pointer;
 the menu has no Role for a sub-agent, side chat, delegated task or deleted thread, nor on a
-connection without the right to change settings. A role the thread holds shows checked (and cannot
+connection without the right to change settings. The assistant is not set here: with
+[`server.assistant`](#serverassistant) on, T3 makes and keeps its thread, which has no Role entry,
+and the server refuses a save that moves or clears `threadRoles.assistant`. A role the thread holds shows checked (and cannot
 be picked again). An archived thread can be given a role from its menu, but the role is paused (no
 role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
@@ -1869,11 +1871,13 @@ file after the next save of any setting, since the save writes the settings as r
 
 ### `server.assistant`
 
-`enabled` offers **Make assistant** in **Settings → Fork**, section Assistant: it makes a thread in
-the Scratch project, picks the built-in MCP profile `assistant` for it and points
-`threadRoles.assistant` at it, in two saves from the person (the pick first, before the thread
-exists). Off (the default): no such button; a
-thread already named the assistant stays as it is. Only the person can change it. Anything but
+With `enabled` on, T3 makes and keeps the assistant's thread itself (**Settings → Fork**, section
+Assistant, shows which one and opens it): it picks the built-in MCP profile `assistant` for a thread
+id, makes the thread "Assistant" in the Scratch project, and points `threadRoles.assistant` at it,
+in that order, and makes it again if it is ever missing. While it is on, that thread sits at the top
+of the sidebar, and it cannot be archived, deleted, settled or renamed, nor its pointer moved or
+cleared (the server refuses each). Off (the default): T3 makes nothing; a thread already named the
+assistant stays as it is, as an ordinary thread. Only the person can change it. Anything but
 `{"enabled": true}` in the file reads as off; a save with a bad value is refused. The thread
 `threadRoles.assistant` names never gets more than the profile `assistant`, whatever its pick (a
 managed policy that owns `mcpThreadProfiles` can drop the pick). More in
