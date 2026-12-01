@@ -7,6 +7,53 @@ the moment they make it. A line in the agents' instructions did not stop any of 
 Linux, Python 3 standard library only. One file per hook in [bin/](bin/), the shared parts in
 [lib/agent_guards/](lib/agent_guards/).
 
+## Usage guard
+
+The kit ships `/usr/local/bin/usage-guard`. Set the command on the Claude Code `PreToolUse` hook for
+`delegate_task`, `t3_thread_launch`, and `create_threads` MCP tools. Existing setups can point their
+usage-guard entry at the kit command. The hook reads `~/.config/usage-guard/config.json` or the file named
+by `USAGE_GUARD_CONFIG`.
+
+Add these fields to the existing guard config when enabling Codex. The linked environment entry
+is needed only for a linked Codex target.
+
+```json
+{
+  "unsupportedCooldownHours": 4,
+  "cacheDir": "~/.t3/caches",
+  "stateDatabase": "~/.t3/userdata/statev2.sqlite",
+  "remoteCodexUsage": {
+    "<linked environment id>": [
+      "ssh",
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=3",
+      "<linked host>",
+      "python3",
+      "-I",
+      "-B",
+      "/abs/path/t3_codex_usage.py"
+    ]
+  }
+}
+```
+
+`cacheDir` and `stateDatabase` default to the paths shown. The remote command runs
+[`t3_codex_usage.py`](../common/t3_codex_usage.py) under a user with read access to that T3 server's
+cache and database. T3 opens `statev2.sqlite` in WAL mode. With `mode=ro`, the reader still needs
+access to the `-wal` and `-shm` sidecar files. SQLite may need to write to `-shm` or create the
+sidecars in `userdata/` if they are missing. See [SQLite's WAL permissions](https://sqlite.org/wal.html#read_only_databases).
+Use `--t3-home` to give the reader a different T3 base directory. The command
+receives the target instance on stdin and returns the usage decision as JSON. It must complete
+within five seconds. The command can use any transport that passes stdin and stdout through.
+
+Name the Codex `target.providerInstanceId` when starting work. The hook recognises the built-in
+`codex` ID and IDs beginning with `codex_`. A custom ID can be listed in `codexInstances` or identified
+by `target.driverKind: "codex"`. An instance that reports unsupported usage with no windows can
+start once its most recent typed usage-limit stop is older than the cooldown. Missing cache data,
+unreadable history, or a failed linked reader leaves the decision unknown and holds the start.
+
 ## The hooks
 
 | Hook                    | Event (matcher)                                                                                      | Refuses                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | If the hook is missing or fails                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
