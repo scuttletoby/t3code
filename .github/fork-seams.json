@@ -362,6 +362,18 @@
         "await vi.waitFor(recovered, 10_000);"
       ]
     },
+    "apps/web/src/components/files/FilePreviewPanel.browser.test.tsx": {
+      "why": "Fork CI flake: upstream's test \"highlights Jupyter kernel languages while keeping labels and raw cells plain\" loads each kernel grammar on first use, and C++'s grammar can take longer than waitFor's default 1 s on a slow Test Web runner. The fork lines give that waitFor a 5 s timeout. Drop this seam when upstream gives that wait a longer timeout.",
+      "added": [
+        "// Each kernel's grammar loads on first use, and C++'s is large: on a slow runner its colours",
+        "// take longer than the default second to show.",
+        "await vi.waitFor(",
+        "() => {",
+        "},",
+        "{ timeout: 5_000 },",
+        ");"
+      ]
+    },
     "apps/web/src/components/ChatView.browser.test.tsx": {
       "why": "#474: upstream's test \"an interrupted image-only first send of a new thread says it may not have been sent\" presses Enter once the pasted image's tile shows. The tile shows while the image still compresses, and the composer refuses a send then (\"Still compressing a pasted image\"), so on a loaded runner the launch never came and the test went red. The fork line waits until the tile's preview button is enabled, which is when the image is ready. Drop this seam when upstream's test waits for the ready image itself.",
       "added": [
@@ -1181,7 +1193,6 @@
     "apps/server/src/cloud/selfUpdate.ts": 4,
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
-    "apps/server/src/mcp/toolkits/environment/handlers.test.ts": 63,
     "apps/server/src/mcp/toolkits/project/handlers.test.ts": 48,
     "apps/server/src/orchestration-v2/EffectWorker.ts": 28,
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 127,
@@ -1219,7 +1230,6 @@
     "apps/web/vite.config.ts": 2,
     "packages/contracts/package.json": 8,
     "packages/contracts/src/editor.ts": 40,
-    "packages/provider-core/src/server/managedProvider.test.ts": 39,
     "packages/provider-core/src/server/managedProvider.ts": 8,
     "packages/provider-core/src/server/snapshot.ts": 2,
     "packages/shared/package.json": 32,
@@ -1373,6 +1383,10 @@
     "apps/web/src/components/chat/MarkdownFileLink.tsx": {
       "lines": 1,
       "gone": 1
+    },
+    "apps/web/src/components/files/FilePreviewPanel.browser.test.tsx": {
+      "lines": 8,
+      "gone": 2
     },
     "apps/web/src/components/media/mediaContent.ts": {
       "lines": 1,
