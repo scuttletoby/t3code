@@ -55,6 +55,15 @@
       "why": "needs a systemd user manager it starts as root"
     },
     {
+      "name": "agent-guards-codex",
+      "job": "kit_root_tests",
+      "check": "Fork kit tests as root",
+      "step": "agent-guards managed Codex policy contract",
+      "args": ["--run", "fork-kit/agent-guards/tests/codex.test.py"],
+      "lane": false,
+      "why": "runs as root with pinned Codex CLI to load /etc/codex/requirements.toml"
+    },
+    {
       "name": "owned-reads",
       "job": "lint",
       "check": "Lint",
