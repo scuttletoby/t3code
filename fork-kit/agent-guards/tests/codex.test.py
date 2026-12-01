@@ -582,10 +582,11 @@ class ManagedCodexContract(unittest.TestCase):
                     trust_toml = trust_hooks_toml(user_hooks)
                     (codex_home / 'config.toml').write_text(base_cfg + '[features]\nhooks = true\n' + trust_toml)
 
-                    control_out = run_as_nobody(server, ['echo codex-managed-allow-ok'])
+                    control_ran = work / 'control-ran'
+                    control_out = run_as_nobody(server, [f'touch {control_ran} && echo codex-managed-allow-ok'])
                     self.assertTrue(user_marker.exists(), 'trusted user hook did not fire before managed policy')
+                    self.assertFalse(control_ran.exists(), 'blocked control command executed')
                     self.assertIn('USER_HOOK_RAN', control_out)
-                    self.assertNotIn('codex-managed-allow-ok', control_out)
                     user_marker.unlink()
 
                     # 2) Install the kit with --settings, writing /etc/codex/requirements.toml.
