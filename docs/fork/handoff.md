@@ -166,21 +166,30 @@ When a due handoff waits on a busy thread, a chip above the composer says "Hando
 and goes once it no longer waits.
 
 A handoff shows in the thread as one gray line, not a page of text (#1529). The handoff's first
-message shows "Context handed off to a fresh session · Handoff N" (N counts the thread's handoffs,
-from 1) in place of upstream's "New session" divider and the message's bubble; a click on the line
-opens the full text that was passed on, and a second click closes it. The `agent` source's write
-turn prompt shows nothing. The app knows the first message by its id (`handoff:<thread>:<run>`, with
-`:loud` or `:retry1` after it), by the `[T3 handoff N]` header its text starts with and by its
-fresh session, and the write turn's prompt by its id (`handoff-write:<thread>:<run>`, with its
-marks) and the line that asks for the `[T3 handoff notes]` marker. Any other message keeps
-upstream's look. Display only: the stored items keep their full text, so `t3_thread_read`, the
-handoff itself and exports read it all; whether the line is open is the row's own state and is not
-kept. The line is one fork element first in `UserMessageRow`; it hides its later siblings (upstream's
-divider, a model switch line and the bubble) with CSS, so no upstream line changes
-(`apps/web/src/components/fork/handoff/handoffDivider.tsx`). Not yet: the write turn's notes reply
-still shows as a message, and the minimap's hover preview still shows the handoff's text; both wait
-on the seam lines announced for `TimelineAssistantRows.tsx` and `timelineMinimapItems.ts`. The calm
-sidebar shows no message text, so it needs nothing.
+message shows "Context handed off" with its estimated token count and a fold chevron in place of
+upstream's "New session" divider and the message's bubble; a click folds out the hidden items
+(the write turn's request prompt, the old session's `[T3 handoff notes]` reply, and the handoff
+message with its handoff number), and a second click folds them back. The `agent` source's write
+turn prompt shows nothing, and its `[T3 handoff notes]` reply (with its meta bar) shows nothing
+once the handoff's first message is in the thread (or one gray "Handoff notes" line before then),
+and an identical `:retry1` handoff row collapses into the first handoff row so request + notes +
+handoff message + retry are one gray line in total. The minimap's hover preview drops
+the write turn, collapses an identical retry, and shows the short "Context handed off" label instead
+of the raw handoff text.
+The app knows the first message by its id (`handoff:<thread>:<run>`, with `:loud` or `:retry1`
+after it), by the `[T3 handoff N]` header its text starts with and by its fresh session, the write
+turn's prompt by its id (`handoff-write:<thread>:<run>`, with its marks) and the line that asks for
+the `[T3 handoff notes]` marker, and the notes reply by its `[T3 handoff notes]` first line inside
+a confirmed write turn (partial history without the run or write prompt stays visible). Any other message keeps upstream's look. Display only: the stored items keep their
+full text, so `t3_thread_read`, the handoff itself and exports read it all; whether the line is
+open is the row's own state and is not kept. Each fork element sits first in its upstream row and
+hides its later siblings with CSS while marking them out of thread find; when thread find selects a
+hidden request, notes, or identical `:retry1` row, the hidden row redirects the virtual list to the
+visible fold owner (if offscreen) and the fold opens and highlights under the selected row id
+(upstream server `ThreadFind.ts` stays untouched and still counts an identical retry record in its
+total until a server seam is added)
+(`apps/web/src/components/fork/handoff/handoffDivider.tsx`, `handoffNotes.tsx`). The calm sidebar
+shows no message text, so it needs nothing.
 
 The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses with `POST
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read
