@@ -83,6 +83,8 @@ function scratch() {
       ["core.hooksPath", hooks],
     ] as const)
       git(["config", k, v]);
+    // Match the root's module format so Vite can bundle the config's top-level await.
+    write("package.json", '{"type":"module"}\n');
     write(
       "vite.config.ts",
       `export { default } from ${JSON.stringify(NodePath.join(ROOT, "vite.config.ts"))};\n`,
