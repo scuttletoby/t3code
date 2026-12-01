@@ -80,6 +80,7 @@ function ThreadRolesRow() {
     );
   }
   const environmentId = target.environmentId;
+  const assistantKept = target.settings.assistant.enabled;
   const entries = roleListEntries(
     target.settings.threadRoles,
     shells.filter((thread) => thread.environmentId === environmentId),
@@ -90,7 +91,7 @@ function ThreadRolesRow() {
   return (
     <ForkRow
       {...common}
-      description="The assistant and one orchestrator per project; change them from a thread's menu (Role). A marked role gives no role until you remove or fix it."
+      description="The assistant (kept while enabled in Assistant settings) and one orchestrator per project (from a thread's menu, Role). A marked role gives no role until you remove or fix it."
     >
       {entries.length === 0 ? (
         <p className="pb-2 text-xs text-muted-foreground">No thread holds a role.</p>
@@ -98,6 +99,7 @@ function ThreadRolesRow() {
         <ul className="grid gap-1 pb-2 text-xs" aria-label="Thread roles">
           {entries.map((entry) => {
             const text = roleEntryText(entry, projectTitle);
+            const keptAssistant = assistantKept && entry.role === "assistant";
             return (
               <li
                 key={entry.key}
@@ -111,14 +113,18 @@ function ThreadRolesRow() {
                     <span className="ms-2 text-warning-foreground">({text.problem})</span>
                   )}
                 </span>
-                <Button
-                  size="compact"
-                  variant="outline"
-                  aria-label={`Remove ${text.role.toLowerCase()} role`}
-                  onClick={() => updateSettings(removeRolePatch(entry))}
-                >
-                  Remove
-                </Button>
+                {keptAssistant ? (
+                  <span className="text-muted-foreground">Kept by T3</span>
+                ) : (
+                  <Button
+                    size="compact"
+                    variant="outline"
+                    aria-label={`Remove ${text.role.toLowerCase()} role`}
+                    onClick={() => updateSettings(removeRolePatch(entry))}
+                  >
+                    Remove
+                  </Button>
+                )}
               </li>
             );
           })}

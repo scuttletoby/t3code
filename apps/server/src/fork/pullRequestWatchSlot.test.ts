@@ -328,7 +328,7 @@ describe("pull request watch wake-ups take an agent slot", () => {
         );
         const forkLayers = yield* read("./forkLayers.ts");
         expect(forkLayers).toMatch(
-          /export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot\.layer\.pipe\(\s*Layer\.provide\(HandoffOwner\.layer\),\s*Layer\.provide\(WorkerWakeSlots\.layer\),\s*\);/,
+          /export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot\.layer\.pipe\(\s*Layer\.provide\(AssistantKeeper\.skipAutoSettleLayer\),\s*Layer\.provide\(HandoffOwner\.layer\),\s*Layer\.provide\(WorkerWakeSlots\.layer\),\s*\);/,
         );
         expect(yield* read("./workerWakeSlots.ts")).toMatch(
           /export const layer = layerOver\.pipe\(\s*Layer\.provide\(Layer\.merge\(SlotGate\.layer, ProjectionStore\.layer\)\),\s*\);/,

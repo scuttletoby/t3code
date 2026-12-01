@@ -39,14 +39,19 @@ const ask = (id: ThreadId = ORCHESTRATOR, toolCallId = "toolu_1") => ({
   questions: [which],
 });
 
-const settingsLayer = (roleQuestionsWait: boolean | "unreadable") =>
+const settingsLayer = (
+  roleQuestionsWait: boolean | "unreadable",
+  assistantEnabled = true,
+  assistantId: ThreadId | null = null,
+) =>
   Layer.mock(ServerSettingsService)({
     getSettings:
       roleQuestionsWait === "unreadable"
         ? Effect.die("settings cannot be read")
         : Effect.succeed({
+            assistant: { enabled: assistantEnabled },
             roleQuestionsWait,
-            threadRoles: { assistant: null, orchestrators: { [PROJECT]: ORCHESTRATOR } },
+            threadRoles: { assistant: assistantId, orchestrators: { [PROJECT]: ORCHESTRATOR } },
           } as unknown as ServerSettings),
   });
 
@@ -58,11 +63,12 @@ const harness = Effect.gen(function* () {
     roleQuestionsWait: boolean | "unreadable",
     input = ask(),
     over: Partial<OwnerQuestionStore.OwnerQuestionStore["Service"]> = {},
+    assistant?: { readonly enabled: boolean; readonly id: ThreadId | null },
   ) =>
     keepRoleQuestion(input).pipe(
       Effect.provide(
         Layer.merge(
-          settingsLayer(roleQuestionsWait),
+          settingsLayer(roleQuestionsWait, assistant?.enabled ?? true, assistant?.id ?? null),
           Layer.succeed(OwnerQuestionStore.OwnerQuestionStore, { ...store, ...over }),
         ),
       ),
@@ -88,10 +94,14 @@ it.layer(NodeServices.layer)("keepRoleQuestion", (it) => {
     }),
   );
 
-  it.effect("waits for a thread that holds no role", () =>
+  it.effect("waits for a thread that holds no role, including a disabled assistant pointer", () =>
     Effect.gen(function* () {
       const { keepWith, files } = yield* harness;
       assert.deepStrictEqual(yield* keepWith(false, ask(WORKER)), { type: "wait" });
+      assert.deepStrictEqual(
+        yield* keepWith(false, ask(WORKER), {}, { enabled: false, id: WORKER }),
+        { type: "wait" },
+      );
       assert.deepStrictEqual(yield* files, []);
     }),
   );

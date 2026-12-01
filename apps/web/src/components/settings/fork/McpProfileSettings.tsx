@@ -295,7 +295,8 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   const projectSettingsOverrides = useScopedSettings(
     (settings) => settings.projectSettingsOverrides,
   );
-  // The assistant thread never runs wider than `assistant`, so a pick's effect depends on it too.
+  // The active assistant thread never runs wider than `assistant`, so a pick's effect depends on it too.
+  const assistant = useScopedSettings((settings) => settings.assistant);
   const threadRoles = useScopedSettings((settings) => settings.threadRoles);
   const threadShells = useThreadShells();
   const projects = useProjects();
@@ -407,7 +408,13 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   }
 
   const pickRows = mcpThreadPickRows(mcpThreadProfiles, labels.threads);
-  const threadSettings = { ...settings, mcpCarriedProfiles, projectSettingsOverrides, threadRoles };
+  const threadSettings = {
+    ...settings,
+    assistant,
+    mcpCarriedProfiles,
+    projectSettingsOverrides,
+    threadRoles,
+  };
   const pickEffect = (threadId: string, name: string) =>
     threadPickEffect(threadSettings, threadId, name, shells, facts);
   const blankPicks = pickRows.filter((row) => row.pick === null).length;

@@ -121,13 +121,20 @@ const openMenu = () =>
     canShareWithGuest: false,
   }).openMenu({ x: 10, y: 20 });
 
-const withHandoff = (handoff: Partial<ServerSettings["handoff"]>, roles?: string): ServerSettings =>
+const withHandoff = (
+  handoff: Partial<ServerSettings["handoff"]>,
+  roles?: string,
+  assistantEnabled = true,
+): ServerSettings =>
   ({
     ...DEFAULT_SERVER_SETTINGS,
     handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...handoff },
     ...(roles === undefined
       ? {}
-      : { threadRoles: { ...DEFAULT_SERVER_SETTINGS.threadRoles, assistant: roles } }),
+      : {
+          assistant: { enabled: assistantEnabled },
+          threadRoles: { ...DEFAULT_SERVER_SETTINGS.threadRoles, assistant: roles },
+        }),
   }) as ServerSettings;
 const shownIds = () => state.show.mock.calls[0]![0].map((item) => item.id);
 
@@ -147,6 +154,15 @@ describe("Hand off now in the thread menu hook (HO5)", () => {
   it("off (the default) opens at once, with no read", async () => {
     openMenu();
     // Promises only: no time passes.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.show).toHaveBeenCalledOnce();
+    expect(state.read).not.toHaveBeenCalled();
+    expect(shownIds()).not.toContain("fork:hand-off-now");
+
+    // Preserved assistant pointer with assistant.enabled off: treated as ordinary thread (no read).
+    state.show.mockClear();
+    state.settings = withHandoff({}, "thread", false);
+    openMenu();
     await vi.advanceTimersByTimeAsync(0);
     expect(state.show).toHaveBeenCalledOnce();
     expect(state.read).not.toHaveBeenCalled();
