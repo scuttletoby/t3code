@@ -37,6 +37,7 @@ export const keepRoleQuestion = Effect.fn("keepRoleQuestion")(
     const store = yield* OwnerQuestionStore;
     const plan = planRoleQuestion({
       enabled: !settings.roleQuestionsWait,
+      assistantEnabled: settings.assistant.enabled,
       roles: settings.threadRoles,
       thread: call.thread,
       toolCallId: call.toolCallId,

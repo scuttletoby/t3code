@@ -169,6 +169,7 @@ const harness = (state: {
   missing?: Set<string>;
   /** The server's role pointers (none: no roles). */
   threadRoles?: ServerSettingsValue["threadRoles"];
+  assistant?: ServerSettingsValue["assistant"];
   /** The server's agent slot gate (none: a server without one). */
   gate?: Layer.Layer<SlotGate.SlotGate>;
   /** The server's account order (none: no order, the default). */
@@ -385,6 +386,7 @@ const harness = (state: {
           providerInstances: state.providerInstances ?? {},
           handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.settings },
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
+          assistant: state.assistant ?? DEFAULT_SERVER_SETTINGS.assistant,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
@@ -1451,7 +1453,8 @@ describe("HandoffService", () => {
   );
 
   it.effect.each([
-    { holds: "assistant", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "assistant", assistantEnabled: true, settings: { roles: "handoff" }, sends: 1 },
+    { holds: "assistant", assistantEnabled: false, settings: { roles: "handoff" }, sends: 0 },
     { holds: "orchestrator", settings: { roles: "handoff" }, sends: 1 },
     { holds: "no role", settings: { roles: "handoff" }, sends: 0 },
     { holds: "another project's orchestrator", settings: { roles: "handoff" }, sends: 0 },
@@ -1463,11 +1466,12 @@ describe("HandoffService", () => {
     },
   ] as ReadonlyArray<{
     holds: string;
+    assistantEnabled?: boolean;
     settings: Partial<HandoffSettings>;
     sends: number;
   }>)(
     "a thread holding a role takes the roles mode, its own mode first (HO6: $holds, sends $sends)",
-    ({ holds, settings, sends }) =>
+    ({ holds, assistantEnabled, settings, sends }) =>
       Effect.gen(function* () {
         const data = projection({ usedTokens: 400_000 });
         const projectId = data.thread.projectId;
@@ -1480,7 +1484,12 @@ describe("HandoffService", () => {
                 ? { [ProjectId.make("project-other")]: threadId }
                 : {},
         };
-        const state = { data, settings, threadRoles };
+        const state = {
+          data,
+          settings,
+          threadRoles,
+          ...(assistantEnabled === undefined ? {} : { assistant: { enabled: assistantEnabled } }),
+        };
         const { sent, emit } = yield* harness(state);
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;

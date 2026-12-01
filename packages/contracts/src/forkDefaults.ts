@@ -251,7 +251,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     key: "assistant",
     default: { enabled: false },
     off: true,
-    reason: 'Settings offers no "Make assistant"; no thread is made.',
+    reason: "T3 makes and keeps no assistant thread; one made before becomes an ordinary thread.",
     decidedIn: "#879",
   },
   {
