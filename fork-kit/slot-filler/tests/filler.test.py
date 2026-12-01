@@ -1415,9 +1415,13 @@ class Quiet(Base):
 
 class BrokenQueueFiles(Base):
     def test_empty_broken_and_incomplete_files_are_refused_and_kept(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local']['maxAgents'] = 1
         self.write('queue/empty.json', '')
         self.write('queue/notjson.json', '{"id": ')
         self.write('queue/list.json', '[1, 2]')
+        with open(os.path.join(self.q, 'bad-encoding.json'), 'wb') as f:
+            f.write(b'\xff')
         self.write('queue/wrongid.json', json.dumps({'id': 'other', 'title': 't', 'kind': 'writer', 'brief': '/x'}))
         self.write('queue/nokind.json', json.dumps({'id': 'nokind', 'title': 't', 'brief': self.rules}))
         self.write('queue/nobrief.json', json.dumps({'id': 'nobrief', 'title': 't', 'kind': 'writer',
@@ -1425,23 +1429,43 @@ class BrokenQueueFiles(Base):
         self.write('blank.md', '')
         self.write('queue/blankbrief.json', json.dumps({'id': 'blankbrief', 'title': 't', 'kind': 'writer',
                                                         'brief': os.path.join(self.tmp, 'blank.md')}))
-        self.write('queue/badready.json', json.dumps({'id': 'badready', 'title': 't', 'kind': 'writer',
-                                                      'brief': self.rules, 'readyWhen': {'type': 'pr-green'}}))
-        self.write('queue/badmachine.json', json.dumps({'id': 'badmachine', 'title': 't', 'kind': 'writer',
-                                                        'brief': self.rules, 'machines': ['south']}))
+        bad_fields = (
+            ('a-ready-string', 'readyWhen', 'now'),
+            ('a-ready-list', 'readyWhen', []),
+            ('a-ready-null', 'readyWhen', None),
+            ('bad-pr', 'readyWhen', {'type': 'pr-green', 'pr': True}),
+            ('bad-head', 'readyWhen', {'type': 'pr-green', 'pr': 7, 'head': 123}),
+            ('bad-machine', 'machines', ['south']),
+            ('bad-machine-entry', 'machines', [{}]),
+            ('bad-kind', 'kind', ['writer']),
+            ('bad-target', 'target', 'worker'),
+            ('bad-prompt', 'prompt', {}),
+            ('bad-model', 'model', []),
+            ('bad-parent', 'parentThreadId', '\ud800'),
+            ('bad-priority', 'priority', float('nan')),
+            ('bad-brief', 'brief', '/bad\x00path'),
+        )
+        for name, field, value in bad_fields:
+            self.item(name, **{field: value})
         names = sorted(os.listdir(self.q))
-        self.run_filler()
-        self.assertEqual(self.w.api.starts, [])
+        self.item('valid', readyWhen={'type': 'none'})
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['valid'])
+        self.assertEqual(len(self.w.api.starts), 1)
         self.assertEqual(sorted(n for n in os.listdir(self.q) if n.endswith('.json')), names)
-        lines = self.log_lines()
-        for name, why in (('empty', 'empty file'), ('notjson', 'not JSON'), ('list', 'not a JSON object'),
-                          ('wrongid', '"id" must equal the file name'), ('nokind', '"kind" must be one of'),
-                          ('nobrief', 'is missing'), ('blankbrief', 'is empty'), ('badready', '"readyWhen" must'),
-                          ('badmachine', '"machines" must list')):
-            self.assertTrue(any(f'refused {name}.json: ' in l and why in l and l.endswith('; kept') for l in lines),
-                            name)
-        self.run_filler()
-        self.assertEqual(self.log_lines(), lines)
+        reasons = [('empty', 'empty file'), ('notjson', 'not JSON'), ('list', 'not a JSON object'),
+                   ('wrongid', '"id" must equal the file name'), ('nokind', '"kind" must be one of'),
+                   ('nobrief', 'is missing'), ('blankbrief', 'is empty'),
+                   ('bad-encoding', 'file is not valid text')]
+        reasons.extend((name, f'"{field}" must') for name, field, _ in bad_fields)
+        for name, why in reasons:
+            refusals = [l for l in self.log_lines() if f'refused {name}.json: ' in l]
+            self.assertEqual(len(refusals), 1, name)
+            self.assertIn(why, refusals[0])
+            self.assertTrue(refusals[0].endswith('; kept'))
+        before = self.snapshot()
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.snapshot(), before)
 
     def test_a_brief_deleted_after_queueing_is_refused_until_it_returns(self):
         self.cfg['machines']['north']['maxAgents'] = 0

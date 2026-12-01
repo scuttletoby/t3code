@@ -52,7 +52,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+import argparse, datetime, errno, fcntl, json, math, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -202,7 +202,7 @@ LOG_LINES_MAX = 60
 def thread_id_ok(v):
     """Whether v can be a thread id T3 takes: a non-empty string with no spaces around it (T3 answers any other
     with a 400 that would stop the whole run)."""
-    return isinstance(v, str) and bool(v) and v == v.strip()
+    return isinstance(v, str) and bool(v) and v == v.strip() and not re.search(r'[\x00\ud800-\udfff]', v)
 
 
 def expand(p):
@@ -311,7 +311,10 @@ def row_problem(row):
 
 def read_json(path):
     with open(path) as f:
-        return json.load(f)
+        try:
+            return json.load(f)
+        except RecursionError as e:
+            raise ValueError('JSON is nested too deeply') from e
 
 
 class ConfigError(Exception):
@@ -665,7 +668,7 @@ class Filler:
     def log(self, line):
         text = f'{iso(self.w.now())} {line}'
         os.makedirs(os.path.dirname(self.cfg['log']) or '.', exist_ok=True)
-        with open(self.cfg['log'], 'a') as f:
+        with open(self.cfg['log'], 'a', errors='backslashreplace') as f:
             f.write(text + '\n')
 
     def note(self, key, line):
@@ -701,42 +704,62 @@ class Filler:
                 text = f.read()
         except OSError as e:
             return None, f'unreadable ({e.strerror})'
+        except UnicodeError:
+            return None, 'file is not valid text'
         if not text.strip():
             return None, 'empty file'
         try:
             it = json.loads(text)
+        except RecursionError:
+            return None, 'JSON is nested too deeply'
         except ValueError as e:
             return None, f'not JSON ({e})'
         if not isinstance(it, dict):
             return None, 'not a JSON object'
-        if it.get('id') != stem or not ID_RE.match(stem):
+        if it.get('id') != stem or not ID_RE.fullmatch(stem):
             return None, f'"id" must equal the file name ({stem}) and use only letters, digits, . _ -'
         if not isinstance(it.get('title'), str) or not it['title'].strip():
             return None, '"title" is required'
         if it.get('kind') not in KINDS:
             return None, f'"kind" must be one of {", ".join(KINDS)}'
         brief = expand(it.get('brief'))
-        if not isinstance(brief, str) or not os.path.isabs(brief):
-            return None, '"brief" must be an absolute path'
+        if not isinstance(brief, str) or not os.path.isabs(brief) or '\x00' in brief:
+            return None, '"brief" must be a valid absolute path'
         try:
             if os.path.getsize(brief) == 0:
                 return None, f'brief {brief} is empty'
+        except UnicodeError:
+            return None, '"brief" must be a valid absolute path'
         except OSError:
             return None, f'brief {brief} is missing'
         it['brief'] = brief
-        rw = it.get('readyWhen') or {'type': 'none'}
-        if rw.get('type') not in ('none', 'pr-green', 'pr-merged', 'pr-red') or (
-                rw['type'] != 'none' and not (isinstance(rw.get('pr'), int) and rw['pr'] > 0)):
-            return None, '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged"|"pr-red","pr":<n>}'
+        rw = it.get('readyWhen', {'type': 'none'})
+        ready_help = '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged"|"pr-red","pr":<n>}'
+        if not isinstance(rw, dict) or rw.get('type') not in ('none', 'pr-green', 'pr-merged', 'pr-red'):
+            return None, ready_help
+        if rw['type'] != 'none':
+            pr = rw.get('pr')
+            if isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
+                return None, ready_help
+        if rw.get('head') is not None and not isinstance(rw['head'], str):
+            return None, '"readyWhen" must give a string for "head" when set'
         it['readyWhen'] = rw
-        pr = it.get('priority', 0)
-        if isinstance(pr, bool) or not isinstance(pr, (int, float)):
-            return None, '"priority" must be a number'
-        it['priority'] = pr
+        priority = it.get('priority', 0)
+        if isinstance(priority, bool) or not isinstance(priority, (int, float)) or (
+                isinstance(priority, float) and not math.isfinite(priority)):
+            return None, '"priority" must be a finite number'
+        it['priority'] = priority
         machines = it.get('machines')
         if machines is not None and (not isinstance(machines, list) or not machines
-                                     or any(m not in self.cfg['machines'] for m in machines)):
+                                     or any(not isinstance(m, str) or m not in self.cfg['machines'] for m in machines)):
             return None, f'"machines" must list names from the config ({", ".join(self.cfg["machines"])})'
+        for key in ('model', 'effort', 'role', 'prompt'):
+            if it.get(key) is not None and not isinstance(it[key], str):
+                return None, f'"{key}" must be a string'
+        if it.get('target') is not None and not isinstance(it['target'], dict):
+            return None, '"target" must be an object'
+        if it.get('isolation') not in (None, '', 'shared', 'worktree'):
+            return None, '"isolation" must be "shared" or "worktree"'
         if it.get('isolation') == 'worktree':
             # T3 refuses a worktree child on a linked machine (it runs in that project's checkout) and on a project
             # that is not a git checkout (no VCS driver): refuse it here, not at every start.
@@ -834,7 +857,8 @@ class Filler:
         by queue, backlog, in-flight and started items (a started task runs on under its parent)."""
         out = [self.cfg['parentThreadId']] + [p['id'] for p in self.cfg.get('parents') or []]
         for d in (self.q, self.backlog_dir, self.started_dir):
-            out += [self.parent_of(it) for _, it, _ in self.raw_items(d)]
+            out += [self.parent_of(it) for _, it, _ in self.raw_items(d)
+                    if d == self.started_dir or not self.parent_problem(it)]
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -1080,8 +1104,12 @@ class Filler:
                 it = read_json(path)
             except (OSError, ValueError):
                 continue
-            if isinstance(it, dict):
-                out.append((str(it.get('id') or os.path.basename(path)[:-5]), it, path))
+            if not isinstance(it, dict):
+                continue
+            stem = os.path.basename(path)[:-5]
+            if d in (self.q, self.backlog_dir) and (it.get('id') != stem or not ID_RE.fullmatch(stem)):
+                continue
+            out.append((str(it.get('id') or stem), it, path))
         return out
 
     def brief_of(self, path, cache):
@@ -1091,7 +1119,7 @@ class Filler:
             try:
                 with open(expand(path), errors='replace') as f:
                     cache[path] = f.read(65536)
-            except OSError:
+            except (OSError, ValueError):
                 cache[path] = ''
         return cache[path]
 
@@ -2486,7 +2514,7 @@ class Filler:
         kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None
         try:
             body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept, target=codex_target)
-        except (OSError, BriefTooLong) as e:
+        except (OSError, UnicodeError, BriefTooLong) as e:
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
         if not look_only and kept is None:
