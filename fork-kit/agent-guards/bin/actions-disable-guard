@@ -4539,7 +4539,7 @@ class NameOver(Exception):
     """A search for the files a hidden name can be stopped at a limit."""
 
 
-def name_files(tok, ctx, exe=False, dirs=False, each=False):
+def name_files(tok, ctx, exe=False, dirs=False, each=False, include_dangling=False):
     """(matches, why) for a script word with hidden parts (a glob, $((..)), "$PWD/a/x.sh", a `for` over a glob):
     matches are [(path, folder, shown)], each file (dirs: each folder) it can name below each folder the command
     may run in, found part by part along the path (any depth, `..` too; letters of any case, as nocaseglob matches).
@@ -4548,8 +4548,9 @@ def name_files(tok, ctx, exe=False, dirs=False, each=False):
     word shows nothing of the file's name and is no glob (`"$X"`, `"$D/$F"`, `$X.`): a script the guard cannot
     name, as before. exe: only executable files (run as a command). each: every name the glob makes, also two names
     of one file (a symlink to another match) and a file that is no regular one (a named pipe), as `cat o*.sh` reads
-    each (#1387 round 3); else one name per file. Each folder is listed once per command, and the same question is
-    answered once (ctx 'listings', 'names'); out of time, it raises Slow."""
+    each (#1387 round 3); else one name per file. With each, include_dangling also keeps symlinks whose targets
+    are missing, including descriptors only open in the command being checked. Each folder is listed once per
+    command, and the same question is answered once (ctx 'listings', 'names'); out of time, it raises Slow."""
     core = tok[:-1] if tok.endswith(WILD) and hidden(tok[:-1]) else tok   # a WILD at the end only says "words"
     core = re.sub('/{2,}', '/', core)
     (globbed, star), parts = glob_made(tok, ctx), core.split('/')
@@ -4557,17 +4558,17 @@ def name_files(tok, ctx, exe=False, dirs=False, each=False):
         if GLOB_OVER:   # glob words past the cap were not noted: this one may be a glob's
             return None, f'more than {GLOB_CAP} glob words in one command'
         return None, None
-    key = (core, tuple(folders(ctx)), exe, dirs, star, each)
+    key = (core, tuple(folders(ctx)), exe, dirs, star, each, include_dangling)
     names = ctx.get('names')
     if names is not None and key in names:
         return names[key]
-    got = name_files_now(core, parts, star, ctx, exe, dirs, each)
+    got = name_files_now(core, parts, star, ctx, exe, dirs, each, include_dangling)
     if names is not None:
         names[key] = got
     return got
 
 
-def name_files_now(core, parts, star, ctx, exe, dirs, each=False):
+def name_files_now(core, parts, star, ctx, exe, dirs, each, include_dangling):
     pure = re.compile('[' + HID + WILD + ']+')
     level = [('/', d, '/') for d in folders(ctx)[:1]] if core.startswith('/') else [(d, d, '') for d in folders(ctx)]
     parts = parts[1:] if core.startswith('/') else parts
@@ -4637,8 +4638,9 @@ def name_files_now(core, parts, star, ctx, exe, dirs, each=False):
         return None, str(e)
     out, seen = [], set()
     for p, d, shown in level:
-        if each:   # a broken symlink: cat fails on it and prints nothing
-            ok = os.path.exists(p) and not os.path.isdir(p)
+        if each:
+            exists = os.path.lexists(p) if include_dangling else os.path.exists(p)
+            ok = exists and not os.path.isdir(p)
         else:
             ok = os.path.isdir(p) if dirs else os.path.isfile(p) and (not exe or os.access(p, os.X_OK))
         key = p if each else os.path.realpath(p)
@@ -4682,18 +4684,22 @@ def hidden_name_reason(tok, ctx, exe=False):
     it can name holds what this guard refuses, or the guard could not check every file it can name (a limit, or
     matches it could only look through for tokens, too deep). None when each match was read and none does, or when
     the word shows nothing of itself (`"$X"`: the caller notes a script the guard cannot name)."""
-    files, why = name_files(tok, ctx, exe)
+    sourced_glob = bool(ctx.get('sourcing')) and glob_made(tok, ctx)[0]
+    files, why = name_files(tok, ctx, exe, each=sourced_glob, include_dangling=sourced_glob)
     if why:
         return name_limit(tok, why)
+    if sourced_glob:
+        for p, _, shown in files or ():
+            if not os.path.isfile(p) or named_stream(p):
+                return name_limit(tok, f'{redact(shown)} is not a regular file the guard can read as a script')
     source_at_limit = False
     if files and ctx['depth'] >= MAX_DEPTH:
         # A literal filename glob in a fixed directory can be checked one level deeper. A variable in the name
         # can add path segments, so a search of the script's directory does not cover what it can name.
         me = ctx.get('me')
         words = (ctx.get('cmd') or {}).get('words', ())
-        if ctx['depth'] == MAX_DEPTH and ctx.get('sourcing') and me and me[1] and len(words) == 2 \
-                and word_text(words[0]) in ('.', 'source') and os.path.isabs(tok) \
-                and not hidden(os.path.dirname(tok)) and glob_made(tok, ctx)[0] \
+        if ctx['depth'] == MAX_DEPTH and sourced_glob and me and me[1] and len(words) == 2 \
+                and word_text(words[0]) in ('.', 'source') and os.path.isabs(tok) and not hidden(os.path.dirname(tok)) \
                 and re.fullmatch(r'[\w.+-]*\*[\w.+-]+', os.path.basename(word_text(words[1]) or '')):
             folder = os.path.join(os.path.realpath(me[1]), '')
             source_at_limit = all(os.path.realpath(p).startswith(folder) for p, _, _ in files)
@@ -5062,10 +5068,13 @@ def segment_reason(toks, ctx, loose):
         texts.append(' '.join(toks[at + 1:]))
     guesses = set()   # words read as shell text only in case they are (loose, a word the guard does not know)
     foreign = set()
-    if (shellish and not interp) or loose or kind in TEXT_ARGS or lost:
+    dynamic_exec = ctx.get('dynamic_exec')
+    if (shellish and not interp) or loose or (dynamic_exec and kind in ('echo', 'git')) or kind in TEXT_ARGS or lost:
         words = toks
-        if loose and not shellish and not ctx.get('leak') and not ctx.get('feeds_code'):
-            # A shell elsewhere in the text has no input from a standalone print or commit message.
+        cmd = ctx.get('cmd') or {}
+        if loose and not shellish and not dynamic_exec and not ctx.get('leak') and not ctx.get('feeds_code') \
+                and not (cmd.get('redirs') or cmd.get('docs') or cmd.get('groups')):
+            # Only a standalone print or commit message can be treated as data in a loose reading.
             if kind == 'echo':
                 words = toks[:h + 1]
             elif kind == 'git':
@@ -7550,10 +7559,12 @@ def decide_text(text, ctx, scan_raw=True):
     loose = any(reads_stdin_as_shell(t) for t in firsts)
     funcs, aliases, cfg = set(), {}, list(ctx.get('cfg', ()))
     ran = {'shell': set(), 'exec': set(), 'code': set()}   # the files the text runs, by how: see written()
+    eval_runs = False
     for m in FUNC_RE.finditer(plain):
         funcs.add(m.group(1) or m.group(2))
     for toks in (t for _, r in runs for t in r if t):
         h, via = head(toks)
+        eval_runs = eval_runs or 'eval' in via
         if h is None:
             continue
         word = os.path.basename(toks[h])
@@ -7647,7 +7658,7 @@ def decide_text(text, ctx, scan_raw=True):
     c['impure'] = not plain_text
     # Where each command's text goes on: into a file, into another command's words ($(..)), or down a pipe that
     # does not end in a word that only handles text.
-    tgts = [[t for op, w in cmd['redirs'] if op.startswith('>') for t in redir_texts(op, w, env)
+    tgts = [[t for op, w in cmd['redirs'] if op.startswith(('>', '&>', '<>')) for t in redir_texts(op, w, env)
              if not NO_FILE.fullmatch(t)] for cmd, _ in runs]
     spans = [pipe_span(runs, k) for k in range(len(runs))]
     leaks = [False] * len(runs)
@@ -7672,7 +7683,8 @@ def decide_text(text, ctx, scan_raw=True):
             feeds_at[k] = any(stdin_runs(runs[j][1][0], hows[j], loose) for j in spans[k]) or \
                 (h is not None and os.path.basename(nxt[h]) == 'sed' and sed_runs_input(nxt[h + 1:])) or \
                 (feeds_at[k + 1] and bool(runs[k + 1][0].get('pipe')) and pure_word(runs[k + 1][1]))
-    sub_runs = any(not cmd.get('sub') and runs_hidden(variants[0], cmd) for cmd, variants in runs)
+    sub_runs = any(not cmd.get('sub') and any(runs_hidden(toks, cmd) for toks in variants)
+                   for cmd, variants in runs)
     outs = list(hows)   # cat p.txt | tee ~/.local/bin/ls; ls: the text a pipe carries into such a write
     for k in range(len(runs) - 2, -1, -1):
         if not outs[k] and runs[k][0].get('pipe') and outs[k + 1] and pure_word(runs[k + 1][1]):
@@ -7701,6 +7713,7 @@ def decide_text(text, ctx, scan_raw=True):
     # while read -r l; do $l; done < f: a loop that runs a hidden command word runs the lines it reads; so does a
     # read or mapfile of a file in a text that runs a hidden word (read -r x < f; $x)
     hid_runs = any(h is not None and hidden(t[h]) for t in firsts for h in [head(t)[0]])
+    c['dynamic_exec'] = eval_runs or sub_runs or (loose and hid_runs)
     # { python3 -; } < f, ( bash ) < f, exec < f; python3 -: a part that starts no command hands its stdin to the
     # group before it, or (exec) to the rest of the text: read as fed to any interpreter of the text
     group_code = any(INTERPRETERS.match(os.path.basename(t[h])) for t in firsts for h in [head(t)[0]] if h is not None)

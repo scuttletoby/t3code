@@ -1272,7 +1272,20 @@ class GuardTest(Case):
                     'git commit -m "use: move --help"; bash < /dev/null'):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
-        for cmd in ('"./move" --help', 'echo "./move --help" | bash'):
+        # The guard must read these arguments as possible shell text. The empty shells and eval test the
+        # parser's decision independently of what a later command might retrieve from output or history.
+        for cmd in ('"./move" --help', 'echo "./move --help" | bash',
+                    'echo "./move --help" &> out; bash <<< ""',
+                    'echo "./move --help" &>> out; bash <<< ""',
+                    'echo "./move --help" 1<> out; bash <<< ""',
+                    'exec 3> out; echo "./move --help" >&3; bash <<< ""',
+                    '(echo "./move --help") > out; bash <<< ""',
+                    '{ echo "./move --help"; } > out; bash <<< ""',
+                    'echo "./move --help" < /dev/null; bash <<< ""',
+                    'echo "./move --help" <<EOF\n\nEOF\nbash <<< ""',
+                    'echo "./move --help"; eval :',
+                    'git commit -m "./move --help" && eval :',
+                    'git commit -m "./move --help" && sh -c "$SCRIPT"'):
             with self.subTest(cmd=cmd):
                 self.assertIsNotNone(self.decide(cmd), cmd)
         # Code in another language that names a guarded token: the guard reads shell, not Python, so it cannot
@@ -5283,6 +5296,24 @@ class Issue1208ScriptNameTest(Case):
         self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
         self.write('l2.sh', '. "$(dirname "$0")/conf/$PROFILE.conf"\n')
         self.assertIn('too deep', self.decide('bash l1.sh') or '')
+
+        self.write('l1.sh', 'bash chain/l2.sh\n')
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        self.write('chain/conf/dev.conf', 'SETTING=1\n', 0o644)
+        outside = self.write('conf/outside.conf', 'SETTING=2\n', 0o644)
+        match = os.path.join(self.dir, 'chain', 'conf', '00.conf')
+        for target, why in ((outside, 'too deep'), ('/dev/stdin', 'not a regular file')):
+            with self.subTest(target=os.path.basename(target)):
+                os.symlink(target, match)
+                try:
+                    self.assertIn(why, self.decide('bash l1.sh') or '')
+                finally:
+                    os.unlink(match)
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/../conf/*.conf\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        os.mkfifo(match)
+        self.assertIn('not a regular file', self.decide('bash l1.sh') or '')
 
     def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
         # the tests above find the bug they are for: with no refusal at a limit, the capped search passes again
