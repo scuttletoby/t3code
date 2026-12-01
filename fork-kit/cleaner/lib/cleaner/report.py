@@ -199,9 +199,22 @@ def measure(cfg, sizer, name, source, docker):
                         sized.add(sizer.size(os.path.join(folder, entry)))
     elif source == 'rule:idle':
         for root in sorted(cfg.idle_roots):     # without folders the rule looks at nothing
+            if os.path.realpath(root) != root:
+                continue
             for entry in _names(root, sized):
-                if idle.folder_of(cfg, root, entry) is not None:
-                    sized.add(sizer.size(os.path.join(root, entry)))
+                folder = idle.folder_of(cfg, root, entry)
+                if folder is None:
+                    continue
+                path = os.path.join(root, entry)
+                try:
+                    if folder.holds and not idle.matches_holds(path, folder, os.lstat(path)):
+                        continue
+                except FileNotFoundError:
+                    continue
+                except OSError as ex:
+                    sized.unread.append(f'{ex.filename or path}: {ex.strerror}')
+                    continue
+                sized.add(sizer.size(path))
     elif source == 'rule:docker':
         if not cfg.docker_enabled:
             sized.note = 'off'              # as in a plan: Docker is not even asked

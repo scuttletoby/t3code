@@ -146,6 +146,31 @@ class Classes(Case):
         self.assertLess(sized.total, 3 * MB)
         self.assertEqual(self.classes(self.cfg())['idle folders'].total, 0)
 
+    def test_idle_class_counts_only_entries_with_the_required_marker(self):
+        marked = self.mkdir('backups', 'marked')
+        self.big(os.path.join(marked, 'data'), 2)
+        self.file(os.path.join(marked, 'run', 'marker'))
+        self.big(self.path('backups', 'unmarked', 'data'), 4)
+        self.big(self.path('backups', 'loose-file'), 4)
+        self.big(self.path('backups', 'too-deep', 'data'), 4)
+        self.file(self.path('backups', 'too-deep', 'run', 'nested', 'marker'))
+        cfg = self.cfg(idle={'folders': [{'root': self.path('backups'), 'holds': ['marker'], 'depth': 2, 'days': 7}]})
+        sized = self.classes(cfg)['idle folders']
+        self.assertEqual(sized.total, self.c.report.Sizer().size(marked)[0])
+        self.assertEqual(sized.unread, [])
+
+    def test_idle_class_does_not_follow_a_symlink_root(self):
+        self.big(self.path('elsewhere', 'backups', 'data'), 4)
+        for link, target, root in (
+            (self.path('backups'), self.path('elsewhere', 'backups'), self.path('backups')),
+            (self.path('alias'), self.path('elsewhere'), self.path('alias', 'backups')),
+        ):
+            with self.subTest(root=root):
+                os.symlink(target, link)
+                cfg = self.cfg(idle={'folders': [{'root': root, 'days': 7}]})
+                self.assertIn(root, cfg.idle_roots)
+                self.assertEqual(self.classes(cfg)['idle folders'].total, 0)
+
     def test_worktrees_are_the_folders_the_rule_looks_at(self):
         clone = self.clone('base')
         tree = self.worktree(clone, 'fix-1')
