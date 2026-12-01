@@ -55,9 +55,11 @@ export function rolePassDecision(
   caller: RolePassThread,
   targetId: ThreadId,
   target: RolePassThread | null,
+  assistantEnabled = true,
 ): RolePassDecision {
   const projectId = caller.projectId;
   const holder = orchestratorOf(roles, projectId);
+  const activeAssistant = assistantEnabled ? roles.assistant : null;
   // A caller that cannot hold a role is refused first, so it cannot learn who holds it.
   if (!canHoldRole(caller)) return notHolder;
   if (
@@ -65,11 +67,11 @@ export function rolePassDecision(
     target !== null &&
     target.projectId === projectId &&
     canHoldRole(target) &&
-    roles.assistant !== targetId
+    activeAssistant !== targetId
   ) {
     return { type: "already", projectId, to: targetId };
   }
-  if (holder !== caller.id) return notHolder;
+  if (holder !== caller.id || activeAssistant === caller.id) return notHolder;
   if (target === null) {
     return { type: "refused", reason: `thread ${targetId} does not exist or is deleted` };
   }
@@ -103,7 +105,7 @@ export function rolePassDecision(
       reason: `thread ${targetId} is archived: an archived thread holds no role`,
     };
   }
-  if (roles.assistant === targetId) {
+  if (activeAssistant === targetId) {
     return {
       type: "refused",
       reason: `thread ${targetId} is the assistant: a thread that is both shows as the assistant, so the project would show no orchestrator`,
@@ -131,7 +133,7 @@ export const ThreadRolePassSave = Context.Reference<{
  * while the tool ran wins.
  */
 export const threadRolePassSaveProblem = Effect.fn("ThreadRolePass.saveProblem")(function* (
-  current: Pick<ServerSettings, "threadRoles">,
+  current: Pick<ServerSettings, "assistant" | "threadRoles">,
   next: Pick<ServerSettings, "threadRoles">,
 ) {
   const pass = yield* ThreadRolePassSave;
@@ -140,7 +142,7 @@ export const threadRolePassSaveProblem = Effect.fn("ThreadRolePass.saveProblem")
     return `the orchestrator role of project ${pass.projectId} moved before this pass was saved (thread ${pass.from} no longer holds it): nothing was changed.`;
   }
   const assistant = current.threadRoles.assistant;
-  if (assistant === pass.to || assistant === pass.from) {
+  if (current.assistant.enabled && (assistant === pass.to || assistant === pass.from)) {
     return `thread ${assistant} was made the assistant before this pass was saved: nothing was changed.`;
   }
   const expected: ThreadRoles = {

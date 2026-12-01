@@ -9,25 +9,19 @@ import {
   readThreadRoleMenuState,
   runIfThreadRoleMenuAction,
 } from "./threadRoleMenu";
-import { MAKE_ASSISTANT, REMOVE_ROLE } from "./threadRoleMenu.logic";
+import { MAKE_ORCHESTRATOR, REMOVE_ROLE } from "./threadRoleMenu.logic";
 
 const ref = { environmentId: EnvironmentId.make("local"), threadId: ThreadId.make("a") };
 
 describe("thread menu Role entry module", () => {
   it("before the app installs its runtime: no entry, and a Role pick is still claimed, not run elsewhere", () => {
     expect(readThreadRoleMenuState(ref)).toBeUndefined();
-    expect(runIfThreadRoleMenuAction(ref, MAKE_ASSISTANT)).toBe(true);
+    expect(runIfThreadRoleMenuAction(ref, MAKE_ORCHESTRATOR)).toBe(true);
     expect(runIfThreadRoleMenuAction(ref, "copy")).toBe(false);
   });
 
   it("once installed: reads and runs go to the runtime; other menu ids stay the caller's", () => {
-    const state = {
-      isAssistant: false,
-      isOrchestrator: false,
-      holdsOtherProjectRole: false,
-      orchestratorHolder: null,
-      assistantHolder: null,
-    };
+    const state = { isOrchestrator: false, holdsOtherProjectRole: false, orchestratorHolder: null };
     const run = vi.fn();
     installThreadRoleMenuRuntime({ read: () => state, run });
     expect(readThreadRoleMenuState(ref)).toBe(state);

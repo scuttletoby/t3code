@@ -24,11 +24,15 @@ import * as ServerSettings from "../../serverSettings.ts";
 
 /**
  * A thread's handoff settings and mode: its project's override, else the server's; a thread that
- * holds a role (HO6) takes the settings' `roles` mode unless it has its own. Pure: the service's
+ * holds a role (HO6) takes the settings' `roles` mode unless it has its own, and the assistant
+ * hands off small by default (contracts handoff.ts). Pure: the service's
  * restart re-arm asks it before it reads a thread.
  */
 export const threadHandoffSettings = (
-  current: Pick<ServerSettingsValue, "handoff" | "projectSettingsOverrides" | "threadRoles">,
+  current: Pick<
+    ServerSettingsValue,
+    "assistant" | "handoff" | "projectSettingsOverrides" | "threadRoles"
+  >,
   projectId: ProjectId,
   threadId: ThreadId,
 ): ReturnType<typeof resolveHandoffSettings> =>
@@ -38,7 +42,7 @@ export const threadHandoffSettings = (
       ? current.projectSettingsOverrides[projectId]?.handoff
       : undefined,
     threadId,
-    holdsThreadRole(current.threadRoles, { id: threadId, projectId }),
+    holdsThreadRole(current.threadRoles, { id: threadId, projectId }, current.assistant.enabled),
   );
 
 /** Why a handoff cannot run: its provider instance is turned off for the project, or not there. */
@@ -55,7 +59,7 @@ export type HandoffBlocked = {
 export const threadHandoff = Effect.fn("HandoffOwner.threadHandoff")(function* (
   current: Pick<
     ServerSettingsValue,
-    "handoff" | "projectSettingsOverrides" | "providerInstances" | "threadRoles"
+    "assistant" | "handoff" | "projectSettingsOverrides" | "providerInstances" | "threadRoles"
   >,
   thread: {
     readonly id: ThreadId;

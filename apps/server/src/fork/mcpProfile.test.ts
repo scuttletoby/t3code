@@ -699,10 +699,12 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
     builtinTools: "none",
   };
   const roles = { assistant: "a1", orchestrators: {} };
+  const assistantOn = { enabled: true };
 
   it("a managed policy that drops its pick: the defaults' all is cut down to assistant", () => {
     // The policy owns mcpThreadProfiles as a whole and leaves the assistant's pick out.
     const dropped = fromFile({
+      assistant: assistantOn,
       mcpProfiles: PROFILES,
       threadRoles: roles,
       mcpThreadProfiles: { other: "docs" },
@@ -713,7 +715,11 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
     // A project default and a wider pick are cut too; a child gets no more than its parent.
     const project = resolved(resolveMcpProfile(dropped, [top("a1", { mcpProfile: "docs" })]));
     expect(project.profile).toEqual(ASSISTANT_SET);
-    const wide = fromFile({ threadRoles: roles, mcpThreadProfiles: { a1: "all" } });
+    const wide = fromFile({
+      assistant: assistantOn,
+      threadRoles: roles,
+      mcpThreadProfiles: { a1: "all" },
+    });
     expect(resolved(resolveMcpProfile(wide, [top("a1")])).profile).toEqual(ASSISTANT_SET);
     expect(resolved(resolveMcpProfile(dropped, [child("c1"), top("a1")])).profile).toEqual(
       ASSISTANT_SET,
@@ -722,13 +728,18 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
 
   it("its own pick stands when it is within assistant; other threads are not touched", () => {
     const settings = fromFile({
+      assistant: assistantOn,
       mcpProfiles: { tiny: { servers: [], t3Tools: ["read"], builtinTools: "none" } },
       threadRoles: roles,
       mcpThreadProfiles: { a1: "tiny" },
     });
     const own = resolved(resolveMcpProfile(settings, [top("a1")]));
     expect([own.name, own.source]).toEqual(["tiny", "thread-pick"]);
-    const picked = fromFile({ threadRoles: roles, mcpThreadProfiles: { a1: "assistant" } });
+    const picked = fromFile({
+      assistant: assistantOn,
+      threadRoles: roles,
+      mcpThreadProfiles: { a1: "assistant" },
+    });
     expect(resolved(resolveMcpProfile(picked, [top("a1")])).source).toBe("thread-pick");
     const other = resolved(resolveMcpProfile(settings, [top("t2")]));
     expect([other.name, isEveryMcpTool(other.profile)]).toEqual(["all", true]);
@@ -738,13 +749,52 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
     );
   });
 
+  it("drops the role cap and role-derived lineage when assistant.enabled is off, keeping explicit picks and marked descendants", () => {
+    const offRetainedPick = fromFile({
+      assistant: { enabled: false },
+      threadRoles: roles,
+      mcpThreadProfiles: { a1: "assistant" },
+    });
+    const retained = resolved(resolveMcpProfile(offRetainedPick, [top("a1")]));
+    expect([retained.name, retained.source, retained.profile]).toEqual([
+      "assistant",
+      "thread-pick",
+      ASSISTANT_SET,
+    ]);
+    // Owner widens or clears the retained pick while off: no role cap or role-derived lineage.
+    const offWidened = fromFile({
+      assistant: { enabled: false },
+      threadRoles: roles,
+      mcpThreadProfiles: { a1: "all" },
+    });
+    const widened = resolved(resolveMcpProfile(offWidened, [top("a1")]));
+    expect([widened.name, widened.source, widened.assistantLineage]).toEqual([
+      "all",
+      "thread-pick",
+      false,
+    ]);
+    expect(isEveryMcpTool(widened.profile)).toBe(true);
+    const unmarkedChild = resolved(resolveMcpProfile(offWidened, [child("c1"), top("a1")]));
+    expect(unmarkedChild.assistantLineage).toBe(false);
+    // Already-marked descendants still keep the owner rule.
+    const markedChild = resolved(
+      resolveMcpProfile(offWidened, [{ ...child("c2"), assistantMarked: true }, top("a1")]),
+    );
+    expect(markedChild.assistantLineage).toBe(true);
+  });
+
   it("refuses, never widens, when the built-in assistant cannot be read or the pick is broken", () => {
     const shadowed = fromFile({
+      assistant: assistantOn,
       mcpProfiles: { assistant: { servers: "all", t3Tools: "all" } },
       threadRoles: roles,
     });
     expect(refused(resolveMcpProfile(shadowed, [top("a1")])).profileName).toBe("assistant");
-    const missing = fromFile({ threadRoles: roles, mcpThreadProfiles: { a1: "gone" } });
+    const missing = fromFile({
+      assistant: assistantOn,
+      threadRoles: roles,
+      mcpThreadProfiles: { a1: "gone" },
+    });
     expect(refused(resolveMcpProfile(missing, [top("a1")])).problem).toBe("missing");
   });
 });
@@ -807,6 +857,7 @@ describe("MCP profile resolver: the starter's pick for a sub-agent (#875 PR 6)",
 
   it("keeps a child picked under the assistant in the assistant's lineage", () => {
     const owner = fromFile({
+      assistant: { enabled: true },
       mcpProfiles: PROFILES,
       threadRoles: { assistant: "a1", orchestrators: {} },
     });
@@ -854,6 +905,7 @@ describe("mcpStarterPickWithin (#875 PR 6)", () => {
 
 describe("the assistant's lineage, whatever its profiles are called", () => {
   const settings = fromFile({
+    assistant: { enabled: true },
     mcpProfiles: { tiny: { servers: [], t3Tools: ["read"], builtinTools: "none" } },
     threadRoles: { assistant: "a1", orchestrators: {} },
     mcpThreadProfiles: { a1: "tiny", t2: "tiny" },
@@ -937,6 +989,7 @@ describe("the narrow groups read, start and message (#980)", () => {
 
   it("the assistant thread with a whole-group pick is cut to read, start and message", () => {
     const settings = fromFile({
+      assistant: { enabled: true },
       mcpProfiles: { whole: { servers: [], t3Tools: [...WHOLE], builtinTools: "none" } },
       threadRoles: { assistant: "a1", orchestrators: {} },
       mcpThreadProfiles: { a1: "whole" },

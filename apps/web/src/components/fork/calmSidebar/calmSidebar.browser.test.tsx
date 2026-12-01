@@ -8,6 +8,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../../../rpc/atomRegistry";
 
 const local = EnvironmentId.make("local");
 const game = ProjectId.make("project-game");
@@ -32,20 +33,26 @@ const shell = (id: string, changes: Record<string, unknown> = {}): EnvironmentTh
   }) as unknown as EnvironmentThreadShell;
 
 const state = vi.hoisted(() => ({ shell: null as unknown, calm: false }));
+const assistantOnAtom = vi.hoisted(() => ({ current: null as unknown }));
 
-vi.mock(import("./threadRolesAtom"), () => ({
-  forkThreadRolesAtom: Atom.make(
-    new Map([
-      [
-        "local",
-        {
-          assistant: "helper",
-          orchestrators: new Map([["project-game", "lead"]]),
-        },
-      ],
-    ]),
-  ) as never,
-}));
+vi.mock(import("./threadRolesAtom"), () => {
+  const on = Atom.make(new Set<string>());
+  assistantOnAtom.current = on;
+  return {
+    forkThreadRolesAtom: Atom.make(
+      new Map([
+        [
+          "local",
+          {
+            assistant: "helper",
+            orchestrators: new Map([["project-game", "lead"]]),
+          },
+        ],
+      ]),
+    ) as never,
+    forkAssistantOnAtom: on as never,
+  };
+});
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
   useThreadShell: (() => state.shell) as never,
@@ -195,7 +202,12 @@ describe("the sidebar's calm hook", () => {
 
   it("calm off: the sidebar's list input is left as it is and nothing is drawn on top", async () => {
     state.calm = false;
-    await using screen = await render(<Probe routeKey={null} />);
+    appAtomRegistry.set(assistantOnAtom.current as never, new Set());
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <Probe routeKey={null} />
+      </AppAtomRegistryProvider>,
+    );
     await expect.element(screen.getByTestId("input")).toHaveTextContent("upstream list");
     expect(screen.getByTestId("top").element().textContent).toBe("none");
     await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
@@ -203,8 +215,13 @@ describe("the sidebar's calm hook", () => {
 
   it("calm on: role rows leave the list, and the folded threads too until the group is opened", async () => {
     state.calm = true;
+    appAtomRegistry.set(assistantOnAtom.current as never, new Set([local]));
     localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);
-    await using screen = await render(<Probe routeKey={null} />);
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <Probe routeKey={null} />
+      </AppAtomRegistryProvider>,
+    );
     // Settled threads stay in upstream's own Settled shelf.
     await expect.element(screen.getByTestId("input")).toHaveTextContent("done");
     expect(screen.getByTestId("input").element().textContent).toBe("done");

@@ -22,7 +22,7 @@ export function handoffMaybeOn(threadRef: ScopedThreadRef): boolean {
       settings.handoff,
       project,
       thread.id,
-      holdsThreadRole(settings.threadRoles, thread),
+      holdsThreadRole(settings.threadRoles, thread, settings.assistant.enabled),
     ).mode === "handoff"
   );
 }

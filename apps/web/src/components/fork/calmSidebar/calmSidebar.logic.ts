@@ -12,6 +12,7 @@ import {
   calmPartition,
   isWaitingOnPerson,
   type ResolvedThreadRoles,
+  threadRole,
 } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId } from "@t3tools/contracts";
 
@@ -21,8 +22,17 @@ export const calmThreadKey = (thread: Pick<EnvironmentThreadShell, "environmentI
   scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
 
 export type CalmSidebarView =
-  /** Upstream's list: calm is off, a search runs, or there are no threads. */
+  /** Upstream's list: calm is off with no assistant kept, a search runs, or there are no threads. */
   | { readonly kind: "off" }
+  /**
+   * Calm is off, but a server keeps an assistant (`assistant.enabled`): its thread alone is
+   * drawn on top; the rest is upstream's list.
+   */
+  | {
+      readonly kind: "assistant";
+      readonly roleRows: ReadonlyArray<CalmRoleRow<EnvironmentThreadShell>>;
+      readonly now: string;
+    }
   /** Calm is on, but no listed thread holds a role: the whole list, and a hint. */
   | { readonly kind: "no-roles" }
   | {
@@ -42,19 +52,67 @@ function inFoldedShelf(thread: EnvironmentThreadShell, now: string): boolean {
 }
 
 /**
- * The calm view of `visible`, the threads the sidebar lists (scope applied, no archived or child
- * rows). `roles` are the resolved roles of every server.
+ * Adds any kept assistant (which lives in Scratch) excluded only by a project scope, so calm-on
+ * keeps the assistant on top under any project scope just as calm-off does.
+ */
+export function includeKeptAssistants(
+  scopedVisible: ReadonlyArray<EnvironmentThreadShell>,
+  listedThreads: ReadonlyArray<EnvironmentThreadShell>,
+  roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
+  assistantOn: ReadonlySet<EnvironmentId>,
+): ReadonlyArray<EnvironmentThreadShell> {
+  if (assistantOn.size === 0) return scopedVisible;
+  const seen = new Set(scopedVisible.map(calmThreadKey));
+  const extras = listedThreads.filter(
+    (thread) =>
+      !seen.has(calmThreadKey(thread)) &&
+      assistantOn.has(thread.environmentId) &&
+      threadRole(thread, roles.get(thread.environmentId)) === "assistant",
+  );
+  return extras.length === 0 ? scopedVisible : [...extras, ...scopedVisible];
+}
+
+/** Drops the assistant role for any server whose assistant is off when `assistantOn` is given. */
+function rolesForCalm(
+  roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
+  assistantOn: ReadonlySet<EnvironmentId> | undefined,
+): ReadonlyMap<EnvironmentId, ResolvedThreadRoles> {
+  if (assistantOn === undefined) return roles;
+  const filtered = new Map<EnvironmentId, ResolvedThreadRoles>();
+  for (const [environmentId, value] of roles) {
+    if (value.assistant !== null && !assistantOn.has(environmentId)) {
+      if (value.orchestrators.size > 0) {
+        filtered.set(environmentId, { assistant: null, orchestrators: value.orchestrators });
+      }
+    } else {
+      filtered.set(environmentId, value);
+    }
+  }
+  return filtered;
+}
+
+/**
+ * The calm view of `visible`, the threads the sidebar lists (with calm on: scope applied plus any
+ * kept assistant, no archived or child rows; off: every listed thread, so the kept assistant shows
+ * in any scope). `roles` are the resolved roles of every server.
  */
 export function calmSidebarView(input: {
   readonly visible: ReadonlyArray<EnvironmentThreadShell>;
   readonly roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>;
   readonly enabled: boolean;
   readonly searching: boolean;
+  /** The servers whose assistant is on (`assistant.enabled`); off hides the assistant row in both views. */
+  readonly assistantOn?: ReadonlySet<EnvironmentId>;
   /** For "snoozed now"; the clock by default. */
   readonly now?: string;
 }): CalmSidebarView {
   if (input.searching) return { kind: "off" };
-  const partition = calmPartition(input.visible, input.roles, input.enabled);
+  if (!input.enabled) return keptAssistantView(input);
+  const partition = calmPartition(
+    input.visible,
+    rolesForCalm(input.roles, input.assistantOn),
+    input.enabled,
+  );
   if (partition.kind !== "calm") return { kind: partition.kind };
   const now = input.now ?? new Date().toISOString();
   const folded = partition.otherThreads.filter((thread) => !inFoldedShelf(thread, now));
@@ -65,6 +123,20 @@ export function calmSidebarView(input: {
     waitingCount: folded.filter(isWaitingOnPerson).length,
     now,
   };
+}
+
+/** Calm off: the kept assistants' threads on top, or upstream's list when there is none. */
+function keptAssistantView(input: Parameters<typeof calmSidebarView>[0]): CalmSidebarView {
+  const on = input.assistantOn;
+  if (on === undefined || on.size === 0) return { kind: "off" };
+  const roleRows = input.visible.flatMap((thread) =>
+    on.has(thread.environmentId) &&
+    threadRole(thread, input.roles.get(thread.environmentId)) === "assistant"
+      ? [{ thread, role: "assistant" as const }]
+      : [],
+  );
+  if (roleRows.length === 0) return { kind: "off" };
+  return { kind: "assistant", roleRows, now: input.now ?? new Date().toISOString() };
 }
 
 /** The list section a role row is drawn as: its own state, so its row actions stay right. */
@@ -90,7 +162,7 @@ function calmRowSection(thread: EnvironmentThreadShell, now: string): CalmRowSec
 
 /** The role rows in the order they are drawn: the assistant, then the orchestrators. */
 export function calmListRows(view: CalmSidebarView): ReadonlyArray<CalmListRow> {
-  if (view.kind !== "calm") return [];
+  if (view.kind !== "calm" && view.kind !== "assistant") return [];
   const rows = view.roleRows.map((row) => ({
     thread: row.thread,
     role: row.role,
@@ -111,9 +183,9 @@ export function calmHiddenKeys(
   expanded: boolean,
   routeRowThreadKey: string | null,
 ): ReadonlySet<string> {
-  if (view.kind !== "calm") return EMPTY_KEYS;
+  if (view.kind !== "calm" && view.kind !== "assistant") return EMPTY_KEYS;
   const hidden = new Set(view.roleRows.map((row) => calmThreadKey(row.thread)));
-  if (!expanded) {
+  if (view.kind === "calm" && !expanded) {
     for (const thread of view.folded) {
       const key = calmThreadKey(thread);
       if (key !== routeRowThreadKey) hidden.add(key);

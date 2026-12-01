@@ -15,12 +15,17 @@ import * as Schema from "effect/Schema";
 import { parseSettingsFileText } from "../serverSettings.ts";
 
 /**
- * The settings keys MCP profiles read from the file, besides `mcpCarriedProfiles`. `threadRoles`
- * too: the assistant thread is held within the `assistant` profile, so its pointer counts.
+ * The settings keys MCP profiles read from the file, besides `mcpCarriedProfiles`. `assistant` and
+ * `threadRoles` too: the active assistant thread is held within the `assistant` profile.
  */
 export type McpProfileFileKeys = Pick<
   ServerSettings,
-  "mcpProfiles" | "mcpProfile" | "mcpSubagentProfile" | "mcpThreadProfiles" | "threadRoles"
+  | "assistant"
+  | "mcpProfiles"
+  | "mcpProfile"
+  | "mcpSubagentProfile"
+  | "mcpThreadProfiles"
+  | "threadRoles"
 > & {
   /** Each project's two MCP profile keys, as written; a project left out has none. */
   readonly projectSettingsOverrides: Readonly<
@@ -48,6 +53,7 @@ const NAMES_A_PROFILE_KEY = /mcpProfile|mcpSubagentProfile|mcpThreadProfiles|\\u
 // The same field schemas a full decode uses: each reads leniently (a value it cannot read is a
 // marker no profile has, which refuses), so one key never hides the others.
 const ServerKeys = Schema.Struct({
+  assistant: ForkServerSettingsFields.assistant,
   mcpProfiles: ForkServerSettingsFields.mcpProfiles,
   mcpProfile: ForkServerSettingsFields.mcpProfile,
   mcpSubagentProfile: ForkServerSettingsFields.mcpSubagentProfile,
@@ -184,6 +190,7 @@ export function mcpProfileFileKeysOf(settings: ServerSettings): McpProfileFileKe
     };
   }
   return {
+    assistant: settings.assistant,
     mcpProfiles: settings.mcpProfiles,
     mcpProfile: settings.mcpProfile,
     mcpSubagentProfile: settings.mcpSubagentProfile,
@@ -212,6 +219,7 @@ export function withMcpProfileFileKeys(
   }
   return {
     ...base,
+    assistant: keys.assistant,
     mcpProfiles: keys.mcpProfiles,
     mcpProfile: keys.mcpProfile,
     mcpSubagentProfile: keys.mcpSubagentProfile,
