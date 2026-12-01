@@ -57,7 +57,8 @@ const decide = (
   target: RolePassThread | null,
   caller: RolePassThread = ORCH,
   targetId: ThreadId = target?.id ?? id("gone"),
-) => rolePassDecision(current, caller, targetId, target);
+  assistantEnabled = true,
+) => rolePassDecision(current, caller, targetId, target, assistantEnabled);
 
 const reasonOf = (decision: ReturnType<typeof rolePassDecision>) =>
   decision.type === "refused" ? decision.reason : `not refused: ${decision.type}`;
@@ -140,6 +141,17 @@ describe("role_pass decision", () => {
       assert.match(reasonOf(decide(current, target, ORCH, id("next"))), reason);
     }
     assert.match(reasonOf(decide(roles("next", { [P1]: "orch" }), NEXT)), /is the assistant/u);
+    // When assistant.enabled is off, a retained assistant pointer does not block passing.
+    assert.deepStrictEqual(decide(roles("next", { [P1]: "orch" }), NEXT, ORCH, id("next"), false), {
+      type: "pass",
+      projectId: P1,
+      from: id("orch"),
+      to: id("next"),
+    });
+    assert.strictEqual(
+      decide(roles("next", { [P1]: "next" }), NEXT, ORCH, id("next"), false).type,
+      "already",
+    );
   });
 
   it("patches only the project's orchestrator entry", () => {
@@ -168,11 +180,16 @@ const targetsOf = (threads: Record<string, ThreadRoleTarget | null>) =>
   );
 
 const PASS = { projectId: P1, from: id("orch"), to: id("next") };
-const problem = (current: ThreadRoles, next: ThreadRoles, pass: typeof PASS | null = PASS) =>
-  threadRolePassSaveProblem({ threadRoles: current }, { threadRoles: next }).pipe(
-    Effect.provideService(ThreadRolePassSave, pass),
-    Effect.provide(targetsOf(THREADS)),
-  );
+const problem = (
+  current: ThreadRoles,
+  next: ThreadRoles,
+  pass: typeof PASS | null = PASS,
+  assistantEnabled = true,
+) =>
+  threadRolePassSaveProblem(
+    { assistant: { enabled: assistantEnabled }, threadRoles: current },
+    { threadRoles: next },
+  ).pipe(Effect.provideService(ThreadRolePassSave, pass), Effect.provide(targetsOf(THREADS)));
 
 describe("role_pass save check", () => {
   it.effect("leaves every other save alone", () =>
@@ -204,16 +221,22 @@ describe("role_pass save check", () => {
     }),
   );
 
-  it.effect("refuses a pass once a person made the caller or the target the assistant", () =>
-    Effect.gen(function* () {
-      for (const assistant of ["next", "orch"]) {
-        const current = roles(assistant, { [P1]: "orch" });
-        assert.match(
-          (yield* problem(current, roles(assistant, { [P1]: "next" }))) ?? "",
-          /made the assistant before this pass was saved/u,
-        );
-      }
-    }),
+  it.effect(
+    "refuses a pass once a person made the caller or the target the assistant while on",
+    () =>
+      Effect.gen(function* () {
+        for (const assistant of ["next", "orch"]) {
+          const current = roles(assistant, { [P1]: "orch" });
+          assert.match(
+            (yield* problem(current, roles(assistant, { [P1]: "next" }))) ?? "",
+            /made the assistant before this pass was saved/u,
+          );
+          // While assistant.enabled is off, a retained assistant pointer does not veto the pass.
+          assert.isUndefined(
+            yield* problem(current, roles(assistant, { [P1]: "next" }), PASS, false),
+          );
+        }
+      }),
   );
 
   it.effect("reads both threads again: one archived or gone meanwhile stops the pass", () =>
@@ -227,7 +250,7 @@ describe("role_pass save check", () => {
         { next: null },
       ]) {
         const reason = yield* threadRolePassSaveProblem(
-          { threadRoles: current },
+          { assistant: { enabled: true }, threadRoles: current },
           { threadRoles: next },
         ).pipe(
           Effect.provideService(ThreadRolePassSave, PASS),
@@ -236,7 +259,7 @@ describe("role_pass save check", () => {
         assert.match(reason ?? "", /can no longer hold the role/u);
       }
       const unchecked = yield* threadRolePassSaveProblem(
-        { threadRoles: current },
+        { assistant: { enabled: true }, threadRoles: current },
         { threadRoles: next },
       ).pipe(Effect.provideService(ThreadRolePassSave, PASS));
       assert.match(unchecked ?? "", /cannot be checked here/u);

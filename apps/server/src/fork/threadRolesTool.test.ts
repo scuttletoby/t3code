@@ -53,6 +53,18 @@ it("lists the assistant first, then each orchestrator in the file's order", () =
     { role: "orchestrator", projectId: WEB, threadId: "o-web" },
     { role: "orchestrator", projectId: API, threadId: "o-api" },
   ]);
+  expect(
+    threadRolePointers(
+      {
+        assistant: ThreadId.make("a"),
+        orchestrators: { [WEB]: ThreadId.make("o-web"), [API]: ThreadId.make("o-api") },
+      },
+      false,
+    ),
+  ).toEqual([
+    { role: "orchestrator", projectId: WEB, threadId: "o-web" },
+    { role: "orchestrator", projectId: API, threadId: "o-api" },
+  ]);
 });
 
 it("names the titles it has and leaves out a deleted thread's title", () => {
@@ -162,7 +174,7 @@ const SHELLS = new Map<string, OrchestrationV2ThreadShell>([
   ["o-api", thread("o-api", { projectId: API, archivedAt: WHEN, title: "Api orchestrator" })],
 ]);
 
-const worldLayer = (capabilities: ReadonlySet<"orchestration">) =>
+const worldLayer = (capabilities: ReadonlySet<"orchestration">, assistantEnabled = true) =>
   Layer.mergeAll(
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       ...SCOPE,
@@ -185,6 +197,7 @@ const worldLayer = (capabilities: ReadonlySet<"orchestration">) =>
         ),
     }),
     Settings.ServerSettingsService.layerTest({
+      assistant: { enabled: assistantEnabled },
       threadRoles: {
         assistant: ThreadId.make("a"),
         orchestrators: {
@@ -222,6 +235,17 @@ it.effect("reads the person's threadRoles and checks each thread on this server"
     );
     expect(settings.threadRoles.orchestrators[GONE_PROJECT]).toBe("o-missing");
   }).pipe(Effect.provide(worldLayer(new Set(["orchestration"])))),
+);
+
+it.effect("omits the assistant row while assistant.enabled is off, keeping orchestrators", () =>
+  Effect.gen(function* () {
+    const result = yield* threadRolesCall();
+    expect(result.roles.map((row) => [row.role, row.threadId])).toEqual([
+      ["orchestrator", "o-web"],
+      ["orchestrator", "o-api"],
+      ["orchestrator", "o-missing"],
+    ]);
+  }).pipe(Effect.provide(worldLayer(new Set(["orchestration"]), false))),
 );
 
 it.effect("is refused to a credential that cannot read threads", () =>

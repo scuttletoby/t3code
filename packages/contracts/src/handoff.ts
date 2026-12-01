@@ -140,31 +140,53 @@ export const HandoffSettingsFromSettingsFile = Schema.Unknown.pipe(
 );
 
 /**
- * The handoff settings and mode of one thread: a project's value replaces the server's whole (a
- * bad one reads as off, never as the server's). A thread's own mode wins over every `mode`: the
- * project's entry for it first, then the server's. Next, for a thread that holds a role
- * (`holdsRole`), the settings' `roles`; else their `mode`.
+ * The assistant's own backstops (`threadRoles.assistant`): it runs for months, so it hands off
+ * small. The settings' values still apply when they are lower; an idle `0` (never) stands.
+ */
+const ASSISTANT_HANDOFF_SIZE_TOKENS = 60_000;
+const ASSISTANT_HANDOFF_IDLE_TOKENS = 30_000;
+
+/** The role a thread holds in `threadRoles`, as the handoff reads it. */
+export type HandoffThreadRole = "assistant" | "orchestrator" | null;
+
+/**
+ * The assistant's settings: the low backstops above, and never the `agent` source (a write turn
+ * costs a model turn; its notes come from T3's state, or the person's `command`).
+ */
+const assistantHandoffSettings = (settings: HandoffSettings): HandoffSettings => ({
+  ...settings,
+  sizeTokens: Math.min(settings.sizeTokens, ASSISTANT_HANDOFF_SIZE_TOKENS),
+  idleTokens:
+    settings.idleTokens === 0 ? 0 : Math.min(settings.idleTokens, ASSISTANT_HANDOFF_IDLE_TOKENS),
+  source: settings.source === "agent" ? "none" : settings.source,
+});
+
+/**
+ * One thread's handoff settings and mode: a project's value replaces the server's whole (a bad one
+ * reads as off). A thread's own mode wins (project, then server); then, for a role holder, `roles`;
+ * else `mode`, but the assistant hands off by default ({@link assistantHandoffSettings}).
  */
 export function resolveHandoffSettings(
   server: HandoffSettings,
   project: HandoffSettings | null | undefined,
   threadId: string,
-  holdsRole = false,
+  role: HandoffThreadRole = null,
 ): { readonly settings: HandoffSettings; readonly mode: HandoffMode } {
   const settings = project ?? server;
   const own = (value: HandoffSettings | null | undefined) =>
     value !== null && value !== undefined && Object.hasOwn(value.threads, threadId)
       ? value.threads[threadId]
       : undefined;
-  return {
-    settings,
-    mode: own(project) ?? own(server) ?? (holdsRole ? settings.roles : undefined) ?? settings.mode,
-  };
+  const mode = own(project) ?? own(server) ?? (role === null ? undefined : settings.roles);
+  return role === "assistant"
+    ? { settings: assistantHandoffSettings(settings), mode: mode ?? "handoff" }
+    : { settings, mode: mode ?? settings.mode };
 }
 
 /**
- * Whether a thread holds a role in `threadRoles`: it is the assistant, or its own project's
- * orchestrator. The caller checks the thread is there and not archived (the handoff's read does).
+ * The role a thread holds in `threadRoles`: the assistant (only while `assistantEnabled` is on),
+ * or its own project's orchestrator. The caller checks the thread is there and not archived (the
+ * handoff's read does).
  */
 export function holdsThreadRole(
   roles: {
@@ -172,12 +194,13 @@ export function holdsThreadRole(
     readonly orchestrators: { readonly [projectId: string]: string };
   },
   thread: { readonly id: string; readonly projectId: string },
-): boolean {
-  return (
-    roles.assistant === thread.id ||
-    (Object.hasOwn(roles.orchestrators, thread.projectId) &&
-      roles.orchestrators[thread.projectId] === thread.id)
-  );
+  assistantEnabled = true,
+): HandoffThreadRole {
+  if (assistantEnabled && roles.assistant === thread.id) return "assistant";
+  return Object.hasOwn(roles.orchestrators, thread.projectId) &&
+    roles.orchestrators[thread.projectId] === thread.id
+    ? "orchestrator"
+    : null;
 }
 
 /** The web app's handoff routes (fork/handoff/handoffRoutes.ts on the server). */

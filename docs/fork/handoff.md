@@ -44,6 +44,13 @@ stays `off`, so only the long-running role threads hand off. A thread's own entr
 still wins, and a project's value replaces the server's whole, its `roles` too. A role pointer to an
 archived or deleted thread changes nothing: that thread is not handed off anyway.
 
+The assistant (`threadRoles.assistant`) hands off by default: with no mode of its own and no
+`roles`, its mode is `handoff`, whatever `mode` says. It runs for months, so its backstops are
+small: `sizeTokens` at most 60,000 and `idleTokens` at most 30,000 (a lower value in the settings
+stands, and `idleTokens` `0` still means never). It never runs the `agent` source, which costs a
+write turn: with `source: agent` its handoff uses `none` (T3's state only); a `command` stands.
+To stop it, set `roles` or the thread's own entry in `threads` to `off` or `compact`.
+
 Rolling back to a build without `roles` after setting it turns handoff off for every thread, not only
 the role threads: an older build reads handoff settings with a field it does not know as off, and
 its next settings save writes the default in their place. Clear `roles` ("Same as above") before
