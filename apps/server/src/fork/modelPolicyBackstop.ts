@@ -1,7 +1,7 @@
 /**
- * Fork: the model policy's backstop in ThreadManagementService.dispatch. A command an agent's MCP
- * call dispatches with a model, or a thread fork, is checked unless the call's route checked its
- * picks itself or the command is a replay; the owner's client and the server's own work are not read.
+ * Fork: the one step in ThreadManagementService.dispatch. It refuses changes to the kept assistant's
+ * thread (fork/assistantKeep.ts), then checks an agent's MCP command that names a model, or a fork,
+ * against the model policy, unless its route checked its picks or it is a replay.
  */
 import type { ModelSelection, OrchestrationV2ServerCommand } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -15,6 +15,7 @@ import {
   OrchestratorCommandRejectedError,
 } from "../orchestration-v2/Orchestrator.ts";
 import type * as ServerSettings from "../serverSettings.ts";
+import { assistantCommandProblem } from "./assistantKeep.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 
 /** An agent's call: a thread bound to the session, or a linked machine's call naming its thread. */
@@ -118,12 +119,42 @@ const readPick = Effect.fn("ModelPolicyBackstop.readPick")(function* (
  * refuses it (as upstream's rejected command, whose text the MCP reply carries) when the policy
  * refuses its model.
  */
+/**
+ * The assistant's thread while T3 keeps it: settings are read only for the commands that could be
+ * refused. Unreadable settings refuse nothing here (the keeper and the save check still hold).
+ */
+const KEPT_ASSISTANT_TYPES: ReadonlySet<string> = new Set([
+  "thread.archive",
+  "thread.delete",
+  "thread.settle",
+  "thread.auto-settle",
+  "thread.metadata.update",
+]);
+const keptAssistantCheck = Effect.fn("ModelPolicyBackstop.keptAssistant")(function* (
+  command: OrchestrationV2ServerCommand,
+  serverSettings: ServerSettings.ServerSettingsService["Service"],
+) {
+  if (!KEPT_ASSISTANT_TYPES.has(command.type)) return;
+  const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+  if (Option.isNone(settings)) return;
+  const problem = assistantCommandProblem(command, settings.value);
+  if (problem === undefined) return;
+  const rejected = new OrchestratorCommandRejectedError({
+    commandId: command.commandId,
+    commandType: command.type,
+    cause: problem,
+  });
+  refusals.add(rejected);
+  return yield* rejected;
+});
+
 export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
   command: OrchestrationV2ServerCommand,
   orchestrator: Orchestrator,
   receipts: Receipts,
   serverSettings: ServerSettings.ServerSettingsService["Service"],
 ) {
+  yield* keptAssistantCheck(command, serverSettings);
   const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
   if (Option.isNone(scope) || !agentCall(scope.value)) return;
   if (ModelPolicyCheck.routeCheckedCall(scope.value)) return;

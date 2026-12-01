@@ -68,7 +68,9 @@ const kept = (extra: Partial<RoleQuestionInput> = {}): OwnerQuestionRecord => {
 describe("roleHeldBy", () => {
   it("reads the assistant and a project's orchestrator", () => {
     assert.strictEqual(roleHeldBy(roles, thread(assistantId)), "assistant");
+    assert.strictEqual(roleHeldBy(roles, thread(assistantId), false), null);
     assert.strictEqual(roleHeldBy(roles, thread(orchestratorId)), "orchestrator");
+    assert.strictEqual(roleHeldBy(roles, thread(orchestratorId), false), "orchestrator");
   });
 
   it("gives no role to another thread, no setting or no thread", () => {

@@ -14,6 +14,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { Effect } from "effect";
 
+import { assistantPointerSaveProblem } from "./assistantKeep.ts";
 import { handoffCommandSaveProblem } from "./handoff/handoffCommandSaveCheck.ts";
 import { threadRolePassSaveProblem } from "./threadRolePass.ts";
 import { threadRolesSaveProblem } from "./threadRoleTargets.ts";
@@ -35,6 +36,8 @@ export const check = Effect.fn("ForkSettingsWrite.check")(function* (
     )) ??
     // A role pass (role_pass) only over settings that still name its thread (fork/threadRolePass.ts).
     (yield* threadRolePassSaveProblem(current, next)) ??
+    // While the assistant is on, only its keeper moves its pointer (fork/assistantKeep.ts).
+    (yield* assistantPointerSaveProblem(current, next)) ??
     // Reads the threads a new role pointer names, so it runs last (fork/threadRoleTargets.ts).
     (yield* threadRolesSaveProblem(current, next));
   if (problem === undefined) return;

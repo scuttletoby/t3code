@@ -222,9 +222,10 @@ const hasPointer = (roles: ThreadRoles | null | undefined): boolean => {
  */
 export function createThreadRolesAtom(input: {
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
-  readonly settingsValueAtom: (
-    environmentId: EnvironmentId,
-  ) => Atom.Atom<{ readonly threadRoles?: ThreadRoles } | null>;
+  readonly settingsValueAtom: (environmentId: EnvironmentId) => Atom.Atom<{
+    readonly threadRoles?: ThreadRoles;
+    readonly assistant?: { readonly enabled?: boolean };
+  } | null>;
   readonly environmentThreadIndexAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<ReadonlyMap<ThreadId, ThreadRoleCandidate>>;
@@ -233,7 +234,14 @@ export function createThreadRolesAtom(input: {
   return Atom.make((get) => {
     const next = new Map<EnvironmentId, ResolvedThreadRoles>();
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
-      const roles = get(input.settingsValueAtom(environmentId))?.threadRoles;
+      const settings = get(input.settingsValueAtom(environmentId));
+      const rawRoles = settings?.threadRoles;
+      const roles =
+        rawRoles == null
+          ? rawRoles
+          : settings?.assistant?.enabled === false
+            ? { ...rawRoles, assistant: null }
+            : rawRoles;
       if (!hasPointer(roles)) continue;
       const resolved = resolveThreadRoles(
         roles,

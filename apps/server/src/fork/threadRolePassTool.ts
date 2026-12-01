@@ -84,6 +84,7 @@ export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePas
     asRolePassThread(caller),
     input.threadId,
     target === null || target.deletedAt !== null ? null : asRolePassThread(target),
+    current.assistant.enabled,
   );
   if (decision.type === "refused") return refused(input.threadId, decision.reason);
   if (decision.type === "already") {
