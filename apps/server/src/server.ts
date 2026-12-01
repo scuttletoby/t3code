@@ -981,7 +981,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(ForkLayers.startRemoteDelegation),
   // Runs moves that waited for a turn to end, and settles any a restart cut short.
   Layer.effectDiscard(
-    ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_())),
+    ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap(ForkLayers.startThreadHandoff)),
   ),
   ForkLayers.layerRoutes,
 ).pipe(
