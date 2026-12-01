@@ -54,6 +54,11 @@ answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
 import argparse, datetime, errno, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
+import t3_codex_usage  # noqa: E402
+
 KINDS = ('writer', 'lens', 'other')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
@@ -360,6 +365,10 @@ def load_config(path):
     for name, m in c['machines'].items():
         if not isinstance(m, dict):
             raise ConfigError(f'config {path}: machine "{name}" must be an object')
+        providers = m.get('providers', {})
+        if not (isinstance(providers, dict) and all(k == 'codex' and t3_codex_usage.valid_instance_id(v)
+                                                    for k, v in providers.items())):
+            raise ConfigError(f'config {path}: "machines.{name}.providers" must map "codex" to a provider instance id')
         amap = m.get('accounts')
         if amap is not None and not (isinstance(amap, dict) and all(
                 isinstance(k, str) and k and (v is None or (isinstance(v, str) and v)) for k, v in amap.items())):
@@ -636,6 +645,7 @@ class Filler:
         self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
+        self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
@@ -742,6 +752,12 @@ class Filler:
             return None, f'"needs" must list what the item needs of its machine, from: {", ".join(NEEDS)}'
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
+        if 'provider' in it:
+            if it['provider'] != 'codex':
+                return None, '"provider" must be "codex" when given'
+            for key in ('model', 'effort'):
+                if key in it and not (isinstance(it[key], str) and it[key].strip()):
+                    return None, f'"{key}" must be a non-empty string when given'
         why = self.parent_problem(it)
         if why:
             return None, why
@@ -2158,13 +2174,14 @@ class Filler:
         if u.get('guardConfig'):
             try:
                 g = read_json(expand(u['guardConfig']))
-                for k in ('maxUsedPercent', 'maxUsedPercentByAccount', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts'):
+                for k in ('maxUsedPercent', 'maxUsedPercentByAccount', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts',
+                          'localEnvironmentId', *t3_codex_usage.CONFIG_KEYS):
                     u.setdefault(k, g.get(k))
             except (OSError, ValueError):
                 return None
         return u
 
-    def usage(self, name, account, model):
+    def usage(self, name, account, model, codex_target=None):
         """None when the account has usage left on that machine, else why not (as usage-guard decides). A hold file
         `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds the account on every machine until then, also
         for accounts no meter covers (an unreadable one holds too: fail closed)."""
@@ -2177,11 +2194,17 @@ class Filler:
                 return f'{account} hold file {hold} unreadable'
             if active:
                 return f'{account} out of usage until {iso(until)} (hold file)'
-        if not account.startswith('claude'):
+        if codex_target is None and not account.startswith('claude'):
             return None
         u = self.usage_cfg()
         if u is None:
             return f'usage config {self.cfg["usage"].get("guardConfig")} unreadable'
+        if codex_target is not None:
+            env = codex_target.get('environmentId')
+            key = (env, account)
+            if key not in self.codex_usage:
+                self.codex_usage[key] = t3_codex_usage.usage_problem(u, env, account, self.w.now())
+            return self.codex_usage[key]
         env = self.cfg['machines'][name].get('environmentId')
         meter = account
         if env:
@@ -2221,6 +2244,9 @@ class Filler:
         """The item's accounts as they run on that machine, in order, repeats dropped: the machine's `accounts` map
         runs account X there as the account it names, followed to its end, or not at all (null); an account it does
         not name runs as it is."""
+        if it.get('provider') == 'codex':
+            instance = (self.cfg['machines'][name].get('providers') or {}).get('codex')
+            return [instance] if instance else []
         amap = self.cfg['machines'][name].get('accounts') or {}
         return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))
 
@@ -2230,10 +2256,13 @@ class Filler:
         model = it.get('model') or self.cfg['defaults'].get('model', 'claude-opus-5-5')
         skipped = []
         accounts = self.accounts_on(name, it)
+        if it.get('provider') == 'codex' and not accounts:
+            return None, f'no Codex provider instance configured on {name}'
         if not accounts:
             return None, f'no account of {it["id"]} runs on {name} (its "accounts" map)'
+        target = self.target(it, name) if it.get('provider') == 'codex' else None
         for account in accounts:
-            r = self.held(it['id'], name, account) or self.usage(name, account, model)
+            r = self.held(it['id'], name, account) or self.usage(name, account, model, target)
             if r is None:
                 return account, '; '.join(skipped) or None
             skipped.append(r)
@@ -2242,24 +2271,34 @@ class Filler:
     # --- start -----------------------------------------------------------------------------------------------
     def target(self, it, name):
         d = self.cfg['defaults']
-        target = {'providerInstanceId': self.accounts(it)[0],
-                  'model': it.get('model') or d.get('model', 'claude-opus-5-5'),
-                  'options': [{'id': d.get('effortOptionIds', {}).get(self.accounts(it)[0], 'effort'),
-                               'value': it.get('effort') or d.get('effort', 'high')}]}
+        if it.get('provider') == 'codex':
+            target = {'providerInstanceId': self.accounts_on(name, it)[0]}
+            if it.get('model'):
+                target['model'] = it['model']
+            if it.get('effort'):
+                target['options'] = [{'id': 'reasoningEffort', 'value': it['effort']}]
+        else:
+            account = self.accounts(it)[0]
+            target = {'providerInstanceId': account,
+                      'model': it.get('model') or d.get('model', 'claude-opus-5-5'),
+                      'options': [{'id': d.get('effortOptionIds', {}).get(account, 'effort'),
+                                   'value': it.get('effort') or d.get('effort', 'high')}]}
         if self.cfg['machines'].get(name, {}).get('environmentId'):
             target['environmentId'] = self.cfg['machines'][name]['environmentId']
         if self.cfg['machines'].get(name, {}).get('projectId'):
             target['projectId'] = self.cfg['machines'][name]['projectId']
         return target
 
-    def body(self, it, name, request_id, parent, lookup=False, prompt=None):
+    def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
         """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
         have made the task), sent again unchanged: the brief and preamble are not read again, so an edited brief
         never rides a marker past the checks, and the text is never longer than the first try's."""
+        if target is None:
+            target = self.target(it, name)
         if lookup:
             # only asks what this id started; the task text is not used
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
-                    'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': self.target(it, name)}}
+                    'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
         m = self.cfg['machines'][name]
         if prompt is not None:
             pass
@@ -2284,7 +2323,7 @@ class Filler:
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
-        task = {'task': prompt, 'title': it['title'][:120], 'target': self.target(it, name)}
+        task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         for k in ('role', 'isolation'):
             if it.get(k):
                 task[k] = it[k]
@@ -2431,14 +2470,22 @@ class Filler:
                 intent['from'], intent['keep'] = src, bool(keep)
         parent = intent.get('parentThreadId') or current
         machine, rid = intent['machine'], intent['requestId']
+        codex_target = intent.get('target')
+        if not retry and it.get('provider') == 'codex':
+            codex_target = intent['target'] = self.target(it, machine)
+        # Reconcile a possible Codex launch while usage is held, without dispatching new work.
+        if retry and codex_target is not None and parent == current and not hold:
+            hold = self.usage(machine, codex_target['providerInstanceId'], '', codex_target)
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != current or bool(hold)
+        if retry and not look_only:
+            self.note(f'inflight/{it["id"]}', f'asking again for {it["id"]} on {machine} (request {rid}) after a stop')
         key = f'start/{it["id"]}/{machine}'
         # A retry resends the text its first try checked. A new start, or a marker from before the text was kept,
         # is checked in full (a left-over marker stays when that fails: what it asked may have started).
         kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None
         try:
-            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept)
+            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept, target=codex_target)
         except (OSError, BriefTooLong) as e:
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
@@ -2632,8 +2679,6 @@ class Filler:
                     self.note(f'inflight/{iid}', f'waiting {iid}: its start on {machine} has no clear answer yet; '
                               f'{why}')
                     continue
-                self.note(f'inflight/{iid}', f'asking again for {iid} on {machine} (request {intent["requestId"]}) '
-                          'after a stop')
             if self.start(intent['item'], machine) == 'parent_missing':
                 self.ask_parent(parent)['gone'] = True      # its other items wait too; other parents' go on
         return bool(paths)
@@ -2907,6 +2952,13 @@ class Filler:
         why = []
         for account in self.accounts_on(name, {'account': self.accounts({}) + ['claudeAgent']}):
             r = self.usage(name, account, model)
+            if r is None:
+                return None
+            why.append(r)
+        codex = {'provider': 'codex'}
+        if self.accounts_on(name, codex):
+            target = self.target(codex, name)
+            r = self.usage(name, target['providerInstanceId'], '', target)
             if r is None:
                 return None
             why.append(r)
