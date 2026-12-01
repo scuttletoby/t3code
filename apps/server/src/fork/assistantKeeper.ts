@@ -12,9 +12,11 @@ import {
 } from "@t3tools/contracts";
 import { Duration, Effect, Layer, Option, Stream } from "effect";
 import * as Clock from "effect/Clock";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -49,6 +51,8 @@ const failed =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.mapError(effect, (error) => new AssistantKeeperError({ step, detail: String(error) }));
 
+const isThreadNotFound = Schema.is(ProjectionStore.ProjectionStoreThreadNotFoundError);
+
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const settings = yield* ServerSettingsService;
@@ -71,7 +75,18 @@ export const layer = Layer.effectDiscard(
             Effect.asVoid,
             failed("save settings"),
           ),
-      thread: (threadId) => threads.getThreadShell(threadId).pipe(failed("read thread")),
+      // `getThreadRecords(id, [])` reads the canonical thread row including deleted tombstones
+      // (so deleted fixed ids are skipped without writing a pick) and settlement fields.
+      thread: (threadId) =>
+        threads.getThreadRecords(threadId, []).pipe(
+          Effect.map(({ thread }) => thread),
+          Effect.catchIf(
+            (error) =>
+              error._tag === "OrchestratorProjectionError" && isThreadNotFound(error.cause),
+            () => Effect.succeed(null),
+          ),
+          failed("read thread"),
+        ),
       scratchProject: folders.ensureScratchProject.pipe(
         Effect.map((scratch) => scratch.projectId),
         failed("scratch project"),
@@ -105,6 +120,15 @@ export const layer = Layer.effectDiscard(
         Effect.flatMap(commandId("unarchive", threadId), (id) =>
           threads.dispatch({ type: "thread.unarchive", commandId: id, threadId }),
         ).pipe(Effect.asVoid, failed("unarchive thread")),
+      unsettle: (threadId) =>
+        Effect.flatMap(commandId("unsettle", threadId), (id) =>
+          threads.dispatch({
+            type: "thread.unsettle",
+            commandId: id,
+            threadId,
+            reason: "user",
+          }),
+        ).pipe(Effect.asVoid, failed("unsettle thread")),
     }).pipe(
       Effect.tap((outcome) =>
         outcome._tag === "Off" || outcome._tag === "Kept"

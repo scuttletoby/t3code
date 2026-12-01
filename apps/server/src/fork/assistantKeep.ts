@@ -120,8 +120,16 @@ export class AssistantKeeperError extends Schema.TaggedError<AssistantKeeperErro
   { step: Schema.String, detail: Schema.String },
 ) {}
 
-/** A thread as the keeper reads it: `null` when there is none, or it is deleted. */
-export type KeeperThread = ThreadRoleSubject | null;
+/**
+ * A thread as the keeper reads it: `null` when no row exists for that id. A deleted tombstone is
+ * returned with `deletedAt != null`, so the keeper skips its reserved id without writing a pick.
+ */
+export type KeeperThread =
+  | (ThreadRoleSubject & {
+      readonly settledOverride?: "settled" | "active" | null;
+      readonly settledAt?: unknown;
+    })
+  | null;
 
 /** What the keeper reads and does; assistantKeeper.ts passes the server's own. */
 export interface AssistantKeeperPorts {
@@ -144,6 +152,7 @@ export interface AssistantKeeperPorts {
     modelSelection: ModelSelection,
   ) => Effect.Effect<"made" | "used", AssistantKeeperError>;
   readonly unarchive: (threadId: ThreadId) => Effect.Effect<void, AssistantKeeperError>;
+  readonly unsettle: (threadId: ThreadId) => Effect.Effect<void, AssistantKeeperError>;
 }
 
 /** What one run did, for the log and the tests. */
@@ -151,6 +160,7 @@ export type AssistantKeeperOutcome =
   | { readonly _tag: "Off" }
   | { readonly _tag: "Kept"; readonly threadId: ThreadId }
   | { readonly _tag: "Unarchived"; readonly threadId: ThreadId }
+  | { readonly _tag: "Unsettled"; readonly threadId: ThreadId }
   | { readonly _tag: "Adopted"; readonly threadId: ThreadId }
   | { readonly _tag: "Made"; readonly threadId: ThreadId }
   /** No Claude instance that is on: nothing made; the next run tries again. */
@@ -158,16 +168,19 @@ export type AssistantKeeperOutcome =
   /** Every fixed id is used by a thread that cannot be the assistant. */
   | { readonly _tag: "NoId" };
 
-/** A thread that can hold the role once it is unarchived. */
-const usable = (thread: KeeperThread): thread is ThreadRoleSubject => {
+/** A thread that can hold the role once it is unarchived and unsettled. */
+const usable = (thread: KeeperThread): thread is NonNullable<KeeperThread> => {
   const problem = threadRoleProblem(thread, null);
   return problem === null || problem === "archived";
 };
 
+const isSettled = (thread: NonNullable<KeeperThread>): boolean =>
+  thread.settledOverride === "settled" || thread.settledAt != null;
+
 /**
- * One keeper run: keeps, unarchives, adopts (a thread it made before) or makes the assistant's
- * thread, pick first. Runs one at a time; the fixed ids keep one thread across restarts and
- * processes too (a create on a used id is refused).
+ * One keeper run: keeps, unarchives/unsettles, adopts (a thread it made before) or makes the
+ * assistant's thread, pick first. Runs one at a time; the fixed ids keep one thread across restarts
+ * and processes too (a create on a used id is refused).
  */
 export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
   ports: AssistantKeeperPorts,
@@ -185,14 +198,17 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
   });
   const keep = Effect.fn("AssistantKeep.keep")(function* (
     threadId: ThreadId,
-    thread: ThreadRoleSubject,
+    thread: NonNullable<KeeperThread>,
     adopted: boolean,
   ) {
     // The pick first, as for a new thread: the thread never runs wider than `assistant`.
     yield* pick(threadId);
-    if (thread.archivedAt != null) yield* ports.unarchive(threadId);
+    const archived = thread.archivedAt != null;
+    const settled = isSettled(thread);
+    if (archived) yield* ports.unarchive(threadId);
+    if (settled) yield* ports.unsettle(threadId);
     if (adopted) yield* ports.save({ threadRoles: { assistant: threadId } }, true);
-    const tag = thread.archivedAt != null ? "Unarchived" : adopted ? "Adopted" : "Kept";
+    const tag = archived ? "Unarchived" : settled ? "Unsettled" : adopted ? "Adopted" : "Kept";
     return { _tag: tag, threadId } as AssistantKeeperOutcome;
   });
 
@@ -201,17 +217,24 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
     const thread = yield* ports.thread(pointer);
     if (usable(thread)) return yield* keep(pointer, thread, false);
   }
+  // Find an adoptable fixed-id thread first (no provider required) and collect only free ids so
+  // tombstoned/unusable ids are skipped before writing any temporary pick.
+  const freeIds: Array<ThreadId> = [];
   for (let index = 1; index <= ASSISTANT_THREAD_IDS; index++) {
     const threadId = assistantThreadId(index);
     const thread = yield* ports.thread(threadId);
     if (thread !== null) {
-      // A thread made before (a stop before the pointer, a restored backup): no second one.
       if (usable(thread)) return yield* keep(threadId, thread, true);
-      // A child: its id is used, so the next one.
       continue;
     }
-    const modelSelection = yield* ports.modelSelection;
-    if (modelSelection === null) return { _tag: "NoModel" } as AssistantKeeperOutcome;
+    freeIds.push(threadId);
+  }
+  if (freeIds.length === 0) return { _tag: "NoId" } as AssistantKeeperOutcome;
+
+  const modelSelection = yield* ports.modelSelection;
+  if (modelSelection === null) return { _tag: "NoModel" } as AssistantKeeperOutcome;
+
+  for (const threadId of freeIds) {
     // The safe order: the pick, the thread, then the role. A stop after any step leaves at most
     // an "Assistant" thread on the narrow profile, which the next run adopts.
     const hadPick = Object.hasOwn(current.mcpThreadProfiles, threadId);

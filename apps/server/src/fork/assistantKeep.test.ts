@@ -37,18 +37,24 @@ const decodeSettings = Schema.decodeUnknownSync(ServerSettings);
 const SCRATCH = ProjectId.make("project-scratch");
 const MODEL = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" };
 
-const top = (extra: Partial<ThreadRoleSubject> = {}): ThreadRoleSubject => ({
+const top = (
+  extra: Partial<
+    ThreadRoleSubject & { settledOverride?: "settled" | "active" | null; settledAt?: unknown }
+  > = {},
+): ThreadRoleSubject & { settledOverride?: "settled" | "active" | null; settledAt?: unknown } => ({
   projectId: SCRATCH,
   lineage: { relationshipToParent: null, parentThreadId: null } as never,
   archivedAt: null,
   deletedAt: null,
+  settledOverride: null,
+  settledAt: null,
   ...extra,
 });
 
 /** A server in memory: its settings, its threads, and every step the keeper took, in order. */
 function fakeServer(input: {
   readonly settings?: unknown;
-  readonly threads?: Record<string, ThreadRoleSubject>;
+  readonly threads?: Record<string, ReturnType<typeof top>>;
   readonly model?: typeof MODEL | null;
   /** The pointer save fails, as a stop after the thread was made. */
   readonly pointerFails?: boolean;
@@ -83,19 +89,19 @@ function fakeServer(input: {
         );
         state.settings = next;
       }),
-    // As the server reads it: a deleted thread reads as none, but its id stays used.
-    thread: (threadId) =>
+    // As `getThreadRecords(threadId, [])` reads it: returns tombstoned threads with `deletedAt`,
+    // and `null` only when no row exists for that id.
+    thread: (threadId: ThreadId) =>
       Effect.sync(() => {
         if (threadId === input.racing && !state.threads.has(threadId)) return null;
-        const thread = state.threads.get(threadId);
-        return thread === undefined || thread.deletedAt != null ? null : thread;
+        return state.threads.get(threadId) ?? null;
       }),
     scratchProject: Effect.sync(() => {
       state.steps.push("scratch");
       return SCRATCH;
     }),
     modelSelection: Effect.succeed(input.model === undefined ? MODEL : input.model),
-    create: (threadId) =>
+    create: (threadId: ThreadId) =>
       Effect.sync(() => {
         if (threadId === input.racing) state.threads.set(threadId, top());
         if (state.threads.has(threadId)) {
@@ -106,10 +112,17 @@ function fakeServer(input: {
         state.threads.set(threadId, top());
         return "made" as const;
       }),
-    unarchive: (threadId) =>
+    unarchive: (threadId: ThreadId) =>
       Effect.sync(() => {
         state.steps.push(`unarchive ${threadId}`);
-        state.threads.set(threadId, top());
+        const existing = state.threads.get(threadId) ?? top();
+        state.threads.set(threadId, { ...existing, archivedAt: null });
+      }),
+    unsettle: (threadId: ThreadId) =>
+      Effect.sync(() => {
+        state.steps.push(`unsettle ${threadId}`);
+        const existing = state.threads.get(threadId) ?? top();
+        state.threads.set(threadId, { ...existing, settledOverride: "active", settledAt: null });
       }),
   };
   return { state, ports, run: ensureAssistant(ports).pipe(Effect.option) };
@@ -182,6 +195,20 @@ describe("assistant keeper", () => {
           steps: ["unarchive old"],
         },
         {
+          name: "a settled assistant (settled while off, or on upgrade) is unsettled when switched on",
+          server: fakeServer({
+            settings: {
+              threadRoles: { assistant: "old" },
+              mcpThreadProfiles: { old: "assistant" },
+            },
+            threads: {
+              old: top({ settledOverride: "settled", settledAt: "2026-11-01T00:00:00.000Z" }),
+            },
+          }),
+          outcome: "Unsettled old",
+          steps: ["unsettle old"],
+        },
+        {
           name: "a restored backup with the thread but an old pointer adopts it",
           server: fakeServer({
             settings: { threadRoles: { assistant: "gone" } },
@@ -191,22 +218,29 @@ describe("assistant keeper", () => {
           steps: ["pick", "point"],
         },
         {
-          name: "an old settings file naming a missing thread makes one; a deleted id is skipped",
+          name: "a restored backup with a deleted first id and live replacement adopts it even without Claude",
+          server: fakeServer({
+            settings: { threadRoles: { assistant: "gone" } },
+            threads: {
+              "t3-assistant": top({ deletedAt: "2026-11-01T00:00:00.000Z" }),
+              "t3-assistant-2": top({
+                settledOverride: "settled",
+                settledAt: "2026-11-02T00:00:00.000Z",
+              }),
+            },
+            model: null,
+          }),
+          outcome: "Unsettled t3-assistant-2",
+          steps: ["pick", "unsettle t3-assistant-2", "point"],
+        },
+        {
+          name: "an old settings file naming a missing thread makes one; a tombstoned id is skipped without a temporary pick",
           server: fakeServer({
             settings: { threadRoles: { assistant: "gone" } },
             threads: { "t3-assistant": top({ deletedAt: "2026-11-01T00:00:00.000Z" }) },
           }),
           outcome: "Made t3-assistant-2",
-          steps: [
-            "pick",
-            "scratch",
-            "used t3-assistant",
-            "unpick",
-            "pick",
-            "scratch",
-            "create t3-assistant-2",
-            "point",
-          ],
+          steps: ["pick", "scratch", "create t3-assistant-2", "point"],
         },
         {
           name: "another process made it at the same moment: that one, no second",
@@ -232,10 +266,14 @@ describe("assistant keeper", () => {
         assert.strictEqual(text, entry.outcome, entry.name);
         assert.deepStrictEqual(entry.server.state.steps, entry.steps, entry.name);
       }
-      // Skipping a deleted fixed id cleans up its temporary pick so no stale entry remains.
-      assert.deepStrictEqual(cases[4]!.server.state.settings.mcpThreadProfiles, {
+      // Skipping a deleted fixed id writes no pick for it, leaving only the new thread's pick.
+      assert.deepStrictEqual(cases[6]!.server.state.settings.mcpThreadProfiles, {
         "t3-assistant-2": "assistant",
       });
+      // A repeat run after unsettling sees the active thread and changes nothing.
+      const unsettledAgain = yield* cases[3]!.server.run;
+      assert.strictEqual(unsettledAgain._tag === "Some" && unsettledAgain.value._tag, "Kept");
+      assert.deepStrictEqual(cases[3]!.server.state.steps, ["unsettle old"]);
     }),
   );
 

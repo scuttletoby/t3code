@@ -121,6 +121,7 @@ describe("the assistant's owner rule (#980)", () => {
   it.effect("gives it by where the thread comes from: the assistant on its own narrower pick", () =>
     Effect.gen(function* () {
       const file = {
+        assistant: { enabled: true },
         mcpProfiles: { tiny: TINY },
         threadRoles: { assistant: "a1", orchestrators: {} },
         mcpThreadProfiles: { a1: "tiny", t2: "tiny" },
@@ -138,6 +139,7 @@ describe("the assistant's owner rule (#980)", () => {
   it.effect("gives it to every thread the assistant started, on any profile", () =>
     Effect.gen(function* () {
       const file = {
+        assistant: { enabled: true },
         mcpProfiles: { tiny: TINY },
         threadRoles: { assistant: "a1", orchestrators: {} },
         mcpSubagentProfile: "tiny",
@@ -162,6 +164,7 @@ describe("the assistant's owner rule (#980)", () => {
     () =>
       Effect.gen(function* () {
         const file = {
+          assistant: { enabled: true },
           mcpProfiles: { tiny: TINY },
           threadRoles: { assistant: "a1", orchestrators: {} },
           mcpThreadProfiles: { r1: "tiny", c1: "tiny" },

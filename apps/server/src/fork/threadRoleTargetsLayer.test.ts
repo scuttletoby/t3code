@@ -26,6 +26,7 @@ import * as Schema from "effect/Schema";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -250,8 +251,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             Layer.provide(dynamicOrchestrator),
           );
           const mockThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: (threadId: ThreadId) =>
-              Effect.sync(() => created.get(threadId) ?? null),
+            getThreadRecords: (threadId: ThreadId) => {
+              const found = created.get(threadId);
+              return found === undefined
+                ? Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId,
+                      cause: new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }),
+                    }),
+                  )
+                : Effect.succeed({ thread: found } as never);
+            },
             dispatch: (command) =>
               Effect.sync(() => {
                 if (command.type === "thread.create") {

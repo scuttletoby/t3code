@@ -35,14 +35,14 @@ Settings shows which thread it is, with **Open**.
   own save may). The menus still show Archive, Delete, Settle and Rename for it for now (hiding them
   needs new lines in upstream files, a later pull request); the server refuses each.
 - If it goes missing anyway (its project deleted, a restored database without it), the keeper makes
-  it again; an archived one is unarchived.
+  it again; an archived or settled one is unarchived and unsettled.
 
 **Runs for years on a small budget.** It hands off to a fresh session by itself, small and without
 a write turn ([handoff.md](handoff.md#threads-with-a-role)): no per-thread setting is needed.
 
 **Switched off** it is hidden: no row on top, and the thread is an ordinary one again (it can be
-archived or deleted; its pointer and narrow pick stay). Switched on again, the same thread comes
-back (unarchived if needed), or a new one if it was deleted.
+archived, settled or deleted; its pointer and narrow pick stay). Switched on again, the same thread
+comes back (unarchived and unsettled if needed), or a new one if it was deleted.
 
 Only you can do this: `assistant`, `threadRoles` and `mcpThreadProfiles` are person-only, so no
 agent's tool can switch it, name a thread the assistant or give it a profile.
