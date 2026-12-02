@@ -159,7 +159,7 @@ describe("handoffDecision: before the account runs out (the account order)", () 
     });
     expect(due({ usedTokens: 19_999 })).toEqual({ kind: "skip", reason: "too-small" });
     expect(due({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
-    // A run that already failed at the limit is not handed off unasked (that is a later part).
+    // A run that failed for another reason is still not handed off unasked.
     expect(due({ lastRun: { ...run, state: "failed" } })).toEqual({
       kind: "skip",
       reason: "last-run-not-completed",
@@ -205,6 +205,62 @@ describe("handoffAtTurnEnd: the turn end's decision for a turn still running (cl
       kind: "skip",
       reason: "newer-run",
     });
+  });
+});
+
+describe("handoffDecision: a run that already failed at the usage limit", () => {
+  const failed = { ...run, state: "failed" } as const;
+  const stopped = (over: Partial<HandoffFacts> = {}) =>
+    handoffDecision(idle({ lastRun: failed, lastRunLimitHit: true, accountDue: true, ...over }));
+
+  it("its turn end hands off when the order has another account with room (reason limit)", () => {
+    expect(stopped()).toEqual({ kind: "handoff", reason: "limit", ...IDS });
+    // Over the backstop too: the failed run is the reason, not its size.
+    expect(stopped({ usedTokens: 160_000 })).toMatchObject({ reason: "limit" });
+    // Decided again for the same run (a second event, a restart): the same ids, sent once.
+    expect(stopped()).toEqual(stopped());
+  });
+
+  it("no account with room, or another failure, or an interrupted run: never unasked", () => {
+    expect(stopped({ accountDue: false })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(stopped({ accountDue: undefined })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(stopped({ lastRunLimitHit: false })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(stopped({ lastRun: { ...run, state: "interrupted" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+  });
+
+  it("keeps the other never rules: a busy thread waits, a small or unsized one stays", () => {
+    expect(stopped({ blockers: [{ kind: "request-pending" }] })).toEqual({
+      kind: "wait",
+      blockers: [{ kind: "request-pending" }],
+    });
+    expect(stopped({ usedTokens: 19_999 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(stopped({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
+    expect(stopped({ lastRun: { ...failed, kind: "handoff" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-handoff",
+    });
+    expect(stopped({ runId: "run-8" })).toEqual({ kind: "skip", reason: "newer-run" });
+  });
+
+  it("only a turn end: the idle timer never hands off a failed run", () => {
+    expect(stopped({ trigger: "idle-timer" })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    // A person's press still hands off as asked.
+    expect(stopped({ trigger: "asked" })).toMatchObject({ kind: "handoff", reason: "asked" });
   });
 });
 
