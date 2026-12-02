@@ -48,6 +48,8 @@ class FakeApi:
         self.starts = []        # every POST body
         self.refuse = {}        # environmentId -> (code, message)
         self.refuse_next = []   # (code, message), one per POST
+        self.refuse_target = {} # (providerInstanceId, model) or providerInstanceId -> (code, message)
+        self.resolved_override = None  # optional callable(body) -> dict of resolved selection fields
         self.settled = False    # the parent was settled by hand
         self.down = False
         self.crash_after_start = False
@@ -100,6 +102,14 @@ class FakeApi:
         if env in self.refuse:
             code, msg = self.refuse[env]
             return {'state': 'refused', 'code': code, 'message': msg}
+        tgt = body['task'].get('target') or {}
+        t_inst, t_model = tgt.get('providerInstanceId'), tgt.get('model')
+        if (t_inst, t_model) in self.refuse_target:
+            code, msg = self.refuse_target[(t_inst, t_model)]
+            return {'state': 'refused', 'code': code, 'message': msg}
+        if t_inst in self.refuse_target:
+            code, msg = self.refuse_target[t_inst]
+            return {'state': 'refused', 'code': code, 'message': msg}
         if rid not in self.by_request:
             self.by_request[rid] = f'task-{len(self.by_request) + 1}'
             self.own.get(body['parentThreadId'], self.live).append(
@@ -107,7 +117,12 @@ class FakeApi:
         if self.crash_after_start:
             self.crash_after_start = False
             raise Crash()
-        return {'state': 'started', 'taskId': self.by_request[rid], 'childThreadId': 'thread-' + self.by_request[rid]}
+        ans = {'state': 'started', 'taskId': self.by_request[rid], 'childThreadId': 'thread-' + self.by_request[rid]}
+        if callable(self.resolved_override):
+            extra = self.resolved_override(body)
+            if isinstance(extra, dict):
+                ans.update(extra)
+        return ans
 
 
     def pr_steps(self, body):
@@ -4833,6 +4848,68 @@ class ModelTiers(Base):
             self.assertNotIn(f'Task {held}', by_title)
             self.assertTrue(os.path.exists(os.path.join(self.q, held + '.json')), held)
 
+        # Round-2 Blocker: second-seat family must derive from model name first, reject explicit mismatches,
+        # and hold unknown/ambiguous models on multi-family drivers (Antigravity) instead of defaulting to google.
+        self.meter('antigravity_a', 10, windows=self.ag_windows(10) + [
+            {'id': '3p-5h', 'label': '3P · 5-hour', 'kind': 'session', 'usedPercent': 10,
+             'resetsAt': '2026-11-21T14:00:00Z', 'windowDurationMins': 300},
+        ])
+        self.cfg['modelTiers'] = {
+            # Antigravity claude-opus-5-5 with omitted family MUST derive 'claude' -> excluded after Anthropic
+            'crit-ag-omitted-claude': {
+                'requiresDifferentFamily': True,
+                'models': [
+                    {'provider': 'antigravity', 'model': 'claude-opus-5-5', 'effort': 'high', 'soleReviewer': False},
+                    {'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'soleReviewer': False},
+                ],
+            },
+            # Explicit canonical family that disagrees with the model name MUST be rejected
+            'crit-ag-mismatched': {
+                'requiresDifferentFamily': True,
+                'models': [
+                    {'provider': 'antigravity', 'model': 'claude-opus-5-5', 'effort': 'high',
+                     'family': 'google', 'soleReviewer': False},
+                ],
+            },
+            # Unknown/ambiguous model name on Antigravity (omitted OR explicit family) MUST be held for 2nd seat
+            'crit-ag-unknown-omitted': {
+                'requiresDifferentFamily': True,
+                'models': [
+                    {'provider': 'antigravity', 'model': 'mystery-model-v1', 'effort': 'high', 'soleReviewer': False},
+                ],
+            },
+            'crit-ag-unknown-labeled': {
+                'requiresDifferentFamily': True,
+                'models': [
+                    {'provider': 'antigravity', 'model': 'mystery-model-v1', 'effort': 'high',
+                     'family': 'google', 'soleReviewer': False},
+                ],
+            },
+            # Known Google model on Antigravity with omitted family derives 'google' -> allowed after Anthropic
+            'crit-ag-omitted-gemini': {
+                'requiresDifferentFamily': True,
+                'models': [
+                    {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high', 'soleReviewer': False},
+                ],
+            },
+        }
+        self.item('c-ag-omit-cl', kind='lens', jobKind='crit-ag-omitted-claude', otherReviewerFamily='anthropic')
+        self.item('c-ag-mismatch', kind='lens', jobKind='crit-ag-mismatched', otherReviewerFamily='anthropic')
+        self.item('c-ag-unk-omit', kind='lens', jobKind='crit-ag-unknown-omitted', otherReviewerFamily='anthropic')
+        self.item('c-ag-unk-lbl', kind='lens', jobKind='crit-ag-unknown-labeled', otherReviewerFamily='anthropic')
+        self.item('c-ag-omit-gem', kind='lens', jobKind='crit-ag-omitted-gemini', otherReviewerFamily='anthropic')
+        self.run_filler()
+        by_title2 = {b['task']['title']: b['task']['target'] for b in self.w.api.starts}
+        # Antigravity claude-opus-5-5 skipped (derived claude), falls through to codex gpt-6.2-sol
+        self.assertEqual(by_title2['Task c-ag-omit-cl']['driverKind'], 'codex')
+        self.assertEqual(by_title2['Task c-ag-omit-cl']['model'], 'gpt-6.2-sol')
+        # Antigravity gemini-4-neon with omitted family derives google and starts
+        self.assertEqual(by_title2['Task c-ag-omit-gem']['driverKind'], 'antigravity')
+        self.assertEqual(by_title2['Task c-ag-omit-gem']['model'], 'gemini-4-neon')
+        for held in ('c-ag-mismatch', 'c-ag-unk-omit', 'c-ag-unk-lbl'):
+            self.assertNotIn(f'Task {held}', by_title2)
+            self.assertTrue(os.path.exists(os.path.join(self.q, held + '.json')), held)
+
     def test_mid_start_crash_and_recovery_preserves_chosen_target(self):
         self.cfg['modelTiers'] = {
             'writer': [
@@ -4872,18 +4949,41 @@ class ModelTiers(Base):
         self.assertEqual(self.w.api.starts[-1]['requestId'], rid)
         self.assertEqual(self.w.api.starts[-1]['task']['target'], first_target)
 
-        # Incomplete/corrupt tiered inflight markers are HELD (never fall back to legacy Claude builder)
-        for label, bad_target in (
-            ('missing target', None),
-            ('missing model', {'providerInstanceId': 'codex_a', 'driverKind': 'codex', 'options': []}),
-            ('missing driverKind', {'providerInstanceId': 'codex_a', 'model': 'gpt-test-codex', 'options': []}),
-            ('missing options', {'providerInstanceId': 'codex_a', 'driverKind': 'codex', 'model': 'gpt-test-codex'}),
+        # Incomplete/corrupt tiered inflight markers are HELD in isolation (never dispatch or abort the pass)
+        self.cfg['machines']['local']['maxAgents'] = 20
+        self.cfg['machines']['local']['maxWriters'] = 20
+        base_tc = {'jobKind': 'writer', 'provider': 'codex', 'instance': 'codex_a',
+                   'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'}
+        good_tgt = {'providerInstanceId': 'codex_a', 'driverKind': 'codex',
+                    'model': 'gpt-test-codex', 'options': [{'id': 'reasoningEffort', 'value': 'high'}]}
+        bad_markers = [
+            ('missing target', None, base_tc),
+            ('missing model', {'providerInstanceId': 'codex_a', 'driverKind': 'codex',
+                               'options': [{'id': 'reasoningEffort', 'value': 'high'}]}, base_tc),
+            ('missing driverKind', {'providerInstanceId': 'codex_a', 'model': 'gpt-test-codex',
+                                    'options': [{'id': 'reasoningEffort', 'value': 'high'}]}, base_tc),
+            ('missing options', {'providerInstanceId': 'codex_a', 'driverKind': 'codex',
+                                 'model': 'gpt-test-codex'}, base_tc),
             ('driver mismatch', {'providerInstanceId': 'codex_a', 'driverKind': 'claudeAgent',
-                                 'model': 'gpt-test-codex', 'options': []}),
-        ):
+                                 'model': 'gpt-test-codex',
+                                 'options': [{'id': 'reasoningEffort', 'value': 'high'}]}, base_tc),
+            # Round-2 Major 2 cases:
+            ('missing tierChoice', good_tgt, None),
+            ('cleared options vs high effort', {'providerInstanceId': 'codex_a', 'driverKind': 'codex',
+                                                'model': 'gpt-test-codex', 'options': []}, base_tc),
+            ('mismatched effort option', {'providerInstanceId': 'codex_a', 'driverKind': 'codex',
+                                          'model': 'gpt-test-codex',
+                                          'options': [{'id': 'reasoningEffort', 'value': 'low'}]}, base_tc),
+            ('json array driverKind', {'providerInstanceId': 'codex_a', 'driverKind': ['codex'],
+                                       'model': 'gpt-test-codex',
+                                       'options': [{'id': 'reasoningEffort', 'value': 'high'}]}, base_tc),
+        ]
+        for idx, (label, bad_target, tc_val) in enumerate(bad_markers):
             with self.subTest(marker=label):
-                iid = f'bad-mk-{label.replace(" ", "-")}'
+                iid = f'bad-mk-{idx}'
+                ok_iid = f'ok-alongside-{idx}'
                 self.item(iid, kind='writer', jobKind='writer')
+                self.item(ok_iid, kind='writer', jobKind='writer')
                 mk = os.path.join(self.state, 'inflight', iid + '.json')
                 os.makedirs(os.path.dirname(mk), exist_ok=True)
                 intent = {
@@ -4892,16 +4992,17 @@ class ModelTiers(Base):
                     'item': {'id': iid, 'title': f'Task {iid}', 'kind': 'writer',
                              'brief': os.path.join(self.tmp, 'briefs', iid + '.md'), 'jobKind': 'writer',
                              'account': 'codex_a'},
-                    'tierChoice': {'jobKind': 'writer', 'provider': 'codex', 'instance': 'codex_a',
-                                   'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'},
                 }
+                if tc_val is not None:
+                    intent['tierChoice'] = tc_val
                 if bad_target is not None:
                     intent['target'] = bad_target
                 with open(mk, 'w', encoding='utf-8') as f:
                     json.dump(intent, f)
-                starts_before = len(self.w.api.starts)
-                self.run_filler()
-                self.assertEqual(len(self.w.api.starts), starts_before)
+                self.assertEqual(self.run_filler(), 0)
+                started_titles = {b['task']['title'] for b in self.w.api.starts}
+                self.assertNotIn(f'Task {iid}', started_titles)
+                self.assertIn(f'Task {ok_iid}', started_titles)
                 self.assertTrue(os.path.exists(mk))
                 os.remove(mk)
                 os.remove(os.path.join(self.q, iid + '.json'))
@@ -4972,8 +5073,8 @@ class ModelTiers(Base):
         # Malformed Claude and Codex usage readings fail closed cleanly without crashing unrelated items in the pass
         fresh = (NOW - datetime.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
         future = (NOW + datetime.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
-        self.cfg['machines']['local']['maxAgents'] = 10
-        self.cfg['machines']['local']['maxWriters'] = 10
+        self.cfg['machines']['local']['maxAgents'] = 20
+        self.cfg['machines']['local']['maxWriters'] = 20
         self.cfg['modelTiers']['codex-only'] = [
             {'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'},
         ]
@@ -4985,6 +5086,8 @@ class ModelTiers(Base):
             ('missing usedPercent', {'checkedAt': fresh, 'windows': [{'id': 'five_hour'}]}),
             ('invalid resetsAt', {'checkedAt': fresh, 'windows': [{'id': 'five_hour', 'usedPercent': 10,
                                                                    'resetsAt': 'not-a-date'}]}),
+            ('all matching windows expired (pacing off)', {'checkedAt': fresh, 'windows': [
+                {'id': 'five_hour', 'usedPercent': 10, 'resetsAt': '2026-11-21T11:00:00Z'}]}),
             ('non-dict window', {'checkedAt': fresh, 'windows': ['bad-window']}),
         ]
         for idx, (label, lim) in enumerate(claude_bad):
@@ -5082,6 +5185,86 @@ class ModelTiers(Base):
         self.assertEqual([r['type'] for r in rows], ['run', 'finding', 'finding'])
         self.assertEqual((rows[1]['runId'], rows[1]['pr'], rows[1]['model'], rows[1]['severity'], rows[1]['summary']),
                          ('rev-42', 42, 'claude-opus-5-5', 'blocker', 'missed nil guard'))
+
+        # Round-2 Major 3: when T3 returns a resolved selection (e.g. pacing gate lowered effort from high to medium),
+        # started/<id>.json, tier-runs.jsonl, and record-finding record the resolved effort/options, not the requested ones.
+        self.cfg['modelTiers']['writer'] = [
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+        ]
+        self.w.api.resolved_override = lambda _body: {
+            'providerInstanceId': 'claudeAgent',
+            'driverKind': 'claudeAgent',
+            'model': 'claude-opus-5-5',
+            'options': [{'id': 'effort', 'value': 'medium'}],
+        }
+        self.item('rev-paced', kind='writer', jobKind='writer', pr=77)
+        self.run_filler()
+        self.w.api.resolved_override = None
+        with open(os.path.join(self.q, 'started', 'rev-paced.json'), encoding='utf-8') as f:
+            paced_rec = json.load(f)
+        self.assertEqual(paced_rec['effort'], 'medium')
+        self.assertEqual(paced_rec['chosenModel']['effort'], 'medium')
+        self.assertEqual(paced_rec['chosenModel']['options'], [{'id': 'effort', 'value': 'medium'}])
+        with open(ledger_path, encoding='utf-8') as f:
+            paced_rows = [json.loads(ln) for ln in f if ln.strip()]
+        paced_run = [r for r in paced_rows if r.get('type') == 'run' and r.get('id') == 'rev-paced'][0]
+        self.assertEqual(paced_run['effort'], 'medium')
+        self.assertEqual(paced_run['options'], [{'id': 'effort', 'value': 'medium'}])
+        finding_paced = sf.record_finding(self.cfg, run_id='rev-paced', severity='major', summary='lowered effort',
+                                          now=lambda: NOW)
+        self.assertEqual(finding_paced['effort'], 'medium')
+
+    def test_unavailable_instance_tries_remaining_instances_for_preferred_model_before_fallback(self):
+        self.cfg['machines']['local']['providers'] = {
+            'claude': ['claude_a', 'claude_b'],
+            'codex': ['codex_a'],
+        }
+        self.cfg['machines']['local']['maxAgents'] = 20
+        self.cfg['machines']['local']['maxWriters'] = 20
+        self.cfg['modelTiers'] = {
+            'writer': [
+                {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+                {'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high', 'family': 'openai'},
+            ],
+            'design': [
+                {'provider': 'claude', 'model': 'claude-fable-5-2', 'effort': 'high', 'family': 'claude'},
+                {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
+            ],
+        }
+        self.meter('claude_a', 10)
+        self.meter('claude_b', 10)
+        self.meter('codex_a', 10)
+
+        # Case 1: claude_a returns provider_unavailable -> must try claude_b (preferred model), NOT fall back to codex
+        self.w.api.refuse_target = {'claude_a': ('provider_unavailable', 'claude_a down')}
+        self.item('w-prov-unavail', kind='writer', jobKind='writer')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-prov-unavail'])
+        with open(os.path.join(self.q, 'started', 'w-prov-unavail.json'), encoding='utf-8') as f:
+            rec1 = json.load(f)
+        self.assertEqual((rec1['chosenModel']['providerInstanceId'], rec1['chosenModel']['model']),
+                         ('claude_b', 'claude-opus-5-5'))
+
+        # Case 2: claude_a returns model_unavailable -> must try claude_b (preferred model), NOT fall back to codex
+        self.w.api.refuse_target = {('claude_a', 'claude-opus-5-5'): ('model_unavailable', 'no opus on claude_a')}
+        self.item('w-model-unavail', kind='writer', jobKind='writer')
+        self.run_filler()
+        self.assertIn('w-model-unavail', self.started_ids())
+        with open(os.path.join(self.q, 'started', 'w-model-unavail.json'), encoding='utf-8') as f:
+            rec2 = json.load(f)
+        self.assertEqual((rec2['chosenModel']['providerInstanceId'], rec2['chosenModel']['model']),
+                         ('claude_b', 'claude-opus-5-5'))
+
+        # Case 3: model_unavailable for one model on claude_a does NOT block claude_a for a second model in the tier
+        self.cfg['machines']['local']['providers']['claude'] = ['claude_a']
+        self.w.api.refuse_target = {('claude_a', 'claude-fable-5-2'): ('model_unavailable', 'no fable')}
+        self.item('d-fable-fallback', kind='writer', jobKind='design')
+        self.run_filler()
+        self.assertIn('d-fable-fallback', self.started_ids())
+        with open(os.path.join(self.q, 'started', 'd-fable-fallback.json'), encoding='utf-8') as f:
+            rec3 = json.load(f)
+        self.assertEqual((rec3['chosenModel']['providerInstanceId'], rec3['chosenModel']['model']),
+                         ('claude_a', 'claude-opus-5-5'))
 
 
 class RedCheck(unittest.TestCase):

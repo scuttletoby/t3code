@@ -200,7 +200,8 @@ FAMILY_ALIASES = {
     'openai': 'openai', 'chatgpt': 'openai', 'codex': 'openai',
     'google': 'google', 'gemini': 'google', 'antigravity': 'google',
 }
-DEFAULT_FAMILY_BY_PROVIDER = {'claude': 'claude', 'codex': 'openai', 'antigravity': 'google'}
+DEFAULT_FAMILY_BY_PROVIDER = {'claude': 'claude', 'codex': 'openai'}
+SINGLE_FAMILY_PROVIDERS = DEFAULT_FAMILY_BY_PROVIDER
 DEFAULT_EFFORT_OPTION_IDS = {'claude': 'effort', 'codex': 'reasoningEffort', 'antigravity': 'thought_level'}
 LEDGER_FILE = 'tier-runs.jsonl'
 # General default model-tier table (fork issue #1555): job kind -> ordered allowed models (best first).
@@ -457,53 +458,157 @@ def canonical_family(value):
     return FAMILY_ALIASES.get(value.strip().lower())
 
 
+def derive_model_family_info(model):
+    """(canonical family or None, ambiguous_bool) derived from model name tokens."""
+    if not isinstance(model, str) or not model.strip():
+        return None, False
+    tokens = [t for t in re.split(r'[^a-z0-9]+', model.strip().lower()) if t]
+    hits = set()
+    for t in tokens:
+        if t in ('claude', 'anthropic', 'opus', 'sonnet', 'haiku', 'fable') or t.startswith('claude'):
+            hits.add('claude')
+        if t in ('gemini', 'google', 'neon', 'argon', 'carbon') or t.startswith('gemini'):
+            hits.add('google')
+        if t in ('gpt', 'openai', 'codex', 'sol', 'chatgpt', 'o1', 'o3', 'o4') or t.startswith('gpt'):
+            hits.add('openai')
+    if len(hits) > 1:
+        return None, True
+    return (next(iter(hits)) if len(hits) == 1 else None), False
+
+
+def derive_model_family(model):
+    """Canonical model family derived from model name alone, or None when unknown or ambiguous."""
+    fam, _ = derive_model_family_info(model)
+    return fam
+
+
+def resolve_entry_family(provider, model, explicit_family=None, require_verified=False):
+    """(canonical family or None, error or None) validating model name, provider, and explicit family."""
+    derived, ambiguous = derive_model_family_info(model)
+    if ambiguous:
+        return None, f'model "{model}" matches multiple families'
+    prov_fam = SINGLE_FAMILY_PROVIDERS.get(provider) if isinstance(provider, str) else None
+    if derived is not None and prov_fam is not None and derived != prov_fam:
+        return None, f'model "{model}" ({derived}) disagrees with provider "{provider}" ({prov_fam})'
+    verified = derived if derived is not None else prov_fam
+    if explicit_family is not None:
+        norm_fam = canonical_family(explicit_family)
+        if norm_fam is None:
+            return None, f'"family" must be a known model family ({", ".join(CANONICAL_FAMILIES)})'
+        if derived is not None and norm_fam != derived:
+            return None, f'"family" "{norm_fam}" disagrees with model "{model}" ({derived})'
+        if prov_fam is not None and norm_fam != prov_fam:
+            return None, f'"family" "{norm_fam}" disagrees with provider "{provider}" ({prov_fam})'
+        if require_verified and verified is None:
+            return None, f'model "{model}" family cannot be verified on multi-family provider "{provider}"'
+        return norm_fam, None
+    if require_verified and verified is None:
+        return None, f'model "{model}" has undetermined family on multi-family provider "{provider}"'
+    return verified, None
+
+
 def infer_family(provider, model=None):
-    if provider in DEFAULT_FAMILY_BY_PROVIDER:
-        return DEFAULT_FAMILY_BY_PROVIDER[provider]
-    ml = str(model or '').lower()
-    if any(k in ml for k in ('claude', 'opus', 'sonnet', 'haiku', 'fable')):
-        return 'claude'
-    if any(k in ml for k in ('gemini', 'neon', 'argon', 'carbon')):
-        return 'google'
-    if any(k in ml for k in ('gpt', 'codex', 'sol')):
-        return 'openai'
-    return provider or 'unknown'
+    derived, ambiguous = derive_model_family_info(model)
+    if ambiguous:
+        return 'unknown'
+    if derived is not None:
+        return derived
+    if isinstance(provider, str) and provider in SINGLE_FAMILY_PROVIDERS:
+        return SINGLE_FAMILY_PROVIDERS[provider]
+    return 'unknown'
 
 
-def validate_tier_target(target, tier_choice=None):
-    """(True, None) when a saved tiered target (+ optional tierChoice) is complete and consistent, else (False, why)."""
+def valid_options_list(opts, allow_bool=False):
+    """Normalized [{'id': str, 'value': str|bool}, ...] when `opts` is a valid option list, else None."""
+    if not isinstance(opts, list):
+        return None
+    out = []
+    seen = set()
+    for o in opts:
+        if not (isinstance(o, dict) and isinstance(o.get('id'), str) and o['id'].strip()):
+            return None
+        raw_val = o.get('value')
+        if isinstance(raw_val, str) and raw_val.strip():
+            oval = raw_val.strip()
+        elif allow_bool and isinstance(raw_val, bool):
+            oval = raw_val
+        else:
+            return None
+        oid = o['id'].strip()
+        if oid in seen:
+            return None
+        seen.add(oid)
+        out.append({'id': oid, 'value': oval})
+    return out
+
+
+def effort_of_options(opts):
+    if not isinstance(opts, list):
+        return None
+    for opt in opts:
+        if isinstance(opt, dict) and opt.get('id') in ('effort', 'reasoningEffort', 'thought_level'):
+            val = opt.get('value')
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def validate_tier_target(target, tier_choice=None, item=None):
+    """(True, None) when a saved tiered target and tierChoice are complete and consistent, else (False, why)."""
     if not isinstance(target, dict):
         return False, 'missing target'
     inst = target.get('providerInstanceId')
-    if not t3_codex_usage.valid_instance_id(inst):
+    if not isinstance(inst, str) or not t3_codex_usage.valid_instance_id(inst):
         return False, 'missing or invalid target.providerInstanceId'
     dk = target.get('driverKind')
-    if dk not in PROVIDER_BY_DRIVER_KIND:
+    if not isinstance(dk, str) or dk not in PROVIDER_BY_DRIVER_KIND:
         return False, 'missing or invalid target.driverKind'
     model = target.get('model')
     if not isinstance(model, str) or not model.strip():
         return False, 'missing target.model'
-    opts = target.get('options')
-    if not (isinstance(opts, list) and all(
-            isinstance(o, dict) and isinstance(o.get('id'), str) and o['id'].strip()
-            and isinstance(o.get('value'), str) and o['value'].strip() for o in opts)):
+    opts = valid_options_list(target.get('options'))
+    if opts is None:
         return False, 'missing or invalid target.options'
-    if tier_choice is not None:
-        if not isinstance(tier_choice, dict):
-            return False, 'invalid tierChoice'
-        prov = tier_choice.get('provider')
-        if prov is not None:
-            if prov not in SUPPORTED_PROVIDERS or DRIVER_KIND_BY_PROVIDER[prov] != dk:
-                return False, 'target.driverKind disagrees with tierChoice.provider'
-        tc_inst = tier_choice.get('instance')
-        if tc_inst is not None and tc_inst != inst:
-            return False, 'target.providerInstanceId disagrees with tierChoice.instance'
-        tc_model = tier_choice.get('model')
-        if tc_model is not None and tc_model != model:
-            return False, 'target.model disagrees with tierChoice.model'
-        tc_fam = tier_choice.get('family')
-        if tc_fam is not None and canonical_family(tc_fam) is None:
-            return False, 'invalid tierChoice.family'
+    for k in ('environmentId', 'projectId'):
+        v = target.get(k)
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            return False, f'invalid target.{k}'
+    if not isinstance(tier_choice, dict):
+        return False, 'missing or invalid tierChoice'
+    tc_jk = tier_choice.get('jobKind')
+    if not isinstance(tc_jk, str) or not tc_jk.strip():
+        return False, 'missing or invalid tierChoice.jobKind'
+    if isinstance(item, dict):
+        item_jk = job_kind_of(item)
+        if item_jk is not None and tc_jk != item_jk:
+            return False, 'tierChoice.jobKind disagrees with item jobKind'
+    prov = tier_choice.get('provider')
+    if not isinstance(prov, str) or prov not in SUPPORTED_PROVIDERS:
+        return False, 'missing or invalid tierChoice.provider'
+    if DRIVER_KIND_BY_PROVIDER[prov] != dk:
+        return False, 'target.driverKind disagrees with tierChoice.provider'
+    tc_inst = tier_choice.get('instance')
+    if not isinstance(tc_inst, str) or tc_inst != inst:
+        return False, 'target.providerInstanceId disagrees with tierChoice.instance'
+    tc_model = tier_choice.get('model')
+    if not isinstance(tc_model, str) or tc_model != model:
+        return False, 'target.model disagrees with tierChoice.model'
+    tc_fam = tier_choice.get('family')
+    _, fam_err = resolve_entry_family(prov, model, explicit_family=tc_fam)
+    if fam_err:
+        return False, f'invalid tierChoice.family: {fam_err}'
+    if tc_fam is None and (derive_model_family(model) is not None or prov in SINGLE_FAMILY_PROVIDERS):
+        return False, 'missing tierChoice.family'
+    tc_effort = tier_choice.get('effort')
+    if tc_effort is not None:
+        if not isinstance(tc_effort, str) or not tc_effort.strip():
+            return False, 'invalid tierChoice.effort'
+        eff_opt = effort_of_options(opts)
+        if eff_opt is not None:
+            if eff_opt != tc_effort.strip():
+                return False, 'target.options effort disagrees with tierChoice.effort'
+        elif not any(o['value'] == tc_effort.strip() for o in opts):
+            return False, 'target.options missing tierChoice.effort'
     return True, None
 
 
@@ -516,10 +621,7 @@ def job_kind_of(it):
 def effort_of_target(target):
     if not isinstance(target, dict):
         return None
-    for opt in target.get('options') or ():
-        if isinstance(opt, dict) and opt.get('id') in ('effort', 'reasoningEffort', 'thought_level'):
-            return opt.get('value')
-    return None
+    return effort_of_options(target.get('options'))
 
 
 def parse_tier_entry(raw):
@@ -530,7 +632,7 @@ def parse_tier_entry(raw):
     if has_p and has_d and raw['provider'] != raw['driver']:
         return None, '"provider" and "driver" disagree'
     provider = raw.get('provider') if has_p else raw.get('driver')
-    if provider not in SUPPORTED_PROVIDERS:
+    if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
         return None, f'"provider" must be one of {", ".join(SUPPORTED_PROVIDERS)}'
     entry = {'provider': provider}
     model = raw.get('model')
@@ -549,19 +651,15 @@ def parse_tier_entry(raw):
         entry['effortOptionId'] = opt_id.strip()
     options = raw.get('options')
     if options is not None:
-        if not (isinstance(options, list) and all(
-                isinstance(o, dict) and isinstance(o.get('id'), str) and o['id'].strip()
-                and isinstance(o.get('value'), str) and o['value'].strip() for o in options)):
-            return None, '"options" must list {"id": "...", "value": "..."} objects'
-        entry['options'] = [{'id': o['id'].strip(), 'value': o['value'].strip()} for o in options]
+        norm_opts = valid_options_list(options)
+        if norm_opts is None:
+            return None, '"options" must list unique {"id": "...", "value": "..."} objects'
+        entry['options'] = norm_opts
     family = raw.get('family')
-    if family is not None:
-        norm_fam = canonical_family(family)
-        if norm_fam is None:
-            return None, f'"family" must be a known model family ({", ".join(CANONICAL_FAMILIES)})'
-        entry['family'] = norm_fam
-    else:
-        entry['family'] = DEFAULT_FAMILY_BY_PROVIDER[provider]
+    resolved_fam, fam_err = resolve_entry_family(provider, entry['model'], explicit_family=family)
+    if fam_err:
+        return None, fam_err
+    entry['family'] = resolved_fam
     sole = raw.get('soleReviewer', True)
     if not isinstance(sole, bool):
         return None, '"soleReviewer" must be true or false'
@@ -2741,7 +2839,7 @@ class Filler:
             return f'usage reading for {meter} is {age:.0f} min old'
         return None
 
-    def usage(self, name, account, model, codex_target=None, provider=None):
+    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
         """None when the account has usage left on that machine, else why not (as usage-guard decides). A hold file
         `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds the account on every machine until then, also
         for accounts no meter covers (an unreadable one holds too: fail closed)."""
@@ -2837,6 +2935,8 @@ class Filler:
                 active_matched.append(w)
         if not matched:
             return f'no usage reading for {meter}'
+        if require_active and not active_matched:
+            return f'no active matching usage windows for {meter}'
         for w in active_matched:
             if w['usedPercent'] >= maxp:
                 return f'{meter} is full ({w.get("label", w.get("id", "window"))} {w["usedPercent"]:g}%)'
@@ -2903,9 +3003,14 @@ class Filler:
         allowed, skipped = [], []
         for entry in tier['models']:
             label = tier_entry_label(entry)
-            entry_fam = canonical_family(entry.get('family'))
-            if entry_fam is None:
-                skipped.append(f'{label} has invalid family')
+            entry_fam, fam_err = resolve_entry_family(
+                entry.get('provider'), entry.get('model'), explicit_family=entry.get('family'),
+                require_verified=(needs_diff or bool(excluded)))
+            if fam_err:
+                skipped.append(f'{label} {fam_err}')
+                continue
+            if (needs_diff or excluded) and entry_fam is None:
+                skipped.append(f'{label} has undetermined model family')
                 continue
             if entry_fam in excluded:
                 skipped.append(f'{label} excluded family ({entry_fam})')
@@ -3121,9 +3226,12 @@ class Filler:
         m = ((self.read_request(iid) or {}).get('machines') or {}).get(name)
         return m.get('lastCode') if isinstance(m, dict) else None
 
-    def held(self, iid, name, account):
-        """Why this account waits on this machine after the server's usage refusals, or None."""
-        return self.backoff(iid, ('accounts', name, account), f'{account} on {name}')
+    def held(self, iid, name, account, model=None):
+        """Why this account (or account+model) waits on this machine after per-account refusals, or None."""
+        why = self.backoff(iid, ('accounts', name, account), f'{account} on {name}')
+        if why or not model:
+            return why
+        return self.backoff(iid, ('accounts', name, f'{account}:{model}'), f'{account} ({model}) on {name}')
 
     def backoff(self, iid, keys, label):
         """The wait recorded at `keys` in the item's request file, or None. A wait set more than the longest
@@ -3144,14 +3252,26 @@ class Filler:
         at = iso(datetime.datetime.fromtimestamp(nxt, datetime.timezone.utc))
         return f'{label} backing off after {m.get("refusals")} refusal(s) (last: {m.get("lastCode")}) until {at}'
 
-    def refused(self, iid, name, code, parent, account=None):
+    def refused(self, iid, name, code, parent, account=None, per_account=False, model=None):
         """After a refusal or an unclear answer on one machine: that machine backs off for this item, doubling.
         A usage refusal (usage_pacing_hold: the server's guard holds that account, maybe well under the meter's
-        limit) backs off only that account there, so the next run moves on to the item's next account.
+        limit) backs off only that account there, so the next run moves on to the item's next account. For tiered
+        items, provider_unavailable backs off only that account and model_unavailable backs off only that
+        account+model so remaining instances/models on the same machine can still run.
         request_rejected (T3 refused that id for good) also gets a new id, and the count stays."""
         req = self.request_of(iid, parent)
         usage = bool(account) and code.startswith('usage_')
-        keys = ('accounts', name, account) if usage else ('machines', name)
+        acct_unavail = bool(account) and per_account and code in ('provider_unavailable', 'model_unavailable')
+        if usage or (acct_unavail and code == 'provider_unavailable'):
+            keys = ('accounts', name, account)
+            scope_label = f'{account} on {name}'
+        elif acct_unavail and code == 'model_unavailable':
+            acct_key = f'{account}:{model}' if isinstance(model, str) and model else account
+            keys = ('accounts', name, acct_key)
+            scope_label = f'{account} ({model}) on {name}' if isinstance(model, str) and model else f'{account} on {name}'
+        else:
+            keys = ('machines', name)
+            scope_label = name
         m = req
         for k in keys:
             m = m.get(k) if isinstance(m, dict) else None
@@ -3161,7 +3281,7 @@ class Filler:
         nxt = self.w.now().timestamp() + wait
         req = set_in(req, keys, {'refusals': n, 'lastCode': code, 'nextAt': nxt})
         at = iso(datetime.datetime.fromtimestamp(nxt, datetime.timezone.utc))
-        then = f'next try of {account} on {name} after {at}' if usage else f'next try on {name} after {at}'
+        then = f'next try of {scope_label} after {at}' if (usage or acct_unavail) else f'next try on {name} after {at}'
         if code == 'request_rejected':
             req['requestId'] = self.new_request_id(iid, req['requestId'])
             then += ', with a new request id'
@@ -3182,7 +3302,25 @@ class Filler:
         current = self.parent_of(it)
         retry = os.path.exists(mk)
         if retry:
-            intent = read_json(mk)
+            try:
+                intent = read_json(mk)
+            except (OSError, ValueError):
+                self.note(f'inflight/{it["id"]}',
+                          f'held unreadable intent for {it["id"]} on {name}; inspect {mk} before deleting {mk}')
+                return 'unknown'
+            if not (isinstance(intent, dict) and isinstance(intent.get('item'), dict)
+                    and isinstance(intent.get('machine'), str) and intent['machine']
+                    and isinstance(intent.get('requestId'), str) and intent['requestId']):
+                self.note(f'inflight/{it["id"]}',
+                          f'held malformed intent for {it["id"]} on {name}: missing machine, item, or requestId; '
+                          f'inspect {mk} before deleting {mk}')
+                return 'unknown'
+            raw_parent = intent.get('parentThreadId')
+            if raw_parent is not None and not thread_id_ok(raw_parent):
+                self.note(f'inflight/{it["id"]}',
+                          f'held malformed intent for {it["id"]} on {intent["machine"]}: invalid parentThreadId; '
+                          f'inspect {mk} before deleting {mk}')
+                return 'unknown'
         else:
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
                       'machine': name, 'at': iso(self.w.now()),
@@ -3196,36 +3334,53 @@ class Filler:
         parent = intent.get('parentThreadId') or current
         machine, rid = intent['machine'], intent['requestId']
         saved_target = intent.get('target')
+        is_tiered = job_kind_of(intent['item']) is not None or 'tierChoice' in intent
         if not retry:
             if target is not None:
                 saved_target = intent['target'] = target
             elif it.get('provider') in SUPPORTED_PROVIDERS:
                 saved_target = intent['target'] = self.target(it, machine, account=account)
         else:
-            is_tiered = job_kind_of(intent['item']) is not None or 'tierChoice' in intent
             if is_tiered:
-                ok, why = validate_tier_target(saved_target, intent.get('tierChoice'))
+                ok, why = validate_tier_target(saved_target, intent.get('tierChoice'), item=intent['item'])
                 if not ok:
                     self.note(f'inflight/{it["id"]}',
                               f'held incomplete intent for {it["id"]} on {machine}: {why}; inspect {mk} and that '
                               f'machine\'s children before deleting {mk}')
                     return 'unknown'
-            elif intent['item'].get('provider') in SUPPORTED_PROVIDERS:
-                if not (isinstance(saved_target, dict)
+            elif isinstance(intent['item'].get('provider'), str) and intent['item'].get('provider') in SUPPORTED_PROVIDERS:
+                dk_ok = (saved_target.get('driverKind') is None
+                         or (isinstance(saved_target.get('driverKind'), str)
+                             and saved_target['driverKind'] in PROVIDER_BY_DRIVER_KIND)) if isinstance(saved_target, dict) else False
+                if not (isinstance(saved_target, dict) and dk_ok
+                        and isinstance(saved_target.get('providerInstanceId'), str)
                         and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
                     self.note(f'inflight/{it["id"]}',
                               f'held incomplete intent for {it["id"]} on {machine}: missing or invalid saved target; '
                               f'inspect {mk} and that machine\'s children before deleting {mk}')
                     return 'unknown'
+            elif saved_target is not None:
+                dk_raw = saved_target.get('driverKind') if isinstance(saved_target, dict) else None
+                dk_ok = dk_raw is None or (isinstance(dk_raw, str) and dk_raw in PROVIDER_BY_DRIVER_KIND)
+                if not (isinstance(saved_target, dict) and dk_ok
+                        and isinstance(saved_target.get('providerInstanceId'), str)
+                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
+                    self.note(f'inflight/{it["id"]}',
+                              f'held malformed intent for {it["id"]} on {machine}: invalid saved target; '
+                              f'inspect {mk} and that machine\'s children before deleting {mk}')
+                    return 'unknown'
         # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
         if retry and saved_target is not None and parent == current and not hold:
             saved_tier = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else {}
-            saved_prov = (PROVIDER_BY_DRIVER_KIND.get(saved_target.get('driverKind'))
+            saved_dk = saved_target.get('driverKind')
+            saved_prov = ((PROVIDER_BY_DRIVER_KIND.get(saved_dk) if isinstance(saved_dk, str) else None)
                           or saved_tier.get('provider') or intent['item'].get('provider')
                           or infer_provider(saved_target.get('providerInstanceId')))
-            hold = self.usage(machine, saved_target['providerInstanceId'], saved_target.get('model') or '',
+            saved_model = saved_target.get('model') if isinstance(saved_target.get('model'), str) else ''
+            hold = self.usage(machine, saved_target['providerInstanceId'], saved_model,
                               saved_target if saved_prov == 'codex' else None,
-                              provider=(saved_prov if saved_prov in SUPPORTED_PROVIDERS else None))
+                              provider=(saved_prov if isinstance(saved_prov, str) and saved_prov in SUPPORTED_PROVIDERS else None),
+                              require_active=is_tiered)
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != current or bool(hold)
         if retry and not look_only:
@@ -3285,7 +3440,8 @@ class Filler:
             # A clear refusal: nothing started under this id (the server looks a started one up first).
             os.remove(mk)
             used_acct = (saved_target or {}).get('providerInstanceId') or self.accounts(intent['item'])[0]
-            then = self.refused(it['id'], machine, code, parent, used_acct)
+            used_model = (saved_target or {}).get('model') if isinstance(saved_target, dict) else None
+            then = self.refused(it['id'], machine, code, parent, used_acct, per_account=is_tiered, model=used_model)
             self.note(key, f'refused {it["id"]} on {machine}: {code}: {msg}; {then}')
             return code
         # No clear answer (a linked machine that stopped answering may have launched it): ask only there again.
@@ -3308,17 +3464,41 @@ class Filler:
         it = intent['item']
         tgt = intent.get('target') if isinstance(intent.get('target'), dict) else None
         tc = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else None
-        instance = (tc or {}).get('instance') or (tgt or {}).get('providerInstanceId') or self.accounts(it)[0]
-        eff_tgt = tgt if tgt is not None else self.target(it, intent['machine'], account=instance)
-        driver_kind = eff_tgt.get('driverKind')
-        provider = (PROVIDER_BY_DRIVER_KIND.get(driver_kind)
+        req_inst = (tc or {}).get('instance') or (tgt or {}).get('providerInstanceId') or self.accounts(it)[0]
+        eff_tgt = tgt if tgt is not None else self.target(it, intent['machine'], account=req_inst)
+        ans_inst = ans.get('providerInstanceId') if t3_codex_usage.valid_instance_id(ans.get('providerInstanceId')) else None
+        ans_dk = (ans.get('driverKind') if isinstance(ans.get('driverKind'), str)
+                  and ans['driverKind'] in PROVIDER_BY_DRIVER_KIND else None)
+        ans_model = ans.get('model').strip() if isinstance(ans.get('model'), str) and ans['model'].strip() else None
+        ans_options = valid_options_list(ans.get('options'), allow_bool=True) if 'options' in ans else None
+
+        instance = ans_inst or req_inst
+        tgt_dk = (eff_tgt.get('driverKind') if isinstance(eff_tgt.get('driverKind'), str)
+                  and eff_tgt['driverKind'] in PROVIDER_BY_DRIVER_KIND else None)
+        driver_kind = ans_dk or tgt_dk
+        ans_prov = infer_provider(ans_inst) if ans_inst else None
+        provider = ((PROVIDER_BY_DRIVER_KIND.get(ans_dk) if ans_dk else None)
+                    or (ans_prov if ans_prov in SUPPORTED_PROVIDERS else None)
+                    or (PROVIDER_BY_DRIVER_KIND.get(driver_kind) if driver_kind else None)
                     or (tc or {}).get('provider') or it.get('provider') or infer_provider(instance))
         if driver_kind is None and provider in DRIVER_KIND_BY_PROVIDER:
             driver_kind = DRIVER_KIND_BY_PROVIDER[provider]
-        model = eff_tgt.get('model') or (tc or {}).get('model') or it.get('model')
-        options = [dict(o) for o in eff_tgt['options']] if isinstance(eff_tgt.get('options'), list) else None
-        effort = effort_of_target(eff_tgt) or (tc or {}).get('effort') or it.get('effort')
-        family = canonical_family((tc or {}).get('family')) or infer_family(provider, model)
+        model = ans_model or eff_tgt.get('model') or (tc or {}).get('model') or it.get('model')
+        if ans_options is not None:
+            options = ans_options
+            effort = effort_of_options(options)
+            if effort is None:
+                # Preserve custom effortOptionId if T3 kept that option id with a resolved value
+                req_effort = (tc or {}).get('effort') or it.get('effort')
+                req_opts = valid_options_list(eff_tgt.get('options')) or []
+                if isinstance(req_effort, str) and req_effort.strip():
+                    req_eff_ids = [o['id'] for o in req_opts if o['value'] == req_effort.strip()]
+                    if len(req_eff_ids) == 1:
+                        effort = next((o['value'] for o in options if o['id'] == req_eff_ids[0]), None)
+        else:
+            options = [dict(o) for o in eff_tgt['options']] if isinstance(eff_tgt.get('options'), list) else None
+            effort = effort_of_target(eff_tgt) or (tc or {}).get('effort') or it.get('effort')
+        family = derive_model_family(model) or canonical_family((tc or {}).get('family')) or infer_family(provider, model)
         jk = (tc or {}).get('jobKind') or job_kind_of(it)
         chosen = {
             'provider': provider,
@@ -3340,13 +3520,15 @@ class Filler:
         rec = dict(it, taskId=ans['taskId'], childThreadId=ans.get('childThreadId'), machine=intent['machine'],
                    requestId=intent['requestId'], parentThreadId=intent.get('parentThreadId'),
                    startedAt=started_at, chosenModel=chosen)
-        if tc is not None:
+        if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
             rec['account'] = instance
             rec['provider'] = provider
             if model:
                 rec['model'] = model
             if effort:
                 rec['effort'] = effort
+            elif ans_options is not None:
+                rec.pop('effort', None)
         write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
         record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
         if intent.get('keep') and it.get('backlog'):
@@ -3390,6 +3572,8 @@ class Filler:
                 machine = intent['machine']
                 st = intent.get('stopped')
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if not isinstance(machine, str) or not machine:
                 continue
             iid = os.path.basename(path)[:-5]
             if stopped is None:
@@ -3435,6 +3619,23 @@ class Filler:
             except (OSError, ValueError, KeyError, TypeError):
                 self.log(f'removed broken intent marker {n}')
                 os.remove(path)
+                continue
+            if not isinstance(iid, str) or not iid or not isinstance(machine, str) or not machine:
+                self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
+                          f'inspect {path} before deleting it')
+                continue
+            if not isinstance(intent.get('requestId'), str) or not intent['requestId']:
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: missing or invalid '
+                          f'requestId; inspect {path} before deleting {path}')
+                continue
+            raw_parent = intent.get('parentThreadId')
+            if raw_parent is not None and not thread_id_ok(raw_parent):
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid parentThreadId; '
+                          f'inspect {path} before deleting {path}')
+                continue
+            if intent.get('from') is not None and not isinstance(intent.get('from'), str):
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid source path; '
+                          f'inspect {path} before deleting {path}')
                 continue
             done = os.path.join(self.started_dir, iid + '.json')
             src = self.source(intent)
@@ -3744,13 +3945,13 @@ class Filler:
                     continue
                 for inst in instances:
                     tgt = self.target_for_entry(entry, name, inst)
-                    r = self.held(it['id'], name, inst) or self.usage(
-                        name, inst, model, tgt if prov == 'codex' else None, provider=prov)
+                    r = self.held(it['id'], name, inst, model) or self.usage(
+                        name, inst, model, tgt if prov == 'codex' else None, provider=prov, require_active=True)
                     if r:
                         entry_reasons.append(r)
                         continue
                     tc = {'jobKind': jk, 'provider': prov, 'instance': inst, 'model': entry.get('model'),
-                          'effort': entry.get('effort'), 'family': entry['family']}
+                          'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
                     got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc)
                     if got == 'started':
@@ -3776,7 +3977,7 @@ class Filler:
                         active = [x for x in active if x != name]
                         entry_reasons.append(f'{name} refused {got}')
                         break
-                    if got.startswith('usage_'):
+                    if got.startswith('usage_') or got in ('provider_unavailable', 'model_unavailable'):
                         entry_reasons.append(f'{inst} on {name} refused {got}')
                         continue
                     backed = backed or self.hold_on(it, name, got)
@@ -4146,15 +4347,16 @@ def build_run_ledger_entry(rec):
     instance = chosen.get('providerInstanceId') or chosen.get('instance') or rec.get('account')
     if isinstance(instance, list):
         instance = instance[0] if instance else None
-    driver_kind = chosen.get('driverKind')
-    provider = (PROVIDER_BY_DRIVER_KIND.get(driver_kind)
+    driver_kind = chosen.get('driverKind') if isinstance(chosen.get('driverKind'), str) else None
+    provider = ((PROVIDER_BY_DRIVER_KIND.get(driver_kind) if driver_kind else None)
                 or chosen.get('provider') or rec.get('provider') or infer_provider(instance))
     if driver_kind is None and provider in DRIVER_KIND_BY_PROVIDER:
         driver_kind = DRIVER_KIND_BY_PROVIDER[provider]
     model = chosen.get('model') or rec.get('model')
-    effort = chosen.get('effort') or rec.get('effort')
     options = [dict(o) for o in chosen['options']] if isinstance(chosen.get('options'), list) else None
-    family = canonical_family(chosen.get('family')) or infer_family(provider, model)
+    effort = (chosen.get('effort') or effort_of_options(options)) if options is not None else (
+        chosen.get('effort') or rec.get('effort'))
+    family = derive_model_family(model) or canonical_family(chosen.get('family')) or infer_family(provider, model)
     jk = chosen.get('jobKind') or job_kind_of(rec)
     ledger = {
         'type': 'run',
@@ -4259,16 +4461,18 @@ def _run_metadata(rec):
     chosen = rec.get('chosenModel') if isinstance(rec.get('chosenModel'), dict) else {}
     inst = (chosen.get('providerInstanceId') or chosen.get('instance') or rec.get('providerInstanceId')
             or rec.get('instance') or (rec.get('account') if isinstance(rec.get('account'), str) else None))
-    dk = chosen.get('driverKind') or rec.get('driverKind')
-    prov = (PROVIDER_BY_DRIVER_KIND.get(dk) or chosen.get('provider') or rec.get('provider')
+    dk_raw = chosen.get('driverKind') or rec.get('driverKind')
+    dk = dk_raw if isinstance(dk_raw, str) else None
+    prov = ((PROVIDER_BY_DRIVER_KIND.get(dk) if dk else None) or chosen.get('provider') or rec.get('provider')
             or (infer_provider(inst) if inst else None))
     if dk is None and prov in DRIVER_KIND_BY_PROVIDER:
         dk = DRIVER_KIND_BY_PROVIDER[prov]
     mod = chosen.get('model') or rec.get('model')
-    eff = chosen.get('effort') or rec.get('effort')
     opts = chosen.get('options') if isinstance(chosen.get('options'), list) else (
         rec.get('options') if isinstance(rec.get('options'), list) else None)
-    fam = (canonical_family(chosen.get('family')) or canonical_family(rec.get('family'))
+    eff = (chosen.get('effort') or effort_of_options(opts)) if isinstance(chosen.get('options'), list) else (
+        chosen.get('effort') or rec.get('effort'))
+    fam = (derive_model_family(mod) or canonical_family(chosen.get('family')) or canonical_family(rec.get('family'))
            or (infer_family(prov, mod) if (prov or mod) else None))
     jk = chosen.get('jobKind') or job_kind_of(rec)
     rec_pr = rec.get('pr') if pr_number_ok(rec.get('pr')) else None
