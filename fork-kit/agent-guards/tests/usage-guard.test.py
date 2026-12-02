@@ -65,10 +65,14 @@ class UsageGuard(unittest.TestCase):
             }
             unsupported = {'unavailable': {'reason': 'unsupported'}}
             full = {'checkedAt': NOW.isoformat(), 'windows': [{'usedPercent': 100}]}
+            future_read = {'checkedAt': (NOW + datetime.timedelta(minutes=5)).isoformat(),
+                           'windows': [{'usedPercent': 10}]}
+            missing_pct = {'checkedAt': NOW.isoformat(), 'windows': [{'id': 'primary'}]}
             for instance, limit in (
                 ('codex_new', unsupported), ('codex_spent', unsupported), ('codex_old', unsupported),
                 ('codex_other_error', unsupported), ('codex_skewed', unsupported), ('codex_future', unsupported),
                 ('codex_unknown', {'unavailable': {'reason': 'error'}}), ('codex', full),
+                ('codex_ahead_clock', future_read), ('codex_missing_pct', missing_pct),
                 ('custom_instance', full), ('claudeAgent', full),
                 ('claudeAgent_alt', {'checkedAt': NOW.isoformat(), 'windows': [{'usedPercent': 10}]}),
             ):
@@ -86,6 +90,8 @@ class UsageGuard(unittest.TestCase):
                  {}, 'usage limit until'),
                 ('far future', delegate, {'target': {'providerInstanceId': 'codex_future'}}, {}, None),
                 ('unknown', delegate, {'target': {'providerInstanceId': 'codex_unknown'}}, {}, 'no usage reading'),
+                ('ahead of clock', delegate, {'target': {'providerInstanceId': 'codex_ahead_clock'}}, {}, 'ahead of clock'),
+                ('missing usedPercent', delegate, {'target': {'providerInstanceId': 'codex_missing_pct'}}, {}, 'corrupt'),
                 ('measured', delegate, {'target': {'providerInstanceId': 'codex'}}, {}, 'is full'),
                 ('model provider', launch, {'modelSelection': {'provider': 'codex', 'model': 'test-model'}},
                  {}, 'codex is full'),

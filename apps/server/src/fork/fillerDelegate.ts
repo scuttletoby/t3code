@@ -148,8 +148,24 @@ export const FillerNotifyInput = Schema.Struct({
 export type FillerNotifyInput = typeof FillerNotifyInput.Type;
 const decodeNotify = Schema.decodeUnknownOption(Schema.fromJsonString(FillerNotifyInput));
 
+export interface ResolvedOption {
+  readonly id: string;
+  readonly value: string | boolean;
+}
+
+export interface ResolvedSelection {
+  readonly providerInstanceId?: string;
+  readonly driverKind?: string;
+  readonly model?: string | null;
+  readonly options?: ReadonlyArray<ResolvedOption>;
+}
+
 export type StartAnswer =
-  | { readonly type: "started"; readonly taskId: string; readonly childThreadId: string | null }
+  | ({
+      readonly type: "started";
+      readonly taskId: string;
+      readonly childThreadId: string | null;
+    } & ResolvedSelection)
   | { readonly type: "refused"; readonly code: string; readonly message: string };
 
 export interface FillerParent {
@@ -290,6 +306,51 @@ const FailureJson = Schema.fromJsonString(
 );
 const decodeFailureText = Schema.decodeUnknownOption(FailureJson);
 
+const parseResolvedOptions = (raw: unknown): ReadonlyArray<ResolvedOption> | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<ResolvedOption> = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.id !== "string" ||
+      (typeof obj.value !== "string" && typeof obj.value !== "boolean")
+    ) {
+      return undefined;
+    }
+    out.push({ id: obj.id, value: obj.value });
+  }
+  return out;
+};
+
+const selectionOfSubagent = (task: {
+  readonly driver?: string | undefined;
+  readonly providerInstanceId?: string | undefined;
+  readonly model?: string | null | undefined;
+  readonly modelSelection?:
+    | {
+        readonly instanceId?: string | undefined;
+        readonly model?: string | undefined;
+        readonly options?:
+          | ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>
+          | undefined;
+      }
+    | undefined;
+}): ResolvedSelection => {
+  const sel = task.modelSelection;
+  const providerInstanceId = sel?.instanceId ?? task.providerInstanceId;
+  const driverKind =
+    typeof task.driver === "string" && task.driver !== "remote" ? task.driver : undefined;
+  const model = sel?.model ?? task.model;
+  const options = sel !== undefined ? parseResolvedOptions(sel.options ?? []) : undefined;
+  return {
+    ...(typeof providerInstanceId === "string" ? { providerInstanceId } : {}),
+    ...(driverKind === undefined ? {} : { driverKind }),
+    ...(typeof model === "string" || model === null ? { model } : {}),
+    ...(options === undefined ? {} : { options }),
+  };
+};
+
 /**
  * One `delegate_task` answer, read from its tool result. A refusal (its "return"-mode failure) carries no
  * structuredContent: the MCP server writes the encoded OrchestratorMcpFailure as the text content, so its code is
@@ -313,10 +374,23 @@ export function startAnswerOf(result: McpSchema.CallToolResult): StartAnswer {
     }
     return refused("orchestration_error", text || "delegate_task refused");
   }
+  const providerInstanceId =
+    typeof content.providerInstanceId === "string" ? content.providerInstanceId : undefined;
+  const driverKind =
+    typeof content.driverKind === "string" && content.driverKind !== "remote"
+      ? content.driverKind
+      : undefined;
+  const model =
+    typeof content.model === "string" || content.model === null ? content.model : undefined;
+  const options = parseResolvedOptions(content.options);
   return {
     type: "started",
     taskId: content.taskId,
     childThreadId: typeof content.childThreadId === "string" ? content.childThreadId : null,
+    ...(providerInstanceId === undefined ? {} : { providerInstanceId }),
+    ...(driverKind === undefined ? {} : { driverKind }),
+    ...(model === undefined ? {} : { model }),
+    ...(options === undefined ? {} : { options }),
   };
 }
 
@@ -417,6 +491,12 @@ const handleStart = Effect.fn("FillerDelegate.handleStart")(function* (
       state: "started",
       taskId: answer.taskId,
       childThreadId: answer.childThreadId,
+      ...(answer.providerInstanceId === undefined
+        ? {}
+        : { providerInstanceId: answer.providerInstanceId }),
+      ...(answer.driverKind === undefined ? {} : { driverKind: answer.driverKind }),
+      ...(answer.model === undefined ? {} : { model: answer.model }),
+      ...(answer.options === undefined ? {} : { options: answer.options }),
     });
   }
   return json(answer.code === "parent_missing" ? 404 : 409, {
@@ -646,7 +726,12 @@ const makeWorld = (
       for (const { taskId } of commands) {
         const found = subagents.find((t) => t.id === taskId && t.origin === "app_owned");
         if (found !== undefined) {
-          return { type: "started", taskId: found.id, childThreadId: found.childThreadId } as const;
+          return {
+            type: "started",
+            taskId: found.id,
+            childThreadId: found.childThreadId,
+            ...selectionOfSubagent(found),
+          } as const;
         }
       }
       for (const { commandId } of commands) {
@@ -677,7 +762,7 @@ const makeWorld = (
       return refused("orchestration_error", "this server's MCP tools are not ready yet");
     }
     const scope = yield* parentScope(parent);
-    return yield* mcp
+    const answer = yield* mcp
       .callTool({
         name: "delegate_task",
         arguments: encodeDelegate(task) as Record<string, unknown>,
@@ -695,6 +780,25 @@ const makeWorld = (
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, serverClient),
       );
+    if (
+      answer.type !== "started" ||
+      (answer.providerInstanceId !== undefined &&
+        answer.driverKind !== undefined &&
+        answer.model !== undefined &&
+        answer.options !== undefined)
+    ) {
+      return answer;
+    }
+    // Fill any resolved selection fields omitted by delegate_task (e.g. driverKind, or remote task options)
+    // from the parent's recorded subagent projection; keep delegate_task's own values when both are present.
+    return yield* threads.getThreadRecords(parent.threadId, ["subagents"]).pipe(
+      Effect.map(({ subagents }): StartAnswer => {
+        const found = subagents.find((t) => t.id === answer.taskId && t.origin === "app_owned");
+        if (found === undefined) return answer;
+        return { ...selectionOfSubagent(found), ...answer };
+      }),
+      Effect.orElseSucceed((): StartAnswer => answer),
+    );
   }),
   wake: Effect.fn("FillerDelegate.wake")(
     function* (parent: FillerParent, requestId: string, text: string) {
