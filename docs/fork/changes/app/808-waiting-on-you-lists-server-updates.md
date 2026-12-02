@@ -1,0 +1,5 @@
+- Change: Waiting on you also lists the T3 updates that wait on the owner: each connected machine whose server is behind this app, whose update is running, or whose last update failed while the server is still not on that version, with the step and upstream's own Update (Retry, or copy-the-command) button. The rows stay until the versions match, also after upstream's composer banner was dismissed.
+- Why: A server behind the app waits on the owner; upstream's banner can be dismissed and then nothing shows it (#808 row 7, part 2).
+- Setting: `client.ownerQuestionsPage`
+- Default: on (owner decision)
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)
