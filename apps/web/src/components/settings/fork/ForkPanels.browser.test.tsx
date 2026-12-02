@@ -334,4 +334,44 @@ describe("ForkSettingsPanel", () => {
       handoff: { ...initial, threads: {} },
     });
   });
+
+  it("opens Advanced and focuses the mounted row when a settings search targets an advanced row", async () => {
+    setup({});
+    await using screen = await render(<ForkSettingsPanel />, {
+      router: "/settings/fork#playtest",
+    });
+
+    const advanced = screen.getByRole("button", { name: /^Advanced Models,/ });
+    await expect.element(advanced).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByRole("heading", { name: "Playtest sessions" })).toBeVisible();
+    await vi.waitFor(() => {
+      expect(document.activeElement?.id).toBe("playtest");
+    });
+  });
+
+  it("clarifies the agent slots switch accessible name when mode is enforce with typed limits off", async () => {
+    setup({ agentSlots: { enabled: false, mode: "enforce" } });
+    await using screen = await render(<ForkSettingsPanel />);
+
+    const toggle = screen.getByRole("switch", {
+      name: "Apply typed agent slot limits (capacity rule stays active)",
+    });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).not.toBeChecked();
+  });
+
+  it("preserves Same as above for legacy omitted handoff.roles when changing ordinary mode", async () => {
+    setup({ handoff: { mode: "off", sizeTokens: 100_000 } });
+    await using screen = await render(<ForkSettingsPanel />);
+
+    const rolesTrigger = screen.getByRole("combobox", { name: "Handoff mode for role threads" });
+    await expect.element(rolesTrigger).toHaveTextContent("Same as above");
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode" }));
+    await userEvent.click(page.getByRole("option", { name: "Handoff" }));
+    const savedHandoff = (state.update.mock.calls[0]![0] as { handoff: Record<string, unknown> })
+      .handoff;
+    expect(savedHandoff.mode).toBe("handoff");
+    expect("roles" in savedHandoff).toBe(false);
+  });
 });

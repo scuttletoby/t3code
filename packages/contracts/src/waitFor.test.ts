@@ -60,12 +60,12 @@ describe("wait settings", () => {
     expect(DEFAULT_SERVER_SETTINGS.agentSlots.minFreeMemoryMb).toBe(1024);
   });
 
-  it("preserves legacy mode and zero limit defaults for saved sparse agentSlots blocks", () => {
+  it("preserves legacy omitted mode and zero limit defaults for saved sparse agentSlots blocks", () => {
     const legacyFixed = decodeServerSettings({
       agentSlots: { enabled: true, maxPerMachine: 4 },
     }).agentSlots;
     expect(legacyFixed.enabled).toBe(true);
-    expect(legacyFixed.mode).toBe("fixed");
+    expect(legacyFixed.mode).toBeUndefined();
     expect(legacyFixed.maxPerMachine).toBe(4);
     expect(legacyFixed.minFreeMemoryMb).toBe(0);
 
@@ -73,7 +73,7 @@ describe("wait settings", () => {
       agentSlots: { enabled: false },
     }).agentSlots;
     expect(legacyOffEnforce.enabled).toBe(false);
-    expect(legacyOffEnforce.mode).toBe("enforce");
+    expect(legacyOffEnforce.mode).toBeUndefined();
     expect(legacyOffEnforce.maxPerMachine).toBe(0);
     expect(legacyOffEnforce.minFreeMemoryMb).toBe(0);
 

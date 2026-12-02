@@ -30,6 +30,7 @@ import { CommitTextField } from "./CommitTextField";
 import { BoundedNumberField, ForkRow, useSubRowReset } from "./ForkRow";
 import {
   HANDOFF_MODE_OPTIONS,
+  HANDOFF_ROLES_INHERIT_LABEL,
   type HandoffRolesChoice,
   boundHandoffTokens,
   formatArgvLines,
@@ -53,7 +54,7 @@ const SOURCE_LABELS: Record<HandoffSource, string> = {
   command: "A command",
 };
 
-/** HO6: the mode of a thread holding a role. */
+/** HO6: the mode of a thread holding a role; "Same as above" leaves it to the mode. */
 function RolesSelect({
   value,
   onChange,
@@ -76,6 +77,9 @@ function RolesSelect({
         <SelectValue>{handoffRolesLabel(value)}</SelectValue>
       </SelectTrigger>
       <SelectPopup align="end" alignItemWithTrigger={false}>
+        <SelectItem hideIndicator value="inherit">
+          {HANDOFF_ROLES_INHERIT_LABEL}
+        </SelectItem>
         {HANDOFF_MODE_OPTIONS.map((option) => (
           <SelectItem hideIndicator key={option.value} value={option.value}>
             {option.label}
@@ -185,14 +189,16 @@ export function HandoffPrimaryRows({ isProjectScope }: { readonly isProjectScope
           (!isProjectScope && shown.roles !== DEFAULT_HANDOFF_SETTINGS.roles ? (
             <SettingResetButton
               ariaLabel="Reset role threads handoff mode to default"
-              onClick={() => save({ ...shown, roles: DEFAULT_HANDOFF_SETTINGS.roles })}
+              onClick={() =>
+                save(withRolesMode(shown, DEFAULT_HANDOFF_SETTINGS.roles ?? "inherit"))
+              }
             />
           ) : null)
         }
         description={`Mode for the assistant and each project's orchestrator. A thread's own choice still wins. ${defaultIs("handoffRoles")}`}
         control={
           <RolesSelect
-            value={shown.roles}
+            value={shown.roles ?? "inherit"}
             onChange={(choice) => save(withRolesMode(shown, choice))}
           />
         }

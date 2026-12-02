@@ -207,6 +207,15 @@ export function agentSlotsSummary(settings: AgentSlotsSettings): string {
   return parts.length === 0 ? "On, no limit set" : `On: ${parts.join(" · ")}`;
 }
 
+export function agentSlotsSwitchLabel(settings: AgentSlotsSettings, mixed = false): string {
+  if (!mixed && agentSlotsMode(settings) === "enforce") {
+    return settings.enabled
+      ? "Limit running agents with typed caps (capacity rule also active)"
+      : "Apply typed agent slot limits (capacity rule stays active)";
+  }
+  return "Limit running agents";
+}
+
 export function agentSlotsDescription(settings: AgentSlotsSettings): string {
   const enforce = agentSlotsMode(settings) === "enforce";
   if (!settings.enabled) {

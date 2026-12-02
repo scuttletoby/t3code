@@ -75,7 +75,7 @@ import {
   UsagePacingLowerEffort,
 } from "./usagePacing.ts";
 import {
-  AgentSlotsSettingsFromSettingsFile,
+  AgentSlotsSettings,
   AgentSlotsSettingsPatch,
   DEFAULT_AGENT_SLOTS_SETTINGS,
   WaitChecks,
@@ -148,7 +148,7 @@ export const ForkServerSettingsFields = {
   /** Named check commands for waits; only settings can add one. Bad entries are dropped on read. */
   waitChecks: WaitChecksFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Agent slot limits on `delegate_task`; on in `observe` mode with typed defaults on fresh installs. */
-  agentSlots: AgentSlotsSettingsFromSettingsFile.pipe(
+  agentSlots: AgentSlotsSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_SLOTS_SETTINGS)),
   ),
   /** Never more often than `providerHealthRefreshInterval`; 0 turns it off. */

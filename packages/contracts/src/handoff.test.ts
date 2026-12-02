@@ -51,25 +51,29 @@ describe("handoff settings", () => {
     expect(encode(decodeHandoff({ ...ON, source: "none" }))).toMatchObject({ source: "none" });
   });
 
-  it("preserves legacy role fallback and no-source writer on saved server and project profiles", () => {
-    // Saved server profile with mode off and custom size keeps role threads off and source none.
+  it("preserves legacy omitted roles ('Same as above') and no-source writer on saved server and project profiles", () => {
+    // Saved server profile with mode off and custom size keeps roles omitted (follows mode) and source none.
     const savedOff = readFile({ mode: "off", sizeTokens: 100_000 });
     expect(savedOff.mode).toBe("off");
-    expect(savedOff.roles).toBe("off");
+    expect(savedOff.roles).toBeUndefined();
     expect(savedOff.source).toBe("none");
     expect(savedOff.sizeTokens).toBe(100_000);
-    expect(resolveHandoffSettings(savedOff, undefined, "t-role", true).mode).toBe("off");
+    expect(resolveHandoffSettings(savedOff, undefined, "t-role", "orchestrator").mode).toBe("off");
+    expect(
+      resolveHandoffSettings({ ...savedOff, mode: "handoff" }, undefined, "t-role", "orchestrator")
+        .mode,
+    ).toBe("handoff");
 
     // Saved project override without roles falls back to the project's own mode, not server's roles.
     const serverDefault = readFile(undefined);
     const projectCompact = decodeServer({
       projectSettingsOverrides: { p: { handoff: { mode: "compact" } } },
     }).projectSettingsOverrides["p" as never]?.handoff;
-    expect(projectCompact?.roles).toBe("compact");
+    expect(projectCompact?.roles).toBeUndefined();
     expect(projectCompact?.source).toBe("none");
-    expect(resolveHandoffSettings(serverDefault, projectCompact, "t-role", true).mode).toBe(
-      "compact",
-    );
+    expect(
+      resolveHandoffSettings(serverDefault, projectCompact, "t-role", "orchestrator").mode,
+    ).toBe("compact");
   });
 
   it("reads a good value as written", () => {
@@ -152,7 +156,12 @@ describe("handoff settings", () => {
     const assistant = (handoff: HandoffSettings, threadId = "t2") =>
       resolveHandoffSettings(handoff, undefined, threadId, "assistant");
     expect(assistant(DEFAULT_HANDOFF_SETTINGS)).toEqual({
-      settings: { ...DEFAULT_HANDOFF_SETTINGS, source: "none", sizeTokens: 60_000, idleTokens: 30_000 },
+      settings: {
+        ...DEFAULT_HANDOFF_SETTINGS,
+        source: "none",
+        sizeTokens: 60_000,
+        idleTokens: 30_000,
+      },
       mode: "handoff",
     });
     const low = decodeHandoff({ sizeTokens: 40_000, idleTokens: 0, source: "agent" });

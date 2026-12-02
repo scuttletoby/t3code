@@ -133,6 +133,7 @@ describe("CalmSidebarSettings", () => {
 
   it("lists each role, marks the one whose thread is missing, and Remove clears that one alone", async () => {
     setup({
+      assistant: { enabled: false },
       threadRoles: {
         assistant: "gone",
         orchestrators: { "project-game": "lead", "project-site": "lead" },

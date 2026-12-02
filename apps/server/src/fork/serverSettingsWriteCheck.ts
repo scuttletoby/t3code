@@ -1,9 +1,9 @@
 /**
- * Fork: the server's save check for fork settings. A refused save fails with upstream's
- * `ServerSettingsError` (operation `normalize`), its cause a `ForkSettingsWriteError` with the fix.
- * The settings file calls `check` in its write path and `withCheck` in its test layer.
+ * Fork: the server's save check and sparse-write helper for fork settings. A refused save fails
+ * with `ServerSettingsError` (`normalize`), its cause a `ForkSettingsWriteError`. `keepSparse`
+ * preserves reload semantics for `handoff` and `agentSlots` without overwriting managed defaults.
  */
-import { type ServerSettings, ServerSettingsError } from "@t3tools/contracts";
+import { ServerSettings, ServerSettingsError } from "@t3tools/contracts";
 import {
   ForkSettingsWriteError,
   forkSettingsWriteProblem,
@@ -12,12 +12,91 @@ import {
 } from "@t3tools/shared/forkSettingsPatch";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
+import type { ManagedSettings } from "../policy/managedSettings.ts";
 import { assistantPointerSaveProblem } from "./assistantKeep.ts";
 import { handoffCommandSaveProblem } from "./handoff/handoffCommandSaveCheck.ts";
 import { threadRolePassSaveProblem } from "./threadRolePass.ts";
 import { threadRolesSaveProblem } from "./threadRoleTargets.ts";
+
+const SPARSE_DEFAULT_KEYS = ["handoff", "agentSlots"] as const;
+type SparseDefaultKey = (typeof SPARSE_DEFAULT_KEYS)[number];
+
+const decodeSparseHandoff = Schema.decodeUnknownSync(
+  Schema.Struct({ handoff: ServerSettings.fields.handoff }),
+);
+const decodeSparseAgentSlots = Schema.decodeUnknownSync(
+  Schema.Struct({ agentSlots: ServerSettings.fields.agentSlots }),
+);
+
+const SPARSE_FIELD_DECODERS: {
+  readonly [K in SparseDefaultKey]: (input: unknown) => ServerSettings[K];
+} = {
+  handoff: (input) => decodeSparseHandoff(input).handoff,
+  agentSlots: (input) => decodeSparseAgentSlots(input).agentSlots,
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const jsonEqual = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return (
+      left.length === right.length && left.every((item, index) => jsonEqual(item, right[index]))
+    );
+  }
+  if (!isRecord(left) || !isRecord(right)) return false;
+  const leftKeys = Object.keys(left).filter((key) => left[key] !== undefined);
+  const rightKeys = Object.keys(right).filter((key) => right[key] !== undefined);
+  return (
+    leftKeys.length === rightKeys.length &&
+    leftKeys.every((key) => jsonEqual(left[key], right[key]))
+  );
+};
+
+/**
+ * Re-attaches only fields stripped by `stripDefaultServerSettings` whose omission would decode to
+ * a different value on reload under `managed.withDefaults` (for fork blocks whose fresh absent-key
+ * defaults differ from their legacy sparse-object field defaults: `handoff` and `agentSlots`).
+ * Inherited managed policy defaults stay omitted, and schema encoders stay pure identity functions.
+ */
+export const keepSparse = Effect.fn("ForkSettingsWrite.keepSparse")(function* (
+  stripped: unknown,
+  settings: ServerSettings,
+  managed: ManagedSettings,
+  readStored: Effect.Effect<unknown, ServerSettingsError>,
+) {
+  if (!isRecord(stripped)) return;
+  const effective =
+    managed.keepStored === undefined
+      ? stripped
+      : managed.keepStored(stripped, settings, yield* readStored, () => false);
+  if (!isRecord(effective)) return;
+
+  for (const key of SPARSE_DEFAULT_KEYS) {
+    const target = settings[key] as unknown as Record<string, unknown>;
+    const candidate = effective[key];
+    const probe = candidate === undefined ? {} : { [key]: candidate };
+    const decoded = SPARSE_FIELD_DECODERS[key](managed.withDefaults(probe));
+    if (jsonEqual(decoded, target)) continue;
+
+    // Presence switches decoding from the fresh absent-key default to the legacy struct defaults.
+    const baseEffective = isRecord(candidate) ? { ...candidate } : {};
+    const decodedPresent = SPARSE_FIELD_DECODERS[key](
+      managed.withDefaults({ [key]: baseEffective }),
+    ) as unknown as Record<string, unknown>;
+    const baseStripped = isRecord(stripped[key]) ? { ...stripped[key] } : {};
+    for (const field of Object.keys(target)) {
+      if (target[field] !== undefined && !jsonEqual(decodedPresent[field], target[field])) {
+        baseStripped[field] = target[field];
+      }
+    }
+    stripped[key] = baseStripped;
+  }
+});
 
 /** Fails when saving `next` over `current` would bring in a fork setting or interval that cannot apply. */
 export const check = Effect.fn("ForkSettingsWrite.check")(function* (

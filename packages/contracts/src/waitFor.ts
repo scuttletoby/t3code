@@ -235,52 +235,6 @@ export const DEFAULT_AGENT_SLOTS_SETTINGS: AgentSlotsSettings = {
   startGraceSeconds: 30,
 };
 
-/**
- * The settings file's `agentSlots` block. Preserves legacy defaults on saved sparse objects
- * (`enabled: false`, `maxPerMachine: 0`, `minFreeMemoryMb: 0`, omitted `mode` -> `fixed` while
- * `enabled` and `enforce` while off) while re-attaching stripped fresh-default fields on sparse
- * writes so edits and off-switches never flip back to legacy semantics on reload.
- */
-export const AgentSlotsSettingsFromSettingsFile = Schema.Unknown.pipe(
-  Schema.decodeTo(
-    AgentSlotsSettings,
-    SchemaTransformation.transform({
-      decode: (raw: unknown): typeof AgentSlotsSettings.Encoded => {
-        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-          return raw as typeof AgentSlotsSettings.Encoded;
-        }
-        const record = raw as Record<string, unknown>;
-        if (record.mode !== undefined) {
-          return raw as typeof AgentSlotsSettings.Encoded;
-        }
-        return {
-          ...record,
-          mode: record.enabled === true ? "fixed" : "enforce",
-        } as typeof AgentSlotsSettings.Encoded;
-      },
-      encode: (settings: typeof AgentSlotsSettings.Encoded): unknown => {
-        if (typeof settings === "object" && settings !== null && !Array.isArray(settings)) {
-          const record = settings as Record<string, unknown>;
-          return {
-            ...record,
-            ...(record.enabled === undefined
-              ? { enabled: DEFAULT_AGENT_SLOTS_SETTINGS.enabled }
-              : {}),
-            ...(record.mode === undefined ? { mode: DEFAULT_AGENT_SLOTS_SETTINGS.mode } : {}),
-            ...(record.maxPerMachine === undefined
-              ? { maxPerMachine: DEFAULT_AGENT_SLOTS_SETTINGS.maxPerMachine }
-              : {}),
-            ...(record.minFreeMemoryMb === undefined
-              ? { minFreeMemoryMb: DEFAULT_AGENT_SLOTS_SETTINGS.minFreeMemoryMb }
-              : {}),
-          };
-        }
-        return settings as unknown;
-      },
-    }),
-  ),
-);
-
 const PositiveIntPatch = Schema.optionalKey(PositiveInt);
 const NonNegativeIntPatch = Schema.optionalKey(NonNegativeInt);
 

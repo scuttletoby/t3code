@@ -49,6 +49,7 @@ import {
   agentSlotAccountRows,
   agentSlotsDescription,
   agentSlotsSummary,
+  agentSlotsSwitchLabel,
   emptyWaitCheckDraft,
   parseWaitCheckDraft,
   targetsDiffer,
@@ -528,7 +529,7 @@ function AgentSlotsSection({ updateSettings }: { readonly updateSettings: Update
             mixed={enabledMixed}
             checked={enabledMixed ? false : slots.enabled}
             onCheckedChange={(checked) => updateSettings(patch({ enabled: Boolean(checked) }))}
-            aria-label="Limit running agents"
+            aria-label={agentSlotsSwitchLabel(slots, enabledMixed)}
           />
         }
       />
@@ -679,7 +680,7 @@ export function AgentSlotsPrimaryRow() {
           mixed={enabledMixed}
           checked={enabledMixed ? false : slots.enabled}
           onCheckedChange={(checked) => updateSettings(patch({ enabled: Boolean(checked) }))}
-          aria-label="Limit running agents"
+          aria-label={agentSlotsSwitchLabel(slots, enabledMixed)}
         />
       }
     />

@@ -254,8 +254,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     key: "assistant",
     default: { enabled: true },
     off: false,
-    reason:
-      "On by default: T3 makes and keeps one assistant thread, matching the working setup.",
+    reason: "On by default: T3 makes and keeps one assistant thread, matching the working setup.",
     decidedIn: "#1556",
   },
   {

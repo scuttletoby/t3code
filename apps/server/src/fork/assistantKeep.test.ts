@@ -295,7 +295,10 @@ describe("assistant keeper", () => {
   it.effect("while on, only the keeper moves or clears the pointer; off, a person may", () =>
     Effect.gen(function* () {
       const on = decodeSettings({ assistant: { enabled: true }, threadRoles: { assistant: "a" } });
-      const off = decodeSettings({ threadRoles: { assistant: "a" } });
+      const off = decodeSettings({
+        assistant: { enabled: false },
+        threadRoles: { assistant: "a" },
+      });
       const moved = (base: ServerSettings, assistant: string | null) =>
         applyServerSettingsPatch(base, {
           threadRoles: { assistant: assistant === null ? null : ThreadId.make(assistant) },
@@ -323,7 +326,7 @@ describe("assistant keeper", () => {
 describe("the kept assistant's thread", () => {
   it("refuses archive, delete, settle and rename of the assistant while it is on", () => {
     const on = decodeSettings({ assistant: { enabled: true }, threadRoles: { assistant: "a" } });
-    const off = decodeSettings({ threadRoles: { assistant: "a" } });
+    const off = decodeSettings({ assistant: { enabled: false }, threadRoles: { assistant: "a" } });
     const command = (type: string, extra: object = {}, threadId = "a") =>
       ({ type, commandId: "c", threadId, ...extra }) as unknown as OrchestrationV2ServerCommand;
     const rows: ReadonlyArray<[OrchestrationV2ServerCommand, ServerSettings, string | null]> = [

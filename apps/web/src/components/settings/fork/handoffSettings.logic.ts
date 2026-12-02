@@ -35,17 +35,21 @@ export const HANDOFF_MODE_OPTIONS: ReadonlyArray<{
 export const handoffModeLabel = (mode: HandoffMode) =>
   HANDOFF_MODE_OPTIONS.find((option) => option.value === mode)?.label ?? mode;
 
-/** The roles row's choice: a handoff mode. */
-export type HandoffRolesChoice = HandoffMode;
+/** The roles row's choice: a mode, or `inherit` (no `roles`: the mode above decides). */
+export type HandoffRolesChoice = HandoffMode | "inherit";
 
-export const handoffRolesLabel = (choice: HandoffRolesChoice) => handoffModeLabel(choice);
+export const HANDOFF_ROLES_INHERIT_LABEL = "Same as above";
 
-/** The whole new value with the roles mode set. */
+export const handoffRolesLabel = (choice: HandoffRolesChoice) =>
+  choice === "inherit" ? HANDOFF_ROLES_INHERIT_LABEL : handoffModeLabel(choice);
+
+/** The whole new value with the roles mode set, or removed with `inherit`. */
 export function withRolesMode(
   settings: HandoffSettings,
   choice: HandoffRolesChoice,
 ): HandoffSettings {
-  return { ...settings, roles: choice };
+  const { roles: _old, ...rest } = settings;
+  return choice === "inherit" ? rest : { ...rest, roles: choice };
 }
 
 /**

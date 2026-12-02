@@ -108,16 +108,20 @@ const isHandoffSettings = Schema.is(HandoffSettings);
 describe("the role threads' mode (HO6)", () => {
   const base = DEFAULT_HANDOFF_SETTINGS;
 
-  it("sets the roles mode as a save the server takes", () => {
+  it("sets and clears the roles mode as a save the server takes", () => {
     const off = withRolesMode(base, "off");
     expect(off.roles).toBe("off");
     expect(isHandoffSettings(off)).toBe(true);
-    const back = withRolesMode(off, "handoff");
+    const inherited = withRolesMode(off, "inherit");
+    expect(inherited.roles).toBeUndefined();
+    expect(isHandoffSettings(inherited)).toBe(true);
+    const back = withRolesMode(inherited, "handoff");
     expect(back.roles).toBe("handoff");
     expect(back).toEqual(base);
   });
 
-  it("labels the choice", () => {
+  it("labels the choice, including Same as above", () => {
+    expect(handoffRolesLabel("inherit")).toBe("Same as above");
     expect(handoffRolesLabel("off")).toBe("Off");
     expect(handoffRolesLabel("handoff")).toBe("Handoff");
   });
