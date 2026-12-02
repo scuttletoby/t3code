@@ -74,6 +74,7 @@ PRINT_EVERY = 60
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
+MAX_PEAK_MB = 1 << 30       # discard impossible/corrupt peak samples in peaks.json before float conversion
 STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
 WAITS_KEEP_LINES = 5000
 WAITS_MAX_BYTES = 1 << 20
@@ -623,12 +624,12 @@ class Queue:
         lock_deadline = max(start + wait_limit, start + LOCK_MIN)
         t = None
         admitted = False
+        progress_at = start
         try:
             with _Locked(self, lock_deadline):
                 t = self.create(kind, mb, scope, cmd, step)
             last, last_print = None, None
             best_pos = best_room = None
-            progress_at = start
             while True:
                 self.box.refresh()                      # may ask systemd: outside the lock
                 step_deadline = max(start + wait_s, start + LOCK_MIN)
@@ -694,7 +695,14 @@ class Queue:
         except LockBusy as e:
             self.sigs = None
             release(self, t)
-            raise GaveUp(f'gave up after waiting {_dur(self.monotonic() - start)}: {e}') from None
+            now = self.monotonic()
+            waited = now - start
+            stalled = now - progress_at
+            is_stalled = stall_s is not None and waited < wait_s and stalled >= stall_s
+            self.log(kind, mb, waited, 'stalled' if is_stalled else 'gave-up', prune=False)
+            if is_stalled:
+                raise GaveUp(f'gave up after waiting {_dur(waited)} (stalled {_dur(stalled)}): {e}') from None
+            raise GaveUp(f'gave up after waiting {_dur(waited)}: {e}') from None
         except BaseException:
             self.sigs = None
             release(self, t)
@@ -706,8 +714,9 @@ class Queue:
 
     # ----- wait log -----
 
-    def log(self, kind, mb, waited, outcome):
-        """One line per job in the wait log (under the queue lock: lines never mix, pruning never loses one)."""
+    def log(self, kind, mb, waited, outcome, prune=True):
+        """One line per job in the wait log (under the queue lock: lines never mix, pruning never loses one;
+        prune=False appends without pruning when the queue lock could not be taken)."""
         d = self.box.state_dir
         try:
             os.makedirs(d, mode=0o700, exist_ok=True)
@@ -720,7 +729,7 @@ class Queue:
                 size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
-            if size > WAITS_MAX_BYTES:
+            if prune and size > WAITS_MAX_BYTES:
                 with open(path, encoding='utf-8', errors='replace') as f:
                     keep = f.readlines()[-WAITS_KEEP_LINES:]
                 _replace(path, ''.join(keep))
@@ -974,7 +983,7 @@ def load_peaks(state_dir, out=say):
     kinds = {}
     for k, runs in data['kinds'].items():
         if isinstance(k, str) and KIND_RE.match(k) and isinstance(runs, list):
-            kinds[k] = [r for r in runs if type(r) is int and r > 0][-LEARN_KEEP:]
+            kinds[k] = [r for r in runs if type(r) is int and 0 < r <= MAX_PEAK_MB][-LEARN_KEEP:]
     steps = {}
     raw = data.get('steps')
     for k, mine in (raw.items() if isinstance(raw, dict) else ()):
@@ -984,8 +993,8 @@ def load_peaks(state_dir, out=say):
             if not (isinstance(step, str) and STEP_RE.match(step) and isinstance(s, dict)
                     and isinstance(s.get('runs'), list)):
                 continue
-            runs = [r for r in s['runs'] if isinstance(r, list) and len(r) == 2 and type(r[0]) is int and r[0] > 0
-                    and r[1] in (0, 1) and type(r[1]) is int][-LEARN_KEEP:]
+            runs = [r for r in s['runs'] if isinstance(r, list) and len(r) == 2 and type(r[0]) is int
+                    and 0 < r[0] <= MAX_PEAK_MB and r[1] in (0, 1) and type(r[1]) is int][-LEARN_KEEP:]
             at = s.get('at') if isinstance(s.get('at'), (int, float)) and not isinstance(s.get('at'), bool) else 0
             if runs:
                 steps.setdefault(k, {})[step] = {'runs': runs, 'at': at}

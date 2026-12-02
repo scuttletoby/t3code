@@ -1356,6 +1356,12 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(hq.GaveUp):
             self.q.enter('test.heavy', heavy_mb, 'heavy.scope', 'x', 0)
 
+        # Out-of-range corrupt peak samples are ignored cleanly rather than overflowing float conversion.
+        with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test.corrupt': [10 ** 400], 'test.mixed': [10 ** 400, 1718]}}, f)
+        self.assertEqual(self.q.reservation('test.corrupt', 768)[0], 768)
+        self.assertEqual(self.q.reservation('test.mixed', 768)[0], 2048)
+
     def test_stall_gives_up_when_position_and_room_stop_improving(self):
         hq = self.hq()
         self.host.set_slice(used_mb=4000)                   # room 608 MB; small noise (< 64 MB) is not progress
@@ -1390,6 +1396,32 @@ class QueueTests(unittest.TestCase):
         t = self.q.enter('test.heavy', 2048, 's2.scope', 'x', 600, stall_s=20)
         hq.release(self.q, t)
         self.assertGreaterEqual(self.clock.t - start, 42)
+
+        # Stalling while waiting on a contended queue lock still records a 'stalled' give-up in heavy waits.
+        self.clock.hooks.clear()
+        self.host.set_slice(used_mb=4000)
+        held_fd = [None]
+        lock_start = self.clock.t
+
+        def hold_lock(c):
+            if held_fd[0] is None and c.t - lock_start >= 1:
+                fd = os.open(os.path.join(self.host.box.queue_dir, 'lock'), os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                held_fd[0] = fd
+
+        self.clock.hooks.append(hold_lock)
+        try:
+            with self.assertRaises(hq.GaveUp) as cm:
+                self.q.enter('test.heavy', 2048, 's3.scope', 'x', 600, stall_s=20)
+            self.assertIn('queue lock', str(cm.exception))
+            self.assertIn('stalled', str(cm.exception))
+        finally:
+            self.clock.hooks.clear()
+            if held_fd[0] is not None:
+                os.close(held_fd[0])
+        self.assertEqual(self.host.files(), [])
+        self.assertEqual(self.host.log()[-1]['outcome'], 'stalled')
+        self.assertEqual(hq.waits(self.host.state, 1, self.clock.now())[0]['gaveUp'], 2)
 
 
 class CommandLine(unittest.TestCase):

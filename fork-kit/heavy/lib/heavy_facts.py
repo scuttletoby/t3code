@@ -74,6 +74,7 @@ AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
 KIND_RE = re.compile(r'^(?=.{1,60}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
+LEGACY_KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,59}\Z')
 USER_RE = re.compile(r'^user-([0-9]{1,10})\.slice\Z')
 HOLD_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 CG_PART_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\Z')
@@ -411,7 +412,7 @@ def reservation_files(cfg_dir, now, owner=None, size=None, listing=None):
             listing.append(entry)
             try:
                 if not (len(words) >= 2 and words[1].startswith('/')
-                        and (words[0].isdigit() or size is not None and KIND_RE.match(words[0]))):
+                        and (words[0].isdigit() or size is not None and LEGACY_KIND_RE.match(words[0]))):
                     raise ValueError('not "<MB or kind> <absolute folder>"')
                 end, how, text, more = line_end(words, st.st_mtime, now_s)
                 mb = int(words[0]) if words[0].isdigit() else size(words[0])
@@ -985,23 +986,46 @@ def scope_pids(folder):
 
 
 def _learned_mb(hq, runs, start_mb):
-    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap."""
-    if not runs:
+    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
+    Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
+    limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
+    valid = [r for r in (runs or ()) if type(r) is int and 0 < r <= limit]
+    if not valid:
         return start_mb
-    mb = hq._learned(max(runs))
+    try:
+        mb = hq._learned(max(valid))
+    except (OverflowError, ValueError, TypeError):
+        return start_mb
     return start_mb if mb <= start_mb else min(start_mb * 4, mb)
+
+
+def _max_learned(a, b):
+    """Combine two learned-cost dicts ({mb?, centiCores?}), taking the higher positive number for each field."""
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
+    out = {}
+    for field in ('mb', 'centiCores'):
+        vals = [v for v in (a.get(field), b.get(field)) if cr.is_num(v) and v > 0]
+        if vals:
+            out[field] = max(vals)
+    return out
 
 
 def kind_learned(rule, learned, raw_kind, rule_kind):
     """The learned cost map for one piece or ask of `raw_kind` (resolved to `rule_kind`). A dotted sub-kind (test.unit)
-    that is not itself configured in `rule['kinds']` uses only its own peak history (never its base kind's); a flat
-    kind uses `rule_kind`'s learned cost as before."""
+    whose prefix resolves to a job kind (and that is not itself configured in `rule['kinds']`) uses only its own peak
+    history (never its base kind's); a dotted name with no known job prefix keeps `rule_kind`'s learned cost
+    (unknownKinds.job) as a floor, matching flat unknown kinds; a flat kind uses `rule_kind`'s learned cost as before."""
     if not isinstance(learned, dict):
         return {}
     if (isinstance(raw_kind, str) and '.' in raw_kind
             and raw_kind not in rule['kinds'] and 'job-' + raw_kind not in rule['kinds']):
-        own = learned.get(raw_kind)
-        return {rule_kind: own} if isinstance(own, dict) else {}
+        if _dotted_job_kind(rule, raw_kind) is not None:
+            own = learned.get(raw_kind)
+            return {rule_kind: own} if isinstance(own, dict) else {}
+        own = learned.get(raw_kind) if KIND_RE.match(raw_kind) else None
+        merged = _max_learned(learned.get(rule_kind), own)
+        return {rule_kind: merged} if merged else {}
     own = learned.get(rule_kind)
     return {rule_kind: own} if isinstance(own, dict) else {}
 
@@ -1494,6 +1518,22 @@ def facts_for(readings, group, cwds, job=None):
     return facts
 
 
+def _writer_rule(rule, learned):
+    """A view of `rule` whose `writers.buildKind` carries the flat build kind's learned cost without passing it in
+    `learned` (which `cr.decision` would also apply to every live piece of `buildKind`, inflating a running
+    `build.*` job's live debt)."""
+    bk = rule['writers']['buildKind']
+    if not (isinstance(learned, dict) and bk in learned) or rule['kinds'][bk].get('plusDeclared'):
+        return rule
+    build = cr.cost_of(rule, bk, {bk: learned[bk]}, None)
+    spec = dict(rule['kinds'][bk], startMb=build['mb'], startCentiCores=build['centiCores'])
+    alias = f'{bk}#writer-build'
+    while alias in rule['kinds']:
+        alias += '_'
+    return dict(rule, kinds=dict(rule['kinds'], **{alias: spec}),
+                writers=dict(rule['writers'], buildKind=alias))
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
@@ -1505,16 +1545,15 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     if need_mb is not None:
         ask['declaredMb'] = need_mb
     facts_group = facts_for(readings, group, cwds, job)
+    writer_rule = _writer_rule(rule, learned)
     ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
-    if ask_rk == rule['writers']['kind']:
-        bk = rule['writers']['buildKind']
-        if isinstance(learned, dict) and bk in learned:
-            ask_learned[bk] = learned[bk]
-    elif (ask_rk in ask_learned and not rule['kinds'][ask_rk].get('plusDeclared')
-          and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
+    eval_rule = writer_rule if ask_rk == rule['writers']['kind'] else rule
+    if (ask_rk != rule['writers']['kind'] and ask_rk in ask_learned
+            and not rule['kinds'][ask_rk].get('plusDeclared')
+            and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
         ask['declaredMb'] = cr.cost_of(rule, ask_rk, ask_learned, need_mb)['mb']
         ask_learned = {k: v for k, v in ask_learned.items() if k != ask_rk}
-    d = cr.decision(rule, facts_group, ask, ask_learned, carry.get(group), now_ms)
+    d = cr.decision(eval_rule, facts_group, ask, ask_learned, carry.get(group), now_ms)
     mine = own_piece(readings, group, job)
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
@@ -1537,15 +1576,12 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         fg = facts_for(readings, g, cwds, job)
         fl = kind_learned(rule, learned, k, k)
         step = {'kind': k, 'count': rule['ceilings'][g]}
-        if k == rule['writers']['kind']:
-            bk = rule['writers']['buildKind']
-            if isinstance(learned, dict) and bk in learned:
-                fl[bk] = learned[bk]
-        elif (k in fl and not spec.get('plusDeclared')
-              and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
+        step_rule = writer_rule if k == rule['writers']['kind'] else rule
+        if (k != rule['writers']['kind'] and k in fl and not spec.get('plusDeclared')
+                and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
             step['declaredMb'] = cr.cost_of(rule, k, fl, None)['mb']
             fl = {}
-        fits[k] = cr.fill(rule, fg, [step], fl, carry.get(g), now_ms)['admitted'][0]
+        fits[k] = cr.fill(step_rule, fg, [step], fl, carry.get(g), now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
