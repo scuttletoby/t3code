@@ -1,8 +1,8 @@
 # Agent rules (general)
 
-Fork only. The rules for coding agents that hold in every project and on every machine, each written once. A
-project's `AGENTS.md` and a machine's instruction file link here and add only their facts; they never copy a rule.
-Where a tool enforces a rule, the tool is the authority.
+Fork only. Rules for coding agents in every project and on every machine, each written once. A project's
+`AGENTS.md` and a machine's instruction file link here, add only their facts and never copy a rule. Where a tool
+enforces a rule, the tool is the authority.
 
 ## Facts each place supplies
 
@@ -41,7 +41,7 @@ Where a tool enforces a rule, the tool is the authority.
   _Why: leftovers starve the next job._
 - Deletes: guarded variables (`rm -rf "${DIR:?}/${NAME:?}"`) or literal paths; look at the target first.
   _Why: an empty variable deletes the wrong tree._
-- Never print, commit or paste a key, token or credential file; use it only through its command, and ask for one
+- Never print, commit or paste a key, token or credential file; use it only through its command; ask for one
   only through the secret request tool. _Why: chat and logs are kept._
 
 ## Work and pull requests
@@ -53,14 +53,15 @@ Where a tool enforces a rule, the tool is the authority.
   _Why: each push restarts CI._
 - A test that fails the same way twice is known-failing: its fix goes first, no reruns. _Why: reruns waste CI._
 - "Fixes #N" only when the fix is proven; else "Part of #N". _Why: merging closes the issue._
-- Before you merge a PR that is behind main, update it once (`gh pr update-branch`), wait for its CI,
-  then merge. Never update PRs that are only waiting, and never on each move of the base. An update that fails on a
-  conflict: merge main in locally and fix it; that is a new fix round, and the lenses read it again. _Why: it tests
-  the PR against current main; each update is a full CI run (265 updates on 239 of 534 PRs merged 11-14..11-28)._
+- A bug-fix body names **Cause:** (`file:line`) and **Regression test:** (red on the old code);
+  [root-cause](../../fork-ci/actions/root-cause/README.md) checks. _Why: a one-case patch leaves the cause._
+- Update a PR behind main once, just before merging (`gh pr update-branch`), and wait for its CI; never while it
+  only waits or on each base move. On a conflict, merge main in locally: a new fix round the lenses read again.
+  _Why: it tests against current main; each update is a full CI run._
 - Reports, handoffs and review notes go in the pull request or an issue. _Why: the repository holds current text._
 - Reviews follow the [review skill](../../fork-kit/review/SKILL.md) (weights, the state question, round limit);
   never restate it; its `plan` and `check` take `--settings .github/fork-review-kit.json` here. _Why: one source;
-  without it the kit reads no queue config and plans one lens._
+  without it the kit plans one lens._
 - No `git stash`; edit tracked files in place. _Why: worktrees share the stash; a move drops `+x`._
 - In a fork: build on upstream's mechanisms, check upstream first, never push, comment or open anything upstream.
   _Why: thin forks rebase cleanly; upstream is the owner's._
