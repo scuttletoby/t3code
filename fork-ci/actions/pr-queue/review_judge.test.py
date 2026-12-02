@@ -665,14 +665,15 @@ FORK_CONFIG = '.github/fork-pr-queue.json'
 NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/fork-test-names.json')
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
 # report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
-# other kits run machines and agents (placement-facts: example scripts a machine runs for its facts; slot-filler:
-# starts queued agent tasks into free slots; labels: makes the issue labels and sets them from links and claims, the
-# conveyor's two by name only; claude-settings: merges one config's keys into each user's Claude Code settings.json),
-# and the merge gate reads none of them.
+# other kits run machines and agents (adopt: shows and plans a repository's GitHub setup from a template, read only;
+# placement-facts: example scripts a machine runs for its facts; slot-filler: starts queued agent tasks into free
+# slots; labels: makes the issue labels and sets them from links and claims, the conveyor's two by name only;
+# claude-settings: merges one config's keys into each user's Claude Code settings.json), and the merge gate reads
+# none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings', 'cleaner',
-              'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents',
-              'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings',
+              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard',
+              'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens.
 
