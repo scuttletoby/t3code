@@ -1324,10 +1324,104 @@ class QueueTests(unittest.TestCase):
 
     def test_kind_names(self):
         hq = self.hq()
-        self.assertEqual(hq.check_kind('gradle-build.2'), 'gradle-build.2')
-        for bad in ('', 'Gradle', 'a/b', 'x' * 41, '-x'):
+        for good in ('gradle-build.2', 'test.unit', 'test.unit.fast'):
+            self.assertEqual(hq.check_kind(good), good)
+        for bad in ('', 'Gradle', 'a/b', 'x' * 41, '-x', '.test', 'test.', 'test..a', 'test.-a', 'test._a'):
             with self.subTest(bad=bad), self.assertRaises(hq.Refused):
                 hq.check_kind(bad)
+
+    def test_dotted_sub_kinds_keep_separate_peak_histories(self):
+        hq = self.hq()
+        # Existing flat peak history continues working for the flat kind without bleeding into dotted sub-kinds.
+        hq.record_peak(self.q, 'test', 1718)
+        self.assertEqual(self.q.reservation('test', 768)[0], 2048)
+        self.assertEqual(self.q.reservation('test.light', 768)[0], 768)
+
+        # Sub-kinds learn and persist independently across runs.
+        hq.record_peak(self.q, 'test.light', 386)
+        hq.record_peak(self.q, 'test.heavy', 1718)
+        self.assertEqual(self.q.reservation('test.light', 768)[0], 768)
+        self.assertEqual(self.q.reservation('test.heavy', 1920)[0], 2048)
+        self.assertEqual(self.q.reservation('test', 768)[0], 2048)
+        with open(os.path.join(self.host.state, 'peaks.json')) as f:
+            kinds = json.load(f)['kinds']
+        self.assertEqual(kinds, {'test': [1718], 'test.heavy': [1718], 'test.light': [386]})
+
+        # With 1200 MB free in the slice, test.light starts while test.heavy waits.
+        self.host.set_slice(used_mb=3400)
+        light_mb = self.q.reservation('test.light', 768)[0]
+        heavy_mb = self.q.reservation('test.heavy', 1920)[0]
+        t = self.q.enter('test.light', light_mb, 'light.scope', 'x', 0)
+        hq.release(self.q, t)
+        with self.assertRaises(hq.GaveUp):
+            self.q.enter('test.heavy', heavy_mb, 'heavy.scope', 'x', 0)
+
+        # Out-of-range corrupt peak samples are ignored cleanly rather than overflowing float conversion.
+        with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test.corrupt': [10 ** 400], 'test.mixed': [10 ** 400, 1718]}}, f)
+        self.assertEqual(self.q.reservation('test.corrupt', 768)[0], 768)
+        self.assertEqual(self.q.reservation('test.mixed', 768)[0], 2048)
+
+    def test_stall_gives_up_when_position_and_room_stop_improving(self):
+        hq = self.hq()
+        self.host.set_slice(used_mb=4000)                   # room 608 MB; small noise (< 64 MB) is not progress
+        jitter = [4000, 3980, 4010, 3970, 3990]
+        self.clock.hooks.append(lambda c: self.host.set_slice(used_mb=jitter[int(c.t) % len(jitter)]))
+        t0 = self.clock.t
+        with self.assertRaises(hq.GaveUp) as cm:
+            self.q.enter('test.heavy', 2048, 's.scope', 'x', 600, stall_s=20)
+        self.assertIn('gave up after waiting', str(cm.exception))
+        self.assertIn('stalled', str(cm.exception))
+        self.assertLess(self.clock.t - t0, 60)
+        self.assertEqual(self.host.log()[-1]['outcome'], 'stalled')
+        self.assertEqual(hq.waits(self.host.state, 1, self.clock.now())[0]['gaveUp'], 1)
+        self.assertEqual(self.host.files(), [])
+
+        # Position improvement and meaningful room improvement (>= 64 MB) each reset the stall timer.
+        self.clock.hooks.clear()
+        self.host.set_slice(used_mb=4000)
+        ahead = self.other('build', 2048)
+        start = self.clock.t
+
+        def progress(c):
+            dt = c.t - start
+            if dt >= 14 and ahead.fd is not None:
+                hq.release(self.q, ahead)                   # position 2 -> 1 at +14s (resets stall)
+            if dt >= 28:
+                self.host.set_slice(used_mb=3800)           # room +200 MB at +28s (resets stall)
+            if dt >= 42:
+                self.host.set_slice(used_mb=2000)           # fits at +42s (past original 20s stall window)
+
+        self.clock.hooks.append(progress)
+        t = self.q.enter('test.heavy', 2048, 's2.scope', 'x', 600, stall_s=20)
+        hq.release(self.q, t)
+        self.assertGreaterEqual(self.clock.t - start, 42)
+
+        # Stalling while waiting on a contended queue lock still records a 'stalled' give-up in heavy waits.
+        self.clock.hooks.clear()
+        self.host.set_slice(used_mb=4000)
+        held_fd = [None]
+        lock_start = self.clock.t
+
+        def hold_lock(c):
+            if held_fd[0] is None and c.t - lock_start >= 1:
+                fd = os.open(os.path.join(self.host.box.queue_dir, 'lock'), os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                held_fd[0] = fd
+
+        self.clock.hooks.append(hold_lock)
+        try:
+            with self.assertRaises(hq.GaveUp) as cm:
+                self.q.enter('test.heavy', 2048, 's3.scope', 'x', 600, stall_s=20)
+            self.assertIn('queue lock', str(cm.exception))
+            self.assertIn('stalled', str(cm.exception))
+        finally:
+            self.clock.hooks.clear()
+            if held_fd[0] is not None:
+                os.close(held_fd[0])
+        self.assertEqual(self.host.files(), [])
+        self.assertEqual(self.host.log()[-1]['outcome'], 'stalled')
+        self.assertEqual(hq.waits(self.host.state, 1, self.clock.now())[0]['gaveUp'], 2)
 
 
 class CommandLine(unittest.TestCase):
@@ -1344,9 +1438,13 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(jo(['--wait', '30', 'ls'])[0], {'kind': None, 'mb': 3072, 'wait': 30.0})
         self.assertEqual(jo(['--kind', 'ci-light', '--step', 'engine', 'node'])[0],
                          {'kind': 'ci-light', 'mb': 3072, 'wait': 7200.0, 'step': 'engine'})
+        self.assertEqual(jo(['--kind', 'test.light', '--stall', '300', 'pytest'])[0],
+                         {'kind': 'test.light', 'mb': 3072, 'wait': 7200.0, 'stall': 300.0})
         for bad in (['--kind', 'x'], ['--mb', '10', 'ls'], ['--kind', 'x', '--kind', 'y', 'ls'],
                     ['--kind', 'x', '--mb', 'lots', 'ls'], ['--kind', 'x', '--mb', '1', 'ls'], ['--kind'],
-                    ['--step', 'engine', 'ls'], ['--measure', 'k', '--step', 'e', 'ls']):     # --step needs --kind
+                    ['--step', 'engine', 'ls'], ['--measure', 'k', '--step', 'e', 'ls'],     # --step needs --kind
+                    ['--stall', '30', 'ls'], ['--kind', 'x', '--stall', '0', 'ls'],
+                    ['--kind', 'x', '--stall', '-5', 'ls'], ['--kind', 'x', '--stall', 'nope', 'ls']):
             with self.subTest(bad=bad):
                 self.assertEqual(jo(bad)[0], 'usage')
 
@@ -1454,7 +1552,7 @@ class CommandLine(unittest.TestCase):
                 got.append(('reservation', kind, mb, step))
                 return 384, 'learned for this step'
 
-            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None):
+            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None):
                 got.append(('enter', kind, mb, step))
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None: FakeQueue()
