@@ -6,8 +6,8 @@ its running child tasks, its watched pull requests and its waits: they all deliv
 session, because T3 sends them to the thread's active session, and the fresh start makes the new one
 active. Upstream's compaction rewrites the old session's context instead.
 
-It is off by default. The setting is [`server.handoff`](README.md#serverhandoff), and a project can
-have its own ([`projectOverride.handoff`](README.md#projectoverridehandoff)). Only the person can
+It is off by default. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
+have its own ([`projectOverride.handoff`](settings/projectOverride.handoff.md)). Only the person can
 change it; agents cannot.
 
 ## When a thread hands off
@@ -93,7 +93,7 @@ The retry of a failed handoff run sends on that run's model, which the policy al
 ## On the account order
 
 A handoff follows the account order that applies to the thread's project
-([`server.accountOrder`](README.md#serveraccountorder), or the project's own), with the same rules
+([`server.accountOrder`](settings/server.accountOrder.md), or the project's own), with the same rules
 as a delegated task's: an account is at its limit when a window whose usage is current is at or
 over 100 minus its `usagePacing` reserve. There is no setting of its own: with no order (the
 default), a handoff runs as before.
