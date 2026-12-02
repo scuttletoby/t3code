@@ -4,7 +4,9 @@
 
 Prints one free/v1 object (fork-kit/common/FREE.md) and exits 0 free, 75 busy, 1 when it cannot answer. --kind asks
 for one piece of KIND: a kind of capacity-rule.json, a heavy job kind the rule knows as job-KIND (build: job-build),
-else a heavy job of a kind the rule does not know (the rule's unknownKinds.job: never cheap). --mb alone asks whether
+or a dotted sub-kind A.B whose base prefix the rule knows as a job kind (test.unit: job-test, with its own peak
+history in peaks.json), else a heavy job of a kind the rule does not know (the rule's unknownKinds.job: never cheap).
+--mb alone asks whether
 MB fit the free budget at level "ok"; with --kind it is the piece's declared MB and must fit too. Neither: the rule's
 unknownKinds.job. "fits" says for every kind how many more pieces of it the rule admits now, one after another
 (capacityFill up to the group's ceiling).
@@ -66,12 +68,13 @@ import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 6                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
-#                                                 6: reservations until/ends (every reservation ends)
+CACHE_VERSION = 7                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+#                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
-KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,59}\Z')
+KIND_RE = re.compile(r'^(?=.{1,60}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
+LEGACY_KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,59}\Z')
 USER_RE = re.compile(r'^user-([0-9]{1,10})\.slice\Z')
 HOLD_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 CG_PART_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\Z')
@@ -231,19 +234,37 @@ def tickets(queue_dir):
     return out
 
 
+def _dotted_job_kind(rule, kind):
+    """The rule's job kind for a valid kind name: exact match (NAME or job-NAME), then longest matching dotted prefix
+    (A.B.C -> A.B -> A, each as NAME or job-NAME), else None. Malformed names (leading/trailing dots, empty segments)
+    fail closed to None."""
+    if not isinstance(kind, str) or not KIND_RE.match(kind):
+        return None
+    parts = kind.split('.')
+    for i in range(len(parts), 0, -1):
+        prefix = '.'.join(parts[:i])
+        for k in (prefix, 'job-' + prefix):
+            if k in rule['kinds'] and rule['kinds'][k]['group'] == 'job':
+                return k
+    return None
+
+
 def ask_kind(rule, kind):
-    """The rule's kind for an asked name: itself, job-NAME when the rule has that, else a heavy job of a kind the rule
-    does not know (unknownKinds.job): `heavy facts` is heavy's verb, so an unknown name is a job, never a writer."""
-    if kind in rule['kinds']:
+    """The rule's kind for an asked name: itself (any group), else a job kind for NAME or a dotted prefix of it
+    (test.unit -> job-test, test.unit.fast -> job-test), else a heavy job of a kind the rule does not know
+    (unknownKinds.job): `heavy facts` is heavy's verb, so an unknown or malformed name is a job, never a writer."""
+    if isinstance(kind, str) and kind in rule['kinds']:
         return kind
-    return 'job-' + kind if 'job-' + kind in rule['kinds'] else rule['unknownKinds']['job']
+    found = _dotted_job_kind(rule, kind)
+    return found if found is not None else rule['unknownKinds']['job']
 
 
 def ticket_kind(rule, kind):
-    """A heavy ticket is always a job: the rule's job kind for its name (NAME or job-NAME), else unknownKinds.job."""
-    for k in (kind, 'job-' + kind):
-        if k and k in rule['kinds'] and rule['kinds'][k]['group'] == 'job':
-            return k
+    """A heavy ticket is always a job: the rule's job kind for its name or a dotted prefix of it (NAME or job-NAME;
+    test.unit -> job-test), else unknownKinds.job."""
+    found = _dotted_job_kind(rule, kind)
+    if found is not None:
+        return found
     return rule['unknownKinds']['job']
 
 
@@ -391,7 +412,7 @@ def reservation_files(cfg_dir, now, owner=None, size=None, listing=None):
             listing.append(entry)
             try:
                 if not (len(words) >= 2 and words[1].startswith('/')
-                        and (words[0].isdigit() or size is not None and KIND_RE.match(words[0]))):
+                        and (words[0].isdigit() or size is not None and LEGACY_KIND_RE.match(words[0]))):
                     raise ValueError('not "<MB or kind> <absolute folder>"')
                 end, how, text, more = line_end(words, st.st_mtime, now_s)
                 mb = int(words[0]) if words[0].isdigit() else size(words[0])
@@ -964,6 +985,51 @@ def scope_pids(folder):
     return pids
 
 
+def _learned_mb(hq, runs, start_mb):
+    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
+    Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
+    limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
+    valid = [r for r in (runs or ()) if type(r) is int and 0 < r <= limit]
+    if not valid:
+        return start_mb
+    try:
+        mb = hq._learned(max(valid))
+    except (OverflowError, ValueError, TypeError):
+        return start_mb
+    return start_mb if mb <= start_mb else min(start_mb * 4, mb)
+
+
+def _max_learned(a, b):
+    """Combine two learned-cost dicts ({mb?, centiCores?}), taking the higher positive number for each field."""
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
+    out = {}
+    for field in ('mb', 'centiCores'):
+        vals = [v for v in (a.get(field), b.get(field)) if cr.is_num(v) and v > 0]
+        if vals:
+            out[field] = max(vals)
+    return out
+
+
+def kind_learned(rule, learned, raw_kind, rule_kind):
+    """The learned cost map for one piece or ask of `raw_kind` (resolved to `rule_kind`). A dotted sub-kind (test.unit)
+    whose prefix resolves to a job kind (and that is not itself configured in `rule['kinds']`) uses only its own peak
+    history (never its base kind's); a dotted name with no known job prefix keeps `rule_kind`'s learned cost
+    (unknownKinds.job) as a floor, matching flat unknown kinds; a flat kind uses `rule_kind`'s learned cost as before."""
+    if not isinstance(learned, dict):
+        return {}
+    if (isinstance(raw_kind, str) and '.' in raw_kind
+            and raw_kind not in rule['kinds'] and 'job-' + raw_kind not in rule['kinds']):
+        if _dotted_job_kind(rule, raw_kind) is not None:
+            own = learned.get(raw_kind)
+            return {rule_kind: own} if isinstance(own, dict) else {}
+        own = learned.get(raw_kind) if KIND_RE.match(raw_kind) else None
+        merged = _max_learned(learned.get(rule_kind), own)
+        return {rule_kind: merged} if merged else {}
+    own = learned.get(rule_kind)
+    return {rule_kind: own} if isinstance(own, dict) else {}
+
+
 def debt(rule, learned, piece, total_mb):
     """What a piece still owes the rule: its cost less its demand (capacity_rule.decision's owed part for it)."""
     cost = cr.cost_of(rule, cr.capacity_kind(rule, piece['kind']), learned, piece.get('declaredMb'))['mb']
@@ -1178,6 +1244,11 @@ def read_machine(rule, where, carry, now):
     full = tier != 'basic'
     heavy_rel = '/' + slice_path(where['slice'])
     heavy_box = manager + heavy_rel
+    learned_notes = []
+    learned = where['learned'](learned_notes)
+    unknown_job = rule['unknownKinds']['job']
+    unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
+        cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
     pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
@@ -1192,7 +1263,11 @@ def read_machine(rule, where, carry, now):
             # an admitted job whose scope is not there (yet) owes its whole cost: it is never dropped
             demand = rd.read_piece_demand(host, 'v2', cg(heavy_box + '/' + scope)).get('demandMb')
             owners.update(dict.fromkeys(scope_pids(heavy_box + '/' + scope), len(pieces)))
-        piece = {'kind': ticket_kind(rule, t['kind']), 'demandMb': demand, 'declaredMb': t.get('mb')}
+        rk = ticket_kind(rule, t['kind'])
+        decl = t.get('mb')
+        if not rule['kinds'][rk].get('plusDeclared'):
+            decl = cr.cost_of(rule, rk, kind_learned(rule, learned, t['kind'], rk), decl)['mb']
+        piece = {'kind': rk, 'demandMb': demand, 'declaredMb': decl}
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
             piece['scope'] = scope              # its caller's own job when it asks from inside it (own_job)
         pieces.append(piece)
@@ -1211,7 +1286,7 @@ def read_machine(rule, where, carry, now):
             demand = scope_demand(host, f'{heavy_box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
+                pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
     own_jobs = running
     agents, agent_box = 0, None
@@ -1228,6 +1303,9 @@ def read_machine(rule, where, carry, now):
         more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
                                                                   empty)
         notes += more_notes
+        for p in more:
+            if p['kind'] == unknown_job and unknown_job_mb is not None:
+                p['declaredMb'] = unknown_job_mb
         pieces += more
         running, agents = running + jobs, agents + other_agents
         if jobs or other_agents:
@@ -1238,10 +1316,9 @@ def read_machine(rule, where, carry, now):
     if empty:
         notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
                      f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
-    learned_notes = []
-    learned = where['learned'](learned_notes)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
-        return cr.cost_of(rule, ask_kind(rule, kind), learned, None)['mb']
+        rk = ask_kind(rule, kind)
+        return cr.cost_of(rule, rk, kind_learned(rule, learned, kind, rk), None)['mb']
     res, more, _ = reservation_files(where['reserveDir'], now, size=size)
     notes += more
     listed = {d['user']: d['dir'] for d in where.get('reserveDirs', ())}
@@ -1273,7 +1350,7 @@ def read_machine(rule, where, carry, now):
         elif blind:
             notes += [b.replace(': never free here', '') + ': not counted' for b in blind[:8]]
     # #923, #945: a piece working in a reservation's folder owes its debt once, not there too, and never in two
-    count_in_reservations(res, owners, {i: debt(rule, learned, pieces[i], m['totalMb']) for i in set(owners.values())})
+    count_in_reservations(res, owners, {i: debt(rule, {}, pieces[i], m['totalMb']) for i in set(owners.values())})
     notes += release_idle(res, now.timestamp())
     held, more = held_cgroups(host, where['holds'], where['user'], heavy_rel)
     notes += [f'reservation {n}.conf has the name of a machine-file hold: both hold; rename the file'
@@ -1441,19 +1518,46 @@ def facts_for(readings, group, cwds, job=None):
     return facts
 
 
+def _writer_rule(rule, learned):
+    """A view of `rule` whose `writers.buildKind` carries the flat build kind's learned cost without passing it in
+    `learned` (which `cr.decision` would also apply to every live piece of `buildKind`, inflating a running
+    `build.*` job's live debt)."""
+    bk = rule['writers']['buildKind']
+    if not (isinstance(learned, dict) and bk in learned) or rule['kinds'][bk].get('plusDeclared'):
+        return rule
+    build = cr.cost_of(rule, bk, {bk: learned[bk]}, None)
+    spec = dict(rule['kinds'][bk], startMb=build['mb'], startCentiCores=build['centiCores'])
+    alias = f'{bk}#writer-build'
+    while alias in rule['kinds']:
+        alias += '_'
+    return dict(rule, kinds=dict(rule['kinds'], **{alias: spec}),
+                writers=dict(rule['writers'], buildKind=alias))
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
-    kind = ask_kind(rule, kind) if kind else (rule['unknownKinds']['job'] if need_mb is None else None)
+    raw_kind = kind
+    kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
     group = rule['kinds'][kind]['group'] if kind else 'job'
-    ask = {'kind': kind or rule['unknownKinds']['job']}
+    ask_rk = kind or rule['unknownKinds']['job']
+    ask = {'kind': ask_rk}
     if need_mb is not None:
         ask['declaredMb'] = need_mb
-    d = cr.decision(rule, facts_for(readings, group, cwds, job), ask, learned, carry.get(group), now_ms)
+    facts_group = facts_for(readings, group, cwds, job)
+    writer_rule = _writer_rule(rule, learned)
+    ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
+    eval_rule = writer_rule if ask_rk == rule['writers']['kind'] else rule
+    if (ask_rk != rule['writers']['kind'] and ask_rk in ask_learned
+            and not rule['kinds'][ask_rk].get('plusDeclared')
+            and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
+        ask['declaredMb'] = cr.cost_of(rule, ask_rk, ask_learned, need_mb)['mb']
+        ask_learned = {k: v for k, v in ask_learned.items() if k != ask_rk}
+    d = cr.decision(eval_rule, facts_group, ask, ask_learned, carry.get(group), now_ms)
     mine = own_piece(readings, group, job)
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
-        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, learned, carry.get(group), now_ms)
+        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, {}, carry.get(group), now_ms)
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
     basic = readings['tier'] not in ('full', 'machine')
     # with a kind the rule alone decides (its floor too: a declared size is already a floor of the cost); MB alone
@@ -1466,9 +1570,18 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
-        fits[k] = 0 if basic or busy_cpu and g == 'job' else cr.fill(rule, facts_for(readings, g, cwds, job),
-                                          [{'kind': k, 'count': rule['ceilings'][g]}], learned, carry.get(g),
-                                          now_ms)['admitted'][0]
+        if basic or busy_cpu and g == 'job':
+            fits[k] = 0
+            continue
+        fg = facts_for(readings, g, cwds, job)
+        fl = kind_learned(rule, learned, k, k)
+        step = {'kind': k, 'count': rule['ceilings'][g]}
+        step_rule = writer_rule if k == rule['writers']['kind'] else rule
+        if (k != rule['writers']['kind'] and k in fl and not spec.get('plusDeclared')
+                and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
+            step['declaredMb'] = cr.cost_of(rule, k, fl, None)['mb']
+            fl = {}
+        fits[k] = cr.fill(step_rule, fg, [step], fl, carry.get(g), now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
@@ -2082,11 +2195,19 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         state_dir = hq.Box(slice_name, '', None).state_dir
 
         def learned(notes):
+            kinds, _steps, _ = hq.load_peaks(state_dir, out=notes.append)
             out = {}
             for k, spec in rule['kinds'].items():
                 if spec['group'] == 'job' and not spec.get('plusDeclared'):
-                    out[k] = {'mb': hq.reservation(k[4:] if k.startswith('job-') else k, spec['startMb'], state_dir,
-                                                   out=notes.append)[0]}
+                    q = k[4:] if k.startswith('job-') else k
+                    out[k] = {'mb': _learned_mb(hq, kinds.get(q, []), spec['startMb'])}
+            for q, runs in kinds.items():
+                if '.' not in q or not runs or q in out:
+                    continue
+                rk = ticket_kind(rule, q)
+                spec = rule['kinds'][rk]
+                if not spec.get('plusDeclared'):
+                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'])}
             return out
         where = {'slice': slice_name, 'learned': learned,
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
