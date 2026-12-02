@@ -18,4 +18,3 @@ update failed while the server is still not on that version. Each row has the st
 own button: **Update** (or **Retry**) when the machine updates itself, the copy-the-command button
 when it cannot. The rows stay until the versions match, also after upstream's banner was dismissed.
 A machine not connected now lists nothing, as its last version may be stale.
-
