@@ -2059,6 +2059,22 @@ here may use host tools on a linked computer. They never hold the policy: the re
 patterns and the ask answers live on the computer itself, and its own pause, wind-down and kill
 switch win over these. No host tool exists yet, so nothing reads the setting yet.
 
+**Settings → Fork → Host tools** edits it, one machine at a time (each has its own links and
+projects; with several selected it asks for one, and a project screen does not show it). It lists the
+machine's linked computers with **On**, **Off** or **Off until…** (a time on this device's clock,
+saved as an ISO time; a time not ahead, or one the day does not have, is refused), then any entry for
+a computer no longer linked, with **Remove**. While the machine's links load, or after they failed
+to load (shown with **Retry**), no computer is listed, so no entry reads as unlinked and none can be
+removed by mistake. An **Off until** time that has passed reads as on, as calls find it ("On again
+since …"); the entry stays as written until that computer is changed. Below, a switch per project on
+that machine; a listed id the machine does not know stays listed. Switching a computer on removes its
+entry. A value the file cannot read is shown with its text and the switches are hidden: **Reset**
+replaces it with the default.
+
+Each change saves the whole value, built from this device's copy, so in Stage 1 two tabs or two
+devices editing at once are last-save-wins: a save from a copy that is behind (another device just
+switched a computer off) puts back that copy's switches.
+
 - `computers`: per linked computer, by its environment id: `"on"`, `"off"`, or
   `{"offUntil": "<time>"}` (an ISO time with a zone, such as `2026-12-01T08:00:00Z`). A computer
   with no entry is on; from its `offUntil` time on, it is on again.
