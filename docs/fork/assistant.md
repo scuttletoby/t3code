@@ -143,9 +143,16 @@ name. After it, every thread that picks it is refused until the entry is removed
 you remove it, those threads get the built-in `assistant` instead, which may differ from yours, so
 rename it and move their picks first.
 
-Not yet: the assistant cannot launch a thread into a project whose profile is wider than its own
-(the launch check refuses a narrower thread starting a wider one). It can message threads there.
-A later pull request settles how the assistant starts work.
+**It starts work in any project here.** A narrower thread may not start a thread that would get
+more than its own profile (the launch check). The assistant thread itself is let through: its
+`t3_thread_launch` and `create_threads` start a thread in any project on this machine, on that
+project's profile (the default `all` too, with the shell), and that thread is listed as one it
+started before it is made (below), so it gets the owner's rule. This is the owner's yes on
+[#158](https://github.com/scuttletoby/t3code/issues/158): the assistant may start work, an
+orchestrator too, without a tap. Only the thread that holds `threadRoles.assistant` now gets this:
+when its role cannot be read, or its thread is archived, deleted or not top-level, the launch check
+holds as for any thread. A thread it started, and a sub-agent of the assistant, keep the launch
+check, and a start on another machine is still refused (use `delegate_task` with `environmentId`).
 
 ## Finding the orchestrators
 
