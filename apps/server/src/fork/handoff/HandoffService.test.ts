@@ -78,6 +78,8 @@ import {
   fenceLine,
   HANDOFF_AGENT_FENCE,
   HANDOFF_COMMAND_FENCE,
+  HANDOFF_LIMIT_RESUME_RULES,
+  HANDOFF_LIMIT_WAIT_RULES,
   HANDOFF_RULES,
 } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
@@ -183,6 +185,8 @@ const harness = (state: {
    * the instance is not listed).
    */
   threadModels?: ReadonlyArray<string>;
+  /** Upstream's `autoResumeLimitedThreads` (none: its default, off). */
+  autoResume?: boolean;
   /**
    * Each listed account's weekly usage in percent, or `stale`; read at each pace. None: a server
    * without a usage pacer (and no providers listed).
@@ -391,6 +395,8 @@ const harness = (state: {
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
           modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
+          autoResumeLimitedThreads:
+            state.autoResume ?? DEFAULT_SERVER_SETTINGS.autoResumeLimitedThreads,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -583,6 +589,35 @@ const countingGate = (free: number) => {
   });
   return { slots, layer };
 };
+
+/**
+ * The thread's run-1 failed, its root error of `failureClass` (upstream's provider failure item,
+ * as the event ingestor writes it with the run's end).
+ */
+const failedAt = (
+  data: OrchestrationV2ThreadProjection,
+  failureClass: "usage_limit" | "provider_error" = "usage_limit",
+): OrchestrationV2ThreadProjection => ({
+  ...data,
+  runs: data.runs.map((one) => (one.id === runId ? { ...one, status: "failed" } : one)),
+  turnItems: [
+    ...data.turnItems,
+    {
+      ...turnItem(runId, 9, { type: "assistant_message", text: "unused" }),
+      nodeId: run().rootNodeId,
+      status: "failed",
+      title: "Usage limit reached",
+      type: "error",
+      failure: {
+        class: failureClass,
+        message: "Plan limit reached.",
+        resetAt: DateTime.formatIso(at(3 * 60 * MINUTE_MS)),
+        code: null,
+        retryable: null,
+      },
+    } as unknown as OrchestrationV2ThreadProjection["turnItems"][number],
+  ],
+});
 
 /** A late `completed` update of the older run-1, as a child's settlement or a wake re-emits. */
 const lateRun1 = () => ({
@@ -1298,6 +1333,135 @@ describe("HandoffService", () => {
         );
       }),
     );
+
+    describe("a run that already failed at the usage limit", () => {
+      // The thread's own reading still shows room: the failure is the newer word.
+      const stoppedThread = {
+        ...spentThread,
+        data: failedAt(projection({ usedTokens: 60_000 })),
+        accounts: { [thread]: 40, [otherInstanceId]: 10 } as Record<string, number | "stale">,
+      };
+      const failedRun = () => runUpdated(run({ status: "failed" }));
+
+      it.effect(
+        "its turn end hands off to the next account with room, with no write turn on the spent one",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({ ...stoppedThread });
+            yield* emit(failedRun(), "readThread", 1);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            const [message, ...rest] = messages(sent);
+            expect(rest).toEqual([]);
+            // Loud: the relay shows the run's failure, not a finish, so the handoff run alerts.
+            expect(message).toMatchObject({
+              commandId: `server:handoff:${threadId}:${runId}`,
+              messageId: `${handoffMessageId}:loud`,
+              freshContext: true,
+              modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+            });
+            expect(message?.text).toContain(
+              `Account order: ${thread} is at its limit (its last run stopped at the usage limit), so the new session runs on ${otherInstanceId}, the first account in the order with room.`,
+            );
+            expect(message?.text).toContain(
+              `Run ${runId} stopped at its account's usage limit before it finished: its request is not done.`,
+            );
+            expect(message?.text).toContain(
+              "The old session's handoff did not count (the old session's account is at its usage limit, so it wrote none)",
+            );
+            // Auto-resume off (upstream's default): the new session says so and waits.
+            expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+            // A write turn would run on the spent account and fail too.
+            expect(writes(sent)).toEqual([]);
+          }),
+      );
+
+      it.effect("with upstream's auto-resume on, the new session carries the request on", () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({ ...stoppedThread, autoResume: true });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message] = messages(sent);
+          expect(message?.text.endsWith(HANDOFF_LIMIT_RESUME_RULES)).toBe(true);
+        }),
+      );
+
+      it.effect(
+        "the `command` source still runs (it uses no account), and a failure sends parts 1, 3 and 4",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit, commandRuns } = yield* harness({
+              ...stoppedThread,
+              settings: { mode: "handoff", source: "command", command: ["notes"] },
+            });
+            yield* emit(failedRun(), "readThread", 1);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            expect(commandRuns).toHaveLength(1);
+            const [message] = messages(sent);
+            expect(message?.modelSelection).toEqual({
+              ...modelSelection,
+              instanceId: otherInstanceId,
+            });
+            expect(message?.text).toContain("The handoff command failed");
+          }),
+      );
+
+      it.effect.each([
+        [
+          "another failure (not the usage limit)",
+          { data: failedAt(projection({ usedTokens: 60_000 }), "provider_error") },
+        ],
+        ["no order (the default)", { accountOrder: [] }],
+        ["no usage pacer", { accounts: undefined }],
+        [
+          "the other account at its limit too",
+          { accounts: { [thread]: 40, [otherInstanceId]: 100 } },
+        ],
+        [
+          "the other account's usage unread (stale)",
+          { accounts: { [thread]: 40, [otherInstanceId]: "stale" } },
+        ],
+        ["the other account turned off", { providerInstances: otherInstanceConfig(false) }],
+        ["under 20K tokens", { data: failedAt(projection({ usedTokens: 19_000 })) }],
+      ] as const)("%s: the failed run stays as it is", ([, over]) =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({
+            ...stoppedThread,
+            ...over,
+          } as typeof stoppedThread);
+          yield* emit(failedRun(), "handOffWhenDue", 1);
+          yield* settle;
+          expect(sent).toEqual([]);
+        }),
+      );
+
+      it.effect(
+        "a restart before the send: the turn end decides again, once, with the same ids",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({
+              ...stoppedThread,
+              restart: { touchedAgoMs: MINUTE_MS },
+            });
+            yield* emit(null, "rearm", 1);
+            // The restart's own read of the thread, then the turn end's loop.
+            yield* emit(null, "readThread", 2);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            expect(messages(sent)).toHaveLength(1);
+            // A second event for the same failed run (a late update): the same per-run ids, which
+            // upstream's command log takes once.
+            yield* emit(failedRun(), "readThread", 4);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 2);
+            const sentIds = messages(sent).map((message) => message.commandId);
+            expect(new Set(sentIds)).toEqual(new Set([`server:handoff:${threadId}:${runId}`]));
+          }),
+        SHORT_TIMEOUT_MS,
+      );
+    });
 
     it.effect("a size handoff with no account to move to stays and says why", () =>
       Effect.gen(function* () {
