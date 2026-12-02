@@ -33,6 +33,7 @@ import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
+import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
@@ -82,6 +83,9 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
+  // A thread stopped at its account's limit, its resume armed, resumes now on the next account
+  // in the order with room (issue 881), instead of waiting for the reset.
+  LimitResumeAccount.layer,
   // The lane store tells run records which lane a run worked for, and serves the lane tools
   // (issue 1156; off by default). One store, so one lock, for both.
   RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
